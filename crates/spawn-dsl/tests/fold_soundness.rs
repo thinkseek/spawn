@@ -182,8 +182,8 @@ fn rust_codegen_emits_prev_snapshot_and_option_some_wrapping() {
         "concrete event field into Option state must be Some-wrapped:\n{rust}"
     );
     assert!(
-        rust.contains("self.label = maybe.clone();"),
-        "optional event field must pass through as Option:\n{rust}"
+        rust.contains("self.label.clone_from(maybe);"),
+        "optional event field must pass through as Option via clone_from:\n{rust}"
     );
     assert!(
         rust.contains("self.mode = *mode;"),
@@ -266,10 +266,12 @@ fn sql_codegen_emits_idempotent_enum_snapshots_and_null_safe_guards() {
     let compiled = compile_fold_spec(CODEGEN_PARITY_SPEC).expect("parity spec compiles");
     let sql = &compiled.sql;
 
-    // Idempotent enum creation.
-    assert!(sql.contains("do $$"));
-    assert!(sql.contains("create type codegen_parity_mode as enum ('auto', 'manual')"));
+    // Idempotent enum creation with E-string literals and a collision-free
+    // dollar tag (the parity body contains no `$spawn_dsl_N$` data → tag 0).
+    assert!(sql.contains("do $spawn_dsl_0$"));
+    assert!(sql.contains("create type codegen_parity_mode as enum (E'auto', E'manual')"));
     assert!(sql.contains("when duplicate_object then"));
+    assert!(sql.contains("$spawn_dsl_0$;"));
     // Event log table with the prescribed shape.
     assert!(sql.contains("create table if not exists codegen_parity_events ("));
     assert!(sql.contains("seq bigserial primary key"));
@@ -277,24 +279,27 @@ fn sql_codegen_emits_idempotent_enum_snapshots_and_null_safe_guards() {
     // All OUT columns initialized from defaults.
     assert!(sql.contains("label := (null)::text;"));
     assert!(sql.contains("tag_list := (null)::jsonb;"));
-    assert!(sql.contains("mode := ('auto'::codegen_parity_mode)::codegen_parity_mode;"));
-    // The replay loop row must be a declared record or CREATE FUNCTION fails.
-    assert!(sql.contains("    ev record;"));
+    assert!(sql.contains("mode := (E'auto'::codegen_parity_mode)::codegen_parity_mode;"));
+    // The replay loop row uses the collision-free `_dsl_ev` record variable.
+    assert!(sql.contains("    _dsl_ev record;"));
     assert!(sql.contains(
-        "for ev in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop"
+        "for _dsl_ev in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop"
     ));
-    // Per-branch whole-state snapshots.
-    assert!(sql.contains("p_label := label;"));
-    assert!(sql.contains("p_tag_list := tag_list;"));
-    assert!(sql.contains("p_mirrored := mirrored;"));
-    // NULL-safe guard and snapshot reads in assignment RHS.
-    assert!(sql.contains("(label is not distinct from 'x')"));
-    assert!(sql.contains("mirrored := (p_mirrored and (ev.payload ->> 'on')::boolean);"));
-    // Typed JSONB extraction preserving NULL.
-    assert!(sql.contains("(ev.payload ->> 'note')::text"));
-    assert!(sql.contains("(ev.payload ->> 'mode')::codegen_parity_mode"));
-    // List fields stay JSONB and use `->` rather than `->>`.
-    assert!(sql.contains("tag_list := (ev.payload -> 'tags');"));
+    // Per-branch whole-state snapshots under `_dsl_prev_<col>` names.
+    assert!(sql.contains("_dsl_prev_label := label;"));
+    assert!(sql.contains("_dsl_prev_tag_list := tag_list;"));
+    assert!(sql.contains("_dsl_prev_mirrored := mirrored;"));
+    // NULL-safe guard with E-string literal and snapshot reads in assignment RHS.
+    assert!(sql.contains("(label is not distinct from E'x')"));
+    assert!(
+        sql.contains("mirrored := (_dsl_prev_mirrored and (_dsl_ev.payload ->> E'on')::boolean);")
+    );
+    // Typed JSONB extraction preserving NULL, raw camel/snake key as E-literal.
+    assert!(sql.contains("(_dsl_ev.payload ->> E'note')::text"));
+    assert!(sql.contains("(_dsl_ev.payload ->> E'mode')::codegen_parity_mode"));
+    // List fields stay JSONB via `->` and normalize JSON null to SQL NULL with
+    // nullif so list comparisons are NULL-safe.
+    assert!(sql.contains("tag_list := nullif((_dsl_ev.payload -> E'tags'), E'null'::jsonb);"));
     // Single return next and the view.
     assert!(sql.contains("return next;"));
     assert!(sql.contains("create or replace view codegen_parity_state as"));
@@ -345,9 +350,11 @@ scenario "json-probe" {
     let sh = &bundle.posix_sh;
     assert!(sh.contains("DSL_JSON_ASSERT_PY="));
     assert!(sh.contains("DSL_JSON_METRIC_PY="));
-    assert!(sh.contains("def render(value):"));
+    // Shared strict path grammar + typed equality (NaN rejected, exact types).
+    assert!(sh.contains("def parse_path(path):"));
+    assert!(sh.contains("def typed_eq(a, b):"));
+    assert!(sh.contains("parse_constant=reject_constant"));
     assert!(sh.contains("METRIC %s %s=%s"));
-    assert!(sh.contains(r#"re.findall(r"[^.\[\]]+|\[\d+\]""#));
     assert!(sh.contains("dsl_json_assert '$.a.b[0].c' '7'"));
     assert!(sh.contains("dsl_json_metric 'probe' '$.a.b[0].c'"));
     // A python-only gate must not require SPAWN_BIN.
@@ -369,10 +376,13 @@ scenario "tick-probe" {
     let tsh = &tick.posix_sh;
     assert!(tsh.contains("[ -x \"${SPAWN_BIN:-}\" ] || exit 2"));
     assert!(tsh.contains("dsl_tick_until()"));
-    assert!(tsh.contains("date +%s"));
-    assert!(tsh.contains("grep -Fq"));
+    // Monotonic deadline with per-call clamped subprocess timeouts (the R1
+    // Seed timing observation: wall clock, not `date +%s` arithmetic).
+    assert!(tsh.contains("time.monotonic()"));
+    assert!(tsh.contains("deadline = time.monotonic() + timeout_s"));
     assert!(tsh.contains("timed out after"));
-    assert!(tsh.contains("dsl_tick_until 'completed' 2 || exit 1"));
+    // New 3-arg helper form carries the optional session (empty here).
+    assert!(tsh.contains("dsl_tick_until 'completed' 2 '' || exit 1"));
 }
 
 #[test]

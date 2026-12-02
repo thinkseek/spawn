@@ -35,26 +35,66 @@ fn emit_rust_enums(out: &mut String, spec: &ProtocolSpec) {
     for en in &spec.enums {
         let _ = writeln!(
             out,
-            "/// Protocol enum `{}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(rename_all = \"snake_case\")]\npub enum {} {{",
+            "/// Protocol enum `{}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\npub enum {} {{",
             en.name, en.name
         );
         for v in &en.variants {
             let pascal = to_pascal(v);
-            let _ = writeln!(out, "    /// `{pascal}` variant.\n    {pascal},");
+            // The wire value is the snake_case rendering of the DSL variant
+            // (identical to the TS union values and SQL enum labels); an
+            // explicit per-variant rename keeps this true even when the DSL
+            // spelling is already snake_case or contains digits.
+            let wire = to_snake(v);
+            let _ = writeln!(
+                out,
+                "    /// `{pascal}` variant.\n    #[serde(rename = \"{wire}\")]\n    {pascal},"
+            );
         }
         let _ = writeln!(out, "}}\n");
     }
 }
 
+/// Render a DSL field/state name as a safe Rust identifier.
+///
+/// The Rust identifier is the snake_case rendering (so shipped snake_case
+/// specs keep their exact struct field names and `spawn-core` construction
+/// sites compile unchanged); names that collide with Rust keywords get a
+/// raw-identifier `r#` prefix. The JSON wire name is carried separately by
+/// `#[serde(rename = ...)]` using the RAW DSL spelling, giving one wire-name
+/// mapping across Rust/TypeScript/SQL.
+fn rust_field_ident(name: &str) -> String {
+    let snake = to_snake(name);
+    if RUST_KEYWORDS.contains(&snake.as_str()) {
+        format!("r#{snake}")
+    } else {
+        snake
+    }
+}
+
+/// Rust 2021 keywords plus the common reserved words that cannot be used as
+/// bare field identifiers.
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+];
+
 fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(
         out,
-        "/// Wire events for the `{}` protocol.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(tag = \"kind\", rename_all = \"snake_case\")]\npub enum {}Event {{",
+        "/// Wire events for the `{}` protocol.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(tag = \"kind\")]\npub enum {}Event {{",
         spec.name, spec.name
     );
     for ev in &spec.events {
         let variant = to_pascal(&ev.name);
-        let _ = writeln!(out, "    /// `{}` event payload.", ev.name);
+        // The wire `kind` value is the RAW DSL event spelling (snake_case for
+        // shipped specs, camelCase for new ones), matching the TypeScript
+        // discriminated union and the SQL `ev.kind` literal exactly.
+        let wire_kind = &ev.name;
+        let _ = writeln!(out, "    /// `{wire_kind}` event payload.");
+        let _ = writeln!(out, "    #[serde(rename = \"{wire_kind}\")]");
         if ev.fields.is_empty() {
             let _ = writeln!(out, "    {variant},");
         } else {
@@ -65,10 +105,21 @@ fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
                 } else {
                     rust_type(&f.ty)
                 };
-                let snake = to_snake(&f.name);
+                let ident = rust_field_ident(&f.name);
+                let wire_field = &f.name;
+                // The `optional` keyword is the only wire shape that permits
+                // an ABSENT key (alongside null and the inner type). A required
+                // explicit `Option<T>` field keeps no `default`, so serde
+                // still requires the key (matching the TS
+                // `hasOwnProperty` check). `Option<T>::default()` is `None`.
+                let default_attr = if f.optional {
+                    "\n        #[serde(default)]"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     out,
-                    "        /// Event field `{snake}`.\n        {snake}: {rty},"
+                    "        /// Event field `{wire_field}` (Rust identifier `{ident}`).\n        #[serde(rename = \"{wire_field}\")]{default_attr}\n        {ident}: {rty},"
                 );
             }
             let _ = writeln!(out, "    }},");
@@ -84,10 +135,11 @@ fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
         "/// Folded protocol view state `{state_name}`.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\npub struct {state_name} {{"
     );
     for sf in &spec.state.fields {
-        let snake = to_snake(&sf.name);
+        let ident = rust_field_ident(&sf.name);
+        let wire_field = &sf.name;
         let _ = writeln!(
             out,
-            "    /// State field `{snake}`.\n    pub {snake}: {},",
+            "    /// State field `{wire_field}` (Rust identifier `{ident}`).\n    #[serde(rename = \"{wire_field}\")]\n    pub {ident}: {},",
             rust_type(&sf.ty)
         );
     }
@@ -98,14 +150,21 @@ fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
         "impl Default for {state_name} {{\n    fn default() -> Self {{\n        Self {{"
     );
     for sf in &spec.state.fields {
-        let _ = writeln!(
-            out,
-            "            {}: {},",
-            to_snake(&sf.name),
-            rust_expr(&sf.default, spec, None, StateReceiver::Current, true)
-        );
+        let ident = rust_field_ident(&sf.name);
+        let _ = writeln!(out, "            {ident}: {},", rust_default_expr(sf, spec));
     }
     let _ = writeln!(out, "        }}\n    }}\n}}\n");
+}
+
+/// Render a state field's `Default` value, coercing a concrete default into
+/// an `Option<T>` field with `Some(..)` (a `null` default stays `None`).
+fn rust_default_expr(sf: &crate::fold::ast::StateFieldDecl, spec: &ProtocolSpec) -> String {
+    let rendered = rust_expr(&sf.default, spec, None, StateReceiver::Current, true);
+    if matches!(sf.ty, TypeExpr::Option(_)) && !matches!(sf.default, Expr::Null) {
+        format!("Some({rendered})")
+    } else {
+        rendered
+    }
 }
 
 fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
@@ -165,8 +224,13 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
                 .iter()
                 .find(|f| f.name == assign.field)
                 .map(|f| &f.ty);
-            let rhs = rust_assign_expr(&assign.value, ev_decl, ftype, spec);
-            let _ = writeln!(out, "{indent}self.{} = {rhs};", to_snake(&assign.field));
+            let assigned = rust_assign_expr(&assign.value, ev_decl, ftype, spec);
+            let target = rust_field_ident(&assign.field);
+            if let Some(source) = assigned.clone_from {
+                let _ = writeln!(out, "{indent}self.{target}.clone_from({source});");
+            } else {
+                let _ = writeln!(out, "{indent}self.{target} = {};", assigned.value);
+            }
         }
         if fold.guard.is_some() {
             let _ = writeln!(out, "                }}");
@@ -258,7 +322,7 @@ fn format_event_pattern(ev_decl: Option<&EventDecl>, referenced: &BTreeSet<Strin
         .fields
         .iter()
         .filter(|f| referenced.contains(&f.name))
-        .map(|f| to_snake(&f.name))
+        .map(|f| rust_field_ident(&f.name))
         .collect();
     if parts.len() < ev.fields.len() {
         parts.push("..".to_string());
@@ -266,11 +330,24 @@ fn format_event_pattern(ev_decl: Option<&EventDecl>, referenced: &BTreeSet<Strin
     format!("{{ {} }}", parts.join(", "))
 }
 
+/// Whether a concrete (non-`Option`/non-`List`) DSL type is `Copy` in the
+/// generated Rust. Protocol enums derive `Copy`; scalars are `Copy`.
 fn is_copy_field(ty: &TypeExpr, enums: &[EnumDecl]) -> bool {
     match ty {
         TypeExpr::Int | TypeExpr::TimestampMs | TypeExpr::Bool => true,
         TypeExpr::Named(name) => enums.iter().any(|e| &e.name == name),
         _ => false,
+    }
+}
+
+/// Whether the generated Rust type for a DSL type is `Copy`, recursing through
+/// `Option<T>` (`Option<T>: Copy` iff `T: Copy`). `List<T>` is `Vec<T>` and
+/// never `Copy`.
+fn type_is_copy(ty: &TypeExpr, enums: &[EnumDecl]) -> bool {
+    match ty {
+        TypeExpr::Option(inner) => type_is_copy(inner, enums),
+        TypeExpr::List(_) => false,
+        other => is_copy_field(other, enums),
     }
 }
 
@@ -285,28 +362,58 @@ fn rust_type(ty: &TypeExpr) -> String {
     }
 }
 
+/// Rendered assignment RHS. When `clone_from` is `Some(src)`, the emitter
+/// writes `self.<target>.clone_from(<src>);` — the clippy-idiomatic form for
+/// `self.<target> = <src>.clone()` on non-Copy values.
+struct RustAssign {
+    value: String,
+    clone_from: Option<String>,
+}
+
 fn rust_assign_expr(
     expr: &Expr,
     ev: Option<&EventDecl>,
     target_ty: Option<&TypeExpr>,
     spec: &ProtocolSpec,
-) -> String {
+) -> RustAssign {
     if let Expr::Member(root, member) = expr
         && root == "event"
         && let Some(ev_decl) = ev
         && let Some(f) = ev_decl.fields.iter().find(|f| &f.name == member)
     {
-        let snake = to_snake(member);
-        let value_expr = if is_copy_field(&f.ty, &spec.enums) {
-            format!("*{snake}")
+        let ident = rust_field_ident(member);
+        let emitted_ty = if f.optional {
+            TypeExpr::Option(Box::new(f.ty.clone()))
         } else {
-            format!("{snake}.clone()")
+            f.ty.clone()
         };
         let already_optional = f.optional || matches!(f.ty, TypeExpr::Option(_));
-        return if matches!(target_ty, Some(TypeExpr::Option(_))) && !already_optional {
-            format!("Some({value_expr})")
-        } else {
-            value_expr
+        let target_is_option = matches!(target_ty, Some(TypeExpr::Option(_)));
+        if type_is_copy(&emitted_ty, &spec.enums) {
+            let value = format!("*{ident}");
+            let value = if target_is_option && !already_optional {
+                format!("Some({value})")
+            } else {
+                value
+            };
+            return RustAssign {
+                value,
+                clone_from: None,
+            };
+        }
+        // A concrete event field flowing into an `Option<T>` state target is
+        // wrapped in `Some(..)`; the clone stays inside the wrapper.
+        if target_is_option && !already_optional {
+            return RustAssign {
+                value: format!("Some({ident}.clone())"),
+                clone_from: None,
+            };
+        }
+        // The match is on `&Event`, so the pattern binding `ident` is itself
+        // a `&T`/`&Option<T>` — the exact `&Self` source for `clone_from`.
+        return RustAssign {
+            value: format!("{ident}.clone()"),
+            clone_from: Some(ident),
         };
     }
 
@@ -319,9 +426,29 @@ fn rust_assign_expr(
         && !matches!(actual, TypeExpr::Option(_))
         && &actual == inner.as_ref()
     {
-        return format!("Some({base})");
+        return RustAssign {
+            value: format!("Some({base})"),
+            clone_from: None,
+        };
     }
-    base
+    // A bare snapshot read of a non-Copy state field renders as
+    // `prev.<field>.clone()`; emit `self.<target>.clone_from(&prev.<field>)`
+    // instead (the target may have a different name than the source member).
+    if let Expr::Member(root, member) = expr
+        && root == "state"
+        && let Some(field) = spec.state.fields.iter().find(|f| &f.name == member)
+        && !type_is_copy(&field.ty, &spec.enums)
+    {
+        let ident = rust_field_ident(member);
+        return RustAssign {
+            value: format!("prev.{ident}.clone()"),
+            clone_from: Some(format!("&prev.{ident}")),
+        };
+    }
+    RustAssign {
+        value: base,
+        clone_from: None,
+    }
 }
 
 fn rust_expr(
@@ -338,16 +465,44 @@ fn rust_expr(
         Expr::Null => "None".to_string(),
         Expr::Member(root, member) => match root.as_str() {
             "event" => {
-                let snake = to_snake(member);
+                // The match is on `&Event`, so every pattern binding is a
+                // reference. Copy scalars/enums are dereferenced (`*x`);
+                // non-Copy values (String/Vec/non-Copy Options) are cloned so
+                // comparison operands and `Some(..)` wrappers own values with
+                // the declared type instead of `&String`/`&Vec<..>`.
+                let ident = rust_field_ident(member);
                 let copy = ev
                     .and_then(|decl| decl.fields.iter().find(|f| &f.name == member))
-                    .is_some_and(|f| is_copy_field(&f.ty, &spec.enums));
-                if copy { format!("*{snake}") } else { snake }
+                    .is_some_and(|f| {
+                        let emitted = if f.optional {
+                            TypeExpr::Option(Box::new(f.ty.clone()))
+                        } else {
+                            f.ty.clone()
+                        };
+                        type_is_copy(&emitted, &spec.enums)
+                    });
+                if copy {
+                    format!("*{ident}")
+                } else {
+                    format!("{ident}.clone()")
+                }
             }
-            "state" => match state_receiver {
-                StateReceiver::Current => format!("self.{}", to_snake(member)),
-                StateReceiver::Snapshot => format!("prev.{}", to_snake(member)),
-            },
+            "state" => {
+                let ident = rust_field_ident(member);
+                let copy = spec
+                    .state
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == member)
+                    .is_some_and(|f| type_is_copy(&f.ty, &spec.enums));
+                match state_receiver {
+                    StateReceiver::Current => format!("self.{ident}"),
+                    // Snapshot reads of non-Copy state must clone out of
+                    // `prev`; Copy fields can be read directly.
+                    StateReceiver::Snapshot if copy => format!("prev.{ident}"),
+                    StateReceiver::Snapshot => format!("prev.{ident}.clone()"),
+                }
+            }
             enum_name => format!("{enum_name}::{}", to_pascal(member)),
         },
         Expr::Ident(id) => id.clone(),
@@ -387,6 +542,41 @@ fn rust_eq_ne(
 ) -> String {
     let is_eq = matches!(op, BinOp::Eq);
 
+    // `null == null` has no type to infer `Option<_>` from; fold it to the
+    // constant boolean so the generated code always type-checks.
+    if matches!(left, Expr::Null) && matches!(right, Expr::Null) {
+        let folded = if is_eq { "true" } else { "false" };
+        return if top_level {
+            folded.to_string()
+        } else {
+            format!("({folded})")
+        };
+    }
+
+    // `x == null` / `x != null` on an Option-typed operand: emit the idiomatic
+    // `x.is_none()` / `x.is_some()` test. This avoids both the turbofish
+    // `None::<T>` comparison and clippy's `partialeq_to_none` lint in the
+    // generated (and `include!`-compiled) artifacts.
+    let non_null_side = if matches!(left, Expr::Null) {
+        Some(right)
+    } else if matches!(right, Expr::Null) {
+        Some(left)
+    } else {
+        None
+    };
+    if let Some(other) = non_null_side
+        && matches!(expr_decl_type(other, spec, ev), Some(TypeExpr::Option(_)))
+    {
+        let place = rust_option_place(other, spec, ev, state_receiver);
+        let method = if is_eq { "is_none" } else { "is_some" };
+        let rendered = format!("{place}.{method}()");
+        return if top_level {
+            rendered
+        } else {
+            format!("({rendered})")
+        };
+    }
+
     // Collapse comparisons against a boolean literal only when the other
     // operand is a plain `bool`; `Option<bool>` must stay `== Some(..)`.
     let collapse_bool_lit = |lit: bool, other: &Expr| -> Option<String> {
@@ -423,6 +613,33 @@ fn rust_eq_ne(
     }
 }
 
+/// Render the non-null side of a `== null` comparison as a borrow-friendly
+/// place (`note`, `self.label`, `prev.ev`) so `.is_none()`/`.is_some()` can
+/// be called without cloning a non-Copy `Option<T>`.
+fn rust_option_place(
+    expr: &Expr,
+    spec: &ProtocolSpec,
+    ev: Option<&EventDecl>,
+    state_receiver: StateReceiver,
+) -> String {
+    if let Expr::Member(root, member) = expr {
+        let ident = rust_field_ident(member);
+        match root.as_str() {
+            // Pattern bindings are already references (`&Option<T>`); method
+            // resolution auto-derefs to `Option::is_none`.
+            "event" => return ident,
+            "state" => {
+                return match state_receiver {
+                    StateReceiver::Current => format!("self.{ident}"),
+                    StateReceiver::Snapshot => format!("prev.{ident}"),
+                };
+            }
+            _ => {}
+        }
+    }
+    rust_expr(expr, spec, ev, state_receiver, false)
+}
+
 /// Render one comparison operand, wrapping a concrete value in `Some(..)`
 /// when the opposite operand's type is `Option<T>` and this side is `T`.
 fn rust_cmp_operand(
@@ -432,6 +649,13 @@ fn rust_cmp_operand(
     ev: Option<&EventDecl>,
     state_receiver: StateReceiver,
 ) -> String {
+    // A bare `null` against an `Option<T>` side needs an explicit turbofish
+    // so `None`'s type is known even when the comparison is the only constraint.
+    if matches!(expr, Expr::Null)
+        && let Some(TypeExpr::Option(inner)) = expr_decl_type(opposite, spec, ev)
+    {
+        return format!("None::<{}>", rust_type(&inner));
+    }
     let rendered = rust_expr(expr, spec, ev, state_receiver, false);
     let this_ty = expr_decl_type(expr, spec, ev);
     let opp_ty = expr_decl_type(opposite, spec, ev);

@@ -36,26 +36,26 @@ export function isTaskLandingEvent(raw: unknown): raw is TaskLandingEvent {
   switch (rec.kind) {
     case "checkpoint_recorded": {
       return (
-        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) &&
-        typeof rec.checkpoint_seq === "number" && Number.isInteger(rec.checkpoint_seq) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) && Number.isSafeInteger(rec.task_id) &&
+        typeof rec.checkpoint_seq === "number" && Number.isInteger(rec.checkpoint_seq) && Number.isSafeInteger(rec.checkpoint_seq) &&
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     case "task_gated": {
       return (
-        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) &&
-        typeof rec.revision === "number" && Number.isInteger(rec.revision) &&
-        typeof rec.checkpoint_seq === "number" && Number.isInteger(rec.checkpoint_seq) &&
+        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) && Number.isSafeInteger(rec.task_id) &&
+        typeof rec.revision === "number" && Number.isInteger(rec.revision) && Number.isSafeInteger(rec.revision) &&
+        typeof rec.checkpoint_seq === "number" && Number.isInteger(rec.checkpoint_seq) && Number.isSafeInteger(rec.checkpoint_seq) &&
         typeof rec.verdict === "string" && VERDICT_VALUES.includes(rec.verdict) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     case "task_landed": {
       return (
-        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) &&
-        typeof rec.revision === "number" && Number.isInteger(rec.revision) &&
+        typeof rec.task_id === "number" && Number.isInteger(rec.task_id) && Number.isSafeInteger(rec.task_id) &&
+        typeof rec.revision === "number" && Number.isInteger(rec.revision) && Number.isSafeInteger(rec.revision) &&
         typeof rec.main_commit === "string" &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     default:

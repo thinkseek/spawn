@@ -1,10 +1,13 @@
 //! Recursive-descent parser for `FoldSpec`.
 
+use std::collections::BTreeSet;
+
 use crate::fold::ast::{
     BinOp, EnumDecl, EventDecl, EventKind, Expr, FieldDecl, FoldAssign, FoldRule, InvariantDecl,
     ProtocolSpec, StateDecl, StateFieldDecl, TypeExpr,
 };
 use crate::fold::lexer::{TokKind, Token, lex};
+use crate::fold::safe_int::{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, is_safe_integer};
 use crate::span::{DslError, Span};
 
 /// Parse a `FoldSpec` source string into a [`ProtocolSpec`].
@@ -263,14 +266,32 @@ impl Parser {
         self.expect(&TokKind::LBrace)?;
         let mut guard = None;
         let mut assignments = Vec::new();
+        // One guard and one assignment per target field per fold block:
+        // duplicates are ambiguous for all three codegen targets and are
+        // rejected at the exact duplicate token span.
+        let mut seen_set_fields = BTreeSet::new();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
             if self.peek_ident("when") {
-                self.advance();
+                let when_tok = self.advance();
+                if guard.is_some() {
+                    return Err(DslError::new(
+                        when_tok.span,
+                        "duplicate `when` clause in fold block: each fold may have at most one guard",
+                    ));
+                }
                 guard = Some(self.parse_expr()?);
                 self.expect(&TokKind::Semi)?;
             } else if self.peek_ident("set") {
                 self.advance();
                 let (field, fspan) = self.expect_ident()?;
+                if !seen_set_fields.insert(field.clone()) {
+                    return Err(DslError::new(
+                        fspan,
+                        format!(
+                            "duplicate `set {field}` target in fold block: each state field may be assigned at most once per fold"
+                        ),
+                    ));
+                }
                 self.expect(&TokKind::Eq)?;
                 let value = self.parse_expr()?;
                 self.expect(&TokKind::Semi)?;
@@ -377,7 +398,20 @@ impl Parser {
         let tok = self.advance();
         match tok.kind {
             TokKind::Str(s) => Ok(Expr::StringLit(s)),
-            TokKind::Int(n) => Ok(Expr::IntLit(n)),
+            TokKind::Int(n) => {
+                if !is_safe_integer(n) {
+                    return Err(DslError::new(
+                        tok.span,
+                        format!(
+                            "integer literal `{n}` is outside the shared safe-integer range \
+                             [{MIN_SAFE_INTEGER}..={MAX_SAFE_INTEGER}] (±(2^53-1)); values \
+                             outside this range lose precision across Rust/SQL/TypeScript wire \
+                             boundaries"
+                        ),
+                    ));
+                }
+                Ok(Expr::IntLit(n))
+            }
             TokKind::Ident(id) => match id.as_str() {
                 "true" => Ok(Expr::BoolLit(true)),
                 "false" => Ok(Expr::BoolLit(false)),

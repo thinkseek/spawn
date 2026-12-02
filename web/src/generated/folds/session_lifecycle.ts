@@ -39,22 +39,22 @@ export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEv
     case "turn_started": {
       return (
         typeof rec.session_id === "string" &&
-        typeof rec.turn === "number" && Number.isInteger(rec.turn) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.turn === "number" && Number.isInteger(rec.turn) && Number.isSafeInteger(rec.turn) &&
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     case "turn_completed": {
       return (
         typeof rec.session_id === "string" &&
-        typeof rec.turn === "number" && Number.isInteger(rec.turn) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.turn === "number" && Number.isInteger(rec.turn) && Number.isSafeInteger(rec.turn) &&
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     case "stop_requested": {
       return (
         typeof rec.session_id === "string" &&
         typeof rec.command_id === "string" &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     case "stop_confirmed": {
@@ -62,7 +62,7 @@ export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEv
         typeof rec.session_id === "string" &&
         typeof rec.command_id === "string" &&
         typeof rec.outcome === "string" && STOP_OUTCOME_VALUES.includes(rec.outcome) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms)
+        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
       );
     }
     default:

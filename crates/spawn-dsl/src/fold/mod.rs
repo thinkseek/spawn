@@ -8,6 +8,7 @@ pub mod codegen_sql;
 pub mod codegen_ts;
 pub mod lexer;
 pub mod parser;
+pub mod safe_int;
 
 use crate::span::DslError;
 

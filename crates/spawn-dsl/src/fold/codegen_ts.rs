@@ -2,10 +2,19 @@
 //!
 //! The generated `is<Proto>Event` guard validates the full discriminated
 //! union at runtime: every variant's fields are checked for presence and
-//! type (integer `number`, `string`, `boolean`, `Array`, and declared enum
-//! variant sets), and optional fields accept both absence (`undefined`) and
-//! explicit `null`. The reducer is a pure state transition with simultaneous
-//! object-literal assignment semantics.
+//! type (safe-integer `number`, `string`, `boolean`, `Array`, and declared
+//! enum variant sets). The nullable distinction is three-way:
+//!
+//! * `name: T optional`  → `name?: T | null` — the key may be absent
+//!   (`undefined`), explicitly `null`, or a `T`;
+//! * `name: Option<T>`   → `name: T | null` — the key MUST be present
+//!   (`Object.prototype.hasOwnProperty`), with value `null` or `T`;
+//! * `name: T`           → `name: T` — required and non-null.
+//!
+//! The reducer is a pure state transition with simultaneous object-literal
+//! assignment semantics. Comparisons involving `List<T>` operands use the
+//! generated recursive `dslDeepEq` so array values compare structurally
+//! (matching Rust `Vec` `PartialEq` and SQL `IS NOT DISTINCT FROM`).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -43,11 +52,18 @@ pub fn emit_typescript(spec: &ProtocolSpec) -> String {
 
     let mut union_members = Vec::new();
     for ev in &spec.events {
+        // The discriminator value and every field property use the RAW DSL
+        // spelling, so camelCase DSL names (`workStarted`, `taskId`) are the
+        // exact wire property names shared with the Rust `#[serde(rename)]`
+        // attributes and the SQL JSON payload keys.
         let mut fields = vec![format!("kind: {:?}", ev.name)];
         for f in &ev.fields {
             let (marker, ty) = if f.optional {
+                // `field?: T | null` — absence (undefined) is allowed.
                 ("?", format!("{} | null", ts_type(&f.ty)))
             } else {
+                // Plain `T` or explicit `Option<T>` → `T | null` with no `?`;
+                // presence is enforced by the validator via hasOwnProperty.
                 ("", ts_type(&f.ty))
             };
             fields.push(format!("{}{marker}: {ty}", f.name));
@@ -69,12 +85,46 @@ pub fn emit_typescript(spec: &ProtocolSpec) -> String {
 
     emit_ts_default_state(&mut out, spec);
     emit_ts_validator(&mut out, spec);
+    if spec_needs_deep_eq(spec) {
+        emit_ts_deep_eq(&mut out);
+    }
     emit_ts_apply(&mut out, spec);
     out
 }
 
 fn enum_values_const(enum_name: &str) -> String {
     format!("{}_VALUES", to_snake(enum_name).to_ascii_uppercase())
+}
+
+/// Recursive structural equality for JSON-ish values (arrays, plain objects,
+/// primitives). Used for `List<T>` comparisons where JavaScript `===` would
+/// compare array references. Exported so generated reducers and tests share
+/// one implementation and `noUnusedLocals` stays satisfied.
+fn emit_ts_deep_eq(out: &mut String) {
+    // `push_str` (not `writeln!`) so the TS braces and double quotes are
+    // emitted verbatim; the raw-string delimiter `"#` never occurs in body.
+    out.push_str(
+        r#"/// Structural equality for fold values, including arrays and nested
+/// objects. Mirrors Rust `PartialEq` for `Vec<T>` and SQL
+/// `IS NOT DISTINCT FROM` over JSONB-extracted lists.
+export function dslDeepEq(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, i) => dslDeepEq(item, (b as unknown[])[i]));
+  }
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  const keys = Object.keys(ra);
+  return keys.length === Object.keys(rb).length &&
+    keys.every((k) => Object.prototype.hasOwnProperty.call(rb, k) && dslDeepEq(ra[k], rb[k]));
+}
+"#,
+    );
+    let _ = writeln!(out);
 }
 
 fn emit_ts_default_state(out: &mut String, spec: &ProtocolSpec) {
@@ -84,7 +134,12 @@ fn emit_ts_default_state(out: &mut String, spec: &ProtocolSpec) {
         "export function default{state_name}(): {state_name} {{\n  return {{"
     );
     for sf in &spec.state.fields {
-        let _ = writeln!(out, "    {}: {},", sf.name, ts_expr(&sf.default, true));
+        let _ = writeln!(
+            out,
+            "    {}: {},",
+            sf.name,
+            ts_expr(&sf.default, spec, None, true)
+        );
     }
     let _ = writeln!(out, "  }};\n}}\n");
 }
@@ -129,16 +184,28 @@ fn emit_ts_validator(out: &mut String, spec: &ProtocolSpec) {
 }
 
 /// Runtime presence/type check for one event field against `rec.<name>`.
+///
+/// Three-way nullable semantics (see module docs): the `optional` keyword
+/// permits an absent key; an explicit `Option<T>` type requires the key to
+/// exist (own property) while allowing `null`.
 fn ts_field_check(f: &crate::fold::ast::FieldDecl) -> String {
     let value = format!("rec.{}", f.name);
-    let nullable = f.optional || matches!(f.ty, TypeExpr::Option(_));
     let inner = match &f.ty {
         TypeExpr::Option(inner) => inner.as_ref(),
         other => other,
     };
     let type_check = ts_type_check(inner, &value);
-    if nullable {
+    if f.optional {
+        // `name?: T | null`: undefined (key absent or explicit undefined),
+        // null, or a valid inner value.
         format!("({value} === undefined || {value} === null || {type_check})")
+    } else if matches!(f.ty, TypeExpr::Option(_)) {
+        // Required `Option<T>`: the key must be an own property; its value
+        // may be null or a valid inner value (undefined is rejected).
+        format!(
+            "(Object.prototype.hasOwnProperty.call(rec, {:?}) && ({value} === null || {type_check}))",
+            f.name
+        )
     } else {
         type_check
     }
@@ -151,7 +218,11 @@ fn ts_type_check(ty: &TypeExpr, value: &str) -> String {
             format!("typeof {value} === \"string\"")
         }
         TypeExpr::Int | TypeExpr::TimestampMs => {
-            format!("typeof {value} === \"number\" && Number.isInteger({value})")
+            // Shared safe-integer domain ±(2^53-1): JSON numbers outside it
+            // lose precision across Rust i64 / SQL bigint / JS number.
+            format!(
+                "typeof {value} === \"number\" && Number.isInteger({value}) && Number.isSafeInteger({value})"
+            )
         }
         TypeExpr::Bool => format!("typeof {value} === \"boolean\""),
         TypeExpr::Named(name) => {
@@ -184,7 +255,7 @@ fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
         let ev_decl = spec.events.iter().find(|e| e.name == fold.event);
         let _ = writeln!(out, "    case {:?}: {{", fold.event);
         if let Some(guard) = &fold.guard {
-            let cond = ts_expr(guard, true);
+            let cond = ts_expr(guard, spec, ev_decl, true);
             let _ = writeln!(out, "      if (!({cond})) return state;");
         }
         let _ = writeln!(out, "      return {{\n        ...state,");
@@ -210,7 +281,7 @@ fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
 /// (`event.field ?? null`) when it flows into a nullable state field so the
 /// generated reducer keeps the `T | null` state type exact.
 fn ts_assign_expr(assign: &FoldAssign, ev: Option<&EventDecl>, spec: &ProtocolSpec) -> String {
-    let rendered = ts_expr(&assign.value, true);
+    let rendered = ts_expr(&assign.value, spec, ev, true);
     if let Expr::Member(root, member) = &assign.value
         && root == "event"
         && let Some(ev_decl) = ev
@@ -241,7 +312,135 @@ fn ts_type(ty: &TypeExpr) -> String {
     }
 }
 
-fn ts_expr(expr: &Expr, top_level: bool) -> String {
+/// Declared TS-side type of an expression operand, enough to detect
+/// `List<T>` operands that need structural equality.
+fn ts_expr_decl_type(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>) -> Option<TypeExpr> {
+    match expr {
+        Expr::StringLit(_) => Some(TypeExpr::String),
+        Expr::IntLit(_) => Some(TypeExpr::Int),
+        Expr::BoolLit(_) | Expr::Binary { .. } => Some(TypeExpr::Bool),
+        Expr::Null | Expr::Ident(_) => None,
+        Expr::Member(root, member) => match root.as_str() {
+            "event" => ev
+                .and_then(|e| e.fields.iter().find(|f| &f.name == member))
+                .map(|f| {
+                    if f.optional {
+                        TypeExpr::Option(Box::new(f.ty.clone()))
+                    } else {
+                        f.ty.clone()
+                    }
+                }),
+            "state" => spec
+                .state
+                .fields
+                .iter()
+                .find(|f| &f.name == member)
+                .map(|f| f.ty.clone()),
+            enum_name => spec
+                .enums
+                .iter()
+                .find(|e| e.name == enum_name)
+                .map(|_| TypeExpr::Named(enum_name.to_string())),
+        },
+    }
+}
+
+fn type_contains_list(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::List(_) => true,
+        TypeExpr::Option(inner) => type_contains_list(inner),
+        _ => false,
+    }
+}
+
+/// Whether an equality/inequality expression (including under `and`/`or`)
+/// compares a `List<T>`-typed operand.
+fn comparison_uses_list(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>) -> bool {
+    match expr {
+        Expr::Binary { op, left, right } => match op {
+            BinOp::Eq | BinOp::Ne => {
+                ts_expr_decl_type(left, spec, ev).is_some_and(|t| type_contains_list(&t))
+                    || ts_expr_decl_type(right, spec, ev).is_some_and(|t| type_contains_list(&t))
+            }
+            BinOp::And | BinOp::Or => {
+                comparison_uses_list(left, spec, ev) || comparison_uses_list(right, spec, ev)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Whether any fold guard or assignment value in the spec compares lists;
+/// only then is the recursive `dslDeepEq` helper emitted.
+fn spec_needs_deep_eq(spec: &ProtocolSpec) -> bool {
+    spec.folds.iter().any(|fold| {
+        let ev = spec.events.iter().find(|e| e.name == fold.event);
+        fold.guard
+            .as_ref()
+            .is_some_and(|g| comparison_uses_list(g, spec, ev))
+            || fold
+                .assignments
+                .iter()
+                .any(|a| comparison_uses_list(&a.value, spec, ev))
+    })
+}
+
+/// Render one comparison operand, normalizing nullable event reads with
+/// `?? null` so an absent optional field (`undefined`) compares equal to
+/// state `null` — matching the Rust `Option` rendering and SQL NULL-safe
+/// `IS NOT DISTINCT FROM`.
+fn ts_cmp_operand(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>) -> String {
+    let rendered = ts_expr(expr, spec, ev, false);
+    if let Expr::Member(root, member) = expr
+        && root == "event"
+        && let Some(decl) = ev
+        && let Some(f) = decl.fields.iter().find(|f| &f.name == member)
+        && (f.optional || matches!(f.ty, TypeExpr::Option(_)))
+    {
+        format!("({rendered} ?? null)")
+    } else {
+        rendered
+    }
+}
+
+fn ts_eq_ne(
+    op: BinOp,
+    left: &Expr,
+    right: &Expr,
+    spec: &ProtocolSpec,
+    ev: Option<&EventDecl>,
+    top_level: bool,
+) -> String {
+    let is_eq = matches!(op, BinOp::Eq);
+    let deep = comparison_uses_list(
+        &Expr::Binary {
+            op,
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
+        },
+        spec,
+        ev,
+    );
+    let l = ts_cmp_operand(left, spec, ev);
+    let r = ts_cmp_operand(right, spec, ev);
+    let rendered = if deep {
+        if is_eq {
+            format!("dslDeepEq({l}, {r})")
+        } else {
+            format!("!dslDeepEq({l}, {r})")
+        }
+    } else {
+        let sym = if is_eq { "===" } else { "!==" };
+        format!("{l} {sym} {r}")
+    };
+    if top_level {
+        rendered
+    } else {
+        format!("({rendered})")
+    }
+}
+
+fn ts_expr(expr: &Expr, spec: &ProtocolSpec, ev: Option<&EventDecl>, top_level: bool) -> String {
     match expr {
         Expr::StringLit(s) => format!("{s:?}"),
         Expr::IntLit(n) => n.to_string(),
@@ -254,13 +453,19 @@ fn ts_expr(expr: &Expr, top_level: bool) -> String {
         },
         Expr::Ident(id) => id.clone(),
         Expr::Binary { op, left, right } => {
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                return ts_eq_ne(*op, left, right, spec, ev, top_level);
+            }
             let sym = match op {
-                BinOp::Eq => "===",
-                BinOp::Ne => "!==",
                 BinOp::And => "&&",
                 BinOp::Or => "||",
+                BinOp::Eq | BinOp::Ne => unreachable!("handled above"),
             };
-            let rendered = format!("{} {sym} {}", ts_expr(left, false), ts_expr(right, false));
+            let rendered = format!(
+                "{} {sym} {}",
+                ts_expr(left, spec, ev, false),
+                ts_expr(right, spec, ev, false)
+            );
             if top_level {
                 rendered
             } else {

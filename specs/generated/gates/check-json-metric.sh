@@ -3,133 +3,331 @@
 set -eu
 last_rc=0
 last_out=""
+last_err_file=$(mktemp "${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX")
+trap 'rm -f "$last_err_file"' EXIT
+last_err=""
 DSL_JSON_ASSERT_PY='
 import json
-import os
-import re
 import sys
 
-path = os.environ.get("DSL_JSON_PATH", "")
-expected = os.environ.get("DSL_JSON_EXPECTED", "")
-raw = os.environ.get("DSL_LAST_OUT", "")
+def reject_constant(token):
+    raise ValueError("non-standard JSON constant is not allowed: " + token)
 
-try:
-    data = json.loads(raw)
-except Exception as exc:
-    sys.stderr.write("assert_json_eq: last output is not valid JSON: %s\n" % exc)
-    sys.exit(1)
-
-tokens = re.findall(r"[^.\[\]]+|\[\d+\]", path[1:] if path.startswith("$") else path)
-cur = data
-try:
-    for tok in tokens:
-        if tok.startswith("["):
-            idx = int(tok[1:-1])
-            if not isinstance(cur, list) or idx < 0 or idx >= len(cur):
-                raise KeyError(tok)
-            cur = cur[idx]
+def parse_path(path):
+    if not path or path[0] != "$":
+        raise ValueError("path must start with `$`")
+    pos = 1
+    n = len(path)
+    tokens = []
+    while pos < n:
+        ch = path[pos]
+        if ch == ".":
+            pos += 1
+            start = pos
+            if pos >= n:
+                raise ValueError("expected a field name after `.`")
+            first = ord(path[pos])
+            if not (first < 128 and (path[pos].isalpha() or path[pos] == "_")):
+                raise ValueError("invalid field name at byte " + str(pos))
+            pos += 1
+            while pos < n:
+                o = ord(path[pos])
+                if o < 128 and (path[pos].isalnum() or path[pos] == "_"):
+                    pos += 1
+                else:
+                    break
+            tokens.append(("field", path[start:pos]))
+        elif ch == "[":
+            pos += 1
+            start = pos
+            while pos < n and "0" <= path[pos] <= "9":
+                pos += 1
+            if pos == start:
+                raise ValueError("expected a non-negative integer index inside `[...]`")
+            if pos >= n or path[pos] != "]":
+                raise ValueError("unterminated or invalid bracket index")
+            tokens.append(("index", int(path[start:pos])))
+            pos += 1
         else:
+            raise ValueError("unexpected character at position " + str(pos))
+    return tokens
+
+def walk_path(data, tokens):
+    cur = data
+    for kind, tok in tokens:
+        if kind == "field":
             if not isinstance(cur, dict) or tok not in cur:
                 raise KeyError(tok)
             cur = cur[tok]
-except (KeyError, IndexError, ValueError):
-    sys.stderr.write("assert_json_eq: path %s not found in JSON output\n" % path)
-    sys.exit(1)
+        else:
+            if not isinstance(cur, list) or tok >= len(cur):
+                raise KeyError(str(tok))
+            cur = cur[tok]
+    return cur
 
-def render(value):
-    if isinstance(value, bool):
-        return "true" if value else "false"
+def type_name(value):
     if value is None:
         return "null"
+    if isinstance(value, bool):
+        return "bool"
     if isinstance(value, int):
-        return str(value)
+        return "number(int)"
     if isinstance(value, float):
-        return repr(value)
+        return "number(float)"
     if isinstance(value, str):
-        return value
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
 
-actual = render(cur)
-if actual != expected:
+def typed_eq(a, b):
+    # `bool` is a subclass of `int` in Python; require exact bool-vs-bool so
+    # `true` never compares equal to `1` (and `false` to `0`).
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    # Exact JSON type: int 42 != float 42.0, string "42" != number 42.
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(typed_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(typed_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+import os
+
+path = os.environ.get("DSL_JSON_PATH", "")
+expected_text = os.environ.get("DSL_JSON_EXPECTED", "")
+raw = os.environ.get("DSL_LAST_OUT", "")
+last_err = os.environ.get("DSL_LAST_ERR", "")
+
+try:
+    data = json.loads(raw, parse_constant=reject_constant)
+except ValueError as exc:
+    sys.stderr.write("assert_json_eq: last stdout is not strict JSON: %s\n" % exc)
+    if last_err:
+        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
+    sys.exit(1)
+
+try:
+    tokens = parse_path(path)
+except ValueError as exc:
+    sys.stderr.write("assert_json_eq: invalid json_path `%s`: %s\n" % (path, exc))
+    sys.exit(1)
+
+try:
+    actual = walk_path(data, tokens)
+except KeyError:
+    sys.stderr.write("assert_json_eq: path `%s` not found in JSON output\n" % path)
+    sys.exit(1)
+
+try:
+    expected = json.loads(expected_text, parse_constant=reject_constant)
+except json.JSONDecodeError:
+    # A non-JSON operand is a literal expected string (e.g. `accepted`).
+    expected = expected_text
+except ValueError as exc:
     sys.stderr.write(
-        "assert_json_eq: %s expected %r but got %r (value=%s)\n"
-        % (path, expected, actual, json.dumps(cur, sort_keys=True))
+        "assert_json_eq: expected operand `%s` is not strict JSON: %s\n"
+        % (expected_text, exc)
     )
+    sys.exit(1)
+
+if not typed_eq(actual, expected):
+    sys.stderr.write(
+        "assert_json_eq: `%s` mismatch: expected %s (%s), got %s (%s)\n"
+        % (
+            path,
+            json.dumps(expected, sort_keys=True, ensure_ascii=False),
+            type_name(expected),
+            json.dumps(actual, sort_keys=True, ensure_ascii=False),
+            type_name(actual),
+        )
+    )
+    if last_err:
+        sys.stderr.write("command stderr captured from the last Run:\n%s\n" % last_err)
     sys.exit(1)
 '
 dsl_json_assert() {
-    DSL_JSON_PATH="$1" DSL_JSON_EXPECTED="$2" DSL_LAST_OUT="$last_out" python3 -I -c "$DSL_JSON_ASSERT_PY" || exit 1
+    DSL_JSON_PATH="$1" DSL_JSON_EXPECTED="$2" DSL_LAST_OUT="$last_out" DSL_LAST_ERR="$last_err" python3 -I -c "$DSL_JSON_ASSERT_PY" || {
+        printf '%s\n' "$last_err" >&2
+        exit 1
+    }
 }
 DSL_JSON_METRIC_PY='
 import json
+import sys
+
+def reject_constant(token):
+    raise ValueError("non-standard JSON constant is not allowed: " + token)
+
+def parse_path(path):
+    if not path or path[0] != "$":
+        raise ValueError("path must start with `$`")
+    pos = 1
+    n = len(path)
+    tokens = []
+    while pos < n:
+        ch = path[pos]
+        if ch == ".":
+            pos += 1
+            start = pos
+            if pos >= n:
+                raise ValueError("expected a field name after `.`")
+            first = ord(path[pos])
+            if not (first < 128 and (path[pos].isalpha() or path[pos] == "_")):
+                raise ValueError("invalid field name at byte " + str(pos))
+            pos += 1
+            while pos < n:
+                o = ord(path[pos])
+                if o < 128 and (path[pos].isalnum() or path[pos] == "_"):
+                    pos += 1
+                else:
+                    break
+            tokens.append(("field", path[start:pos]))
+        elif ch == "[":
+            pos += 1
+            start = pos
+            while pos < n and "0" <= path[pos] <= "9":
+                pos += 1
+            if pos == start:
+                raise ValueError("expected a non-negative integer index inside `[...]`")
+            if pos >= n or path[pos] != "]":
+                raise ValueError("unterminated or invalid bracket index")
+            tokens.append(("index", int(path[start:pos])))
+            pos += 1
+        else:
+            raise ValueError("unexpected character at position " + str(pos))
+    return tokens
+
+def walk_path(data, tokens):
+    cur = data
+    for kind, tok in tokens:
+        if kind == "field":
+            if not isinstance(cur, dict) or tok not in cur:
+                raise KeyError(tok)
+            cur = cur[tok]
+        else:
+            if not isinstance(cur, list) or tok >= len(cur):
+                raise KeyError(str(tok))
+            cur = cur[tok]
+    return cur
+
+def type_name(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "number(int)"
+    if isinstance(value, float):
+        return "number(float)"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+def typed_eq(a, b):
+    # `bool` is a subclass of `int` in Python; require exact bool-vs-bool so
+    # `true` never compares equal to `1` (and `false` to `0`).
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    # Exact JSON type: int 42 != float 42.0, string "42" != number 42.
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(typed_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(typed_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 import math
 import os
-import re
-import sys
 
 name = os.environ.get("DSL_METRIC_NAME", "")
 path = os.environ.get("DSL_JSON_PATH", "")
 raw = os.environ.get("DSL_LAST_OUT", "")
 
 try:
-    data = json.loads(raw)
-except Exception as exc:
-    sys.stderr.write("metric %s: last output is not valid JSON: %s\n" % (name, exc))
+    data = json.loads(raw, parse_constant=reject_constant)
+except ValueError as exc:
+    sys.stderr.write("metric %s: last stdout is not strict JSON: %s\n" % (name, exc))
     sys.exit(1)
 
-tokens = re.findall(r"[^.\[\]]+|\[\d+\]", path[1:] if path.startswith("$") else path)
-cur = data
 try:
-    for tok in tokens:
-        if tok.startswith("["):
-            idx = int(tok[1:-1])
-            if not isinstance(cur, list) or idx < 0 or idx >= len(cur):
-                raise KeyError(tok)
-            cur = cur[idx]
-        else:
-            if not isinstance(cur, dict) or tok not in cur:
-                raise KeyError(tok)
-            cur = cur[tok]
-except (KeyError, IndexError, ValueError):
-    sys.stderr.write("metric %s: path %s not found in JSON output\n" % (name, path))
+    tokens = parse_path(path)
+except ValueError as exc:
+    sys.stderr.write("metric %s: invalid json_path `%s`: %s\n" % (name, path, exc))
+    sys.exit(1)
+
+if not tokens or tokens[-1][0] != "field":
+    sys.stderr.write(
+        "metric %s: path `%s` must end in a dot-field [a-z]+ key\n" % (name, path)
+    )
+    sys.exit(1)
+key = tokens[-1][1]
+if not key or any(not ("a" <= c <= "z") for c in key):
+    sys.stderr.write(
+        "metric %s: leaf key `%s` must be a single [a-z]+ token\n" % (name, key)
+    )
+    sys.exit(1)
+
+try:
+    cur = walk_path(data, tokens)
+except KeyError:
+    sys.stderr.write("metric %s: path `%s` not found in JSON output\n" % (name, path))
     sys.exit(1)
 
 if isinstance(cur, bool) or not isinstance(cur, (int, float)):
-    sys.stderr.write("metric %s: value at %s is not numeric\n" % (name, path))
+    sys.stderr.write("metric %s: value at `%s` is not numeric\n" % (name, path))
     sys.exit(1)
 if not math.isfinite(float(cur)):
-    sys.stderr.write("metric %s: value at %s is not finite\n" % (name, path))
+    sys.stderr.write("metric %s: value at `%s` is not finite\n" % (name, path))
     sys.exit(1)
 
-key = tokens[-1] if tokens else "value"
-if key.startswith("["):
-    key = "value"
-value_text = str(cur)
-print("METRIC %s %s=%s" % (name, key, value_text))
+print("METRIC %s %s=%s" % (name, key, cur))
 '
 dsl_json_metric() {
-    DSL_METRIC_NAME="$1" DSL_JSON_PATH="$2" DSL_LAST_OUT="$last_out" python3 -I -c "$DSL_JSON_METRIC_PY" || exit 1
+    DSL_METRIC_NAME="$1" DSL_JSON_PATH="$2" DSL_LAST_OUT="$last_out" DSL_LAST_ERR="$last_err" python3 -I -c "$DSL_JSON_METRIC_PY" || {
+        printf '%s\n' "$last_err" >&2
+        exit 1
+    }
 }
 # step: json assertions and metric extraction
 set +e
-last_out=$('python3' '-c' 'import json; print(json.dumps({'\''verdict'\'':'\''accepted'\'','\''ok'\'':True,'\''score'\'':42,'\''ratio'\'':1.5,'\''items'\'':[{'\''id'\'':7,'\''name'\'':'\''alpha'\''}]}))' 2>&1)
+last_out=$('python3' '-c' 'import json; print(json.dumps({'\''verdict'\'':'\''accepted'\'','\''ok'\'':True,'\''score'\'':42,'\''ratio'\'':1.5,'\''items'\'':[{'\''id'\'':7,'\''name'\'':'\''alpha'\''}],'\''code'\'':'\''42'\'','\''flag'\'':'\''true'\'','\''nothing'\'':None,'\''nums'\'':[1,2],'\''obj'\'':{'\''a'\'':1}}))' 2>"$last_err_file")
 last_rc=$?
 set -e
-[ "$last_rc" -eq 0 ] || exit 1
-# assert_json_eq $.verdict == accepted
+last_err=$(cat "$last_err_file" 2>/dev/null || true)
+[ "$last_rc" -eq 0 ] || {
+    printf 'assert_exit: expected 0 but got %s\n' "$last_rc" >&2
+    printf '%s\n' "$last_err" >&2
+    exit 1
+}
 dsl_json_assert '$.verdict' 'accepted'
-# assert_json_eq $.ok == true
 dsl_json_assert '$.ok' 'true'
-# assert_json_eq $.score == 42
 dsl_json_assert '$.score' '42'
-# assert_json_eq $.ratio == 1.5
 dsl_json_assert '$.ratio' '1.5'
-# assert_json_eq $.items[0].id == 7
 dsl_json_assert '$.items[0].id' '7'
-# assert_json_eq $.items[0].name == alpha
 dsl_json_assert '$.items[0].name' 'alpha'
-# metric json_score from_json $.score
+dsl_json_assert '$.code' '"42"'
+dsl_json_assert '$.flag' '"true"'
+dsl_json_assert '$.nothing' 'null'
+dsl_json_assert '$.nums' '[1,2]'
+dsl_json_assert '$.obj' '{"a":1}'
+dsl_json_assert '$.obj.a' '1'
 dsl_json_metric 'json_score' '$.score'
-# metric json_item_id from_json $.items[0].id
 dsl_json_metric 'json_item_id' '$.items[0].id'
+dsl_json_metric 'json_obj_a' '$.obj.a'
 exit 0
