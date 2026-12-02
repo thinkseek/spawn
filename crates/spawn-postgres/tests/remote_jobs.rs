@@ -6500,6 +6500,116 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
     );
 }
 
+/// PR#399 R6b polish: an explicit JSON `"snapshot_parents": null` is the
+/// jsonb null value rather than SQL NULL. The checkpoint function must treat
+/// it exactly like an absent `snapshot_parents` key — fall back to the
+/// single `parent_snapshot_digest` column (`[parent]`), or to `{}` when no
+/// scalar parent is present — matching the `delta_bytes` null guard and the
+/// function's documented fallback. The call must commit as `ok` (not
+/// `bad_request`) and the canonical `spawn_snapshots.parents` text[] must
+/// carry the fallback.
+#[test]
+fn gateway_checkpoint_snapshot_parents_json_null_falls_back() {
+    let (owner, schema) = store("rj_r6b_parents_null");
+    let node_a = enroll(&owner, "n_r6b_pnull", 43, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-r6b-pnull-01";
+    owner
+        .remote_job_enqueue(&mttr_job(job_id))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    // Turn 1: explicit JSON null parents together with a scalar
+    // `parent_snapshot_digest` -> canonical parents must be exactly [parent].
+    let parent_digest = format!("sha256:{}", "d1".repeat(32));
+    let snap1 = format!("sha256:{}", "a1".repeat(32));
+    let tree1 = format!("sha256:{}", "b1".repeat(32));
+    let oid1 = "1111111111111111111111111111111111111111";
+    let payload1 = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap1,
+        "tree_digest": tree1,
+        "git_oid": oid1,
+        "parent_snapshot_digest": parent_digest,
+        "snapshot_parents": null,
+        "source_event_id": "evt-r6b-pnull-1",
+        "idempotency_key": "idem-r6b-pnull-1",
+        "reason": "periodic",
+    });
+    let c1 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload1, |v| {
+            v["ok"] == true
+        })
+        .expect("explicit null parents with a scalar parent must succeed");
+    assert!(c1.committed, "answer: {}", c1.answer);
+    assert!(
+        c1.answer.get("error").is_none(),
+        "success answer must not carry an error: {}",
+        c1.answer
+    );
+    assert_eq!(c1.answer["ref_snapshot"], snap1);
+    let row1 = owner
+        .get_snapshot(&snap1)
+        .expect("get snap1")
+        .expect("snap1 canonical row");
+    assert_eq!(row1.parents, vec![parent_digest.clone()]);
+
+    // Turn 2: explicit JSON null parents and no scalar parent -> `{}`.
+    let snap2 = format!("sha256:{}", "a2".repeat(32));
+    let tree2 = format!("sha256:{}", "b2".repeat(32));
+    let oid2 = "2222222222222222222222222222222222222222";
+    let payload2 = json!({
+        "turn_seq": 2,
+        "snapshot_digest": snap2,
+        "tree_digest": tree2,
+        "git_oid": oid2,
+        "snapshot_parents": null,
+        "source_event_id": "evt-r6b-pnull-2",
+        "idempotency_key": "idem-r6b-pnull-2",
+        "reason": "turn_end",
+    });
+    let c2 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload2, |v| {
+            v["ok"] == true
+        })
+        .expect("explicit null parents without a scalar parent must succeed");
+    assert!(c2.committed, "answer: {}", c2.answer);
+    assert!(
+        c2.answer.get("error").is_none(),
+        "success answer must not carry an error: {}",
+        c2.answer
+    );
+    assert_eq!(c2.answer["ref_snapshot"], snap2);
+    let row2 = owner
+        .get_snapshot(&snap2)
+        .expect("get snap2")
+        .expect("snap2 canonical row");
+    assert!(
+        row2.parents.is_empty(),
+        "null snapshot_parents with no scalar parent must fall back to {{}}"
+    );
+
+    // Direct SQL reads of the persisted text[] confirm the fallback shape.
+    let mut client = admin(&schema);
+    let parents1: Vec<String> = client
+        .query_one(
+            "select parents from spawn_snapshots where id = $1",
+            &[&snap1],
+        )
+        .expect("parents1 row")
+        .get(0);
+    assert_eq!(parents1, vec![parent_digest]);
+    let parents2: Vec<String> = client
+        .query_one(
+            "select parents from spawn_snapshots where id = $1",
+            &[&snap2],
+        )
+        .expect("parents2 row")
+        .get(0);
+    assert!(parents2.is_empty());
+}
+
 /// PR#399 R6 P1-4: every checkpoint must carry a strictly 40-hex
 /// `git_oid`; the old `substr(snapshot_digest, 8, 40)` fallback that projected
 /// a sha256 prefix is deleted. Missing, JSON null, empty, short, non-hex
