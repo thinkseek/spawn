@@ -2937,21 +2937,65 @@ static SYSTEMD_VERSION_PROBE_CACHE: OnceLock<Mutex<BTreeMap<ProbeCacheKey, Optio
 /// and the ambient process environment never influences the result).
 /// Parses the major version from the first line's second whitespace token
 /// (`systemd 255.4-1` → `255`; `systemd 241 (241)` → `241`; the major is the
-/// digits before the first `.`). Any spawn/exit/parse failure yields `None`.
-/// Results are cached per program identity + env for the lifetime of the
-/// process.
+/// digits before the first `.`). A completed probe with a nonzero exit or
+/// unparseable output yields `None`; a transient spawn failure also yields
+/// `None` to the caller but is not cached (Codex R12 P1-3).
+/// Authoritative results are cached per program identity + env for the
+/// lifetime of the process.
 ///
-/// The uncached probe retries spawn failures with errno 26 (`ETXTBSY`) or
-/// 11 (`EAGAIN`) up to 8 attempts with a `1ms * attempt` backoff (Codex R11
-/// F6): the n252 verification host exhibits a write+immediate-exec burst race
-/// that can make the first `execve` of a freshly written stub fail with
-/// `Text file busy`. The retry happens strictly before the result is cached;
-/// nonzero exits and parse failures are never retried.
+/// The uncached probe retries transient spawn errors (`ETXTBSY`/`EAGAIN`,
+/// classified via typed `rustix` errno constants) up to 8 attempts with a
+/// `1ms * attempt` backoff (Codex R11 F6): the n252 verification host exhibits
+/// a write+immediate-exec burst race that can make the first `execve` of a
+/// freshly written stub fail with `Text file busy`. The retry happens strictly
+/// before the result is classified; nonzero exits and parse failures are never
+/// retried and are cached as authoritative `None`.
 ///
 /// A program word that cannot be stat'd as a regular file via
 /// [`ProbeCacheKey::try_for_path`] yields `None` immediately WITHOUT spawning
 /// and WITHOUT inserting a cache entry: a bare unresolved word must never be
 /// probed through the ambient `PATH` under a zero identity key.
+/// Outcome of an uncached `systemd-run --version` probe (Codex R12 P1-3).
+///
+/// A completed child process — regardless of exit status or output parse — is
+/// authoritative and may be cached (including `None` for a broken or
+/// unparseable launcher). A spawn failure that survives the bounded
+/// transient-error retry (for example `ETXTBSY` while a stub is held open for
+/// writing) is [`SystemdProbeOutcome::Transient`] and MUST NOT be inserted into
+/// the probe cache: the same program can become probeable moments later with
+/// an unchanged cache key, so caching the failure would pin a false `None` for
+/// the whole process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemdProbeOutcome {
+    Authoritative(Option<u32>),
+    Transient,
+}
+
+/// Classify a `Command::output` spawn error as a transient busy/resource
+/// condition worth retrying (Codex R12 P2 portability). Uses the typed
+/// `rustix` errno constants so the codes resolve correctly on Linux
+/// (`ETXTBSY` 26 / `EAGAIN` 11) and Darwin (`ETXTBSY` 26 / `EAGAIN` 35)
+/// instead of hardcoded numeric matches. `WouldBlock` is transient on every
+/// platform; the raw-errno arm is Unix-only.
+fn is_transient_spawn_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == rustix::io::Errno::TXTBSY.raw_os_error()
+                    || code == rustix::io::Errno::AGAIN.raw_os_error()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub(crate) fn probe_systemd_major_version(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
@@ -2963,11 +3007,19 @@ pub(crate) fn probe_systemd_major_version(
     {
         return *major;
     }
-    let major = probe_systemd_major_version_uncached(program, plan_env);
-    if let Ok(mut known) = cache.lock() {
-        known.insert(key, major);
+    match probe_systemd_major_version_uncached(program, plan_env) {
+        SystemdProbeOutcome::Authoritative(major) => {
+            if let Ok(mut known) = cache.lock() {
+                known.insert(key, major);
+            }
+            major
+        }
+        SystemdProbeOutcome::Transient => {
+            // A transient spawn failure is deliberately not cached; the next
+            // plan invocation re-probes the same identity key.
+            None
+        }
     }
-    major
 }
 
 /// Parse the systemd major version from `systemd-run --version` output.
@@ -2992,11 +3044,16 @@ fn parse_systemd_major_version(stdout: &[u8]) -> Option<u32> {
     major_str.parse::<u32>().ok()
 }
 
-/// Uncached version probe with the bounded ETXTBSY/EAGAIN spawn retry.
+/// Uncached version probe with the bounded transient-spawn retry.
+///
+/// A completed child yields [`SystemdProbeOutcome::Authoritative`] with the
+/// parsed major (or `None` for a nonzero exit / unparseable output); a spawn
+/// error that is not retryable or persists through all attempts yields
+/// [`SystemdProbeOutcome::Transient`].
 fn probe_systemd_major_version_uncached(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
-) -> Option<u32> {
+) -> SystemdProbeOutcome {
     const MAX_ATTEMPTS: u32 = 8;
     let mut attempt = 0u32;
     loop {
@@ -3009,22 +3066,21 @@ fn probe_systemd_major_version_uncached(
             Ok(output) => {
                 // A completed process (any exit status) is authoritative: do
                 // not retry nonzero exits or unparseable output.
-                if !output.status.success() {
-                    return None;
-                }
-                return parse_systemd_major_version(&output.stdout);
+                let major = if output.status.success() {
+                    parse_systemd_major_version(&output.stdout)
+                } else {
+                    None
+                };
+                return SystemdProbeOutcome::Authoritative(major);
             }
             Err(error) => {
-                let retryable = matches!(
-                    error.raw_os_error(),
-                    Some(26 /* ETXTBSY */ | 11 /* EAGAIN */)
-                );
+                let retryable = is_transient_spawn_error(&error);
                 attempt += 1;
                 if retryable && attempt < MAX_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt)));
                     continue;
                 }
-                return None;
+                return SystemdProbeOutcome::Transient;
             }
         }
     }
@@ -4895,6 +4951,69 @@ mod r11_systemd_gate_tests {
             .find(|(key, _)| key.path == stub)
             .map(|(_, value)| *value);
         assert_eq!(cached, Some(None), "unparseable probe must cache None");
+    }
+
+    #[test]
+    fn r12_p1_transient_spawn_failure_is_not_cached_and_reprobes_after_release() {
+        // Codex R12 P1-3 regression: a TRANSIENT spawn failure must not be
+        // inserted into SYSTEMD_VERSION_PROBE_CACHE. Hold a v255 stub open for
+        // writing: on Linux the kernel denies execve of a file with an active
+        // writer with ETXTBSY (deterministic, unlike the write+exec race), so
+        // all 8 bounded retries exhaust and the probe is Transient. The first
+        // gated wrap fails closed as "unprobed or unparseable" and leaves no
+        // cache key. Closing the writer leaves the file identity/mtime unchanged
+        // (the cache key is identical) but the next wrap re-probes, succeeds,
+        // and caches Authoritative(Some(255)) — with no cache clearing.
+        let scratch = r11_gate_scratch("r12-transient");
+        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 255.4-1");
+        let canonical_stub = fs::canonicalize(&stub).expect("canonical stub path");
+        let backend = r11_backend(&stub);
+        let env = BTreeMap::new();
+        let cg = r11_cg("r12-p1-transient", &[("RuntimeMaxSec", "3600s")]);
+        let mut pins = Vec::new();
+
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&stub)
+            .expect("hold the v255 stub open for writing");
+
+        let err = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect_err("RuntimeMaxSec gate must fail while the stub is un-spawnable");
+        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "unprobed or unparseable");
+
+        let cache =
+            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        {
+            let guard = cache.lock().expect("probe cache lock");
+            assert!(
+                !guard.keys().any(|key| key.path == canonical_stub),
+                "a transient spawn failure must not be cached: {:?}",
+                guard
+                    .iter()
+                    .filter(|(key, _)| key.path == canonical_stub)
+                    .collect::<Vec<_>>()
+            );
+        }
+        drop(writer);
+
+        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
+            .expect("the v255 stub must wrap RuntimeMaxSec after the writer is released");
+        let words = r11_words(&wrapped);
+        assert!(
+            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
+            "RuntimeMaxSec property must be emitted for the authoritative v255 probe: {words:?}"
+        );
+        let guard = cache.lock().expect("probe cache lock");
+        let cached = guard
+            .iter()
+            .find(|(key, _)| key.path == canonical_stub)
+            .map(|(_, value)| *value);
+        assert_eq!(
+            cached,
+            Some(Some(255)),
+            "the recovered authoritative v255 probe must be cached: {cached:?}"
+        );
+        println!("R12_P1_TRANSIENT_CACHE_OK");
     }
 
     #[test]

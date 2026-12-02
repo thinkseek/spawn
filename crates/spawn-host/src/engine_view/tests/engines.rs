@@ -902,8 +902,13 @@ fn r11_host_assert_trampoline_shape(prepared: &spawn_sandbox::PreparedLaunch) ->
         assert!(
             script.contains("if not prog:")
                 && script.contains("os._exit(127)")
-                && script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
-            "Python trampoline maps empty prog to 127 and execve the target: {script}"
+                && script.contains("allowed_keys")
+                && script.contains(
+                    "clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}"
+                )
+                && script.contains("os.execve(prog, [prog] + args, clean_env)"),
+            "Python trampoline maps empty prog to 127 and execve the target with the \
+             allowlist-filtered env (Codex R12 P1-2): {script}"
         );
     }
     assert!(

@@ -425,14 +425,20 @@ POSIX::_exit(127);
 "#;
 
 /// Python 3.7-compatible mirror of [`PERL_TRAMPOLINE_SCRIPT`] (Codex R11
-/// F1).
+/// F1; Codex R12 P1-2 hardening).
 ///
-/// Production invokes it as `python3 -I -S -c <script> <esc_prefix> <k>
+/// Production invokes it as
+/// `python3 -I -S -c <script> <esc_prefix> <k> <allowed_count> <key...>
 /// <prog> <argv...>`; under `-c`, `sys.argv[0]` is `"-c"`, so the first
-/// script argument is `sys.argv[1]`. The script synthesizes the same
-/// `3 .. 3+k-1` `/dev/null` character-device fds with inheritable flags,
-/// restores the escaped environment byte keys, and `execve`s the target with
-/// the restored environment.
+/// script argument is `sys.argv[1]`. The `<key...>` list is the EXACT set of
+/// plan environment key names (passed with zero values): the script
+/// synthesizes the same `3 .. 3+k-1` `/dev/null` character-device fds with
+/// inheritable flags, restores the escaped environment byte keys, then builds
+/// `clean_env` by retaining only restored keys whose name is in the allowlist
+/// and `execve`s the target with that filtered environment. The filter strips
+/// variables the interpreter itself injects during startup (Python 3.7's
+/// PEP 538 locale coercion adds `LC_CTYPE` even for an empty cleared
+/// environment), so the target receives exactly the plan environment.
 #[cfg(unix)]
 const PYTHON_TRAMPOLINE_SCRIPT: &str = r#"import os
 import stat
@@ -440,8 +446,15 @@ import sys
 
 esc_prefix = sys.argv[1]
 k = int(sys.argv[2])
-prog = sys.argv[3]
-args = sys.argv[4:]
+allowed_count = int(sys.argv[3])
+allowed_keys = set()
+arg_index = 4
+for _ in range(allowed_count):
+    allowed_keys.add(sys.argv[arg_index].encode("utf-8", "surrogateescape"))
+    arg_index += 1
+prog = sys.argv[arg_index]
+arg_index += 1
+args = sys.argv[arg_index:]
 
 if os.path.islink("/dev/null"):
     os._exit(126)
@@ -468,7 +481,8 @@ if prefix_b:
 
 if not prog:
     os._exit(127)
-os.execve(prog, [prog] + args, dict(os.environb))
+clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}
+os.execve(prog, [prog] + args, clean_env)
 os._exit(127)
 "#;
 
@@ -585,8 +599,9 @@ impl PreparedLaunch {
     /// For a mask-trampoline launch the command program is the resolved
     /// trusted Perl/Python interpreter and its arguments begin with
     /// `-e <script> <esc_prefix> <k> <program>` (Perl) or
-    /// `-I -S -c <script> <esc_prefix> <k> <program>` (Python); use
-    /// [`Self::target_args`] for the spliced native argv coordinates.
+    /// `-I -S -c <script> <esc_prefix> <k> <allowed_count> <key...>
+    /// <program>` (Python); use [`Self::target_args`] for the spliced native
+    /// argv coordinates.
     #[must_use]
     pub fn command(&self) -> &std::process::Command {
         &self.command
@@ -843,25 +858,32 @@ fn status_wake_poll(
     })
 }
 
-/// Read and discard all currently-available bytes from a non-blocking piped
-/// stream. `Ok(0)` is EOF: the slot is taken so future poll sets omit it.
+/// Perform one bounded non-blocking read on a piped stream and discard the
+/// bytes. `Ok(0)` is EOF: the slot is taken so future poll sets omit it.
+///
+/// A single `read` is issued per poll wakeup rather than draining to
+/// `EAGAIN`; the latter could starve the wake fd and the sibling stream when a
+/// child writes continuously, because the drain call would never return to the
+/// poll loop.
 #[cfg(unix)]
 fn drain_nonblocking_stream<R: std::io::Read>(stream: &mut Option<R>) -> io::Result<()> {
     let Some(reader) = stream.as_mut() else {
         return Ok(());
     };
     let mut buffer = [0u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                *stream = None;
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+    // Exactly one read per poll wakeup. Draining to EAGAIN here could starve
+    // the wake fd and the sibling stream under continuous child output: this
+    // loop would never return to `poll`, so the parent wake signal would not
+    // be serviced. One chunk per tick keeps every ready fd progressing.
+    match reader.read(&mut buffer) {
+        Ok(0) => {
+            *stream = None;
+            Ok(())
         }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1711,11 +1733,25 @@ impl ExecutionPlan {
                         .arg(PYTHON_TRAMPOLINE_SCRIPT);
                 }
             }
-            trampoline
-                .arg(&esc_prefix)
-                .arg(&k)
-                .arg(&trampoline_prog)
-                .args(argv);
+            trampoline.arg(&esc_prefix).arg(&k);
+            match trampoline_kind {
+                TrampolineKind::Perl => {
+                    // Perl framing: <esc_prefix> <k> <prog> <argv...>.
+                    trampoline.arg(&trampoline_prog).args(argv);
+                }
+                TrampolineKind::Python => {
+                    // Codex R12 P1-2: pass the exact plan key names (zero
+                    // values) so the script can filter the interpreter's own
+                    // injected environment (e.g. Python's LC_CTYPE coercion)
+                    // out of the execve environment. BTreeMap keys are sorted
+                    // and the script reads count then exactly that many names.
+                    trampoline.arg(env.len().to_string());
+                    for key in env.keys() {
+                        trampoline.arg(key);
+                    }
+                    trampoline.arg(&trampoline_prog).args(argv);
+                }
+            }
             trampoline.env_clear();
             trampoline.envs(trampoline_env);
             return Ok(trampoline);
@@ -2639,9 +2675,10 @@ mod r7_backend_tests {
     // ---- status with an orphaned pipe holder (F2), and indexed-pin guard (F4)
 
     /// Build a Command with the exact production trampoline argument shape
-    /// for the selected interpreter kind: Perl gets `-e <script>`; Python
-    /// gets `-I -S -c <script>`; both then receive
-    /// `<esc_prefix> <k> <prog>` and the caller appends target argv.
+    /// for the selected interpreter kind: Perl gets `-e <script>` then
+    /// `<esc_prefix> <k> <prog>`; Python gets `-I -S -c <script>` then
+    /// `<esc_prefix> <k> <allowed_count> <key...> <prog>` (Codex R12 P1-2).
+    /// The caller appends the target argv after `prog`.
     fn r11_trampoline_command(
         interpreter: &Path,
         kind: TrampolineKind,
@@ -2660,7 +2697,19 @@ mod r7_backend_tests {
                 cmd.arg("-I").arg("-S").arg("-c").arg(script);
             }
         }
-        cmd.arg(esc_prefix).arg(k.to_string()).arg(prog);
+        cmd.arg(esc_prefix).arg(k.to_string());
+        match kind {
+            TrampolineKind::Perl => {
+                cmd.arg(prog);
+            }
+            TrampolineKind::Python => {
+                cmd.arg(env.len().to_string());
+                for key in env.keys() {
+                    cmd.arg(key);
+                }
+                cmd.arg(prog);
+            }
+        }
         cmd.env_clear().envs(mask_trampoline_env(env, esc_prefix));
         cmd
     }
@@ -2734,23 +2783,32 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         // The obsolete R10 shared-fd dash script shape must not remain.
         assert!(!PERL_TRAMPOLINE_SCRIPT.contains("exec 3</dev/null"));
 
-        // Python 3.7-compatible mirror markers.
+        // Python 3.7-compatible mirror markers (Codex R12 P1-2 allowlist).
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("import os"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("import stat"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("esc_prefix = sys.argv[1]"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("k = int(sys.argv[2])"));
-        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("prog = sys.argv[3]"));
-        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("args = sys.argv[4:]"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("allowed_count = int(sys.argv[3])"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("allowed_keys = set()"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains(
+            "allowed_keys.add(sys.argv[arg_index].encode(\"utf-8\", \"surrogateescape\"))"
+        ));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("prog = sys.argv[arg_index]"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("args = sys.argv[arg_index:]"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("for fd in range(3, 3 + k):"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.open(\"/dev/null\", os.O_RDONLY)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("stat.S_ISCHR(st.st_mode)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.dup2(o, fd)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.set_inheritable(fd, True)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.environb"));
-        assert!(
-            PYTHON_TRAMPOLINE_SCRIPT.contains("os.execve(prog, [prog] + args, dict(os.environb))")
-        );
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("key.startswith(prefix_b)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains(
+            "clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}"
+        ));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.execve(prog, [prog] + args, clean_env)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os._exit(127)"));
+        // The old unfiltered `dict(os.environb)` exec must be gone.
+        assert!(!PYTHON_TRAMPOLINE_SCRIPT.contains("dict(os.environb)"));
     }
 
     #[test]
@@ -2972,22 +3030,84 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in [
-            "R11_PY_MARKER=yes",
-            "PYTHONPATH=/opt/r11-pythonpath",
-            "MALLOC_CHECK_=0",
-        ] {
-            assert!(
-                stdout.lines().any(|actual| actual == line),
-                "missing restored env line `{line}` in:\n{stdout}"
-            );
-        }
-        assert!(
-            !stdout.contains("__SPAWN_SANDBOX_ENV_ESC"),
-            "escaped key leaked to target:\n{stdout}"
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        // Codex R12 P1-2: the target environment must be EXACTLY the plan env
+        // set — restored sensitive keys with their original values and NO
+        // interpreter-injected key (Python 3.7 adds LC_CTYPE via locale
+        // coercion even under `-I -S`). Compare as an order-independent set of
+        // `KEY=VALUE` lines from `/usr/bin/env`.
+        let actual_env: BTreeSet<String> = stdout_text.lines().map(str::to_owned).collect();
+        let expected_env: BTreeSet<String> = env
+            .iter()
+            .map(|(key, value)| format!("{key}={}", value.to_string_lossy()))
+            .collect();
+        assert_eq!(
+            actual_env,
+            expected_env,
+            "Python trampoline target env must equal the plan env exactly \
+             (injected keys such as LC_CTYPE must be allowlist-filtered);\n\
+             stdout={stdout_text:?}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
         );
-        println!("R11_F1_PYTHON_ENV_OK");
+        assert!(
+            !stdout_text.contains("__SPAWN_SANDBOX_ENV_ESC"),
+            "escaped key leaked to target:\n{stdout_text}"
+        );
+        assert!(
+            !actual_env
+                .iter()
+                .any(|line| line.split('=').next() == Some("LC_CTYPE")),
+            "Python-injected LC_CTYPE must not reach the target: {actual_env:?}"
+        );
+        println!("R11_F1_PYTHON_ENV_EXACT_OK keys={}", expected_env.len());
+    }
+
+    #[test]
+    fn r12_p1_python_trampoline_empty_env_yields_exact_empty_target_env() {
+        // Codex R12 P1-2 regression: with an EMPTY plan env the Python
+        // interpreter itself injects `LC_CTYPE` (PEP 538 locale coercion on
+        // Python 3.7). The count+keys allowlist (allowed_count=0) must filter
+        // that injection so the target `/usr/bin/env` receives a truly empty
+        // environment. The old unfiltered `dict(os.environb)` exec failed this.
+        let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            })
+        else {
+            eprintln!("R12_P1_PYTHON_EMPTY_ENV_SKIP: no executable python3 candidate");
+            return;
+        };
+        let env = BTreeMap::new();
+        let prefix = mask_trampoline_esc_prefix(&env);
+        let mut cmd = r11_trampoline_command(
+            &python,
+            TrampolineKind::Python,
+            PYTHON_TRAMPOLINE_SCRIPT,
+            &prefix,
+            1,
+            Path::new("/usr/bin/env"),
+            &env,
+        );
+        let out = cmd.output().expect("empty-env Python trampoline run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "empty plan env must reach the target as an empty environment \
+             (Python-injected LC_CTYPE must be filtered): {:?}",
+            out.stdout
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!("R12_P1_PYTHON_EMPTY_ENV_EXACT_OK");
     }
 
     #[test]
@@ -3108,14 +3228,43 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         assert_eq!(target[0], "--perms");
         assert_eq!(target[5], "--perms");
         let cmd_args = arg_strings(prepared.command());
-        assert_eq!(cmd_args[0], "-e");
-        assert_eq!(cmd_args[3], "2", "trampoline k must equal mask count");
-        assert_eq!(
-            cmd_args[4], "/bin/true",
-            "absolute target program is preserved"
-        );
-        let command_tail: Vec<String> = cmd_args.iter().skip(5).cloned().collect();
-        assert_eq!(command_tail, target, "command tail must equal target_args");
+        let trampoline_name = Path::new(prepared.command().get_program())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("trampoline interpreter has a file name");
+        // Codex R12 P1-4: the raw coordinate block must accept both the Perl
+        // primary layout and the Python fallback layout (a Python-only host has
+        // no /usr/bin/perl). The kind-independent spliced `target` assertions
+        // above are the primary contract; this branch only pins framing.
+        match trampoline_name {
+            "perl" => {
+                // Perl: -e <script> <esc_prefix> <k=2> <prog> <target...>
+                assert_eq!(cmd_args[0], "-e");
+                assert_eq!(cmd_args[3], "2", "trampoline k must equal mask count");
+                assert_eq!(
+                    cmd_args[4], "/bin/true",
+                    "absolute target program is preserved"
+                );
+                let command_tail: Vec<String> = cmd_args.iter().skip(5).cloned().collect();
+                assert_eq!(command_tail, target, "command tail must equal target_args");
+            }
+            "python3" => {
+                // Python with an EMPTY plan env: -I -S -c <script> <esc>
+                // <k=2> <allowed_count=0> <prog> <target...>.
+                assert_eq!(cmd_args[0], "-I");
+                assert_eq!(cmd_args[1], "-S");
+                assert_eq!(cmd_args[2], "-c");
+                assert_eq!(cmd_args[5], "2", "trampoline k must equal mask count");
+                assert_eq!(cmd_args[6], "0", "empty plan env passes allowed_count 0");
+                assert_eq!(
+                    cmd_args[7], "/bin/true",
+                    "absolute target program is preserved"
+                );
+                let command_tail: Vec<String> = cmd_args.iter().skip(8).cloned().collect();
+                assert_eq!(command_tail, target, "command tail must equal target_args");
+            }
+            other => panic!("unexpected mask trampoline interpreter basename: {other}"),
+        }
         let status = prepared.status().expect("two-mask trampoline run");
         assert!(
             status.success(),
@@ -3126,13 +3275,15 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
 
     #[test]
     fn r11_f3_bare_bwrap_without_path_resolves_to_empty_prog_and_exits_127() {
-        // Host precondition for the deterministic negative mapping: no bwrap
-        // in the hardcoded defpath (the Codex-bundled bwrap lives only under
-        // the tiger home bin, which is not in the defpath).
+        // Codex R12 P1-4: use a guaranteed-nonexistent bare program word
+        // instead of `"bwrap"`, so the negative mapping is portable to ordinary
+        // Linux hosts that DO ship /usr/bin/bwrap (the Codex-bundled bwrap on
+        // n252 lives only under the tiger home bin, outside the defpath).
+        const MISSING_BARE: &str = "spawn-nonexistent-bare-bin-r12";
         assert!(
-            crate::bwrap::resolve_program_in_env_path(Path::new("bwrap"), &BTreeMap::new())
+            crate::bwrap::resolve_program_in_env_path(Path::new(MISSING_BARE), &BTreeMap::new())
                 .is_none(),
-            "this test requires no bwrap in /bin:/usr/bin on the verification host"
+            "the unique R12 bare word must be absent from /bin:/usr/bin on every host"
         );
         let scratch = r7_scratch("r11-f3-empty");
         let (mask, identity) = r7_mask_file(&scratch, "mask");
@@ -3146,7 +3297,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             "/bin/true",
         ]);
         let plan = ExecutionPlan {
-            program: PathBuf::from("bwrap"),
+            program: PathBuf::from(MISSING_BARE),
             argv,
             env: BTreeMap::new(), // no PATH key → defpath /bin:/usr/bin → None
             workdir: None,
@@ -3160,18 +3311,49 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             .prepare_launch()
             .expect("unresolved bare program must not fail preparation");
         assert_eq!(prepared.pinned_mask_count(), 1);
-        assert_eq!(prepared.program(), Path::new("bwrap"));
+        assert_eq!(prepared.program(), Path::new(MISSING_BARE));
         let cmd_args = arg_strings(prepared.command());
-        assert_eq!(cmd_args[0], "-e");
-        assert_eq!(cmd_args[2], "__SPAWN_SANDBOX_ENV_ESC_0_");
-        assert_eq!(cmd_args[3], "1");
-        assert_eq!(
-            cmd_args[4], "",
-            "unresolved bare program becomes the empty trampoline prog: {cmd_args:?}"
-        );
-        // Spliced target coordinates follow the prefix.
-        assert_eq!(cmd_args[5], "--perms");
-        assert_eq!(cmd_args[8], "3");
+        let trampoline_name = Path::new(prepared.command().get_program())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("trampoline interpreter has a file name");
+        // The unresolved bare word becomes the EMPTY trampoline `prog`; the
+        // script then exits 127. Coordinates are kind-specific (R12 P1-4).
+        match trampoline_name {
+            "perl" => {
+                // Perl: -e <script> <esc_prefix=args[2]> <k=1=[3]>
+                // <prog=""=[4]> <target starts [5]>.
+                assert_eq!(cmd_args[0], "-e");
+                assert_eq!(cmd_args[2], "__SPAWN_SANDBOX_ENV_ESC_0_");
+                assert_eq!(cmd_args[3], "1");
+                assert_eq!(
+                    cmd_args[4], "",
+                    "unresolved bare program becomes the empty trampoline prog: {cmd_args:?}"
+                );
+                // Spliced target coordinates follow the prefix.
+                assert_eq!(cmd_args[5], "--perms");
+                assert_eq!(cmd_args[8], "3");
+            }
+            "python3" => {
+                // Python empty env: -I -S -c <script=[3]> <esc=[4]>
+                // <k=1=[5]> <count=0=[6]> <prog=""=[7]> <target starts [8]>.
+                assert_eq!(cmd_args[0], "-I");
+                assert_eq!(cmd_args[1], "-S");
+                assert_eq!(cmd_args[2], "-c");
+                assert_eq!(cmd_args[4], "__SPAWN_SANDBOX_ENV_ESC_0_");
+                assert_eq!(cmd_args[5], "1");
+                assert_eq!(cmd_args[6], "0");
+                assert_eq!(
+                    cmd_args[7], "",
+                    "unresolved bare program becomes the empty trampoline prog: {cmd_args:?}"
+                );
+                // Spliced target: target[0]=--perms at cmd_args[8];
+                // target[3]=fd token "3" at cmd_args[11].
+                assert_eq!(cmd_args[8], "--perms");
+                assert_eq!(cmd_args[11], "3");
+            }
+            other => panic!("unexpected mask trampoline interpreter basename: {other}"),
+        }
         let output = prepared
             .output()
             .expect("empty-prog trampoline must spawn and exit 127");
@@ -3314,6 +3496,80 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         let _ = std::fs::remove_dir_all(&scratch);
         println!(
             "R11_F2_ORPHAN_WAKE_POLL_OK elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn r12_p1_continuous_stdout_writer_does_not_starve_wake_poll() {
+        // Codex R12 P1-1 regression: the wake-poll drain used to run an inner
+        // drain-to-EAGAIN loop for every ready tick. A child whose background
+        // writer emits stdout continuously could keep that inner loop reading
+        // without returning to `poll`, starving the wake fd (the main thread
+        // drops the wake write end as soon as the DIRECT shell exits) and the
+        // sibling stream; `status()` then did not return until the writer
+        // stopped. The fix issues exactly one bounded `read` per poll wakeup
+        // so every tick re-evaluates the wake fd.
+        let scratch = r7_scratch("r12-p1-drain");
+        let pidfile = scratch.join("writer.pid");
+        let pidfile_arg = pidfile.to_string_lossy().into_owned();
+        // Saturated continuous producer: `dd` reads /dev/zero in 1 MiB blocks
+        // and is backgrounded with its pid recorded. The direct shell then
+        // holds for a short interval (`sleep 0.5`) BEFORE exiting, so the
+        // drain services a fully saturated stdout stream across the moment
+        // the main thread drops the wake write end at direct-child exit; the
+        // `dd` is orphaned and keeps the pipe write end open afterwards (the
+        // R10 drain-to-EOF design would block on it forever). The fixed
+        // one-read-per-tick loop returns to `poll` after every 8 KiB chunk and
+        // observes the wake HUP within one tick of the shell exit, so
+        // `status()` returns after roughly the 0.5 s hold — comfortably under
+        // the 2 s bound. The writer is reaped below via its pidfile guard
+        // (SIGPIPE often ends it first once the drain read end closes).
+        let workload = format!(
+            "/bin/dd if=/dev/zero bs=1048576 status=none & echo $! > {pidfile_arg}; \
+             sleep 0.5; exit 0"
+        );
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/bin/sh"),
+            argv: os_words(&["-c", &workload]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        let mut prepared = plan.prepare_launch().expect("prepare r12 drain plan");
+        prepared.stdout(Stdio::piped());
+        prepared.stderr(Stdio::piped());
+
+        let started = std::time::Instant::now();
+        let status = prepared
+            .status()
+            .expect("wake-poll status must return despite continuous stdout");
+        let elapsed = started.elapsed();
+        assert!(status.success(), "direct shell must exit 0");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a continuous stdout writer starved the wake poll; status took {elapsed:?}"
+        );
+
+        // Reap the bounded writer via its recorded pid (absolute /bin/kill;
+        // KillGuard sends SIGKILL on drop). If the reader closed and the
+        // writer already died from SIGPIPE, the TERM/KILL are harmless.
+        let pid_text = std::fs::read_to_string(&pidfile).expect("pidfile written by shell");
+        let pid: i32 = pid_text.trim().parse().expect("writer pid is an integer");
+        let guard = KillGuard(pid);
+        let term = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send TERM to continuous writer");
+        let _ = term;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&scratch);
+        println!(
+            "R12_P1_CONTINUOUS_DRAIN_OK elapsed_ms={} writer_pid={pid}",
             elapsed.as_millis()
         );
     }

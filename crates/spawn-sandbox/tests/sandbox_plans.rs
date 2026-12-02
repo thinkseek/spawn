@@ -115,6 +115,31 @@ fn argv_has(argv: &[OsString], expected: &str) -> bool {
     argv.iter().any(|arg| arg == OsStr::new(expected))
 }
 
+/// Codex R12 P2: test-side portable classification of a spawn error as a
+/// transient busy/resource condition. Mirrors the production
+/// `is_transient_spawn_error` in `spawn_sandbox::bwrap`: typed `rustix` errno
+/// constants give the right codes on Linux (`ETXTBSY` 26 / `EAGAIN` 11) and
+/// Darwin (`ETXTBSY` 26 / `EAGAIN` 35); `WouldBlock` is transient everywhere
+/// and the raw-errno arm is Unix-only.
+fn r12_is_transient_spawn_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == rustix::io::Errno::TXTBSY.raw_os_error()
+                    || code == rustix::io::Errno::AGAIN.raw_os_error()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Codex R7 P2-3 / R11 F8: dynamically decide whether the given
 /// `systemd-run` binary, probed with the EXACT validated plan environment
 /// (`.env_clear().envs(env)`), is new enough (major >= 254) to accept
@@ -124,12 +149,12 @@ fn argv_has(argv: &[OsString], expected: &str) -> bool {
 /// R7 gate matrix also runs on newer hosts and inside the faithful runner, so
 /// assertions about the flag must derive the expectation from the launcher's
 /// `--version` output using the same parse rule as the production probe
-/// (`probe_systemd_major_version`). The bounded ETXTBSY(26)/EAGAIN(11)
-/// spawn retry mirrors the production uncached probe so a freshly written
-/// version stub hit by the n252 write+exec burst race does not produce a false
-/// expectation. A missing/unexecutable binary, nonzero exit, or unparseable
-/// version yields `false` (the planner also omits the flag when its probe
-/// fails).
+/// (`probe_systemd_major_version`). The bounded transient-spawn retry
+/// (`r12_is_transient_spawn_error`, typed `rustix` ETXTBSY/EAGAIN codes)
+/// mirrors the production uncached probe so a freshly written version stub
+/// hit by the n252 write+exec burst race does not produce a false expectation.
+/// A missing/unexecutable binary, nonzero exit, or unparseable version yields
+/// `false` (the planner also omits the flag when its probe fails).
 fn r7_expected_expand_flag(program: &Path, env: &BTreeMap<String, OsString>) -> bool {
     const MAX_ATTEMPTS: u32 = 8;
     let mut attempt = 0u32;
@@ -158,10 +183,7 @@ fn r7_expected_expand_flag(program: &Path, env: &BTreeMap<String, OsString>) -> 
                 return matches!(major_str.parse::<u32>(), Ok(major) if major >= 254);
             }
             Err(error) => {
-                let retryable = matches!(
-                    error.raw_os_error(),
-                    Some(26 /* ETXTBSY */ | 11 /* EAGAIN */)
-                );
+                let retryable = r12_is_transient_spawn_error(&error);
                 attempt += 1;
                 if retryable && attempt < MAX_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt)));
@@ -322,10 +344,13 @@ fn r11_v255_backend(label: &str) -> (BwrapBackend, PathBuf) {
 ///
 /// The two production layouts are:
 ///   Perl:   `<abs-perl>   -e <script> <esc_prefix> <k> <prog> <target_args...>`
-///   Python: `<abs-python> -I -S -c <script> <esc_prefix> <k> <prog> <target_args...>`
+///   Python: `<abs-python> -I -S -c <script> <esc_prefix> <k>
+///           <allowed_count> <key...> <prog> <target_args...>`
 ///
 /// The interpreter is always an absolute trusted path (never PATH-resolved by
-/// the parent), and the returned `k` is the decimal mask count.
+/// the parent), and the returned `k` is the decimal mask count. For Python the
+/// program index is derived from the count of allowlisted plan keys (Codex R12
+/// P1-2).
 #[cfg(unix)]
 fn r11_trampoline_parts(prepared: &PreparedLaunch) -> (String, String, String, String, PathBuf) {
     let command = prepared.command();
@@ -366,7 +391,20 @@ fn r11_trampoline_parts(prepared: &PreparedLaunch) -> (String, String, String, S
                 "-c",
                 "Python trampoline `-c`: {args:?}"
             );
-            (3usize, 4usize, 5usize, 6usize)
+            // New R12 framing: args[3]=script, [4]=esc_prefix, [5]=k,
+            // [6]=allowed_count, [7..7+count]=key names, then prog.
+            let allowed_count: usize = args[6]
+                .to_string_lossy()
+                .parse()
+                .expect("Python trampoline allowed_count is a decimal usize");
+            for key_index in 0..allowed_count {
+                let key_arg = &args[7 + key_index];
+                assert!(
+                    !key_arg.to_string_lossy().is_empty(),
+                    "Python trampoline allowlist key names are non-empty: {args:?}"
+                );
+            }
+            (3usize, 4usize, 5usize, 7 + allowed_count)
         }
         other => panic!("unexpected mask trampoline interpreter basename: {other}"),
     };
@@ -448,8 +486,18 @@ fn r11_assert_trampoline_script(name: &str, script: &str) {
                 "Python trampoline exits 127 for an empty target program: {script}"
             );
             assert!(
-                script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
-                "Python trampoline execs the resolved target with restored env: {script}"
+                script.contains("allowed_count")
+                    && script.contains("allowed_keys")
+                    && script
+                        .contains("sys.argv[arg_index].encode(\"utf-8\", \"surrogateescape\")"),
+                "Python trampoline parses the count+key allowlist framing: {script}"
+            );
+            assert!(
+                script.contains(
+                    "clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}"
+                )
+                    && script.contains("os.execve(prog, [prog] + args, clean_env)"),
+                "Python trampoline execs the resolved target with the allowlist-filtered env: {script}"
             );
         }
         _ => panic!("trampoline kind was matched by r11_trampoline_parts"),
@@ -2396,11 +2444,15 @@ fn r3_p1_2_shield_covering_validators_reject_var_and_root() {
 
 #[test]
 fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
-    let root = r2_scratch("r3-socket-audit");
-    // Codex R11 F5: the socket stays INSIDE the audited mounted tree (the
-    // recursive walk must discover it) but lives in the compact sun_path-safe
-    // `sp-s-<pid>-<ord>` directory instead of a deep label path.
-    let sock_dir = r2_socket_scratch(Some(&root));
+    // Codex R12 P2: use the compact `r2_socket_scratch` root directly (rather
+    // than nesting a `r2_scratch("r3-socket-audit")` tree under another
+    // `sp-s-...` socket dir) so the `s/pg.sock` path stays within the
+    // `sockaddr_un.sun_path` budget on hosts with a long canonical TMPDIR
+    // (Darwin's `/private/var/folders/...`), not just Linux. The socket remains
+    // inside the audited mounted tree `root`.
+    let root = r2_socket_scratch(None);
+    let sock_dir = root.join("s");
+    std::fs::create_dir_all(&sock_dir).expect("create compact socket parent");
     let socket_path = sock_dir.join("pg.sock");
     let listener = r2_bind_short_socket(&socket_path);
 
@@ -5653,11 +5705,16 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         plan.program.display()
     );
     // Codex R11 F7: canonical identity (the pinned absolute word is a real
-    // regular file on n252 and canonicalizes to itself).
+    // regular file on n252 and canonicalizes to itself). Codex R12 P2: compare
+    // canonical paths rather than the literal spelling so a host where the
+    // pinned path is a symlink or the planner canonicalizes the outer program
+    // still matches.
+    let pinned_systemd_run = Path::new("/usr/bin/systemd-run");
+    let expected_systemd_run = std::fs::canonicalize(pinned_systemd_run)
+        .unwrap_or_else(|_| pinned_systemd_run.to_path_buf());
     assert_eq!(
-        plan.program,
-        Path::new("/usr/bin/systemd-run"),
-        "the pinned absolute systemd-run is its own canonical form"
+        plan.program, expected_systemd_run,
+        "the pinned systemd-run must resolve to its canonical form"
     );
     let cg = plan
         .cgroup
@@ -5676,17 +5733,20 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         plan.argv
     );
     // Codex R7 P2-3 / R11 F8: the `--expand-environment=no` flag is emitted
-    // iff the pinned `/usr/bin/systemd-run`, probed with the EXACT validated
-    // plan env (same cleared-env + envs map as production), reports major
-    // >= 254. Derive the expectation from that probe instead of hardcoding the
-    // n252 host's systemd 241 answer (the gate matrix also runs on newer
-    // systemd and inside the faithful runner).
-    let expected_expand = r7_expected_expand_flag(Path::new("/usr/bin/systemd-run"), &plan.env);
+    // iff the outer systemd-run program, probed with the EXACT validated plan
+    // env (same cleared-env + envs map as production), reports major >= 254.
+    // Codex R12 P2: probe the resolved `plan.program` (canonical outer word)
+    // rather than the hardcoded literal, matching the production probe target.
+    // Derive the expectation from that probe instead of hardcoding the n252
+    // host's systemd 241 answer (the gate matrix also runs on newer systemd
+    // and inside the faithful runner).
+    let expected_expand = r7_expected_expand_flag(&plan.program, &plan.env);
     assert_eq!(
         argv_has(&plan.argv, "--expand-environment=no"),
         expected_expand,
-        "expand-flag presence must match the /usr/bin/systemd-run version \
-         (expected={expected_expand}): {:?}",
+        "expand-flag presence must match the resolved systemd-run version \
+         (program={}, expected={expected_expand}): {:?}",
+        plan.program.display(),
         plan.argv
     );
     assert_eq!(
@@ -5760,7 +5820,9 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
     // Codex R11 F1 argument layouts:
     //   Perl:   <perl>   -e <script> <esc_prefix> <k> <prog> <target_args...>
-    //   Python: <python> -I -S -c <script> <esc_prefix> <k> <prog> <target_args...>
+    //   Python: <python> -I -S -c <script> <esc_prefix> <k>
+    //           <allowed_count> <key...> <prog> <target_args...>
+    // Codex R12 P1-2: the Python program index is count-derived.
     let (script_idx, esc_idx, k_idx, prog_idx) = match trampoline_name {
         "perl" => {
             assert_eq!(
@@ -5774,7 +5836,11 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
             assert_eq!(command_args[0].to_string_lossy(), "-I");
             assert_eq!(command_args[1].to_string_lossy(), "-S");
             assert_eq!(command_args[2].to_string_lossy(), "-c");
-            (3usize, 4usize, 5usize, 6usize)
+            let allowed_count: usize = command_args[6]
+                .to_string_lossy()
+                .parse()
+                .expect("Python trampoline allowed_count is a decimal usize");
+            (3usize, 4usize, 5usize, 7 + allowed_count)
         }
         other => panic!("unexpected mask trampoline interpreter basename: {other}"),
     };
@@ -5856,8 +5922,12 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
                 "Python trampoline must synthesize fds 3..3+k-1: {script}"
             );
             assert!(
-                script.contains("os.execve(prog, [prog] + args, dict(os.environb))"),
-                "Python trampoline execs the resolved target: {script}"
+                script.contains("allowed_keys")
+                    && script.contains(
+                        "clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}"
+                    )
+                    && script.contains("os.execve(prog, [prog] + args, clean_env)"),
+                "Python trampoline execs the resolved target with the allowlist-filtered env: {script}"
             );
         }
         _ => unreachable!("trampoline kind was matched above"),
