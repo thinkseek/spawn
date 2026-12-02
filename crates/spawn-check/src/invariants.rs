@@ -1,0 +1,274 @@
+//! Spawn architectural invariant checks.
+//!
+//! - [`audit_core_purity`]: verifies `spawn-core` non-test code performs no
+//!   filesystem, process, network, environment, or wall-clock access.
+//! - [`audit_commit_map_usage`]: flags direct raw commit comparisons when
+//!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
+
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Attribute, BinOp, Expr, ExprBinary, ExprCall, ExprPath, ItemFn, ItemMod, Path};
+
+use crate::{CheckKind, Diagnostic, Severity};
+
+/// Audit a `spawn-core` source file to ensure production code avoids host IO
+/// (filesystem, child processes, standard-library networking, env vars, `SystemTime::now`,
+/// `Instant::now`).
+pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
+    let parsed = match syn::parse_file(source) {
+        Ok(file) => file,
+        Err(err) => {
+            let start = err.span().start();
+            return vec![Diagnostic::new(
+                path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ParseError,
+                format!("failed to parse Rust file: {err}"),
+            )];
+        }
+    };
+
+    let mut visitor = PurityVisitor {
+        path,
+        diagnostics: Vec::new(),
+    };
+    visitor.visit_file(&parsed);
+    visitor.diagnostics
+}
+
+struct PurityVisitor<'a> {
+    path: &'a str,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'ast> Visit<'ast> for PurityVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_use_tree(&mut self, node: &'ast syn::UseTree) {
+        if let Some(forbidden) = forbidden_use_prefix(node) {
+            let start = node.span().start();
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!("disallowed host IO/clock import `{forbidden}` in pure core module"),
+            ));
+        }
+        visit::visit_use_tree(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+        if let Some(forbidden) = forbidden_path(&node.path) {
+            let start = node.path.span().start();
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!("disallowed host IO/clock path `{forbidden}` in pure core module"),
+            ));
+        }
+        visit::visit_expr_path(self, node);
+    }
+}
+
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("cfg")
+            && let syn::Meta::List(list) = &attr.meta
+        {
+            return list.tokens.to_string().trim() == "test";
+        }
+        false
+    })
+}
+
+fn forbidden_std_sub(ident: &str) -> Option<String> {
+    matches!(ident, "fs" | "process" | "net" | "env").then(|| format!("std::{ident}"))
+}
+
+fn forbidden_use_prefix(tree: &syn::UseTree) -> Option<String> {
+    let syn::UseTree::Path(first) = tree else {
+        return None;
+    };
+    if first.ident != "std" {
+        return None;
+    }
+    let syn::UseTree::Path(second) = first.tree.as_ref() else {
+        return None;
+    };
+    forbidden_std_sub(&second.ident.to_string())
+}
+
+fn forbidden_path(path: &Path) -> Option<String> {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    if segs.len() >= 2
+        && segs[0] == "std"
+        && let Some(found) = forbidden_std_sub(&segs[1])
+    {
+        return Some(found);
+    }
+    if segs.ends_with(&["SystemTime".to_string(), "now".to_string()]) {
+        return Some("SystemTime::now".to_string());
+    }
+    if segs.ends_with(&["Instant".to_string(), "now".to_string()]) {
+        return Some("Instant::now".to_string());
+    }
+    None
+}
+
+/// Flag functions that compare commit-like identifiers directly (`==` / `!=`)
+/// without invoking any commit-map resolution helper in the same function.
+pub fn audit_commit_map_usage(path: &str, source: &str) -> Vec<Diagnostic> {
+    let parsed = match syn::parse_file(source) {
+        Ok(file) => file,
+        Err(err) => {
+            let start = err.span().start();
+            return vec![Diagnostic::new(
+                path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ParseError,
+                format!("failed to parse Rust file: {err}"),
+            )];
+        }
+    };
+
+    let mut visitor = CommitMapFileVisitor {
+        path,
+        diagnostics: Vec::new(),
+    };
+    visitor.visit_file(&parsed);
+    visitor.diagnostics
+}
+
+struct CommitMapFileVisitor<'a> {
+    path: &'a str,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'ast> Visit<'ast> for CommitMapFileVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        let mut inspector = CommitMapFnInspector {
+            uses_commit_map: false,
+            raw_compares: Vec::new(),
+        };
+        inspector.visit_block(&node.block);
+        if !inspector.uses_commit_map {
+            for (line, col, expr_desc) in inspector.raw_compares {
+                self.diagnostics.push(Diagnostic::new(
+                    self.path,
+                    line,
+                    col,
+                    Severity::Warning,
+                    CheckKind::UnmappedCommitCompare,
+                    format!(
+                        "function `{}` compares commit identifiers ({expr_desc}) without commit_map resolution",
+                        node.sig.ident
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+struct CommitMapFnInspector {
+    uses_commit_map: bool,
+    raw_compares: Vec<(usize, usize, String)>,
+}
+
+impl<'ast> Visit<'ast> for CommitMapFnInspector {
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(p) = node.func.as_ref()
+            && p.path.segments.iter().any(|seg| {
+                let s = seg.ident.to_string();
+                s.contains("commit_map") || s.contains("map_commit") || s.contains("resolve_commit")
+            })
+        {
+            self.uses_commit_map = true;
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let name = node.method.to_string();
+        if name.contains("commit_map")
+            || name.contains("map_commit")
+            || name.contains("resolve_commit")
+            || name == "canonical"
+        {
+            self.uses_commit_map = true;
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {
+        if matches!(node.op, BinOp::Eq(_) | BinOp::Ne(_)) {
+            let lhs_commit = looks_like_commit_expr(&node.left);
+            let rhs_commit = looks_like_commit_expr(&node.right);
+            if lhs_commit && rhs_commit {
+                let start = node.op.span().start();
+                self.raw_compares.push((
+                    start.line,
+                    start.column + 1,
+                    format!(
+                        "{} == {}",
+                        expr_ident_hint(&node.left),
+                        expr_ident_hint(&node.right)
+                    ),
+                ));
+            }
+        }
+        visit::visit_expr_binary(self, node);
+    }
+}
+
+fn looks_like_commit_expr(expr: &Expr) -> bool {
+    let hint = expr_ident_hint(expr).to_lowercase();
+    hint.contains("commit") || hint.contains("_sha") || hint == "sha" || hint.contains("head_id")
+}
+
+fn expr_ident_hint(expr: &Expr) -> String {
+    match expr {
+        Expr::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default(),
+        Expr::Field(f) => match &f.member {
+            syn::Member::Named(id) => id.to_string(),
+            syn::Member::Unnamed(idx) => idx.index.to_string(),
+        },
+        Expr::Reference(r) => expr_ident_hint(&r.expr),
+        _ => String::new(),
+    }
+}

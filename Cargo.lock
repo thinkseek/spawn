@@ -891,6 +891,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawn-check"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn",
+ "thiserror",
+]
+
+[[package]]
 name = "spawn-cli"
 version = "0.1.0"
 dependencies = [

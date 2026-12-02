@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 6] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 7] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
     "spawn-kdf",
     "spawn-codegraph",
     "spawn-jev",
+    "spawn-check",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -570,6 +571,7 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
         "spawn-hc",
         "ghostty-vt",
         "spawn-node-proto",
+        "spawn-check",
     ] {
         let found = collect_prod_std_net_files(&root, pure);
         assert!(
@@ -632,7 +634,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 11] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 12] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -687,6 +689,11 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 11] = [
         name: "spawn-cli",
         entry_files: &["main.rs"],
         require_missing_docs: false,
+    },
+    SafeCratePolicy {
+        name: "spawn-check",
+        entry_files: &["lib.rs", "main.rs"],
+        require_missing_docs: true,
     },
 ];
 
