@@ -93,14 +93,7 @@ pub(super) fn derive(spec: &Spec, mission: &Value, facts: &Facts) -> Value {
         .filter(|task| task_in_flight(task, gated))
         .max_by_key(|task| task_key(task));
     let newest_task = tasks.iter().copied().max_by_key(|task| task_key(task));
-    let blocker = blocked_of(
-        state,
-        mission_id,
-        gated,
-        newest_in_flight,
-        newest_task,
-        facts,
-    );
+    let blocker = blocked_of(state, mission, gated, newest_in_flight, newest_task, facts);
     let mut gaps = match owner_landing {
         Some(landing) => vec![owner_landing_gap(landing)],
         None => landing_gaps(spec, &present, &landed, &unverified, &checks),
