@@ -280,6 +280,163 @@ fn ipc_framing_enforces_reject_fixture_and_end_to_end_pg_routes() {
     drop(store);
 }
 
+/// PR #313 round 3, over IPC: as over TCP (serve.rs
+/// `a_timed_poll_takes_the_kept_backups_and_a_no_cache_read_the_stores_over_tcp`),
+/// a timed poll (`max-age=1`) takes the kept newest backups, and a read
+/// that says `no-cache`, on its own line or after `max-age=1`, reads the
+/// store and keeps what it read. Each read has a query of its own
+/// (`ipc-<n>`, never the TCP test's), so no whole answer is shared.
+#[test]
+fn a_timed_poll_takes_the_kept_backups_and_a_no_cache_read_the_stores_over_ipc() {
+    let base_url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let dir = Scratch::new("kept-inputs");
+    let sock_path = dir.0.join("core.sock");
+    let schema = spawn_postgres::testing::TestSchema::new("serve_ipc_kept");
+    let store = PostgresStore::connect_in_schema_with_options(
+        &base_url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+    let urls = RoleUrls::from_owner(&owner_in_schema).unwrap();
+    let server = spawn_ipc_server(sock_path.clone(), urls, dir.0.join("cas"), None).unwrap();
+    let read = |probe: u32, cache_control: &str| {
+        let (status, _, body) = exchange_raw(
+            &sock_path,
+            format!(
+                "GET /api/fleet?probe=ipc-{probe} HTTP/1.1\r\nHost: localhost\r\n\
+                 {cache_control}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        assert_eq!(status, 200, "{body}");
+        body["health"]["backups"]["dump"]["key"].clone()
+    };
+    let timed = "Cache-Control: max-age=1\r\n";
+    assert_eq!(read(1, timed), json!(null), "no copy yet, and that is kept");
+    store
+        .backup_record(&json!({"type": "backup.dumped",
+                               "keys": ["postgres/hourly/ipc.dump.gpg"], "bytes": 7}))
+        .expect("a database copy");
+    assert_eq!(
+        read(2, timed),
+        json!(null),
+        "a timed poll takes the kept input"
+    );
+    assert_eq!(
+        read(3, "Cache-Control: max-age=1\r\nCache-Control: no-cache\r\n"),
+        json!("postgres/hourly/ipc.dump.gpg"),
+        "no-cache on a second line makes the read fresh"
+    );
+    assert_eq!(
+        read(4, timed),
+        json!("postgres/hourly/ipc.dump.gpg"),
+        "and the timed polls after it take what it read"
+    );
+    store
+        .backup_record(&json!({"type": "backup.dumped",
+                               "keys": ["postgres/hourly/ipc-later.dump.gpg"], "bytes": 8}))
+        .expect("a later copy");
+    assert_eq!(
+        read(5, "Cache-Control: no-cache\r\n"),
+        json!("postgres/hourly/ipc-later.dump.gpg"),
+        "the live stream's read is never the kept one"
+    );
+    drop(server);
+    drop(store);
+}
+
+/// PR #313 ADR-003 Fix 1, over IPC: the same same-query burst as the TCP
+/// test (`concurrent_same_query_tcp_reads_coalesce_to_one_answer`), through
+/// the Unix socket the node-side IPC server serves. Eight concurrent
+/// identical timed reads coalesce onto one `ANSWERS` lead; every connection
+/// gets the same 200 body and the slot has exactly one lead. The reader
+/// lease is acquired inside that leader's computation with
+/// `acquire_upfront: false` (routes.rs), so the seven waiting requests hold
+/// no reader-pool slot while parked on the flight — the pool-exhaustion
+/// the review found in the old upfront-lease wrapping cannot recur.
+#[test]
+fn concurrent_same_query_ipc_reads_coalesce_to_one_answer() {
+    const N: usize = 8;
+    static PROBE: AtomicU64 = AtomicU64::new(0);
+    let base_url = std::env::var("SPAWN_TEST_DATABASE_URL")
+        .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip");
+    let dir = Scratch::new("coalesce-ipc");
+    let sock_path = dir.0.join("core.sock");
+    let schema = spawn_postgres::testing::TestSchema::new("serve_ipc_coalesce");
+    let store = PostgresStore::connect_in_schema_with_options(
+        &base_url,
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+    let urls = RoleUrls::from_owner(&owner_in_schema).unwrap();
+    let server = spawn_ipc_server(sock_path.clone(), urls, dir.0.join("cas"), None).unwrap();
+
+    let probe = format!(
+        "coalesce-ipc-{}-{}",
+        std::process::id(),
+        PROBE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let query = format!("probe={probe}");
+    let key = crate::serve::answers::key("/api/fleet", &query);
+    let raw = format!(
+        "GET /api/fleet?{query} HTTP/1.1\r\nHost: localhost\r\n\
+         Cache-Control: max-age=1\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(N));
+    let mut handles = Vec::new();
+    for _ in 0..N {
+        let sock_path = sock_path.clone();
+        let raw = raw.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            exchange_raw(&sock_path, &raw)
+        }));
+    }
+    let replies: Vec<(u16, Vec<u8>)> = handles
+        .into_iter()
+        .map(|handle| {
+            let (status, _head, body) = handle.join().expect("an IPC reader thread");
+            (status, body)
+        })
+        .collect();
+    let bodies: Vec<Value> = replies
+        .iter()
+        .map(|(status, body)| {
+            assert_eq!(*status, 200, "coalesced IPC read status");
+            serde_json::from_slice(body).expect("a JSON fleet answer")
+        })
+        .collect();
+    assert!(
+        bodies[0].get("health").is_some(),
+        "a fleet answer: {}",
+        bodies[0]
+    );
+    for body in &bodies[1..] {
+        assert_eq!(
+            body, &bodies[0],
+            "coalesced same-query IPC reads get one answer"
+        );
+    }
+    assert_eq!(
+        crate::serve::answers::ANSWERS.lead_count(&key),
+        1,
+        "eight same-query IPC reads lead exactly one whole-response computation"
+    );
+
+    drop(server);
+    drop(store);
+}
+
 fn verify_reject_fixture(sock_path: &std::path::Path) {
     let rejects: Value =
         serde_json::from_slice(&std::fs::read(ipc_fixture_dir().join("reject.json")).unwrap())

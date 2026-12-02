@@ -22,7 +22,10 @@
 //!   older than its poll). Any other request (a script, `curl`, a test
 //!   that reads what it just wrote) is computed fresh, and what it read is
 //!   then shared. So N open pages cost one computation a second per board,
-//!   and nobody reads an answer from before their own write.
+//!   and nobody reads an answer from before their own write. A shared
+//!   read of `/api/fleet` or `/api/attention` may also take their slow
+//!   inputs (disk records, backups, labels) kept a few seconds longer; any
+//!   other reads them now (`input_cache.rs`).
 //! - First lines. The boards' lists show a task's title and first lines;
 //!   [`trim_texts`] cuts a long text to its first lines and says how long
 //!   it was (`<field>_bytes`), and the whole text is a GET of its own,
@@ -35,7 +38,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -285,8 +288,79 @@ struct Kept {
     answer: Arc<Answer>,
 }
 
-/// One key's place: the answer kept, locked while one is being computed.
-type Slot = Arc<Mutex<Option<Kept>>>;
+/// What one whole-response computation in flight gives its waiters. A
+/// computation never returns an `Err` itself (its failures are encoded as
+/// [`Answer::status`]); the only error carried here is a panic, which
+/// wakes waiters so they re-decide and compute again.
+struct AnswerFlight {
+    outcome: Mutex<Option<Result<Arc<Answer>, String>>>,
+    ended: Condvar,
+}
+
+impl AnswerFlight {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outcome: Mutex::new(None),
+            ended: Condvar::new(),
+        })
+    }
+
+    fn wait(&self) -> Result<Arc<Answer>, String> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(given) = outcome.as_ref() {
+                return given.clone();
+            }
+            outcome = self
+                .ended
+                .wait(outcome)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn end(&self, given: Result<Arc<Answer>, String>) {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(given);
+        self.ended.notify_all();
+    }
+}
+
+/// One key's mutable state. The per-key mutex guards only these short
+/// decisions and the ordered publication; the potentially slow
+/// `compute()` runs with no lock held.
+#[derive(Default)]
+struct SlotState {
+    /// The newest published answer.
+    kept: Option<Kept>,
+    /// Monotonic generation of the newest publication: a computation that
+    /// began earlier but ends later never overwrites a newer answer.
+    published: u64,
+    /// The next generation to assign (monotonic per key).
+    next: u64,
+    /// How many lead decisions this slot has taken (shared leaders and
+    /// no-cache reads alike); tests pin same-query coalescing to one lead.
+    leads: u64,
+    /// The shared computation currently in flight (only `accepted > 0`
+    /// leaders create one; a `no-cache` read computes alone).
+    flight: Option<Arc<AnswerFlight>>,
+}
+
+/// One key's state, shared by every request for that key.
+type Slot = Arc<Mutex<SlotState>>;
+
+/// The decision a request makes under its key's lock. A young kept answer
+/// returns directly inside the lock; only waiting and leading reach the
+/// match below.
+enum SlotDecision {
+    /// Join the computation in flight.
+    Wait(Arc<AnswerFlight>),
+    /// Lead generation `generation`, publishing through `flight` when this
+    /// is a shared (accepted > 0) read.
+    Lead {
+        generation: u64,
+        at: Instant,
+        flight: Option<Arc<AnswerFlight>>,
+    },
+}
 
 /// The shared answers, by [`key`].
 #[derive(Default)]
@@ -297,11 +371,70 @@ pub(super) struct Answers {
 /// This server's shared answers.
 pub(super) static ANSWERS: LazyLock<Answers> = LazyLock::new(Answers::default);
 
+/// A leader's publication guard: on normal completion it publishes in
+/// generation order and hands the answer to its flight's waiters; on panic
+/// its [`Drop`] releases the flight and fails the waiters so they retry.
+struct AnswerLanding {
+    slot: Slot,
+    generation: u64,
+    at: Instant,
+    flight: Option<Arc<AnswerFlight>>,
+    landed: bool,
+}
+
+impl AnswerLanding {
+    fn publish(mut self, answer: Arc<Answer>) -> Arc<Answer> {
+        self.landed = true;
+        self.finish(Some(Arc::clone(&answer)));
+        answer
+    }
+
+    fn finish(&self, given: Option<Arc<Answer>>) {
+        {
+            let mut state = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(answer) = &given
+                && self.generation > state.published
+            {
+                state.published = self.generation;
+                state.kept = Some(Kept {
+                    at: self.at,
+                    answer: Arc::clone(answer),
+                });
+            }
+            if let Some(flight) = &self.flight
+                && state
+                    .flight
+                    .as_ref()
+                    .is_some_and(|mine| Arc::ptr_eq(mine, flight))
+            {
+                state.flight = None;
+            }
+        }
+        if let Some(flight) = &self.flight {
+            flight.end(match given {
+                Some(answer) => Ok(answer),
+                None => Err("the whole-response computation panicked".to_string()),
+            });
+        }
+    }
+}
+
+impl Drop for AnswerLanding {
+    fn drop(&mut self) {
+        if !self.landed {
+            self.finish(None);
+        }
+    }
+}
+
 impl Answers {
     /// The answer for `key`: one kept from at most `accepted` ago, or the
     /// one another request is computing (waited for), or `compute`'s.
-    /// With `accepted` zero, `compute`'s, computed now; it is kept for the
-    /// requests that accept one, unless a later one is kept already.
+    /// With `accepted` zero (`no-cache`), `compute` always runs; its result
+    /// is published only in monotonic generation order, so an older
+    /// computation that finishes late can never republish stale bytes over
+    /// a newer `no-cache` answer. Every `compute` runs outside the key
+    /// mutex, and concurrent shared misses coalesce onto one flight.
     pub(super) fn get(
         &self,
         key: &str,
@@ -309,44 +442,90 @@ impl Answers {
         compute: impl FnOnce() -> Answer,
     ) -> Arc<Answer> {
         let slot = self.slot(key);
-        if accepted.is_zero() {
-            let at = Instant::now();
-            let answer = Arc::new(compute());
-            // A computation in flight keeps its own, as fresh as this one.
-            if let Ok(mut kept) = slot.try_lock()
-                && kept.as_ref().is_none_or(|kept| kept.at < at)
-            {
-                *kept = Some(Kept {
+        let mut compute = Some(compute);
+        loop {
+            let decision = {
+                let mut state = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if accepted.is_zero() {
+                    // A no-cache read never takes or joins: it computes its
+                    // own fresh generation and publishes in order.
+                    state.next += 1;
+                    state.leads += 1;
+                    SlotDecision::Lead {
+                        generation: state.next,
+                        at: Instant::now(),
+                        flight: None,
+                    }
+                } else {
+                    if let Some(kept) = &state.kept
+                        && kept.at.elapsed() <= accepted
+                    {
+                        return Arc::clone(&kept.answer);
+                    }
+                    if let Some(flight) = &state.flight {
+                        SlotDecision::Wait(Arc::clone(flight))
+                    } else {
+                        state.next += 1;
+                        state.leads += 1;
+                        let generation = state.next;
+                        let flight = AnswerFlight::new();
+                        state.flight = Some(Arc::clone(&flight));
+                        SlotDecision::Lead {
+                            generation,
+                            at: Instant::now(),
+                            flight: Some(flight),
+                        }
+                    }
+                }
+            };
+            match decision {
+                SlotDecision::Wait(flight) => {
+                    // An Ok answer is the coalesced result. If the leader
+                    // panicked (`Err`), re-decide with this request's own
+                    // computation (still unused): falling through the loop
+                    // tail re-enters the decision.
+                    if let Ok(answer) = flight.wait() {
+                        return answer;
+                    }
+                }
+                SlotDecision::Lead {
+                    generation,
                     at,
-                    answer: Arc::clone(&answer),
-                });
+                    flight,
+                } => {
+                    let compute = compute
+                        .take()
+                        .expect("each get leads at most once with its compute");
+                    let landing = AnswerLanding {
+                        slot: Arc::clone(&slot),
+                        generation,
+                        at,
+                        flight,
+                        landed: false,
+                    };
+                    let answer = Arc::new(compute());
+                    return landing.publish(answer);
+                }
             }
-            return answer;
         }
-        let mut kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(kept) = kept.as_ref()
-            && kept.at.elapsed() <= accepted
-        {
-            return Arc::clone(&kept.answer);
-        }
-        let at = Instant::now();
-        let answer = Arc::new(compute());
-        *kept = Some(Kept {
-            at,
-            answer: Arc::clone(&answer),
-        });
-        answer
     }
 
     /// `key`'s slot, made when it has none. Past [`SWEEP_PAST`] keys, the
-    /// ones whose answer expired (and that no request is computing) go.
+    /// ones whose answer expired (and that have no computation in flight)
+    /// go.
     fn slot(&self, key: &str) -> Slot {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if slots.len() > SWEEP_PAST && !slots.contains_key(key) {
             slots.retain(|_, slot| match slot.try_lock() {
-                Ok(kept) => kept
-                    .as_ref()
-                    .is_some_and(|kept| kept.at.elapsed() <= SHARE_FOR),
+                Ok(state) => {
+                    let young = state
+                        .kept
+                        .as_ref()
+                        .is_some_and(|kept| kept.at.elapsed() <= SHARE_FOR);
+                    young || state.flight.is_some()
+                }
+                // A lock is held only across a short decision/publication;
+                // never remove a slot a request is actively touching.
                 Err(_) => true,
             });
         }
@@ -360,6 +539,17 @@ impl Answers {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// How many lead decisions `key`'s slot has taken (for transport
+    /// coalescing tests): a burst of same-query shared reads must lead
+    /// exactly once and let every other request wait on / take that answer.
+    #[cfg(test)]
+    pub(super) fn lead_count(&self, key: &str) -> u64 {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.get(key).map_or(0, |slot| {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).leads
+        })
     }
 }
 
@@ -1065,6 +1255,166 @@ mod tests {
         std::thread::sleep(SHARE_FOR + Duration::from_millis(50));
         answers.get("new", SHARE_FOR, || computed(&count, "y"));
         assert_eq!(answers.len(), 1, "only the new key is left");
+    }
+
+    /// The ADR-003 Fix 1 regression (PR #313 review): a shared read A is
+    /// paused inside its (lock-free) computation; a `no-cache` read B
+    /// computes and publishes generation 2; a shared read then takes B;
+    /// when A finally lands its older generation must not republish stale
+    /// A over B. The old code held the key mutex across A's compute and
+    /// the no-cache publish's `try_lock` silently failed, so A won.
+    #[test]
+    fn a_late_older_generation_never_republishes_a_newer_answer() {
+        use std::sync::{Arc, mpsc};
+
+        let answers = Arc::new(Answers::default());
+        let key = "gen-order";
+        let (a_started_tx, a_started_rx) = mpsc::channel::<()>();
+        let (resume_a_tx, resume_a_rx) = mpsc::channel::<()>();
+        let leader = std::thread::spawn({
+            let answers = Arc::clone(&answers);
+            move || {
+                answers.get(key, SHARE_FOR, || {
+                    a_started_tx.send(()).expect("A signals it is computing");
+                    resume_a_rx.recv().expect("the test resumes A");
+                    Answer {
+                        status: 200,
+                        body: "A".to_string(),
+                        etag: None,
+                    }
+                })
+            }
+        });
+        a_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the paused shared computation started");
+
+        // The no-cache request computes fresh B and publishes it.
+        let b = answers.get(key, Duration::ZERO, || Answer {
+            status: 200,
+            body: "B".to_string(),
+            etag: None,
+        });
+        assert_eq!(b.body, "B");
+        // A shared request arriving after B's publication takes B, never
+        // joins A's still-open flight (the young kept answer wins first).
+        let shared_b = answers.get(key, SHARE_FOR, || {
+            panic!("B is kept and young; no recomputation")
+        });
+        assert_eq!(shared_b.body, "B");
+
+        resume_a_tx.send(()).expect("resume the late A computation");
+        let a = leader.join().expect("the A leader thread");
+        assert_eq!(
+            a.body, "A",
+            "the leader itself still receives its own answer"
+        );
+
+        // A's late publication is rejected by monotonic generation order.
+        let after = answers.get(key, SHARE_FOR, || {
+            panic!("B remains the published answer after A lands")
+        });
+        assert_eq!(after.body, "B");
+    }
+
+    /// A leader that panics releases its flight and wakes its waiters; a
+    /// waiting request retries with its own computation and the recovered
+    /// answer is published and shared.
+    #[test]
+    fn a_panicking_leader_wakes_waiters_which_recompute() {
+        use std::sync::{Arc, mpsc};
+
+        let answers = Arc::new(Answers::default());
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let leader = std::thread::spawn({
+            let answers = Arc::clone(&answers);
+            move || {
+                answers.get("panic-key", SHARE_FOR, || {
+                    started_tx.send(()).expect("leader started");
+                    resume_rx.recv().expect("test resumes the panic");
+                    panic!("boom in whole-response compute");
+                })
+            }
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the panicking leader started");
+
+        let (done_tx, done_rx) = mpsc::channel::<String>();
+        let waiter = std::thread::spawn({
+            let answers = Arc::clone(&answers);
+            move || {
+                let answer = answers.get("panic-key", SHARE_FOR, || Answer {
+                    status: 200,
+                    body: "recovered".to_string(),
+                    etag: None,
+                });
+                let _ = done_tx.send(answer.body.clone());
+            }
+        });
+        // Let the waiter reach the flight (or the post-panic re-decision).
+        std::thread::sleep(Duration::from_millis(50));
+        resume_tx.send(()).expect("release the panicking leader");
+        assert!(leader.join().is_err(), "the leader's panic propagates");
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the waiter recovered"),
+            "recovered"
+        );
+        waiter.join().expect("the waiter thread joined");
+        let again = answers.get("panic-key", SHARE_FOR, || {
+            panic!("the recovered answer is kept and shared")
+        });
+        assert_eq!(again.body, "recovered");
+    }
+
+    /// Many same-key shared requests released together coalesce onto one
+    /// lock-free computation even when the compute is slow; every waiter
+    /// receives the same answer.
+    #[test]
+    fn same_query_concurrent_shared_reads_coalesce_off_the_lock() {
+        use std::sync::{Arc, Barrier};
+
+        let answers = Arc::new(Answers::default());
+        let count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let answers = Arc::clone(&answers);
+            let count = Arc::clone(&count);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                answers
+                    .get("same-query", SHARE_FOR, || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        Answer {
+                            status: 200,
+                            body: "same".to_string(),
+                            etag: None,
+                        }
+                    })
+                    .body
+                    .clone()
+            }));
+        }
+        let bodies: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("a same-query reader"))
+            .collect();
+        assert!(bodies.iter().all(|body| body == "same"));
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "one computation for eight same-query reads"
+        );
+        let kept = answers.get("same-query", SHARE_FOR, || {
+            panic!("the coalesced answer is kept")
+        });
+        assert_eq!(kept.body, "same");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spawn_core::event::{EventKind, NewEvent, Source};
-use spawn_core::id::{AgentId, SessionId};
+use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{ConnectOptions, PostgresStore};
 
@@ -22,8 +22,8 @@ use super::super::auth_token::{
 use super::super::transport::BoundServer;
 use super::{
     Clocks, EmitOutcome, Ended, Frame, Hub, KEEPALIVE, REPLAY_MAX, StreamWindow, TimedWriter,
-    catch_up, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, pump_live_frames,
-    restart, resync, serve_stream, sse_word, stream_head, stream_window,
+    catch_up, cost, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen,
+    pump_live_frames, restart, resync, serve_stream, sse_word, stream_head, stream_window,
 };
 
 /// The front door production serves through, on a port of its own.
@@ -252,6 +252,128 @@ fn one_listener_fans_each_new_event_out_to_every_stream() {
     assert!(
         frame_with(&two, new, Duration::from_secs(10)).is_some(),
         "the second"
+    );
+    stop.store(true, Ordering::Release);
+    listening.join().expect("the listener ends");
+}
+
+/// Wait at most `within` for a frame of Spawn's own named `event` (no id).
+fn note_with(receive: &super::Subscription, event: &str, within: Duration) -> Option<Arc<Frame>> {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if let Ok(frame) = receive.recv_timeout(Duration::from_millis(100))
+            && frame.id.is_none()
+            && frame.event == event
+        {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// PR #313 round 3: the Hardware board's tokens and dollars are the cost
+/// record's, which the loop's fold writes after the `model.usage` frames.
+/// A fold that changed the record reaches every stream as `event: cost`
+/// (`{}`, no id) after it committed; another schema's fold (the database
+/// is shared) does not.
+#[test]
+fn a_cost_fold_reaches_every_stream_as_a_cost_frame_and_another_schemas_does_not() {
+    let (_schema, store, open) = reader_schema("stream_cost");
+    let hub = Arc::new(Hub::new(64));
+    let one = hub.subscribe();
+    let two = hub.subscribe();
+    let caught = catch_up(&open().expect("reader"), None)
+        .expect("caught up")
+        .1;
+    one.floor(caught);
+    two.floor(caught);
+    let stop = Arc::new(AtomicBool::new(false));
+    let listening = {
+        let (hub, stop, open) = (Arc::clone(&hub), Arc::clone(&stop), Arc::clone(&open));
+        std::thread::spawn(move || listen(&hub, &*open, &|| stop.load(Ordering::Acquire)))
+    };
+    // The listener listens once a live event reaches the streams.
+    let live = append(&store, 1);
+    assert!(frame_with(&one, live, Duration::from_secs(10)).is_some());
+    assert!(frame_with(&two, live, Duration::from_secs(10)).is_some());
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect("the test database");
+    let mut other = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
+    other
+        .execute("select pg_notify('spawn_cost', 'another_schema')", &[])
+        .expect("another schema's fold");
+    assert!(
+        note_with(&one, "cost", Duration::from_secs(1)).is_none(),
+        "another schema's fold is not this server's"
+    );
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_worker_stream").expect("agent"),
+            session_id: SessionId::new("session_worker_stream").expect("session"),
+            execution_id: Some(ExecutionId::for_command(CommandId(1))),
+            source: Source::Claude,
+            source_event_id: Some("usage:msg_stream".to_string()),
+            kind: EventKind::ModelUsage {
+                message_id: "msg_stream".to_string(),
+                model: "model-x".to_string(),
+                at_ms: store.database_now_ms().expect("now"),
+                input_tokens: 15,
+                output_tokens: 0,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        })
+        .expect("a model call");
+    assert_eq!(
+        store
+            .cost_record(
+                &json!({"model-x": {"input": 3, "output": 15, "cache_write": 3.75,
+                                            "cache_read": 0.3}})
+            )
+            .expect("the cost step's fold"),
+        1
+    );
+    for stream in [&one, &two] {
+        let frame = note_with(stream, "cost", Duration::from_secs(10)).expect("the cost frame");
+        assert_eq!(*frame, cost());
+        assert_eq!(frame.render(), "event: cost\ndata: {}\n\n");
+    }
+    stop.store(true, Ordering::Release);
+    listening.join().expect("the listener ends");
+}
+
+/// A fold may commit while the listener cannot listen (its connection
+/// failed while pages streamed, or it had not listened yet), and its
+/// notification is not kept for it: once it listens, every stream gets
+/// one cost frame.
+#[test]
+fn a_listener_that_could_not_listen_while_pages_streamed_sends_a_cost_frame_once_it_does() {
+    let (_schema, _store, open) = reader_schema("stream_deaf");
+    let hub = Arc::new(Hub::new(64));
+    let one = hub.subscribe();
+    let caught = catch_up(&open().expect("reader"), None)
+        .expect("caught up")
+        .1;
+    one.floor(caught);
+    let stop = Arc::new(AtomicBool::new(false));
+    let listening = {
+        let (hub, stop, open) = (Arc::clone(&hub), Arc::clone(&stop), Arc::clone(&open));
+        std::thread::spawn(move || {
+            let failed = AtomicBool::new(false);
+            let flaky = || {
+                if failed.swap(true, Ordering::AcqRel) {
+                    open()
+                } else {
+                    Err("the database restarts".to_string())
+                }
+            };
+            listen(&hub, &flaky, &|| stop.load(Ordering::Acquire));
+        })
+    };
+    let frame = note_with(&one, "cost", Duration::from_secs(10)).expect("a cost frame");
+    assert_eq!(*frame, cost());
+    assert!(
+        note_with(&one, "cost", Duration::from_millis(600)).is_none(),
+        "one, and none while nothing is folded"
     );
     stop.store(true, Ordering::Release);
     listening.join().expect("the listener ends");

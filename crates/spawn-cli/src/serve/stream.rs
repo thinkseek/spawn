@@ -69,8 +69,16 @@
 //!   (`{id, agent_id, session_id, execution_id, source, event_name, detail,
 //!   recorded_at_ms}`), the probe comment `:` every [`PROBE`] with nothing
 //!   to say, and the comment `: keepalive` in its place every
-//!   [`KEEPALIVE`] of quiet. A stream opened with [`AuthPrincipal::ReadOnlyViewer`]
-//!   closes automatically at its `expires_at_ms` deadline so expired viewer
+//!   [`KEEPALIVE`] of quiet; and `event: cost` (`{}`, no id: no event of
+//!   the log, [`cost`]) once a cost fold changed the cost record
+//!   (`/api/hardware`'s tokens and dollars). The fold notifies `spawn_cost`
+//!   with the record's schema as it commits, after the `model.usage`
+//!   frames it folded (which may reach a page before the fold); the
+//!   listener hears its own schema's on its own connection, and sends one
+//!   each time it starts listening (a fold before, unheard: a page's first
+//!   read, a lost connection). A stream opened with
+//!   [`AuthPrincipal::ReadOnlyViewer`] closes automatically at its
+//!   `expires_at_ms` deadline so expired viewer
 //!   tokens receive no post-expiry events or probes. A stream opened by a
 //!   device (`sd1.`) closes `DEVICE_STREAM_WINDOW` after it opens, so a
 //!   device revoked meanwhile receives nothing past that; the page reconnects
@@ -552,6 +560,12 @@ fn after(store: &PostgresStore, after: i64, limit: usize) -> Result<Vec<Arc<Fram
         })
 }
 
+/// The frame that says the cost record changed (module doc): no id, no
+/// event of the log.
+pub(super) fn cost() -> Frame {
+    Frame::note("cost", &json!({}))
+}
+
 /// The listener (module doc): until `stop` says so (never, in `serve`).
 pub(super) fn listen<S: StoreHandle>(
     hub: &Hub,
@@ -572,8 +586,15 @@ pub(super) fn listen<S: StoreHandle>(
             let handle = open()?;
             let store = handle.store();
             let result = (|| -> Result<(), String> {
-                let mut listener = store.listen().map_err(|error| error.to_string())?;
+                let mut listener = store
+                    .listen_with_cost()
+                    .map_err(|error| error.to_string())?;
+                let schema = store
+                    .cost_record_schema()
+                    .map_err(|error| error.to_string())?;
                 (backoff, said) = (BACKOFF_MIN, None);
+                // A fold that committed before it listened went unheard.
+                hub.publish(&Arc::new(cost()));
                 while !stop() {
                     if hub.subscribers() == 0 {
                         cursor = None;
@@ -581,10 +602,14 @@ pub(super) fn listen<S: StoreHandle>(
                     }
                     let Some(from) = cursor.or_else(|| hub.start_floor()) else {
                         // A stream subscribed but not caught up yet: its floor
-                        // comes with its catch-up.
-                        listener
-                            .wait(Duration::from_millis(50))
+                        // comes with its catch-up. Wait briefly; a cost fold
+                        // still reaches the pages.
+                        let wake = listener
+                            .hear(Duration::from_millis(50), &schema)
                             .map_err(|error| error.to_string())?;
+                        if wake.cost_changed {
+                            hub.publish(&Arc::new(cost()));
+                        }
                         continue;
                     };
                     cursor = Some(from);
@@ -601,8 +626,37 @@ pub(super) fn listen<S: StoreHandle>(
                         hub.publish(frame);
                         cursor = frame.id.or(cursor);
                     }
-                    if page.is_empty() {
-                        listener.wait(POLL).map_err(|error| error.to_string())?;
+                    // Wait for the next wake. The authoritative log is paged
+                    // again only on an `spawn_events` notice or on the quiet
+                    // POLL timeout (the advisory-notification backstop). A pass
+                    // that heard only matching cost notices publishes one cost
+                    // frame and waits again WITHOUT querying the log: cost
+                    // folds are non-log frames (ADR-003 Finding 5).
+                    let mut timeout = if page.is_empty() {
+                        POLL
+                    } else {
+                        Duration::ZERO
+                    };
+                    loop {
+                        let wake = listener
+                            .hear(timeout, &schema)
+                            .map_err(|error| error.to_string())?;
+                        if wake.cost_changed {
+                            hub.publish(&Arc::new(cost()));
+                        }
+                        if wake.event_wake || wake.drained == 0 {
+                            // A log notice, or a timeout with no notice at all:
+                            // re-page the committed watermark.
+                            break;
+                        }
+                        // A bounded batch held only cost/foreign notices. If it
+                        // filled the batch cap, drain the remainder at once;
+                        // otherwise resume the quiet wait at POLL.
+                        timeout = if wake.drained >= spawn_postgres::HEAR_BATCH_MAX {
+                            Duration::ZERO
+                        } else {
+                            POLL
+                        };
                     }
                 }
                 Ok(())

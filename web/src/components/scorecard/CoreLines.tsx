@@ -238,10 +238,19 @@ function useNow(intervalMs = 30_000): number {
   return now;
 }
 
-/** The core lines and their guardrails (`/api/core-lines`), read only while open. */
+/** The core lines and their guardrails (`/api/core-lines`), read only while
+ * open, and again when a record they show arrives (a restore drill's
+ * verdict, a backup, a host reading: stream.ts `BOARD_READS.core_lines`).
+ * The 60 s backstop keeps its cadence even while the stream is live: the
+ * server folds performance/cost/intervention figures on its own minute, and
+ * the generic LIVE_STRETCH would push this poll to four minutes (ADR-003
+ * Finding 6). */
 function CoreLinesLive() {
   const now = useNow(60_000);
-  const lines = usePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS);
+  const lines = usePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS, {
+    live: ["core_lines"],
+    keepInterval: true,
+  });
   return <CoreLinesBody answer={lines.data} error={lines.data ? null : lines.error} now={now} />;
 }
 

@@ -267,7 +267,18 @@ select coalesce(jsonb_agg(jsonb_build_object(
   from mission_missions m
  where jsonb_typeof(m.budget -> 'daily_usd') = 'number'";
 
+/// The schema of the cost record this connection reads, as a fold that
+/// changed it names it on `spawn_cost` (`spawn_cost_record`).
+const COST_RECORD_SCHEMA: &str = "select c.relnamespace::regnamespace::text from pg_class c
+ where c.oid = 'spawn_cost_messages'::regclass";
+
 impl PostgresStore {
+    /// The schema of the cost record this connection reads: what a fold that
+    /// changed that record carries on [`crate::COST_CHANNEL`].
+    pub fn cost_record_schema(&self) -> Result<String, StoreError> {
+        Ok(self.query_one(COST_RECORD_SCHEMA, &[])?.get(0))
+    }
+
     /// Fold the `model.usage` events not yet folded, pricing each new
     /// message by `prices` (`spawn_cost_record`, owner only): how many
     /// messages it recorded or changed.
