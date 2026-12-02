@@ -101,6 +101,8 @@ export interface MindMapTreeNode {
   stateCounts: Record<FeatureState, number>;
   /** Total feature nodes contained in this subtree (including self if feature). */
   totalFeatures: number;
+  /** Unique repository files across this node and its descendants. */
+  totalFiles: number;
   /** Number of descendant tree nodes (direct + transitive children). */
   descendantCount: number;
   /** Direct child IDs in deterministic display order. */
@@ -229,12 +231,12 @@ export interface LayoutOptions {
 }
 
 const NODE_DIMENSIONS: Record<MindMapNodeKind, { width: number; height: number }> = {
-  mission: { width: 248, height: 86 },
-  cluster: { width: 226, height: 68 },
-  feature: { width: 256, height: 78 },
+  mission: { width: 256, height: 94 },
+  cluster: { width: 244, height: 82 },
+  feature: { width: 276, height: 112 },
 };
 
-const COL_GAP = 86;
+const COL_GAP = 92;
 const ROW_GAP = 16;
 const PADDING = 48;
 
@@ -575,6 +577,7 @@ export function buildFeatureMindMapTree(
     feature: null,
     stateCounts: emptyStateCounts(),
     totalFeatures: 0,
+    totalFiles: 0,
     descendantCount: 0,
     children: [],
     parentId: null,
@@ -616,6 +619,7 @@ export function buildFeatureMindMapTree(
       feature,
       stateCounts: emptyStateCounts(),
       totalFeatures: 1,
+      totalFiles: feature.files.length,
       descendantCount: 0,
       children: [],
       parentId: null,
@@ -660,6 +664,7 @@ export function buildFeatureMindMapTree(
         feature: null,
         stateCounts: emptyStateCounts(),
         totalFeatures: 0,
+        totalFiles: 0,
         descendantCount: 0,
         children: [],
         parentId,
@@ -757,6 +762,7 @@ export function buildFeatureMindMapTree(
           feature: null,
           stateCounts: emptyStateCounts(),
           totalFeatures: 0,
+          totalFiles: 0,
           descendantCount: 0,
           children: [],
           parentId: rootId,
@@ -779,6 +785,7 @@ export function buildFeatureMindMapTree(
           feature: null,
           stateCounts: emptyStateCounts(),
           totalFeatures: 0,
+          totalFiles: 0,
           descendantCount: 0,
           children: [],
           parentId: rootId,
@@ -791,24 +798,31 @@ export function buildFeatureMindMapTree(
     }
   }
 
-  // Compute depths, stateCounts, totalFeatures, and descendantCount bottom-up.
-  function populateMetrics(nodeId: string, depth: number): void {
+  // Compute depths, stateCounts, totalFeatures, totalFiles, and descendantCount bottom-up.
+  function populateMetrics(nodeId: string, depth: number): Set<string> {
     const node = nodes[nodeId];
     node.depth = depth;
     const counts = emptyStateCounts();
+    const files = new Set<string>();
     let totalFeatures = 0;
     let descendantCount = 0;
 
     if (node.feature) {
       counts[node.feature.state] += 1;
       totalFeatures += 1;
+      for (const file of node.feature.files) {
+        if (file) files.add(file);
+      }
     }
 
     for (const childId of node.children) {
-      populateMetrics(childId, depth + 1);
+      const childFiles = populateMetrics(childId, depth + 1);
       const child = nodes[childId];
       for (const state of STATES) {
         counts[state] += child.stateCounts[state];
+      }
+      for (const file of childFiles) {
+        files.add(file);
       }
       totalFeatures += child.totalFeatures;
       descendantCount += 1 + child.descendantCount;
@@ -816,7 +830,9 @@ export function buildFeatureMindMapTree(
 
     node.stateCounts = counts;
     node.totalFeatures = totalFeatures;
+    node.totalFiles = files.size;
     node.descendantCount = descendantCount;
+    return files;
   }
 
   populateMetrics(rootId, 0);
@@ -939,8 +955,109 @@ export function searchMindMap(
   return { matchedIds, ancestorIds };
 }
 
-/** Compute deterministic left-to-right mind-map coordinates, smooth cubic
- * Bezier hierarchy curves, and curved directed typed-relation overlay arcs. */
+/** True when `rel` is a `contains` relation between a parent and direct child
+ * already connected by the mind-map hierarchy trunk. */
+export function isHierarchyRedundantRelation(
+  tree: FeatureMindMapTree,
+  sourceId: string,
+  rel: { kind: RelationKind; target: string },
+): boolean {
+  return rel.kind === "contains" && tree.nodes[rel.target]?.parentId === sourceId;
+}
+
+/** Count non-hierarchy-redundant outgoing and incoming links for a feature. */
+export function summarizeFeatureLinks(
+  featureId: string,
+  tree: FeatureMindMapTree,
+  relationIndex: RelationIndex,
+): { outgoing: number; incoming: number; total: number } {
+  let outgoing = 0;
+  for (const rel of relationIndex.outgoing[featureId] ?? []) {
+    if (!isHierarchyRedundantRelation(tree, featureId, rel)) {
+      outgoing += 1;
+    }
+  }
+  let incoming = 0;
+  for (const rel of relationIndex.incoming[featureId] ?? []) {
+    if (!isHierarchyRedundantRelation(tree, rel.source, { kind: rel.kind, target: featureId })) {
+      incoming += 1;
+    }
+  }
+  return { outgoing, incoming, total: outgoing + incoming };
+}
+
+/** Select which focused relation arcs should display inline pill labels so
+ * high-degree hub nodes remain readable without stacked pill collisions. */
+export function selectVisibleRelationLabels(
+  edges: readonly MindMapRelationEdge[],
+  activeFocusId: string | null,
+  options: { maxLabels?: number; minVerticalGap?: number } = {},
+): Set<string> {
+  const visible = new Set<string>();
+  if (activeFocusId === null) return visible;
+
+  const maxLabels = options.maxLabels ?? 4;
+  const minVerticalGap = options.minVerticalGap ?? 24;
+  const connected = edges.filter(
+    (edge) => edge.sourceId === activeFocusId || edge.targetId === activeFocusId,
+  );
+  if (connected.length === 0) return visible;
+
+  const isHub = connected.length > 6;
+  const candidates = isHub
+    ? connected.filter(
+        (edge) =>
+          (edge.label !== null && edge.label.trim() !== "") || edge.kind === "blocks",
+      )
+    : connected;
+
+  const ordered = [...candidates].sort((a, b) => {
+    const aHasLabel = a.label !== null && a.label.trim() !== "" ? 0 : 1;
+    const bHasLabel = b.label !== null && b.label.trim() !== "" ? 0 : 1;
+    if (aHasLabel !== bHasLabel) return aHasLabel - bHasLabel;
+    const aBlocks = a.kind === "blocks" ? 0 : 1;
+    const bBlocks = b.kind === "blocks" ? 0 : 1;
+    if (aBlocks !== bBlocks) return aBlocks - bBlocks;
+    if (a.labelY !== b.labelY) return a.labelY - b.labelY;
+    if (a.labelX !== b.labelX) return a.labelX - b.labelX;
+    return a.id.localeCompare(b.id);
+  });
+
+  const placed: Array<{ x: number; y: number }> = [];
+  const cap = isHub ? maxLabels : ordered.length;
+  for (const edge of ordered) {
+    if (visible.size >= cap) break;
+    const collides = placed.some(
+      (pt) => Math.abs(edge.labelY - pt.y) < minVerticalGap && Math.abs(edge.labelX - pt.x) < 160,
+    );
+    if (collides) continue;
+    visible.add(edge.id);
+    placed.push({ x: edge.labelX, y: edge.labelY });
+  }
+  return visible;
+}
+
+function buildHierarchyElbowPath(
+  parentAnchorX: number,
+  parentAnchorY: number,
+  childAnchorX: number,
+  childAnchorY: number,
+): string {
+  const dy = childAnchorY - parentAnchorY;
+  if (Math.abs(dy) < 1) {
+    return `M ${parentAnchorX} ${parentAnchorY} H ${childAnchorX}`;
+  }
+  const trunkX = Math.round(parentAnchorX + COL_GAP * 0.44);
+  const dir = dy > 0 ? 1 : -1;
+  const r = Math.max(
+    2,
+    Math.min(10, Math.abs(dy) / 2, (trunkX - parentAnchorX) / 2, (childAnchorX - trunkX) / 2),
+  );
+  return `M ${parentAnchorX} ${parentAnchorY} H ${trunkX - r} Q ${trunkX} ${parentAnchorY} ${trunkX} ${parentAnchorY + dir * r} V ${childAnchorY - dir * r} Q ${trunkX} ${childAnchorY} ${trunkX + r} ${childAnchorY} H ${childAnchorX}`;
+}
+
+/** Compute deterministic left-to-right mind-map coordinates, orthogonal
+ * shared-trunk hierarchy connectors, and non-overlapping relation overlay arcs. */
 export function layoutMindMap(
   tree: FeatureMindMapTree,
   options: LayoutOptions,
@@ -1047,12 +1164,16 @@ export function layoutMindMap(
         const childPos = nodeMap[childId];
         const childAnchorX = childPos.x;
         const childAnchorY = childPos.y + childPos.height / 2;
-        const midX = (parentAnchorX + childAnchorX) / 2;
         hierarchyEdges.push({
           id: `hier:${nodeId}->${childId}`,
           sourceId: nodeId,
           targetId: childId,
-          path: `M ${parentAnchorX} ${parentAnchorY} C ${midX} ${parentAnchorY}, ${midX} ${childAnchorY}, ${childAnchorX} ${childAnchorY}`,
+          path: buildHierarchyElbowPath(
+            parentAnchorX,
+            parentAnchorY,
+            childAnchorX,
+            childAnchorY,
+          ),
         });
         cursorY += childBand + ROW_GAP;
       }
@@ -1061,7 +1182,8 @@ export function layoutMindMap(
 
   place(tree.rootId, PADDING, PADDING);
 
-  // Build curved directed typed-relation overlay edges between visible feature nodes.
+  // Build curved directed typed-relation overlay edges between visible feature nodes,
+  // excluding `contains` links that already duplicate the hierarchy tree trunk.
   const activeKinds = options.activeRelationKinds ?? new Set<RelationKind>(RELATION_KINDS);
   const relationEdges: MindMapRelationEdge[] = [];
   let hiddenRelationCount = 0;
@@ -1072,6 +1194,7 @@ export function layoutMindMap(
     for (const [sourceId, rels] of Object.entries(options.relationIndex.outgoing)) {
       for (const rel of rels) {
         if (!activeKinds.has(rel.kind)) continue;
+        if (isHierarchyRedundantRelation(tree, sourceId, rel)) continue;
         const src = nodeMap[sourceId];
         const dst = nodeMap[rel.target];
         if (!src || !dst) {
@@ -1082,7 +1205,7 @@ export function layoutMindMap(
         const parallelIdx = pairCount.get(pairKey) ?? 0;
         pairCount.set(pairKey, parallelIdx + 1);
 
-        const curve = buildRelationCurve(src, dst, parallelIdx);
+        const curve = buildRelationCurve(src, dst, parallelIdx, positioned);
         maxArcX = Math.max(maxArcX, curve.maxX);
         relationEdges.push({
           id: `rel:${sourceId}:${rel.kind}:${rel.target}`,
@@ -1115,20 +1238,34 @@ function buildRelationCurve(
   src: PositionedMindMapNode,
   dst: PositionedMindMapNode,
   parallelIdx: number,
+  allNodes: readonly PositionedMindMapNode[],
 ): { path: string; labelX: number; labelY: number; maxX: number } {
   const srcMidY = src.y + src.height / 2;
   const dstMidY = dst.y + dst.height / 2;
   const sameColumn = Math.abs(src.x - dst.x) < 20;
 
   if (sameColumn) {
-    // Arc out to the right so sibling links never collide with the tree trunk.
+    // Route out past any intervening child branches so sibling arcs never slash across cards.
     const x1 = src.x + src.width;
     const y1 = srcMidY;
     const x2 = dst.x + dst.width;
     const y2 = dstMidY;
+    const yMin = Math.min(src.y, dst.y) - 6;
+    const yMax = Math.max(src.y + src.height, dst.y + dst.height) + 6;
+    let blockingRight = Math.max(x1, x2);
+    for (const other of allNodes) {
+      if (other.id === src.id || other.id === dst.id) continue;
+      const otherRight = other.x + other.width;
+      if (otherRight > blockingRight && other.y + other.height >= yMin && other.y <= yMax) {
+        blockingRight = otherRight;
+      }
+    }
     const dy = Math.abs(y2 - y1);
-    const bow = Math.min(180, 48 + dy * 0.22 + parallelIdx * 24);
-    const cx = Math.max(x1, x2) + bow;
+    const baseRight = Math.max(x1, x2);
+    const cx =
+      blockingRight > baseRight
+        ? blockingRight + 32 + parallelIdx * 18
+        : baseRight + Math.min(140, 42 + dy * 0.16 + parallelIdx * 20);
     const path = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
     // Cubic Bezier midpoint at t = 0.5
     const labelX = 0.125 * x1 + 0.375 * cx + 0.375 * cx + 0.125 * x2;
@@ -1142,9 +1279,9 @@ function buildRelationCurve(
   const x2 = leftToRight ? dst.x : dst.x + dst.width;
   const y2 = dstMidY;
   const dx = Math.abs(x2 - x1);
-  const spread = Math.max(44, dx * 0.38);
+  const spread = Math.max(40, dx * 0.34);
   const archSign = parallelIdx % 2 === 0 ? -1 : 1;
-  const archOffset = archSign * (28 + Math.floor(parallelIdx / 2) * 22);
+  const archOffset = archSign * (26 + Math.floor(parallelIdx / 2) * 20);
   const c1x = leftToRight ? x1 + spread : x1 - spread;
   const c2x = leftToRight ? x2 - spread : x2 + spread;
   const c1y = y1 + archOffset;
