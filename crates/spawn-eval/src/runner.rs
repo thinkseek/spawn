@@ -6,8 +6,10 @@
 //! [`spawn_core::observe::resolve_model_verdict`], the same pure helper the
 //! live [`spawn_core::observe::Observer`] uses.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use spawn_core::observation::{Ambiguity, SemanticState, WaitReason};
 use spawn_core::observe::{
@@ -43,11 +45,13 @@ pub fn evaluate_dataset(dataset: &GoldenDataset) -> EvalReport {
     let mut contract = ContractSummary::default();
     let mut outcomes = Vec::with_capacity(dataset.cases.len());
     let mut passed_cases = 0;
+    let mut structural_failures = 0;
 
     for case in &dataset.cases {
         let outcome = evaluate_case(case);
         confusion.record(outcome.expected_state, outcome.predicted_state);
         needs_you.record(outcome.expected_needs_you, outcome.predicted_needs_you);
+        structural_failures += outcome.structural_failures;
         if case.tier == CaseTier::Jev {
             contract.total += 1;
             if outcome.contract_ok {
@@ -71,6 +75,7 @@ pub fn evaluate_dataset(dataset: &GoldenDataset) -> EvalReport {
         confusion,
         needs_you,
         contract,
+        structural_failures,
         outcomes,
     }
 }
@@ -79,6 +84,7 @@ pub fn evaluate_dataset(dataset: &GoldenDataset) -> EvalReport {
 /// and the shared [`resolve_model_verdict`] resolution.
 pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
     let mut errors = Vec::new();
+    let mut structural_failures = 0usize;
     let verdict = rules(&case.input);
 
     let (
@@ -112,12 +118,16 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
             errors.push(format!(
                 "expected RulesVerdict::Certain, got Ambiguous({ambiguity:?}, guess={guess:?})"
             ));
+            // The fixture's tier shape disagrees with the rules verdict: a
+            // structural harness mismatch, independent of the guessed state.
+            structural_failures += 1;
             (guess, Some(ambiguity), None, true, None, true)
         }
         (CaseTier::Jev, RulesVerdict::Certain { state }) => {
             errors.push(format!(
                 "expected RulesVerdict::Ambiguous for Tier-2 replay, got Certain({state:?})"
             ));
+            structural_failures += 1;
             (
                 state,
                 None,
@@ -141,7 +151,7 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
         }
     };
 
-    check_expectations(
+    structural_failures += check_expectations(
         case,
         predicted_state,
         observed_ambiguity,
@@ -168,6 +178,7 @@ pub fn evaluate_case(case: &GoldenCase) -> CaseOutcome {
         observed_attention_reason,
         contract_ok,
         errors,
+        structural_failures,
         status,
     }
 }
@@ -288,20 +299,25 @@ fn validate_state_answer(state_answer: &Map<String, Value>, errors: &mut Vec<Str
         }
         None => {
             // A probabilities-only answer (the captured unknown-terminal
-            // shape) must still carry at least one usable state weight.
-            let usable_distribution = state_answer
+            // shape) must carry POSITIVE finite mass over known state keys.
+            // A map of all-zero weights (or one with no usable finite weight)
+            // cannot resolve a state and is rejected instead of being
+            // silently clamped to a guess.
+            let positive_mass = state_answer
                 .get("probabilities")
                 .and_then(Value::as_object)
-                .is_some_and(|map| {
-                    map.iter().any(|(key, value)| {
-                        SemanticState::from_key(key).is_some()
-                            && value.as_f64().is_some_and(f64::is_finite)
-                    })
+                .map_or(0.0, |map| {
+                    map.iter()
+                        .filter(|(key, _)| SemanticState::from_key(key).is_some())
+                        .filter_map(|(_, value)| value.as_f64())
+                        .filter(|weight| weight.is_finite())
+                        .sum::<f64>()
                 });
-            if !usable_distribution {
+            if positive_mass <= 0.0 {
                 errors.push(
-                    "answers.semantic_state must supply a known 'choice' or a non-empty \
-                     'probabilities' map with a finite weight"
+                    "answers.semantic_state probabilities-only reply must carry positive \
+                     finite probability mass (sum of known-state weights > 0); an all-zero \
+                     probabilities map is rejected"
                         .to_string(),
                 );
                 ok = false;
@@ -394,6 +410,83 @@ fn validate_noul_answer(
     }
 }
 
+/// Strictly parse the nested `questions.semantic_state.criteria` object from
+/// a raw request JSON string.
+///
+/// `serde_json::Value` silently collapses duplicate object keys (the last
+/// value wins), so a duplicate `criteria` key would be invisible to the
+/// value-based checks. This probe deserializes the raw token stream with a
+/// dedicated [`serde::de::MapAccess`] visitor: it tracks every seen key in a
+/// [`BTreeSet`] and errors immediately when a key repeats, while returning
+/// the keys in wire order so the caller can still assert the exact
+/// [`SemanticState::ALL`] ordering.
+fn parse_criteria_keys_strict(request_json: &str) -> Result<Vec<String>, String> {
+    /// Minimal deserialization shape leading to the criteria map. Unknown
+    /// fields (`model`, `state`, the other questions, ...) are ignored.
+    #[derive(Deserialize)]
+    struct CriteriaProbe {
+        questions: CriteriaQuestions,
+    }
+
+    /// The `questions` object; only `semantic_state` is inspected.
+    #[derive(Deserialize)]
+    struct CriteriaQuestions {
+        semantic_state: CriteriaState,
+    }
+
+    /// The `questions.semantic_state` object; only `criteria` is inspected.
+    #[derive(Deserialize)]
+    struct CriteriaState {
+        criteria: CriteriaKeys,
+    }
+
+    /// The ordered criteria keys, rejecting any duplicate key while streaming.
+    struct CriteriaKeys(Vec<String>);
+
+    impl<'de> Deserialize<'de> for CriteriaKeys {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct CriteriaKeysVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for CriteriaKeysVisitor {
+                type Value = CriteriaKeys;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object of semantic-state criteria")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> Result<CriteriaKeys, M::Error>
+                where
+                    M: serde::de::MapAccess<'de>,
+                {
+                    let mut keys = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "questions.semantic_state.criteria contains duplicate key {key:?}"
+                            )));
+                        }
+                        keys.push(key);
+                        // Criteria values are descriptions; skip them without
+                        // allocating a `Value`.
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                    Ok(CriteriaKeys(keys))
+                }
+            }
+
+            deserializer.deserialize_map(CriteriaKeysVisitor)
+        }
+    }
+
+    serde_json::from_str::<CriteriaProbe>(request_json)
+        .map(|probe| probe.questions.semantic_state.criteria.0)
+        .map_err(|error| error.to_string())
+}
+
 /// Validate the request body produced by `spawn_jev::build_request`.
 ///
 /// Checks, all against the parsed JSON (never a substring scan):
@@ -404,7 +497,8 @@ fn validate_noul_answer(
 ///   ambiguity, task, screen tail, perpetual, exit status, ...);
 /// - the three question `type` markers are the wire contract;
 /// - the exact path `questions.semantic_state.criteria` is an object whose
-///   ordered keys are exactly [`SemanticState::ALL`] in wire order.
+///   raw streaming keys contain no duplicates and whose ordered keys are
+///   exactly [`SemanticState::ALL`] in wire order.
 fn validate_jev_request(
     request_json: &str,
     expected_input: &JudgeInput,
@@ -481,14 +575,28 @@ fn validate_jev_request(
         ok = false;
         return ok;
     };
-    let expected_keys: Vec<&str> = SemanticState::ALL.iter().map(|state| state.key()).collect();
-    let actual_keys: Vec<&str> = criteria_map.keys().map(String::as_str).collect();
-    if actual_keys != expected_keys {
-        errors.push(format!(
-            "questions.semantic_state.criteria ordered keys mismatch: expected \
-             {expected_keys:?}, got {actual_keys:?}"
-        ));
-        ok = false;
+    // The ordered-key contract is enforced against the RAW wire text by the
+    // streaming visitor above: it rejects duplicate keys (which `Value`
+    // collapses to the last entry) and returns the exact wire order to compare
+    // with [`SemanticState::ALL`]. The `criteria_map` value check below still
+    // validates every entry's type through the parsed `Value`.
+    match parse_criteria_keys_strict(request_json) {
+        Ok(actual_keys) => {
+            let expected_keys: Vec<&str> =
+                SemanticState::ALL.iter().map(|state| state.key()).collect();
+            let actual_keys: Vec<&str> = actual_keys.iter().map(String::as_str).collect();
+            if actual_keys != expected_keys {
+                errors.push(format!(
+                    "questions.semantic_state.criteria ordered keys mismatch: expected \
+                     {expected_keys:?}, got {actual_keys:?}"
+                ));
+                ok = false;
+            }
+        }
+        Err(duplicate_or_parse_error) => {
+            errors.push(duplicate_or_parse_error);
+            ok = false;
+        }
     }
     for (key, value) in criteria_map {
         if !value.is_string() {
@@ -505,6 +613,11 @@ fn validate_jev_request(
 /// Compare every expected verdict field against the observed one. The
 /// `wait_reason` comparison is unconditional [`Option`] equality: an omitted
 /// expectation (`None`) must assert that no wait reason was observed.
+///
+/// Every mismatch except the semantic-state classification is a structural
+/// failure; this returns the number of such structural mismatches so the
+/// caller can accumulate it on the [`CaseOutcome`]. State drift is already
+/// counted by the confusion matrix / accuracy metric.
 fn check_expectations(
     case: &GoldenCase,
     predicted_state: SemanticState,
@@ -513,7 +626,8 @@ fn check_expectations(
     predicted_needs_you: bool,
     observed_attention_reason: Option<&str>,
     errors: &mut Vec<String>,
-) {
+) -> usize {
+    let mut structural_failures = 0usize;
     if predicted_state != case.expected.state {
         errors.push(format!(
             "state mismatch: expected {:?}, got {:?}",
@@ -526,18 +640,21 @@ fn check_expectations(
         errors.push(format!(
             "ambiguity mismatch: expected {exp_amb:?}, got {observed_ambiguity:?}"
         ));
+        structural_failures += 1;
     }
     if case.expected.wait_reason != observed_wait_reason {
         errors.push(format!(
             "wait_reason mismatch: expected {:?}, got {:?}",
             case.expected.wait_reason, observed_wait_reason
         ));
+        structural_failures += 1;
     }
     if predicted_needs_you != case.expected.needs_you {
         errors.push(format!(
             "needs_you mismatch: expected {}, got {}",
             case.expected.needs_you, predicted_needs_you
         ));
+        structural_failures += 1;
     }
     if let Some(exp_attn) = case.expected.attention_reason.as_deref()
         && observed_attention_reason != Some(exp_attn)
@@ -545,7 +662,9 @@ fn check_expectations(
         errors.push(format!(
             "attention_reason mismatch: expected {exp_attn:?}, got {observed_attention_reason:?}"
         ));
+        structural_failures += 1;
     }
+    structural_failures
 }
 
 #[cfg(test)]
@@ -561,9 +680,12 @@ mod tests {
     use spawn_jev::parse_reply;
 
     use crate::dataset::{CaseTier, ExpectedVerdict, GoldenCase, GoldenDataset};
-    use crate::metrics::CaseStatus;
+    use crate::metrics::{CaseStatus, EvalThresholds};
 
-    use super::{evaluate_case, validate_golden_jev_reply, validate_jev_request};
+    use super::{
+        evaluate_case, evaluate_dataset, parse_criteria_keys_strict, validate_golden_jev_reply,
+        validate_jev_request,
+    };
 
     fn golden_path() -> PathBuf {
         PathBuf::from(concat!(
@@ -625,13 +747,15 @@ mod tests {
         );
 
         for model in ["custom-model-9", "gpt-4o", "  jev-latest  "] {
-            let mutated = request_json.replace(
-                "\"model\":\"jev-latest\"",
-                &format!("\"model\":\"{model}\""),
-            );
+            // Mutate the parsed request document instead of searching the raw
+            // serialized text for the default model literal: this stays
+            // correct if `spawn_jev::DEFAULT_MODEL` changes later.
+            let mut value: Value = serde_json::from_str(&request_json).unwrap();
+            value["model"] = Value::String(model.to_string());
+            let mutated = serde_json::to_string(&value).unwrap();
             assert_ne!(
                 mutated, request_json,
-                "test mutation must hit the model field"
+                "test mutation must change the serialized model field"
             );
             let mut errors = Vec::new();
             assert!(
@@ -748,6 +872,105 @@ mod tests {
         );
     }
 
+    /// R2 P2-3: the streaming criteria probe returns the canonical ordered
+    /// keys for a normal request and rejects a hand-crafted request whose
+    /// `questions.semantic_state.criteria` object repeats the key `working`
+    /// (lowercase, preserving the surrounding key sequence). `Value` would
+    /// silently collapse that duplicate; the raw-stream visitor must not.
+    #[test]
+    fn r2_p2_3_duplicate_criteria_key_is_rejected_by_streaming_validator() {
+        let input = ambiguous_input();
+        let request_json = spawn_jev::build_request(&input);
+        let keys =
+            parse_criteria_keys_strict(&request_json).expect("canonical criteria has unique keys");
+        assert_eq!(
+            keys,
+            SemanticState::ALL
+                .iter()
+                .map(|state| state.key().to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // Hand-crafted request: duplicate lowercase "working" inside criteria,
+        // with the remaining keys in their canonical order. The state/model
+        // fields are intentionally minimal because the duplicate scan runs
+        // independently of the full-state comparison.
+        let duplicate_request = r#"{
+          "model": "jev-latest",
+          "state": {},
+          "questions": {
+            "semantic_state": {
+              "type": "choice",
+              "instructions": "pick one state",
+              "criteria": {
+                "working": "agent is making progress",
+                "working": "duplicate working key",
+                "WAITING": "agent waits for input",
+                "BLOCKED": "human action required",
+                "COMPLETED": "task finished",
+                "UNKNOWN": "state cannot be classified"
+              }
+            },
+            "needs_human": { "type": "noul", "instructions": "needs a human?" },
+            "stuck": { "type": "noul", "instructions": "stuck?" }
+          }
+        }"#;
+
+        let duplicate_keys = parse_criteria_keys_strict(duplicate_request);
+        let duplicate_error = duplicate_keys.expect_err("duplicate criteria key must error");
+        assert!(
+            duplicate_error.contains("duplicate key"),
+            "expected a duplicate-key error, got {duplicate_error}"
+        );
+        assert!(
+            duplicate_error.contains("working"),
+            "error must name the repeated key 'working', got {duplicate_error}"
+        );
+
+        let mut errors = Vec::new();
+        assert!(
+            !validate_jev_request(duplicate_request, &input, &mut errors),
+            "request with duplicate criteria key must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate key") && error.contains("working")),
+            "validate_jev_request must surface the duplicate key, got {errors:?}"
+        );
+    }
+
+    /// R2 P2-3: a duplicate of the canonical uppercase `WORKING` key is also
+    /// rejected even though the collapsed `Value` would still show five keys.
+    #[test]
+    fn r2_p2_3_duplicate_canonical_working_key_is_rejected() {
+        let input = ambiguous_input();
+        let request_json = spawn_jev::build_request(&input);
+        // Inject a second `"WORKING"` entry immediately after the criteria
+        // object's opening brace, producing two adjacent WORKING keys.
+        let marker = "\"criteria\":{";
+        let position = request_json.find(marker).expect("criteria object present");
+        let insert_at = position + marker.len();
+        let duplicate = format!(
+            "{}\"WORKING\":\"duplicate working\",{}",
+            &request_json[..insert_at],
+            &request_json[insert_at..]
+        );
+        assert!(duplicate.contains("\"WORKING\""), "mutation present");
+
+        let mut errors = Vec::new();
+        assert!(
+            !validate_jev_request(&duplicate, &input, &mut errors),
+            "duplicate canonical WORKING key must fail validation"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate key") && error.contains("WORKING")),
+            "expected duplicate WORKING error, got {errors:?}"
+        );
+    }
+
     /// P2-1: every one of the 21 captured Tier-2 replies passes the strict
     /// completeness validator.
     #[test]
@@ -817,6 +1040,43 @@ mod tests {
                 "incomplete reply #{index} must explain itself"
             );
         }
+    }
+
+    /// R2 P2-4: a probabilities-only golden reply whose weights are all zero
+    /// carries no positive mass and must be rejected; a reply with any
+    /// positive finite known-state weight passes the completeness check.
+    #[test]
+    fn r2_p2_4_zero_mass_probabilities_only_reply_is_rejected() {
+        let all_zero = r#"{"answers":{"semantic_state":{"confidence":0.80,"probabilities":{"WORKING":0.0,"WAITING":0.0,"BLOCKED":0.0,"COMPLETED":0.0,"UNKNOWN":0.0}},"needs_human":{"noul":0.40},"stuck":{"noul":0.10}}}"#;
+        let mut errors = Vec::new();
+        assert!(
+            !validate_golden_jev_reply(all_zero, &mut errors),
+            "all-zero probabilities-only reply must be rejected"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("positive finite probability mass")),
+            "expected a positive-mass error, got {errors:?}"
+        );
+
+        // A tiny but strictly positive mass is accepted by the completeness
+        // validator (normalization/argmax stays in the lenient parser).
+        let positive_mass = r#"{"answers":{"semantic_state":{"confidence":0.80,"probabilities":{"WORKING":0.0,"WAITING":0.0,"BLOCKED":0.0,"COMPLETED":0.0,"UNKNOWN":0.01}},"needs_human":{"noul":0.40},"stuck":{"noul":0.10}}}"#;
+        let mut errors = Vec::new();
+        assert!(
+            validate_golden_jev_reply(positive_mass, &mut errors),
+            "positive-mass probabilities-only reply must pass: {errors:?}"
+        );
+
+        // The captured line-698 shape (positive distributed mass) stays
+        // accepted by the strict validator.
+        let captured = r#"{"answers":{"semantic_state":{"confidence":0.80,"probabilities":{"WORKING":0.0,"WAITING":0.0,"BLOCKED":0.15,"COMPLETED":0.05,"UNKNOWN":0.80}},"needs_human":{"noul":0.40},"stuck":{"noul":0.10}}}"#;
+        let mut errors = Vec::new();
+        assert!(
+            validate_golden_jev_reply(captured, &mut errors),
+            "captured probabilities-only fixture must keep passing: {errors:?}"
+        );
     }
 
     /// P2-2 + P1-3 end-to-end over the whole curated dataset: every case's
@@ -893,6 +1153,91 @@ mod tests {
             exact.errors
         );
         assert_eq!(exact.status, CaseStatus::Passed);
+    }
+
+    /// R2 P2-1: even when all four aggregate metrics are exactly `1.0`, a
+    /// `wait_reason` structural mismatch sets `structural_failures > 0` and
+    /// makes `meets_thresholds` return false — including with every
+    /// `--min-*` floor relaxed to zero. This is the regression for the R2
+    /// finding where a wait-reason drift could exit 0 under
+    /// `--min-accuracy 1.0`.
+    #[test]
+    fn r2_p2_1_wait_reason_drift_fails_gate_despite_perfect_metrics() {
+        // Same permission input as `p2_2_omitted_wait_reason_expects_none_strictly`:
+        // the production helper derives `WaitingForUserPermission`.
+        let drifted = GoldenCase {
+            id: "synthetic_wait_reason_drift".into(),
+            description: "state and attention match; only the wait reason drifts".into(),
+            tier: CaseTier::Rules,
+            input: JudgeInput {
+                phase: ExecutionPhase::Running,
+                open_tools: 1,
+                permission_pending: true,
+                ..JudgeInput::default()
+            },
+            jev_reply: None,
+            human_reply: None,
+            expected: ExpectedVerdict {
+                state: SemanticState::Blocked,
+                ambiguity: None,
+                // Deliberately assert a different structured wait reason.
+                wait_reason: Some(WaitReason::JudgeUnavailable),
+                needs_you: true,
+                attention_reason: Some("permission".into()),
+            },
+        };
+
+        let outcome = evaluate_case(&drifted);
+        assert_eq!(outcome.predicted_state, SemanticState::Blocked);
+        assert_eq!(
+            outcome.observed_wait_reason,
+            Some(WaitReason::WaitingForUserPermission)
+        );
+        assert_eq!(outcome.structural_failures, 1);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("wait_reason mismatch")),
+            "expected a wait_reason mismatch error, got {:?}",
+            outcome.errors
+        );
+        assert_eq!(outcome.status, CaseStatus::Failed);
+
+        let dataset = GoldenDataset {
+            version: 1,
+            cases: vec![drifted],
+        };
+        let report = evaluate_dataset(&dataset);
+
+        // All four aggregate metrics are perfect: the single state pair is
+        // diagonal (accuracy 1.0) and the single needs_you pair is
+        // (expected=true, predicted=true) -> P=R=F1=1.0.
+        assert_eq!(report.total_cases, 1);
+        assert!((report.accuracy - 1.0).abs() < f64::EPSILON);
+        assert_eq!(report.needs_you.tp, 1);
+        assert_eq!(report.needs_you.fp, 0);
+        assert_eq!(report.needs_you.fn_count, 0);
+        assert!((report.needs_you.precision() - 1.0).abs() < f64::EPSILON);
+        assert!((report.needs_you.recall() - 1.0).abs() < f64::EPSILON);
+        assert!((report.needs_you.f1() - 1.0).abs() < f64::EPSILON);
+        // Rules tier contributes no wire-contract failures.
+        assert_eq!(report.contract.failures.len(), 0);
+
+        assert_eq!(report.structural_failures, 1);
+        assert!(!report.meets_thresholds(&EvalThresholds::default()));
+
+        // Relaxing every aggregate floor (the equivalent of passing
+        // --min-accuracy/--min-precision/... 0.0) cannot bypass the
+        // unconditional structural gate.
+        let all_floors_zero = EvalThresholds {
+            min_accuracy: 0.0,
+            min_precision: 0.0,
+            min_recall: 0.0,
+            min_f1: 0.0,
+            max_contract_failures: 0,
+        };
+        assert!(!report.meets_thresholds(&all_floors_zero));
     }
 
     /// P1-3: the Tier-2 runner outcome is literally the shared

@@ -40,6 +40,13 @@ pub struct CaseOutcome {
     pub contract_ok: bool,
     /// Contract or expectation mismatch messages for this case.
     pub errors: Vec<String>,
+    /// Count of non-state structural mismatches observed on this case:
+    /// ambiguity, wait reason, the `needs_you` attention flag, attention
+    /// reason, and deterministic/tier verdict-shape mismatches.
+    ///
+    /// Semantic-state classification errors are deliberately excluded: they
+    /// are measured by the confusion-matrix accuracy metric instead.
+    pub structural_failures: usize,
     /// Overall pass/fail outcome.
     pub status: CaseStatus,
 }
@@ -173,9 +180,13 @@ pub struct ContractSummary {
 ///
 /// The four aggregate metric thresholds are evaluated independently: a run
 /// may pass `--min-accuracy 0.90` with one state mismatch as long as accuracy
-/// and the `needs_you` precision/recall/F1 floors hold. Structural and
-/// wire-contract failures remain a hard gate via
-/// [`Self::max_contract_failures`] (default `0`).
+/// and the `needs_you` precision/recall/F1 floors hold. Structural
+/// expectation mismatches ([`EvalReport::structural_failures`]) are an
+/// unconditional hard gate: any positive count fails
+/// [`EvalReport::meets_thresholds`] no matter how low the `--min-*` floors
+/// are. Wire-contract failures stay a hard gate via
+/// [`Self::max_contract_failures`] (default `0`; the CLI never exposes a
+/// budget, so the shipped gate requires zero).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EvalThresholds {
     /// Minimum required semantic-state accuracy in `[0.0, 1.0]`.
@@ -220,6 +231,15 @@ pub struct EvalReport {
     pub needs_you: BinaryMetrics,
     /// Jev prompt/response wire contract check results.
     pub contract: ContractSummary,
+    /// Total number of non-state structural expectation mismatches across
+    /// all cases (ambiguity, wait reason, the `needs_you` attention flag,
+    /// attention reason, and tier/verdict-shape mismatches).
+    ///
+    /// This count is independent of the four aggregate classification
+    /// metrics and is always a hard gate in
+    /// [`EvalReport::meets_thresholds`]: a perfect accuracy/P/R/F1 run with
+    /// one drifted wait reason still fails the CLI.
+    pub structural_failures: usize,
     /// Per-case outcomes in dataset order.
     pub outcomes: Vec<CaseOutcome>,
 }
@@ -229,12 +249,16 @@ impl EvalReport {
     ///
     /// Each metric floor is an independent conjunct: one state mismatch no
     /// longer vetoes the whole run when the caller set a lower accuracy
-    /// floor. The contract-failure budget stays a hard structural gate.
+    /// floor. Two structural gates can never be relaxed by the `--min-*`
+    /// flags: [`Self::structural_failures`] must be zero unconditionally, and
+    /// the wire-contract failure count must stay within
+    /// [`EvalThresholds::max_contract_failures`] (zero for the CLI defaults).
     pub fn meets_thresholds(&self, thresholds: &EvalThresholds) -> bool {
         self.accuracy >= thresholds.min_accuracy
             && self.needs_you.precision() >= thresholds.min_precision
             && self.needs_you.recall() >= thresholds.min_recall
             && self.needs_you.f1() >= thresholds.min_f1
+            && self.structural_failures == 0
             && self.contract.failures.len() <= thresholds.max_contract_failures
     }
 
@@ -243,13 +267,14 @@ impl EvalReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "spawn-eval: {}/{} passed | accuracy={:.1}% | needs_you P={:.1}% R={:.1}% F1={:.1}% | contract={}/{} ok",
+            "spawn-eval: {}/{} passed | accuracy={:.1}% | needs_you P={:.1}% R={:.1}% F1={:.1}% | structural_failures={} | contract={}/{} ok",
             self.passed_cases,
             self.total_cases,
             self.accuracy * 100.0,
             self.needs_you.precision() * 100.0,
             self.needs_you.recall() * 100.0,
             self.needs_you.f1() * 100.0,
+            self.structural_failures,
             self.contract.passed,
             self.contract.total,
         );
@@ -319,6 +344,7 @@ mod tests {
             confusion,
             needs_you: BinaryMetrics::default(),
             contract: ContractSummary::default(),
+            structural_failures: 0,
             outcomes: Vec::new(),
         }
     }
@@ -373,6 +399,7 @@ mod tests {
             confusion,
             needs_you,
             contract: ContractSummary::default(),
+            structural_failures: 0,
             outcomes: Vec::new(),
         };
 
@@ -431,6 +458,7 @@ mod tests {
                 passed: 4,
                 failures: vec!["tier2_x: criteria order mismatch".to_string()],
             },
+            structural_failures: 0,
             outcomes: Vec::new(),
         };
 
@@ -440,5 +468,50 @@ mod tests {
             ..EvalThresholds::default()
         };
         assert!(report.meets_thresholds(&one_allowed));
+    }
+
+    /// R2 P2-1: a positive `structural_failures` count is an unconditional
+    /// hard gate even when all four aggregate metrics are exactly `1.0` and
+    /// there are no contract failures; relaxing every `--min-*` floor to
+    /// zero cannot rescue it.
+    #[test]
+    fn r2_structural_failures_are_unconditional_hard_gate() {
+        let mut confusion = ConfusionMatrix::default();
+        for state in SemanticState::ALL {
+            confusion.record(state, state);
+        }
+        let mut needs_you = BinaryMetrics::default();
+        needs_you.record(true, true);
+
+        let report = EvalReport {
+            total_cases: 5,
+            passed_cases: 4,
+            accuracy: 1.0,
+            confusion,
+            needs_you,
+            contract: ContractSummary::default(),
+            structural_failures: 1,
+            outcomes: Vec::new(),
+        };
+        assert!((report.accuracy - 1.0).abs() < f64::EPSILON);
+        assert!((report.needs_you.precision() - 1.0).abs() < f64::EPSILON);
+        assert!((report.needs_you.recall() - 1.0).abs() < f64::EPSILON);
+        assert!((report.needs_you.f1() - 1.0).abs() < f64::EPSILON);
+
+        assert!(!report.meets_thresholds(&EvalThresholds::default()));
+        let all_floors_zero = EvalThresholds {
+            min_accuracy: 0.0,
+            min_precision: 0.0,
+            min_recall: 0.0,
+            min_f1: 0.0,
+            max_contract_failures: 0,
+        };
+        assert!(!report.meets_thresholds(&all_floors_zero));
+
+        // With the structural count cleared, the perfect report passes the
+        // strict defaults.
+        let mut clean = report.clone();
+        clean.structural_failures = 0;
+        assert!(clean.meets_thresholds(&EvalThresholds::default()));
     }
 }
