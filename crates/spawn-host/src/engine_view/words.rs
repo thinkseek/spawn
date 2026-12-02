@@ -67,6 +67,17 @@ impl BwrapView {
         binds: &PlannedBinds<'_>,
     ) {
         let Some(target) = &self.config.canonical_workspace else {
+            // Codex R6 P2-6: without a canonical-workspace projection the
+            // exit-file path is used verbatim (it is already an absolute host
+            // path bound into the view's writable workspace); dropping it
+            // would leave the engine unable to report its exit marker.
+            if let Some(exit_file) = launch.exit_file {
+                words.extend([
+                    OsString::from("--setenv"),
+                    OsString::from("SPAWN_EXIT_FILE"),
+                    Path::new(exit_file).as_os_str().to_owned(),
+                ]);
+            }
             return;
         };
         let target_word = target.as_os_str().to_owned();

@@ -41,6 +41,28 @@ pub fn unique_scope_name(base: &str) -> String {
     format!("{prefix}-{}-{sequence}", std::process::id())
 }
 
+/// Process-wide sequence counter for PER-LAUNCH scope unit reminting
+/// (Codex R6 P2-3). The compiled [`CgroupV2Plan::scope_name`] is produced once
+/// by [`unique_scope_name`] and stays stable for plan assertions; every
+/// `prepare_launch`/`build_command` clone rewrites `--unit` through
+/// [`remint_scope_unit`] so two launches of one [`crate::backend::ExecutionPlan`]
+/// never collide on a transient systemd scope name.
+static LAUNCH_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Mint a fresh per-launch systemd unit name derived from the compiled scope
+/// name `compiled`.
+///
+/// The result is `{compiled}-l{pid}-{sequence}`: it keeps the compiled name
+/// as a prefix (so tests and logs can correlate a launch unit with its plan)
+/// and adds a process id plus a process-wide monotonic sequence, making every
+/// remint distinct within and across processes. The compiled name is already
+/// sanitized and length-capped, so the suffix keeps the unit well under the
+/// systemd unit-name limit.
+pub fn remint_scope_unit(compiled: &str) -> String {
+    let sequence = LAUNCH_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{compiled}-l{}-{sequence}", std::process::id())
+}
+
 /// Resource limits enforced on a sandboxed workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ResourceLimits {

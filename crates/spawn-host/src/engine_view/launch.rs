@@ -259,6 +259,15 @@ impl BwrapView {
         } else {
             native.argv.remove(0)
         };
+        // Pin `argv_index` values were captured against the full native argv
+        // whose word 0 is the bwrap program; removing that word shifts every
+        // remaining index down by one so `ExecutionPlan::prepare_launch`
+        // splices the exact slot (Codex R6 P1-1).
+        for pin in &mut native.pinned_mounts {
+            if let Some(index) = pin.argv_index.as_mut() {
+                *index = index.saturating_sub(1);
+            }
+        }
         ExecutionPlan {
             program: PathBuf::from(program_word),
             argv: native.argv,

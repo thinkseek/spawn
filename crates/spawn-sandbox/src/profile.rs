@@ -891,24 +891,19 @@ enum CargoScan {
     InsideBin,
 }
 
-/// Return the denied credential entry name found as any normal path component.
+/// Return the denied credential entry name found as any normal path
+/// component.
 ///
 /// Besides the static secret-store/file component lists, `.cargo` gets an
 /// explicit state machine: the `.cargo` directory itself and every direct
 /// child other than `registry` and `bin` (notably `credentials`,
 /// `credentials.toml`, `config.toml`, and `env`) are denied, while the
-/// `registry` cache tree and the `bin` shim directory are allowed and their
-/// components are still matched against the credential file names (so a
-/// `registry/.../credentials` or `bin/credentials` leaf is still caught).
-fn secret_entry_hit(path: &Path) -> Option<&'static str> {
-    secret_entry_hit_with_cargo(path, true)
-}
-
-/// As [`secret_entry_hit`], but `allow_cargo_registry == false` treats the
-/// `.cargo/registry` and `.cargo/bin` carve-outs as unavailable (every
-/// `.cargo` tree is credential-bearing). The gate preset toolchain binds
-/// audit with the carve-out enabled; audits of caller-mutated mount lists may
-/// use the stricter mode.
+/// `registry` cache tree and the `bin` shim directory are allowed ONLY when
+/// `allow_cargo_registry` is set and their components are still matched
+/// against the credential file names (so a `registry/.../credentials` or
+/// `bin/credentials` leaf is still caught). With `allow_cargo_registry ==
+/// false` every `.cargo` tree is credential-bearing (Codex R6 P1-5: writable
+/// workspace binds never receive the carve-out).
 fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
     let mut cargo: Option<CargoScan> = None;
     for component in path.components() {
@@ -950,10 +945,15 @@ fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Optio
 
 /// R5 P1-4 launch re-check for a regular-file gate bind: return the matched
 /// credential entry name when the pinned file's own path is a credential
-/// leaf (for example a `.pgpass` or `id_rsa` file). The `.cargo` toolchain
-/// carve-outs are enabled, matching the gate audit.
-pub(crate) fn gate_credential_name_hit(path: &Path) -> Option<&'static str> {
-    secret_entry_hit_with_cargo(path, true)
+/// leaf (for example a `.pgpass` or `id_rsa` file). The `.cargo`
+/// `registry`/`bin` carve-outs follow the record's
+/// [`crate::backend::AuditedDir::allow_cargo_exception`] flag (Codex R6
+/// P1-5): writable binds scan with the strict policy.
+pub(crate) fn gate_credential_name_hit(
+    path: &Path,
+    allow_cargo_exception: bool,
+) -> Option<&'static str> {
+    secret_entry_hit_with_cargo(path, allow_cargo_exception)
 }
 
 /// `candidate` is the shield root itself or an ancestor of `host_home`
@@ -1262,7 +1262,8 @@ fn check_symlink_target_safe_roots(
 /// `d_type`), symlinks are validated by
 /// [`check_symlink_target_safe_roots`] against `roots` and not descended, and
 /// real subdirectories are pushed onto the stack. Every visited entry path is
-/// run through [`secret_entry_hit`], so a credential store or file nested at
+/// run through [`secret_entry_hit_with_cargo`] (with the caller's cargo
+/// carve-out flag), so a credential store or file nested at
 /// any depth (for example `toolchain/root/.ssh/id_rsa` or
 /// `tree/nested/.pgpass`) is caught. Any unreadable directory or entry fails
 /// closed. Returns the offending entry path when one is found.
@@ -1333,10 +1334,17 @@ fn scan_tree_for_secret_entries(
 ///    stores/files and validate every symlink target (non-following walk).
 ///
 /// `role` is the caller-facing noun used in error messages.
+///
+/// `allow_cargo_exception` controls the explicit `.cargo/registry` and
+/// `.cargo/bin` carve-outs (Codex R6 P1-5): read-only approved toolchain
+/// binds pass `true`; the writable gate workspace (`tree_rw`) passes
+/// `false`, so a writable tree rooted at `~/.cargo/bin` is rejected as a
+/// credential/toolchain directory rather than granted the shim exception.
 fn validate_host_mapped_path(
     path: &Path,
     host_home: &Path,
     role: &str,
+    allow_cargo_exception: bool,
 ) -> Result<PathBuf, SandboxError> {
     let normalized = normalize_abs_path(path)?;
     let home = normalize_abs_path(host_home)?;
@@ -1362,7 +1370,7 @@ fn validate_host_mapped_path(
             ),
         ));
     }
-    if let Some(denied) = secret_entry_hit(&normalized) {
+    if let Some(denied) = secret_entry_hit_with_cargo(&normalized, allow_cargo_exception) {
         return Err(invalid_path(
             &normalized,
             format!("{role} crosses denied credential entry '{denied}'"),
@@ -1395,7 +1403,9 @@ fn validate_host_mapped_path(
                 ),
             ));
         }
-        if let Some(denied) = secret_entry_hit(&candidate_resolved) {
+        if let Some(denied) =
+            secret_entry_hit_with_cargo(&candidate_resolved, allow_cargo_exception)
+        {
             return Err(invalid_path(
                 &normalized,
                 format!(
@@ -1409,7 +1419,7 @@ fn validate_host_mapped_path(
             && let Some(secret_entry) = scan_tree_for_secret_entries(
                 &candidate_resolved,
                 &protected,
-                true,
+                allow_cargo_exception,
                 Some(&candidate_resolved),
             )?
         {
@@ -1458,12 +1468,14 @@ pub(crate) fn runtime_shield_covering(candidate: &Path) -> Option<&'static str> 
 /// bind-mounted after the home and runtime shields.
 ///
 /// See the private `validate_host_mapped_path` helper for the full
-/// lexical/real-path/entry checks.
+/// lexical/real-path/entry checks. The writable workspace never receives
+/// the `.cargo/registry`/`.cargo/bin` carve-outs (Codex R6 P1-5): a writable
+/// mount rooted at `~/.cargo/bin` (or any `.cargo` tree) must fail closed.
 pub fn validate_workspace_path(
     workspace: &Path,
     host_home: &Path,
 ) -> Result<PathBuf, SandboxError> {
-    validate_host_mapped_path(workspace, host_home, "workspace")
+    validate_host_mapped_path(workspace, host_home, "workspace", false)
 }
 
 /// Validate an explicit toolchain/SDK path approved for a read-only bind
@@ -1474,12 +1486,26 @@ pub fn validate_workspace_path(
 /// at a known credential store/secret file (including symlink aliases), and
 /// an existing directory must not directly contain credential entries.
 /// Approval is explicit per path; nothing under the real home is restored
-/// implicitly.
+/// implicitly. The read-only toolchain context keeps the `.cargo`
+/// `registry`/`bin` carve-outs (Codex R5 P2-5 / R6 P1-5).
+///
+/// A colon byte is rejected (Codex R6 P2-5): [`SandboxProfile::gate_build`]
+/// joins every approved toolchain directory into the colon-separated
+/// deterministic `PATH`, so a path containing `:` would split into two bogus
+/// entries.
 pub fn validate_approved_toolchain_path(
     path: &Path,
     host_home: &Path,
 ) -> Result<PathBuf, SandboxError> {
-    validate_host_mapped_path(path, host_home, "approved toolchain path")
+    if path.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Err(SandboxError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "approved toolchain path must not contain ':' because the gate PATH is \
+                     built by joining approved toolchain directories with ':'"
+                .to_string(),
+        });
+    }
+    validate_host_mapped_path(path, host_home, "approved toolchain path", true)
 }
 
 /// Build the protected-root list for a final gate bind-source audit: the four
@@ -1609,12 +1635,15 @@ pub(crate) fn audit_gate_bind_source(
                 }
             }
             if metadata.file_type().is_symlink() {
-                check_symlink_target_safe_roots(
-                    &src_norm,
-                    &roots,
-                    check_cargo_exception,
-                    Some(&approved_root),
-                )?;
+                // Codex R6 P2-4: the bind source ITSELF is a symlink. Passing
+                // `Some(&approved_root)` (the lenient-canonical form of this
+                // very link, i.e. its followed target) made the containment
+                // check compare the target against itself and bypass every
+                // protected-root rejection. The top-level link is therefore
+                // audited with NO approved root; only symlinks encountered
+                // INSIDE the verified target tree get `Some(&target_resolved)`
+                // below.
+                check_symlink_target_safe_roots(&src_norm, &roots, check_cargo_exception, None)?;
                 // Classify the link target without descending the link itself.
                 match std::fs::metadata(&src_norm) {
                     Ok(target_meta) if target_meta.is_dir() => {
@@ -1679,13 +1708,21 @@ pub(crate) fn audit_gate_bind_source(
 /// implementation dropped them and rebuilt an empty shield set), and
 /// `approved_root` preserves the internal-symlink containment carve-out used
 /// at plan time.
+///
+/// Codex R6 P1-5: `allow_cargo_exception` is the record's
+/// [`crate::backend::AuditedDir::allow_cargo_exception`] flag — `true` only
+/// for read-only toolchain binds; writable workspace rescans run with the
+/// strict `.cargo` policy.
 pub(crate) fn rescan_directory_credentials(
     src: &Path,
     shield_roots: &[PathBuf],
     approved_root: Option<&Path>,
+    allow_cargo_exception: bool,
 ) -> Result<(), SandboxError> {
     let roots = gate_audit_protected_roots(shield_roots);
-    if let Some(hit) = scan_tree_for_secret_entries(src, &roots, true, approved_root)? {
+    if let Some(hit) =
+        scan_tree_for_secret_entries(src, &roots, allow_cargo_exception, approved_root)?
+    {
         return Err(invalid_path(
             src,
             format!(
