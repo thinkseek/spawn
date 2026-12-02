@@ -162,6 +162,14 @@ export interface FeatureBlocker {
   agent_id: string | null;
   session_id: string | null;
   scenario: string | null;
+  since_ms: number | null;
+  red_ms: number | null;
+  probed_ms: number | null;
+  main: string | null;
+  current_main: string | null;
+  stale: boolean;
+  failure_count: number;
+  failures: string[];
 }
 
 export interface FeatureOwner {
@@ -466,6 +474,7 @@ function normalizeBlocker(value: unknown): FeatureBlocker | null {
   const raw = object(value);
   const kind = text(raw.kind);
   if (!kind) return null;
+  const failures = strings(raw.failures);
   return {
     kind,
     reason: optionalText(raw.reason),
@@ -475,6 +484,14 @@ function normalizeBlocker(value: unknown): FeatureBlocker | null {
     agent_id: optionalText(raw.agent_id),
     session_id: optionalText(raw.session_id),
     scenario: optionalText(raw.scenario),
+    since_ms: optionalNumber(raw.since_ms),
+    red_ms: optionalNumber(raw.red_ms),
+    probed_ms: optionalNumber(raw.probed_ms),
+    main: optionalText(raw.main),
+    current_main: optionalText(raw.current_main),
+    stale: bool(raw.stale),
+    failure_count: number(raw.failure_count, failures.length),
+    failures,
   };
 }
 
@@ -494,7 +511,7 @@ function normalizeOwner(value: unknown): FeatureOwner | null {
 function normalizeObjective(value: unknown): FeatureObjective {
   const raw = object(value);
   return {
-    id: optionalNumber(raw.id),
+    id: optionalNumber(raw.id) ?? optionalNumber(raw.objective),
     title: optionalText(raw.title),
     status: optionalText(raw.status),
   };
@@ -998,15 +1015,56 @@ export function backlogModeNote(mode: BacklogMode | null, locale: FeatureLocale)
   return locale === "zh" ? BACKLOG_MODE_ZH[mode].note : BACKLOG_MODE_EN[mode].note;
 }
 
+function shortSha(sha: string | null): string | null {
+  return sha ? sha.slice(0, 8) : null;
+}
+
 /** The blocker in one line. */
-export function blockerText(blocker: FeatureBlocker): string {
+export function blockerText(blocker: FeatureBlocker, locale: FeatureLocale = "en"): string {
+  const shortMain = shortSha(blocker.main);
+  const shortCurrent = shortSha(blocker.current_main);
+  if (locale === "zh") {
+    switch (blocker.kind) {
+      case "mission_halted":
+        return `任务已中止${blocker.reason ? `：${blocker.reason}` : ""}`;
+      case "mission_paused":
+        return `任务已暂停${blocker.reason ? `：${blocker.reason}` : ""}`;
+      case "main_red": {
+        const checkLabel = blocker.scenario ? ` ${blocker.scenario} ` : "";
+        if (blocker.stale) {
+          if (shortMain && shortCurrent) {
+            return `旧基线 ${shortMain} 的${checkLabel}检查曾失败（当前已推进至 ${shortCurrent}，等待复测）`;
+          }
+          if (shortMain) {
+            return `旧基线 ${shortMain} 的${checkLabel}检查曾失败（等待复测）`;
+          }
+          return `历史基线的${checkLabel}检查曾失败（等待复测）`;
+        }
+        const shaLabel = shortMain ? ` ${shortMain} ` : "";
+        const count = blocker.failure_count > 0 ? `（${blocker.failure_count} 项失败）` : "";
+        return `主干${shaLabel}检查${checkLabel}失败${count}`;
+      }
+      case "sent_back":
+        return `任务 #${blocker.task ?? "?"} 已退回修改${blocker.reason ? `：${blocker.reason}` : ""}`;
+      case "cancelled":
+        return `任务 #${blocker.task ?? "?"} 已取消${blocker.reason ? `：${blocker.reason}` : ""}`;
+      case "accepted_without_landing":
+        return "已在门禁外验收：未合并到主干";
+      default:
+        return blocker.kind;
+    }
+  }
   switch (blocker.kind) {
     case "mission_halted":
       return `mission halted${blocker.reason ? `: ${blocker.reason}` : ""}`;
     case "mission_paused":
       return `mission paused${blocker.reason ? `: ${blocker.reason}` : ""}`;
-    case "main_red":
-      return `main is red${blocker.scenario ? ` on ${blocker.scenario}` : ""}`;
+    case "main_red": {
+      if (blocker.stale) {
+        return `main was red${blocker.scenario ? ` on ${blocker.scenario}` : ""}${shortMain ? ` at ${shortMain}` : ""}${shortCurrent ? ` (now at ${shortCurrent}, awaiting re-check)` : " (awaiting re-check)"}`;
+      }
+      return `main is red${blocker.scenario ? ` on ${blocker.scenario}` : ""}${shortMain ? ` (${shortMain})` : ""}${blocker.failure_count > 0 ? ` · ${blocker.failure_count} failed` : ""}`;
+    }
     case "sent_back":
       return `task #${blocker.task ?? "?"} sent back${blocker.reason ? `: ${blocker.reason}` : ""}`;
     case "cancelled":
