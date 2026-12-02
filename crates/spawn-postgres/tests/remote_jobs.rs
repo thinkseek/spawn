@@ -1587,7 +1587,7 @@ fn v1_beat_disks_and_ram_budget_project_into_node_v1_and_nodes_v1() {
         .execute(
             "update spawn_node_state
                 set beat = beat || jsonb_build_object(
-                    'ephemeral_ram_budget_bytes', 'bad'::jsonb,
+                    'ephemeral_ram_budget_bytes', '\"bad\"'::jsonb,
                     'disks', $1::jsonb
                 )
               where name = 'ndisk1'",
