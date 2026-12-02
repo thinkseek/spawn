@@ -151,11 +151,17 @@ pub enum ControlRecordKind {
     BackupDrilledSync,
     /// `legacy.imported` record.
     LegacyImported,
+    /// `follow_up.set` record.
+    FollowUpSet,
+    /// `follow_up.cancelled` record.
+    FollowUpCancelled,
+    /// `follow_up.told` record.
+    FollowUpTold,
 }
 
 impl ControlRecordKind {
-    /// Every `ControlRecordKind` in canonical declaration order (71 variants).
-    pub const ALL: [Self; 71] = [
+    /// Every `ControlRecordKind` in canonical declaration order (74 variants).
+    pub const ALL: [Self; 74] = [
         Self::MissionAdded,
         Self::MissionConfigured,
         Self::MissionClosed,
@@ -227,6 +233,9 @@ impl ControlRecordKind {
         Self::BackupDrilledControllers,
         Self::BackupDrilledSync,
         Self::LegacyImported,
+        Self::FollowUpSet,
+        Self::FollowUpCancelled,
+        Self::FollowUpTold,
     ];
 
     /// Exact SQL `'type'` wire name.
@@ -303,6 +312,9 @@ impl ControlRecordKind {
             Self::BackupDrilledControllers => "backup.drilled.controllers",
             Self::BackupDrilledSync => "backup.drilled.sync",
             Self::LegacyImported => "legacy.imported",
+            Self::FollowUpSet => "follow_up.set",
+            Self::FollowUpCancelled => "follow_up.cancelled",
+            Self::FollowUpTold => "follow_up.told",
         }
     }
 

@@ -1,4 +1,4 @@
-//! The [`ControlRecord`] ADT (71 variants) and its compatible reading
+//! The [`ControlRecord`] ADT (74 variants) and its compatible reading
 //! ([`CompatControlRecord`]).
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use super::backup_records::{
     BackupBundledRecord, BackupDumpedRecord, BackupStoredRecord, BackupVerifiedRecord,
 };
 use super::coord_records::{DecisionRecordedRecord, TaskContractedRecord, TaskDriftedRecord};
+use super::follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUpToldRecord};
 use super::host_records::{
     AlertClearedRecord, AlertFiredRecord, AlertJudgedRecord, AlertUpdatedRecord,
     DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
@@ -265,6 +266,16 @@ pub enum ControlRecord {
     /// `legacy.imported` control record.
     #[serde(rename = "legacy.imported")]
     LegacyImported(LegacyImportedRecord),
+
+    /// `follow_up.set` control record.
+    #[serde(rename = "follow_up.set")]
+    FollowUpSet(FollowUpSetRecord),
+    /// `follow_up.cancelled` control record.
+    #[serde(rename = "follow_up.cancelled")]
+    FollowUpCancelled(FollowUpCancelledRecord),
+    /// `follow_up.told` control record.
+    #[serde(rename = "follow_up.told")]
+    FollowUpTold(FollowUpToldRecord),
 }
 
 /// Legacy/forward-compatible parse result for `control.recorded` rows.

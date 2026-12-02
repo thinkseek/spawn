@@ -89,6 +89,19 @@ pub(super) fn validate_control_record_strict(
             reject_extra(kind, &r.extra)?;
             r.outcome()?;
         }
+        ControlRecord::FollowUpSet(r) => {
+            reject_extra(kind, &r.extra)?;
+            if r.set_by.trim().is_empty() {
+                return Err(invariant_err(kind, "`set_by` must not be blank"));
+            }
+        }
+        ControlRecord::FollowUpCancelled(r) => {
+            reject_extra(kind, &r.extra)?;
+            if r.by.trim().is_empty() {
+                return Err(invariant_err(kind, "`by` must not be blank"));
+            }
+        }
+        ControlRecord::FollowUpTold(r) => reject_extra(kind, &r.extra)?,
         _ => {}
     }
     Ok(())

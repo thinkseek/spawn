@@ -96,6 +96,10 @@ impl ReplayState {
             // no task.
             ControlRecord::TaskContracted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::TaskDrifted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
+            // Follow-up ledger records (`follow_up.set/cancelled/told`) fold
+            // into `spawn_follow_ups` in SQL; the pure task-episode replay
+            // keeps no follow-up state, so they intentionally take the
+            // wildcard no-op below, like the other non-episode records.
             _ => {}
         }
     }
