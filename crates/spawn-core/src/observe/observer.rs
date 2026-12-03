@@ -72,9 +72,9 @@ fn elapsed_ms(started: Instant) -> u64 {
 /// judgement has been folded, narrowed and overlaid with the deterministic
 /// attention and trailing-`HUMAN:` rules.
 ///
-/// This is the single resolution shared by the live [`Observer`] and the
-/// offline `spawn-eval` golden replay, so the harness exercises exactly the
-/// production semantics instead of a copy that can drift.
+/// This is the single resolution used by the live [`Observer`] and the
+/// observer parity tests, so the tests exercise exactly the production
+/// semantics instead of a copy that can drift.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelVerdict {
     /// Final semantic state after perpetual folding and narrowing.
@@ -191,7 +191,7 @@ pub struct CertainVerdict {
 /// [`rules`].
 ///
 /// This is the single derivation used by [`Observer`]'s private `certain`
-/// helper and by the offline `spawn-eval` replay for both the
+/// helper and by the observer tier parity tests for both the
 /// `(Rules, Certain)` and the structural-mismatch `(Jev, Certain)` arms: the
 /// wait reason comes from [`wait_reason`], attention is exactly
 /// `state == SemanticState::Blocked`, and the attention reason is
