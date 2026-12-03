@@ -868,6 +868,32 @@ pub(crate) fn conflict_note(main: &str, merge: &Merge) -> String {
     }
 }
 
+/// The conflict review note for a task executed by a remote agent on a node
+/// (AR-5C). Unlike a resident session, a remote task has no workspace
+/// mounted on the integrator's host: the controller already folds the
+/// source's current `main` into the remote revision base at dispatch
+/// ([`crate::remote_main_sync::prepare_revision_base`]), and the dispatch
+/// prompt carries the capped sync block naming the merged files and, for a
+/// conflicted fold, the marked paths and the resolution instructions. The
+/// local-workspace merge's `Merge::NotMounted` paragraph (which tells a
+/// resident worker its pane will be resumed and main merged later) is
+/// therefore stale and is replaced by the remote wording; every other merge
+/// outcome keeps [`conflict_note`]'s text.
+pub(crate) fn conflict_note_remote(main: &str, merge: &Merge) -> String {
+    match merge {
+        Merge::NotMounted => format!(
+            "Your work conflicts with the source's current main ({main}). The integrator already \
+             merged that main into the starting base of your remote revision: when the fold \
+             conflicted, the dispatch prompt names the files carrying conflict markers and asks \
+             you to resolve every marked region keeping both sides' intent, remove all markers, \
+             run the build and tests, and commit the resolution as a new commit; when the fold \
+             was clean, verify the merged result with the build and tests before you report \
+             again."
+        ),
+        other => conflict_note(main, other),
+    }
+}
+
 /// What a task's brief says about `merge`, done right before the task was
 /// typed in, and about the clean merges recorded since the worker was last
 /// typed a delivery (`untold`: the files they changed,

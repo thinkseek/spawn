@@ -358,7 +358,19 @@ const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget
 /// brief is never cut (one too long fails, named); the review takes what
 /// is left of the bound, cut in the middle when longer ([`bounded_note`]):
 /// a gate's traceback keeps its first diagnosis and its last summary.
-fn task_prompt(task: i64, facts: &TaskFacts) -> Result<String, String> {
+///
+/// `sync` is the main-fold outcome [`crate::remote_main_sync::MainSync`]
+/// published for this dispatch (`None` for the pre-publish validation call
+/// and for non-revise tasks): when it names a clean or conflicted main
+/// sync, its capped paragraph is part of the skeleton the review note's
+/// budget is measured against, so the final prompt stays within
+/// [`MAX_PROMPT_BYTES`]. With `None` the bytes are exactly the historical
+/// prompt.
+fn task_prompt(
+    task: i64,
+    facts: &TaskFacts,
+    sync: Option<&crate::remote_main_sync::MainSync>,
+) -> Result<String, String> {
     if facts.state != "revise" {
         return prompt(&facts.brief);
     }
@@ -368,15 +380,24 @@ fn task_prompt(task: i64, facts: &TaskFacts) -> Result<String, String> {
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .unwrap_or("see the review");
-    let compose = |note: &str| {
-        format!(
+    let sync_block = crate::remote_main_sync::prompt_block(sync);
+    let compose = |note: &str, sync_block: &str| {
+        let mut text = format!(
             "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
              work is on your branch, where this session starts.",
             facts.brief.trim_end()
-        )
+        );
+        if !sync_block.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(sync_block);
+        }
+        text
     };
-    let bare = prompt(&compose(""))?;
-    prompt(&compose(&bounded_note(note, MAX_PROMPT_BYTES - bare.len())))
+    // The skeleton with an empty review note carries the sync block; the
+    // review note is cut to whatever room remains under the prompt cap.
+    let bare = prompt(&compose("", &sync_block))?;
+    let room = MAX_PROMPT_BYTES.saturating_sub(bare.len());
+    prompt(&compose(&bounded_note(note, room), &sync_block))
 }
 
 /// `note` within `room` bytes: whole when it fits; otherwise about the
@@ -433,7 +454,11 @@ pub(crate) fn dispatch(
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
     bound_to(store, task, &facts.agent_id, source)?;
-    let initial = task_prompt(task, &facts)?;
+    // Validate the prompt without the main-sync block first: a brief (or
+    // review) that cannot fit the inline cap is refused before any mirror
+    // merge or baseline publication runs. The final prompt, with the
+    // published base's sync block, is built after the base exists.
+    task_prompt(task, &facts, None)?;
     // Read before the base is published: a return of the agent's recorded
     // after it makes the base stale, and the delivery is refused; the base
     // must hold the one recorded now.
@@ -449,6 +474,7 @@ pub(crate) fn dispatch(
         returned.as_ref().map(|(_, commit)| commit.as_str()),
         lookup,
     )?;
+    let prompt = task_prompt(task, &facts, Some(&base.main_sync))?;
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
         id: &job_id,
@@ -456,7 +482,7 @@ pub(crate) fn dispatch(
         mission: facts.mission_id,
         repo: &base.repo,
         base: &base.base,
-        prompt: &initial,
+        prompt: &prompt,
         remote,
         artifacts: std::slice::from_ref(&base.baseline),
     });
@@ -478,6 +504,7 @@ pub(crate) fn dispatch(
         "delivered": true,
         "remote_job": job_id,
         "base": base.base,
+        "main_sync": crate::remote_main_sync::sync_kind(&base.main_sync),
         "engine": remote.engine,
         "model": remote.model,
         "attended_on": remote.attended_on,
@@ -869,7 +896,7 @@ fn collect_one(
         let why = format!("task {task}'s mission has no source");
         return valid(store, results, job, Collected::Unclaimed(why));
     };
-    let reported = match deliver_work(
+    let delivered = match deliver_work(
         store,
         root,
         job,
@@ -878,7 +905,7 @@ fn collect_one(
         &returned,
         staged.as_ref().map(StagedBundle::path),
     ) {
-        Ok(Some(reported)) => reported,
+        Ok(Some(delivered)) => delivered,
         Ok(None) => {
             let why = format!(
                 "task {task} is no longer delivered as {} or may not be reported: nothing \
@@ -890,7 +917,24 @@ fn collect_one(
         Err(Stop::Fault(failure)) => return fault(store, results, job, failure),
         Err(Stop::Later(why)) => return Collected::Later(why),
     };
-    report(store, results, job, task, returned.head, reported)
+    report(
+        store,
+        results,
+        job,
+        task,
+        delivered.head,
+        delivered.reported,
+    )
+}
+
+/// What `deliver_work` published for a return: the head the report and the
+/// reservation were recorded against (the safe revision tip when the
+/// conflict-marker guard rewrote an untouched conflicted merge) and the
+/// report outcome.
+#[derive(Debug)]
+struct DeliveredWork {
+    head: String,
+    reported: Result<bool, StoreError>,
 }
 
 /// A publication of `job`'s return that an earlier pass reserved and left
@@ -1144,7 +1188,7 @@ fn deliver_work(
     source: &str,
     returned: &AgentReturn,
     bundle: Option<&Path>,
-) -> Result<Option<Result<bool, StoreError>>, Stop> {
+) -> Result<Option<DeliveredWork>, Stop> {
     let mirror = crate::sources::ensure_mirror_within(
         root,
         Some(source),
@@ -1177,13 +1221,51 @@ fn deliver_work(
         }
         return Err(stop);
     }
+    // Marker-pollution guard: a revise base may itself be the controller's
+    // committed conflicted merge M (trailer `Spawn-Remote-Merge:
+    // conflicted`). If the agent returned M unchanged (`head == base`), it
+    // made no resolution commit. Publishing M to `refs/heads/spawn/<agent>`
+    // would fast-forward the agent's branch onto a tree full of conflict
+    // markers and record that polluted commit. Instead rewrite the return
+    // to the merge's first parent — the revision tip the branch already
+    // holds — and attach a clear note to the report; the reservation and
+    // the recorded commit then both name that safe head. The marker-bearing
+    // M stays reachable at `refs/spawn-remote-base/<agent>` and in the
+    // mirror.
+    let mut effective = returned.clone();
+    if crate::remote_main_sync::unresolved_conflict_return(&path, &returned.base, &returned.head)
+        .map_err(|error| Stop::Later(format!("check the conflict-marker trailer: {error}")))?
+    {
+        let safe_head =
+            crate::remote_main_sync::first_parent(&path, &returned.base).map_err(|error| {
+                Stop::Later(format!("read the conflicted base's first parent: {error}"))
+            })?;
+        eprintln!(
+            "integrate: task {} job {} returned the unresolved conflict base {} unchanged; \
+             recording against its first parent {} and leaving refs/heads/spawn/{} at the tip",
+            facts.id,
+            job.job_id,
+            crate::remote_main_sync::short_sha(&returned.base),
+            crate::remote_main_sync::short_sha(&safe_head),
+            facts.agent_id
+        );
+        effective.report = crate::remote_main_sync::guarded_return_report(
+            &facts.agent_id,
+            &returned.report,
+            &returned.base,
+            &safe_head,
+        );
+        // Last use of `safe_head`: move it into the effective return so the
+        // reservation and the recorded commit both name the safe tip.
+        effective.head = safe_head;
+    }
     let published = publish(
         store,
         &mirror,
         source,
         job,
         facts,
-        returned,
+        &effective,
         scratch.as_deref(),
     )?;
     if published.is_some()
@@ -1191,7 +1273,10 @@ fn deliver_work(
     {
         delete_scratch_ref(&mirror, scratch);
     }
-    Ok(published)
+    Ok(published.map(|reported| DeliveredWork {
+        head: effective.head,
+        reported,
+    }))
 }
 
 /// When a collector's hold of a mirror's lock, and the git run under it,
@@ -1725,6 +1810,7 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
     for wanted in [
         "refs/heads/main".to_string(),
         format!("refs/heads/spawn/{agent}"),
+        format!("{}{agent}", crate::remote_main_sync::REMOTE_BASE_REF_PREFIX),
     ] {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

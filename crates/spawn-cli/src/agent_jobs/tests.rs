@@ -1293,6 +1293,167 @@ fn a_task_sent_back_is_delivered_again_on_its_agents_branch() {
     assert!(prompt.starts_with("Fix the parser."), "{prompt}");
 }
 
+/// The marker-pollution guard end to end: a first round leaves the agent's
+/// `spawn/<agent>` at tip `T`; main then advances with a competing change
+/// to the same file, so the revise dispatch's main fold is a conflicted
+/// merge `M` (trailer, markers committed) published at
+/// `refs/spawn-remote-base/<agent>` and used as the job's base. When the
+/// node returns `M` unchanged (`head == base`, no bundle), collection must
+/// not push `M` to the agent's branch: the report and the reservation are
+/// recorded against `M^1 = T`, the branch stays at `T`, the guarded note is
+/// the task's latest report, and the return lock is settled.
+#[test]
+fn an_unresolved_conflicted_merge_return_is_recorded_against_the_tip() {
+    let world = World::new("marker_guard", "Fix the parser.");
+    // Round one: the agent works on main and its returned head becomes the
+    // source's refs/heads/spawn/<agent> tip T.
+    let (job1, epoch1, (base0, tip, bundle1)) = world.delivered_and_worked();
+    let (meta1, log1) = meta(
+        &job1,
+        epoch1,
+        Some(agent_return(&base0, &tip, &bundle1, "first round done")),
+    );
+    world.finish(&meta1, &log1, &bundle1);
+    let first = world.collect();
+    assert!(
+        matches!(first.as_slice(), [(_, Collected::Reported { head, .. })] if head == &tip),
+        "{first:?}"
+    );
+
+    // Main advances on the source with a competing addition of the same
+    // path the agent's tip added (work.txt): an add/add conflict when the
+    // revise base folds main into T.
+    push_competing_main_commit(&world);
+
+    // The judge sends the task back; the revise dispatch builds the
+    // conflicted merge base through the real publish path.
+    world
+        .store
+        .task_review(
+            world.task,
+            false,
+            "work.txt conflicts with current main: resolve the markers",
+            None,
+        )
+        .expect("sent back");
+    let said = world
+        .dispatch()
+        .expect("the revise dispatch records the conflicted sync");
+    assert_eq!(said["main_sync"], "conflicted", "{said}");
+    let merge = said["base"].as_str().expect("merge base sha").to_string();
+    let job2 = said["remote_job"].as_str().expect("job id").to_string();
+    assert_ne!(job2, job1);
+    let prompt = world.job(&job2).spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("prompt")
+        .to_string();
+    assert!(prompt.contains("conflict markers"), "{prompt}");
+    assert!(prompt.contains("work.txt"), "{prompt}");
+    assert_eq!(
+        world.job(&job2).base_commit.as_deref(),
+        Some(merge.as_str())
+    );
+
+    // The node leases the job and returns the conflicted merge unchanged:
+    // no resolution commit, no bundle (head == base).
+    let (leased, epoch2, _) = world.lease();
+    assert_eq!(leased, job2);
+    let returned = agent_return(&merge, &merge, &[], "the agent returned the marked merge");
+    let (meta2, log2) = meta(&job2, epoch2, Some(returned));
+    world.finish(&meta2, &log2, &[]);
+
+    let collected = world.collect();
+    let [(id, outcome)] = collected.as_slice() else {
+        panic!("one collected job: {collected:?}");
+    };
+    assert_eq!(id, &job2);
+    match outcome {
+        Collected::Reported { task, head } => {
+            assert_eq!(*task, world.task);
+            assert_eq!(
+                head, &tip,
+                "recorded against T = M^1, never the marker merge M"
+            );
+        }
+        other => panic!("expected Reported against the safe tip, got {other:?}"),
+    }
+
+    assert_marker_guard_settled(&world, &merge, &tip);
+}
+
+/// Clone the harness source into a scratch dir, add a competing `work.txt`
+/// on main and push it, recreating the add/add conflict with the agent tip
+/// (the agent's round-one work added the same path from the old main).
+fn push_competing_main_commit(world: &World) {
+    let advance = world.dir.0.join("main-advance");
+    let advance_s = advance.to_string_lossy().to_string();
+    git(&["clone", "-q", "--", &world.source, &advance_s]);
+    std::fs::write(
+        advance.join("work.txt"),
+        "main's competing work on work.txt\n",
+    )
+    .expect("write competing main file");
+    commit_in(&advance_s, "main adds competing work.txt");
+    git(&["-C", &advance_s, "push", "-q", "origin", "main"]);
+}
+
+/// Assert the marker-guard outcome after an unchanged conflicted return:
+/// `refs/heads/spawn/<agent>` stays at the safe tip `tip` (`M^1`), the
+/// dedicated base ref holds the marker merge `merge` in mirror and source,
+/// the latest `task.reported` names `tip` and carries the guard note with
+/// `merge`'s short SHA, no alert fired, and the return lock is deleted.
+fn assert_marker_guard_settled(world: &World, merge: &str, tip: &str) {
+    let agent = world.facts().agent_id;
+    assert_eq!(
+        world.agent_branch().as_deref(),
+        Some(tip),
+        "refs/heads/spawn/<agent> stays at the revision tip"
+    );
+    let base_ref = format!("{}{agent}", crate::remote_main_sync::REMOTE_BASE_REF_PREFIX);
+    assert_eq!(
+        world.mirror_ref(&base_ref).as_deref(),
+        Some(merge),
+        "the mirror's {base_ref} is M"
+    );
+    let listed = git(&["ls-remote", "--", &world.source, &base_ref]);
+    let source_sha = listed.split_whitespace().next().expect("source base ref");
+    assert_eq!(source_sha, merge, "the source's {base_ref} is M");
+    let reports = world.records("task.reported");
+    let latest = reports
+        .last()
+        .expect("two task reports (round one and guarded round two)");
+    assert_eq!(
+        latest["commit"].as_str(),
+        Some(tip),
+        "the report's commit is the safe tip"
+    );
+    let report_text = latest["report"].as_str().expect("report text");
+    assert!(
+        report_text.contains("returned the conflicted merge base"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains(&merge[..12]),
+        "the note names the conflict base short sha: {report_text}"
+    );
+    assert!(
+        world.records("alert.fired").is_empty(),
+        "no unreported alert"
+    );
+    let locks = world
+        .admin()
+        .query(
+            "select count(*) from spawn_remote_return_locks where task_id = $1",
+            &[&world.task],
+        )
+        .expect("lock count");
+    assert_eq!(
+        locks[0].get::<_, i64>(0),
+        0,
+        "the return lock was settled and deleted"
+    );
+}
+
 /// A task with a contract is refused before anything is published or
 /// queued: its report is a handoff sealed under the contract, which a
 /// remote agent does not seal. The ledger refuses its delivery too.
@@ -2430,23 +2591,23 @@ fn a_revisions_prompt_carries_its_review_within_the_bound() {
         contracted: false,
     };
     let revised =
-        task_prompt(7, &facts("Fix the parser.", Some("tabs still fail"))).expect("a prompt");
+        task_prompt(7, &facts("Fix the parser.", Some("tabs still fail")), None).expect("a prompt");
     assert!(
         revised.starts_with("Fix the parser.\n\nTask #7 was sent back"),
         "{revised}"
     );
     assert!(revised.contains("tabs still fail"), "{revised}");
     assert!(revised.ends_with(PROMPT_FOOTER), "{revised}");
-    let unnoted = task_prompt(7, &facts("Fix the parser.", None)).expect("a prompt");
+    let unnoted = task_prompt(7, &facts("Fix the parser.", None), None).expect("a prompt");
     assert!(unnoted.contains("see the review"), "{unnoted}");
     let assigned = TaskFacts {
         state: "assigned".to_string(),
         ..facts("Fix the parser.", Some("ignored"))
     };
-    assert_eq!(task_prompt(7, &assigned), prompt("Fix the parser."));
+    assert_eq!(task_prompt(7, &assigned, None), prompt("Fix the parser."));
     let full = "b".repeat(MAX_PROMPT_BYTES - PROMPT_FOOTER.len() - 2);
     assert!(prompt(&full).is_ok(), "the brief alone fits");
-    let refused = task_prompt(7, &facts(&full, Some("tabs"))).expect_err("past 6 KiB");
+    let refused = task_prompt(7, &facts(&full, Some("tabs")), None).expect_err("past 6 KiB");
     assert!(refused.contains("6144"), "{refused}");
 }
 
@@ -2476,7 +2637,7 @@ fn a_long_review_is_cut_in_its_middle_to_the_prompts_bound() {
         "\u{20ac}\u{e9}".repeat(1000)
     );
     assert!(note.len() > 5000, "{}", note.len());
-    let composed = task_prompt(7, &facts(&brief, &note)).expect("within the bound");
+    let composed = task_prompt(7, &facts(&brief, &note), None).expect("within the bound");
     assert!(composed.len() <= MAX_PROMPT_BYTES, "{}", composed.len());
     assert!(std::str::from_utf8(composed.as_bytes()).is_ok());
     assert!(composed.starts_with(&brief), "the brief whole");
@@ -2488,9 +2649,55 @@ fn a_long_review_is_cut_in_its_middle_to_the_prompts_bound() {
         let cut = bounded_note(&note, room);
         assert!(cut.len() <= room, "{room}: {}", cut.len());
     }
-    let refused = task_prompt(7, &facts(&"b".repeat(MAX_PROMPT_BYTES), &note))
+    let refused = task_prompt(7, &facts(&"b".repeat(MAX_PROMPT_BYTES), &note), None)
         .expect_err("a brief past the bound");
     assert!(refused.contains("shorten the brief"), "{refused}");
+}
+
+/// A revise prompt carrying a main-sync block stays within the inline cap:
+/// the block is part of the skeleton the review note's room is measured
+/// against, so even a long review is cut enough to leave the final prompt
+/// at or under [`MAX_PROMPT_BYTES`], and the sync wording is present.
+#[test]
+fn a_revisions_prompt_with_a_sync_block_stays_within_the_bound() {
+    let facts = |brief: &str, note: &str| TaskFacts {
+        id: 7,
+        mission_id: 3,
+        state: "revise".to_string(),
+        revisions: 2,
+        review_note: Some(note.to_string()),
+        brief: brief.to_string(),
+        agent_id: "agent_worker_w_7".to_string(),
+        session_id: "session_worker_w_7".to_string(),
+        source: None,
+        remote_job: None,
+        contracted: false,
+    };
+    let sync = crate::remote_main_sync::MainSync::Conflicted {
+        main: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        files: vec!["src/parser.rs".to_string(), "src/lexer.rs".to_string()],
+    };
+    let note = format!("gate traceback: {}\nfinal: 3 failed", "x".repeat(5_000));
+    let composed = task_prompt(7, &facts("Fix the parser.", &note), Some(&sync))
+        .expect("the sync block plus a cut note fits");
+    assert!(composed.len() <= MAX_PROMPT_BYTES, "{}", composed.len());
+    assert!(composed.contains("main (0123456789ab)"), "{composed}");
+    assert!(composed.contains("src/parser.rs"), "{composed}");
+    assert!(
+        composed.contains("Resolve every marked region"),
+        "{composed}"
+    );
+    assert!(composed.ends_with(PROMPT_FOOTER), "{composed}");
+    // The same sync block with a short note keeps the note whole.
+    let short = task_prompt(7, &facts("Fix the parser.", "tabs still fail"), Some(&sync))
+        .expect("short note fits");
+    assert!(short.contains("tabs still fail"), "{short}");
+    assert!(short.len() <= MAX_PROMPT_BYTES);
+    // UpToDate renders no block and is byte-identical to the None path.
+    let up_to_date = crate::remote_main_sync::MainSync::UpToDate;
+    let with_none = task_prompt(7, &facts("Fix the parser.", "tabs"), None).unwrap();
+    let with_up = task_prompt(7, &facts("Fix the parser.", "tabs"), Some(&up_to_date)).unwrap();
+    assert_eq!(with_none, with_up);
 }
 
 /// A shared results spool that cannot be read (its mount gone) holds up
