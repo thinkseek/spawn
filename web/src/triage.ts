@@ -212,15 +212,6 @@ export function triagePressFromEvent(
   };
 }
 
-/** Convenience: intent for an event in one call (used by the hook and tests). */
-export function triageIntentForEvent(
-  event: Parameters<typeof triagePressFromEvent>[0],
-  focus: { inText: boolean; modal: boolean },
-  armed: boolean,
-): TriageIntent {
-  return triageKeyIntent(triagePressFromEvent(event, focus, armed));
-}
-
 /** Whether a queue item can still receive an owner judgment via `r`/`w`
  * (R2 P1-3/P1-5): only an alert whose server subject carries no non-empty
  * verdict. An already-judged alert (`right`/`false`/`stale`/`duplicate`) is

@@ -18,6 +18,7 @@ import type { PollResult } from "./api.ts";
 import { appStore } from "./appStore.ts";
 import { useResource } from "./framework/react.ts";
 import { normalizeTaskDetail, type RsiTaskDetail } from "./rsi.ts";
+import type { LiveSignal, LiveTopic } from "./stream.ts";
 
 /** The exact endpoint URL the old `fetchTask(task, signal)` read. */
 export function taskGateUrl(task: number | string): string {
@@ -57,7 +58,7 @@ export function useTaskGateDetail(
     liveIntervalMs: settled ? TASK_GATE_SETTLED_INTERVAL_MS : TASK_GATE_ACTIVE_INTERVAL_MS,
   });
 
-  const snapshot = useResource<RsiTaskDetail>(appStore, url);
+  const snapshot = useResource<RsiTaskDetail, LiveSignal, LiveTopic>(appStore, url);
 
   useEffect(() => {
     appStore.configureCadence(url, {

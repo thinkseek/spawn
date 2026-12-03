@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import type { PollResult } from "./api.ts";
 import { appStore } from "./appStore.ts";
 import { useResource } from "./framework/react.ts";
+import type { LiveSignal, LiveTopic } from "./stream.ts";
 import { HOME_URL } from "./homeApi.ts";
 import type { Home } from "./homeModel.ts";
 
@@ -26,7 +27,7 @@ import type { Home } from "./homeModel.ts";
  * successful fold or the last state-changing error fold).
  */
 export function useHomePoll(intervalMs: number): PollResult<Home> {
-  const snapshot = useResource<Home>(appStore, HOME_URL);
+  const snapshot = useResource<Home, LiveSignal, LiveTopic>(appStore, HOME_URL);
 
   useEffect(() => {
     appStore.configureCadence(HOME_URL, {

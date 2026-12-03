@@ -15,7 +15,12 @@ Scope: `web/src` (the React/Vite console that `spawn serve` serves) and the brow
 | Polling | [api.ts](../web/src/api.ts) `usePoll`, [stream.ts](../web/src/stream.ts) | Intervals, live-stream stretch, cached first paint |
 | Writes | [approvals.ts](../web/src/approvals.ts), [input.ts](../web/src/input.ts) | Probe first, one idempotency key per act |
 | Browser suite | [web/e2e/](../web/e2e) and [scripts/web-e2e.sh](../scripts/web-e2e.sh) | The journeys of section 4 |
-| Pure tests | [web/test/](../web/test) (`node --test`, run by `rsi/scenarios/check-web.sh`) | Read models, plus the suite's geometry predicates (`e2eGeometry.test.ts`) |
+| Pure tests | [web/test/](../web/test) (`node --test`, run by `rsi/scenarios/check-web.sh`) | Read models, the geometry predicates (`e2eGeometry.test.ts`), the framework boundary ratchet and the MiniDom behavior suites |
+| Framework kernel | [framework/store.ts](../web/src/framework/store.ts) | Zero-import `ResourceStore<TSignal, TTopic>`: the reader, fresh-signal marker, topic resolver and every clock/timer/visibility/SSE/headers/fail/cadence knob are constructor-injected |
+| Boundary ratchet | [frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) | Comment-aware TypeScript-AST gate: no upward `../` specifier in `framework/`, every relative ref resolves inside it, the framework graph and the six app-shell modules are acyclic with pinned edges, `store.ts` is import-free, and the barrel exports `useKeyScrollAnchor` without re-exporting `../keys`/`../theme` |
+| App-shell wiring | [appStore.ts](../web/src/appStore.ts), [homeResource.ts](../web/src/homeResource.ts), [taskGateResource.ts](../web/src/taskGateResource.ts) | The shared `ResourceStore` singleton: `APP_STORE_MAX_ENTRIES = 64` LRU with pinned Home; `markFresh` from [validated.ts](../web/src/validated.ts) and `topicsOf` from [stream.ts](../web/src/stream.ts) injected; explicit `LiveSignal`/`LiveTopic` generics on both resources |
+| Triage and anchor behavior | [triage.ts](../web/src/triage.ts), [TriagePanel.tsx](../web/src/components/home/TriagePanel.tsx), [useKeyScrollAnchor.ts](../web/src/framework/useKeyScrollAnchor.ts) | Enabled-gated keyboard triage with the exact `spawn alert judge …` clipboard command; the scroll anchor survives consecutive zero-adjustment restores |
+| DOM-behavior teeth | [triage.test.ts](../web/test/triage.test.ts), [frameworkW5Hardening.test.ts](../web/test/frameworkW5Hardening.test.ts), [frameworkStore.test.ts](../web/test/frameworkStore.test.ts) | Zero-dependency fake window/document/clipboard/scroll harnesses mounting the real React 19 production tree: keydown attach/detach, clipboard parity, gate-log jump timestamp, anchor retention, LRU eviction, poll re-arm and sign-out AbortError |
 
 ## 2. Information architecture
 
@@ -156,3 +161,47 @@ To look at a scenario by hand: `node web/e2e/fixture-server.mjs --scenario remot
    `/api/home` (and `/api/fleet`'s `nodes`) are not hand-written: `web/e2e/home-answers.json` holds what `serve/home.rs`'s `build()` answered over the fixtures' own reads. Change those reads and build that answer again from them, so Home is never shown a figure the server would not send.
 3. Assert what the page asked for (`server.find`) as well as what it shows, and use `geometry.mjs` predicates for layout claims. Add a pure test for any new predicate.
 4. Add it to the table in section 4, and its files to `cap-web-e2e-journeys` in `docs/feature-map/registry.json`.
+
+## 7. Wave 6 Slice 1 — decoupled framework kernel and issue #484
+
+The Wave 6 web decouple turns `web/src/framework/` into a self-contained, acyclic kernel and closes the seven defects tracked in issue #484 (cache eviction, 304/anchor races, triage keyboard lifecycle, verdict parity, visibility seeding, poll re-arm across sign-out, and DOM-level behavior coverage). The slice adds no package and no browser dependency: behavior teeth run under `node --test` with a small MiniDom harness against the real React 19 production tree.
+
+### 7.1 The kernel boundary
+
+[framework/store.ts](../web/src/framework/store.ts) now contains **zero** module imports. `ResourceStore<TSignal = unknown, TTopic extends string = string>` takes every collaborator as a structural type or constructor option:
+
+- `ResourceReader<T>`: `read<T>(url, normalize, opts): Promise<T>` plus `etagOf(url): string | null`; `ResourceReadOptions` carries `signal`, `headers`, `fail?` and `isCurrent?`.
+- `FreshSignalMarker = (signal: AbortSignal) => AbortSignal` (default identity) — the app wires `markFresh` from [validated.ts](../web/src/validated.ts).
+- `TopicResolver<TSignal, TTopic>`: `(signal: TSignal) => readonly TTopic[]` (default `() => []`) — the app wires `topicsOf` from [stream.ts](../web/src/stream.ts).
+- `reader?`, `maxEntries?` and injectable clock, timer, visibility, SSE, headers, fail-builder and cadence knobs make every side effect deterministically testable.
+
+[framework/react.ts](../web/src/framework/react.ts) threads the two generics through `useResource` / `useResourceData`. [framework/index.ts](../web/src/framework/index.ts) exports `useKeyScrollAnchor` directly and no longer re-exports the app-shell `../keys.ts` / `../theme.ts` modules; consumers import those from their own modules. [appStore.ts](../web/src/appStore.ts) constructs the singleton with the real `Validated` reader, `markFresh`, `resolveTopics: topicsOf`, `maxEntries: APP_STORE_MAX_ENTRIES` (64) and the shared headers/fail builders. [homeResource.ts](../web/src/homeResource.ts) and [taskGateResource.ts](../web/src/taskGateResource.ts) name the app signal/topic generics explicitly (`<Home, LiveSignal, LiveTopic>` and `<RsiTaskDetail, LiveSignal, LiveTopic>`).
+
+[frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) ratchets the boundary with the TypeScript compiler API. The AST is comment-aware, so header prose that names `../validated.ts` is not a violation. It asserts: every `framework/*.ts(x)` relative specifier has no `../` and resolves to a file inside `framework/`; the internal import graph is acyclic; `store.ts` has no module refs at all; the induced six-module graph (`appStore`, `homeResource`, `taskGateResource`, `causalTrace`, `triage`, `api`) is acyclic with the exact decoupled edges (`appStore → api`; the two resources → `api` + `appStore`; the other three leaf modules); and the barrel carries the value export `useKeyScrollAnchor` with no keys/theme upward re-export.
+
+### 7.2 The seven #484 fixes
+
+| #484 | Fix | Enforcement |
+| --- | --- | --- |
+| 1 — bounded LRU | `maxEntries` evicts during register/release only entries with `refcount === 0` that are not `pinned`; `release()` aborts the entry controller when its refcount reaches 0. Home registers `pinned: true`; the app cap is `APP_STORE_MAX_ENTRIES = 64` | `frameworkStore.test.ts` LRU/abort cases |
+| 2 — 304 confirmation and anchor race | A 304 confirmation still publishes (`updatedAt` advances) while data references stay stable. `useKeyScrollAnchor` retains the pending anchor across consecutive commits whose scroll adjustment is zero; it consumes the anchor only on a real move or when the captured key vanishes | `useKeyScrollAnchor.ts`; W5 hardening test 35 (fixed and variable layouts, vanished key) |
+| 3 — triage effect gate | `useTriage` early-returns when `!enabled` (`acts.length > 0 || state.armed !== null`); the `keydown` listener is attached only for an active queue/armed session and removed when the queue empties | [triage.ts](../web/src/triage.ts), [TriagePanel.tsx](../web/src/components/home/TriagePanel.tsx) (guard at line 184); `triage.test.ts` test 18 spies add/remove |
+| 4 — verdict parity | `normalizeAlerts` in [api.ts](../web/src/api.ts) maps `verdict: optionalText(alert.verdict)`, carrying the owner verdict through wire normalization so already-judged alerts suppress the judge gesture and the Rust/TS parity fixtures stay deep-equal | `api.ts`; `triage.test.ts` judgeable/parity cases |
+| 5 — visibility seed | `ensureAppStoreBridge` seeds `appStore.setVisibility(document.visibilityState === "visible")` before any retain, guarded by `typeof document !== "undefined" && typeof document.visibilityState === "string"` | `appStore.ts` |
+| 6 — poll re-arm and sign-out | `refresh()` / `commitMutation()` re-arm the poll idempotently when a superseding read settles; a commit suspended across a sign-out wipe rejects with `AbortError` and starts no hand-off read; cancelled poll ticks settling after a resume re-arm no competing timer | `frameworkStore.test.ts` rearm/AbortError cases; W5 hardening tests 24–34 |
+| 7 — DOM behavior teeth | MiniDom harnesses with fake window/document/clipboard/scroll mount the real components: conditional keydown attach/detach with `preventDefault`, the exact clipboard payload `spawn alert judge command_failed:123 right` plus `copiedKey`, the gate-log button firing `onJumpGate(424242)` from the real `CausalChain` fixture, and the consecutive no-op anchor restore | `triage.test.ts` tests 18–19; `frameworkW5Hardening.test.ts` tests 35–36 |
+
+The Wave 5 hardening properties in `frameworkW5Hardening.test.ts` (reset epoch and abort-all, burst coalescing, the suspended ADT with total-refcount resume, re-entrant signed_out, late-cleanup timer drains) remain green alongside the new teeth.
+
+### 7.3 Dead code and feature-map registry
+
+The dead `fetchHome` wrapper was removed from [homeApi.ts](../web/src/homeApi.ts); the conservative unused-export audit removed only `triageIntentForEvent` from [triage.ts](../web/src/triage.ts). The `homeLegacy.ts` exports consumed by `rsi/scenarios/nightly/*.sh` (the raw `web/src/home.ts` JSON imports in `071.sh` / `051.sh`) are untouched.
+
+Exactly 15 paths were associated in [registry.json](../docs/feature-map/registry.json): five to `cap-web-shell-design-system` (`framework/useKeyScrollAnchor.ts`, `appStore.ts`, `test/frameworkBoundary.test.ts`, `test/frameworkW5Hardening.test.ts`, `test/webRenderSmoke.test.ts`); seven to `cap-web-dashboard` (`homeResource.ts`, `causalTrace.ts`, `triage.ts`, `components/causal/CausalChain.tsx`, `components/home/TriagePanel.tsx`, `test/causalTrace.test.ts`, `test/triage.test.ts`); one to `cap-web-missions-view` (`taskGateResource.ts`); two to `cap-web-session-trace-views` (`sessionSteps.ts`, `test/sessionSteps.test.ts`). `spawn features check` then reports `unassociated_wild: 0` / `stale_references: 0` (2074 in-scope files covered), and the `spawn-cli` help contract that runs the features check is green again. The PR #486 buckets — `crates/spawn-dsl/**`, `crates/spawn-gate/**`, `crates/spawn-eval/**`, `crates/spawn-sim/**`, `specs/**`, `web/src/generated/folds/**`, `web/test/fold*.test.ts`, `web/src/framework/decoders.ts`, `web/src/resources.ts`, `docs/architecture.md` — are untouched, as are `Cargo.toml`, `Cargo.lock`, `web/package.json` and `web/pnpm-lock.yaml`.
+
+### 7.4 Verification inventory
+
+- `node --test test/*.test.ts` in `web/`: **1067 tests, 1067 pass, 0 fail** (the pre-slice baseline was 1050/1050; the +17 net is 5 boundary tests, +8 `frameworkStore` #484 cases, +2 W5 MiniDom tests and +2 triage MiniDom tests). Standalone: `frameworkBoundary` 5/5, `frameworkStore` 26/26, `frameworkW5Hardening` 36/36, `triage` 19/19.
+- `./node_modules/.bin/tsc --noEmit` clean; `./node_modules/.bin/vite build` succeeds; `node scripts/contrast.mjs` reports every color pair within its minimum.
+- Repository root: `python3 -I scripts/check-docs.py` OK (33 markdown files, 281 links / 22 anchors, checksum sections, 51 registry features / 2598 file refs).
+- Rust: `cargo test --offline --locked -p spawn-core --test feature_coverage` → 16/16, including `real_project_registry_covers_every_in_scope_file_with_zero_drift`; `cargo test --offline --locked -p spawn-cli --test help offline_json_commands_return_stable_contract_schemas` → pass.

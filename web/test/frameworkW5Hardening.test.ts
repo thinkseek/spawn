@@ -1,26 +1,65 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { ResourceStore, type ResourceHandle } from "../src/framework/store.ts";
-import type { FetchLike, Validated } from "../src/validated.ts";
+import {
+  ResourceStore,
+  type ResourceHandle,
+  type ResourceReader,
+} from "../src/framework/store.ts";
+import { Validated, markFresh, type FetchLike } from "../src/validated.ts";
+import { topicsOf, type LiveSignal } from "../src/stream.ts";
+// Type-only here on purpose: the value import (and therefore React itself)
+// is loaded dynamically inside the DOM-behavior tests below, AFTER the
+// `process.env.NODE_ENV = "production"` assignment above — a static value
+// import would evaluate react's CJS entry during module-linking, before the
+// body sets NODE_ENV, and load the development build.
+import type { KeyScrollAnchorApi } from "../src/framework/useKeyScrollAnchor.ts";
+import { VirtualLayout } from "../src/framework/virtualList.ts";
+import type { CausalChain as CausalChainModel } from "../src/causalTrace.ts";
 
-// The R3 P1-1 integration tests dynamically import the REAL api.ts /
-// appStore.ts singleton. homeApi.ts imports the extensionless "./api"
-// specifier (valid for the Vite build, but bare Node ESM resolution does not
-// append .ts). This resolve fallback retries extensionless relative
-// specifiers with a .ts suffix, registered before those dynamic imports.
+// Production React build before any react import (the DOM-behavior tests at
+// the end of this file mount real React 19 roots through the MiniDom harness).
+process.env.NODE_ENV = "production";
+
+const ts = (await import("typescript")).default;
+const SRC = new URL("../src/", import.meta.url).href;
+
+// Combined loader prelude:
+//  - resolve: bundler-style extensionless relative imports under src
+//    (homeApi.ts imports the extensionless "./api"; the .tsx graph of the
+//    CausalChain DOM test imports "../ui");
+//  - load: Node strips types but knows no JSX, so transpile src .tsx with
+//    the same TypeScript settings as webRenderSmoke/agentsConsoleRendered.
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context);
-    } catch (error) {
-      if (specifier.startsWith(".") && !/\.[a-zA-Z0-9]+$/.test(specifier)) {
-        return nextResolve(`${specifier}.ts`, context);
+    if (
+      specifier.startsWith(".") &&
+      context.parentURL?.startsWith(SRC) &&
+      !/\.[cm]?[jt]sx?$/.test(specifier)
+    ) {
+      for (const suffix of [".ts", ".tsx"]) {
+        const url = new URL(specifier + suffix, context.parentURL);
+        if (existsSync(url)) return { url: url.href, shortCircuit: true };
       }
-      throw error;
     }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (!url.startsWith(SRC) || !url.split("?")[0].endsWith(".tsx")) {
+      return nextLoad(url, context);
+    }
+    const { outputText } = ts.transpileModule(readFileSync(new URL(url.split("?")[0]), "utf8"), {
+      fileName: fileURLToPath(url),
+      compilerOptions: {
+        jsx: ts.JsxEmit.ReactJSX,
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    return { format: "module", source: outputText, shortCircuit: true };
   },
 });
 
@@ -165,9 +204,15 @@ class ControlledFetch {
   }
 }
 
-function makeStore(cf: ControlledFetch, clock: ManualClock): ResourceStore {
-  return new ResourceStore({
-    fetch: cf.fetcher,
+function makeStore(cf: ControlledFetch, clock: ManualClock): ResourceStore<LiveSignal, string> {
+  // Wave 6 decoupling: the kernel receives the ETag/304 reader, the real
+  // fresh-signal marker and the SSE topic resolver as injections, matching
+  // web/src/appStore.ts production wiring. Without markFresh the fresh
+  // reset/reconcile reads below would send max-age=1 instead of no-cache.
+  return new ResourceStore<LiveSignal, string>({
+    reader: new Validated(cf.fetcher),
+    markFresh,
+    resolveTopics: topicsOf,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     now: () => clock.now,
@@ -573,7 +618,7 @@ test("P1-1e a reader invoking fail after reset gets AbortError and the injected 
     etagOf(): string | null {
       return null;
     },
-  } as unknown as Validated;
+  } as unknown as ResourceReader;
 
   const store = new ResourceStore({
     reader: fakeReader,
@@ -1987,4 +2032,520 @@ test("R6 P1 E2E: real appStore loading subscriber dispatches cross-tab signed_ou
     api.live.stop();
     await realWait(40);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #484 item 7 — real React 19 DOM-behavior teeth. The MiniDom below is
+// the same small tree harness as agentsConsoleRendered.test.ts (nodes,
+// attributes, listeners and capture-then-bubble event dispatch), extended
+// with Element.closest() and a matcher that also reads bare attribute
+// selectors and single-quoted values (the triage interactive-activation
+// selector `button, a, ..., [role='button'], [contenteditable='true']`
+// needs both). No layout/CSS/parser; react-dom's createRoot renders into it.
+// ---------------------------------------------------------------------------
+
+type MiniListener = (event: MiniEvent) => void;
+
+interface MiniEvent {
+  type: string;
+  target: MiniElement;
+  bubbles: boolean;
+  cancelable: boolean;
+  defaultPrevented: boolean;
+  timeStamp: number;
+  preventDefault(): void;
+  stopPropagation(): void;
+  [field: string]: unknown;
+}
+
+class MiniEventTarget {
+  #listeners = new Map<string, Set<MiniListener>>();
+
+  addEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
+    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
+    const set = this.#listeners.get(key) ?? new Set<MiniListener>();
+    set.add(listener);
+    this.#listeners.set(key, set);
+  }
+
+  removeEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
+    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
+    this.#listeners.get(key)?.delete(listener);
+  }
+
+  deliver(event: MiniEvent, capture: boolean): void {
+    for (const listener of [...(this.#listeners.get(`${event.type}:${capture}`) ?? [])]) {
+      listener(event);
+    }
+  }
+}
+
+class MiniNode extends MiniEventTarget {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: MiniDocument | null;
+  parentNode: MiniNode | null = null;
+  childNodes: MiniNode[] = [];
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
+    super();
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+  }
+
+  get isConnected(): boolean {
+    let node: MiniNode = this;
+    while (node.parentNode) node = node.parentNode;
+    return node.nodeType === 9;
+  }
+
+  appendChild<T extends MiniNode>(child: T): T {
+    return this.insertBefore(child, null);
+  }
+
+  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
+    child.parentNode?.removeChild(child);
+    const at = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
+    if (at < 0) throw new Error("insertBefore: the reference node is not a child");
+    this.childNodes.splice(at, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+
+  removeChild<T extends MiniNode>(child: T): T {
+    const at = this.childNodes.indexOf(child);
+    if (at < 0) throw new Error("removeChild: not a child");
+    this.childNodes.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  // react-dom's commit phase writes `textContent` (e.g. clearing a host
+  // node before a text commit); without this setter the assignment throws
+  // "only a getter" and aborts the whole root commit.
+  set textContent(text: string) {
+    for (const child of [...this.childNodes]) this.removeChild(child);
+    if (text && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(text));
+  }
+}
+
+class MiniText extends MiniNode {
+  nodeValue: string;
+
+  constructor(text: string, ownerDocument: MiniDocument) {
+    super(3, "#text", ownerDocument);
+    this.nodeValue = text;
+  }
+
+  override get textContent(): string {
+    return this.nodeValue;
+  }
+
+  override set textContent(text: string) {
+    this.nodeValue = text;
+  }
+}
+
+const MINI_HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+
+/** Match the small selector dialect the framework views and the triage guard
+ * use: comma lists, optional tag, and `[attr]` / `[attr="v"]` /
+ * `[attr='v']` / `[attr~="v"]`. The stricter `selectorMatcher` used by
+ * MiniDocument.querySelectorAll stays the react-dom style-lookup path. */
+function miniMatchesSelector(element: MiniElement, selector: string): boolean {
+  return selector.split(",").some((rawAlternative) => {
+    const alternative = rawAlternative.trim();
+    const shape = /^([a-zA-Z0-9-]+)?((?:\[[^\]]+\])*)$/.exec(alternative);
+    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
+    const tag = shape[1];
+    if (tag && element.nodeName !== tag.toUpperCase()) return false;
+    const predicates = [...shape[2].matchAll(
+      /\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]/g,
+    )];
+    for (const predicate of predicates) {
+      const name = predicate[1];
+      const operator = predicate[2] ?? "";
+      const wanted = predicate[3] ?? predicate[4] ?? predicate[5] ?? "";
+      const value = element.getAttribute(name);
+      if (value === null) return false;
+      if (operator === "") continue;
+      if (operator === "=") {
+        if (value !== wanted) return false;
+      } else if (operator === "~=") {
+        if (!value.split(/\s+/).includes(wanted)) return false;
+      } else {
+        throw new Error(`miniDom: unsupported selector operator ${operator} in ${selector}`);
+      }
+    }
+    return true;
+  });
+}
+
+class MiniElement extends MiniNode {
+  tagName: string;
+  namespaceURI: string;
+  style: Record<string, unknown> = {};
+  #attributes = new Map<string, string>();
+  onclick: unknown = null;
+  value?: string;
+  isContentEditable = false;
+
+  constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
+    super(1, namespaceURI === MINI_HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
+    this.tagName = this.nodeName;
+    this.namespaceURI = namespaceURI;
+  }
+
+  setAttribute(name: string, value: unknown): void {
+    this.#attributes.set(name, String(value));
+  }
+
+  setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
+    this.setAttribute(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.#attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.#attributes.has(name);
+  }
+
+  removeAttribute(name: string): void {
+    this.#attributes.delete(name);
+  }
+
+  get dataset(): Record<string, string> {
+    const data: Record<string, string> = {};
+    for (const [name, value] of this.#attributes) {
+      if (!name.startsWith("data-")) continue;
+      data[name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
+    }
+    return data;
+  }
+
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument?.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  /** Browser `closest`: this element first, then ancestors; null at the root. */
+  closest(selector: string): MiniElement | null {
+    for (let node: MiniNode | null = this; node instanceof MiniElement; node = node.parentNode) {
+      if (miniMatchesSelector(node, selector)) return node;
+    }
+    return null;
+  }
+
+  findAll(accept: (element: MiniElement) => boolean): MiniElement[] {
+    const found: MiniElement[] = [];
+    const walk = (node: MiniNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MiniElement) {
+          if (accept(child)) found.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return found;
+  }
+}
+
+function descendantElements(root: MiniNode): MiniElement[] {
+  const found: MiniElement[] = [];
+  const walk = (node: MiniNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof MiniElement) {
+        found.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return found;
+}
+
+/** The selectors react-dom looks its hoisted `<style>` elements up with. */
+function selectorMatcher(selector: string): (element: MiniElement) => boolean {
+  const alternatives = selector.split(",").map((part) => {
+    const shape = /^([a-z]+)((?:\[[a-z-]+(?:~?="[^"]*")?\])*)$/.exec(part.trim());
+    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
+    const tests = [...shape[2].matchAll(/\[([a-z-]+)(?:(~?=)"([^"]*)")?\]/g)].map(
+      ([, name, operator, wanted]) =>
+        (element: MiniElement) => {
+          const value = element.getAttribute(name);
+          if (value === null) return false;
+          if (operator === undefined) return true;
+          return operator === "=" ? value === wanted : value.split(/\s+/).includes(wanted);
+        },
+    );
+    return (element: MiniElement) =>
+      element.nodeName === shape[1].toUpperCase() && tests.every((test) => test(element));
+  });
+  return (element) => alternatives.some((matches) => matches(element));
+}
+
+class MiniDocument extends MiniNode {
+  documentElement: MiniElement;
+  head: MiniElement;
+  body: MiniElement;
+  activeElement: MiniElement;
+  defaultView: MiniWindow | null = null;
+  visibilityState = "visible";
+  hidden = false;
+  oninput: unknown = null;
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = this.appendChild(this.createElement("html"));
+    this.head = this.documentElement.appendChild(this.createElement("head"));
+    this.body = this.documentElement.appendChild(this.createElement("body"));
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, MINI_HTML_NAMESPACE, this);
+  }
+
+  createElementNS(namespaceURI: string, tag: string): MiniElement {
+    return new MiniElement(tag, namespaceURI, this);
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text, this);
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    return descendantElements(this).filter(selectorMatcher(selector));
+  }
+
+  querySelector(selector: string): MiniElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+class MiniStorage {
+  #items = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.#items.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.#items.set(key, String(value));
+  }
+  removeItem(key: string): void {
+    this.#items.delete(key);
+  }
+}
+
+class MiniWindow extends MiniEventTarget {
+  document: MiniDocument;
+  event: MiniEvent | undefined = undefined;
+  HTMLIFrameElement = class HTMLIFrameElement {};
+  CompositionEvent = class CompositionEvent {};
+  location = { href: "http://w6.test/", search: "", hash: "" };
+  history = { replaceState() {} };
+  localStorage = new MiniStorage();
+  sessionStorage = new MiniStorage();
+  setTimeout = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    setTimeout(handler, ms, ...args).unref();
+  setInterval = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    setInterval(handler, ms, ...args).unref();
+  clearTimeout = clearTimeout;
+  clearInterval = clearInterval;
+
+  constructor(document: MiniDocument) {
+    super();
+    this.document = document;
+    document.defaultView = this;
+  }
+}
+
+function installMiniDom(): MiniWindow {
+  const win = new MiniWindow(new MiniDocument());
+  for (const [name, value] of Object.entries({
+    window: win,
+    document: win.document,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+  })) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  return win;
+}
+
+/** Dispatch an event the way a browser does: capture down, bubble up, with
+ * `window.event` set meanwhile. */
+function miniFire(target: MiniElement, type: string, init: Record<string, unknown> = {}): MiniEvent {
+  const win = target.ownerDocument?.defaultView;
+  if (!win) throw new Error("miniFire: the target has no window");
+  if (!target.isConnected) throw new Error(`miniFire: the ${type} target is not in the document`);
+  let stopped = false;
+  const event: MiniEvent = {
+    type,
+    target,
+    bubbles: true,
+    cancelable: true,
+    defaultPrevented: false,
+    timeStamp: performance.now(),
+    preventDefault() {
+      event.defaultPrevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+    ...init,
+  };
+  const path: MiniEventTarget[] = [];
+  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
+  path.push(win);
+  win.event = event;
+  try {
+    for (const node of [...path].reverse()) {
+      if (!stopped) node.deliver(event, true);
+    }
+    for (const node of path) {
+      if (!stopped) node.deliver(event, false);
+    }
+  } finally {
+    win.event = undefined;
+  }
+  return event;
+}
+
+/** Let React's scheduler and every queued microtask reach a standstill. */
+async function miniSettle(): Promise<void> {
+  for (let turn = 0; turn < 8; turn += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+test("#484 item 2 useKeyScrollAnchor retains the pending anchor across zero-adjustment consecutive restores", async () => {
+  installMiniDom();
+  const React = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { useKeyScrollAnchor } = await import("../src/framework/useKeyScrollAnchor.ts");
+
+  let anchorApi: KeyScrollAnchorApi<number> | null = null;
+  function AnchorProbe() {
+    anchorApi = useKeyScrollAnchor<number>();
+    return React.createElement("div");
+  }
+
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container as unknown as Element);
+  root.render(React.createElement(AnchorProbe));
+  await miniSettle();
+  assert.ok(anchorApi, "the hook ran inside the real React root and published its API");
+  const api = anchorApi;
+
+  try {
+    const keys = Array.from({ length: 20 }, (_, i) => i);
+    // Fixed 28px rows: scrollTop 100 sits inside row 3 ([84,112)) at offset 16.
+    const fixed = VirtualLayout.fixed(20, 28);
+    const el = { scrollTop: 100, clientHeight: 200 } as unknown as HTMLDivElement;
+
+    api.capture(el, keys, fixed);
+    assert.equal(api.restore(el, keys, fixed), true, "first restore resolves the captured anchor");
+    assert.equal(el.scrollTop, 100, "a zero-adjustment restore leaves scrollTop at 100");
+    // Regression tooth for issue #484 item 2: the pre-fix hook consumed the
+    // anchor on this first no-op commit, so this second consecutive restore
+    // returned false and the following layout shift lost the anchor.
+    assert.equal(api.restore(el, keys, fixed), true, "second consecutive no-op restore still resolves (anchor retained)");
+    assert.equal(el.scrollTop, 100, "the retained anchor still holds scrollTop at 100");
+
+    // A consecutive commit with measured variable heights: row 0 is 60px,
+    // rows 1..19 are 28px, so row 3 starts at offset 116; target = 116 + 16.
+    const variable = VirtualLayout.variable([60, ...Array.from({ length: 19 }, () => 28)]);
+    assert.equal(api.restore(el, keys, variable), true, "the changed layout resolves the retained anchor");
+    assert.equal(el.scrollTop, 132, "the retained key-3 anchor restores to 116 + 16 = 132");
+
+    // Re-capture at the new position against the variable layout, then a
+    // commit whose keys no longer contain the anchored key.
+    api.capture(el, keys, variable);
+    const vanishedKeys = Array.from({ length: 20 }, (_, i) => 100 + i);
+    assert.equal(api.restore(el, vanishedKeys, variable), false, "a vanished anchored key resolves nothing");
+    assert.equal(el.scrollTop, 132, "a vanished key leaves the current scroll position untouched");
+  } finally {
+    root.unmount();
+    await miniSettle();
+  }
+});
+
+test("#484 item 7 CausalChain gate-log click invokes onJumpGate with the exact gateAtMs", async () => {
+  installMiniDom();
+  const React = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { CausalChain } = await import("../src/components/causal/CausalChain.tsx");
+
+  const chain: CausalChainModel = {
+    id: "chain-w6-dom",
+    source: "alert",
+    sourceKey: "alert:command_failed:123",
+    status: "main_red",
+    sessionId: "session_t",
+    nodes: [
+      {
+        stage: "commit", id: "n-commit", title: "a1b2c3d", meta: "candidate commit",
+        detail: "a1b2c3d4e5f6", atMs: 1_700_000_000_000, tone: "ok",
+        excerpt: null, excerptExpanded: null, excerptTruncated: false, jump: null,
+      },
+      {
+        stage: "checkpoint", id: "n-checkpoint", title: "gate #7", meta: "newest gated checkpoint",
+        detail: null, atMs: 1_700_000_001_000, tone: "warn",
+        excerpt: "checkpoint log: 861 ok / 0 fail", excerptExpanded: null,
+        excerptTruncated: false, jump: null,
+      },
+      {
+        stage: "report_revision", id: "n-report", title: "rev 3", meta: null,
+        detail: "report revision 3", atMs: 1_700_000_002_000, tone: "info",
+        excerpt: null, excerptExpanded: null, excerptTruncated: false, jump: null,
+      },
+      {
+        stage: "failing_scenario", id: "n-fail", title: "command_failed:123",
+        meta: "scenario command_failed exited 1", detail: "command_failed:123",
+        atMs: 424_242, tone: "bad",
+        excerpt: "panicked at scenario command_failed", excerptExpanded: "full bounded excerpt",
+        excerptTruncated: false,
+        jump: { target: "gate_log", gateAtMs: 424_242 },
+      },
+    ],
+  };
+
+  const jumps: number[] = [];
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container as unknown as Element);
+  root.render(
+    React.createElement(CausalChain, {
+      chain,
+      onJumpGate: (gateAtMs: number | null) => {
+        if (gateAtMs !== null) jumps.push(gateAtMs);
+      },
+    }),
+  );
+  await miniSettle();
+
+  const jumpButtons = container.findAll(
+    (element) => element.getAttribute("data-causal-jump") === "gate-log",
+  );
+  assert.equal(jumpButtons.length, 1, "the default failing-scenario inspector renders one gate-log jump");
+  assert.equal(jumpButtons[0].nodeName, "BUTTON");
+
+  miniFire(jumpButtons[0], "click", { button: 0, relatedTarget: null });
+  await miniSettle();
+  assert.deepEqual(jumps, [424_242], "the real React click path reports the fixture gate timestamp exactly");
+
+  root.unmount();
+  await miniSettle();
 });
