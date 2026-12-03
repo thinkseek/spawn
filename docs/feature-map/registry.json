@@ -3908,6 +3908,7 @@
         "web/src/stream.ts",
         "web/src/validated.ts",
         "web/test/agentAttach.test.ts",
+        "web/test/agentConsoleHelpers.test.ts",
         "web/test/agentRoster.test.ts",
         "web/test/agentRuntime.test.ts",
         "web/test/agentsConsoleRendered.test.ts",
