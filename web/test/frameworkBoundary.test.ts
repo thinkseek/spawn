@@ -30,9 +30,12 @@
 //      `homeResource`, `taskGateResource`, `causalTrace`, `triage`,
 //      `api` — form the exact pinned induced edge map and no cycle;
 //   F. `api.ts` remains the low-level reader leaf: it must not import
-//      `./framework/*`, `./appStore`, or `./storePoll`, and the deleted
-//      legacy `usePoll` identifier must never return as an export,
-//      declaration, import binding or call;
+//      `./framework/*`, `./appStore`, or `./storePoll`, it must carry ZERO
+//      `"react"` module imports (the deleted `useLiveStatus` was the last
+//      `useSyncExternalStore` user and the deleted legacy poll family was the
+//      last `useEffect`/`useRef`/`useState` user), and the deleted legacy
+//      `usePoll` identifier must never return as an export, declaration,
+//      import binding or call;
 //   G. `framework/index.ts` exports `useKeyScrollAnchor` directly and
 //      never re-exports the app-shell `../keys.ts` / `../theme.ts`.
 //
@@ -373,6 +376,27 @@ test("api.ts is the low-level reader leaf: no framework/appStore/storePoll edge 
   visitIdentifiers(sourceFile);
 
   assert.deepEqual(violations, [], "api.ts must stay a leaf below the unified poll stack");
+
+  // Post-#501 rebase ratchet: #501 deleted `useLiveStatus` (the last
+  // `useSyncExternalStore` consumer) and Slice 2 deleted the legacy poll
+  // family (the last `useEffect`/`useRef`/`useState` consumers), so the
+  // HTTP transport leaf must never import React again. Walk the AST for
+  // every static import module specifier and pin the exact bare `"react"`
+  // specifier to absent.
+  const specifiers: string[] = [];
+  const collectImportSpecifiers = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+      specifiers.push(node.moduleSpecifier.text);
+    }
+    ts.forEachChild(node, collectImportSpecifiers);
+  };
+  collectImportSpecifiers(sourceFile);
+  assert.ok(
+    !specifiers.includes("react"),
+    `api.ts must have zero "react" module imports; found react specifiers: ${specifiers
+      .filter((specifier) => specifier === "react")
+      .join(", ")}`,
+  );
 });
 
 test("framework/index.ts exports useKeyScrollAnchor directly and drops the keys/theme re-exports", () => {
