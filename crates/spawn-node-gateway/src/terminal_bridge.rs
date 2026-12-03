@@ -52,6 +52,24 @@ const MAX_HERDR_FRAME_PAYLOAD: usize = 256 * 1024;
 const POLL_TICK: Duration = Duration::from_millis(200);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const PING_STALE: Duration = Duration::from_secs(45);
+const UPGRADE_REPLAY_WINDOW: Duration = Duration::from_mins(5);
+const MAX_UPGRADE_REPLAY_ENTRIES: usize = 8192;
+
+/// Callback validating whether `(node_id, boot_id)` currently holds a fresh
+/// ledger-backed authorization in the gateway's key cache.
+pub type SessionAuthorizer = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// Outcome of admitting a `GET /node/v1/terminal-bridge` upgrade sequence for
+/// `(node_id, boot_id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradeAdmission {
+    /// Authorized and strictly fresher than any prior admitted upgrade for `(node_id, boot_id)`.
+    Admitted,
+    /// Authorization is missing, expired, or belongs to a different boot.
+    BeatFirst,
+    /// `(node_id, boot_id, seq)` does not strictly advance past a previously admitted upgrade.
+    Replay,
+}
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` response value for a valid
 /// base64-encoded 16-byte nonce `Sec-WebSocket-Key`.
@@ -240,9 +258,7 @@ fn encode_herdr_wire(wire_type: u8, payload: &[u8]) -> Option<Vec<u8>> {
 /// Dropping this handle without calling [`TerminalBridge::activate_attach`]
 /// automatically cancels the opened remote attach stream on the node.
 pub struct PendingAttach {
-    inner: Arc<BridgeInner>,
-    node_name: String,
-    session_id: u64,
+    session: Arc<NodeSession>,
     stream_id: String,
     /// Whether `herdr-core` emits `WIRE_RESIZE` frames for this passive observe stream.
     pub resize_notifications: bool,
@@ -259,12 +275,10 @@ impl PendingAttach {
 impl Drop for PendingAttach {
     fn drop(&mut self) {
         if self.armed {
-            self.inner.cancel_stream(
-                &self.node_name,
-                self.session_id,
-                self.stream_id.clone(),
-                "admin handshake aborted before upgrade",
-            );
+            let _ = self.session.send_cmd(SessionCmd::CancelStream {
+                stream_id: self.stream_id.clone(),
+                reason: "admin handshake aborted before upgrade".to_string(),
+            });
         }
     }
 }
@@ -293,6 +307,7 @@ enum SessionCmd {
 struct NodeSession {
     session_id: u64,
     node_id: String,
+    boot_id: String,
     node_name: String,
     cmd_tx: mpsc::Sender<SessionCmd>,
     wake_tx: Mutex<UnixStream>,
@@ -317,15 +332,21 @@ struct InventoryEntry {
     terminals: Vec<NodeTerminalSummary>,
 }
 
+#[derive(Default)]
+struct BridgeRegistry {
+    sessions_by_name: HashMap<String, Arc<NodeSession>>,
+    name_by_node_id: HashMap<String, String>,
+    inventories: HashMap<String, InventoryEntry>,
+}
+
 struct BridgeInner {
     next_id: AtomicU64,
     draining: AtomicBool,
-    sessions_by_name: Mutex<HashMap<String, Arc<NodeSession>>>,
-    name_by_node_id: Mutex<HashMap<String, String>>,
-    inventories: Mutex<HashMap<String, InventoryEntry>>,
-    last_upgrade_seq: Mutex<HashMap<String, (String, u64)>>,
-    waiters: Mutex<HashMap<String, mpsc::Sender<WaiterAnswer>>>,
+    registry: Mutex<BridgeRegistry>,
+    last_upgrade_seq: Mutex<HashMap<(String, String), (u64, Instant)>>,
+    waiters: Mutex<HashMap<(u64, String), mpsc::Sender<WaiterAnswer>>>,
     threads: Mutex<Vec<(u64, JoinHandle<()>)>>,
+    authorizer: Option<SessionAuthorizer>,
 }
 
 impl BridgeInner {
@@ -334,77 +355,90 @@ impl BridgeInner {
         format!("{prefix}{seq}")
     }
 
+    fn is_session_authorized(&self, node_id: &str, boot_id: &str) -> bool {
+        self.authorizer
+            .as_ref()
+            .is_none_or(|check| check(node_id, boot_id))
+    }
+
     fn current_session(&self, node_name: &str) -> Option<Arc<NodeSession>> {
-        self.sessions_by_name
+        let sess = self
+            .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .sessions_by_name
             .get(node_name)
-            .cloned()
-    }
-
-    fn cancel_stream(&self, node_name: &str, session_id: u64, stream_id: String, reason: &str) {
-        if let Some(session) = self.current_session(node_name)
-            && session.session_id == session_id
-        {
-            let _ = session.send_cmd(SessionCmd::CancelStream {
-                stream_id,
-                reason: reason.to_string(),
-            });
+            .cloned()?;
+        if !self.is_session_authorized(&sess.node_id, &sess.boot_id) {
+            sess.stop.store(true, Ordering::Relaxed);
+            sess.send_cmd(SessionCmd::Shutdown);
+            return None;
         }
+        Some(sess)
     }
 
-    fn fail_waiter(&self, id: &str, err: BridgeRpcError) {
+    fn fail_waiter(&self, session_id: u64, id: &str, err: BridgeRpcError) {
         if let Some(tx) = self
             .waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
+            .remove(&(session_id, id.to_string()))
         {
             let _ = tx.send(WaiterAnswer::Rpc(Err(err)));
         }
     }
 
+    fn fail_session_waiters(&self, session_id: u64, node_name: &str) {
+        let dropped: Vec<mpsc::Sender<WaiterAnswer>> = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<(u64, String)> = waiters
+                .keys()
+                .filter(|(sid, _)| *sid == session_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| waiters.remove(&key))
+                .collect()
+        };
+        for tx in dropped {
+            let _ = tx.send(WaiterAnswer::Rpc(Err(BridgeRpcError {
+                status: 503,
+                kind: "unavailable".to_string(),
+                message: format!("node {node_name} bridge session closed"),
+            })));
+        }
+    }
+
     fn cleanup_session(&self, node_id: &str, node_name: &str, session_id: u64) {
         {
-            let mut sessions = self
+            let mut reg = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            if reg
                 .sessions_by_name
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if sessions
                 .get(node_name)
                 .is_some_and(|cur| cur.session_id == session_id)
             {
-                sessions.remove(node_name);
+                reg.sessions_by_name.remove(node_name);
             }
-        }
-        {
-            let mut by_id = self
+            if reg
                 .name_by_node_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if by_id.get(node_id).is_some_and(|n| n == node_name) {
-                let still_has_session = self
+                .get(node_id)
+                .is_some_and(|n| n == node_name)
+                && reg
                     .sessions_by_name
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .contains_key(node_name);
-                if !still_has_session {
-                    by_id.remove(node_id);
-                }
+                    .get(node_name)
+                    .is_none_or(|cur| cur.node_id != node_id)
+            {
+                reg.name_by_node_id.remove(node_id);
             }
-        }
-        {
-            let mut inv = self
+            if reg
                 .inventories
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if inv
                 .get(node_name)
                 .is_some_and(|entry| entry.session_id == session_id)
             {
-                inv.remove(node_name);
+                reg.inventories.remove(node_name);
             }
         }
+        self.fail_session_waiters(session_id, node_name);
     }
 }
 
@@ -418,9 +452,10 @@ impl std::fmt::Debug for TerminalBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let count = self
             .inner
-            .sessions_by_name
+            .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .sessions_by_name
             .len();
         f.debug_struct("TerminalBridge")
             .field("connected_nodes", &count)
@@ -435,50 +470,82 @@ impl Default for TerminalBridge {
 }
 
 impl TerminalBridge {
-    /// Creates an empty terminal bridge manager.
+    /// Creates an empty terminal bridge manager without external key-cache authorization.
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// Creates a terminal bridge manager whose live sessions and upgrade
+    /// admissions enforce continuous authorization via `authorizer`.
+    pub fn with_authorizer(authorizer: SessionAuthorizer) -> Self {
+        Self::build(Some(authorizer))
+    }
+
+    fn build(authorizer: Option<SessionAuthorizer>) -> Self {
         Self {
             inner: Arc::new(BridgeInner {
                 next_id: AtomicU64::new(1),
                 draining: AtomicBool::new(false),
-                sessions_by_name: Mutex::new(HashMap::new()),
-                name_by_node_id: Mutex::new(HashMap::new()),
-                inventories: Mutex::new(HashMap::new()),
+                registry: Mutex::new(BridgeRegistry::default()),
                 last_upgrade_seq: Mutex::new(HashMap::new()),
                 waiters: Mutex::new(HashMap::new()),
                 threads: Mutex::new(Vec::new()),
+                authorizer,
             }),
         }
     }
 
-    /// Checks and advances the highest accepted upgrade `seq` for `(node_id, boot_id)`
-    /// to prevent signature replay within the clock skew window.
-    pub fn admit_upgrade_seq(&self, node_id: &str, boot_id: &str, seq: u64) -> bool {
+    /// Atomically checks authorization and advances the highest accepted upgrade
+    /// `seq` for `(node_id, boot_id)` to prevent cross-boot clobbering or replay
+    /// within the clock skew window.
+    pub fn admit_upgrade_seq(&self, node_id: &str, boot_id: &str, seq: u64) -> UpgradeAdmission {
         let mut guard = self
             .inner
             .last_upgrade_seq
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((prev_boot, prev_seq)) = guard.get(node_id)
-            && prev_boot == boot_id
-            && seq <= *prev_seq
-        {
-            return false;
+        if !self.inner.is_session_authorized(node_id, boot_id) {
+            return UpgradeAdmission::BeatFirst;
         }
-        guard.insert(node_id.to_string(), (boot_id.to_string(), seq));
-        true
+        let now = Instant::now();
+        let key = (node_id.to_string(), boot_id.to_string());
+        if let Some(&(prev_seq, recorded_at)) = guard.get(&key)
+            && now.saturating_duration_since(recorded_at) <= UPGRADE_REPLAY_WINDOW
+            && seq <= prev_seq
+        {
+            return UpgradeAdmission::Replay;
+        }
+        if !guard.contains_key(&key) && guard.len() >= MAX_UPGRADE_REPLAY_ENTRIES {
+            guard.retain(|_, (_, recorded_at)| {
+                now.saturating_duration_since(*recorded_at) <= UPGRADE_REPLAY_WINDOW
+            });
+            if guard.len() >= MAX_UPGRADE_REPLAY_ENTRIES
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, recorded_at))| *recorded_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, (seq, now));
+        UpgradeAdmission::Admitted
     }
 
     /// Accepts a freshly upgraded `GET /node/v1/terminal-bridge` WebSocket
-    /// transport for `(node_id, node_name)` and spawns its dedicated poll thread.
+    /// transport for `(node_id, boot_id, node_name)` and spawns its dedicated poll thread.
     pub fn attach_node(
         &self,
         node_id: &str,
+        boot_id: &str,
         node_name: &str,
         socket: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
     ) {
-        if self.inner.draining.load(Ordering::Relaxed) || !is_safe_node_name(node_name) {
+        if self.inner.draining.load(Ordering::Acquire)
+            || !is_safe_node_name(node_name)
+            || !self.inner.is_session_authorized(node_id, boot_id)
+        {
             let _ = socket.shutdown_both();
             return;
         }
@@ -498,34 +565,46 @@ impl TerminalBridge {
         let session = Arc::new(NodeSession {
             session_id,
             node_id: node_id.to_string(),
+            boot_id: boot_id.to_string(),
             node_name: node_name.to_string(),
             cmd_tx,
             wake_tx: Mutex::new(wake_tx),
             stop: AtomicBool::new(false),
         });
 
-        let previous = {
-            let mut by_id = self
+        let displaced = {
+            let mut reg = self
                 .inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.inner.draining.load(Ordering::Acquire) {
+                drop(reg);
+                let _ = socket.shutdown_both();
+                return;
+            }
+            let old_name = reg
                 .name_by_node_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let old_name = by_id.insert(node_id.to_string(), node_name.to_string());
-            let mut by_name = self
-                .inner
+                .insert(node_id.to_string(), node_name.to_string());
+            let mut prev = Vec::new();
+            if let Some(old) = reg
                 .sessions_by_name
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut prev = by_name.insert(node_name.to_string(), Arc::clone(&session));
-            if prev.is_none()
-                && let Some(prev_name) = old_name
+                .insert(node_name.to_string(), Arc::clone(&session))
+            {
+                prev.push(old);
+            }
+            reg.inventories.remove(node_name);
+            if let Some(prev_name) = old_name
                 && prev_name != node_name
             {
-                prev = by_name.remove(&prev_name);
+                reg.inventories.remove(&prev_name);
+                if let Some(old) = reg.sessions_by_name.remove(&prev_name) {
+                    prev.push(old);
+                }
             }
             prev
         };
-        if let Some(old) = previous {
+        for old in displaced {
             old.stop.store(true, Ordering::Relaxed);
             old.send_cmd(SessionCmd::Shutdown);
         }
@@ -556,32 +635,20 @@ impl TerminalBridge {
     }
 
     /// Evicts any live bridge session belonging to `node_id` (e.g. on ledger
-    /// `unknown_node` or `revoked` refusal).
+    /// `unknown_node` or `revoked` refusal). Replay high-water marks remain
+    /// retained across eviction until the replay window expires.
     pub fn evict_node(&self, node_id: &str) {
-        self.inner
-            .last_upgrade_seq
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(node_id);
         let evicted = {
-            let mut by_id = self
+            let mut reg = self
                 .inner
-                .name_by_node_id
+                .registry
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some(node_name) = by_id.remove(node_id) else {
+            let Some(node_name) = reg.name_by_node_id.remove(node_id) else {
                 return;
             };
-            self.inner
-                .inventories
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&node_name);
-            self.inner
-                .sessions_by_name
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&node_name)
+            reg.inventories.remove(&node_name);
+            reg.sessions_by_name.remove(&node_name)
         };
         if let Some(session) = evicted {
             session.stop.store(true, Ordering::Relaxed);
@@ -591,43 +658,41 @@ impl TerminalBridge {
 
     /// Shuts down all active node bridge sessions and joins their threads within `timeout`.
     pub fn drain(&self, timeout: Duration) {
-        self.inner.draining.store(true, Ordering::Relaxed);
+        self.inner.draining.store(true, Ordering::Release);
         let sessions: Vec<Arc<NodeSession>> = {
-            let mut map = self
+            let mut reg = self
                 .inner
-                .sessions_by_name
+                .registry
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let drained: Vec<_> = map.values().cloned().collect();
-            map.clear();
-            self.inner
-                .name_by_node_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.inner
-                .inventories
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.inner
-                .last_upgrade_seq
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+            let drained: Vec<_> = reg.sessions_by_name.drain().map(|(_, s)| s).collect();
+            reg.name_by_node_id.clear();
+            reg.inventories.clear();
             drained
         };
+        self.inner
+            .last_upgrade_seq
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         for session in sessions {
             session.stop.store(true, Ordering::Relaxed);
             session.send_cmd(SessionCmd::Shutdown);
         }
-        {
-            let mut waiters = self
-                .inner
-                .waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            waiters.clear();
+        let dropped_waiters: Vec<mpsc::Sender<WaiterAnswer>> = self
+            .inner
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        for tx in dropped_waiters {
+            let _ = tx.send(WaiterAnswer::Rpc(Err(BridgeRpcError {
+                status: 503,
+                kind: "unavailable".to_string(),
+                message: "node bridge is draining".to_string(),
+            })));
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -638,7 +703,9 @@ impl TerminalBridge {
                 .unwrap_or_else(PoisonError::into_inner);
             let still_running = handles.iter().any(|(_, h)| !h.is_finished());
             if !still_running {
-                for (_, handle) in handles.drain(..) {
+                let finished: Vec<_> = handles.drain(..).collect();
+                drop(handles);
+                for (_, handle) in finished {
                     let _ = handle.join();
                 }
                 return;
@@ -655,33 +722,40 @@ impl TerminalBridge {
     /// authoritatively stamped with each node's authenticated `<node>/<local>`.
     pub fn list_terminals(&self, scope: BridgeScope) -> Vec<DiscoveredTerminal> {
         let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
-        let connected: HashMap<String, u64> = self
-            .inner
-            .sessions_by_name
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(name, sess)| (name.clone(), sess.session_id))
-            .collect();
-        let inv = self
-            .inner
-            .inventories
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let candidates: Vec<(String, String, String, Vec<NodeTerminalSummary>)> = {
+            let reg = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            reg.inventories
+                .iter()
+                .filter_map(|(node_name, entry)| {
+                    let sess = reg.sessions_by_name.get(node_name)?;
+                    if sess.session_id != entry.session_id || entry.updated_at.elapsed() > max_age {
+                        return None;
+                    }
+                    Some((
+                        node_name.clone(),
+                        sess.node_id.clone(),
+                        sess.boot_id.clone(),
+                        entry.terminals.clone(),
+                    ))
+                })
+                .collect()
+        };
         let mut out = Vec::new();
-        for (node_name, entry) in inv.iter() {
-            if connected.get(node_name) != Some(&entry.session_id)
-                || entry.updated_at.elapsed() > max_age
-            {
+        for (node_name, node_id, boot_id, terminals) in candidates {
+            if !self.inner.is_session_authorized(&node_id, &boot_id) {
                 continue;
             }
-            for item in &entry.terminals {
+            for item in &terminals {
                 if scope == BridgeScope::SpawnManagedOnly
                     && !matches!(item.origin, TerminalOrigin::SpawnManaged { .. })
                 {
                     continue;
                 }
-                out.push(item.to_discovered(node_name));
+                out.push(item.to_discovered(&node_name));
             }
         }
         out.sort_by(|a, b| a.address.cmp(&b.address));
@@ -699,12 +773,14 @@ impl TerminalBridge {
             return Ok(());
         }
         let max_age = Duration::from_secs(INVENTORY_TTL_SECS);
-        let inv = self
+        let reg = self
             .inner
-            .inventories
+            .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = inv.get(node_name)
+        if let Some(sess) = reg.sessions_by_name.get(node_name)
+            && let Some(entry) = reg.inventories.get(node_name)
+            && entry.session_id == sess.session_id
             && entry.updated_at.elapsed() <= max_age
             && let Some(found) = entry.terminals.iter().find(|t| t.local == local)
             && !matches!(found.origin, TerminalOrigin::SpawnManaged { .. })
@@ -741,6 +817,17 @@ impl TerminalBridge {
                 message: format!("node {node_name} is not connected to terminal bridge"),
             });
         };
+        self.dispatch_to_session(&session, id, frame, timeout)
+    }
+
+    fn dispatch_to_session(
+        &self,
+        session: &Arc<NodeSession>,
+        id: &str,
+        frame: BridgeFrame,
+        timeout: Duration,
+    ) -> Result<WaiterAnswer, BridgeRpcError> {
+        let waiter_key = (session.session_id, id.to_string());
         let (tx, rx) = mpsc::channel();
         {
             let mut waiters = self
@@ -755,33 +842,46 @@ impl TerminalBridge {
                     message: "bridge request waiter capacity exceeded".to_string(),
                 });
             }
-            waiters.insert(id.to_string(), tx);
+            waiters.insert(waiter_key.clone(), tx);
         }
         if !session.send_cmd(SessionCmd::SendFrame(frame)) {
             self.inner
                 .waiters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(id);
+                .remove(&waiter_key);
             return Err(BridgeRpcError {
                 status: 503,
                 kind: "unavailable".to_string(),
-                message: format!("node {node_name} bridge session closed"),
+                message: format!("node {} bridge session closed", session.node_name),
             });
         }
-        if let Ok(answer) = rx.recv_timeout(timeout) {
-            Ok(answer)
-        } else {
-            self.inner
-                .waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(id);
-            Err(BridgeRpcError {
-                status: 504,
-                kind: "timed_out".to_string(),
-                message: format!("node {node_name} bridge request timed out"),
-            })
+        match rx.recv_timeout(timeout) {
+            Ok(answer) => Ok(answer),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.inner
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&waiter_key);
+                Err(BridgeRpcError {
+                    status: 503,
+                    kind: "unavailable".to_string(),
+                    message: format!("node {} bridge session closed", session.node_name),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&waiter_key);
+                Err(BridgeRpcError {
+                    status: 504,
+                    kind: "timed_out".to_string(),
+                    message: format!("node {} bridge request timed out", session.node_name),
+                })
+            }
         }
     }
 
@@ -887,7 +987,7 @@ impl TerminalBridge {
             cols,
             rows,
         });
-        let answer = self.dispatch_request(node_name, &stream_id, frame, timeout)?;
+        let answer = self.dispatch_to_session(&session, &stream_id, frame, timeout)?;
         let ready = match answer {
             WaiterAnswer::Attach(res) => res?,
             WaiterAnswer::Rpc(Err(err)) | WaiterAnswer::Snapshot(Err(err)) => return Err(err),
@@ -903,9 +1003,7 @@ impl TerminalBridge {
             return Err(err);
         }
         Ok(PendingAttach {
-            inner: Arc::clone(&self.inner),
-            node_name: node_name.to_string(),
-            session_id: session.session_id,
+            session,
             stream_id,
             resize_notifications: ready.resize_notifications,
             armed: true,
@@ -924,30 +1022,37 @@ impl TerminalBridge {
         let stream_id = pending.stream_id.clone();
         if socket.set_nonblocking(true).is_err() {
             let _ = socket.shutdown_both();
-            self.inner.cancel_stream(
-                &pending.node_name,
-                pending.session_id,
+            let _ = pending.session.send_cmd(SessionCmd::CancelStream {
                 stream_id,
-                "failed to set admin relay non-blocking",
-            );
+                reason: "failed to set admin relay non-blocking".to_string(),
+            });
             return;
         }
-        if let Some(session) = self.inner.current_session(&pending.node_name)
-            && session.session_id == pending.session_id
-            && session.send_cmd(SessionCmd::ActivateStream {
-                stream_id: stream_id.clone(),
-                sock: socket,
-                leftover,
-            })
-        {
+        let still_current = self
+            .inner
+            .is_session_authorized(&pending.session.node_id, &pending.session.boot_id)
+            && self
+                .inner
+                .current_session(&pending.session.node_name)
+                .is_some_and(|cur| cur.session_id == pending.session.session_id);
+        if !still_current {
+            let _ = socket.shutdown_both();
+            let _ = pending.session.send_cmd(SessionCmd::CancelStream {
+                stream_id,
+                reason: "node bridge session unavailable".to_string(),
+            });
             return;
         }
-        self.inner.cancel_stream(
-            &pending.node_name,
-            pending.session_id,
-            stream_id,
-            "node bridge session unavailable",
-        );
+        if !pending.session.send_cmd(SessionCmd::ActivateStream {
+            stream_id: stream_id.clone(),
+            sock: socket,
+            leftover,
+        }) {
+            let _ = pending.session.send_cmd(SessionCmd::CancelStream {
+                stream_id,
+                reason: "node bridge session unavailable".to_string(),
+            });
+        }
     }
 }
 
@@ -972,6 +1077,13 @@ impl RelayStream {
         }
         true
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsReadStatus {
+    Open,
+    Eof,
+    Error,
 }
 
 struct NodeLoopState {
@@ -1020,22 +1132,21 @@ impl NodeLoopState {
         true
     }
 
-    fn read_ws(&mut self) -> bool {
+    fn read_ws(&mut self) -> WsReadStatus {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match self.ws_sock.read(&mut buf) {
-                Ok(0) => return false,
+                Ok(0) => return WsReadStatus::Eof,
                 Ok(n) => {
                     self.last_rx = Instant::now();
                     if self.ws_rx.push_bytes(&buf[..n]).is_err() {
-                        return false;
+                        return WsReadStatus::Error;
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return false,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return WsReadStatus::Open,
+                Err(_) => return WsReadStatus::Error,
             }
         }
-        true
     }
 
     fn drain_ws_messages(&mut self) -> bool {
@@ -1075,7 +1186,7 @@ impl NodeLoopState {
             .waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
+            .remove(&(self.session.session_id, id.to_string()))
         {
             let _ = tx.send(answer);
         }
@@ -1089,21 +1200,18 @@ impl NodeLoopState {
             .waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&ready.stream_id)
+            .remove(&(self.session.session_id, stream_id.clone()))
         {
             if !is_ok {
                 self.pending_streams.remove(&stream_id);
             }
             let _ = tx.send(WaiterAnswer::Attach(Ok(ready)));
-        } else {
-            self.pending_streams.remove(&stream_id);
-            if is_ok {
-                // Caller already timed out before AttachReady arrived: close stream on node.
-                self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
-                    stream_id,
-                    reason: "caller timed out".to_string(),
-                }));
-            }
+        } else if self.pending_streams.remove(&stream_id).is_some() && is_ok {
+            // Caller already timed out before AttachReady arrived: close stream on node.
+            self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
+                stream_id,
+                reason: "caller timed out".to_string(),
+            }));
         }
     }
 
@@ -1113,19 +1221,25 @@ impl NodeLoopState {
         };
         match frame {
             BridgeFrame::Inventory(push) => {
-                let mut inv = self
+                let mut reg = self
                     .inner
-                    .inventories
+                    .registry
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                inv.insert(
-                    self.session.node_name.clone(),
-                    InventoryEntry {
-                        session_id: self.session.session_id,
-                        updated_at: Instant::now(),
-                        terminals: push.terminals,
-                    },
-                );
+                if reg
+                    .sessions_by_name
+                    .get(&self.session.node_name)
+                    .is_some_and(|cur| cur.session_id == self.session.session_id)
+                {
+                    reg.inventories.insert(
+                        self.session.node_name.clone(),
+                        InventoryEntry {
+                            session_id: self.session.session_id,
+                            updated_at: Instant::now(),
+                            terminals: push.terminals,
+                        },
+                    );
+                }
             }
             BridgeFrame::SnapshotResp(resp) => {
                 let res = match (resp.snapshot, resp.error) {
@@ -1203,6 +1317,48 @@ impl NodeLoopState {
         }
     }
 
+    fn activate_stream(
+        &mut self,
+        stream_id: String,
+        sock: Box<dyn BridgeSocket>,
+        leftover: Vec<u8>,
+    ) {
+        let buffered = self.pending_streams.remove(&stream_id).unwrap_or_default();
+        if self.streams.len() >= MAX_STREAMS_PER_NODE {
+            let _ = sock.shutdown_both();
+            self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
+                stream_id,
+                reason: "max concurrent streams exceeded".to_string(),
+            }));
+            return;
+        }
+        let mut stream = RelayStream {
+            sock,
+            admin_rx: leftover,
+            admin_tx: VecDeque::new(),
+            close_after_flush: false,
+        };
+        for (wire_type, payload) in buffered {
+            if !stream.queue_herdr_frame(wire_type, &payload) {
+                let _ = stream.sock.shutdown_both();
+                self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
+                    stream_id,
+                    reason: "pending relay buffer overflow".to_string(),
+                }));
+                return;
+            }
+        }
+        if let Some(err) = self.process_admin_rx(&stream_id, &mut stream) {
+            let _ = stream.sock.shutdown_both();
+            self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
+                stream_id,
+                reason: err,
+            }));
+            return;
+        }
+        self.streams.insert(stream_id, stream);
+    }
+
     fn drain_cmds(&mut self, cmd_rx: &mpsc::Receiver<SessionCmd>, wake_rx: &mut UnixStream) {
         let mut scratch = [0u8; 64];
         loop {
@@ -1218,6 +1374,7 @@ impl NodeLoopState {
                         && !is_safe_stream_id(&req.id)
                     {
                         self.inner.fail_waiter(
+                            self.session.session_id,
                             &req.id,
                             BridgeRpcError {
                                 status: 400,
@@ -1227,13 +1384,24 @@ impl NodeLoopState {
                         );
                         continue;
                     }
-                    if let BridgeFrame::AttachOpen(ref open) = frame
-                        && self
+                    if let BridgeFrame::AttachOpen(ref open) = frame {
+                        if self
                             .streams
                             .len()
                             .saturating_add(self.pending_streams.len())
-                            < MAX_STREAMS_PER_NODE
-                    {
+                            >= MAX_STREAMS_PER_NODE
+                        {
+                            self.inner.fail_waiter(
+                                self.session.session_id,
+                                &open.stream_id,
+                                BridgeRpcError {
+                                    status: 503,
+                                    kind: "busy".to_string(),
+                                    message: "max concurrent streams exceeded".to_string(),
+                                },
+                            );
+                            continue;
+                        }
                         self.pending_streams
                             .entry(open.stream_id.clone())
                             .or_default();
@@ -1244,45 +1412,7 @@ impl NodeLoopState {
                     stream_id,
                     sock,
                     leftover,
-                } => {
-                    let buffered = self.pending_streams.remove(&stream_id).unwrap_or_default();
-                    if self.streams.len() >= MAX_STREAMS_PER_NODE {
-                        let _ = sock.shutdown_both();
-                        self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
-                            stream_id,
-                            reason: "max concurrent streams exceeded".to_string(),
-                        }));
-                        continue;
-                    }
-                    let mut stream = RelayStream {
-                        sock,
-                        admin_rx: leftover,
-                        admin_tx: VecDeque::new(),
-                        close_after_flush: false,
-                    };
-                    let mut overflow = false;
-                    for (wire_type, payload) in buffered {
-                        if !stream.queue_herdr_frame(wire_type, &payload) {
-                            overflow = true;
-                            break;
-                        }
-                    }
-                    if overflow {
-                        let _ = stream.sock.shutdown_both();
-                        self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
-                            stream_id,
-                            reason: "pending relay buffer overflow".to_string(),
-                        }));
-                    } else if let Some(err) = self.process_admin_rx(&stream_id, &mut stream) {
-                        let _ = stream.sock.shutdown_both();
-                        self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
-                            stream_id,
-                            reason: err,
-                        }));
-                    } else {
-                        self.streams.insert(stream_id, stream);
-                    }
-                }
+                } => self.activate_stream(stream_id, sock, leftover),
                 SessionCmd::CancelStream { stream_id, reason } => {
                     self.pending_streams.remove(&stream_id);
                     if let Some(stream) = self.streams.remove(&stream_id) {
@@ -1447,13 +1577,20 @@ fn run_node_session(
         close_sent: false,
     };
 
-    if state.drain_ws_messages() {
+    if inner.is_session_authorized(&session.node_id, &session.boot_id) && state.drain_ws_messages()
+    {
         while !state.session.stop.load(Ordering::Relaxed)
             && !state.inner.draining.load(Ordering::Relaxed)
+            && state
+                .inner
+                .is_session_authorized(&state.session.node_id, &state.session.boot_id)
         {
             state.drain_cmds(cmd_rx, &mut wake_rx);
             if state.session.stop.load(Ordering::Relaxed)
                 || state.inner.draining.load(Ordering::Relaxed)
+                || !state
+                    .inner
+                    .is_session_authorized(&state.session.node_id, &state.session.boot_id)
             {
                 break;
             }
@@ -1498,7 +1635,17 @@ fn run_node_session(
                 );
             }
 
-            if !state.read_ws() || !state.drain_ws_messages() {
+            if !state
+                .inner
+                .is_session_authorized(&state.session.node_id, &state.session.boot_id)
+            {
+                break;
+            }
+            let ws_read = state.read_ws();
+            if matches!(ws_read, WsReadStatus::Error) || !state.drain_ws_messages() {
+                break;
+            }
+            if matches!(ws_read, WsReadStatus::Eof) {
                 break;
             }
             if !stream_ids.is_empty() {
@@ -1704,7 +1851,13 @@ mod tests {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
 
-        bridge.attach_node(&"a".repeat(64), "orb", Box::new(gw_sock), Vec::new());
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
 
         let inv = BridgeFrame::Inventory(TerminalInventoryPush {
             seq: 1,
@@ -1787,5 +1940,384 @@ mod tests {
         bridge.evict_node(&"a".repeat(64));
         bridge.drain(Duration::from_secs(2));
         assert!(bridge.list_terminals(BridgeScope::All).is_empty());
+    }
+
+    #[test]
+    fn admit_upgrade_seq_rejects_stale_boot_without_clobbering_new_boot() {
+        let keys = Arc::new(crate::cache::KeyCache::default());
+        let auth_keys = Arc::clone(&keys);
+        let bridge = TerminalBridge::with_authorizer(Arc::new(move |node_id, boot_id| {
+            auth_keys
+                .get(node_id)
+                .is_some_and(|cached| cached.boot_id == boot_id)
+        }));
+        let node_id = "a".repeat(64);
+        let key = spawn_node_proto::SigningKey::from_seed(&[1u8; 32])
+            .expect("seed")
+            .public_key();
+        keys.insert_with_name(
+            &node_id,
+            key,
+            "b".repeat(32).as_str(),
+            Some("orb".to_string()),
+        );
+
+        let new_boot = "b".repeat(32);
+        let old_boot = "c".repeat(32);
+        assert_eq!(
+            bridge.admit_upgrade_seq(&node_id, &new_boot, 1),
+            UpgradeAdmission::Admitted
+        );
+        assert_eq!(
+            bridge.admit_upgrade_seq(&node_id, &old_boot, 50),
+            UpgradeAdmission::BeatFirst
+        );
+        assert_eq!(
+            bridge.admit_upgrade_seq(&node_id, &new_boot, 1),
+            UpgradeAdmission::Replay
+        );
+        assert_eq!(
+            bridge.admit_upgrade_seq(&node_id, &new_boot, 2),
+            UpgradeAdmission::Admitted
+        );
+    }
+
+    #[test]
+    fn expired_authorization_terminates_live_session_and_hides_terminals() {
+        let authorized = Arc::new(AtomicBool::new(true));
+        let auth_flag = Arc::clone(&authorized);
+        let bridge = Arc::new(TerminalBridge::with_authorizer(Arc::new(move |_, _| {
+            auth_flag.load(Ordering::Acquire)
+        })));
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let node_id = "a".repeat(64);
+        let boot_id = "b".repeat(32);
+        bridge.attach_node(&node_id, &boot_id, "orb", Box::new(gw_sock), Vec::new());
+
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![sample_node_terminal("t1", true)],
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
+            .unwrap();
+        for _ in 0..50 {
+            if !bridge.list_terminals(BridgeScope::All).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(bridge.list_terminals(BridgeScope::All).len(), 1);
+
+        authorized.store(false, Ordering::Release);
+        assert!(bridge.list_terminals(BridgeScope::All).is_empty());
+        let err = bridge
+            .snapshot("orb", "t1", BridgeScope::All, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+
+        // Poll loop stops on unauthorized state and sends WS Close (0x8).
+        let (opcode, _) = read_server_ws_frame(&mut node_sock);
+        assert_eq!(opcode, OPCODE_CLOSE);
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    fn sample_raw_snapshot(local: &str, raw_vt: &str, turn: u64) -> RemoteRawSnapshot {
+        RemoteRawSnapshot {
+            local: local.to_string(),
+            origin: TerminalOrigin::SpawnManaged {
+                owner_session: "supervisor".to_string(),
+                terminal_name: local.to_string(),
+                workspace: None,
+            },
+            state: TerminalLiveState::Live { pid: Some(7) },
+            cols: 80,
+            rows: 24,
+            title: None,
+            raw_vt: Some(raw_vt.to_string()),
+            raw_text: None,
+            how: None,
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: None,
+            agent_status: AgentStatus::Idle,
+            turn,
+        }
+    }
+
+    fn spawn_spoof_mac_node(
+        mut node_mac: UnixStream,
+        id_rx: mpsc::Receiver<String>,
+        done_rx: mpsc::Receiver<()>,
+    ) -> thread::JoinHandle<()> {
+        use spawn_node_proto::terminal_bridge::{BridgeRpcResponse, BridgeSnapshotResponse};
+
+        thread::spawn(move || {
+            for seq in 1..=2u64 {
+                let req_id = id_rx.recv().unwrap();
+                let forged = if seq == 1 {
+                    BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
+                        id: req_id,
+                        snapshot: Some(sample_raw_snapshot("forged", "forged", 99)),
+                        error: None,
+                    }))
+                } else {
+                    BridgeFrame::RpcResp(BridgeRpcResponse {
+                        id: req_id,
+                        result: Some(BridgeRpcResult::Keys {
+                            status: Some("forged".to_string()),
+                            turn: 99,
+                        }),
+                        error: None,
+                    })
+                };
+                node_mac
+                    .write_all(&mask_client_frame(
+                        OPCODE_TEXT,
+                        &encode_bridge_frame(&forged).unwrap(),
+                    ))
+                    .unwrap();
+                let marker = BridgeFrame::Inventory(TerminalInventoryPush {
+                    seq,
+                    terminals: vec![sample_node_terminal(&format!("m{seq}"), true)],
+                });
+                node_mac
+                    .write_all(&mask_client_frame(
+                        OPCODE_TEXT,
+                        &encode_bridge_frame(&marker).unwrap(),
+                    ))
+                    .unwrap();
+                done_rx.recv().unwrap();
+            }
+        })
+    }
+
+    fn spawn_spoof_orb_node(
+        bridge_orb: Arc<TerminalBridge>,
+        mut node_orb: UnixStream,
+        id_tx: mpsc::Sender<String>,
+        done_tx: mpsc::Sender<()>,
+    ) -> thread::JoinHandle<()> {
+        use spawn_node_proto::terminal_bridge::{BridgeRpcResponse, BridgeSnapshotResponse};
+
+        thread::spawn(move || {
+            for step in 1..=2u64 {
+                let (op, bytes) = read_server_ws_frame(&mut node_orb);
+                assert_eq!(op, OPCODE_TEXT);
+                let marker = format!("mac24/m{step}");
+                let real = match parse_bridge_frame(&bytes).unwrap() {
+                    BridgeFrame::SnapshotReq(req) => {
+                        id_tx.send(req.id.clone()).unwrap();
+                        wait_for_marker(&bridge_orb, &marker);
+                        done_tx.send(()).unwrap();
+                        BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
+                            id: req.id,
+                            snapshot: Some(sample_raw_snapshot("t1", "real", 2)),
+                            error: None,
+                        }))
+                    }
+                    BridgeFrame::RpcReq(req) => {
+                        id_tx.send(req.id.clone()).unwrap();
+                        wait_for_marker(&bridge_orb, &marker);
+                        done_tx.send(()).unwrap();
+                        BridgeFrame::RpcResp(BridgeRpcResponse {
+                            id: req.id,
+                            result: Some(BridgeRpcResult::Keys {
+                                status: Some("idle".to_string()),
+                                turn: 7,
+                            }),
+                            error: None,
+                        })
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                };
+                node_orb
+                    .write_all(&mask_client_frame(
+                        OPCODE_TEXT,
+                        &encode_bridge_frame(&real).unwrap(),
+                    ))
+                    .unwrap();
+            }
+        })
+    }
+
+    fn wait_for_marker(bridge: &TerminalBridge, marker: &str) {
+        for _ in 0..100 {
+            if bridge
+                .list_terminals(BridgeScope::All)
+                .iter()
+                .any(|t| t.address == marker)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn cross_node_waiter_reply_spoofing_is_ignored() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_orb, node_orb) = UnixStream::pair().unwrap();
+        let (gw_mac, node_mac) = UnixStream::pair().unwrap();
+        for s in [&node_orb, &node_mac] {
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        }
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_orb),
+            Vec::new(),
+        );
+        bridge.attach_node(
+            &"c".repeat(64),
+            &"d".repeat(32),
+            "mac24",
+            Box::new(gw_mac),
+            Vec::new(),
+        );
+
+        let (id_tx, id_rx) = mpsc::channel::<String>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mac_thread = spawn_spoof_mac_node(node_mac, id_rx, done_rx);
+        let orb_thread = spawn_spoof_orb_node(Arc::clone(&bridge), node_orb, id_tx, done_tx);
+
+        let snap = bridge
+            .snapshot("orb", "t1", BridgeScope::All, Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(snap.local, "t1");
+        assert_eq!(snap.raw_vt.as_deref(), Some("real"));
+
+        let rpc = bridge
+            .rpc(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                BridgeRpcCommand::Keys {
+                    keys: vec!["Enter".to_string()],
+                },
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert!(matches!(rpc, BridgeRpcResult::Keys { turn: 7, .. }));
+
+        orb_thread.join().unwrap();
+        mac_thread.join().unwrap();
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn drain_and_concurrent_session_cleanup_never_deadlock() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let mut keep_alive = Vec::new();
+        for idx in 0..16u8 {
+            let (gw_sock, node_sock) = UnixStream::pair().unwrap();
+            let node_id = format!("{:064x}", u64::from(idx / 4) + 1);
+            let boot_id = format!("{:032x}", u64::from(idx) + 1);
+            bridge.attach_node(&node_id, &boot_id, "orb", Box::new(gw_sock), Vec::new());
+            if idx % 3 == 0 {
+                drop(node_sock);
+            } else {
+                keep_alive.push(node_sock);
+            }
+        }
+        bridge.evict_node(&format!("{:064x}", 1));
+        bridge.drain(Duration::from_secs(2));
+        assert!(bridge.list_terminals(BridgeScope::All).is_empty());
+    }
+
+    #[test]
+    fn prepare_attach_binds_session_id_and_reconnect_cancels_cleanly() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_1, mut node_1) = UnixStream::pair().unwrap();
+        node_1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_1
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let node_id = "a".repeat(64);
+        bridge.attach_node(&node_id, &"b".repeat(32), "orb", Box::new(gw_1), Vec::new());
+
+        let node_1_thread = thread::spawn(move || {
+            let (op, bytes) = read_server_ws_frame(&mut node_1);
+            assert_eq!(op, OPCODE_TEXT);
+            let open = match parse_bridge_frame(&bytes).unwrap() {
+                BridgeFrame::AttachOpen(open) => open,
+                other => panic!("expected AttachOpen, got {other:?}"),
+            };
+            let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+                stream_id: open.stream_id.clone(),
+                resize_notifications: true,
+                error: None,
+            });
+            node_1
+                .write_all(&mask_client_frame(
+                    OPCODE_TEXT,
+                    &encode_bridge_frame(&ready).unwrap(),
+                ))
+                .unwrap();
+            let (op2, cancel_bytes) = read_server_ws_frame(&mut node_1);
+            if op2 == OPCODE_TEXT {
+                match parse_bridge_frame(&cancel_bytes).unwrap() {
+                    BridgeFrame::AttachClose(close) => assert_eq!(close.stream_id, open.stream_id),
+                    other => panic!("expected AttachClose, got {other:?}"),
+                }
+            } else {
+                assert_eq!(op2, OPCODE_CLOSE);
+            }
+        });
+
+        let pending = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+
+        // Replace `orb` session between `prepare_attach` and `activate_attach`.
+        let (gw_2, mut node_2) = UnixStream::pair().unwrap();
+        bridge.attach_node(&node_id, &"c".repeat(32), "orb", Box::new(gw_2), Vec::new());
+
+        let (gw_admin, mut caller_admin) = UnixStream::pair().unwrap();
+        caller_admin
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        bridge.activate_attach(pending, Box::new(gw_admin), Vec::new());
+
+        let mut buf = [0u8; 16];
+        let n = caller_admin.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "stale pending attach must close admin relay");
+        node_1_thread.join().unwrap();
+
+        // New session must never receive AttachClose for session 1's stream.
+        node_2
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut s2_buf = [0u8; 64];
+        if let Ok(read_n) = node_2.read(&mut s2_buf) {
+            assert!(
+                !String::from_utf8_lossy(&s2_buf[..read_n]).contains("att_"),
+                "session 2 must not see session 1 stream"
+            );
+        }
+        bridge.drain(Duration::from_secs(2));
     }
 }

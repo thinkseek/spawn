@@ -4154,37 +4154,50 @@ fn agent_action_checked_bytes_with_bridge(
         )
     })?;
     validate_agent_action(&action)?;
-    let local_err = match SocketScope::resolve(agent_socket, discovery_env)
-        .map_err(agent_error_tuple)
-        .and_then(|scope| {
-            HerdrGlobalClient::client_for_address(&scope, address.as_str())
-                .map_err(agent_error_tuple)
-        })
-        .and_then(|client| {
+    let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
+    let remote_target = gateway_bridge.and_then(|bridge| {
+        attach::GatewayBridgeClient::split_remote_address(address.as_str())
+            .map(|(node, local)| (bridge, node, local))
+    });
+    let outcome = if let Some((bridge, node, local)) = remote_target {
+        let local_client = match &scope {
+            SocketScope::Discovered(_) => {
+                match HerdrGlobalClient::client_for_address(&scope, address.as_str()) {
+                    Ok(client) => Some(client),
+                    Err(err) if err.kind == spawn_host::herdr_global::GlobalErrorKind::NotFound => {
+                        None
+                    }
+                    Err(err) => return Err(agent_error_tuple(err)),
+                }
+            }
+            SocketScope::Explicit(sock) => {
+                let client = HerdrGlobalClient::at_socket(sock);
+                if client
+                    .probe_address(address.as_str())
+                    .map_err(agent_error_tuple)?
+                {
+                    Some(client)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(client) = local_client {
             client
                 .execute(address.as_str(), &action)
-                .map_err(agent_error_tuple)
-        }) {
-        Ok(outcome) => {
-            let body = serde_json::to_value(&outcome)
-                .map_err(|error| (500, format!("serialize TuiActionOutcome: {error}")))?;
-            return Ok((200, body));
+                .map_err(agent_error_tuple)?
+        } else {
+            bridge.execute(node, local, &action)?
         }
-        Err(err) => err,
+    } else {
+        HerdrGlobalClient::client_for_address(&scope, address.as_str())
+            .map_err(agent_error_tuple)?
+            .execute(address.as_str(), &action)
+            .map_err(agent_error_tuple)?
     };
-    if matches!(local_err.0, 400 | 403 | 409) {
-        return Err(local_err);
-    }
-    if let Some(bridge) = gateway_bridge
-        && let Some((node, local)) =
-            attach::GatewayBridgeClient::split_remote_address(address.as_str())
-    {
-        let outcome = bridge.execute(node, local, &action)?;
-        let body = serde_json::to_value(&outcome)
-            .map_err(|error| (500, format!("serialize TuiActionOutcome: {error}")))?;
-        return Ok((200, body));
-    }
-    Err(local_err)
+    let body = serde_json::to_value(&outcome)
+        .map_err(|error| (500, format!("serialize TuiActionOutcome: {error}")))?;
+    Ok((200, body))
 }
 
 fn respond_agent_answer(
@@ -22054,5 +22067,166 @@ mod tests {
         assert_eq!(act_body["outcome_kind"], "interrupted");
 
         mock.join().unwrap();
+    }
+
+    fn spawn_drop_on_send_uds(
+        sock_path: &std::path::Path,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+
+        let uds = UnixListener::bind(sock_path).unwrap();
+        uds.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut sends = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let mut stream = match uds.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["method"].as_str().unwrap_or_default() {
+                    "terminal.get" => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "address": "orb/t1",
+                                "status": { "state": "idle" },
+                                "labels": {},
+                                "turn": 1
+                            }
+                        });
+                        let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    }
+                    "terminal.send" => {
+                        sends += 1;
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        drop(stream);
+                        if sends >= 2 {
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected rpc method: {other}"),
+                }
+            }
+        })
+    }
+
+    fn spawn_counting_bridge(
+        listener: std::net::TcpListener,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::sync::atomic::Ordering;
+
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        drop(sock);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn serve_agent_action_does_not_fall_back_after_local_herdr_write_error() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use spawn_core::tui::{SendPolicy, TerminalAddress, TuiAction};
+
+        use crate::serve::agent_action_checked_bytes_with_bridge;
+        use crate::serve::attach::GatewayBridgeClient;
+
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sndw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let herdr_dir = dir.join("herdr-core");
+        std::fs::create_dir_all(&herdr_dir).unwrap();
+        let mock_sock = herdr_dir.join("default.sock");
+        let stop_uds = Arc::new(AtomicBool::new(false));
+        let uds_thread = spawn_drop_on_send_uds(&mock_sock, Arc::clone(&stop_uds));
+
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        bridge_listener.set_nonblocking(true).unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let bridge_hits = Arc::new(AtomicUsize::new(0));
+        let stop_bridge = Arc::new(AtomicBool::new(false));
+        let bridge_thread = spawn_counting_bridge(
+            bridge_listener,
+            Arc::clone(&bridge_hits),
+            Arc::clone(&stop_bridge),
+        );
+
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{bridge_addr}"),
+            token: crate::config::SecretString::new("serve-no-double-write-token-012345"),
+        })
+        .unwrap();
+        let raw_action = serde_json::to_vec(&TuiAction::SendText {
+            text: "double-check".to_string(),
+            policy: SendPolicy::ForceEvenIfBlocked,
+            wait_timeout_ms: None,
+        })
+        .unwrap();
+        let addr = TerminalAddress::parse("orb/t1").unwrap();
+
+        let (status_explicit, _) = agent_action_checked_bytes_with_bridge(
+            &raw_action,
+            &addr,
+            Some(&mock_sock),
+            &spawn_host::HerdrDiscoveryEnv::default(),
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(status_explicit, 503);
+
+        let disc_dir = spawn_host::HerdrDiscoveryEnv {
+            hc_socket: None,
+            xdg_runtime_dir: Some(dir.clone()),
+        };
+        let (status_disc, _) = agent_action_checked_bytes_with_bridge(
+            &raw_action,
+            &addr,
+            None,
+            &disc_dir,
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(status_disc, 503);
+        assert_eq!(bridge_hits.load(Ordering::SeqCst), 0);
+
+        stop_bridge.store(true, Ordering::Relaxed);
+        stop_uds.store(true, Ordering::Relaxed);
+        bridge_thread.join().unwrap();
+        uds_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
