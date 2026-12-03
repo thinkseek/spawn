@@ -11,13 +11,16 @@ import type { ResourceSnapshot, ResourceStore } from "./store.ts";
  * URL while mounted (starting its read/poll loop on first claim) and
  * releases it on unmount. Re-renders happen only when the cached snapshot
  * identity changes, which the store guarantees is only on effective state
- * changes (a 304 returning the same normalized object does not bump). */
+ * changes (a 304 returning the same normalized object does not bump).
+ *
+ * The same getter is supplied as the server snapshot: registration happens
+ * during render before this hook runs, and the store's cached (or
+ * deterministic idle) snapshot is safe to read under `renderToStaticMarkup`;
+ * effects (and therefore the retain claim / fetch) never run there. */
 export function useResource<T>(store: ResourceStore, url: string): ResourceSnapshot<T> {
   useEffect(() => store.retain(url), [store, url]);
-  return useSyncExternalStore(
-    (onChange) => store.subscribe(onChange),
-    () => store.getSnapshot<T>(url),
-  );
+  const getSnapshot = () => store.getSnapshot<T>(url);
+  return useSyncExternalStore((onChange) => store.subscribe(onChange), getSnapshot, getSnapshot);
 }
 
 /** The effective data of a resource (`snapshot.data`), for components that

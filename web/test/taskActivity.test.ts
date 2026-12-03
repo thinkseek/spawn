@@ -104,11 +104,26 @@ test("TaskPanel offers the Review & land CLI only for unlanded reviewable work, 
   assert.ok(panel.includes('"Review & land CLI"'));
   assert.ok(panel.includes("navigator.clipboard"));
   // The panel itself fetches nothing; its gate checks are read by TaskGate,
-  // and only once the reader opens them.
+  // and only once the reader opens them. Wave 5 / #472 moves that read onto
+  // the shared ResourceStore (`useTaskGateDetail` -> appStore), mounted only
+  // by the open `<details>`'s GateChecks.
   assert.equal(panel.includes("fetch("), false);
   assert.equal(panel.includes("/api/"), false);
   assert.match(gate, /\{open && <GateChecks task=\{task\} settled=\{settled\} \/>\}/);
-  assert.match(gate, /fetchTask\(task, signal\)/);
+  assert.match(gate, /useTaskGateDetail\(task, settled\)/);
+  assert.ok(
+    gate.includes('import { useTaskGateDetail } from "../../taskGateResource.ts";'),
+    "TaskGate binds the gate read through the ResourceStore hook",
+  );
+  assert.equal(gate.includes("fetchTask("), false, "TaskGate no longer calls fetchTask directly");
+  const gateResource = readFileSync(new URL("../src/taskGateResource.ts", import.meta.url), "utf8");
+  assert.match(
+    gateResource,
+    /`\/api\/tasks\/\$\{encodeURIComponent\(String\(task\)\)\}\/gate`/,
+    "the ResourceStore key is the exact /api/tasks/<n>/gate endpoint",
+  );
+  assert.ok(gateResource.includes("normalizeTaskDetail"), "the gate resource keeps the RsiTaskDetail normalizer");
+  assert.ok(gateResource.includes('topics: ["missions"]'), "the gate resource wakes on mission/grading signals");
   // A finished task shows no live activity line.
   assert.match(panel, /\{!terminal && \(\s*<div className="mt-1\.5">\s*<TaskActivityLine/);
 });

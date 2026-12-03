@@ -1,0 +1,71 @@
+// The page-wide [`ResourceStore`](./framework/store.ts) singleton adopted by
+// Wave 5 Track 5B / issue #472: the aggregate Home read (`/api/home`) and
+// the per-task gate detail (`/api/tasks/<n>/gate`) move onto the shared
+// framework store while every other board keeps `usePoll`.
+//
+// The store's reader is api.ts's one `Validated` instance (`reads`), so the
+// adopted resources keep the exact ETag / 304 / sessionStorage snapshot
+// persistence and auth-epoch clearing the old `readApi` polls used. The
+// store is bridged once to the global `live` SSE singleton: non-status
+// signals invalidate the tagged resources through `topicsOf`, and status
+// transitions drive the fast/live cadence. Document visibility drives the
+// hidden slow cadence and an immediate revalidation on return.
+
+import { apiError, apiHeaders, live, reads, reportUnauthorizedStatus } from "./api.ts";
+import { ResourceStore } from "./framework/store.ts";
+import { HOME_URL, peekHome } from "./homeApi.ts";
+import { normalizeHome, type Home } from "./homeModel.ts";
+
+export const appStore = new ResourceStore({
+  reader: reads,
+  headers: apiHeaders,
+  // Mirror readApi's HTTP failure fold: a 401 raises the page's
+  // unauthorized sync (App shows the token gate); every non-OK answer
+  // becomes the same bilingual-prefixed Error the polls surfaced.
+  fail: (status, detail) => {
+    reportUnauthorizedStatus(status);
+    return apiError(status, detail, "read");
+  },
+});
+
+// Home's one read model for the Overview and the sidebar badge. The
+// sessionStorage seed (`peekHome`) paints the last answer at once; the
+// store's first retained read revalidates with the ETag. Cadence is
+// refined per view by `useHomePoll` (5s on Overview, 15s elsewhere); the
+// defaults here are the fast tab values with the same 4x live stretch the
+// old `usePoll({ live })` backstop used (api.ts LIVE_STRETCH).
+appStore.register<Home>({
+  url: HOME_URL,
+  normalize: normalizeHome,
+  topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
+  initial: peekHome() ?? undefined,
+  intervalMs: 5_000,
+  liveIntervalMs: 20_000,
+});
+
+let bridgeInstalled = false;
+
+/** Wire `appStore` to the page's live stream and visibility once. Safe to
+ * call repeatedly; the module-scope install already runs for every importer
+ * (including Node render smoke, where `document` is absent). */
+export function ensureAppStoreBridge(): void {
+  if (bridgeInstalled) return;
+  bridgeInstalled = true;
+  live.subscribe((signal) => {
+    if (signal.kind === "status") {
+      // "live" uses the stretched live cadence; connecting/retrying/paused/
+      // unauthorized fall back to the normal backstop (and the transition
+      // itself kicks an immediate fresh read in setSseConnected).
+      appStore.setSseConnected(signal.status.state === "live");
+    } else {
+      appStore.invalidateSignal(signal);
+    }
+  });
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      appStore.setVisibility(document.visibilityState === "visible");
+    });
+  }
+}
+
+ensureAppStoreBridge();
