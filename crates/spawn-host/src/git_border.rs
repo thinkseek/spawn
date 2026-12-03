@@ -45,6 +45,9 @@ struct ImportCaches {
 /// the batched record refused a row a concurrent writer recorded meanwhile.
 const MAX_IMPORT_ATTEMPTS: usize = 3;
 
+/// Snapshots one import has resolved or built, keyed by source Git OID.
+type ImportedCommitMap = HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>;
+
 /// The import's `commit_map` entry for a commit whose ledger row it reuses:
 /// the row's id, tree, parents and creation time.
 fn recorded_entry(row: &LedgerSnapshot) -> (Digest, Digest, Vec<Digest>, i64) {
@@ -925,17 +928,93 @@ impl GitBorderAdapter {
             });
         }
 
-        let commit_order = self.topo_rev_list(source_repo, &raw_refs)?;
+        let tips = raw_refs
+            .iter()
+            .map(|raw| raw.commit_oid)
+            .collect::<Vec<_>>();
+        let commit_order = self.topo_rev_list(source_repo, &tips)?;
+        let (commit_map, snapshots_imported) = self.import_snapshots(
+            store,
+            ledger,
+            project,
+            source_repo,
+            &raw_refs,
+            &commit_order,
+        )?;
+
+        let imported_refs = self.publish_imported_refs(
+            store,
+            ledger,
+            project,
+            source_repo,
+            reason,
+            &raw_refs,
+            &commit_map,
+        )?;
+
+        Ok(ImportReport {
+            source_repo: source_repo.to_path_buf(),
+            snapshots_imported,
+            refs: imported_refs,
+        })
+    }
+
+    /// Import one pinned commit and its unrecorded ancestors into CAS and the
+    /// snapshot ledger without publishing any branch, tag, main, or private
+    /// tracking ref. `reaching_ref` is used only to identify the source in
+    /// diagnostics. The history uses the same deduplication, canonical-row
+    /// handling, CAS sync, and bounded concurrent-record retries as
+    /// [`Self::import_bare_repo`].
+    pub fn import_bare_commit(
+        &self,
+        store: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        project: &str,
+        source_repo: &Path,
+        commit_oid: GitOid,
+        reaching_ref: &str,
+    ) -> Result<usize, D6StoreError> {
+        let raw_refs = [SourceRef {
+            git_ref: reaching_ref.to_string(),
+            ledger_name: String::new(),
+            kind: D6RefKind::Branch,
+            commit_oid,
+        }];
+        let commit_order = self.topo_rev_list(source_repo, &[commit_oid])?;
+        let (_commit_map, snapshots_imported) = self.import_snapshots(
+            store,
+            ledger,
+            project,
+            source_repo,
+            &raw_refs,
+            &commit_order,
+        )?;
+        Ok(snapshots_imported)
+    }
+
+    /// Import and record every commit in `commit_order`, reusing rows and CAS
+    /// objects already present. The returned map feeds ref verification and
+    /// publication for a full bare-repo import; the count is the number of
+    /// commits newly built by the successful attempt.
+    fn import_snapshots(
+        &self,
+        store: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        commit_order: &[GitOid],
+    ) -> Result<(ImportedCommitMap, usize), D6StoreError> {
         // One lookup for the whole history: a commit already recorded and
         // still whole in this root's CAS is not imported again, whichever
         // project recorded it first (a snapshot is its content; this
         // project's refs may name it). A recorded commit whose envelope this
         // root does not have (a fresh root sharing the ledger) is imported
         // like any other ([`Self::reuse_recorded`]).
-        let mut recorded = ledger.recorded_snapshots(&commit_order)?;
+        let mut recorded = ledger.recorded_snapshots(commit_order)?;
         let mut reused: HashSet<GitOid> = HashSet::new();
         let mut caches = ImportCaches::default();
-        let mut commit_map: HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)> = HashMap::new();
+        let mut commit_map: ImportedCommitMap = HashMap::new();
 
         // A concurrent writer can record one of these commits under another
         // id after the lookup. The batched record then refuses the row's
@@ -947,14 +1026,14 @@ impl GitBorderAdapter {
         for attempt in 1..=MAX_IMPORT_ATTEMPTS {
             reused.clear();
             commit_map.clear();
-            for commit_oid in &commit_order {
+            for commit_oid in commit_order {
                 let row = recorded.get(commit_oid);
                 if let Some(row) = row
                     && self.reuse_recorded(
                         store,
                         project,
                         source_repo,
-                        &raw_refs,
+                        raw_refs,
                         row,
                         &mut caches,
                     )?
@@ -975,7 +1054,7 @@ impl GitBorderAdapter {
                 if let Some(row) = row
                     && row.id != built.0
                 {
-                    self.reuse_canonical(store, project, source_repo, &raw_refs, row, &mut caches)?;
+                    self.reuse_canonical(store, project, source_repo, raw_refs, row, &mut caches)?;
                     commit_map.insert(*commit_oid, recorded_entry(row));
                     reused.insert(*commit_oid);
                     continue;
@@ -991,14 +1070,14 @@ impl GitBorderAdapter {
                 ledger,
                 project,
                 source_repo,
-                &raw_refs,
-                &commit_order,
+                raw_refs,
+                commit_order,
                 &reused,
                 &mut commit_map,
             ) {
                 Ok(()) => break,
                 Err(error @ D6StoreError::Ledger(_)) if attempt < MAX_IMPORT_ATTEMPTS => {
-                    let fresh = ledger.recorded_snapshots(&commit_order)?;
+                    let fresh = ledger.recorded_snapshots(commit_order)?;
                     if fresh == recorded {
                         return Err(error);
                     }
@@ -1007,22 +1086,8 @@ impl GitBorderAdapter {
                 Err(error) => return Err(error),
             }
         }
-
-        let imported_refs = self.publish_imported_refs(
-            store,
-            ledger,
-            project,
-            source_repo,
-            reason,
-            &raw_refs,
-            &commit_map,
-        )?;
-
-        Ok(ImportReport {
-            source_repo: source_repo.to_path_buf(),
-            snapshots_imported: commit_order.len() - reused.len(),
-            refs: imported_refs,
-        })
+        let snapshots_imported = commit_order.len() - reused.len();
+        Ok((commit_map, snapshots_imported))
     }
 
     /// Build `commit_oid`'s snapshot from `source_repo` into `store`: its
@@ -1035,7 +1100,7 @@ impl GitBorderAdapter {
         store: &CasMerkleStore,
         source_repo: &Path,
         commit_oid: GitOid,
-        commit_map: &HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &ImportedCommitMap,
         caches: &mut ImportCaches,
     ) -> Result<(Digest, Digest, Vec<Digest>, i64), D6StoreError> {
         let parsed = self.read_git_commit(source_repo, commit_oid)?;
@@ -1104,7 +1169,7 @@ impl GitBorderAdapter {
         raw_refs: &[SourceRef],
         commit_order: &[GitOid],
         reused: &HashSet<GitOid>,
-        commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &mut ImportedCommitMap,
     ) -> Result<(), D6StoreError> {
         let mut rows = Vec::with_capacity(commit_order.len() - reused.len());
         for commit_oid in commit_order {
@@ -1258,6 +1323,7 @@ impl GitBorderAdapter {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .filter(|name| !name.is_empty())
+            .or_else(|| raw_refs.first().map(|raw| raw.git_ref.clone()))
             .unwrap_or_else(|| format!("a ref of {}", repo.display()))
     }
 
@@ -1270,7 +1336,7 @@ impl GitBorderAdapter {
         source_repo: &Path,
         reason: &str,
         raw_refs: &[SourceRef],
-        commit_map: &HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &ImportedCommitMap,
     ) -> Result<Vec<ImportedRef>, D6StoreError> {
         let existing_refs: HashMap<String, LedgerRef> = ledger
             .list_refs(Some(project))?
@@ -1459,10 +1525,10 @@ impl GitBorderAdapter {
         Ok(items)
     }
 
-    fn topo_rev_list(&self, repo: &Path, refs: &[SourceRef]) -> Result<Vec<GitOid>, D6StoreError> {
+    fn topo_rev_list(&self, repo: &Path, tips: &[GitOid]) -> Result<Vec<GitOid>, D6StoreError> {
         let mut unique_tips = BTreeSet::new();
-        for r in refs {
-            unique_tips.insert(r.commit_oid.to_hex());
+        for tip in tips {
+            unique_tips.insert(tip.to_hex());
         }
         // Tips go on stdin, never argv: a mirror with tens of thousands of
         // refs (a branch per agent) would overrun the argument list before
@@ -2516,7 +2582,7 @@ mod stdin_drain_tests {
 
 #[cfg(test)]
 mod rev_list_tips_tests {
-    use super::{D6RefKind, GitBorderAdapter, GitOid, SourceRef, parse_marks_file};
+    use super::{GitBorderAdapter, GitOid, parse_marks_file};
     use crate::Scratch;
     use std::fmt::Write as _;
     use std::process::Stdio;
@@ -2582,14 +2648,7 @@ mod rev_list_tips_tests {
         let marks: std::collections::HashMap<usize, GitOid> =
             parse_marks_file(&marks_path).expect("marks");
         assert_eq!(marks.len(), COMMITS);
-        let tips: Vec<SourceRef> = (1..=COMMITS)
-            .map(|mark| SourceRef {
-                git_ref: format!("refs/heads/b{mark}"),
-                ledger_name: format!("b{mark}"),
-                kind: D6RefKind::Branch,
-                commit_oid: marks[&mark],
-            })
-            .collect();
+        let tips: Vec<GitOid> = (1..=COMMITS).map(|mark| marks[&mark]).collect();
         assert!(
             tips.len() * 41 > 2_000_000,
             "the tips overrun a 2 MB argument list"
