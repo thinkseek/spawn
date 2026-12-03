@@ -8,6 +8,7 @@
 
 import { localDateTime } from "./format.ts";
 import { missionName } from "./ordering.ts";
+import { decodeFiniteNumber, decodeOrNull, decodeRecord } from "./framework/decoders.ts";
 
 /** The line under which memory is short, when the server names none: the
  * supervisor's old monitor watched MemAvailable under 4 GB. */
@@ -39,14 +40,19 @@ export interface GateRoom {
 
 type JsonObject = Record<string, unknown>;
 
+// The shared framework decoders back these two fail-soft checks: the same
+// strict object/finite-number contracts as the generated FoldSpec decoders.
+// `decodeOrNull` preserves this module's historical normalization — an
+// unreadable or wrong-typed field becomes `null` rather than throwing.
+const decodeObjectOrNull = decodeOrNull(decodeRecord);
+const decodeFiniteNumberOrNull = decodeOrNull(decodeFiniteNumber);
+
 function object(value: unknown): JsonObject | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : null;
+  return decodeObjectOrNull(value) as JsonObject | null;
 }
 
 function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+  return decodeFiniteNumberOrNull(value);
 }
 
 /** The health's `memory`; null when the server reports none (an older one). */
