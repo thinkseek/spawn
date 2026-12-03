@@ -3685,8 +3685,7 @@ fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
 // P1-1/P1-2 (trusted git resolution / controller binary validation) and
 // P2-2/P2-3/P2-4 (cfg(test) subtree exclusion, strict symlink-fail-closed
 // walker) are covered by the `r5_main_tests` unit module in src/main.rs and
-// by scripts/move-check-test.py / move-check-wrapper-test.py plus the
-// check-static-ast.sh probes. The block below pins the analyzer semantics:
+// by scripts/move-check-test.py. The block below pins the analyzer semantics:
 // P1-3 target roots/autodiscovery, P1-4 explicit-loaded parent resolution,
 // P1-5 cumulative cfg subsetting, P1-7 dual routes, P1-8 retained-rank
 // containment, P1-9 nested include scanning, P2-1 capped baseline ratchet
@@ -6048,8 +6047,7 @@ macro_rules! r6p16_m1 {
 // ===========================================================================
 // Codex High R7 regression tests (PR #409 round R8), findings P1-2..P2-4.
 // P1-1 (canonical utility resolution) is covered by
-// `src/trusted_git.rs::r7_trusted_git_tests` and
-// `scripts/move-check-wrapper-test.py`; P2-2 (audit-core force-mode seeding)
+// `src/trusted_git.rs::r7_trusted_git_tests`; P2-2 (audit-core force-mode seeding)
 // by `src/main.rs::r7_main_tests` and the R8 scratch probe group 3.
 // ===========================================================================
 
