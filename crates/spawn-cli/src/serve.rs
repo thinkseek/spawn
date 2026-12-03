@@ -1579,11 +1579,17 @@ impl ShedReaper {
         }
     }
 
-    /// Remove every queued item whose abort has reached Severed and return it
-    /// to the caller. The caller reaps the returned items OUTSIDE the mutex:
-    /// a severed bridge gives the `EqualReader` drain immediate EOF, so the
-    /// cleanup cannot block the receive thread.
-    fn purge_severed(&self) -> Vec<ShedItem> {
+    /// Remove every queued item whose bridge EOF is confirmed and return it
+    /// to the caller. R12 F1/F2: the selector is
+    /// [`transport::TransportAbort::ensure_bridge_eof`], NOT the gate's
+    /// `Severed` state — it publishes the EOF flag and directly shuts a
+    /// live bridge write side (or observes the relay dropped its strong
+    /// `Arc`) in O(1), so a stalled relay loop can still unblock the lazy
+    /// writer drain. The caller reaps the returned items OUTSIDE the mutex:
+    /// confirmed bridge EOF makes the `EqualReader` drain end at once, so
+    /// the cleanup cannot block the receive thread. Items with a synthetic
+    /// `bridge: None` handle (test-only) return `false` and stay queued.
+    fn purge_eof(&self) -> Vec<ShedItem> {
         let mut state = self
             .shared
             .state
@@ -1592,7 +1598,7 @@ impl ShedReaper {
         let mut purged = Vec::new();
         let mut kept = VecDeque::with_capacity(state.waiting.len());
         while let Some(item) = state.waiting.pop_front() {
-            if item.abort.severed() {
+            if item.abort.ensure_bridge_eof() {
                 purged.push(item);
             } else {
                 kept.push_back(item);
@@ -1616,30 +1622,7 @@ impl ShedReaper {
         self.shared.work.notify_one();
     }
 
-    /// Push `item` at the back under the strict [`MAX_SHED_QUEUE`] cap. When
-    /// the queue is already full, pop and return the OLDEST item for the
-    /// caller to drop outside the lock (the new item still takes the back
-    /// slot, so the queue length stays at the cap).
-    fn push_back_evicting_oldest(&mut self, item: ShedItem) -> Option<ShedItem> {
-        let evicted = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let evicted = if state.waiting.len() >= MAX_SHED_QUEUE {
-                state.waiting.pop_front()
-            } else {
-                None
-            };
-            state.waiting.push_back(item);
-            evicted
-        };
-        self.shared.work.notify_one();
-        evicted
-    }
-
-    /// Current queued length (the severed-branch cap decision and tests).
+    /// Current queued length (the confirmed-EOF cap decision and tests).
     fn queue_len(&self) -> usize {
         self.shared
             .state
@@ -1667,10 +1650,12 @@ impl ShedReaper {
             state.closed = true;
         }
         self.shared.work.notify_all();
-        // Severed queued bundles can be reaped immediately on this thread;
-        // this also makes the no-thread / spawn-failure case drain what it
-        // safely can before the emptiness check.
-        let purged = self.purge_severed();
+        // Queued bundles with confirmed bridge EOF can be reaped immediately
+        // on this thread; this also makes the no-thread / spawn-failure case
+        // drain what it safely can before the emptiness check. R12 F1/F2:
+        // purge_eof confirms EOF directly (and shuts live bridges) instead
+        // of relying on the relay having published Severed.
+        let purged = self.purge_eof();
         for item in purged {
             item.reap();
         }
@@ -1876,17 +1861,28 @@ impl BusyRefusals {
         self.shed_reaper.close_by(deadline)
     }
 
-    /// Shed one refusal bundle off the receive path (R9 P1-2, R10 F1/F2).
-    /// Ask the transport to sever within 50 ms — the wait is bounded and stays
-    /// on the caller — then release the request's raw writer. A request with no
-    /// lazy body drops O(1) inline; a lazy fixed-length/chunked/upgrade body
-    /// whose `EqualReader` drop may drain the unread body off the bridge goes
-    /// through the bounded multi-`ShedReaper` queue. The R10 decision tree
-    /// never inline-drops an UNSEVERED lazy bundle on thread-spawn failure:
-    /// it stays parked and later shed calls purge newly-severed entries and
-    /// retry scaling. Only a genuinely-full queue evicts the oldest
-    /// unsevered item, whose out-of-lock drop is the bounded overflow escape
-    /// (and may block until that connection is severed).
+    /// Shed one refusal bundle off the receive path (R9 P1-2, R10 F1/F2,
+    /// R12 F1/P1 + F2/P2 direct bridge-EOF guarantee). Ask the transport to
+    /// sever within 50 ms — the wait is bounded and stays on the caller —
+    /// then release the request's raw writer. A request with no lazy body
+    /// drops O(1) inline; a lazy fixed-length/chunked/upgrade body whose
+    /// `EqualReader` drop may drain the unread body off the bridge goes
+    /// through the bounded multi-`ShedReaper` queue.
+    ///
+    /// R12 invariant: EVERY inline `ShedItem::reap()` on the receive thread
+    /// is structurally gated on confirmed bridge EOF. After the 50 ms abort
+    /// wait, `TransportAbort::ensure_bridge_eof` shuts a live bridge write
+    /// side directly in O(1) (for 100% of real `BoundServer` connections
+    /// `Relay::admit` installed `Some(Weak<TcpStream>)`), so even a stalled
+    /// relay loop cannot leave an open bridge under the writer drop. Queued
+    /// items are first swept by [`ShedReaper::purge_eof`] and reaped outside
+    /// the mutex. When the incoming item has confirmed EOF and no reaper
+    /// thread exists (real spawn failure or the test `fail_spawn` seam) or
+    /// the queue is at the strict cap, it is reaped inline; otherwise it is
+    /// parked and capacity is scaled. When EOF cannot be confirmed (only
+    /// synthetic `bridge: None` test handles or an unexpected OS shutdown
+    /// error), the item is ALWAYS parked — never inline-reaped — and the
+    /// oldest-item eviction path was deleted entirely.
     fn shed(
         &mut self,
         guarded: GuardedRequest,
@@ -1897,7 +1893,7 @@ impl BusyRefusals {
         if !severed {
             eprintln!(
                 "serve: busy refusal ({context}) did not sever within 50 ms; \
-                 lazy cleanup continues on the shed reaper"
+                 confirming bridge EOF directly"
             );
         }
         if !request_has_lazy_body(&guarded.request) {
@@ -1908,10 +1904,11 @@ impl BusyRefusals {
             guarded.handle(|request| drop(request.into_writer()));
             return;
         }
-        // R10 F2 step (a): purge queued entries whose abort has since
-        // severed. Their bridges give immediate EOF, so reap them here,
+        // R12 F1/F2 step (a): purge queued entries whose bridge EOF is
+        // confirmed — the selector publishes the flag and shuts live bridges
+        // directly. Their `EqualReader` drains end at EOF, so reap them here,
         // outside the reaper mutex.
-        let purged = self.shed_reaper.purge_severed();
+        let purged = self.shed_reaper.purge_eof();
         for item in purged {
             item.reap();
         }
@@ -1919,15 +1916,20 @@ impl BusyRefusals {
             guarded: Some(guarded),
             abort: abort.clone(),
         };
-        if severed {
-            // R11 Polish B (severed arm): attempt to scale BEFORE the
+        // Confirm the INCOMING item's bridge EOF. The plain flag load
+        // short-circuits when the relay already published EOF before sever
+        // (the ordering invariant at every teardown site); otherwise
+        // `ensure_bridge_eof` performs the O(1) write-side shutdown and
+        // publishes the flag on this handle's gate.
+        let bridge_eof = severed || abort.bridge_eof() || abort.ensure_bridge_eof();
+        if bridge_eof {
+            // R11 Polish B ordering preserved: attempt scale BEFORE the
             // cap/empty decision so a spawn is tried for the incoming item.
             // If no worker exists afterwards (a real spawn failure or the
             // test `fail_spawn` seam) or the queue is already at the strict
-            // cap, reap the NEW item inline — its bridge is already Severed
+            // cap, reap the NEW item inline — bridge EOF is 100% confirmed
             // so the drain is immediate and `ShedItem::reap` is drop-safe.
             // Otherwise park it and scale once more for the enlarged queue.
-            // There is no push-then-pop-back ambiguity.
             self.shed_reaper.ensure_reaper_capacity();
             if self.shed_reaper.threads.is_empty() || self.shed_reaper.queue_len() >= MAX_SHED_QUEUE
             {
@@ -1938,19 +1940,21 @@ impl BusyRefusals {
             self.shed_reaper.ensure_reaper_capacity();
             return;
         }
-        // Step (b), unsevered: push first under the cap and attempt spawn.
-        // If the queue was already full after purge, the oldest item is
-        // evicted and returned for an out-of-lock drop; the new item is
-        // parked at the back. A spawn failure leaves the new item parked —
-        // never take back or inline-drop an unsevered lazy request (F1 P1).
-        let evicted = self.shed_reaper.push_back_evicting_oldest(item);
+        // R12 F1 P1: EOF unconfirmed — impossible for real BoundServer
+        // connections (every production gate carries Some(Weak)); only
+        // synthetic bridge-less test handles or an unexpected shutdown
+        // error reach here. NEVER inline-reap on the receive thread and
+        // NEVER evict the oldest queued item: park the new item at the back
+        // and scale the bounded pool. In the impossible over-cap corner log
+        // it; reaper workers still drain parked items as their bridges reach
+        // EOF via later purge_eof sweeps / their own blocking drains.
+        self.shed_reaper.push_back(item);
         self.shed_reaper.ensure_reaper_capacity();
-        if let Some(evicted) = evicted {
+        if self.shed_reaper.queue_len() > MAX_SHED_QUEUE {
             eprintln!(
-                "serve: busy refusal ({context}) shed queue at {MAX_SHED_QUEUE}; \
-                 evicting the oldest lazy cleanup (its drain ends at bridge EOF)"
+                "serve: busy refusal ({context}) shed queue exceeded {MAX_SHED_QUEUE} \
+                 with unconfirmed bridge EOF; parked without eviction"
             );
-            evicted.reap();
         }
     }
 }
@@ -14126,6 +14130,73 @@ mod tests {
             .expect("the R10 shed watchdog thread must not panic");
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    /// R12 F4/F1 watchdog bundle: the fired flag, the done condvar state and
+    /// the watchdog thread join handle (named to keep the helper signature
+    /// under `clippy::type_complexity`).
+    type R12SeverWatchdog = (
+        Arc<AtomicBool>,
+        Arc<(Mutex<bool>, Condvar)>,
+        std::thread::JoinHandle<()>,
+    );
+
+    /// R12 F4/F1 timing tooth: a watchdog that waits `after` for the measured
+    /// call to signal `done` via the condvar. If the deadline elapses first
+    /// it records `fired` and severs `watch_abort` with a 2 s budget, so a
+    /// regression to an unbounded join or an inline unconfirmed-EOF writer
+    /// drop unwinds at the watchdog deadline and the test's tight timing
+    /// assertion fails instead of hanging the suite. Returns the fired flag,
+    /// the done signal state and the watchdog join handle.
+    fn r12_sever_watchdog(watch_abort: TransportAbort, after: Duration) -> R12SeverWatchdog {
+        let fired = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let fired_for_thread = Arc::clone(&fired);
+        let done_for_thread = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let (done_lock, done_cvar) = &*done_for_thread;
+            let mut is_done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let deadline = Instant::now() + after;
+            loop {
+                if *is_done {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (guard, timeout) = done_cvar
+                    .wait_timeout(is_done, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                is_done = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            if !*is_done {
+                fired_for_thread.store(true, AtomicOrdering::Release);
+                let _ = watch_abort.abort_within(Duration::from_secs(2));
+            }
+        });
+        (fired, done, handle)
+    }
+
+    /// Signal the R12 watchdog that the measured call returned and join it.
+    fn r12_watchdog_finish(
+        done: &Arc<(Mutex<bool>, Condvar)>,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        let (done_lock, done_cvar) = &**done;
+        let mut is_done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *is_done = true;
+        done_cvar.notify_all();
+        drop(is_done);
+        handle
+            .join()
+            .expect("the R12 watchdog thread must not panic");
+    }
+
     /// R10 F1 (P1) + F2: with `fail_spawn = true` and an UNSEVERED lazy
     /// bundle, `BusyRefusals::shed` must return in `< 150 ms` (the bounded
     /// 50 ms abort wait plus queue handoff), leave the item parked in the
@@ -14284,9 +14355,20 @@ mod tests {
 
         // Bounded close with a 100 ms deadline while A is stuck: must report
         // not-drained and return well under 300 ms, detaching the threads.
+        // R12 F4: a 600 ms watchdog around the call turns a regression to an
+        // unbounded join into a deterministic failure — it severs A's live
+        // bridge so the stuck drain unwinds, records `watchdog_fired`, and
+        // the `< 300 ms` assertion below fails instead of hanging the suite.
+        let (watchdog_fired, watch_done, watch_handle) =
+            r12_sever_watchdog(abort_a_live.clone(), Duration::from_millis(600));
         let close_start = Instant::now();
         let drained = reaper.close_by(Instant::now() + Duration::from_millis(100));
         let close_elapsed = close_start.elapsed();
+        r12_watchdog_finish(&watch_done, watch_handle);
+        assert!(
+            !watchdog_fired.load(AtomicOrdering::Acquire),
+            "R12 F4 watchdog must not fire: close_by returned within 600 ms"
+        );
         assert!(
             !drained,
             "A's blocked drain prevents a full drain within 100 ms"
@@ -14319,10 +14401,16 @@ mod tests {
         drop(server);
     }
 
-    /// R10 F2 queue state machine: newly-severed entries are purged BEFORE
-    /// the cap/eviction decision; the queue is strictly capped at
-    /// [`MAX_SHED_QUEUE`] with oldest-unsevered eviction; and scaling reaches
-    /// exactly [`SHED_REAPERS`] before all 66 bundles drain cleanly.
+    /// R10 F2 / R12 F1-F2 queue state machine: [`ShedReaper::purge_eof`]
+    /// removes exactly the queued item whose bridge EOF is confirmed through
+    /// [`transport::TransportAbort::ensure_bridge_eof`] — the entry-0 tooth
+    /// carries `test_unresponsive_with_bridge` and shuts the REAL live
+    /// loopback bridge write side directly on the test thread with no relay
+    /// wake — while bridge-less synthetic handles are retained. The queue is
+    /// then refilled with plain `push_back` (the oldest-eviction API was
+    /// deleted in R12), the pool scales to exactly [`SHED_REAPERS`] under
+    /// sustained load with four workers blocked in lazy drains, and all 66
+    /// bundles drain cleanly after their real bridges sever.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn r10_shed_queue_purges_severed_before_eviction_and_caps_at_64() {
@@ -14343,13 +14431,23 @@ mod tests {
             urls.push(request.url().to_owned());
             clients.push(client);
             aborts.push(abort.clone());
+            // R12: the queued item's EOF selector uses a test handle. Entry 0
+            // clones the real gate's bridge Weak so purge_eof confirms EOF by
+            // shutting the live bridge directly; every other entry gets a
+            // bridge-less inert handle that must never confirm EOF. The real
+            // `aborts` vec drives the scale/drain phase afterwards.
+            let item_abort = if i == 0 {
+                abort.test_unresponsive_with_bridge(ID_BASE)
+            } else {
+                TransportAbort::test_unresponsive(ID_BASE + i)
+            };
             items.push(ShedItem {
                 guarded: Some(GuardedRequest::test_wrap_tracked(
                     request,
                     &tracker,
                     ID_BASE + i,
                 )),
-                abort,
+                abort: item_abort,
             });
         }
 
@@ -14360,14 +14458,12 @@ mod tests {
         assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE);
         assert!(reaper.threads.is_empty());
 
-        // Sever only entry 0: purge must remove exactly it and hand it back
-        // for an out-of-lock reap.
-        assert!(
-            aborts[0].abort_within(Duration::from_secs(5)),
-            "r10-t3 entry 0 severs"
-        );
-        let purged = reaper.purge_severed();
-        assert_eq!(purged.len(), 1, "only the newly-severed entry is purged");
+        // R12 purge_eof sweep over the full 64-deep queue: only entry 0's
+        // bridge-cloning tooth confirms EOF (its ensure_bridge_eof shuts
+        // bridge 0's write side directly); the 63 bridge-less synthetic
+        // entries return false and stay queued in order.
+        let purged = reaper.purge_eof();
+        assert_eq!(purged.len(), 1, "only the bridge-EOF tooth is purged");
         assert_eq!(
             purged[0]
                 .guarded
@@ -14377,6 +14473,10 @@ mod tests {
                 .url(),
             urls[0]
         );
+        assert!(
+            purged[0].abort.bridge_eof(),
+            "the purged tooth published bridge EOF via the direct shutdown"
+        );
         for item in purged {
             item.reap();
         }
@@ -14384,41 +14484,33 @@ mod tests {
         assert_eq!(r10_shed_queue_urls(&reaper), urls[1..64].to_vec());
         assert_eq!(reaper.queue_len(), 63);
 
-        // Entry 64 fills the queue back to the cap.
+        // Entries 64 and 65 refill the queue with plain pushes. R12 deleted
+        // oldest-eviction: an over-cap queue parks every item; the cap
+        // inline-reap decision lives in `BusyRefusals::shed` and is covered
+        // by the dedicated r11 overflow test. Push both so the scaling phase
+        // has 65 blocked lazy bundles and the final drain still covers all 66
+        // ids (entry 0 already released).
         let item64 = items.remove(0);
         reaper.push_back(item64);
         assert_eq!(r10_shed_queue_urls(&reaper), urls[1..65].to_vec());
         assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE);
 
-        // Entry 65 arrives at the full cap: oldest (original #1) is evicted and
-        // returned; the new item takes the back slot. Sever #1 BEFORE reaping
-        // the evicted bundle so its writer drop is immediate.
         let item65 = items.remove(0);
-        let evicted = reaper
-            .push_back_evicting_oldest(item65)
-            .expect("a full queue returns the oldest evicted item");
-        assert_eq!(
-            evicted
-                .guarded
-                .as_ref()
-                .expect("evicted ShedItem owns its GuardedRequest")
-                .request()
-                .url(),
-            urls[1]
-        );
-        assert!(
-            aborts[1].abort_within(Duration::from_secs(5)),
-            "the evicted oldest (entry 1) severs before its out-of-lock reap"
-        );
-        evicted.reap();
-        assert_eq!(tracker.count(ID_BASE + 1), 0);
-        let queued = r10_shed_queue_urls(&reaper);
-        assert_eq!(queued.len(), MAX_SHED_QUEUE);
-        assert_eq!(queued.first().unwrap(), &urls[2]);
-        assert_eq!(queued.last().unwrap(), &urls[65]);
+        reaper.push_back(item65);
+        assert_eq!(r10_shed_queue_urls(&reaper), urls[1..66].to_vec());
+        assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE + 1);
 
-        // Scale the pool to its hard cap WHILE the 64 queued bridges
-        // (entries 2..=65) are still unsevered: the first four workers pop one
+        // A second purge sweep with only bridge-less synthetic handles
+        // confirms nothing and leaves the over-cap queue untouched.
+        let second_purge = reaper.purge_eof();
+        assert!(
+            second_purge.is_empty(),
+            "bridge-less synthetic items never confirm bridge EOF"
+        );
+        assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE + 1);
+
+        // Scale the pool to its hard cap WHILE the 65 queued bridges
+        // (entries 1..=65) are still unsevered: the first four workers pop one
         // item each and block in the lazy-body drain, so demand
         // (`active + waiting > threads`) stays high and the scaler spawns all
         // four `"serve-shed-N"` threads. Severing first would let one worker
@@ -14435,14 +14527,20 @@ mod tests {
             SHED_REAPERS,
             "the pool scales to its hard cap of 4 reapers under sustained load"
         );
+        assert_eq!(
+            tracker.count(ID_BASE),
+            0,
+            "entry 0 was released by the purge_eof tooth reap"
+        );
         assert!(
-            (2..66u64).all(|i| tracker.count(ID_BASE + i) == 1),
+            (1..66u64).all(|i| tracker.count(ID_BASE + i) == 1),
             "no unsevered bundle was dropped inline while scaling"
         );
 
-        // Now sever every remaining queued bridge (entries 2..=65); the four
-        // blocked drains unblock and the pool drains all 64 guards.
-        for (i, abort) in aborts.iter().enumerate().take(66).skip(2) {
+        // Now sever every remaining REAL bridge (entries 1..=65); the four
+        // blocked drains unblock and the pool drains all 65 remaining guards
+        // (entry 0 already released by the purge tooth).
+        for (i, abort) in aborts.iter().enumerate().take(66).skip(1) {
             assert!(
                 abort.abort_within(Duration::from_secs(5)),
                 "r10-t3 entry {i} severs"
@@ -14630,21 +14728,42 @@ mod tests {
         drop(http2);
     }
 
-    /// R10 F4 integration tooth through the real route: a raw browser sends
-    /// a direct-credential WebSocket upgrade to the [`BoundServer`] relay; the
-    /// test drives `attach::handle_route` exactly as the serve worker would.
-    /// Immediately after `handle_route` returns `Ok(())` the caller-owned
-    /// tracker count must still be 1 — the whole `GuardedRequest` bundle moved
-    /// into the spawned `serve-attach` thread — and it reaches 0 only when
-    /// that thread drops its `GuardedUpgrade` after the prefix drain. A dense
-    /// observer records the held trajectory across the handoff window.
+    /// R10 F4 / R12 F5 integration tooth through the real route: a raw
+    /// browser sends a direct-credential WebSocket upgrade to the
+    /// [`BoundServer`] relay for the mock-known `t1` agent address (the mock
+    /// UDS only serves `t1`/`t2`); the test drives `attach::handle_route`
+    /// exactly as the serve worker would. A bounded per-`Sec-WebSocket-Key`
+    /// barrier (unique valid 16-byte key, so parallel tests never collide)
+    /// parks the spawned `serve-attach` thread at the exact
+    /// pre-`drop(upgraded)` point (after the ordered prefix drain reached EOF
+    /// at grant). After `handle_route` returns `Ok(())` the test waits on
+    /// `entered` (10 s bound, loud failure instead of a hang), then
+    /// deterministically asserts the caller-owned tracker count is still 1 —
+    /// the whole `GuardedRequest` bundle is held by the attach thread. While
+    /// the thread stays parked the test reads the relayed 101 head (the
+    /// session loop has not started, so the receive queue holds only the
+    /// head block and the head `BufReader` cannot swallow later WS frames),
+    /// then injects the masked client Close into the leased socket BEFORE
+    /// releasing the barrier: the six bytes are already queued when
+    /// `run_session` starts, so the client Close is decoded before the mock's
+    /// one-shot terminal close and the exact RFC 1000 empty-reason echo
+    /// (`88 02 03 e8`) is emitted. The test then releases the barrier and
+    /// waits for count 0 after `drop(GuardedUpgrade)`; the grant-strip/accept
+    /// asserts and the RFC 1000 tail/EOF drain follow.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn r10_handle_stream_handoff_keeps_count_until_guarded_upgrade_drops() {
         use std::io::{BufRead as _, Read as _, Write as _};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
 
         const ID: u64 = 9_007_001;
+        // The mock agent UDS (`spawn_mock_agent_uds` / `mock_agent_get_reply`)
+        // only recognizes t1/t2; the route address MUST stay t1 for the
+        // attach handshake to spawn. Barrier isolation instead comes from the
+        // unique WebSocket key below (base64 of the 16 bytes
+        // `r10-t5-key-00011`), which is the map key in attach.rs.
+        const ATTACH_ADDRESS: &str = "t1";
+        const BARRIER_KEY: &str = "cjEwLXQ1LWtleS0wMDAxMQ==";
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -14685,13 +14804,13 @@ mod tests {
         browser
             .write_all(
                 format!(
-                    "GET /api/agents/t1/attach HTTP/1.1\r\n\
+                    "GET /api/agents/{ATTACH_ADDRESS}/attach HTTP/1.1\r\n\
                      Host: 127.0.0.1:{port}\r\n\
                      Origin: {origin}\r\n\
                      Authorization: Bearer secret\r\n\
                      Upgrade: websocket\r\n\
                      Connection: Upgrade\r\n\
-                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Key: {BARRIER_KEY}\r\n\
                      Sec-WebSocket-Version: 13\r\n\
                      \r\n"
                 )
@@ -14704,47 +14823,41 @@ mod tests {
         let guarded = GuardedRequest::test_wrap_tracked(request, &tracker, ID);
         assert_eq!(tracker.count(ID), 1);
 
-        let returned = Arc::new(AtomicBool::new(false));
-        let stop_observer = Arc::new(AtomicBool::new(false));
-        let held_after_return = Arc::new(AtomicBool::new(false));
-        let held_samples = Arc::new(AtomicUsize::new(0));
-        let obs_tracker = Arc::clone(&tracker);
-        let obs_returned = Arc::clone(&returned);
-        let obs_stop = Arc::clone(&stop_observer);
-        let obs_held = Arc::clone(&held_after_return);
-        let obs_samples = Arc::clone(&held_samples);
-        let observer = std::thread::spawn(move || {
-            while !obs_stop.load(Ordering::Relaxed) {
-                if obs_tracker.count(ID) >= 1 {
-                    obs_samples.fetch_add(1, Ordering::Relaxed);
-                    if obs_returned.load(Ordering::Relaxed) {
-                        obs_held.store(true, Ordering::Relaxed);
-                    }
-                }
-                std::thread::sleep(Duration::from_micros(50));
-            }
-        });
+        // R12 F5: install the bounded per-key drain barrier BEFORE driving
+        // the route. The guard removes the map entry on drop and always
+        // releases a parked attach thread; the attach thread looks the key up
+        // at its pre-`drop(upgraded)` hook.
+        let drain_barrier = super::attach::test_install_prefix_drain_barrier(BARRIER_KEY);
 
-        let route_result =
-            super::attach::handle_route(guarded, "/api/agents/t1/attach", "", &shared);
-        returned.store(true, Ordering::SeqCst);
+        let route_path = format!("/api/agents/{ATTACH_ADDRESS}/attach");
+        let route_result = super::attach::handle_route(guarded, &route_path, "", &shared);
         assert!(
             route_result.is_ok(),
             "handle_route spawns the serve-attach session: {route_result:?}"
         );
 
-        // PRIMARY F4 boundary tooth: returning from handle_stream/handle_route
-        // must NOT drop the receive-loop guard — the bundle lives in the
-        // spawned serve-attach thread's request slot.
+        // The attach thread reaches the entered barrier only AFTER the 101
+        // upgrade, the grant lease and the prefix-drain EOF — all on the
+        // spawned thread. The 10 s bound turns any regression into a loud
+        // assertion instead of a suite hang.
+        assert!(
+            drain_barrier.wait_entered(Duration::from_secs(10)),
+            "serve-attach reached the pre-drop prefix-drain barrier within 10 s"
+        );
+        // PRIMARY F4 boundary tooth at the exact handoff point: the attach
+        // thread is parked BEFORE `drop(GuardedUpgrade)`, so the
+        // receive-loop guard is still held by the handed-off bundle.
         assert_eq!(
             tracker.count(ID),
             1,
-            "the InFlightGuard stays held by the handed-off bundle after \
-             handle_route returns (R10 F4)"
+            "the InFlightGuard stays held at the pre-drop barrier (R10 F4/R12 F5)"
         );
-
-        // Read the relayed 101 head; the relay must have stripped the internal
-        // grant header before the block reached the browser.
+        // Read the relayed 101 head WHILE the serve-attach thread is parked
+        // at the pre-drop barrier: `run_session` has not started, so the
+        // browser receive queue holds exactly the filtered head block (the
+        // relay flushed it whole before granting the lease). Reading through
+        // a cloned BufReader and dropping that reader before any WS frame is
+        // sent guarantees its fill cannot swallow the Close echo below.
         let head_reader =
             std::io::BufReader::new(browser.try_clone().expect("clone r10-t5 browser for head"));
         let mut head_reader = head_reader;
@@ -14779,13 +14892,22 @@ mod tests {
         assert!(
             head_text
                 .to_ascii_lowercase()
-                .contains("sec-websocket-accept: s3pplmbi"),
-            "the 101 carries the WebSocket accept: {head_text}"
+                .contains("sec-websocket-accept: 3jp25yigqs96obafs1+gfzlmktq="),
+            "the 101 carries the WebSocket accept for the unique barrier key: {head_text}"
         );
         drop(head_reader);
 
-        // A masked empty-payload client Close lets the session's close
-        // handshake finish promptly against the mock herdr's terminal close.
+        // Inject the masked empty-payload client Close into the leased socket
+        // BEFORE releasing the barrier. The grant already moved the
+        // browser-facing socket into the `UpgradeLease` (the relay removed the
+        // connection and no longer reads it), and the attach thread is parked
+        // before `run_session`, so these six bytes are already queued in the
+        // leased nonblocking socket's receive queue when the session starts.
+        // The session loop decodes client frames before pulling herdr frames;
+        // processing this Close sets `close_sent` and the herdr-pull gate
+        // (`!close_sent`) then skips the mock's one-shot terminal close. The
+        // client Close thus wins the ordering deterministically and the session
+        // echoes the exact RFC 1000 empty-reason frame `88 02 03 e8`.
         let mask = [0x12_u8, 0x34, 0x56, 0x78];
         let masked_empty_close = [0x88_u8, 0x80, mask[0], mask[1], mask[2], mask[3]];
         browser
@@ -14793,24 +14915,17 @@ mod tests {
             .expect("write the masked r10-t5 client Close");
         let _ = browser.flush();
 
-        // The guard is released at `drop(GuardedUpgrade)` immediately after
-        // the prefix drain — BEFORE the long-lived run_session finishes.
+        // Release the attach thread into `drop(upgraded)`; the guard
+        // decrement follows the Request/stream release inside
+        // `GuardedRequest::handle`.
+        drain_barrier.release();
         assert!(
-            r10_wait_count(&tracker, ID, 0, Duration::from_secs(15)),
-            "the handed-off GuardedUpgrade drop releases the in-flight guard"
+            r10_wait_count(&tracker, ID, 0, Duration::from_secs(10)),
+            "the barrier release lets GuardedUpgrade drop and release the guard"
         );
-
-        stop_observer.store(true, Ordering::SeqCst);
-        observer.join().expect("r10-t5 observer joined");
-        assert!(
-            held_samples.load(Ordering::Relaxed) > 0,
-            "the observer sampled the held count during the handoff"
-        );
-        assert!(
-            held_after_return.load(Ordering::Relaxed),
-            "the observer sampled count==1 AFTER handle_route returned, \
-             i.e. across the serve-attach upgrade window"
-        );
+        // Direct re-check after the close frame is in flight and the handoff
+        // bundle is fully released.
+        assert_eq!(tracker.count(ID), 0, "the in-flight guard stays released");
 
         // Drain the session tail to EOF so the detached serve-attach thread
         // runs its client-close path to completion and releases the global /
@@ -14857,6 +14972,158 @@ mod tests {
             .join()
             .expect("the r10-t5 mock agent UDS thread joined");
         let _ = std::fs::remove_dir_all(&sock_dir);
+        drop(server);
+    }
+
+    /// R12 F1 (P1) + F2 (P2) dedicated overflow tooth: fill the bounded shed
+    /// queue to the strict cap [`MAX_SHED_QUEUE`] = 64 with `fail_spawn`
+    /// fillers carrying bridge-less synthetic aborts, then drive
+    /// [`BusyRefusals::shed`] with item 65 whose abort is
+    /// `test_unresponsive_with_bridge` — an inert-door handle that clones
+    /// the REAL peer bridge `Weak` — and NO pre-sever of peer 65. The 50 ms
+    /// abort wait times out (the inert door has no relay), but
+    /// `ensure_bridge_eof` shuts the live bridge write side directly; the
+    /// cap + empty-pool arm then reaps item 65 inline on the calling thread
+    /// with a confirmed-EOF drain. The call must return in `< 150 ms`, the
+    /// 500 ms watchdog must never fire, item 65's guard count reaches 0, and
+    /// the 64 fillers stay queued at exactly the cap. A regression to the old
+    /// eviction/inline-without-EOF path either blocks in the EqualReader
+    /// drop (watchdog severs peer 65 at 500 ms and the timing/fired asserts
+    /// fail) or evicts a filler (queue length/count asserts fail).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r11_full_shed_queue_overflow_direct_bridge_eof_does_not_block() {
+        const ID_FILLER_BASE: u64 = 9_011_000;
+        const ID_ITEM65: u64 = 9_011_065;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r11 server");
+        let port = server.address().port();
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let mut busy = BusyRefusals::default();
+        busy.shed_reaper.fail_spawn = true;
+
+        // 64 cap fillers: real lazy request bundles (so the queue holds real
+        // Request/writer state and the later worker drain is meaningful) but
+        // bridge-LESS synthetic abort handles, so purge_eof retains every one
+        // and the direct-EOF selector can only match item 65's tooth.
+        let mut clients = Vec::new();
+        let mut real_aborts = Vec::new();
+        for i in 0..MAX_SHED_QUEUE {
+            let path = format!("/api/r11-overflow-filler-{i}");
+            let (client, request, abort) = r10_lazy_request(&server, port, &path);
+            clients.push(client);
+            real_aborts.push(abort.clone());
+            let item = ShedItem {
+                guarded: Some(GuardedRequest::test_wrap_tracked(
+                    request,
+                    &tracker,
+                    ID_FILLER_BASE + i as u64,
+                )),
+                abort: TransportAbort::test_unresponsive(ID_FILLER_BASE + i as u64),
+            };
+            busy.shed_reaper.push_back(item);
+        }
+        assert_eq!(busy.shed_reaper.queue_len(), MAX_SHED_QUEUE);
+        assert!(busy.shed_reaper.threads.is_empty());
+        for i in 0..MAX_SHED_QUEUE {
+            assert_eq!(tracker.count(ID_FILLER_BASE + i as u64), 1);
+        }
+
+        // Item 65: a real lazy peer whose tooth handle has an inert door but
+        // clones the live bridge Weak (the exact production gate shape minus
+        // the serviced ask queue).
+        let (client65, request65, real_abort65) =
+            r10_lazy_request(&server, port, "/api/r11-overflow-item65");
+        clients.push(client65);
+        real_aborts.push(real_abort65.clone());
+        let guarded65 = GuardedRequest::test_wrap_tracked(request65, &tracker, ID_ITEM65);
+        let tooth65 = real_abort65.test_unresponsive_with_bridge(ID_ITEM65);
+
+        let (watchdog_fired, watch_done, watch_handle) =
+            r12_sever_watchdog(real_abort65.clone(), Duration::from_millis(500));
+        let shed_start = Instant::now();
+        busy.shed(guarded65, &tooth65, "r11-overflow-direct-eof");
+        let shed_elapsed = shed_start.elapsed();
+        r12_watchdog_finish(&watch_done, watch_handle);
+
+        assert!(
+            shed_elapsed < Duration::from_millis(150),
+            "direct bridge-EOF inline reap must not block; took {shed_elapsed:?}"
+        );
+        assert!(
+            !watchdog_fired.load(AtomicOrdering::Acquire),
+            "the 500 ms r11 watchdog must not fire (shed returned promptly)"
+        );
+        assert!(
+            tooth65.bridge_eof(),
+            "the tooth's ensure_bridge_eof published EOF after shutting the live bridge"
+        );
+        assert_eq!(
+            tracker.count(ID_ITEM65),
+            0,
+            "item 65 was reaped inline via confirmed direct bridge EOF"
+        );
+        assert_eq!(
+            busy.shed_reaper.queue_len(),
+            MAX_SHED_QUEUE,
+            "the 64 cap fillers survive the item-65 inline reap (no eviction)"
+        );
+        for i in 0..MAX_SHED_QUEUE {
+            assert_eq!(
+                tracker.count(ID_FILLER_BASE + i as u64),
+                1,
+                "filler {i} remains parked with its guard held"
+            );
+        }
+
+        // Clean teardown without the ShedItem Drop fallback doing 64 blocking
+        // inline writer drops: scale the real 4-worker pool while the filler
+        // bridges are still open (workers block in their lazy drains), then
+        // sever every REAL filler bridge so all drains unblock and the pool
+        // chews through the queue; bounded-close joins the workers.
+        busy.shed_reaper.fail_spawn = false;
+        let spawn_deadline = Instant::now() + Duration::from_secs(5);
+        while busy.shed_reaper.threads.len() < SHED_REAPERS && Instant::now() < spawn_deadline {
+            busy.shed_reaper.ensure_reaper_capacity();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            busy.shed_reaper.threads.len(),
+            SHED_REAPERS,
+            "the filler queue scales the pool to its hard cap"
+        );
+        for (i, abort) in real_aborts.iter().take(MAX_SHED_QUEUE).enumerate() {
+            assert!(
+                abort.abort_within(Duration::from_secs(5)),
+                "r11 filler {i} real bridge severs"
+            );
+        }
+        // Item 65's bridge was shut directly by the tooth; drive the real
+        // gate too so the relay releases its Open/peer entry promptly.
+        let _ = real_abort65.abort_within(Duration::from_secs(5));
+
+        let drain_deadline = Instant::now() + Duration::from_secs(15);
+        let mut all_drained = false;
+        while Instant::now() < drain_deadline {
+            let fillers_done =
+                (0..MAX_SHED_QUEUE).all(|i| tracker.count(ID_FILLER_BASE + i as u64) == 0);
+            if fillers_done && tracker.count(ID_ITEM65) == 0 {
+                all_drained = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            all_drained,
+            "all 64 filler bundles drained after their bridges sever"
+        );
+        assert!(
+            busy.shed_reaper
+                .close_by(Instant::now() + Duration::from_secs(10)),
+            "the fully-drained r11 pool joins all four reapers"
+        );
+
+        drop(clients);
+        drop(busy);
         drop(server);
     }
 

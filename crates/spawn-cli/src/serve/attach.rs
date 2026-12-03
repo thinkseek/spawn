@@ -1562,6 +1562,159 @@ where
     }
 }
 
+/// R12 F5: per-`Sec-WebSocket-Key` deterministic handoff barrier for the
+/// `r10_t5` route test. The map is keyed by the exact WebSocket key the
+/// spawned `serve-attach` thread receives (the test sends a unique valid
+/// 16-byte base64 key), so parallel attach tests using the standard RFC key
+/// never share a barrier. Each entry is a bounded two-phase state machine:
+///
+/// - `entered`: the attach thread reached the point immediately before the
+///   explicit `drop(upgraded)` — the ordered 101 was pumped and the prefix
+///   drain finished, while the [`super::GuardedUpgrade`] (and its in-flight
+///   guard) is still alive. The test waits on this after `handle_route`
+///   returns, proving `tracker.count(ID) == 1` deterministically instead of
+///   sampling a racy observer thread.
+/// - `released`: the test releases the attach thread into `drop(upgraded)`;
+///   the test then waits for the in-flight count to reach 0.
+///
+/// Both sides wait with a 10 s bound: a regression fails the test loudly in
+/// 10 s instead of hanging the suite, and the guard's [`Drop`] always marks
+/// `released` and wakes the attach thread so a test panic never parks it.
+/// Compiled out of production builds entirely.
+#[cfg(test)]
+struct PrefixDrainBarrier {
+    state: Mutex<PrefixDrainBarrierState>,
+    cond: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PrefixDrainBarrierState {
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+static PREFIX_DRAIN_BARRIERS: LazyLock<Mutex<HashMap<String, Arc<PrefixDrainBarrier>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// RAII handle for an installed [`PREFIX_DRAIN_BARRIERS`] entry. Dropping it
+/// removes the map entry and releases any parked attach thread.
+#[cfg(test)]
+pub(super) struct PrefixDrainBarrierGuard {
+    key: String,
+    barrier: Arc<PrefixDrainBarrier>,
+}
+
+#[cfg(test)]
+impl PrefixDrainBarrierGuard {
+    /// Test side: block until the serve-attach thread signals it reached the
+    /// pre-`drop(upgraded)` point. Returns `false` on the 10 s bound so the
+    /// caller can assert loudly instead of hanging.
+    pub(super) fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !state.entered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (locked, _) = self
+                .barrier
+                .cond
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = locked;
+        }
+        true
+    }
+
+    /// Test side: release the attach thread to proceed to `drop(upgraded)`.
+    pub(super) fn release(&self) {
+        let mut state = self
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.released = true;
+        self.barrier.cond.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrefixDrainBarrierGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = PREFIX_DRAIN_BARRIERS.lock() {
+            map.remove(&self.key);
+        }
+        // Panic/early-return safety: never leave the attach thread parked.
+        let mut state = self
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.released = true;
+        self.barrier.cond.notify_all();
+    }
+}
+
+/// Install the bounded prefix-drain barrier for `key` (the exact
+/// `Sec-WebSocket-Key` header value the attach thread receives). The returned
+/// guard must stay alive until the handoff assertions finish.
+#[cfg(test)]
+pub(super) fn test_install_prefix_drain_barrier(key: &str) -> PrefixDrainBarrierGuard {
+    let barrier = Arc::new(PrefixDrainBarrier {
+        state: Mutex::new(PrefixDrainBarrierState::default()),
+        cond: Condvar::new(),
+    });
+    PREFIX_DRAIN_BARRIERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.to_owned(), Arc::clone(&barrier));
+    PrefixDrainBarrierGuard {
+        key: key.to_owned(),
+        barrier,
+    }
+}
+
+/// Attach-thread side of the R12 F5 barrier: signal `entered` at the
+/// pre-`drop(upgraded)` point and park until the test releases (bounded to
+/// 10 s; a timeout logs and proceeds so the session thread never hangs).
+/// No-op when no test installed a barrier for this key.
+#[cfg(test)]
+fn prefix_drain_barrier_handoff(key: &str) {
+    let Some(barrier) = PREFIX_DRAIN_BARRIERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = barrier.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.entered = true;
+    barrier.cond.notify_all();
+    while !state.released {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!(
+                "serve-attach: R12 prefix-drain barrier release timed out for key {key:?}; proceeding"
+            );
+            break;
+        }
+        let (locked, _) = barrier
+            .cond
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        state = locked;
+    }
+}
+
 /// The spawned `serve-attach` session thread: ordered two-phase upgrade
 /// handoff through the relay with a per-handoff CSPRNG grant nonce, bounded
 /// pipeline-prefix drain, then the RFC 6455 session loop. The `ActiveSession`
@@ -1664,6 +1817,15 @@ fn run_attach_thread(
     // the pipeline cap checks and the long-lived run_session on the leased
     // socket. Explicit drop keeps the order visible and bounds the count
     // pin to the upgrade handoff.
+    //
+    // R12 F5: the deterministic test barrier parks this thread at the exact
+    // pre-drop point so the route test can assert count==1 without a racy
+    // observer, then releases it to perform the drop. Keyed by the unique
+    // Sec-WebSocket-Key the test sends; bounded waits + guard Drop make a
+    // regression fail loudly instead of hanging. Compiled out in non-test
+    // builds; the lookup is a single locked HashMap get.
+    #[cfg(test)]
+    prefix_drain_barrier_handoff(key);
     drop(upgraded);
     let max_pipeline = usize::try_from(MAX_PIPELINED_UPGRADE).expect("the pipeline cap is 128 KiB");
     let too_large = prefix.len() > max_pipeline;

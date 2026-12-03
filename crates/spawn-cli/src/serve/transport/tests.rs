@@ -583,14 +583,19 @@ fn loopback_pair() -> (TcpStream, TcpStream) {
 /// tiny_http's end of its bridge.
 fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStream) {
     let (client, page) = loopback_pair();
-    let (bridge, backend) = loopback_pair();
+    let (bridge_end, backend) = loopback_pair();
+    // R12 F1/F2: mirror production `Relay::admit`: the bridge is an
+    // `Arc<TcpStream>` and the gate holds only a `Weak`.
+    let bridge = Arc::new(bridge_end);
+    let key = bridge.local_addr().expect("the bridge's address");
+    let gate = Arc::new(Gate::with_bridge(Arc::downgrade(&bridge)));
     let mut down = Pending::default();
     down.keep(queued);
     let open = Open {
         client,
-        key: bridge.local_addr().expect("the bridge's address"),
+        key,
         bridge,
-        gate: Arc::new(Gate::new()),
+        gate,
         connected: true,
         up: Pending::default(),
         down,
@@ -4380,5 +4385,158 @@ fn r9_relay_expire_upgrading_handshake_timeout_refuses_missing() {
     assert!(
         done_rx.try_recv().is_err(),
         "exactly one terminal outcome is sent"
+    );
+}
+
+// ───────────────────── R12 F1/F2: direct bridge-EOF guarantee ─────────────────────
+
+/// R12 F1 (P1) + F2 (P2): an `Ask::Abort` dispatched through the real relay
+/// `client_gone` ordering must shut the bridge write side and publish the
+/// gate's `bridge_eof` flag BEFORE the gate reaches `Severed`. Therefore a
+/// serve thread whose `abort_within` just returned `true` can immediately
+/// read EOF from tiny_http's end of the bridge — the structural precondition
+/// for dropping a lazy request writer inline without blocking in
+/// `EqualReader::drop`.
+#[test]
+fn r12_client_gone_marks_bridge_eof_before_abort_within_returns() {
+    let (open, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let abort = TransportAbort {
+        connection: 0,
+        gate: Arc::clone(&gate),
+        door: Arc::clone(&relay.door),
+    };
+    // A second handle for assertions after the worker thread consumed its.
+    let probe = abort.clone();
+
+    let worker = std::thread::spawn(move || abort.abort_within(Duration::from_secs(5)));
+
+    // Wait until the worker's `Ask::Abort` is queued on the shared door.
+    let queued_at = Instant::now();
+    loop {
+        let asks = relay.door.asks.lock().unwrap();
+        if asks
+            .iter()
+            .any(|(id, ask)| *id == 0 && matches!(ask, Ask::Abort))
+        {
+            break;
+        }
+        drop(asks);
+        assert!(
+            Instant::now().saturating_duration_since(queued_at) < Duration::from_secs(5),
+            "the abort worker must queue its Ask::Abort"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Drain the wake pipe and deliver the queued ask exactly as one
+    // `Relay::run` iteration's ask phase does.
+    while matches!((&relay.woken).read(&mut relay.scratch), Ok(read) if read > 0) {}
+    let asks = std::mem::take(&mut *relay.door.asks.lock().unwrap());
+    for (id, ask) in asks {
+        relay.asked(id, ask, Instant::now());
+    }
+
+    let returned = worker.join().expect("the abort_within worker joins");
+    assert!(returned, "the relay must sever the gate within the budget");
+    assert!(
+        probe.bridge_eof() && gate.bridge_eof(),
+        "bridge EOF must be published on the shared gate before Severed"
+    );
+
+    // tiny_http's end of the bridge observes immediate clean EOF:
+    // `client_gone` shut the bridge write side before `gate.sever()`.
+    backend
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout for the EOF assertion");
+    let mut buf = [0u8; 64];
+    let read = backend.read(&mut buf).expect("the bridge peer reads EOF");
+    assert_eq!(
+        read, 0,
+        "the bridge peer must observe EOF after client_gone"
+    );
+
+    // The connection is handed to the Drain arm with the bridge Arc retained
+    // by the relay for the drain-to-EOF phase.
+    assert!(
+        matches!(relay.connections.get(&0), Some(Connection::Drain(_))),
+        "client_gone on a connected Open moves it to Drain"
+    );
+}
+
+/// R12 F1/F2 test seam: `TransportAbort::test_unresponsive_with_bridge` keeps
+/// the inert-door / never-severs shape of `test_unresponsive` (so
+/// `abort_within(80ms)` waits the full budget and returns `false`) but its
+/// fresh gate clones the REAL relay gate's bridge `Weak`. Calling
+/// `ensure_bridge_eof` must shut the live loopback bridge write side directly
+/// — the exact production full-queue overflow path — while queuing NO ask on
+/// the relay door and leaving the relay's own gate flag untouched.
+#[test]
+fn r12_test_unresponsive_with_bridge_shuts_live_bridge_without_relay_wake() {
+    let (open, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    let real_gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let real_abort = TransportAbort {
+        connection: 0,
+        gate: Arc::clone(&real_gate),
+        door: Arc::clone(&relay.door),
+    };
+
+    let inert = real_abort.test_unresponsive_with_bridge(42);
+    assert_eq!(inert.connection_id(), 42);
+    assert!(!inert.bridge_eof(), "the clone gate starts without EOF");
+
+    // The inert door has no relay draining it: `abort_within` must wait the
+    // whole budget and report that Severed was never reached.
+    let started = Instant::now();
+    assert!(
+        !inert.abort_within(Duration::from_millis(80)),
+        "an undrained inert door never reaches Severed"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(60),
+        "abort_within must actually wait its budget, not return early"
+    );
+
+    // The direct O(1) bridge shutdown confirms EOF on the clone gate.
+    assert!(
+        inert.ensure_bridge_eof(),
+        "a live bridge shuts write side OK"
+    );
+    assert!(inert.bridge_eof(), "the clone gate publishes bridge EOF");
+    // A second call takes the fast flag path.
+    assert!(inert.ensure_bridge_eof());
+
+    // The bridge's peer (tiny_http's end) sees immediate EOF.
+    backend
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout for the EOF assertion");
+    let mut buf = [0u8; 64];
+    let read = backend.read(&mut buf).expect("the bridge peer reads EOF");
+    assert_eq!(read, 0, "ensure_bridge_eof shut the live bridge write side");
+
+    // Nothing was asked of the real relay door: its ask queue is empty and
+    // its wake pipe carries no byte (the inert handle has its own door).
+    assert!(
+        relay.door.asks.lock().unwrap().is_empty(),
+        "the bridge-direct path must not queue an Ask on the relay door"
+    );
+    let mut wake_buf = [0u8; 16];
+    match relay.woken.read(&mut wake_buf) {
+        Ok(0) => panic!("the relay wake socket pair must stay open"),
+        Ok(n) => panic!("no wake byte may reach the relay door, got {n} bytes"),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(error) => panic!("unexpected relay wake read error: {error}"),
+    }
+
+    // The relay still owns the Open with its strong bridge Arc, and its own
+    // gate's EOF flag is still false: the clone's flag is independent.
+    assert!(
+        !real_gate.bridge_eof(),
+        "the relay's shared gate flag is not set by the inert clone"
+    );
+    assert!(
+        matches!(relay.connections.get(&0), Some(Connection::Open(_))),
+        "the relay connection is untouched by the direct bridge shutdown"
     );
 }
