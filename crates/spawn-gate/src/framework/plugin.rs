@@ -66,9 +66,11 @@ const SANDBOX_WRAPPER_LINE_PREFIXES: &[&str] = &[
     "SPAWN_GATE_BWRAP:",
 ];
 
-/// A substring token that, when present on a stderr line, marks an explicit
-/// `SPAWN_GATE_BWRAP` startup-failure marker line. Kept as a token rather
-/// than a bare broad word so guest prose cannot trigger it.
+/// A line-anchored marker token that marks an explicit
+/// `SPAWN_GATE_BWRAP` startup-failure marker line. Round 5 P2-1: the token is
+/// matched only at the trimmed line START (via `starts_with`), never as a
+/// mid-line substring, so a nonzero guest that merely quotes the token in its
+/// output cannot be misclassified as a wrapper startup failure.
 const SANDBOX_WRAPPER_STARTUP_TOKEN: &str = "SPAWN_GATE_BWRAP_STARTUP_FAILED";
 
 /// Errors raised while loading or reloading the plugin registry.
@@ -314,6 +316,14 @@ impl ScenarioSnapshotVault {
     /// hash the bytes, and seal an exclusive `0500` copy in this vault.
     /// Repeated calls for the same canonical source + SHA-256 return the
     /// cached sealed descriptor instead of creating a duplicate snapshot.
+    ///
+    /// Round 5 Fix 2: the dedup key is `(canonical source path, SHA-256)`, so
+    /// two confined aliases (symlinks in different logical directories pointing
+    /// at one shared target) share the sealed inode. The returned descriptor's
+    /// `logical_path` is nevertheless rewritten to THIS caller's
+    /// `workspace/rel_path` coordinate, so `$0`/`$(dirname "$0")` sibling
+    /// resolution follows the alias directory of the stage that invoked the
+    /// seal rather than the first caller's directory.
     pub fn seal_scenario(
         &self,
         workspace: &Path,
@@ -324,6 +334,10 @@ impl ScenarioSnapshotVault {
                 dir: workspace.to_path_buf(),
                 detail: format!("canonicalize workspace: {err}"),
             })?;
+        // The caller-specific logical coordinate (the alias path as declared
+        // in the IR, NOT canonicalized — symlink components must survive so
+        // `dirname "$0"` resolves the alias's own sibling directory).
+        let caller_logical = ws_canon.join(rel_path);
         let source = open_confined_source(&ws_canon, rel_path, rel_path)?;
         let cache_key = (source.canonical.clone(), source.sha256.clone());
         {
@@ -332,7 +346,7 @@ impl ScenarioSnapshotVault {
                 .lock()
                 .expect("scenario vault cache lock poisoned");
             if let Some(existing) = cache.get(&cache_key) {
-                return Ok(existing.clone());
+                return Ok(with_caller_logical(existing.clone(), caller_logical));
             }
         }
         let file_name = format!(
@@ -342,11 +356,10 @@ impl ScenarioSnapshotVault {
         );
         let (snapshot_path, dev, ino) =
             seal_file_exclusive(&self.root, &file_name, &source.bytes, 0o500)?;
-        let logical_path = ws_canon.join(rel_path);
         let sh_flags = parse_posix_sh_shebang(&source.bytes);
         let sealed = SealedScript {
             snapshot_path,
-            logical_path,
+            logical_path: caller_logical.clone(),
             sha256: source.sha256,
             dev,
             ino,
@@ -360,11 +373,19 @@ impl ScenarioSnapshotVault {
         // won the race (the eager loop is sequential today, but keep the
         // cache sound for parallel callers).
         if let Some(existing) = cache.get(&cache_key) {
-            return Ok(existing.clone());
+            return Ok(with_caller_logical(existing.clone(), caller_logical));
         }
         cache.insert(cache_key, sealed.clone());
         Ok(sealed)
     }
+}
+
+/// Clone a cached sealed descriptor and replace its logical path with the
+/// current caller's coordinate. The shared `snapshot_path`/`SealedRef`
+/// identity (`dev`/`ino`/`sha256`) and parsed flags are reused unchanged.
+fn with_caller_logical(mut sealed: SealedScript, caller_logical: PathBuf) -> SealedScript {
+    sealed.logical_path = caller_logical;
+    sealed
 }
 
 impl Drop for ScenarioSnapshotVault {
@@ -666,13 +687,24 @@ fn sanitize_snapshot_component(name: &str) -> String {
 /// a supported trampoline launch, or `None` when the bytes are not a
 /// supported POSIX-sh script.
 ///
-/// Round 4 Fix 9: the accepted option letters are the POSIX sh single-letter
-/// flags `a` (allexport), `C` (noclobber), `e` (errexit), `f` (noglob),
-/// `h` (hashall), `n` (noexec), `u` (nounset), `v` (verbose), `x` (xtrace).
-/// Flags may be combined in one token (`-eux`, `-eu`) or supplied as separate
-/// tokens (`-e -u -x`); every flag is forwarded verbatim to the trampoline's
-/// `/bin/sh` so e.g. `#!/bin/sh -x` traces the sourced script while `$0`
-/// remains the logical path.
+/// Round 4 Fix 9 accepted the POSIX sh single-letter flags `a` (allexport),
+/// `C` (noclobber), `e` (errexit), `f` (noglob), `h` (hashall), `n`
+/// (noexec), `u` (nounset), `v` (verbose), `x` (xtrace). Round 5 Fix 1
+/// REMOVED `n` from the trampoline allowlist: forwarding `-n` to the outer
+/// trampoline shell puts that shell in no-exec mode, so the dot-sourced
+/// sealed scenario's body is parsed but never executed and the stage exits 0
+/// — a false green that silently skips every test in the script. A
+/// `#!/bin/sh -n` script now yields `None` and falls through to direct
+/// sealed-snapshot execution, where the kernel honors the script's OWN `-n`
+/// (`/bin/sh -n <snapshot>`): a syntax-valid script is a deliberate syntax
+/// check (exit 0, body intentionally not run), while a syntax-invalid script
+/// still exits `2` and fails the stage.
+///
+/// The accepted flags are `a C e f h u v x`. Flags may be combined in one
+/// token (`-eux`, `-eu`) or supplied as separate tokens (`-e -u -x`); every
+/// flag is forwarded verbatim to the trampoline's `/bin/sh` so e.g.
+/// `#!/bin/sh -x` traces the sourced script while `$0` remains the logical
+/// path.
 pub fn parse_posix_sh_shebang(bytes: &[u8]) -> Option<Vec<String>> {
     let first_line = bytes.split(|b| *b == b'\n').next()?;
     let line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
@@ -695,17 +727,20 @@ pub fn parse_posix_sh_shebang(bytes: &[u8]) -> Option<Vec<String>> {
 
 /// Whether a single shebang flag token is a `-`-prefixed run of supported
 /// POSIX-sh option letters (combined flags allowed, e.g. `-eux`).
+///
+/// Round 5 Fix 1: `n` (noexec) is deliberately NOT accepted here. Forwarding
+/// `-n` to the outer dot-trampoline shell would make it parse-but-not-execute
+/// the sourced sealed script (false-green exit 0 with the scenario body
+/// skipped); `-n` shebangs instead take the direct-snapshot path where the
+/// kernel applies `-n` to the script itself and syntax errors still fail.
 fn is_supported_posix_sh_flag_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'-' {
         return false;
     }
-    bytes[1..].iter().all(|b| {
-        matches!(
-            b,
-            b'a' | b'C' | b'e' | b'f' | b'h' | b'n' | b'u' | b'v' | b'x'
-        )
-    })
+    bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a' | b'C' | b'e' | b'f' | b'h' | b'u' | b'v' | b'x'))
 }
 
 /// A source file opened once through a confined path with identity verified
@@ -721,12 +756,39 @@ struct ConfinedSource {
     sha256: String,
 }
 
+/// Re-stat `canonical` after a full read and confirm the path still names a
+/// regular file with the same `(dev, ino)` as the opened handle's `fstat`.
+///
+/// Round 5 Fix 4: the pre-open `symlink_metadata`-vs-`fstat` check closes
+/// the swap-before-open window; this post-read check closes the
+/// atomic-replacement-during-read window — a `rename(2)` over the canonical
+/// path after the handle was opened leaves the read bytes tied to the old
+/// inode while the path now names a different inode. Any stat error,
+/// non-regular type, or identity mismatch returns `false` so callers fail
+/// closed.
+fn post_read_path_identity_matches(canonical: &Path, fd_meta: &fs::Metadata) -> bool {
+    let Ok(post) = fs::symlink_metadata(canonical) else {
+        return false;
+    };
+    if !post.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post.dev() != fd_meta.dev() || post.ino() != fd_meta.ino() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Canonicalize `base/entrypoint`, verify containment inside `base`, lstat the
 /// canonical path and require a regular file BEFORE opening (so a FIFO/socket/
 /// device/directory can never block `File::open`), open the file ONCE,
 /// `fstat` the handle and verify `(dev, ino)` matches the pre-open lstat, read
-/// all bytes from that handle, hash them, and re-verify canonical containment
-/// after the read.
+/// all bytes from that handle, hash them, re-verify the path identity after
+/// the read, and re-verify canonical containment after the read.
 fn open_confined_source(
     base: &Path,
     entrypoint: &str,
@@ -780,6 +842,21 @@ fn open_confined_source(
             detail: err.to_string(),
         })?;
     let sha256 = sha256_hex(&bytes);
+
+    // Round 5 Fix 4: re-stat the canonical path AFTER the full read and
+    // require the same regular-file `(dev, ino)` as the verified open
+    // handle, so an atomic replacement during the read fails closed instead
+    // of being sealed/hashed as the verified source.
+    if !post_read_path_identity_matches(&canonical, &metadata) {
+        return Err(PluginError::SourceIdentity {
+            name: name.to_string(),
+            entrypoint: entrypoint.to_string(),
+            detail: "post-read path identity changed: the canonical path no longer \
+                     names the opened regular file (dev,ino mismatch or a special \
+                     file); possible atomic replacement during read"
+                .to_string(),
+        });
+    }
 
     // Re-verify canonical containment after reading so a path swap/rename
     // cannot leave the confinement boundary unchecked (the bytes themselves
@@ -856,7 +933,18 @@ pub fn sha256_confined_rel(root: &Path, rel: &str) -> Result<String, String> {
         }
     }
     let mut handle = &file;
-    sha256_reader(&mut handle).map_err(|err| format!("hash cache input `{rel}`: {err}"))
+    let digest =
+        sha256_reader(&mut handle).map_err(|err| format!("hash cache input `{rel}`: {err}"))?;
+    // Round 5 Fix 4: post-read `(dev, ino)` re-check against the open
+    // handle's fstat so an atomic replacement while hashing cannot feed the
+    // cache key bytes from a swapped-in inode.
+    if !post_read_path_identity_matches(&canonical, &metadata) {
+        return Err(format!(
+            "cache input `{rel}` identity changed after read (dev,ino mismatch \
+             or non-regular path); possible atomic replacement during hash"
+        ));
+    }
+    Ok(digest)
 }
 
 /// Write sealed bytes exclusively (`create_new`, initial mode `0600`) inside
@@ -915,17 +1003,59 @@ fn seal_file_exclusive(
 /// Reopen a sealed snapshot right before a direct launch and verify its
 /// `(dev, ino)` identity and SHA-256 against the sealed digest.
 ///
+/// Round 5 Fix 3: `symlink_metadata` is called FIRST and the path must name a
+/// regular file whose `(dev, ino)` already matches the sealed identity before
+/// `File::open` is attempted. A FIFO/socket swapped in at the sealed path
+/// would otherwise make `File::open` block (opening a FIFO O_RDONLY waits for
+/// a writer) and hang the stage far beyond its timeout; the pre-open lstat
+/// rejects it immediately. The opened handle's `fstat` identity and the
+/// streamed SHA-256 are then re-checked as before.
+///
 /// # Errors
 ///
 /// Returns [`PluginError::SnapshotVerify`] when the file cannot be reopened,
-/// its identity changed, or its bytes no longer match the sealed digest.
+/// its type/identity changed, or its bytes no longer match the sealed digest.
 pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
+    let display = reference.path.display().to_string();
+    // Round 5 Fix 3: lstat BEFORE open — reject a swapped FIFO/socket/device
+    // or an identity mismatch without ever blocking in `File::open`.
+    let pre = fs::symlink_metadata(&reference.path).map_err(|err| PluginError::SnapshotVerify {
+        name: display.clone(),
+        detail: format!("lstat sealed snapshot before open: {err}"),
+    })?;
+    if !pre.file_type().is_file() {
+        return Err(PluginError::SnapshotVerify {
+            name: display.clone(),
+            detail: format!(
+                "sealed path is not a regular file (file type {:?}); a FIFO/socket \
+                 or special file was swapped in at the sealed snapshot path",
+                pre.file_type()
+            ),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre.dev() != reference.dev || pre.ino() != reference.ino {
+            return Err(PluginError::SnapshotVerify {
+                name: display.clone(),
+                detail: format!(
+                    "pre-open identity mismatch: sealed (dev={},ino={}) path now \
+                     (dev={},ino={}); snapshot was replaced before reopen",
+                    reference.dev,
+                    reference.ino,
+                    pre.dev(),
+                    pre.ino()
+                ),
+            });
+        }
+    }
     let file = fs::File::open(&reference.path).map_err(|err| PluginError::SnapshotVerify {
-        name: reference.path.display().to_string(),
+        name: display.clone(),
         detail: format!("reopen sealed snapshot: {err}"),
     })?;
     let metadata = file.metadata().map_err(|err| PluginError::SnapshotVerify {
-        name: reference.path.display().to_string(),
+        name: display.clone(),
         detail: format!("fstat sealed snapshot: {err}"),
     })?;
     #[cfg(unix)]
@@ -933,7 +1063,7 @@ pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
         use std::os::unix::fs::MetadataExt;
         if metadata.dev() != reference.dev || metadata.ino() != reference.ino {
             return Err(PluginError::SnapshotVerify {
-                name: reference.path.display().to_string(),
+                name: display.clone(),
                 detail: format!(
                     "identity mismatch: sealed (dev={},ino={}) now (dev={},ino={}); \
                      snapshot was replaced or modified",
@@ -1556,10 +1686,15 @@ impl SubprocessStageExecutor {
 /// * only a NON-ZERO exit is considered (an exit-0 guest that merely prints
 ///   the word `bubblewrap` is ordinary output, not a wrapper fault);
 /// * a line must match a strict trimmed-start prefix (`bwrap:` or the
-///   explicit `SPAWN_GATE_BWRAP:` marker) or carry the explicit
-///   `SPAWN_GATE_BWRAP_STARTUP_FAILED` token;
+///   explicit `SPAWN_GATE_BWRAP:` marker) or START with the explicit
+///   `SPAWN_GATE_BWRAP_STARTUP_FAILED` marker token;
 /// * broad substrings such as the bare word `bubblewrap` or generic mount
 ///   phrases are no longer matched anywhere in stderr.
+///
+/// Round 5 P2-1: the legacy `SPAWN_GATE_BWRAP_STARTUP_FAILED` check is
+/// anchored to the trimmed line start instead of a substring `contains`, so a
+/// nonzero guest that quotes that token mid-line (e.g. a test asserting on
+/// the marker name) stays a genuine guest failure.
 ///
 /// Timeouts and already-flagged host faults are classified by their flags and
 /// are not re-detected here.
@@ -1572,7 +1707,7 @@ fn detect_sandbox_wrapper_fault(result: &StageExecResult) -> bool {
         SANDBOX_WRAPPER_LINE_PREFIXES
             .iter()
             .any(|prefix| trimmed.starts_with(prefix))
-            || trimmed.contains(SANDBOX_WRAPPER_STARTUP_TOKEN)
+            || trimmed.starts_with(SANDBOX_WRAPPER_STARTUP_TOKEN)
     })
 }
 
@@ -1789,7 +1924,7 @@ mod tests {
             parse_posix_sh_shebang(b"#!/bin/sh -e -u\n"),
             Some(vec!["-e".to_string(), "-u".to_string()])
         );
-        // Round 4 Fix 9: the full POSIX single-letter option set is accepted,
+        // Round 4 Fix 9: the POSIX single-letter option set is accepted,
         // combined or separate, including `-x` (xtrace) used by the E2E.
         assert_eq!(
             parse_posix_sh_shebang(b"#!/bin/sh -x\n"),
@@ -1803,20 +1938,29 @@ mod tests {
             parse_posix_sh_shebang(b"#!/bin/sh -e -u -x\n"),
             Some(vec!["-e".to_string(), "-u".to_string(), "-x".to_string()])
         );
+        // Round 5 Fix 1: `n` (noexec) is removed from the trampoline
+        // allowlist. A token containing `-n` (combined or separate) must
+        // reject the trampoline shape so the script falls through to direct
+        // sealed-snapshot execution (the kernel honors the script's own
+        // `-n`; syntax errors still exit non-zero).
         assert_eq!(
-            parse_posix_sh_shebang(b"#!/bin/sh -aCefhnuvx\n"),
-            Some(vec!["-aCefhnuvx".to_string()])
+            parse_posix_sh_shebang(b"#!/bin/sh -aCefhuvx\n"),
+            Some(vec!["-aCefhuvx".to_string()])
         );
         assert_eq!(
-            parse_posix_sh_shebang(b"#!/bin/sh -C -f -h -n -v\n"),
+            parse_posix_sh_shebang(b"#!/bin/sh -C -f -h -v\n"),
             Some(vec![
                 "-C".to_string(),
                 "-f".to_string(),
                 "-h".to_string(),
-                "-n".to_string(),
                 "-v".to_string()
             ])
         );
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -n\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -en\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -e -n -x\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -aCefhnuvx\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -C -f -h -n -v\n"), None);
         // Non-/bin/sh interpreters and unsupported flags are not the trampoline shape.
         assert_eq!(
             parse_posix_sh_shebang(b"#!/usr/bin/python3\nprint(1)\n"),
@@ -1925,6 +2069,65 @@ mod tests {
             host_fault: false,
         };
         assert!(detect_sandbox_wrapper_fault(&explicit_marker));
+    }
+
+    #[test]
+    fn r5_wrapper_startup_token_is_line_anchored() {
+        // Round 5 P2-1: the legacy `SPAWN_GATE_BWRAP_STARTUP_FAILED` token is
+        // anchored to the trimmed line start instead of a mid-line substring.
+        let midline_token = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "guest test failed: expected marker SPAWN_GATE_BWRAP_STARTUP_FAILED in output"
+                .into(),
+            duration_ms: 30,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(
+            !detect_sandbox_wrapper_fault(&midline_token),
+            "mid-line marker token must not classify as wrapper fault"
+        );
+
+        // A token that begins the line after leading whitespace IS the explicit
+        // legacy marker and still classifies as a host fault.
+        let anchored_token = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "  SPAWN_GATE_BWRAP_STARTUP_FAILED launcher exited before guest".into(),
+            duration_ms: 2,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(detect_sandbox_wrapper_fault(&anchored_token));
+
+        // A mid-line token on an otherwise successful (exit 0) guest is never
+        // a fault regardless of anchoring.
+        let midline_exit0 = StageExecResult {
+            exit_code: 0,
+            stdout: "documented token SPAWN_GATE_BWRAP_STARTUP_FAILED".into(),
+            stderr: String::new(),
+            duration_ms: 5,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(!detect_sandbox_wrapper_fault(&midline_exit0));
+
+        // A line that merely has the token after other non-whitespace text
+        // (no leading whitespace) is also not a line-start marker.
+        let prefix_text_token = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "result=SPAWN_GATE_BWRAP_STARTUP_FAILED".into(),
+            duration_ms: 4,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(!detect_sandbox_wrapper_fault(&prefix_text_token));
     }
 
     #[test]
@@ -2288,5 +2491,140 @@ mod tests {
         } else {
             panic!("expected DrainJoin::Finished(Err) when the reader thread panics");
         }
+    }
+
+    #[test]
+    fn r5_verify_sealed_ref_rejects_fifo_at_path_without_blocking() {
+        let dir = unique_temp_dir("r5-verify-fifo");
+        let fifo = dir.join("sealed-fifo");
+        let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !matches!(mkfifo, Ok(status) if status.success()) {
+            // mkfifo unavailable (or not permitted): nothing to exercise here.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let reference = SealedRef {
+            path: fifo.clone(),
+            sha256: "0".repeat(64),
+            dev: 0,
+            ino: 0,
+        };
+        // Run verification behind a 5s timeout: a regression that opens the
+        // FIFO before the lstat type check would block in File::open and the
+        // channel recv would time out, failing the test instead of hanging
+        // the serial gate.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = verify_sealed_ref(&reference);
+            let _ = tx.send(result.is_err());
+        });
+        let rejected = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("verify_sealed_ref on a FIFO returned within 5s (did File::open block?)");
+        assert!(
+            rejected,
+            "a FIFO swapped at sealed.path must fail verify_sealed_ref promptly"
+        );
+
+        // The direct call also returns a SnapshotVerify error immediately.
+        let err = verify_sealed_ref(&SealedRef {
+            path: fifo,
+            sha256: "0".repeat(64),
+            dev: 0,
+            ino: 0,
+        })
+        .expect_err("FIFO sealed ref must fail verification");
+        assert!(
+            matches!(err, PluginError::SnapshotVerify { .. }),
+            "expected SnapshotVerify, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_post_read_identity_helper_matches_and_detects_swap() {
+        let dir = unique_temp_dir("r5-post-read-ident");
+        let target = dir.join("source.sh");
+        fs::write(&target, b"#!/bin/sh\necho v1\n").unwrap();
+        let handle = fs::File::open(&target).unwrap();
+        let fd_meta = handle.metadata().unwrap();
+        assert!(
+            post_read_path_identity_matches(&target, &fd_meta),
+            "unchanged canonical path must match the open handle identity"
+        );
+
+        // Atomically replace the canonical path with a different inode
+        // (rename-over), exactly the during-read swap Fix 4 guards against.
+        let replacement = dir.join("replacement.sh");
+        fs::write(&replacement, b"#!/bin/sh\necho v2\n").unwrap();
+        fs::rename(&replacement, &target).unwrap();
+        assert!(
+            !post_read_path_identity_matches(&target, &fd_meta),
+            "post-read re-check must detect the atomic replacement (dev,ino mismatch)"
+        );
+        drop(handle);
+
+        // A directory at the canonical path is also not a matching regular file.
+        let adir = dir.join("adir");
+        fs::create_dir_all(&adir).unwrap();
+        if let Ok(dir_handle) = fs::File::open(&adir) {
+            let dir_meta = dir_handle.metadata().unwrap();
+            assert!(!post_read_path_identity_matches(&adir, &dir_meta));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r5_vault_alias_dedup_rewrites_each_caller_logical_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = unique_temp_dir("r5-vault-alias-logical");
+        let shared = ws.join("shared");
+        let dir_a = ws.join("dir_a");
+        let dir_b = ws.join("dir_b");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let target = shared.join("target.sh");
+        fs::write(
+            &target,
+            b"#!/bin/sh\nsib=\"$(dirname \"$0\")/sibling.txt\"\ncat \"$sib\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir_a.join("sibling.txt"), b"SIBLING_A\n").unwrap();
+        fs::write(dir_b.join("sibling.txt"), b"SIBLING_B\n").unwrap();
+        // Two confined aliases in distinct logical directories point at the
+        // one shared canonical target.
+        std::os::unix::fs::symlink("../shared/target.sh", dir_a.join("run.sh")).unwrap();
+        std::os::unix::fs::symlink("../shared/target.sh", dir_b.join("run.sh")).unwrap();
+
+        let vault = ScenarioSnapshotVault::new().expect("vault root");
+        let alias_a = vault
+            .seal_scenario(&ws, "dir_a/run.sh")
+            .expect("seal alias A");
+        let alias_b = vault
+            .seal_scenario(&ws, "dir_b/run.sh")
+            .expect("seal alias B via dedup cache");
+
+        // The shared sealed inode/bytes are reused (one snapshot).
+        assert_eq!(alias_a.snapshot_path, alias_b.snapshot_path);
+        assert_eq!(alias_a.dev, alias_b.dev);
+        assert_eq!(alias_a.ino, alias_b.ino);
+        assert_eq!(alias_a.sha256, alias_b.sha256);
+        assert_eq!(alias_a.sh_flags, alias_b.sh_flags);
+        // Round 5 Fix 2: each caller keeps its OWN logical coordinate.
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        assert_eq!(alias_a.logical_path, ws_canon.join("dir_a/run.sh"));
+        assert_eq!(alias_b.logical_path, ws_canon.join("dir_b/run.sh"));
+        assert_ne!(alias_a.logical_path, alias_b.logical_path);
+        {
+            let cache = vault.sealed.lock().expect("cache lock");
+            assert_eq!(cache.len(), 1, "both aliases share one dedup entry");
+        }
+        vault.lock_root().expect("root locks 0500");
+        let root = vault.root().to_path_buf();
+        drop(vault);
+        assert!(!root.exists(), "vault root cleaned on Drop");
+        let _ = fs::remove_dir_all(&ws);
     }
 }

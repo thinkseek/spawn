@@ -5740,3 +5740,189 @@ fn r4_wrapper_host_fault_with_empty_tests_floor_records_finding() {
         w["reasons"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round 5 surgical fixes: shebang `-n` false-green, alias dedup logical path,
+// sealed-ref FIFO pre-open, post-read identity, marker line anchor.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r5_alias_dedup_preserves_caller_logical_path_for_sibling_reads() {
+    let tmp = TempDir::new("r5-alias-logical");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+
+    // One shared physical target script reads a sibling relative to `$0`.
+    let shared_dir = ws.join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let target = shared_dir.join("target.sh");
+    fs::write(
+        &target,
+        b"#!/bin/sh\nsib=\"$(dirname \"$0\")/sibling.txt\"\n\
+          printf 'ALIAS_SIBLING_READ=%s\\n' \"$(cat \"$sib\")\"\n",
+    )
+    .unwrap();
+    set_executable(&target);
+
+    // Two confined aliases in distinct logical directories, each with its own
+    // sibling file. Both symlinks resolve to the same canonical target, so
+    // the scenario vault dedups them to one sealed inode.
+    let dir_a = ws.join("dir_a");
+    let dir_b = ws.join("dir_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("sibling.txt"), b"SIBLING_FROM_DIR_A\n").unwrap();
+    fs::write(dir_b.join("sibling.txt"), b"SIBLING_FROM_DIR_B\n").unwrap();
+    std::os::unix::fs::symlink("../shared/target.sh", dir_a.join("run.sh")).unwrap();
+    std::os::unix::fs::symlink("../shared/target.sh", dir_b.join("run.sh")).unwrap();
+
+    let ir = base_ir(
+        "r5-alias-dedup-logical",
+        loose_floor(),
+        vec![],
+        vec![
+            stage(
+                "alias-a",
+                "scenario",
+                &[],
+                &[],
+                "none",
+                30,
+                json!({"kind": "scenario", "path": "dir_a/run.sh"}),
+                vec![],
+            ),
+            stage(
+                "alias-b",
+                "scenario",
+                &[],
+                &[],
+                "none",
+                30,
+                json!({"kind": "scenario", "path": "dir_b/run.sh"}),
+                vec![],
+            ),
+        ],
+        &["alias-a", "alias-b"],
+    );
+    let ir_path = write_ir(&tmp, "r5-alias.json", &ir);
+
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    assert_eq!(plan["overall"], "passed", "plan={plan}");
+
+    let stage_a = stage_json(&plan, "alias-a");
+    assert_eq!(stage_a["status"], "accepted", "stage_a={stage_a}");
+    let preview_a = text(stage_a, "stdout_preview");
+    assert!(
+        preview_a.contains("ALIAS_SIBLING_READ=SIBLING_FROM_DIR_A"),
+        "Stage A must read dir_a/sibling.txt via its own logical $0; preview={preview_a}"
+    );
+    assert!(
+        !preview_a.contains("SIBLING_FROM_DIR_B"),
+        "Stage A must not read dir_b's sibling; preview={preview_a}"
+    );
+
+    let stage_b = stage_json(&plan, "alias-b");
+    assert_eq!(stage_b["status"], "accepted", "stage_b={stage_b}");
+    let preview_b = text(stage_b, "stdout_preview");
+    assert!(
+        preview_b.contains("ALIAS_SIBLING_READ=SIBLING_FROM_DIR_B"),
+        "Stage B must read dir_b/sibling.txt via its own logical $0 after dedup; \
+         preview={preview_b}"
+    );
+    assert!(
+        !preview_b.contains("SIBLING_FROM_DIR_A"),
+        "Stage B must not inherit the first caller's dir_a logical path; preview={preview_b}"
+    );
+}
+
+#[test]
+fn r5_sh_n_syntax_invalid_scenario_never_false_greens() {
+    let tmp = TempDir::new("r5-sh-n-syntax");
+    // Round 5 Fix 1 is exercised under a floor that forbids empty tests.
+    let floor = floor_json("none", false, true, 30, &[]);
+    let platform = write_json_file(&tmp, "platform-r5-n.json", &floor);
+    let ws = tmp.mkdir("ws");
+
+    // A `#!/bin/sh -n` script with a genuine syntax error (unterminated if).
+    // After the R5 allowlist fix the parser rejects `-n` for the dot
+    // trampoline and the sealed snapshot is executed directly, so the kernel
+    // runs `/bin/sh -n <snapshot>` which reports the syntax error and exits 2.
+    // Before the fix the `-n` flag was forwarded to the outer trampoline; the
+    // parser unit test pins the allowlist change, while this E2E pins the
+    // end-to-end fail-closed property for the syntax-invalid case.
+    let scenario = ws.join("syntax-bad-n.sh");
+    fs::write(
+        &scenario,
+        b"#!/bin/sh -n\nif true; then\n  echo R5_N_BODY_MUST_NOT_RUN\n",
+    )
+    .unwrap();
+    set_executable(&scenario);
+
+    let ir = base_ir(
+        "r5-sh-n-syntax-invalid",
+        floor,
+        vec![],
+        vec![stage(
+            "n-bad",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            30,
+            json!({"kind": "scenario", "path": "syntax-bad-n.sh"}),
+            vec![],
+        )],
+        &["n-bad"],
+    );
+    let ir_path = write_ir(&tmp, "r5-sh-n.json", &ir);
+
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_ne!(
+        out.code, 0,
+        "syntax-invalid `#!/bin/sh -n` scenario must not exit the pipeline green; \
+         stdout={}",
+        out.stdout
+    );
+    assert_eq!(
+        out.code, 1,
+        "rejected pipeline maps to rc1; stderr={}",
+        out.stderr
+    );
+    let plan = parse_json_output(&out);
+    assert_eq!(plan["overall"], "rejected", "plan={plan}");
+    let stage = stage_json(&plan, "n-bad");
+    assert_ne!(
+        stage["status"], "accepted",
+        "syntax-invalid `-n` scenario must never be Accepted; stage={stage}"
+    );
+    assert_eq!(stage["status"], "rejected", "stage={stage}");
+    let stderr_preview = text(stage, "stderr_preview");
+    assert!(
+        stderr_preview.contains("Syntax error"),
+        "the sealed `/bin/sh -n` run must surface the dash syntax error; \
+         stderr_preview={stderr_preview}"
+    );
+    let stdout_preview = text(stage, "stdout_preview");
+    assert!(
+        !stdout_preview.contains("R5_N_BODY_MUST_NOT_RUN"),
+        "the broken script body must not execute; stdout_preview={stdout_preview}"
+    );
+    // The genuine guest attempt satisfies forbid_empty_tests (it really ran
+    // and produced a parse failure), so no empty_tests_forbidden finding is
+    // expected; the rejection is the red stage itself.
+    let findings = plan["floor_enforcement"].as_array();
+    assert!(
+        findings.is_none_or(|fs| !fs
+            .iter()
+            .any(|f| f.as_str().unwrap_or("").contains("empty_tests_forbidden"))),
+        "a real syntax-failing guest attempt is not an empty test set: {findings:?}"
+    );
+}
