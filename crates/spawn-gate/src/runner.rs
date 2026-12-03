@@ -5,7 +5,7 @@
 //! rules, numbered-objective third-run voting, and exit-code routing to
 //! v1 facts (`CannotJudge` exit 6, `NoRoom` exit 5, `HostFault` exit 6).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -16,11 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spawn_check::{Severity, audit_cargo_manifest, audit_crate_lint_attrs, audit_rust_tests};
 use spawn_sandbox::{BwrapBackend, MountSpec, PreparedLaunch, SandboxBackend, SandboxProfile};
 
 use crate::cache::{BaseCacheKey, BaseCacheKeyInputs};
+use crate::failures::{
+    failed_names_preview, has_crashed_marker, has_failed_marker, shared_failed_lines,
+};
 use crate::protected::{ProtectedRules, check_protected_and_build};
 use crate::verdict::{
     CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, GateFact, GateVerdict,
@@ -328,7 +332,8 @@ pub enum RunTree {
 }
 
 /// Scenario classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScenarioKind {
     /// Target objective scenario being landed (must fail on base, pass 3/3 on candidate).
     Task,
@@ -340,7 +345,7 @@ pub enum ScenarioKind {
 }
 
 /// Header pragmas parsed from scenario comments (`# rsi: ratchet`, `# rsi: task-only`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScenarioHeader {
     /// Marked `# rsi: ratchet`.
     pub ratchet: bool,
@@ -365,7 +370,8 @@ impl ScenarioHeader {
 }
 
 /// Cached baseline classification for an objective scenario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BaseCacheResult {
     /// Baseline passed (solved objective or passing check).
     Solved,
@@ -374,7 +380,7 @@ pub enum BaseCacheResult {
 }
 
 /// Scenario registered for regression or task validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioSpec {
     /// File basename (e.g., `001.sh`, `check-tests.sh`).
     pub name: String,
@@ -755,7 +761,7 @@ fn stderr_tail(stderr: &str) -> String {
 /// string: [`gate_base_cache_key`] derives the typed [`BaseCacheKey`] from
 /// these inputs together with [`GateRequest::base_commit`] and the scenario
 /// name (Codex R3 P1 #10).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheFingerprints {
     /// Fingerprint of the gate script and the URL parser it sources.
     pub gate_key: String,
@@ -775,7 +781,7 @@ pub struct CacheFingerprints {
 }
 
 /// Complete input bundle for [`run_gate`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateRequest {
     /// Baseline commit SHA.
     pub base_commit: String,
@@ -1486,80 +1492,10 @@ fn evidence_text(outcome: &RunOutcome) -> &str {
     &outcome.stdout
 }
 
-/// Whether the output contains a line beginning with the `FAILED ` marker
-/// (gate.sh:4198 `grep -q '^FAILED '`).
-fn has_failed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("FAILED "))
-}
-
-/// Whether the output contains a line beginning with the `CRASHED ` marker
-/// (gate.sh:4199 `! grep -q '^CRASHED '`): a crashed/killed test binary
-/// names no failing test, so two such runs cannot be compared by identity.
-fn has_crashed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("CRASHED "))
-}
-
-/// Parse one `FAILED <test>: <message>` evidence line.
-///
-/// Mirrors the awk field rule (`$2` with a trailing `:` stripped) and the
-/// `main_red` parameter expansion (`${line#FAILED }`, then
-/// `${rest%%: *}` / `${rest#*: }`, with an empty message when no `": "`
-/// separator exists). Returns `None` for lines that are not `FAILED`
-/// records or carry no test token.
-fn parse_failed_line(line: &str) -> Option<RedFailure> {
-    let mut tokens = line.split_whitespace();
-    if tokens.next() != Some("FAILED") {
-        return None;
-    }
-    let token = tokens.next()?;
-    let test = token.strip_suffix(':').unwrap_or(token).to_string();
-    let rest = line.strip_prefix("FAILED ").unwrap_or(line);
-    let message = match rest.split_once(": ") {
-        Some((_test_part, message)) => message.to_string(),
-        None => String::new(),
-    };
-    Some(RedFailure { test, message })
-}
-
-/// The first at most `limit` failing test names in line order, space-joined
-/// — the Rust equivalent of `failed_names` (awk `if (n++ < 5) printf ...`).
-fn failed_names_preview(text: &str, limit: usize) -> String {
-    let mut names = Vec::new();
-    for line in text.lines() {
-        if let Some(failure) = parse_failed_line(line)
-            && names.len() < limit
-        {
-            names.push(failure.test);
-        }
-    }
-    names.join(" ")
-}
-
-/// Port of `shared_failed <first> <second> <dest>`: the full parsed
-/// `FAILED` lines from `first` whose test name also appears in `second`,
-/// emitted in `first` order with each shared name deduplicated (the awk
-/// `said` guard). The returned [`RedFailure`]s carry the messages from the
-/// FIRST run's lines — exactly what `main_red` serializes from
-/// `$job/main-red`, the awk output of the first file's matching `$0`.
-fn shared_failed_lines(first: &str, second: &str) -> Vec<RedFailure> {
-    let mut seen = HashSet::new();
-    for line in second.lines() {
-        if let Some(failure) = parse_failed_line(line) {
-            seen.insert(failure.test);
-        }
-    }
-    let mut said = HashSet::new();
-    let mut shared = Vec::new();
-    for line in first.lines() {
-        if let Some(failure) = parse_failed_line(line)
-            && seen.contains(&failure.test)
-            && said.insert(failure.test.clone())
-        {
-            shared.push(failure);
-        }
-    }
-    shared
-}
+// The line classifiers below live in [`crate::failures`] so the shell cutover
+// (`spawn-gate classify-failures`) shares one tested implementation with the
+// in-process engine. Their call sites keep the same signatures and the same
+// `(first, second)` baseline convention.
 
 /// Check scenario candidate flow: one pass -> passed; `1,0` -> flake and
 /// passed (the preserved check flake rule, no base confirmation); `1,1` with
@@ -2275,8 +2211,13 @@ fn cannot_judge_outcome(
         cannot_judge: true,
         scenario: scenario.to_string(),
         runs: runs.to_string(),
+        prerequisite: None,
+        reason: Some(detail.to_string()),
         load_sensitive: Vec::new(),
         base_check: req.base_check.clone(),
+        main_red_scenarios: Vec::new(),
+        base: req.base_commit.clone(),
+        candidate: req.candidate_commit.clone(),
     });
     log_lines.push(fact.to_json_line());
     Box::new(GateOutcome {
@@ -2298,13 +2239,17 @@ fn no_room_outcome(
     let fact = GateFact::NoRoom(NoRoomFact {
         v: 1,
         no_room: true,
-        check: None,
         free_kb: None,
         min_gb: None,
         tmpdir: None,
+        check: None,
         waited_ms: None,
         budget: None,
+        scenario: Some(scenario.to_string()),
         base_check: req.base_check.clone(),
+        main_red_scenarios: Vec::new(),
+        base: Some(req.base_commit.clone()),
+        candidate: Some(req.candidate_commit.clone()),
     });
     log_lines.push(fact.to_json_line());
     Box::new(GateOutcome {

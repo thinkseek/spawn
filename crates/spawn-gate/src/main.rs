@@ -23,6 +23,12 @@ const USAGE: &str = "Usage:
   spawn-gate audit-rust [--crate-root <dir>] <file.rs>...
   spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>
   spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]...
+  spawn-gate cache-key --shell objective --base <s> --scenario-blob <s> --gate-key <s> --toolchain-key <s> --scenarios-key <s> --binds-key <s> [--runs-alone] --deps-file <path>
+  spawn-gate cache-key --shell listing --base <s> --tree <s> --lock <s> --cargo-args <s> --libtest-args <s> --gate-key <s> --probe-file <path>
+  spawn-gate emit-verdict <accepted|rejected|host-fault|main-red|cannot-judge|no-room> [flags]
+  spawn-gate classify-failures <new <main-red> <out>... | crashed <out>... | names <out> | shared <first> <second> <dest>>
+  spawn-gate load-sensitive-record --scenario <n> --runs <s> --base <s> --solo-ms <n> --base-ms <comma-list>
+  spawn-gate run --spec <file|-> [--verdict-out <path>]
   spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]
 
 Run `spawn-gate --help` for this text. Unknown subcommands exit 2.";
@@ -36,6 +42,10 @@ fn main() -> ExitCode {
         Some("audit-rust") => cmd_audit_rust(&args[1..]),
         Some("audit-touched") => cmd_audit_touched(&args[1..]),
         Some("cache-key") => cmd_cache_key(&args[1..]),
+        Some("emit-verdict") => spawn_gate::emit::cmd_emit_verdict(&args[1..]),
+        Some("classify-failures") => spawn_gate::failures::cmd_classify_failures(&args[1..]),
+        Some("load-sensitive-record") => spawn_gate::emit::cmd_load_sensitive_record(&args[1..]),
+        Some("run") => spawn_gate::run_spec::cmd_run(&args[1..]),
         Some("plan-sandbox") => cmd_plan_sandbox(&args[1..]),
         Some("--version" | "-V") => {
             println!("spawn-gate {}", env!("CARGO_PKG_VERSION"));
@@ -369,6 +379,12 @@ fn parse_cache_key_args(args: &[String]) -> Result<CacheKeyCliOpts, String> {
 }
 
 fn cmd_cache_key(args: &[String]) -> ExitCode {
+    // Phase 2 shell-cutover mode: reproduce the legacy length-free
+    // `objective_key`/`listing_key` envelopes byte-exactly. The v2 typed
+    // key path below is unchanged.
+    if args.first().map(String::as_str) == Some("--shell") {
+        return spawn_gate::cache::cmd_shell_cache_key(&args[1..]);
+    }
     let opts = match parse_cache_key_args(args) {
         Ok(opts) => opts,
         Err(err) => {
