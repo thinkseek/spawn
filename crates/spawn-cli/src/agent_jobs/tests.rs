@@ -463,6 +463,12 @@ struct World {
 
 impl World {
     fn new(case: &str, brief: &str) -> Self {
+        Self::of_kind(case, brief, "ephemeral")
+    }
+
+    /// [`Self::new`], its task's worker of `kind` (`ephemeral`,
+    /// `resident`).
+    fn of_kind(case: &str, brief: &str, kind: &str) -> Self {
         let schema = TestSchema::new(&format!("agent_jobs_{case}"));
         let store = PostgresStore::connect_in_schema_with_options(
             schema.url(),
@@ -481,7 +487,7 @@ impl World {
             .mission_add("remote work", &json!([source]), "human")
             .expect("a mission");
         let task = store
-            .task_assign(mission, "ephemeral", "w", brief, "default")
+            .task_assign(mission, kind, "w", brief, "default")
             .expect("a task");
         let node = enroll(&store);
         // The gateway's spool, mounted: its lock in its root.
@@ -1932,6 +1938,179 @@ fn a_handoff_with_credential_shaped_text_is_refused_and_keeps_nothing() {
         None,
         "nothing it cites kept"
     );
+}
+
+/// The world's task contracted on `src/`, delivered with its context pack,
+/// and its node's work (the fix and a handoff) collected and sealed: its
+/// contract.
+fn sealed_round(world: &World) -> spawn_postgres::HeldContract {
+    let contract = world.contract(&[dir_lease("src")], true);
+    world.dispatch().expect("delivered with its context");
+    let (job, epoch, _) = world.lease();
+    let draft = handoff_draft(&contract, "Fixed the parser.");
+    let (base, head, bundle) = world.work_with(&[
+        ("src/fix.rs", "pub fn fixed() {}\n"),
+        (".spawn/handoff.json", draft.as_str()),
+    ]);
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let collected = world.collect();
+    assert!(
+        matches!(collected.as_slice(), [(_, Collected::Reported { .. })]),
+        "{collected:?}"
+    );
+    contract
+}
+
+/// The roles of `job`'s artifacts and the archive of its context pack,
+/// read from the gateway's artifacts as published.
+fn packed(world: &World, job: &spawn_postgres::RemoteJob) -> (Vec<String>, Vec<u8>) {
+    let artifacts = job.spec["artifact_urls"].as_array().expect("its artifacts");
+    let roles = artifacts
+        .iter()
+        .map(|artifact| artifact["role"].as_str().expect("a role").to_string())
+        .collect();
+    let digest = job.spec["inputs"]["context_digest"]
+        .as_str()
+        .expect("its context digest");
+    let hex = digest.strip_prefix("sha256:").expect("a sha256");
+    let archive = std::fs::read(world.artifacts().join("sha256").join(&hex[..2]).join(hex))
+        .expect("the archive published");
+    (roles, archive)
+}
+
+/// Phase 2A: a contracted task sent back from a node's work is
+/// re-dispatched automatically as it is delivered by hand: the waiting
+/// revision it is read as goes through `dispatch_revision` with its
+/// baseline and its context pack (`context_digest`, the handoff footer),
+/// fenced on the contract it packed. A revision read stale (another round,
+/// another mission) or a task no longer sent back is refused with nothing
+/// published, queued or recorded.
+#[test]
+fn a_contracted_revision_is_redispatched_with_its_context_pack() {
+    let world = World::new("contracted_redispatch", "Fix the parser.");
+    let contract = sealed_round(&world);
+    world
+        .store
+        .task_review(world.task, false, "the parser still fails on tabs", None)
+        .expect("sent back");
+    let waiting = world.store.remote_agent_revisions_waiting().expect("read");
+    let [row] = waiting.as_slice() else {
+        panic!("one revision waiting: {waiting:?}");
+    };
+    assert_eq!(row.task_id, world.task, "a contracted revision waits too");
+    let read = Revision {
+        mission: row.mission_id,
+        revisions: row.revisions,
+    };
+    let redispatch = |revision: Revision| {
+        dispatch_revision(
+            &world.store,
+            &world.root(),
+            &world.remote(),
+            &world.lookup(),
+            revision,
+        )
+    };
+    let stale = [
+        Revision {
+            revisions: read.revisions + 1,
+            ..read
+        },
+        Revision {
+            mission: read.mission + 1,
+            ..read
+        },
+    ];
+    for revision in stale {
+        let refused = redispatch(revision).expect_err("a stale read");
+        assert!(
+            refused.contains("refusing stale") || refused.contains("submitted mission"),
+            "{refused}"
+        );
+    }
+    assert!(world.queued_agents().is_empty(), "nothing queued");
+    assert_eq!(world.records("task.delivered").len(), 1, "nothing recorded");
+    let said = redispatch(read).expect("re-dispatched with its context");
+    let queued = world.queued_agents();
+    let [job] = queued.as_slice() else {
+        panic!("one job queued: {queued:?}");
+    };
+    assert_eq!(said["remote_job"], job.job_id.as_str());
+    assert_eq!(said["context_digest"], job.spec["inputs"]["context_digest"]);
+    let (roles, archive) = packed(&world, job);
+    assert_eq!(roles, ["baseline_bundle", "context_pack"]);
+    let members = crate::deliver::unpack(&archive).expect("a plain ustar");
+    assert_eq!(
+        members["contract.json"],
+        contract.contract.encode().expect("canonical")
+    );
+    let prompt = job.spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("a prompt");
+    assert!(
+        prompt.contains("was sent back by the supervisor"),
+        "{prompt}"
+    );
+    assert!(prompt.ends_with(HANDOFF_FOOTER), "{prompt}");
+    assert_eq!(world.facts().state, "delivered");
+    assert_eq!(world.records("task.delivered").len(), 2);
+    let moved = redispatch(read).expect_err("delivered now");
+    assert!(moved.contains("only a sent-back task"), "{moved}");
+}
+
+/// A resident's next task, with no contract, goes to a node with its
+/// memory: the handoffs sealed for its earlier tasks, as `memory.json` and
+/// their records, its prompt a prose report's with the memory's note.
+#[test]
+fn a_residents_next_task_goes_with_its_memory_of_sealed_handoffs() {
+    let world = World::of_kind("resident_memory", "Fix the parser.", "resident");
+    sealed_round(&world);
+    let records = world.records("task.reported");
+    let sealed = records.last().expect("the sealed report")["handoff_digest"]
+        .as_str()
+        .expect("its handoff's digest")
+        .strip_prefix("sha256:")
+        .expect("a sha256")
+        .to_string();
+    let mission = world.facts().mission_id;
+    let next = world
+        .store
+        .task_assign(mission, "resident", "w", "Then the lexer.", "default")
+        .expect("its next task");
+    let remote = Remote {
+        task: next,
+        ..world.remote()
+    };
+    let said = dispatch(
+        &world.store,
+        &world.root(),
+        &remote,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect("delivered with its memory");
+    let job = world.job(said["remote_job"].as_str().expect("a job"));
+    let (roles, archive) = packed(&world, &job);
+    assert_eq!(roles, ["baseline_bundle", "context_pack"]);
+    let members = crate::deliver::unpack(&archive).expect("a plain ustar");
+    assert!(members.contains_key("memory.json"), "{:?}", members.keys());
+    assert!(!members.contains_key("contract.json"), "no contract");
+    let record = format!("records/{sealed}.json");
+    assert!(
+        members.contains_key(&record),
+        "{record}: {:?}",
+        members.keys()
+    );
+    let prompt = job.spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("a prompt");
+    assert!(prompt.starts_with("Then the lexer."), "{prompt}");
+    assert!(prompt.ends_with(MEMORY_NOTE), "{prompt}");
 }
 
 /// The prompt names the context by what its job carries, within the same

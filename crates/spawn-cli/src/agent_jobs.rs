@@ -63,8 +63,8 @@ use spawn_core::node_proto::result::{
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    DeliveryFence, FaultNext, NodeReturn, PostgresStore, Publication, RemoteAgentCompleted,
-    RemoteJobKind, RemoteJobSpec, Reservation, ReturnState, ReturnWriter,
+    DeliveryFence, FaultNext, HeldContract, NodeReturn, PostgresStore, Publication,
+    RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec, Reservation, ReturnState, ReturnWriter,
 };
 
 use crate::Flags;
@@ -274,6 +274,7 @@ pub(crate) fn resolve_model(
 
 /// The session's prompt for `brief`: the brief and [`PROMPT_FOOTER`],
 /// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
+#[cfg(test)]
 pub(crate) fn prompt(brief: &str) -> Result<String, String> {
     prompt_with(brief, Footer::Report)
 }
@@ -542,6 +543,46 @@ pub(crate) enum DispatchMode {
     Auto,
 }
 
+/// The revision an automatic re-dispatch read its task at
+/// ([`PostgresStore::remote_agent_revisions_waiting`]): its mission and
+/// its revision round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Revision {
+    pub(crate) mission: i64,
+    pub(crate) revisions: i32,
+}
+
+impl Revision {
+    /// Refused unless task `task`, now `state` in `mission` at round
+    /// `revisions`, is still the sent-back task this revision was read as.
+    pub(crate) fn check(
+        self,
+        task: i64,
+        state: &str,
+        mission: i64,
+        revisions: i32,
+    ) -> Result<(), String> {
+        if state != "revise" {
+            Err(format!(
+                "task {task} is {state}: only a sent-back task may be automatically re-dispatched"
+            ))
+        } else if revisions != self.revisions {
+            Err(format!(
+                "task {task} moved from revision {} to {revisions}; refusing stale queued \
+                 re-dispatch",
+                self.revisions
+            ))
+        } else if mission != self.mission {
+            Err(format!(
+                "task {task} mission {mission} changed from submitted mission {}",
+                self.mission
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// `spawn task remote`: deliver `remote.task` to an agent on a node, with
 /// the integrator's mirrors under `root` and the gateway's files where
 /// `lookup` says. Nothing is published before the task, its context and its
@@ -556,8 +597,42 @@ pub(crate) fn dispatch(
     lookup: &impl Fn(&str) -> Option<String>,
     mode: DispatchMode,
 ) -> Result<Value, String> {
-    let task = remote.task;
+    deliver_remote(store, root, remote, lookup, mode, None)
+}
+
+/// The automatic re-dispatch of a sent-back task read as `revision`: the
+/// one delivery [`dispatch`] makes ([`DispatchMode::Auto`]), its context
+/// pack and contract fence among it, refused before anything is read
+/// further or published unless the task is still that revision.
+pub(crate) fn dispatch_revision(
+    store: &PostgresStore,
+    root: &Path,
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+    revision: Revision,
+) -> Result<Value, String> {
+    deliver_remote(
+        store,
+        root,
+        remote,
+        lookup,
+        DispatchMode::Auto,
+        Some(revision),
+    )
+}
+
+/// Task `task` as a delivery reads it: its facts, whether it was sent
+/// back, and its contract (as the facts read it). Refused unless it is
+/// assigned or sent back, and, for `revision`, still that revision.
+fn read_task(
+    store: &PostgresStore,
+    task: i64,
+    revision: Option<Revision>,
+) -> Result<(TaskFacts, bool, Option<HeldContract>), String> {
     let facts = TaskFacts::read(store, task)?;
+    if let Some(revision) = revision {
+        revision.check(task, &facts.state, facts.mission_id, facts.revisions)?;
+    }
     let revise = match facts.state.as_str() {
         "assigned" => false,
         "revise" => true,
@@ -575,6 +650,21 @@ pub(crate) fn dispatch(
             "task {task}'s contract changed while it was read: deliver it again"
         ));
     }
+    Ok((facts, revise, held))
+}
+
+/// [`dispatch`], fenced on `revision` when an automatic re-dispatch read
+/// one ([`dispatch_revision`]).
+fn deliver_remote(
+    store: &PostgresStore,
+    root: &Path,
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+    mode: DispatchMode,
+    revision: Option<Revision>,
+) -> Result<Value, String> {
+    let task = remote.task;
+    let (facts, revise, held) = read_task(store, task, revision)?;
     let source = facts.source.as_deref().ok_or_else(|| {
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
@@ -689,7 +779,7 @@ fn publish_context(
     root: &Path,
     source: &str,
     base: &str,
-    held: Option<&spawn_postgres::HeldContract>,
+    held: Option<&HeldContract>,
     context: ContextPack,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<ArtifactUrl, String> {
