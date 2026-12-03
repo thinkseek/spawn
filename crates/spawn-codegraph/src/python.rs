@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 
 use spawn_core::feature_deps::{EdgeKind, Language, Scope};
 
+use crate::scaffold::{extension, file_name, is_ident_byte, is_ident_start, strip_bom};
+
 /// Maximum bracket nesting depth accepted by the Python lexer.
 pub(crate) const MAX_BRACKET_DEPTH: usize = 256;
 
@@ -20,13 +22,6 @@ pub(crate) const MAX_FSTRING_DEPTH: usize = 32;
 /// Extensions read as Python sources or stub files.
 pub(crate) const SOURCE_EXTENSIONS: [&str; 2] = ["py", "pyi"];
 
-fn extension(path: &str) -> Option<&str> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.rfind('.')
-        .filter(|at| *at > 0)
-        .map(|at| &name[at + 1..])
-}
-
 /// Whether `path` is a Python source or stub file (`.py`, `.pyi`).
 pub(crate) fn is_python_source(path: &str) -> bool {
     extension(path).is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
@@ -34,7 +29,7 @@ pub(crate) fn is_python_source(path: &str) -> bool {
 
 /// Whether `path` is a package `__init__.py` or `__init__.pyi`.
 pub(crate) fn is_package_init(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = file_name(path);
     name == "__init__.py" || name == "__init__.pyi"
 }
 
@@ -64,11 +59,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 
 /// The scope of every edge from `path`.
 pub(crate) fn scope_of(path: &str) -> Scope {
-    if is_test_path(path) {
-        Scope::Test
-    } else {
-        Scope::Prod
-    }
+    crate::scaffold::scope(is_test_path(path))
 }
 
 /// The language for a Python file.
@@ -166,14 +157,6 @@ struct FStringFrame {
     raw: bool,
     line: u32,
     mode: FStringMode,
-}
-
-const fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-const fn is_ident_byte(byte: u8) -> bool {
-    is_ident_start(byte) || byte.is_ascii_digit()
 }
 
 /// Parse Python string prefix (`r`, `u`, `b`, `f`, `rf`, `fr`, `rb`, `br`,
@@ -1604,7 +1587,7 @@ pub fn parse(text: &str) -> Result<PyFacts, String> {
             crate::MAX_SOURCE_BYTES
         ));
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom(text);
     let tokens = Lexer::new(text.as_bytes()).run()?;
     Ok(Parser::new().run(&tokens))
 }

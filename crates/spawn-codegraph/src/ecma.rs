@@ -17,6 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::feature_deps::{EdgeKind, Language, Scope};
 
+use crate::scaffold::{
+    extension, file_name, is_js_ident_byte as is_ident_byte, is_js_ident_start as is_ident_start,
+    strip_bom,
+};
+
 /// Template literals nest at most this deep (`${ `${ ... }` }`); a deeper
 /// file is unparsed.
 pub(crate) const MAX_TEMPLATE_DEPTH: usize = 32;
@@ -27,13 +32,6 @@ pub(crate) const SOURCE_EXTENSIONS: [&str; 8] =
 
 /// Component files no extractor reads: listed `unsupported`, never guessed.
 pub(crate) const UNSUPPORTED_EXTENSIONS: [&str; 2] = ["vue", "svelte"];
-
-fn extension(path: &str) -> Option<&str> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.rfind('.')
-        .filter(|at| *at > 0)
-        .map(|at| &name[at + 1..])
-}
 
 /// A TypeScript or JavaScript source (`.ts`, `.tsx`, `.mts`, `.cts`,
 /// `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`).
@@ -68,11 +66,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 
 /// The scope of every edge from `path`.
 pub(crate) fn scope_of(path: &str) -> Scope {
-    if is_test_path(path) {
-        Scope::Test
-    } else {
-        Scope::Prod
-    }
+    crate::scaffold::scope(is_test_path(path))
 }
 
 /// `specifier` without its `?query` or `#hash` suffix (`./a.svg?raw`).
@@ -95,7 +89,7 @@ pub(crate) fn is_code_file(path: &str) -> bool {
 /// A declaration file (`.d.ts`, `.d.mts`, `.d.cts`): every `import(...)`
 /// in it is a type.
 pub(crate) fn is_declaration_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = file_name(path);
     [".d.ts", ".d.mts", ".d.cts"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
@@ -167,14 +161,6 @@ enum Tok {
 struct Token {
     tok: Tok,
     line: u32,
-}
-
-const fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$' || byte >= 0x80
-}
-
-const fn is_ident_byte(byte: u8) -> bool {
-    is_ident_start(byte) || byte.is_ascii_digit()
 }
 
 /// Keywords after which a `/` opens a regular expression.
@@ -451,7 +437,7 @@ impl Lexer<'_> {
 }
 
 fn lex(text: &str) -> Result<Vec<Token>, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom(text);
     Lexer {
         bytes: text.as_bytes(),
         at: 0,
