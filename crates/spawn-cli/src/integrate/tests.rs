@@ -4126,3 +4126,175 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The symmetric remote-return shape: `main` is already in D6, but the worker
+/// head returned by a remote node exists under `refs/heads/spawn/<agent>` in
+/// the bare mirror and has no RefLedger row. The sync must import that missing
+/// branch so conflict markers, patch sizing, and the D6 landing candidate all
+/// resolve instead of failing closed.
+#[test]
+fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-branch-sync-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "agent_worker_objective_18";
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+
+    // A native Git worker commit reaches the mirror's source branch without
+    // being committed through this D6 workspace, exactly as a remote return
+    // can leave it present in Git but absent from the local RefLedger.
+    let clone = base.join(format!("remote-worker-{}", fastrand_name()));
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(&["clone", "-q", &source, &clone_s]).expect("clone source");
+    std::fs::write(
+        clone.join("remote-worker-only.txt"),
+        b"remote worker work\n",
+    )
+    .expect("write remote worker file");
+    commit_in(&clone_s, "remote worker work");
+    let worker_hex = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("worker oid");
+    let worker_ref = format!("refs/heads/spawn/{agent}");
+    git(&[
+        "-C",
+        &clone_s,
+        "push",
+        "-q",
+        &mirror_s,
+        &format!("HEAD:{worker_ref}"),
+    ])
+    .expect("push returned worker into mirror");
+    assert_eq!(
+        git(&["--git-dir", &mirror_s, "rev-parse", &worker_ref]).expect("mirror worker ref"),
+        worker_hex
+    );
+
+    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
+    let local = spawn_host::LocalWorkspaceStore::d6(
+        store.project_name().to_string(),
+        root,
+        spawn_host::workspace::D6StoreOptions::new(
+            store.store().clone(),
+            ledger_arc as spawn_host::DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &main).expect("lookup main"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("lookup worker"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+
+    let pre_sync = super::Judge::store_conflict_markers(&local, &mirror_s, &main, &worker_hex)
+        .expect_err("missing remote branch must fail before the sync");
+    assert!(
+        pre_sync.contains("missing from D6 RefLedger") && pre_sync.contains(&worker_hex),
+        "expected the missing-worker RefLedger error, got: {pre_sync}"
+    );
+
+    super::Judge::sync_judge_main_into_d6(local.d6_workspace(), &mirror, &main, Some(&worker_hex))
+        .expect("judge sync imports the missing remote branch");
+
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("re-lookup worker"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    let markers = super::Judge::store_conflict_markers(&local, &mirror_s, &main, &worker_hex)
+        .expect("conflict markers must resolve after importing the remote branch");
+    assert!(
+        markers.is_empty(),
+        "disjoint main/worker changes must yield no conflict markers: {markers:?}"
+    );
+
+    let patch_len = super::Judge::store_patch_len(&local, &mirror_s, &main, &worker_hex)
+        .expect("patch length must resolve after importing the remote branch");
+    assert!(patch_len > 0, "worker-only change must have a patch size");
+
+    let landing_message = format!(
+        "Remote work (task 18)\n\nThe returned work.\n\nSpawn-Task: 18\nSpawn-Head: \
+         {worker_hex}\n"
+    );
+    let candidate = super::Judge::d6_landing_candidate(
+        local.d6_workspace(),
+        &main,
+        &worker_hex,
+        &landing_message,
+    )
+    .expect("landing candidate must resolve after importing the remote branch");
+    assert!(
+        candidate.is_some(),
+        "disjoint main/worker changes must produce a clean landing candidate"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// If the supposedly missing branch is not actually in the mirror, the sync
+/// is a clean no-op rather than an unrestricted import. An independently
+/// unimported main advance acts as a sentinel: it must stay absent from D6,
+/// and conflict markers must continue to fail closed on the bogus head.
+#[test]
+fn judge_sync_bogus_branch_is_a_fail_closed_noop() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-bogus-branch-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+    let advanced_main = main_moves(&base, &source, &mirror, |clone| {
+        std::fs::write(
+            clone.join("unrelated-main.txt"),
+            b"unrelated main advance\n",
+        )
+        .expect("write unrelated main file");
+    });
+    let bogus = "0000000000000000000000000000000000000000";
+
+    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
+    let local = spawn_host::LocalWorkspaceStore::d6(
+        store.project_name().to_string(),
+        root,
+        spawn_host::workspace::D6StoreOptions::new(
+            store.store().clone(),
+            ledger_arc as spawn_host::DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &main).expect("lookup main"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &advanced_main)
+            .expect("lookup unimported advanced main"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+
+    super::Judge::sync_judge_main_into_d6(local.d6_workspace(), &mirror, &main, Some(bogus))
+        .expect("a missing branch in the mirror is a safe no-op");
+
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, bogus).expect("lookup bogus branch"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &advanced_main)
+            .expect("advanced main must remain unimported"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+
+    let post_sync = super::Judge::store_conflict_markers(&local, &mirror_s, &main, bogus)
+        .expect_err("bogus branch must still fail closed after the sync");
+    assert!(
+        post_sync.contains("missing from D6 RefLedger") && post_sync.contains(bogus),
+        "expected the missing-branch RefLedger error, got: {post_sync}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

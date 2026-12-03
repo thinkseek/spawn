@@ -5805,55 +5805,51 @@ impl Judge {
         Ok(out.stdout.len())
     }
 
-    /// Import the bare `mirror` into D6 when the judged `main` revision is
-    /// still absent from the `RefLedger` and the candidate worker head is
-    /// already recorded in D6.
+    /// Import the bare `mirror` into D6 when exactly one of the judged `main`
+    /// revision and candidate worker head is absent from the `RefLedger` and
+    /// the other is already recorded.
     ///
     /// `main` can advance on the mission source outside this integrator and
     /// be fetched into `mirror` without ever being imported into D6, while
-    /// the agent's worker branches already have snapshot rows. In that state
-    /// [`Judge::store_conflict_markers`] takes the D6 path because the worker
-    /// side is present and fails with `commit <main> missing from D6
-    /// RefLedger` until a new worker forks and happens to import main. The
-    /// same border-adapter import as
+    /// the agent's worker branch already has a snapshot row. The reverse
+    /// happens when a remote worker returns a commit whose source branch is
+    /// in the mirror but whose snapshot was never recorded locally. In either
+    /// state [`Judge::store_conflict_markers`] takes the D6 path because one
+    /// side is present and fails with `commit <missing> missing from D6
+    /// RefLedger` until the missing revision is imported. The same
+    /// border-adapter import as
     /// [`integrate::landing::ensure_landed_snapshot`] records the external
-    /// main; an import never moves an existing D6 main ref. A mirror without
-    /// a `HEAD` file is not a bare repository and is left to the Git
+    /// revision; an import never moves an existing D6 main ref. A mirror
+    /// without a `HEAD` file is not a bare repository and is left to the Git
     /// fallback. Real import or lookup errors propagate.
     ///
-    /// The candidate-presence guard is essential: `import_bare_repo` enumerates
-    /// only `refs/heads` and `refs/tags`, while the integrator fetches a
-    /// pushed worker branch into the mirror's private `refs/spawn-integrate/*`
-    /// namespace. A candidate that exists only in Git (raw pushes in the
-    /// database harnesses, git-only adopters) is therefore not imported by
-    /// this call. Importing main alone would create a one-sided D6 pair and
-    /// make `store_conflict_markers`'s fail-closed D6 reader fail on the
-    /// missing head; leaving the mirror untouched keeps the Git landing path
-    /// the base behavior for that mixed state.
+    /// The mirror-presence guard avoids an unnecessary import when the one
+    /// missing revision is not there. `import_bare_repo` enumerates only
+    /// `refs/heads` and `refs/tags`, while the integrator fetches a pushed
+    /// worker branch into the mirror's private `refs/spawn-integrate/*`
+    /// namespace. Such a candidate may remain absent from D6 even when its
+    /// object exists; the caller's D6 reads keep failing closed for that
+    /// one-sided state. When both revisions are absent, this helper preserves
+    /// the Git-only path and does not import just one side.
     fn sync_judge_main_into_d6<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         mirror: &Path,
         main: &str,
         branch: Option<&str>,
     ) -> Result<(), String> {
-        // The sync serves the D6-native judging path, whose worker head is
-        // already a D6 row (the agent's push records its snapshot). A
-        // git-only candidate keeps the caller on the Git path.
+        // The sync serves the D6-native judging path, where at least one side
+        // already has a D6 row. With no candidate there is nothing to pair.
         let Some(branch) = branch else {
             return Ok(());
         };
-        if !matches!(
-            Self::lookup_d6_snapshot(d6, branch)?,
-            D6SnapshotLookup::Found(_)
-        ) {
-            return Ok(());
-        }
-        if !matches!(
-            Self::lookup_d6_snapshot(d6, main)?,
-            D6SnapshotLookup::NotInD6
-        ) {
-            return Ok(());
-        }
+        let main_lookup = Self::lookup_d6_snapshot(d6, main)?;
+        let branch_lookup = Self::lookup_d6_snapshot(d6, branch)?;
+        let missing = match (main_lookup, branch_lookup) {
+            (D6SnapshotLookup::NotInD6, D6SnapshotLookup::Found(_)) => main,
+            (D6SnapshotLookup::Found(_), D6SnapshotLookup::NotInD6) => branch,
+            (D6SnapshotLookup::Found(_), D6SnapshotLookup::Found(_))
+            | (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => return Ok(()),
+        };
         if !mirror.join("HEAD").is_file() {
             return Ok(());
         }
@@ -5861,24 +5857,37 @@ impl Judge {
         // ([`sources::hold_safe_mirror`]): nothing is imported into D6 from
         // a repository a link at its path leads to.
         let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+        let present_in_mirror = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["cat-file", "-e", &format!("{missing}^{{commit}}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !present_in_mirror {
+            drop(hold);
+            return Ok(());
+        }
         spawn_host::GitBorderAdapter::new()
             .import_bare_repo(
                 d6.store(),
                 d6.ledger().as_ref(),
                 d6.project_name(),
                 mirror,
-                "judge main sync",
+                "judge d6 sync",
             )
             .map_err(|error| {
                 format!(
-                    "import judge main {main} into D6 project {}: {error}",
+                    "import judge d6 sync commit {missing} into D6 project {}: {error}",
                     d6.project_name()
                 )
             })?;
         drop(hold);
-        // Re-resolve after the import so the caller's branch selects the D6
-        // landing/conflict path for the now-recorded main row.
-        let _ = Self::lookup_d6_snapshot(d6, main)?;
+        // Re-resolve after the import so lookup errors propagate; the D6
+        // conflict/landing reads retain their fail-closed behavior if the
+        // missing commit was outside the refs enumerated by the adapter.
+        let _ = Self::lookup_d6_snapshot(d6, missing)?;
         Ok(())
     }
 
@@ -5898,12 +5907,13 @@ impl Judge {
         jobs: Option<usize>,
     ) -> Result<(), String> {
         let repo = sources::open_workspace_store_readonly(mirror, &self.root, store)?;
-        // An externally advanced main fetched into the mirror may be absent
-        // from the RefLedger while worker branches are already in it; import
-        // the mirror once so main resolves on the D6 conflict/landing paths.
-        // The helper no-ops for a git-only candidate, preserving the Git
-        // fallback; `store_conflict_markers` keeps its fail-closed behavior
-        // for rows that remain missing or corrupt.
+        // An externally advanced main or a remote-returned worker head may
+        // be absent from the RefLedger while the other side is already in it;
+        // import the mirror once so the missing revision resolves on the D6
+        // conflict/landing paths. The helper no-ops when both sides are
+        // absent (the git-only shape), both are present, or the missing commit
+        // is not in the mirror; `store_conflict_markers` keeps its fail-closed
+        // behavior for rows that remain missing or corrupt.
         Self::sync_judge_main_into_d6(repo.d6_workspace(), mirror, main, branch)?;
         if matches!(
             Self::lookup_d6_snapshot(repo.d6_workspace(), main)?,
