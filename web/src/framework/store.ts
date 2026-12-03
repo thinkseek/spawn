@@ -1,29 +1,77 @@
 // Local-first reactive resource store for the web client framework (issue
-// #389). It composes two existing pure pieces:
+// #389; decoupled from the app shell in Wave 6 Slice 1 / issue #484). This
+// module has ZERO imports from outside `framework/`: the validated ETag/304
+// reader, the fresh-signal marker and the SSE signal→topic resolver are
+// injected as the small structural interfaces below (`ResourceReader`,
+// `FreshSignalMarker`, `TopicResolver`), so the kernel stays standalone and
+// the boundary ratchet (`web/test/frameworkBoundary.test.ts`) can forbid
+// every upward (`../`) import.
 //
-// - [`Validated`](../validated.ts): ETag/If-None-Match reads with 304
-//   structural sharing (a 304 returns the very same normalized object) and
-//   the `no-cache` vs `max-age=1` cache-control split via [`markFresh`];
-// - [`topicsOf`](../stream.ts): the SSE signal → board-topic mapping, so an
-//   event only revalidates the resources tagged with the topics it changed.
+// The production wiring is `web/src/appStore.ts`: it injects api.ts's
+// shared `Validated` reader (`reads`), `markFresh` from `../validated.ts`
+// and `topicsOf` from `../stream.ts`. Tests inject `new Validated(fetch)`
+// and the same two functions.
 //
 // On top it adds: a URL registry with SSE topic tags and reference-counted
-// subscriptions; a visibility/SSE-aware polling scheduler (fast poll while
-// visible and the stream is down, 4× backstop while the stream is healthy,
-// slow poll while hidden, paused when hidden *and* SSE healthy; immediate
-// fresh revalidation on visibility return or SSE reconnect); and an
-// optimistic mutation overlay with deterministic server reconciliation
-// (`commitMutation` revalidates fresh and lets server truth replace the
-// overlay; `rollbackMutation` drops it).
+// subscriptions; an optional bounded LRU (`maxEntries`) that evicts only
+// `refcount === 0`, non-pinned entries during register/release (pinned and
+// retained entries are safe), and aborts an entry's in-flight controllers
+// when its last claim releases; a visibility/SSE-aware polling scheduler
+// (fast poll while visible and the stream is down, 4× backstop while the
+// stream is healthy, slow poll while hidden, paused when hidden *and* SSE
+// healthy; immediate fresh revalidation on visibility return or SSE
+// reconnect); and an optimistic mutation overlay with deterministic server
+// reconciliation (`commitMutation` revalidates fresh and lets server truth
+// replace the overlay; `rollbackMutation` drops it).
 //
-// Timers, clock and fetch are injectable, and the module imports no React or
-// DOM API at module scope, so every behavior is tested in pure Node. The
-// React binding is in `react.ts`.
+// Timers, clock and the reader are injectable, and the module imports no
+// React or DOM API at module scope, so every behavior is tested in pure
+// Node. The React binding is in `react.ts`.
 
-import { Validated, markFresh } from "../validated.ts";
-import type { FetchLike } from "../validated.ts";
-import { topicsOf } from "../stream.ts";
-import type { LiveSignal, LiveTopic } from "../stream.ts";
+/** Options passed to an injected {@link ResourceReader} on every read. */
+export interface ResourceReadOptions {
+  readonly signal: AbortSignal;
+  readonly headers: Record<string, string>;
+  /** Build the error for a non-ok response. The store wraps the injected
+   * builder with its epoch guard so a stale read never runs app side
+   * effects (e.g. the 401 unauthorized sync). */
+  readonly fail: (status: number, detail: string) => Error;
+  /** True while this read still owns the entry's latest sequence and the
+   * store is alive and not suspended. */
+  readonly isCurrent?: () => boolean;
+}
+
+/** The structural reader contract the store needs: a normalized read with
+ * ETag/If-None-Match 304 structural sharing and the last ETag for a URL.
+ * `Validated` in `../validated.ts` satisfies this exactly. */
+export interface ResourceReader {
+  read<T>(
+    url: string,
+    normalize: (raw: unknown) => T,
+    options: ResourceReadOptions,
+  ): Promise<T>;
+  etagOf(url: string): string | null;
+}
+
+/** Mark a read signal as a fresh (`no-cache`) validation. The production
+ * implementation is `markFresh` in `../validated.ts`; the default is the
+ * identity marker. */
+export type FreshSignalMarker = (signal: AbortSignal) => AbortSignal;
+
+/** Map an opaque live signal to the resource topics it invalidates. The
+ * production implementation is `topicsOf` in `../stream.ts`; the default
+ * resolves no topics. */
+export type TopicResolver<TSignal, TTopic extends string = string> = (
+  signal: TSignal,
+) => readonly TTopic[];
+
+/** Minimal fetch shape for harnesses that build a reader from a fetch. */
+export type StoreFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+/** The standard AbortError the store rejects/throws with across epochs. */
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
 
 /** Poll cadence while visible and the SSE stream is not connected. */
 export const DEFAULT_POLL_INTERVAL_MS = 2_000;
@@ -53,12 +101,15 @@ export interface ResourceSnapshot<T> {
   readonly revision: number;
 }
 
-export interface ResourceOptions<T> {
+export interface ResourceOptions<T, TTopic extends string = string> {
   url: string;
   /** Normalize a raw server answer into the resource model. */
   normalize: (raw: unknown) => T;
   /** SSE topics whose signals invalidate this resource. */
-  topics?: readonly LiveTopic[];
+  topics?: readonly TTopic[];
+  /** Pinned entries are never evicted by the bounded LRU (the singleton
+   * Home read is pinned even while its consumer releases between views). */
+  pinned?: boolean;
   /** Poll interval while visible and SSE is down (default 2000 ms). */
   intervalMs?: number;
   /** Backstop interval while visible and SSE is healthy (default 4×). */
@@ -80,11 +131,24 @@ export interface ResourceHandle<T> {
   snapshot: () => ResourceSnapshot<T>;
 }
 
-export interface ResourceStoreDeps {
-  /** Fetch implementation for the underlying [`Validated`] reader. */
-  fetch?: FetchLike;
-  /** Inject a preconfigured [`Validated`] (e.g. one with persistence hooks). */
-  reader?: Validated;
+export interface ResourceStoreDeps<
+  TSignal = unknown,
+  TTopic extends string = string,
+> {
+  /** Inject the ETag/304 reader (production: api.ts's shared `reads`, or
+   * `new Validated(fetch)` in tests). Required for any read path; a store
+   * built without one only serves idle snapshots. */
+  reader?: ResourceReader;
+  /** Mark a fresh read's signal with the no-cache marker (default identity). */
+  markFresh?: FreshSignalMarker;
+  /** Resolve an SSE signal to the topics it invalidates (default: none). */
+  resolveTopics?: TopicResolver<TSignal, TTopic>;
+  /** Maximum registered entries. When the registry exceeds this, the
+   * oldest entry with `refcount === 0` and `pinned === false` is evicted
+   * during register/release. Pinned and retained entries are never victims;
+   * if every entry is protected the cap is exceeded rather than unsafe
+   * eviction. Default unbounded. */
+  maxEntries?: number;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -136,16 +200,21 @@ interface ActiveRead {
   readonly promise: Promise<ReadOutcome<unknown>>;
 }
 
-interface Entry {
+interface Entry<TTopic extends string = string> {
   readonly url: string;
   readonly normalize: (raw: unknown) => unknown;
-  readonly topics: ReadonlySet<LiveTopic>;
+  readonly topics: ReadonlySet<TTopic>;
   // Cadence is registration default but may be refined at runtime by
   // configureCadence (a view switching fast/slow).
   intervalMs: number;
   liveIntervalMs: number;
   hiddenIntervalMs: number;
   refcount: number;
+  /** Monotonic-injected clock timestamp of the last register/retain/read;
+   * the LRU tie-break (Map insertion order breaks equal timestamps). */
+  lastUsed: number;
+  /** Pinned entries (the singleton Home read) are never LRU-evicted. */
+  readonly pinned: boolean;
   server: unknown;
   hasServer: boolean;
   etag: string | null;
@@ -183,14 +252,19 @@ function isAbortError(error: unknown): boolean {
   ) || (error instanceof Error && error.name === "AbortError");
 }
 
-/** The registry/store itself. One instance per app (or per test harness). */
-export class ResourceStore {
-  private readonly entries = new Map<string, Entry>();
-  private readonly topicIndex = new Map<LiveTopic, Set<string>>();
-  private readonly mutationsById = new Map<string, { entry: Entry; mutation: MutationRecord }>();
+/** The registry/store itself. One instance per app (or per test harness).
+ * `TSignal` is the host's live-signal type and `TTopic` its topic union;
+ * the decoupled kernel defaults both to `unknown`/`string`. */
+export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
+  private readonly entries = new Map<string, Entry<TTopic>>();
+  private readonly topicIndex = new Map<TTopic, Set<string>>();
+  private readonly mutationsById = new Map<string, { entry: Entry<TTopic>; mutation: MutationRecord }>();
   private readonly missingSnapshots = new Map<string, ResourceSnapshot<unknown>>();
   private readonly listeners = new Set<() => void>();
-  private readonly reader: Validated;
+  private readonly reader: ResourceReader | null;
+  private readonly markFreshMarker: FreshSignalMarker;
+  private readonly resolveTopicsFn: TopicResolver<TSignal, TTopic>;
+  private readonly maxEntries: number | null;
   private readonly now: () => number;
   private readonly setTimer: (callback: () => void, delayMs: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -212,8 +286,12 @@ export class ResourceStore {
    *  revalidating epoch (`resetData({ revalidate: true })`). */
   private suspended = false;
 
-  constructor(deps: ResourceStoreDeps = {}) {
-    this.reader = deps.reader ?? new Validated(deps.fetch);
+  constructor(deps: ResourceStoreDeps<TSignal, TTopic> = {}) {
+    this.reader = deps.reader ?? null;
+    this.markFreshMarker = deps.markFresh ?? ((signal) => signal);
+    this.resolveTopicsFn = deps.resolveTopics ?? (() => []);
+    this.maxEntries =
+      deps.maxEntries && deps.maxEntries > 0 ? Math.floor(deps.maxEntries) : null;
     this.now = deps.now ?? (() => Date.now());
     this.setTimer = deps.setTimer ?? ((callback, delayMs) => setTimeout(callback, delayMs));
     this.clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -224,28 +302,38 @@ export class ResourceStore {
     this.sseConnected = deps.sseConnected ?? false;
   }
 
-  /** The underlying ETag store (for seeding/persistence composition). */
-  get validated(): Validated {
+  /** The injected ETag reader (tests assert on its kept map via
+   * `etagOf`). Throws if the store was constructed without a reader. */
+  get validated(): ResourceReader {
+    if (!this.reader) throw new Error("ResourceStore: no reader configured");
     return this.reader;
+  }
+
+  /** Whether a URL currently has a registered entry (false after LRU
+   * eviction or before registration). */
+  has(url: string): boolean {
+    return this.entries.has(url);
   }
 
   /** Register a resource. Registration is idempotent per URL: the first
    * definition wins (a second registration with the same URL returns the
    * existing handle's typed view). */
-  register<T>(options: ResourceOptions<T>): ResourceHandle<T> {
+  register<T>(options: ResourceOptions<T, TTopic>): ResourceHandle<T> {
     const existing = this.entries.get(options.url);
     if (existing) {
       return this.handleFor<T>(existing);
     }
     const intervalMs = options.intervalMs ?? this.defaultIntervalMs;
-    const entry: Entry = {
+    const entry: Entry<TTopic> = {
       url: options.url,
       normalize: options.normalize as (raw: unknown) => unknown,
-      topics: new Set<LiveTopic>(options.topics ?? []),
+      topics: new Set<TTopic>(options.topics ?? []),
       intervalMs,
       liveIntervalMs: options.liveIntervalMs ?? intervalMs * 4,
       hiddenIntervalMs: options.hiddenIntervalMs ?? DEFAULT_HIDDEN_INTERVAL_MS,
       refcount: 0,
+      lastUsed: this.now(),
+      pinned: options.pinned ?? false,
       server: options.initial ?? null,
       hasServer: options.initial !== undefined,
       etag: null,
@@ -271,10 +359,11 @@ export class ResourceStore {
       }
       urls.add(options.url);
     }
+    this.enforceCapacity();
     return this.handleFor<T>(entry);
   }
 
-  private handleFor<T>(entry: Entry): ResourceHandle<T> {
+  private handleFor<T>(entry: Entry<TTopic>): ResourceHandle<T> {
     return {
       url: entry.url,
       retain: () => this.retain(entry.url),
@@ -284,7 +373,7 @@ export class ResourceStore {
   }
 
   /** URLs tagged with a topic (for diagnostics and custom wiring). */
-  urlsForTopic(topic: LiveTopic): readonly string[] {
+  urlsForTopic(topic: TTopic): readonly string[] {
     return [...(this.topicIndex.get(topic) ?? [])];
   }
 
@@ -330,6 +419,7 @@ export class ResourceStore {
     // fetches.
     const prevTotal = this.totalRefcount();
     entry.refcount += 1;
+    entry.lastUsed = this.now();
     if (this.suspended && prevTotal === 0) {
       this.suspended = false;
     }
@@ -344,32 +434,49 @@ export class ResourceStore {
     };
   }
 
-  /** Release one claim. At zero claims the polling timer stops; held data
-   * and ETags remain in the store. */
+  /** Release one claim. At zero claims the polling timer stops, every
+   * in-flight read for the entry is aborted (its result has no consumer),
+   * and the bounded LRU may reclaim this or another refcount-zero
+   * non-pinned entry. Held data and ETags remain until eviction or reset. */
   release(url: string): void {
     const entry = this.entries.get(url);
     if (!entry) return;
     entry.refcount = Math.max(0, entry.refcount - 1);
-    if (entry.refcount === 0) this.clearPollTimer(entry);
+    if (entry.refcount === 0) {
+      this.clearPollTimer(entry);
+      for (const controller of entry.controllers) controller.abort();
+      entry.controllers.clear();
+      this.enforceCapacity();
+    }
   }
 
   /** Force a read of a registered resource. `fresh` marks the signal so the
    * request sends `Cache-Control: no-cache` (and still sends the ETag).
    * The public return type stays the normalized snapshot data; the internal
-   * [`ReadOutcome`] arbitration is consumed here and never leaks. */
+   * [`ReadOutcome`] arbitration is consumed here and never leaks.
+   *
+   * Issue #484 item 6: a direct refresh can supersede a routine poll whose
+   * tick already cleared its timer and started a read. When this
+   * superseding read settles, the idle poll loop is re-armed idempotently
+   * (the helper no-ops while a newer read owns the slot or the store is
+   * suspended/disposed). */
   async refresh<T>(url: string, options: { fresh?: boolean } = {}): Promise<T> {
     const entry = this.requireEntry(url);
     // R5 ADT: while suspended (post-sign-out) a direct refresh must not
     // issue a network read; return the wiped snapshot's data (null) so a
     // stale caller cannot repopulate the store through this entry point.
     if (this.suspended) return entry.snapshot.data as T;
-    await this.readEntryOutcome<T>(entry, { fresh: options.fresh ?? false, quiet: false });
+    try {
+      await this.readEntryOutcome<T>(entry, { fresh: options.fresh ?? false, quiet: false });
+    } finally {
+      this.rearmPollIfIdle(entry);
+    }
     return entry.snapshot.data as T;
   }
 
   /** Revalidate every active resource tagged with any of `topics`. */
-  invalidateTopics(topics: readonly LiveTopic[] | LiveTopic): void {
-    const wanted = new Set<LiveTopic>(Array.isArray(topics) ? topics : [topics]);
+  invalidateTopics(topics: readonly TTopic[] | TTopic): void {
+    const wanted = new Set<TTopic>(Array.isArray(topics) ? topics : [topics]);
     const urls = new Set<string>();
     for (const topic of wanted) {
       for (const url of this.topicIndex.get(topic) ?? []) urls.add(url);
@@ -380,10 +487,11 @@ export class ResourceStore {
     }
   }
 
-  /** Feed an SSE `LiveSignal` straight in: its topics are computed by
-   * [`topicsOf`](../stream.ts) and the tagged resources revalidate fresh. */
-  invalidateSignal(signal: LiveSignal): void {
-    this.invalidateTopics(topicsOf(signal));
+  /** Feed an SSE `TSignal` straight in: its topics are computed by the
+   * injected resolver (`topicsOf` in the app wiring) and the tagged
+   * resources revalidate fresh. */
+  invalidateSignal(signal: TSignal): void {
+    this.invalidateTopics(this.resolveTopicsFn(signal));
   }
 
   /** Document visibility changed. Returning visible triggers an immediate
@@ -546,100 +654,120 @@ export class ResourceStore {
    * one snapshot is published to recompose any surviving overlays over it. */
   async commitMutation(id: string): Promise<void> {
     const record = this.mutationsById.get(id);
-    if (!record) throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
+    if (!record) {
+      // Issue #484 item 6: a sign-out wipe (or dispose) drops every
+      // mutation index and puts the store in its suspended ADT state. A
+      // commit for the missing / just-wiped id is then an aborted operation
+      // and must reject with AbortError (the callers' sign-out cleanup
+      // treats AbortError as expected), not a plain "unknown mutation".
+      if (this.disposed || this.suspended) throw abortError();
+      throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
+    }
     const { entry, mutation: committed } = record;
 
     // R6 P1/P2 closure: a commit starting while the store is suspended (a
     // sign-out epoch) fails fast with AbortError and never issues a read.
     if (this.disposed || this.suspended) {
-      throw new DOMException("The operation was aborted.", "AbortError");
+      throw abortError();
     }
 
-    let outcome: ReadOutcome<unknown>;
+    // Issue #484 item 6: whichever exit the reconciliation takes, a commit
+    // read that superseded a routine poll must leave the poll loop armed
+    // when the superseding read settles. The helper is idempotent and
+    // no-ops when a newer read owns the slot or the entry is inactive.
     try {
-      outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
-    } catch (error) {
-      // The quiet read recorded the failure on the entry but suppressed its
-      // own notification; publish the error once so the snapshot reflects
-      // the failed reconciliation. The overlay is never removed here.
-      if (!this.disposed) this.bump(entry);
-      throw error;
-    }
-
-    // Defensive bound on the superseded-read hand-off chain; each step moves
-    // to a strictly newer read epoch, so the chain is finite in practice.
-    let steps = 0;
-    const maxSteps = 16;
-    for (;;) {
-      steps += 1;
-      if (steps > maxSteps) {
-        throw new Error("ResourceStore: commit reconciliation was superseded too many times");
-      }
-
-      if (outcome.kind === "ok") {
-        if (this.disposed) {
-          throw new DOMException("The operation was aborted.", "AbortError");
-        }
-        const stillPending = entry.mutations.some(
-          (candidate) => candidate.token === committed.token,
-        );
-        if (stillPending) {
-          // Remove ONLY the record this commit captured. A same-external-id
-          // retry created after a rollback carries a different token and is
-          // left untouched.
-          entry.mutations = entry.mutations.filter(
-            (candidate) => candidate.token !== committed.token,
-          );
-          if (this.mutationsById.get(id)?.mutation.token === committed.token) {
-            this.mutationsById.delete(id);
-          }
-        }
-        // Publish the reconciled composition once: the captured overlay
-        // removal, or — when the record was already rolled back and retried
-        // with the same id — the surviving retry overlay recomposed over the
-        // fresh server truth folded by the quiet read.
-        this.bump(entry);
-        return;
-      }
-
-      if (
-        outcome.kind === "disposed" ||
-        outcome.kind === "suspended" ||
-        this.disposed ||
-        this.suspended
-      ) {
-        // Disposal or a sign-out suspension wins: keep the optimistic record
-        // and publish nothing. A `suspended` outcome (or the suspended ADT
-        // flag itself) must throw immediately — never loop the hand-off chain
-        // or start a competing read while the store is suspended.
-        throw new DOMException("The operation was aborted.", "AbortError");
-      }
-
-      // outcome.kind === "superseded": the commit's read lost the epoch to a
-      // newer read. If the captured record is already gone, the caller rolled
-      // it back (and may own a same-id retry); the newer read reconciles the
-      // entry, so this stale commit exits without touching anything.
-      const capturedStillPending = entry.mutations.some(
-        (candidate) => candidate.token === committed.token,
-      );
-      if (!capturedStillPending) return;
-
-      const active = entry.activeRead;
-      if (active?.fresh) {
-        // Join the in-flight fresh replacement (e.g. the SSE invalidation
-        // that superseded us) instead of starting a competing read that would
-        // supersede it in turn. Any HTTP error/503 from this promise rejects
-        // the commit; removal happens only on a later `ok`.
-        outcome = await active.promise;
-        continue;
-      }
-
+      let outcome: ReadOutcome<unknown>;
       try {
         outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
       } catch (error) {
+        // The quiet read recorded the failure on the entry but suppressed its
+        // own notification; publish the error once so the snapshot reflects
+        // the failed reconciliation. The overlay is never removed here.
         if (!this.disposed) this.bump(entry);
         throw error;
       }
+
+      // Defensive bound on the superseded-read hand-off chain; each step moves
+      // to a strictly newer read epoch, so the chain is finite in practice.
+      let steps = 0;
+      const maxSteps = 16;
+      for (;;) {
+        steps += 1;
+        if (steps > maxSteps) {
+          throw new Error("ResourceStore: commit reconciliation was superseded too many times");
+        }
+
+        if (outcome.kind === "ok") {
+          // Issue #484 item 6: suspension can engage in the same settlement
+          // window (a quiet read folding ok exactly as the sign-out wipe
+          // runs). The wipe wins: reject AbortError and never remove the
+          // overlay or publish the reconciled composition.
+          if (this.disposed || this.suspended) {
+            throw abortError();
+          }
+          const stillPending = entry.mutations.some(
+            (candidate) => candidate.token === committed.token,
+          );
+          if (stillPending) {
+            // Remove ONLY the record this commit captured. A same-external-id
+            // retry created after a rollback carries a different token and is
+            // left untouched.
+            entry.mutations = entry.mutations.filter(
+              (candidate) => candidate.token !== committed.token,
+            );
+            if (this.mutationsById.get(id)?.mutation.token === committed.token) {
+              this.mutationsById.delete(id);
+            }
+          }
+          // Publish the reconciled composition once: the captured overlay
+          // removal, or — when the record was already rolled back and retried
+          // with the same id — the surviving retry overlay recomposed over the
+          // fresh server truth folded by the quiet read.
+          this.bump(entry);
+          return;
+        }
+
+        if (
+          outcome.kind === "disposed" ||
+          outcome.kind === "suspended" ||
+          this.disposed ||
+          this.suspended
+        ) {
+          // Disposal or a sign-out suspension wins: keep the optimistic record
+          // and publish nothing. A `suspended` outcome (or the suspended ADT
+          // flag itself) must throw immediately — never loop the hand-off chain
+          // or start a competing read while the store is suspended.
+          throw abortError();
+        }
+
+        // outcome.kind === "superseded": the commit's read lost the epoch to a
+        // newer read. If the captured record is already gone, the caller rolled
+        // it back (and may own a same-id retry); the newer read reconciles the
+        // entry, so this stale commit exits without touching anything.
+        const capturedStillPending = entry.mutations.some(
+          (candidate) => candidate.token === committed.token,
+        );
+        if (!capturedStillPending) return;
+
+        const active = entry.activeRead;
+        if (active?.fresh) {
+          // Join the in-flight fresh replacement (e.g. the SSE invalidation
+          // that superseded us) instead of starting a competing read that would
+          // supersede it in turn. Any HTTP error/503 from this promise rejects
+          // the commit; removal happens only on a later `ok`.
+          outcome = await active.promise;
+          continue;
+        }
+
+        try {
+          outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
+        } catch (error) {
+          if (!this.disposed) this.bump(entry);
+          throw error;
+        }
+      }
+    } finally {
+      this.rearmPollIfIdle(entry);
     }
   }
 
@@ -774,13 +902,13 @@ export class ResourceStore {
 
   // ---- internals -------------------------------------------------------
 
-  private requireEntry(url: string): Entry {
+  private requireEntry(url: string): Entry<TTopic> {
     const entry = this.entries.get(url);
     if (!entry) throw new Error(`ResourceStore: unregistered resource ${url}`);
     return entry;
   }
 
-  private activeEntries(): Entry[] {
+  private activeEntries(): Entry<TTopic>[] {
     return [...this.entries.values()].filter((entry) => entry.refcount > 0);
   }
 
@@ -792,7 +920,7 @@ export class ResourceStore {
     return total;
   }
 
-  private effectiveData(entry: Entry): unknown {
+  private effectiveData(entry: Entry<TTopic>): unknown {
     // `?? null` keeps the reset/idle snapshot's `data` exactly `null` even
     // though the internal server slot is `undefined` (the reset marker).
     let data: unknown = entry.server ?? null;
@@ -800,7 +928,7 @@ export class ResourceStore {
     return data;
   }
 
-  private buildSnapshot(entry: Entry): ResourceSnapshot<unknown> {
+  private buildSnapshot(entry: Entry<TTopic>): ResourceSnapshot<unknown> {
     return {
       url: entry.url,
       data: this.effectiveData(entry),
@@ -814,13 +942,13 @@ export class ResourceStore {
     };
   }
 
-  private bump(entry: Entry): void {
+  private bump(entry: Entry<TTopic>): void {
     entry.revision += 1;
     entry.snapshot = this.buildSnapshot(entry);
     for (const listener of [...this.listeners]) listener();
   }
 
-  private pollDelay(entry: Entry): number | null {
+  private pollDelay(entry: Entry<TTopic>): number | null {
     if (!this.visible) {
       // Hidden: the SSE stream is the freshest signal; with it healthy the
       // poll loop pauses entirely.
@@ -829,14 +957,14 @@ export class ResourceStore {
     return this.sseConnected ? entry.liveIntervalMs : entry.intervalMs;
   }
 
-  private clearPollTimer(entry: Entry): void {
+  private clearPollTimer(entry: Entry<TTopic>): void {
     if (entry.pollTimer !== undefined) {
       this.clearTimer(entry.pollTimer);
       entry.pollTimer = undefined;
     }
   }
 
-  private schedulePoll(entry: Entry): void {
+  private schedulePoll(entry: Entry<TTopic>): void {
     this.clearPollTimer(entry);
     if (this.disposed || this.suspended || entry.refcount <= 0) return;
     const delay = this.pollDelay(entry);
@@ -847,7 +975,65 @@ export class ResourceStore {
     }, delay);
   }
 
-  private async pollTick(entry: Entry): Promise<void> {
+  /** Re-arm the routine poll timer when the entry is idle and still wanted.
+   * Idempotent: `schedulePoll` clears any existing timer first, and every
+   * guard mirrors the poll/kick settlement blocks. Called when a direct
+   * `refresh()` or `commitMutation()` read — which may have superseded a
+   * poll tick — settles (issue #484 item 6). */
+  private rearmPollIfIdle(entry: Entry<TTopic>): void {
+    if (
+      this.disposed ||
+      this.suspended ||
+      entry.refcount <= 0 ||
+      entry.pollTimer !== undefined ||
+      entry.activeRead !== null ||
+      entry.pendingInvalidation
+    ) {
+      return;
+    }
+    this.schedulePoll(entry);
+  }
+
+  /** Bounded LRU reclaim (issue #484 item 1). While the registry exceeds
+   * `maxEntries`, evict the oldest entry that has no claims and is not
+   * pinned. `lastUsed` is the injected clock; Map insertion order is the
+   * deterministic tie-break when timestamps are equal (manual clocks in
+   * tests often do not advance between registrations). If every entry is
+   * pinned or retained, no victim exists and the cap is exceeded safely. */
+  private enforceCapacity(): void {
+    const cap = this.maxEntries;
+    if (cap === null) return;
+    while (this.entries.size > cap) {
+      let victim: Entry<TTopic> | null = null;
+      for (const candidate of this.entries.values()) {
+        if (candidate.refcount !== 0 || candidate.pinned) continue;
+        if (!victim || candidate.lastUsed < victim.lastUsed) victim = candidate;
+      }
+      if (!victim) break;
+      this.evictEntry(victim);
+    }
+  }
+
+  /** Drop one entry completely: timers, in-flight controllers (with the
+   * read epoch bumped so an abort-ignoring reader cannot fold later),
+   * mutation index and topic-index membership. */
+  private evictEntry(entry: Entry<TTopic>): void {
+    this.clearPollTimer(entry);
+    entry.pendingInvalidation = false;
+    entry.readSeq += 1;
+    for (const controller of entry.controllers) controller.abort();
+    entry.controllers.clear();
+    entry.activeRead = null;
+    for (const mutation of entry.mutations) this.mutationsById.delete(mutation.id);
+    entry.mutations = [];
+    for (const [topic, urls] of this.topicIndex) {
+      urls.delete(entry.url);
+      if (urls.size === 0) this.topicIndex.delete(topic);
+    }
+    this.entries.delete(entry.url);
+  }
+
+  private async pollTick(entry: Entry<TTopic>): Promise<void> {
     if (this.disposed || this.suspended || entry.refcount <= 0) return;
     if (entry.activeRead !== null) {
       // A fresh commit or SSE/visibility read is already in flight. Starting
@@ -902,7 +1088,7 @@ export class ResourceStore {
    * trailing fresh read (microtask-deferred so the whole burst collapses
    * onto the flag). A non-fresh routine poll still in flight is superseded
    * once via the normal sequence path. */
-  private kick(entry: Entry, fresh: boolean): void {
+  private kick(entry: Entry<TTopic>, fresh: boolean): void {
     if (this.disposed || this.suspended || entry.refcount <= 0) return;
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
@@ -958,7 +1144,7 @@ export class ResourceStore {
    * registration is cleared in `finally` only when the entry still points
    * at this exact sequence; a newer read has since replaced it. */
   private readEntryOutcome<T = unknown>(
-    entry: Entry,
+    entry: Entry<TTopic>,
     options: { fresh: boolean; quiet: boolean },
   ): Promise<ReadOutcome<T>> {
     if (this.disposed) return Promise.resolve({ kind: "disposed" });
@@ -976,11 +1162,13 @@ export class ResourceStore {
     }
     const isCurrent = (): boolean =>
       !this.disposed && !this.suspended && entry.readSeq === seq;
-    const signal = options.fresh ? markFresh(controller.signal) : controller.signal;
+    const signal = options.fresh ? this.markFreshMarker(controller.signal) : controller.signal;
 
     const promise = (async (): Promise<ReadOutcome<T>> => {
+      const reader = this.reader;
+      if (!reader) throw new Error("ResourceStore: no reader configured");
       try {
-        const data = (await this.reader.read(entry.url, entry.normalize, {
+        const data = (await reader.read(entry.url, entry.normalize, {
           signal,
           headers: this.headers(),
           fail: (status: number, detail: string) => {
@@ -988,7 +1176,7 @@ export class ResourceStore {
             // that invokes `fail` after this read was superseded or after an
             // auth-epoch reset must not run the app's 401 side effects.
             if (!isCurrent()) {
-              throw new DOMException("The operation was aborted.", "AbortError");
+              throw abortError();
             }
             return this.fail(status, detail);
           },
@@ -997,16 +1185,25 @@ export class ResourceStore {
         if (this.disposed) return { kind: "disposed" };
         if (this.suspended) return { kind: "suspended" };
         if (!isCurrent()) return { kind: "superseded" };
-        const etag = this.reader.etagOf(entry.url);
+        const etag = reader.etagOf(entry.url);
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
+        // A 304 confirmation returns the SAME normalized object (the
+        // injected reader's structural sharing), so `dataChanged` is false;
+        // the confirmation still advances `updatedAt` and must publish so
+        // views can refresh their "last updated" affordance (issue #484
+        // item 2). The data/serverData references stay identical.
+        const confirmedUnchanged = entry.hasServer && !dataChanged;
         const errorChanged = entry.error !== null;
         entry.server = data;
         entry.hasServer = true;
         entry.etag = etag;
         entry.updatedAt = this.now();
+        entry.lastUsed = entry.updatedAt;
         entry.error = null;
         entry.status = "ready";
-        if (!options.quiet && (dataChanged || errorChanged)) this.bump(entry);
+        if (!options.quiet && (dataChanged || errorChanged || confirmedUnchanged)) {
+          this.bump(entry);
+        }
         return { kind: "ok", data };
       } catch (error) {
         if (this.disposed) return { kind: "disposed" };

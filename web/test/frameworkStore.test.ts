@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { ResourceStore } from "../src/framework/store.ts";
-import type { ResourceSnapshot } from "../src/framework/store.ts";
-import type { FetchLike } from "../src/validated.ts";
-import type { LiveSignal } from "../src/stream.ts";
+import type { ResourceSnapshot, ResourceStoreDeps } from "../src/framework/store.ts";
+import { Validated, markFresh, type FetchLike } from "../src/validated.ts";
+import { topicsOf, type LiveSignal } from "../src/stream.ts";
 
 // ---------------------------------------------------------------------------
 // Deterministic harnesses: a manual timer clock and a scripted fetch. The
@@ -150,9 +150,18 @@ function jsonOk(body: unknown, etag?: string): FakeResponse {
   return new FakeResponse(200, body, etag ? { ETag: etag } : {});
 }
 
-function makeStore(clock: ManualClock, fetch: FetchLike, extra: Parameters<typeof ResourceStore>[0] = {}) {
-  return new ResourceStore({
-    fetch,
+function makeStore(
+  clock: ManualClock,
+  fetch: FetchLike,
+  extra: ResourceStoreDeps<LiveSignal, string> = {},
+): ResourceStore<LiveSignal, string> {
+  // The decoupled kernel takes its ETag/304 reader, fresh-signal marker and
+  // signal→topics resolver as injections — exactly the production wiring
+  // in web/src/appStore.ts (reader = api.ts's shared Validated `reads`).
+  return new ResourceStore<LiveSignal, string>({
+    reader: new Validated(fetch),
+    markFresh,
+    resolveTopics: topicsOf,
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     now: () => clock.now,
@@ -210,47 +219,68 @@ test("retain starts one read with max-age=1 and no ETag; snapshots advance only 
   store.dispose();
 });
 
-test("a 304 returns the same normalized reference and emits no snapshot change", async () => {
+test("a 304 keeps the same normalized references but publishes an updatedAt confirmation (issue #484 item 2)", async () => {
   const clock = new ManualClock();
   const sf = new ScriptedFetch((_req, index) => {
     if (index === 0) return jsonOk({ n: 42 }, "etag-1");
     if (index === 1) return new FakeResponse(304, null);
     return jsonOk({ n: 43 }, "etag-2");
   });
-  const store = makeStore(clock, sf.fetcher);
-  const handle = store.register<{ n: number }>({ url: "/api/unchanged", normalize: normalizeNumber });
+  // A long poll cadence keeps the armed routine timer out of the clock jump
+  // below; the test drives refreshes explicitly.
+  const store = makeStore(clock, sf.fetcher, { intervalMs: 600_000 });
+  const handle = store.register<{ n: number }>({
+    url: "/api/unchanged",
+    normalize: normalizeNumber,
+    intervalMs: 600_000,
+  });
   const release = handle.retain();
   await flush();
 
   const firstData = handle.snapshot().data;
   const firstServer = handle.snapshot().serverData;
   const revisionAfterFirst = handle.snapshot().revision;
+  const firstUpdatedAt = handle.snapshot().updatedAt;
   assert.deepEqual(firstData, { n: 42 });
+  assert.equal(firstUpdatedAt, T0);
 
   let emits = 0;
   store.subscribe(() => {
     emits += 1;
   });
 
-  // Non-fresh revalidation carries the ETag and accepts 304.
+  // Advance the injected clock past the first fold so the 304 confirmation
+  // has a visibly later updatedAt (still far under the 600 s poll deadline).
+  clock.advance(500);
+
+  // Non-fresh revalidation carries the ETag and accepts 304. The reader's
+  // structural sharing returns the SAME normalized object; the store now
+  // publishes the confirmation and advances updatedAt while the data and
+  // serverData references stay stable (issue #484 item 2).
   const refreshed = await handle.refresh();
   assert.deepEqual(refreshed, { n: 42 });
   assert.equal(sf.requests[1].headers["If-None-Match"], "etag-1");
   assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
   assert.equal(handle.snapshot().data, firstData, "304 keeps the same normalized object");
-  assert.equal(handle.snapshot().serverData, firstServer);
-  assert.equal(handle.snapshot().revision, revisionAfterFirst, "304 must not bump");
-  assert.equal(emits, 0, "no listener notification on a structural 304");
+  assert.equal(handle.snapshot().serverData, firstServer, "serverData reference stays stable");
+  assert.equal(
+    handle.snapshot().revision,
+    revisionAfterFirst + 1,
+    "the 304 confirmation publishes one revision",
+  );
+  assert.equal(emits, 1, "the 304 confirmation notifies exactly once");
+  assert.equal(handle.snapshot().updatedAt, T0 + 500, "updatedAt advances on a 304 confirmation");
+  assert.ok((handle.snapshot().updatedAt ?? 0) > (firstUpdatedAt ?? 0));
 
-  // A real new answer changes the data and publishes exactly once.
+  // A real new answer changes the data and publishes exactly once more.
   const next = await handle.refresh({ fresh: true });
   assert.deepEqual(next, { n: 43 });
   assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
   assert.equal(sf.requests[2].headers["If-None-Match"], "etag-1");
   assert.deepEqual(handle.snapshot().data, { n: 43 });
   assert.equal(handle.snapshot().etag, "etag-2");
-  assert.equal(handle.snapshot().revision, revisionAfterFirst + 1);
-  assert.equal(emits, 1);
+  assert.equal(handle.snapshot().revision, revisionAfterFirst + 2);
+  assert.equal(emits, 2);
 
   release();
   store.dispose();
@@ -1169,6 +1199,302 @@ test("R3-5/P1-2: six invalidation frames during a fresh read coalesce to one tra
   await flush();
   await flush();
   assert.equal(cf.requests.length, 3);
+
+  release();
+  store.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Wave 6 Slice 1 / issue #484: bounded LRU eviction (item 1), last-claim
+// controller abort, poll re-arm after a superseding refresh/commit (item 6)
+// and AbortError semantics across sign-out wipes and disposal (item 6).
+// ---------------------------------------------------------------------------
+
+/** A fetch that must never be called by register-only LRU tests. */
+const noFetch: FetchLike = () => {
+  throw new Error("LRU test must not issue a fetch");
+};
+
+const identityNormalize = (raw: unknown): unknown => raw;
+
+test("issue #484-1: maxEntries evicts the oldest refcount-zero non-pinned entry with Map insertion tie-break", () => {
+  const clock = new ManualClock();
+  const store = makeStore(clock, noFetch, { maxEntries: 3 });
+  store.register({ url: "/api/a", normalize: identityNormalize, topics: ["ta"] });
+  store.register({ url: "/api/b", normalize: identityNormalize, topics: ["tb"] });
+  store.register({ url: "/api/c", normalize: identityNormalize, topics: ["tc"] });
+  assert.equal(store.has("/api/a"), true);
+  assert.equal(store.has("/api/c"), true);
+
+  // The injected clock never moves, so every lastUsed is equal; Map
+  // insertion order is the deterministic tie-break and /api/a is the victim.
+  store.register({ url: "/api/d", normalize: identityNormalize, topics: ["td"] });
+  assert.equal(store.has("/api/a"), false, "the oldest unretained entry is evicted");
+  assert.equal(store.has("/api/b"), true);
+  assert.equal(store.has("/api/c"), true);
+  assert.equal(store.has("/api/d"), true);
+  assert.deepEqual(store.urlsForTopic("ta"), [], "eviction removes topic-index membership");
+  assert.deepEqual(store.urlsForTopic("tb"), ["/api/b"]);
+  assert.deepEqual(store.urlsForTopic("tc"), ["/api/c"]);
+  assert.deepEqual(store.urlsForTopic("td"), ["/api/d"]);
+  store.dispose();
+});
+
+test("issue #484-1: LRU orders victims by injected lastUsed and never evicts pinned entries", () => {
+  const clock = new ManualClock();
+  const store = makeStore(clock, noFetch, { maxEntries: 2 });
+  store.register({ url: "/api/old", normalize: identityNormalize });
+  clock.advance(1_000);
+  store.register({ url: "/api/mid", normalize: identityNormalize });
+  clock.advance(1_000);
+  store.register({ url: "/api/new", normalize: identityNormalize, pinned: true });
+  // Size 3 > cap 2: /api/new is pinned; /api/old (lastUsed T0) is older
+  // than /api/mid (T0+1000) and is reclaimed first.
+  assert.equal(store.has("/api/old"), false);
+  assert.equal(store.has("/api/mid"), true);
+  assert.equal(store.has("/api/new"), true);
+  store.dispose();
+
+  // Cap 2 with one pinned singleton: register a retained-free x then y;
+  // the equal-timestamp scan skips the pinned home and evicts x (first
+  // eligible in insertion order), leaving y alongside the pinned entry.
+  const pinnedClock = new ManualClock();
+  const pinnedStore = makeStore(pinnedClock, noFetch, { maxEntries: 2 });
+  pinnedStore.register({ url: "/api/home", normalize: identityNormalize, pinned: true });
+  pinnedStore.register({ url: "/api/x", normalize: identityNormalize });
+  pinnedStore.register({ url: "/api/y", normalize: identityNormalize });
+  assert.equal(pinnedStore.has("/api/home"), true, "pinned Home survives pressure");
+  assert.equal(pinnedStore.has("/api/x"), false, "first unpinned newcomer is the victim");
+  assert.equal(pinnedStore.has("/api/y"), true);
+  pinnedStore.dispose();
+});
+
+test("issue #484-1: releasing the last claim runs capacity and reclaims a protected-then-free entry", () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher, { maxEntries: 2 });
+  const a = store.register<{ n: number }>({ url: "/api/a", normalize: normalizeNumber });
+  const b = store.register<{ n: number }>({ url: "/api/b", normalize: normalizeNumber });
+  const relA = a.retain();
+  const relB = b.retain();
+  assert.equal(cf.requests.length, 2);
+
+  // A third, PINNED entry exceeds the cap while every entry is protected
+  // (two claims + one pin): enforceCapacity finds no victim and keeps all.
+  const pinned = store.register({ url: "/api/pinned", normalize: identityNormalize, pinned: true });
+  assert.equal(store.has("/api/a"), true);
+  assert.equal(store.has("/api/b"), true);
+  assert.equal(store.has("/api/pinned"), true);
+
+  // Releasing A drops its refcount to 0; release's capacity pass reclaims
+  // A even though the cap was already exceeded at registration.
+  relA();
+  assert.equal(store.has("/api/a"), false, "release-triggered LRU reclaims the freed entry");
+  assert.equal(store.has("/api/b"), true, "B is still claimed");
+  assert.equal(store.has("/api/pinned"), true, "the pinned entry is safe");
+
+  relB();
+  assert.equal(pinned.url, "/api/pinned");
+  store.dispose();
+});
+
+test("issue #484-1: the last release aborts every in-flight controller and clears the poll timer", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/release-abort",
+    normalize: normalizeNumber,
+    intervalMs: 1_000,
+  });
+  const release = handle.retain();
+  assert.equal(cf.calls.length, 1);
+  const signal = cf.calls[0].signal;
+  assert.equal(signal.aborted, false);
+
+  release();
+  assert.equal(signal.aborted, true, "the last release aborts the in-flight read controller");
+  assert.equal(clock.pendingTimers, 0, "no poll timer was armed while the first read was pending");
+
+  // Settling the abandoned read afterwards must not arm a poll or resurrect
+  // scheduling for the unclaimed entry.
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await flush();
+  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.has("/api/release-abort"), true, "the unbounded store keeps the slot until eviction/reset");
+  store.dispose();
+});
+
+test("issue #484-6: a refresh superseding a fired poll re-arms the poll loop when it settles", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/rearm-refresh",
+    normalize: normalizeNumber,
+    intervalMs: 2_000,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await flush();
+  assert.equal(clock.pendingTimers, 1, "the initial read arms the 2 s poll");
+
+  // Fire the poll tick: its routine max-age read (call 1) is in flight and
+  // the timer slot has been cleared.
+  clock.advance(2_000);
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "max-age=1");
+  assert.equal(clock.pendingTimers, 0);
+
+  // A direct (non-fresh) refresh supersedes the poll read (call 2) and
+  // aborts call 1's controller.
+  const refreshed = handle.refresh();
+  assert.equal(cf.calls.length, 3);
+  assert.equal(cf.calls[1].signal.aborted, true);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
+
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await refreshed;
+  await flush();
+
+  assert.equal(clock.pendingTimers, 1, "the superseding refresh's settlement re-arms the poll");
+
+  // The re-armed loop fires on its cadence as an ordinary max-age poll.
+  clock.advance(2_000);
+  assert.equal(cf.calls.length, 4);
+  assert.equal(cf.calls[3].request.headers["Cache-Control"], "max-age=1");
+
+  // Settle the two superseded/old reads so no controlled deferred lingers.
+  cf.reject(1, abortError());
+  await flush();
+  cf.resolve(3, jsonOk({ n: 2 }, "e2"));
+  await flush();
+  await flush();
+
+  release();
+  store.dispose();
+});
+
+test("issue #484-6: commitMutation superseding a fired poll re-arms the loop after reconciliation", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/rearm-commit",
+    normalize: normalizeNumber,
+    intervalMs: 2_000,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await flush();
+
+  store.applyOptimistic("/api/rearm-commit", (data) => ({ n: data.n + 10 }), { id: "op-rearm" });
+
+  // The armed poll fires and starts its routine read (call 1).
+  clock.advance(2_000);
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "max-age=1");
+
+  // The commit's fresh reconciliation (call 2) supersedes the poll.
+  const commit = store.commitMutation("op-rearm");
+  assert.equal(cf.calls.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, true);
+
+  cf.resolve(2, jsonOk({ n: 100 }, "e2"));
+  await commit;
+  await flush();
+
+  assert.deepEqual(handle.snapshot().serverData, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, false, "the reconciled overlay is removed");
+  assert.equal(clock.pendingTimers, 1, "the commit settlement re-arms the poll loop");
+
+  clock.advance(2_000);
+  assert.equal(cf.calls.length, 4);
+  assert.equal(cf.calls[3].request.headers["Cache-Control"], "max-age=1");
+
+  cf.reject(1, abortError());
+  await flush();
+  cf.resolve(3, jsonOk({ n: 100 }, "e2"));
+  await flush();
+  await flush();
+
+  release();
+  store.dispose();
+});
+
+test("issue #484-6: commit for a missing or just-wiped id rejects AbortError after sign-out suspend or dispose", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/wipe-commit", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  const id = store.applyOptimistic("/api/wipe-commit", (data) => ({ n: data.n + 1 }), {
+    id: "op-wipe",
+  });
+  assert.equal(id, "op-wipe");
+
+  // While alive, an unknown id is the loud plain Error (caller bug).
+  await assert.rejects(store.commitMutation("never-existed"), /unknown optimistic mutation/);
+
+  // The sign-out wipe drops the mutation index and suspends the store:
+  // both the just-wiped id and a missing id reject with AbortError, which
+  // the sign-out cleanup treats as an expected aborted operation.
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  const isAbort = (error: unknown): boolean =>
+    error instanceof DOMException && error.name === "AbortError";
+  await assert.rejects(store.commitMutation("op-wipe"), isAbort);
+  await assert.rejects(store.commitMutation("never-existed"), isAbort);
+
+  // Disposal after a fresh store maps missing commits to AbortError too.
+  const disposedStore = makeStore(new ManualClock(), new ControlledFetch().fetcher);
+  disposedStore.dispose();
+  await assert.rejects(disposedStore.commitMutation("anything"), isAbort);
+
+  release();
+  store.dispose();
+});
+
+test("issue #484-6: a commit read settling ok as the sign-out wipe engages rejects AbortError and never repopulates", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/wipe-ok", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  store.applyOptimistic("/api/wipe-ok", (data) => ({ n: data.n + 10 }), { id: "op-race" });
+
+  const commit = store.commitMutation("op-race");
+  assert.equal(cf.calls.length, 2);
+  const commitRejects = assert.rejects(
+    commit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+
+  // The wipe engages while the commit read is in flight and aborts it.
+  store.resetData({ revalidate: false });
+  assert.equal(cf.calls[1].signal.aborted, true);
+
+  // The controlled fetch ignores the abort and settles 200 with fresh truth;
+  // the epoch/suspension guards must turn this into an AbortError rejection
+  // and must NOT fold the answer back into the wiped snapshot.
+  cf.resolve(1, jsonOk({ n: 999 }, "e9"));
+  await commitRejects;
+  await flush();
+  await flush();
+
+  assert.equal(store.isSuspended, true);
+  assert.equal(handle.snapshot().data, null, "the ok settlement after suspension must not fold/repopulate");
+  assert.equal(handle.snapshot().serverData, null);
+  assert.equal(handle.snapshot().optimistic, false);
+  assert.equal(cf.calls.length, 2, "no hand-off read starts while suspended");
 
   release();
   store.dispose();

@@ -335,6 +335,10 @@ export function normalizeAlerts(value: unknown): Alert[] {
       text: text(alert.text),
       outcome: optionalText(alert.outcome),
       superseded_by: optionalText(alert.superseded_by),
+      // Issue #484 item 4: carry the owner's verdict through the wire
+      // normalization so homeLegacy's `needsYou` (and the triage judgeable
+      // predicate) suppresses the judge gesture for already-judged alerts.
+      verdict: optionalText(alert.verdict),
     };
   });
 }

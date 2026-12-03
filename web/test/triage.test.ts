@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { triageKeyIntent } from "../src/keys.ts";
 import type { TriagePress } from "../src/keys.ts";
@@ -17,6 +20,48 @@ import {
   type TriageState,
 } from "../src/triage.ts";
 import type { HomeActionItem } from "../src/homeModel.ts";
+
+// Production React build before any React import: the DOM-behavior tests at
+// the end mount the real `useTriage` hook from TriagePanel.tsx. The static
+// imports above are pure .ts modules (no React), so React first evaluates
+// inside the dynamic imports in those tests, after this assignment.
+process.env.NODE_ENV = "production";
+
+const ts = (await import("typescript")).default;
+const SRC = new URL("../src/", import.meta.url).href;
+
+// Same combined loader prelude as frameworkW5Hardening/agentsConsoleRendered:
+// bundler-style extensionless relative specs under src resolve to .ts/.tsx,
+// and src .tsx is transpiled with the classic React JSX runtime.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.startsWith(".") &&
+      context.parentURL?.startsWith(SRC) &&
+      !/\.[cm]?[jt]sx?$/.test(specifier)
+    ) {
+      for (const suffix of [".ts", ".tsx"]) {
+        const url = new URL(specifier + suffix, context.parentURL);
+        if (existsSync(url)) return { url: url.href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (!url.startsWith(SRC) || !url.split("?")[0].endsWith(".tsx")) {
+      return nextLoad(url, context);
+    }
+    const { outputText } = ts.transpileModule(readFileSync(new URL(url.split("?")[0]), "utf8"), {
+      fileName: fileURLToPath(url),
+      compilerOptions: {
+        jsx: ts.JsxEmit.ReactJSX,
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    return { format: "module", source: outputText, shortCircuit: true };
+  },
+});
 
 function press(overrides: Partial<TriagePress> = {}): TriagePress {
   return {
@@ -490,4 +535,507 @@ test("P1-3 reconcile judgeableKeys disarms verdict-locked arms and keeps/stabili
     judgeableKeys: ["alert:a:1"],
   });
   assert.equal(gone.armed, null);
+});
+
+// ---------------------------------------------------------------------------
+// Issue #484 item 7 — real React mount of the `useTriage` window-keyboard
+// layer. The MiniDom tree harness is the same shape as
+// frameworkW5Hardening/agentsConsoleRendered (capture-then-bubble events),
+// with Element.closest() and a selector matcher that handles the bare
+// attribute selectors `focusOf` queries (`[aria-modal="true"]`) and the
+// triage interactive-activation comma list (including single-quoted
+// `[role='button']`).
+// ---------------------------------------------------------------------------
+
+type MiniListener = (event: MiniEvent) => void;
+
+interface MiniEvent {
+  type: string;
+  target: MiniElement;
+  bubbles: boolean;
+  cancelable: boolean;
+  defaultPrevented: boolean;
+  timeStamp: number;
+  preventDefault(): void;
+  stopPropagation(): void;
+  [field: string]: unknown;
+}
+
+class MiniEventTarget {
+  #listeners = new Map<string, Set<MiniListener>>();
+
+  addEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
+    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
+    const set = this.#listeners.get(key) ?? new Set<MiniListener>();
+    set.add(listener);
+    this.#listeners.set(key, set);
+  }
+
+  removeEventListener(type: string, listener: MiniListener, options?: boolean | { capture?: boolean }): void {
+    const key = `${type}:${typeof options === "boolean" ? options : Boolean(options?.capture)}`;
+    this.#listeners.get(key)?.delete(listener);
+  }
+
+  deliver(event: MiniEvent, capture: boolean): void {
+    for (const listener of [...(this.#listeners.get(`${event.type}:${capture}`) ?? [])]) {
+      listener(event);
+    }
+  }
+}
+
+class MiniNode extends MiniEventTarget {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: MiniDocument | null;
+  parentNode: MiniNode | null = null;
+  childNodes: MiniNode[] = [];
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
+    super();
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+  }
+
+  get isConnected(): boolean {
+    let node: MiniNode = this;
+    while (node.parentNode) node = node.parentNode;
+    return node.nodeType === 9;
+  }
+
+  appendChild<T extends MiniNode>(child: T): T {
+    return this.insertBefore(child, null);
+  }
+
+  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
+    child.parentNode?.removeChild(child);
+    const at = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
+    if (at < 0) throw new Error("insertBefore: the reference node is not a child");
+    this.childNodes.splice(at, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+
+  removeChild<T extends MiniNode>(child: T): T {
+    const at = this.childNodes.indexOf(child);
+    if (at < 0) throw new Error("removeChild: not a child");
+    this.childNodes.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  set textContent(text: string) {
+    for (const child of [...this.childNodes]) this.removeChild(child);
+    if (text && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(text));
+  }
+}
+
+class MiniText extends MiniNode {
+  nodeValue: string;
+
+  constructor(text: string, ownerDocument: MiniDocument) {
+    super(3, "#text", ownerDocument);
+    this.nodeValue = text;
+  }
+
+  override get textContent(): string {
+    return this.nodeValue;
+  }
+
+  override set textContent(text: string) {
+    this.nodeValue = text;
+  }
+}
+
+const MINI_HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+
+function miniMatchesSelector(element: MiniElement, selector: string): boolean {
+  return selector.split(",").some((rawAlternative) => {
+    const alternative = rawAlternative.trim();
+    const shape = /^([a-zA-Z0-9-]+)?((?:\[[^\]]+\])*)$/.exec(alternative);
+    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
+    const tag = shape[1];
+    if (tag && element.nodeName !== tag.toUpperCase()) return false;
+    const predicates = [...shape[2].matchAll(
+      /\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]/g,
+    )];
+    for (const predicate of predicates) {
+      const name = predicate[1];
+      const operator = predicate[2] ?? "";
+      const wanted = predicate[3] ?? predicate[4] ?? predicate[5] ?? "";
+      const value = element.getAttribute(name);
+      if (value === null) return false;
+      if (operator === "") continue;
+      if (operator === "=") {
+        if (value !== wanted) return false;
+      } else if (operator === "~=") {
+        if (!value.split(/\s+/).includes(wanted)) return false;
+      } else {
+        throw new Error(`miniDom: unsupported selector operator ${operator} in ${selector}`);
+      }
+    }
+    return true;
+  });
+}
+
+class MiniElement extends MiniNode {
+  tagName: string;
+  namespaceURI: string;
+  style: Record<string, unknown> = {};
+  #attributes = new Map<string, string>();
+  onclick: unknown = null;
+  value?: string;
+  isContentEditable = false;
+
+  constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
+    super(1, namespaceURI === MINI_HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
+    this.tagName = this.nodeName;
+    this.namespaceURI = namespaceURI;
+  }
+
+  setAttribute(name: string, value: unknown): void {
+    this.#attributes.set(name, String(value));
+  }
+
+  setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
+    this.setAttribute(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.#attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.#attributes.has(name);
+  }
+
+  removeAttribute(name: string): void {
+    this.#attributes.delete(name);
+  }
+
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument?.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  closest(selector: string): MiniElement | null {
+    for (let node: MiniNode | null = this; node instanceof MiniElement; node = node.parentNode) {
+      if (miniMatchesSelector(node, selector)) return node;
+    }
+    return null;
+  }
+
+  findAll(accept: (element: MiniElement) => boolean): MiniElement[] {
+    const found: MiniElement[] = [];
+    const walk = (node: MiniNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MiniElement) {
+          if (accept(child)) found.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return found;
+  }
+}
+
+function descendantElements(root: MiniNode): MiniElement[] {
+  const found: MiniElement[] = [];
+  const walk = (node: MiniNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof MiniElement) {
+        found.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return found;
+}
+
+class MiniDocument extends MiniNode {
+  documentElement: MiniElement;
+  head: MiniElement;
+  body: MiniElement;
+  activeElement: MiniElement;
+  defaultView: MiniWindow | null = null;
+  visibilityState = "visible";
+  hidden = false;
+  oninput: unknown = null;
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = this.appendChild(this.createElement("html"));
+    this.head = this.documentElement.appendChild(this.createElement("head"));
+    this.body = this.documentElement.appendChild(this.createElement("body"));
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, MINI_HTML_NAMESPACE, this);
+  }
+
+  createElementNS(namespaceURI: string, tag: string): MiniElement {
+    return new MiniElement(tag, namespaceURI, this);
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text, this);
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    return descendantElements(this).filter((element) => miniMatchesSelector(element, selector));
+  }
+
+  querySelector(selector: string): MiniElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+class MiniStorage {
+  #items = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.#items.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.#items.set(key, String(value));
+  }
+  removeItem(key: string): void {
+    this.#items.delete(key);
+  }
+}
+
+class MiniWindow extends MiniEventTarget {
+  document: MiniDocument;
+  event: MiniEvent | undefined = undefined;
+  HTMLIFrameElement = class HTMLIFrameElement {};
+  CompositionEvent = class CompositionEvent {};
+  location = { href: "http://triage.test/", search: "", hash: "" };
+  history = { replaceState() {} };
+  localStorage = new MiniStorage();
+  sessionStorage = new MiniStorage();
+  setTimeout = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    setTimeout(handler, ms, ...args).unref();
+  setInterval = (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    setInterval(handler, ms, ...args).unref();
+  clearTimeout = clearTimeout;
+  clearInterval = clearInterval;
+
+  constructor(document: MiniDocument) {
+    super();
+    this.document = document;
+    document.defaultView = this;
+  }
+}
+
+function installMiniDom(): MiniWindow {
+  const win = new MiniWindow(new MiniDocument());
+  for (const [name, value] of Object.entries({
+    window: win,
+    document: win.document,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+  })) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  // The hook's onNavigate path and React's scheduler may look these up.
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    value: (callback: (time: number) => void) => setTimeout(() => callback(performance.now()), 0),
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    value: (id: unknown) => clearTimeout(id as NodeJS.Timeout),
+    configurable: true,
+    writable: true,
+  });
+  return win;
+}
+
+/** Install a recording `navigator.clipboard` (Node ships no clipboard). */
+function installClipboard(): string[] {
+  const copied: string[] = [];
+  Object.defineProperty(globalThis.navigator, "clipboard", {
+    value: {
+      writeText: async (command: string) => {
+        copied.push(command);
+      },
+    },
+    configurable: true,
+  });
+  return copied;
+}
+
+function miniFire(target: MiniElement, type: string, init: Record<string, unknown> = {}): MiniEvent {
+  const win = target.ownerDocument?.defaultView;
+  if (!win) throw new Error("miniFire: the target has no window");
+  if (!target.isConnected) throw new Error(`miniFire: the ${type} target is not in the document`);
+  let stopped = false;
+  const event: MiniEvent = {
+    type,
+    target,
+    bubbles: true,
+    cancelable: true,
+    defaultPrevented: false,
+    timeStamp: performance.now(),
+    preventDefault() {
+      event.defaultPrevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+    ...init,
+  };
+  const path: MiniEventTarget[] = [];
+  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
+  path.push(win);
+  win.event = event;
+  try {
+    for (const node of [...path].reverse()) {
+      if (!stopped) node.deliver(event, true);
+    }
+    for (const node of path) {
+      if (!stopped) node.deliver(event, false);
+    }
+  } finally {
+    win.event = undefined;
+  }
+  return event;
+}
+
+async function miniSettle(): Promise<void> {
+  for (let turn = 0; turn < 8; turn += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+const KEYDOWN_INIT = {
+  ctrlKey: false,
+  altKey: false,
+  metaKey: false,
+  repeat: false,
+} as const;
+
+test("#484 item 3/7 useTriage attaches keydown only while enabled and detaches when the queue empties", async () => {
+  const win = installMiniDom();
+  const adds: string[] = [];
+  const removes: string[] = [];
+  const rawAdd = win.addEventListener.bind(win);
+  const rawRemove = win.removeEventListener.bind(win);
+  win.addEventListener = ((type: string, listener: MiniListener, options?: unknown) => {
+    if (type === "keydown") adds.push(type);
+    return rawAdd(type, listener, options as boolean | { capture?: boolean } | undefined);
+  }) as typeof win.addEventListener;
+  win.removeEventListener = ((type: string, listener: MiniListener, options?: unknown) => {
+    if (type === "keydown") removes.push(type);
+    return rawRemove(type, listener, options as boolean | { capture?: boolean } | undefined);
+  }) as typeof win.removeEventListener;
+
+  const React = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { useTriage } = await import("../src/components/home/TriagePanel.tsx");
+
+  let api: { state: TriageState } | null = null;
+  function Probe({ acts }: { acts: readonly HomeActionItem[] }) {
+    api = useTriage(acts);
+    return React.createElement("ul", { ref: (api as unknown as { listRef: unknown }).listRef });
+  }
+
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container as unknown as Element);
+  const empty: readonly HomeActionItem[] = [];
+  const alert = alertQueueItem("alert:command_failed:123");
+
+  root.render(React.createElement(Probe, { acts: empty }));
+  await miniSettle();
+  assert.deepEqual(adds, [], "empty queue with no pending arm installs NO window keydown layer (item 3)");
+
+  root.render(React.createElement(Probe, { acts: [alert] }));
+  await miniSettle();
+  assert.deepEqual(adds, ["keydown"], "the non-empty queue attaches exactly one keydown listener");
+  assert.deepEqual(removes, [], "the disabled effect left no listener to remove");
+
+  const rEvent = miniFire(document.body, "keydown", { key: "r", ...KEYDOWN_INIT });
+  await miniSettle();
+  assert.equal(rEvent.defaultPrevented, true, "r on the judgeable alert prevents the default key behavior");
+  assert.ok(api?.state.armed, "the r gesture arms the active alert");
+  assert.equal(api?.state.armed?.itemKey, "alert:command_failed:123");
+  assert.equal(api?.state.armed?.verdict, "right");
+
+  const escapeEvent = miniFire(document.body, "keydown", { key: "Escape", ...KEYDOWN_INIT });
+  await miniSettle();
+  assert.equal(escapeEvent.defaultPrevented, true, "Escape while armed is handled");
+  assert.equal(api?.state.armed, null, "Escape disarms the pending judgment");
+
+  root.render(React.createElement(Probe, { acts: empty }));
+  await miniSettle();
+  assert.deepEqual(removes, ["keydown"], "emptying the queue with no arm runs the cleanup and removes the listener");
+
+  const afterDetach = miniFire(document.body, "keydown", { key: "r", ...KEYDOWN_INIT });
+  assert.equal(
+    afterDetach.defaultPrevented,
+    false,
+    "after detach the global layer is gone and r keeps native behavior",
+  );
+
+  root.unmount();
+  await miniSettle();
+});
+
+test("#484 item 7 useTriage Enter confirm copies the exact judge command and records copiedKey", async () => {
+  installMiniDom();
+  const copied = installClipboard();
+
+  const React = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { useTriage } = await import("../src/components/home/TriagePanel.tsx");
+
+  let api: { state: TriageState } | null = null;
+  function Probe({ acts }: { acts: readonly HomeActionItem[] }) {
+    api = useTriage(acts);
+    return React.createElement("ul", { ref: (api as unknown as { listRef: unknown }).listRef });
+  }
+
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container as unknown as Element);
+  const alert = alertQueueItem("alert:command_failed:123");
+
+  root.render(React.createElement(Probe, { acts: [alert] }));
+  await miniSettle();
+
+  const rEvent = miniFire(document.body, "keydown", { key: "r", ...KEYDOWN_INIT });
+  await miniSettle();
+  assert.equal(rEvent.defaultPrevented, true);
+  assert.equal(api?.state.armed?.verdict, "right", "r arms the right verdict");
+
+  const enterEvent = miniFire(document.body, "keydown", { key: "Enter", ...KEYDOWN_INIT });
+  await miniSettle();
+  assert.equal(
+    enterEvent.defaultPrevented,
+    true,
+    "Enter on the armed alert (focus on body, no interactive ancestor) confirms and prevents default",
+  );
+  assert.deepEqual(
+    copied,
+    ["spawn alert judge command_failed:123 right"],
+    "the clipboard receives the exact unquoted CLI command",
+  );
+  assert.equal(
+    api?.state.copiedKey,
+    "alert:command_failed:123",
+    "the confirm dispatches markCopied for the active alert key",
+  );
+
+  root.unmount();
+  await miniSettle();
 });

@@ -1,8 +1,11 @@
 // Public barrel for the Wave 3 Track 3A web client micro-framework (issue
-// #389): strict runtime decoders, the pure virtual-list engine and its React
-// viewport, the local-first reactive resource store with its React adapter,
-// and the standardized keyboard/theme utilities the app already owns
-// (`../keys.ts`, `../theme.ts`) re-exported through one entry point.
+// #389), decoupled from the app shell in Wave 6 Slice 1 / issue #484: strict
+// runtime decoders, the pure virtual-list engine and its React viewport,
+// the local-first reactive resource store with its React adapter, and the
+// stable-key scroll anchor hook. The keyboard/theme utilities that used to
+// be re-exported here live in `../keys.ts` and `../theme.ts` (app shell
+// modules); framework code never imports upward, and callers import those
+// modules directly.
 
 export {
   MAX_DECODE_DEPTH,
@@ -73,23 +76,14 @@ export type {
   ResourceOptions,
   ResourceHandle,
   ResourceStoreDeps,
+  ResourceReader,
+  ResourceReadOptions,
+  FreshSignalMarker,
+  TopicResolver,
+  StoreFetch,
 } from "./store.ts";
 
 export { useResource, useResourceData } from "./react.ts";
 
-// Standardized keyboard and theme utilities, available from the framework
-// entry so new framework-based views import one surface.
-export {
-  KEY_NAMES,
-  panelKey,
-  clickArms,
-  keyName,
-  keyLabel,
-  keyHint,
-  armHint,
-  slashFocusesSearch,
-  focusOf,
-} from "../keys.ts";
-export type { KeyName } from "../keys.ts";
-export { THEME_KEY, THEME_CHOICES, resolveTheme, useTheme } from "../theme.ts";
-export type { ThemeChoice } from "../theme.ts";
+export { useKeyScrollAnchor } from "./useKeyScrollAnchor.ts";
+export type { KeyScrollAnchorApi } from "./useKeyScrollAnchor.ts";

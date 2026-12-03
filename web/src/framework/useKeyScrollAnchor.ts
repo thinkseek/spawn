@@ -36,11 +36,18 @@ export interface KeyScrollAnchorApi<K> {
     layout: VirtualLayout,
   ) => void;
   /** After a keys/layout commit (in a `useLayoutEffect`), reposition the
-   * scroll node to preserve the pending anchor. The anchor is one-shot:
-   * it is consumed whether or not the key survived. Returns true when a
-   * scroll position was applied; false when nothing was pending or the
-   * anchored key disappeared (the caller may then apply its own fallback,
-   * e.g. stick-to-bottom). */
+   * scroll node to preserve the pending anchor. The anchor is consumed only
+   * when a target is applied OR the anchored key vanished (no target). A
+   * restore whose target already equals the current scroll position (a
+   * zero-adjustment consecutive commit, e.g. a layout measurement that
+   * lands on the same offset) leaves the pending anchor in place so the
+   * NEXT consecutive commit can still restore it; this closes the
+   * Wave 6 / issue #484 item 2 race where the first no-op commit consumed
+   * the anchor and the following real layout shift jumped the scroll.
+   * Returns true when a pending anchor was resolved against this layout
+   * (whether or not the scroll top moved); false when nothing was pending
+   * or the anchored key disappeared (the caller may then apply its own
+   * fallback, e.g. stick-to-bottom). */
   restore: (
     element: HTMLDivElement | null,
     keys: readonly K[],
@@ -73,13 +80,24 @@ export function useKeyScrollAnchor<K>(): KeyScrollAnchorApi<K> {
     (element: HTMLDivElement | null, keys: readonly K[], layout: VirtualLayout): boolean => {
       const pending = pendingRef.current;
       if (!pending || !element) return false;
-      // One-shot: a later scroll event captures a fresh anchor.
-      pendingRef.current = null;
+      // Compute the target BEFORE consuming the anchor: a zero-adjustment
+      // restore must retain the pending anchor for the next consecutive
+      // commit (issue #484 item 2).
       const target = scrollTopForKeyAnchor(keys, layout, pending.anchor, element.clientHeight);
-      if (target === null) return false;
-      if (Math.abs(element.scrollTop - target) > 0.5) {
-        element.scrollTop = target;
+      if (target === null) {
+        // The anchored key is gone from this keys/layout: the anchor can
+        // never resolve again.
+        pendingRef.current = null;
+        return false;
       }
+      if (Math.abs(element.scrollTop - target) <= 0.5) {
+        // Already at the target (a no-op commit). Keep the anchor pending
+        // so a following commit with a changed layout/measurement restores
+        // it; a later scroll capture replaces it.
+        return true;
+      }
+      element.scrollTop = target;
+      pendingRef.current = null;
       return true;
     },
     [],
