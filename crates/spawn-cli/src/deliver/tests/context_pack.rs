@@ -56,7 +56,7 @@ fn a_contracted_pack_names_its_contract_bundle_and_records_and_a_manifest_of_the
     let scratch = Scratch::new("pack-entries");
     let cas = store(&scratch);
     let held = stored(&cas, 701, "pack");
-    let pack = ContextPack::contracted(701, &held, &cas).expect("a pack");
+    let pack = ContextPack::contracted(701, &held, &cas, None).expect("a pack");
     assert!(pack.contracted_pack());
     let entries = pack.entries();
     let mut expected: BTreeSet<String> = [CONTRACT, BUNDLE, MANIFEST]
@@ -90,10 +90,10 @@ fn a_contracted_pack_names_its_contract_bundle_and_records_and_a_manifest_of_the
     let mut missing = held.clone();
     missing.contract.context.bundle = Sha256::of(b"never stored");
     missing.digest = missing.contract.digest().expect("a digest");
-    let refused = ContextPack::contracted(701, &missing, &cas).expect_err("a record missing");
+    let refused = ContextPack::contracted(701, &missing, &cas, None).expect_err("a record missing");
     assert!(refused.contains("does not hold"), "{refused}");
     // Another task's contract is not this task's.
-    assert!(ContextPack::contracted(702, &held, &cas).is_err());
+    assert!(ContextPack::contracted(702, &held, &cas, None).is_err());
 }
 
 /// Every record a contract's bundle names goes with it: its facts, its
@@ -115,7 +115,7 @@ fn a_pack_carries_every_record_its_bundle_names_or_is_refused() {
         let mut held = stored(&cas, 704, "bundled");
         held.contract.context.bundle = cas.put(named).expect("put the bundle");
         held.digest = held.contract.digest().expect("a digest");
-        ContextPack::contracted(704, &held, &cas)
+        ContextPack::contracted(704, &held, &cas, None)
     };
     let mut full = bundle(1, "bundled");
     full.facts = [fact].into();
@@ -154,7 +154,7 @@ fn a_pack_carries_every_record_its_bundle_names_or_is_refused() {
         .put_bytes(b"spawn-context-v1\n{\"not\":\"a bundle\"}")
         .expect("put");
     corrupt.digest = corrupt.contract.digest().expect("a digest");
-    let refused = ContextPack::contracted(704, &corrupt, &cas).expect_err("no bundle");
+    let refused = ContextPack::contracted(704, &corrupt, &cas, None).expect_err("no bundle");
     assert!(refused.contains("is no bundle"), "{refused}");
 }
 
@@ -166,7 +166,7 @@ fn the_archive_is_a_deterministic_plain_ustar_of_the_entries() {
     let memory = ResidentMemory::fold("agent_resident_r", &[packet(11), packet(12)])
         .expect("folded")
         .expect("a memory");
-    let pack = ContextPack::contracted(703, &held, &cas)
+    let pack = ContextPack::contracted(703, &held, &cas, None)
         .expect("a pack")
         .with_memory(Some(memory.clone()));
     let archive = pack.archive().expect("an archive");

@@ -1353,7 +1353,11 @@ pub(crate) fn step(
     // workspace a start or a resume mounted since the last pass (a task's
     // own order writes them right before it is sent: `run_orders`).
     if let Some(mounts) = &mounts {
-        lines.extend(deliver::materialize_contexts(&work, mounts));
+        lines.extend(deliver::materialize_contexts(
+            Some(store.as_ref()),
+            &work,
+            mounts,
+        ));
     }
     // The agents' answers to their messages and the reports' answers to
     // their deliveries: changing no task and nothing this pass decides.
@@ -1373,7 +1377,11 @@ pub(crate) fn step(
         if judged.extended {
             (rows, work) = load(store, waits)?;
             if let Some(mounts) = &mounts {
-                lines.extend(deliver::materialize_contexts(&work, mounts));
+                lines.extend(deliver::materialize_contexts(
+                    Some(store.as_ref()),
+                    &work,
+                    mounts,
+                ));
             }
         }
     }
@@ -1514,7 +1522,7 @@ fn run_orders(
                 }
             }
         }
-        if !prepare_context(work, mounts, &mut order, own_text, lines) {
+        if !prepare_context(store, work, mounts, &mut order, own_text, lines) {
             continue;
         }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
@@ -1548,6 +1556,7 @@ fn run_orders(
 /// that cannot be written, or a typed task whose worker is mounted
 /// nowhere, holds it until a later pass, said in `lines`.
 fn prepare_context(
+    store: &PostgresStore,
     work: &Work,
     mounts: Option<&deliver::Mounts>,
     order: &mut Order,
@@ -1564,6 +1573,7 @@ fn prepare_context(
         )
     };
     match deliver::prepare(
+        Some(store),
         work,
         order.task,
         &mut order.action,

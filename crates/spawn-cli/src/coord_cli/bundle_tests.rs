@@ -29,7 +29,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
-use super::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, pages};
+use super::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, keep, pages};
 
 pub(crate) const SOURCE: &str = "/tmp/spawn-bundle-repo";
 
@@ -529,4 +529,53 @@ fn a_bundle_that_fits_names_everything_and_leaves_nothing_out() {
     let theirs = mission.fold(holder);
     assert!(theirs.bundle.siblings.iter().all(|s| s.task != holder));
     assert!(theirs.bundle.siblings.iter().any(|s| s.task == target));
+}
+
+/// A fold reads the record of every decision its bundle names, and
+/// [`keep`] puts each one in the context store beside the bundle and the
+/// facts, so a worker reads what its bundle names and its task's pin holds
+/// them all.
+#[test]
+fn every_decision_a_bundle_names_is_kept_beside_it() {
+    let mission = Mission::new("bundle_decisions_kept");
+    let target = mission.task("target");
+    let decisions: BTreeSet<Sha256> = (0..3).map(|n| mission.decide(n)).collect();
+    let folded = mission.fold(target);
+    assert_eq!(folded.bundle.decisions, decisions, "all three are named");
+    assert_eq!(
+        folded.decisions.keys().copied().collect::<BTreeSet<_>>(),
+        decisions,
+        "and each one's record is read"
+    );
+    let scratch = std::env::temp_dir().join(format!(
+        "spawn-bundle-decisions-{}-{target}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let cas =
+        super::cas::ContextCas::new(spawn_cas::Store::open(scratch.join("cas")).expect("a store"));
+    let kept = keep(&cas, &folded).expect("kept");
+    assert_eq!(
+        kept.first().copied(),
+        folded.bundle.digest().ok(),
+        "the bundle first"
+    );
+    for digest in &decisions {
+        assert!(kept.contains(digest), "{digest} is kept");
+        let held = cas.get(digest).expect("read").expect("held");
+        assert_eq!(Sha256::of(&held), *digest);
+    }
+    // Pinned under the task with them, as a contract revision pins them.
+    let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
+    contract.task = target;
+    assert_eq!(super::revision::publish(&cas, &contract, &kept), None);
+    let pins = cas.pinned(target).expect("its pin");
+    for digest in &decisions {
+        let text = digest.to_string();
+        assert!(
+            pins.iter().any(|pin| pin.to_string() == text),
+            "{digest} is pinned"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
 }

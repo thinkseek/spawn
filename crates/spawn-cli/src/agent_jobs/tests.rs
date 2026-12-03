@@ -827,16 +827,48 @@ impl World {
         found.expect("the job")
     }
 
-    /// The task contracted on its source (Phase 2A), holding `leases`
-    /// and keeping only `LeasesRespected`, its bundle put in the host's
-    /// context store when `stored`: its held contract.
-    fn contract(&self, leases: &[FileLockLease], stored: bool) -> spawn_postgres::HeldContract {
+    /// The host's context store, where its contracts' records are.
+    fn cas(&self) -> crate::coord_cli::cas::ContextCas {
         let cas_dir = crate::config::D6RuntimeConfig::from_env()
             .expect("the D6 settings")
             .effective_cas_dir(&self.root());
-        let cas = crate::coord_cli::cas::ContextCas::new(
+        crate::coord_cli::cas::ContextCas::new(
             spawn_cas::Store::open(cas_dir).expect("the host's store"),
-        );
+        )
+    }
+
+    /// A decision of the task's mission, recorded and put in the context
+    /// store as `spawn decide` does: its digest.
+    fn decide(&self, text: &str) -> spawn_core::coord::Sha256 {
+        let decision = spawn_core::coord::DecisionRecord {
+            about: spawn_core::coord::Subject::Mission {
+                id: self.facts().mission_id,
+            },
+            text: Text::new(text).expect("a text"),
+            supersedes: spawn_core::coord::Supersedes::Nothing,
+        };
+        self.store
+            .decision_record(&decision)
+            .expect("the decision is recorded");
+        self.cas().put(&decision).expect("the decision is kept")
+    }
+
+    /// [`Self::contract`] whose bundle names `decisions` too.
+    fn contract(&self, leases: &[FileLockLease], stored: bool) -> spawn_postgres::HeldContract {
+        self.contract_naming(leases, stored, &[])
+    }
+
+    /// The task contracted on its source (Phase 2A), holding `leases`
+    /// and keeping only `LeasesRespected`, its bundle naming `decisions`
+    /// and put in the host's context store when `stored`: its held
+    /// contract.
+    fn contract_naming(
+        &self,
+        leases: &[FileLockLease],
+        stored: bool,
+        decisions: &[spawn_core::coord::Sha256],
+    ) -> spawn_postgres::HeldContract {
+        let cas = self.cas();
         let mission = self.facts().mission_id;
         let bundle = ContextBundle {
             mission,
@@ -844,7 +876,7 @@ impl World {
             goal: spawn_core::coord::Sha256::of(b"remote"),
             invariants: BTreeSet::new(),
             facts: BTreeSet::new(),
-            decisions: BTreeSet::new(),
+            decisions: decisions.iter().copied().collect(),
             siblings: BTreeSet::new(),
         };
         let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
@@ -2068,6 +2100,59 @@ fn a_contracted_revision_is_redispatched_with_its_context_pack() {
     assert_eq!(world.records("task.delivered").len(), 2);
     let moved = redispatch(read).expect_err("delivered now");
     assert!(moved.contains("only a sent-back task"), "{moved}");
+}
+
+/// A decision its bundle names, evicted from the context store since the
+/// contract was written, is written again from the control log and pinned
+/// under the task: the pack is assembled all the same, here and for a
+/// node, and a store to read it from is what makes the difference.
+#[test]
+fn a_decision_evicted_since_the_contract_is_restored_from_the_log() {
+    let world = World::new("decision_restored", "Fix the parser.");
+    let decision = world.decide("Seal every remote handoff.");
+    let contract = world.contract_naming(&[dir_lease("src")], true, &[decision]);
+    let entry = format!("records/{}.json", {
+        let text = decision.to_string();
+        text.strip_prefix("sha256:").expect("a sha256").to_string()
+    });
+    // Evicted: the context namespace no longer records a use of it, so
+    // the store answers for it with nothing.
+    let cas_dir = crate::config::D6RuntimeConfig::from_env()
+        .expect("the D6 settings")
+        .effective_cas_dir(&world.root());
+    let raw = spawn_cas::Store::open(&cas_dir).expect("the same store");
+    let held = spawn_cas::Digest::parse(&decision.to_string()).expect("a digest");
+    let use_record = raw.access_path(spawn_cas::NS_CONTEXT, &held);
+    std::fs::remove_file(&use_record).expect("evicted");
+    let cas = world.cas();
+    assert_eq!(
+        cas.get(&decision).expect("read"),
+        None,
+        "gone from the store"
+    );
+    // Without a store to read the log, the pack is refused as any record
+    // missing is.
+    let refused = crate::deliver::ContextPack::contracted(world.task, &contract, &cas, None)
+        .expect_err("no store to restore it from");
+    assert!(refused.contains("does not hold"), "{refused}");
+    // With one, it is written again, pinned under the task, and in the pack
+    // the worker reads here.
+    let pack =
+        crate::deliver::ContextPack::contracted(world.task, &contract, &cas, Some(&world.store))
+            .expect("restored");
+    let bytes = cas.get(&decision).expect("read").expect("kept again");
+    assert_eq!(pack.entries()[&entry], bytes);
+    assert!(
+        cas.pinned(world.task).expect("its pin").contains(&held),
+        "pinned under the task"
+    );
+    // And the same pack goes to a node: its archive carries the decision.
+    std::fs::remove_file(&use_record).expect("evicted again");
+    let said = world.dispatch().expect("delivered with its context");
+    let job = world.job(said["remote_job"].as_str().expect("a job"));
+    let (_, archive) = packed(&world, &job);
+    let members = crate::deliver::unpack(&archive).expect("a plain ustar");
+    assert_eq!(members[&entry], bytes);
 }
 
 /// A resident's next task, with no contract, goes to a node with its

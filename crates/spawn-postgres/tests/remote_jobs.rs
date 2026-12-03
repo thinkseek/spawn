@@ -5904,8 +5904,9 @@ fn an_agent_jobs_context_pack_and_digest_come_together_once() {
 }
 
 /// A task under a contract delivered to a node as agent job `job`: refused
-/// without its context pack named (22023, nothing queued), then delivered
-/// with it. The task and its worker.
+/// without its context pack named, and refused with the pack but without
+/// its contract digest named (22023 each, nothing queued), then delivered
+/// with both. The task and its worker.
 fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, String)) {
     use common::coord::{contract, lease};
     use spawn_core::coord::LeaseMode::Exclusive;
@@ -5944,9 +5945,33 @@ fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, S
     agent.spec["inputs"]["context_digest"] = json!(pack);
     agent.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
                                           "url": format!("/node/v1/artifacts/{pack}")}]);
+    // The pack alone is not enough: an unfenced delivery of a contracted
+    // task is refused, so no caller may deliver one without naming the
+    // contract its pack was built from.
+    let unfenced = store
+        .task_delivered_remote(task, &worker_fence(&worker), &agent)
+        .expect_err("no contract digest named");
+    assert!(unfenced.to_string().contains("22023"), "{unfenced}");
+    assert!(
+        unfenced.to_string().contains("contract digest"),
+        "{unfenced}"
+    );
+    assert!(store.remote_job(job).expect("the ledger").is_none());
+    let digest = store
+        .task_contract_held(task)
+        .expect("its contract")
+        .expect("held")
+        .digest
+        .to_string();
     assert!(
         store
-            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .task_delivered_remote_fenced_contract(
+                task,
+                &worker_fence(&worker),
+                &agent,
+                None,
+                Some(digest.as_str()),
+            )
             .expect("delivered with its context")
     );
     (task, worker)

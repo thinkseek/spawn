@@ -5304,9 +5304,11 @@ $$;
 -- A task with a contract goes only with its context pack named
 -- (`inputs.context_digest`; 22023 otherwise), and only under the contract
 -- the delivery packed (`p_expected_contract_digest`, its latest revision's
--- digest when the delivery read it, '' when it read none; null asks
--- nothing): a contract revised or attached meanwhile makes the job stale,
--- false and nothing queued. Taken
+-- digest when the delivery read it, '' when it read none): a contract
+-- revised or attached meanwhile makes the job stale, false and nothing
+-- queued, and a contracted task delivered without it named at all is
+-- refused (22023), so no caller may deliver one unfenced. Null asks
+-- nothing of a task with no contract. Taken
 -- under the session's admission lock too (1399957404, after the
 -- mission's, as spawn_task_delivery_submit and spawn_session_local_submit
 -- take it): a local command planned for the session before this delivery
@@ -5372,12 +5374,18 @@ begin
             using errcode = '22023';
     end if;
     -- A contracted task goes to a node with its context (Phase 2A): its
-    -- job names the context pack its contract is in, and its report is the
-    -- handoff the collection seals from the returned commit.
-    if v_latest_contract_digest is not null
-       and p_job #>> '{spec,inputs,context_digest}' is null then
-        raise exception 'task % has a contract: its remote job must carry its context pack (inputs.context_digest)',
-            p_task using errcode = '22023';
+    -- job names the context pack its contract is in, its delivery names
+    -- the contract that pack was built from, and its report is the handoff
+    -- the collection seals from the returned commit.
+    if v_latest_contract_digest is not null then
+        if p_job #>> '{spec,inputs,context_digest}' is null then
+            raise exception 'task % has a contract: its remote job must carry its context pack (inputs.context_digest)',
+                p_task using errcode = '22023';
+        end if;
+        if p_expected_contract_digest is null then
+            raise exception 'task % has a contract: its remote delivery must name its contract digest (p_expected_contract_digest)',
+                p_task using errcode = '22023';
+        end if;
     end if;
     perform spawn_remote_job_enqueue(p_job);
     perform spawn_control_record(jsonb_build_object(
