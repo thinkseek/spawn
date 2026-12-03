@@ -1382,7 +1382,7 @@ fn a_mission_without_workers_keeps_one_task_in_flight() {
 #[test]
 fn a_mission_is_configured_with_one_to_sixteen_workers() {
     let (store, _schema) = store("control_objective_limit");
-    let mission = add_mission(&store, "Improve", &[]);
+    let mission = add_mission(&store, "Improve", &["/tmp/source.git"]);
     let with = |workers: Value| json!({"backlog": "/controller/rsi/backlog", "resident": "r", "workers": workers});
     for refused in [json!(0), json!(129), json!(2.5), json!("3"), json!(-1)] {
         let error = refusal(store.mission_configure(
@@ -2498,7 +2498,8 @@ fn a_gate_mode_report_is_neither_news_nor_reviewed() {
     let (store, _schema) = store("control_gate_no_review");
     let (_, gated) = gate_mode_task(&store, "/tmp/source.git");
     let reviewed = add_mission(&store, "Reviewed", &["/tmp/source.git"]);
-    let task = delivered_task(&store, reviewed, "v");
+    let task = assign(&store, reviewed, "ephemeral", "v", "brief", "default");
+    deliver(&store, task, 3);
     assert!(mark_reported(&store, task, "done"));
 
     let news = store.mission_news().expect("news");
@@ -3919,13 +3920,7 @@ fn an_owner_landing_takes_the_landing_holds_lock() {
 #[test]
 fn an_overrun_takes_its_task_out_of_flight_and_moves_no_counter() {
     let (store, schema) = store("control_over_budget");
-    let mission = gate_mission(
-        &store,
-        "Over budget",
-        "/tmp/source.git",
-        "/controller/rsi/scenarios",
-        "gate",
-    );
+    let mission = add_mission(&store, "Over budget", &["/tmp/source.git"]);
     configure(
         &store,
         mission,
