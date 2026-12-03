@@ -549,8 +549,8 @@ fn branched(scratch: &Scratch) -> Branched {
 }
 
 /// What a return changed, measured against the contract's base `base`.
-fn changed_from(bare: &Path, base: &str, head: &str) -> Changes {
-    changes(bare, base, &tree_of(bare, head), None, soon())
+fn changed_from(mirror: &Path, base: &str, head: &str) -> Changes {
+    changes(mirror, base, &tree_of(mirror, head), None, soon())
         .expect("read")
         .expect("measured")
 }
@@ -743,19 +743,25 @@ fn a_registry_the_host_cannot_read_leaves_the_seal_for_a_later_pass() {
         &scratch,
         &[("src/fix.rs", b"one\n"), (REGISTRY, b"{\"v\":1}\n")],
     );
-    let mut held = super::stub::held(612, None);
-    held.contract.invariants = [Invariant::RegistryCoversFiles].into();
+    let mut contracted = super::stub::held(612, None);
+    contracted.contract.invariants = [Invariant::RegistryCoversFiles].into();
     let touched: BTreeSet<RepoPath> = [path("src/fix.rs")].into();
     let gone = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("one second ago");
     let past = GitTree::new(&bare, &head, None, gone);
-    let unread = check(&held.contract, &touched, &touched, &past);
+    let unread = check(&contracted.contract, &touched, &touched, &past);
     assert!(
         matches!(&unread, Err(why) if why.contains("deadline")),
         "{unread:?}"
     );
-    let read = check(&held.contract, &touched, &touched, &tree_of(&bare, &head)).expect("checked");
+    let read = check(
+        &contracted.contract,
+        &touched,
+        &touched,
+        &tree_of(&bare, &head),
+    )
+    .expect("checked");
     assert!(
         matches!(read.as_slice(), [Violation::RegistryUnreadable { .. }]),
         "{read:?}"

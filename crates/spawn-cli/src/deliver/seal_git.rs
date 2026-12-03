@@ -161,6 +161,7 @@ fn drain_by(deadline: Instant) -> Instant {
 }
 
 /// How a bounded git run ended.
+#[derive(Debug)]
 enum Ended {
     /// It ended on its own, with this status.
     Status(std::process::ExitStatus),
@@ -170,6 +171,7 @@ enum Ended {
 
 /// What one bounded git run did: how it ended, and what it wrote within
 /// its caps.
+#[derive(Debug)]
 pub(super) struct Run {
     ended: Ended,
     out: Vec<u8>,

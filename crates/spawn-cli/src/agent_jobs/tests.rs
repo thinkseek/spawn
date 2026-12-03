@@ -1985,10 +1985,10 @@ fn a_return_behind_its_delivery_base_is_refused_and_never_sealed() {
     commit_in(&path, "the conflicted merge");
     let merge = git(&["-C", &path, "rev-parse", "HEAD"]);
     git(&["-C", &path, "push", "-q", &world.source, "conflicted"]);
-    let held = mirror.to_string_lossy().to_string();
+    let mirror_path = mirror.to_string_lossy().to_string();
     git(&[
         "--git-dir",
-        &held,
+        &mirror_path,
         "fetch",
         "-q",
         &world.source,
