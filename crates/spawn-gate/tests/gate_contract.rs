@@ -1192,3 +1192,281 @@ fn cli_audit_rust_r6_literal_edition_2015_beats_workspace_2024() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// Member manifest shared by every R7 workspace-precedence matrix case:
+/// edition inherited from the selected workspace, implicit targets disabled,
+/// and one path-less package-named bin whose resolution exposes the edition
+/// (modern -> M/F ambiguity; 2015 -> top-level `src/demo.rs`).
+const R7_MATRIX_MEMBER_TOML: &[u8] =
+    b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+      autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+const R7_CLEAN_FORBID_RS: &[u8] = b"#![forbid(unsafe_code)]\n\nfn main() {}\n";
+const R7_BARE_RS: &[u8] = b"fn main() {}\n";
+
+/// Build one R7 nested workspace `exclude`/`members` case and run the real
+/// `spawn-gate audit-rust --crate-root <member>` binary. When
+/// `clean_legacy_root` is set the legacy-resolved `src/demo.rs` carries the
+/// required unconditional forbid so a successfully selected inner 2015
+/// workspace audits to exit 0.
+fn run_r7_exclude_matrix_case(
+    tmp: &TempDir,
+    outer_toml: &[u8],
+    inner_rel: &str,
+    inner_toml: Option<&[u8]>,
+    member_rel: &str,
+    clean_legacy_root: bool,
+) -> std::process::Output {
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", outer_toml);
+    if let Some(inner) = inner_toml {
+        write_file(root, &format!("{inner_rel}/Cargo.toml"), inner);
+    }
+    let member = root.join(member_rel);
+    write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
+    write_file(&member, "src/main.rs", R7_BARE_RS);
+    write_file(&member, "src/bin/demo.rs", R7_BARE_RS);
+    write_file(
+        &member,
+        "src/demo.rs",
+        if clean_legacy_root {
+            R7_CLEAN_FORBID_RS
+        } else {
+            R7_BARE_RS
+        },
+    );
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            member.to_str().expect("member path is utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate audit-rust for R7 matrix case")
+}
+
+#[test]
+fn cli_audit_rust_r7_workspace_exclude_members_precedence() {
+    // Codex R7 P1 #1 real-binary closure for prescribed cases (a)-(d).
+    let outer_2024_demo =
+        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+    let outer_2015_demo =
+        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2015\"\n";
+    let outer_2024_sub =
+        b"[workspace]\nmembers = [\"inner/sub/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+    let outer_2024_crates =
+        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+
+    // (a) Outer `members = ["inner/demo"]` @2024; inner excludes plain
+    // `demo` with no edition. The excluding inner workspace is skipped and
+    // the outer 2024 edition produces the modern M/F ambiguity -> exit 2.
+    let a = TempDir::new("r7-cli-a-plain-exclude");
+    let out_a = run_r7_exclude_matrix_case(
+        &a,
+        outer_2024_demo,
+        "inner",
+        Some(b"[workspace]\nexclude = [\"demo\"]\n"),
+        "inner/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_a,
+        &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
+        "R7 (a) plain exclude skipped, outer 2024 wins",
+    );
+
+    // (b) Inner lists `members = ["demo"]` together with
+    // `exclude = ["demo"]` and declares no edition; `members` wins, the
+    // inner workspace is selected, and its missing edition is exit 2 naming
+    // the inner manifest (the outer 2015 must not be consulted).
+    let b = TempDir::new("r7-cli-b-members-beats-exclude");
+    let out_b = run_r7_exclude_matrix_case(
+        &b,
+        outer_2015_demo,
+        "inner",
+        Some(b"[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n"),
+        "inner/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_b,
+        &[
+            "nearest workspace manifest",
+            "inner/Cargo.toml",
+            "[workspace.package].edition",
+        ],
+        "R7 (b) members precedence selects edition-less inner",
+    );
+
+    // (c) Inner `exclude = ["sub"]` covers the descendant package at
+    // `inner/sub/demo` by directory prefix; skip to the outer @2024.
+    let c = TempDir::new("r7-cli-c-dir-prefix-exclude");
+    let out_c = run_r7_exclude_matrix_case(
+        &c,
+        outer_2024_sub,
+        "inner",
+        Some(b"[workspace]\nexclude = [\"sub\"]\n"),
+        "inner/sub/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_c,
+        &[R5_MF_AMBIGUITY],
+        "R7 (c) directory-prefix exclude skips inner",
+    );
+
+    // (d1) Glob `exclude = ["crates/*"]` with no overriding members entry
+    // covers `crates/demo`; the inner workspace is skipped -> outer 2024.
+    let d1 = TempDir::new("r7-cli-d1-glob-exclude");
+    let out_d1 = run_r7_exclude_matrix_case(
+        &d1,
+        outer_2024_crates,
+        "inner",
+        Some(b"[workspace]\nexclude = [\"crates/*\"]\n"),
+        "inner/crates/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_d1,
+        &[R5_MF_AMBIGUITY],
+        "R7 (d1) glob exclude skips inner",
+    );
+
+    // (d2) `members = ["crates/demo"]` overrides `exclude = ["crates/*"]`;
+    // the inner workspace declares edition 2015, so the legacy chain
+    // resolves the clean `src/demo.rs` root and audit-rust exits 0. This
+    // proves the inner workspace (not the outer 2024) was selected.
+    let d2 = TempDir::new("r7-cli-d2-members-overrides-glob");
+    let out_d2 = run_r7_exclude_matrix_case(
+        &d2,
+        outer_2024_crates,
+        "inner",
+        Some(
+            b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n\n\
+              [workspace.package]\nedition = \"2015\"\n",
+        ),
+        "inner/crates/demo",
+        true,
+    );
+    assert_eq!(
+        out_d2.status.code(),
+        Some(0),
+        "R7 (d2) members override + inner 2015 must audit cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_d2.stdout),
+        String::from_utf8_lossy(&out_d2.stderr)
+    );
+
+    // (d3) Same members-over-glob precedence but the inner workspace has no
+    // edition: fail closed against the inner manifest with exit 2.
+    let d3 = TempDir::new("r7-cli-d3-members-overrides-glob-no-ed");
+    let out_d3 = run_r7_exclude_matrix_case(
+        &d3,
+        outer_2024_crates,
+        "inner",
+        Some(b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n"),
+        "inner/crates/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_d3,
+        &["inner/Cargo.toml", "[workspace.package].edition"],
+        "R7 (d3) members precedence selects edition-less inner",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_audit_rust_r7_symlinked_bin_outside_package_forbid_enforced() {
+    // Codex R7 P1 #2 real-binary closure. A flat `src/bin/tool.rs` symlink
+    // points at an implementation file OUTSIDE the package tree
+    // (`demo/src/bin/tool.rs -> ../../../shared/tool_impl.rs`). Explicit-file
+    // mode must start its Cargo.toml walk from the supplied (lexical) path,
+    // find `demo/Cargo.toml`, and confirm target identity through
+    // canonicalization; both `--crate-root demo` and the positional file mode
+    // must then enforce the root `#![forbid(unsafe_code)]` policy identically.
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let tmp = TempDir::new("r7-cli-symlink-outside");
+    let root = tmp.path();
+    let demo = root.join("demo");
+    write_file(
+        &demo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    // Start with a root file that LACKS the unconditional forbid attribute.
+    write_file(root, "shared/tool_impl.rs", R7_BARE_RS);
+    fs::create_dir_all(demo.join("src/bin")).expect("create demo/src/bin");
+    let link = demo.join("src/bin/tool.rs");
+    symlink("../../../shared/tool_impl.rs", &link).expect("create outside-tree symlink");
+    assert!(
+        link.symlink_metadata()
+            .expect("lstat symlink")
+            .file_type()
+            .is_symlink(),
+        "fixture link must be a symlink"
+    );
+
+    let positional = "demo/src/bin/tool.rs";
+
+    // Violating content: root-mode gate rejects via --crate-root ...
+    let root_violating = run_audit_rust_crate_root(bin, Some(root), "demo");
+    assert_eq!(
+        root_violating.status.code(),
+        Some(1),
+        "--crate-root mode must reject the symlinked root missing forbid: stdout={} stderr={}",
+        String::from_utf8_lossy(&root_violating.stdout),
+        String::from_utf8_lossy(&root_violating.stderr)
+    );
+    let root_err = String::from_utf8_lossy(&root_violating.stderr);
+    assert!(
+        root_err.contains("forbid(unsafe_code)"),
+        "--crate-root stderr must name the missing forbid: {root_err}"
+    );
+
+    // ... and via the positional symlink path (the R7 P1 #2 regression).
+    let file_violating = Command::new(bin)
+        .current_dir(root)
+        .args(["audit-rust", positional])
+        .output()
+        .expect("run positional audit-rust on symlink");
+    assert_eq!(
+        file_violating.status.code(),
+        Some(1),
+        "positional symlink mode must reject the symlinked root missing forbid: stdout={} stderr={}",
+        String::from_utf8_lossy(&file_violating.stdout),
+        String::from_utf8_lossy(&file_violating.stderr)
+    );
+    let file_err = String::from_utf8_lossy(&file_violating.stderr);
+    assert!(
+        file_err.contains("forbid(unsafe_code)"),
+        "positional stderr must name the missing forbid: {file_err}"
+    );
+
+    // Replace the out-of-tree target with a clean root (the symlink itself is
+    // untouched); both entry modes must now pass with exit 0.
+    write_file(root, "shared/tool_impl.rs", R7_CLEAN_FORBID_RS);
+
+    let root_clean = run_audit_rust_crate_root(bin, Some(root), "demo");
+    assert_eq!(
+        root_clean.status.code(),
+        Some(0),
+        "--crate-root mode must pass the forbid-bearing symlinked root: stdout={} stderr={}",
+        String::from_utf8_lossy(&root_clean.stdout),
+        String::from_utf8_lossy(&root_clean.stderr)
+    );
+
+    let file_clean = Command::new(bin)
+        .current_dir(root)
+        .args(["audit-rust", positional])
+        .output()
+        .expect("run positional audit-rust on clean symlink");
+    assert_eq!(
+        file_clean.status.code(),
+        Some(0),
+        "positional symlink mode must pass the forbid-bearing root: stdout={} stderr={}",
+        String::from_utf8_lossy(&file_clean.stdout),
+        String::from_utf8_lossy(&file_clean.stderr)
+    );
+}

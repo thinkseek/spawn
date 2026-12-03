@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,13 +71,32 @@ impl CrateTarget {
 ///   `src/<name>.rs` (only without a library target) -> `src/main.rs` ->
 ///   `src/bin/main.rs`; editions 2018+ instead raise the not-found (zero)
 ///   or ambiguity (>=2, naming the first two candidates) error.
-/// - The effective edition comes from a literal `package.edition`, an
-///   explicit `[package] workspace = "<path>"` pointer (resolved first), or
-///   `edition.workspace = true` inherited from the same manifest's
-///   `[workspace.package]` or the nearest ancestor workspace `Cargo.toml`;
-///   an unresolvable `workspace = true`/pointer edition is a hard error.
-///   A relative crate root (e.g. `.`) is lexical-absoluteized before the
-///   ancestor walk so invocation from a member directory reaches the ws root.
+/// - The effective edition comes from a literal `package.edition`, or from
+///   `edition.workspace = true`. The `[package] workspace = "<path>"`
+///   pointer is consulted ONLY when the edition is inherited via
+///   `edition.workspace = true`; a literal or omitted `package.edition`
+///   ignores the pointer entirely (Codex R6 P1 #3). Under inheritance the
+///   edition is read from the package's own `[workspace.package]` (a root
+///   package), the explicit pointer target, or the nearest APPLICABLE
+///   ancestor `[workspace]` manifest. An ancestor workspace that excludes the
+///   package (an `exclude` pattern or directory-prefix matches and no
+///   `members` pattern claims it; `members` takes precedence) is skipped and
+///   the walk continues to an outer workspace, matching Cargo 1.95
+///   `src/cargo/core/workspace.rs:191` (`WorkspaceConfig::get_ws_root` ->
+///   `WorkspaceRootConfig::is_excluded`; Codex R7 P1 #1). The selected
+///   workspace's `[workspace.package].edition` is the only source; a missing
+///   one is a hard error and the walk never falls through to an outer
+///   workspace (Codex R6 P1 #4). A relative crate root (e.g. `.`) is
+///   lexical-absoluteized before the ancestor walk so invocation from a
+///   member directory reaches the ws root.
+///
+/// Explicit-file mode (`audit-rust <file.rs>`) starts its upward
+/// `Cargo.toml` walk from the SUPPLIED path after lexical absolutization
+/// only — never after `canonicalize`, so a symlinked bin such as
+/// `demo/src/bin/tool.rs -> ../shared/tool_impl.rs` still finds
+/// `demo/Cargo.toml`; membership is then confirmed by canonical identity
+/// (with lexical equality as the fallback) against the resolved targets
+/// (Codex R7 P1 #2).
 ///
 /// A present but unparseable `Cargo.toml`, an unreadable `src/bin`
 /// directory, a non-directory `root`, or an unresolvable explicit target is
@@ -463,13 +482,15 @@ fn absolutize_root(root: &Path) -> Result<PathBuf, String> {
 ///      is explicitly inherited via `edition.workspace = true`.
 ///   3. Only `edition = { workspace = true }` inherits: an explicit
 ///      `[package] workspace` pointer names the ONE workspace manifest to
-///      read; otherwise the nearest `[workspace]` manifest is the package's
-///      own manifest (a root package) or the FIRST ancestor `Cargo.toml`
-///      containing a `[workspace]` table. That nearest manifest's
-///      `[workspace.package].edition` is the only source; if it is missing
-///      the resolution is a hard error (Cargo fails with
-///      "`workspace.package.edition` was not defined" and never walks to an
-///      outer workspace).
+///      read; otherwise the nearest APPLICABLE `[workspace]` manifest is the
+///      package's own manifest (a root package) or the first ancestor
+///      `Cargo.toml` containing a `[workspace]` table that does not exclude
+///      the package (an excluding ancestor with no overriding `members`
+///      pattern is skipped and the walk continues outward, Codex R7 P1 #1).
+///      That selected manifest's `[workspace.package].edition` is the only
+///      source; if it is missing the resolution is a hard error (Cargo fails
+///      with "`workspace.package.edition` was not defined" and never walks to
+///      an outer workspace).
 ///
 /// A virtual workspace manifest with no `[package]`, or a package with no
 /// edition key, defaults to Cargo's 2015. An explicit
@@ -500,8 +521,10 @@ fn resolve_manifest_edition(root: &Path, table: &toml::Table) -> Result<BinEditi
     }
 }
 
-/// Resolve `edition.workspace = true` to the nearest workspace's
-/// `[workspace.package].edition` (Codex R6 P1 #4).
+/// Resolve `edition.workspace = true` to the nearest APPLICABLE workspace's
+/// `[workspace.package].edition` (Codex R6 P1 #4; Codex R7 P1 #1: ancestor
+/// workspaces that exclude the package via `exclude` — with `members` taking
+/// precedence — are skipped and the walk continues to outer ancestors).
 fn resolve_inherited_edition(
     root: &Path,
     table: &toml::Table,
@@ -530,9 +553,13 @@ fn resolve_inherited_edition(
         return edition_from_nearest_workspace(root, &manifest_path, table);
     }
 
-    // Walk ancestors and STOP at the first Cargo.toml declaring [workspace].
-    // That nearest workspace is the only inheritance source; never continue
-    // to an outer workspace (Codex R6 P1 #4).
+    // Walk ancestors and select the nearest APPLICABLE [workspace] manifest.
+    // An ancestor workspace that excludes this package (and whose `members`
+    // do not claim it) is skipped so the walk continues to an outer
+    // workspace, matching Cargo 1.95 workspace.rs:191 (Codex R7 P1 #1). The
+    // first applicable workspace's [workspace.package].edition is the only
+    // inheritance source; a missing edition there is a hard error and the
+    // walk never continues to an outer workspace (Codex R6 P1 #4).
     let mut ancestor = root.parent();
     while let Some(dir) = ancestor {
         let manifest_path = dir.join("Cargo.toml");
@@ -541,7 +568,16 @@ fn resolve_inherited_edition(
             && let Some(ancestor_table) = value.as_table()
             && ancestor_table.contains_key("workspace")
         {
-            return edition_from_nearest_workspace(root, &manifest_path, ancestor_table);
+            let rel_pkg = root
+                .strip_prefix(dir)
+                .unwrap_or(root)
+                .to_string_lossy()
+                .into_owned();
+            if ancestor_workspace_applies(ancestor_table, &rel_pkg) {
+                return edition_from_nearest_workspace(root, &manifest_path, ancestor_table);
+            }
+            // This ancestor workspace excludes the package: keep walking
+            // outward to an outer workspace that includes it.
         }
         ancestor = dir.parent();
     }
@@ -571,6 +607,191 @@ fn edition_from_nearest_workspace(
             workspace_manifest.display()
         )),
     }
+}
+
+/// Normalize a workspace `members`/`exclude` pattern for comparison: trim
+/// surrounding whitespace, strip leading `./` prefixes and trailing `/`
+/// separators so `./crates/keep/` and `crates/keep` denote the same pattern
+/// (Codex R7 P1 #1).
+fn normalize_workspace_pattern(pattern: &str) -> String {
+    let mut normalized = pattern.trim();
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized.trim_end_matches('/').to_owned()
+}
+
+/// Whether a normalized pattern carries a glob metacharacter.
+fn pattern_has_glob_meta(pattern: &str) -> bool {
+    pattern.chars().any(|c| matches!(c, '*' | '?' | '['))
+}
+
+/// Match a Cargo workspace path glob against a `/`-separated relative path.
+///
+/// `?` matches one character except `/`; a single `*` matches zero or more
+/// characters within one path component (never `/`); a run of at least two
+/// `*` (`**`) matches across `/` separators; `[...]` is a character class
+/// (including `[!...]`/`[^...]` negation and `a-z` ranges). A pattern without
+/// metacharacters is an exact path match.
+fn workspace_glob_match(pattern: &str, rel: &str) -> bool {
+    /// Match a `[...]` class at the start of `class` against `text`'s first
+    /// character, returning the remaining pattern/text slices on success.
+    fn match_class<'c, 't>(
+        class: &'c [char],
+        text: &'t [char],
+    ) -> Option<(&'c [char], &'t [char])> {
+        let mut i = 1; // skip the opening '['
+        let negated = matches!(class.get(i).copied(), Some('!' | '^'));
+        if negated {
+            i += 1;
+        }
+        // A ']' immediately after '[' (or '[!'/'[^') is a literal member.
+        if matches!(class.get(i).copied(), Some(']')) {
+            i += 1;
+        }
+        let body_start = i;
+        let mut close = None;
+        while i < class.len() {
+            if class[i] == ']' {
+                close = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let close = close?;
+        let body = &class[body_start..close];
+        let after_class = &class[close + 1..];
+        let &tc = text.first()?;
+        if tc == '/' {
+            return None; // classes never match a path separator
+        }
+        let mut matched = false;
+        let mut j = 0;
+        while j < body.len() {
+            if j + 2 < body.len() && body[j + 1] == '-' {
+                if body[j] <= tc && tc <= body[j + 2] {
+                    matched = true;
+                }
+                j += 3;
+            } else {
+                if body[j] == tc {
+                    matched = true;
+                }
+                j += 1;
+            }
+        }
+        (matched != negated).then_some((after_class, &text[1..]))
+    }
+
+    fn rec(pat: &[char], text: &[char]) -> bool {
+        let Some((&pc, rest)) = pat.split_first() else {
+            return text.is_empty();
+        };
+        match pc {
+            '*' => {
+                let mut stars = 1usize;
+                let mut after_stars = rest;
+                while let Some((&c, r)) = after_stars.split_first() {
+                    if c == '*' {
+                        stars += 1;
+                        after_stars = r;
+                    } else {
+                        break;
+                    }
+                }
+                let crosses_separator = stars >= 2;
+                // The star-run matches the empty string.
+                if rec(after_stars, text) {
+                    return true;
+                }
+                // Or consume one text character and retry the same star-run.
+                if let Some((&tc, text_rest)) = text.split_first()
+                    && (crosses_separator || tc != '/')
+                {
+                    return rec(pat, text_rest);
+                }
+                false
+            }
+            '?' => match text.split_first() {
+                Some((&tc, rest_text)) if tc != '/' => rec(rest, rest_text),
+                _ => false,
+            },
+            '[' => match match_class(pat, text) {
+                Some((pat_after, text_after)) => rec(pat_after, text_after),
+                None => false,
+            },
+            literal => match text.split_first() {
+                Some((&tc, rest_text)) if tc == literal => rec(rest, rest_text),
+                _ => false,
+            },
+        }
+    }
+
+    let pat_chars: Vec<char> = pattern.chars().collect();
+    let rel_chars: Vec<char> = rel.chars().collect();
+    rec(&pat_chars, &rel_chars)
+}
+
+/// Whether one workspace `members`/`exclude` entry covers the package
+/// directory `rel_pkg` (relative to the workspace directory). Plain entries
+/// match exactly and also cover every descendant directory, so
+/// `exclude = ["sub"]` covers both `sub` and `sub/demo`; glob entries are
+/// evaluated with [`workspace_glob_match`].
+fn workspace_pattern_covers(pattern: &str, rel_pkg: &str) -> bool {
+    let normalized = normalize_workspace_pattern(pattern);
+    if normalized.is_empty() {
+        return false;
+    }
+    if workspace_glob_match(&normalized, rel_pkg) {
+        return true;
+    }
+    if !pattern_has_glob_meta(&normalized) {
+        return rel_pkg == normalized || rel_pkg.starts_with(&format!("{normalized}/"));
+    }
+    false
+}
+
+/// Read the string array `workspace.<key>` (`members` or `exclude`) from a
+/// parsed workspace manifest table; a missing/malformed array is empty.
+fn workspace_string_array(table: &toml::Table, key: &str) -> Vec<String> {
+    table
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|workspace| workspace.get(key))
+        .and_then(toml::Value::as_array)
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Decide whether an ancestor `[workspace]` manifest is the applicable
+/// nearest workspace for the package at `rel_pkg` (package dir relative to
+/// the workspace dir).
+///
+/// This mirrors Cargo 1.95 `WorkspaceConfig::get_ws_root` ->
+/// `WorkspaceRootConfig::is_excluded` (`src/cargo/core/workspace.rs:191`):
+/// explicit `members` patterns take precedence over `exclude` (Cargo computes
+/// `!explicit_member && excluded`). When a `members` entry covers the package
+/// the workspace applies; otherwise an `exclude` hit means the package is
+/// excluded and the caller must skip this workspace and continue outward;
+/// with neither hit the workspace is the nearest applicable one.
+fn ancestor_workspace_applies(table: &toml::Table, rel_pkg: &str) -> bool {
+    let members = workspace_string_array(table, "members");
+    if members
+        .iter()
+        .any(|pattern| workspace_pattern_covers(pattern, rel_pkg))
+    {
+        return true;
+    }
+    let exclude = workspace_string_array(table, "exclude");
+    !exclude
+        .iter()
+        .any(|pattern| workspace_pattern_covers(pattern, rel_pkg))
 }
 
 /// Format the Cargo-style ambiguity error naming the first two candidates
@@ -721,41 +942,58 @@ fn resolve_manifest_relative(manifest_dir: &Path, rel: &str) -> PathBuf {
 }
 
 /// Determine whether an explicitly named `.rs` file is a crate root of the
-/// nearest Cargo package above it.
+/// nearest Cargo package above the path the caller supplied.
 ///
-/// The file is canonicalized and compared against the target set discovered
-/// from the nearest `Cargo.toml` ancestor. This correctly classifies
+/// The upward `Cargo.toml` walk starts from the supplied file after LEXICAL
+/// absolutization only — the file is never canonicalized before the manifest
+/// walk (Codex R7 P1 #2). This matters when the supplied path is a symlink
+/// that points outside the package, e.g.
+/// `demo/src/bin/tool.rs -> ../../../shared/tool_impl.rs`: canonicalizing
+/// first would start the walk in `shared/` and miss `demo/Cargo.toml`,
+/// classifying the bin as a non-root submodule and skipping the required
+/// crate-root `#![forbid(unsafe_code)]` audit. Once the nearest manifest is
+/// found and its targets resolved, the supplied file is matched against each
+/// resolved target by canonical identity (falling back to lexical equality
+/// when a path cannot be canonicalized). This correctly classifies
 /// `src/bin/tool.rs` and `src/bin/tool/main.rs` as roots (the old
 /// `parent == src` heuristic did not). When no manifest exists anywhere up
-/// the tree, the legacy component heuristic (`src/lib.rs`/`src/main.rs`) is
-/// used. A present but broken nearest manifest is an error so callers fail
-/// closed.
+/// the lexical tree, the legacy component heuristic
+/// (`src/lib.rs`/`src/main.rs`) is used. A present but broken nearest
+/// manifest is an error so callers fail closed.
 pub fn explicit_file_is_crate_root(file: &Path) -> Result<bool, String> {
-    let absolute = fs::canonicalize(file).map_err(|err| {
-        format!(
-            "cannot resolve explicit Rust file {}: {err}",
-            file.display()
-        )
-    })?;
+    let lexical = absolutize_root(file)?;
 
-    let mut dir = absolute.parent().map(Path::to_path_buf);
+    let mut dir = lexical.parent().map(Path::to_path_buf);
     while let Some(current) = dir {
         let manifest = current.join("Cargo.toml");
         if manifest.is_file() {
             let targets = discover_crate_targets(&current)?;
-            let roots: BTreeSet<PathBuf> = targets
-                .into_iter()
-                .map(|target| fs::canonicalize(&target.path).unwrap_or(target.path))
-                .collect();
-            return Ok(roots.contains(&absolute));
+            let supplied_canonical = fs::canonicalize(&lexical).ok();
+            for target in targets {
+                let target_canonical = fs::canonicalize(&target.path).ok();
+                let same_root = match (supplied_canonical.as_deref(), target_canonical.as_deref()) {
+                    (Some(supplied), Some(resolved)) => supplied == resolved,
+                    // Canonicalization unavailable (e.g. a target path that
+                    // no longer exists): compare the lexical absolute paths.
+                    _ => {
+                        lexical == target.path
+                            || absolutize_root(&target.path)
+                                .is_ok_and(|resolved| resolved == lexical)
+                    }
+                };
+                if same_root {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         dir = current.parent().map(Path::to_path_buf);
     }
 
-    let is_legacy_root = absolute
+    let is_legacy_root = lexical
         .file_name()
         .is_some_and(|name| name == "lib.rs" || name == "main.rs")
-        && absolute
+        && lexical
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|dir_name| dir_name == "src");
@@ -1897,6 +2135,254 @@ mod tests {
             found,
             vec!["src/bin/tool.rs".to_string(), "src/main.rs".to_string(),],
             "symlinked dir target skipped; symlinked flat .rs kept: {found:?}"
+        );
+    }
+
+    // ---- Codex R7 P1 #1: Cargo 1.95 workspace.exclude/members precedence ----
+
+    #[test]
+    fn r7_workspace_pattern_glob_matcher_and_normalization() {
+        // Normalization trims whitespace, leading ./ and trailing /.
+        assert_eq!(normalize_workspace_pattern("./demo/"), "demo");
+        assert_eq!(normalize_workspace_pattern("./crates/keep/"), "crates/keep");
+        assert_eq!(normalize_workspace_pattern("  sub  "), "sub");
+
+        // Plain entries match exactly and cover descendant directories, but
+        // NOT a sibling with a component-wise prefix lookalike (`subx`).
+        assert!(workspace_pattern_covers("demo", "demo"));
+        assert!(workspace_pattern_covers("sub", "sub"));
+        assert!(workspace_pattern_covers("sub", "sub/demo"));
+        assert!(!workspace_pattern_covers("sub", "subx/demo"));
+        assert!(!workspace_pattern_covers("sub", "other/demo"));
+
+        // Single-component globs: `*` and `?` never cross `/`.
+        assert!(workspace_pattern_covers("crates/*", "crates/keep"));
+        assert!(!workspace_pattern_covers("crates/*", "crates/a/b"));
+        assert!(workspace_pattern_covers("demo*", "demo"));
+        assert!(workspace_pattern_covers("dem?", "demo"));
+        assert!(!workspace_pattern_covers("dem?", "demo-x"));
+
+        // Character classes (positive and negated, with ranges). The class
+        // occupies exactly one character of `keep` (`k` + class + `ep`).
+        assert!(workspace_pattern_covers("crates/k[e]ep", "crates/keep"));
+        assert!(workspace_pattern_covers("crates/k[!x]ep", "crates/keep"));
+        assert!(!workspace_pattern_covers("crates/k[!e]ep", "crates/keep"));
+        assert!(workspace_pattern_covers("crates/[a-z]eep", "crates/keep"));
+        assert!(!workspace_pattern_covers("crates/k[0-9]ep", "crates/keep"));
+
+        // `**` crosses path separators; a leading `**/` matches deep paths.
+        assert!(workspace_pattern_covers("crates/**", "crates/a/b"));
+        assert!(workspace_pattern_covers("**/demo", "inner/demo"));
+
+        // Normalized glob spellings with `./` and trailing `/` still match.
+        assert!(workspace_pattern_covers("./crates/*/", "crates/keep"));
+    }
+
+    /// Build one R7 nested workspace-exclude matrix tree. Every member uses
+    /// the edition-inheriting path-less package-named bin with the M+F+T
+    /// layout (`src/main.rs`, `src/bin/demo.rs`, `src/demo.rs`): a modern
+    /// inherited edition yields the M/F ambiguity error, while the 2015
+    /// legacy chain resolves `src/demo.rs` exactly. Returns the member dir.
+    fn r7_write_nested_case(
+        tmp: &TempDir,
+        outer_toml: &[u8],
+        inner_rel: &str,
+        inner_toml: Option<&[u8]>,
+        member_rel: &str,
+    ) -> PathBuf {
+        let root = tmp.path();
+        write(root, "Cargo.toml", outer_toml);
+        if let Some(inner) = inner_toml {
+            write(root, &format!("{inner_rel}/Cargo.toml"), inner);
+        }
+        let member = root.join(member_rel);
+        write(
+            &member,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+              autobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&member, "src/main.rs", b"fn main() {}\n");
+        write(&member, "src/bin/demo.rs", b"fn main() {}\n");
+        write(&member, "src/demo.rs", b"fn main() {}\n");
+        member
+    }
+
+    const R7_OUTER_2024_DEMO: &[u8] =
+        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+    const R7_OUTER_2015_DEMO: &[u8] =
+        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2015\"\n";
+    const R7_OUTER_2024_SUB: &[u8] =
+        b"[workspace]\nmembers = [\"inner/sub/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+    const R7_OUTER_2024_CRATES: &[u8] =
+        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+
+    #[test]
+    fn r7_workspace_exclude_members_precedence_matrix() {
+        // (a) Outer ws includes `inner/demo` @2024; the inner ws excludes
+        // plain `demo` and omits edition. The excluding inner ws is skipped
+        // and the outer 2024 edition drives the modern M/F ambiguity.
+        let a = TempDir::new("r7-a-exclude-plain");
+        let a_member = r7_write_nested_case(
+            &a,
+            R7_OUTER_2024_DEMO,
+            "inner",
+            Some(b"[workspace]\nexclude = [\"demo\"]\n"),
+            "inner/demo",
+        );
+        let err = discover_crate_targets(&a_member)
+            .expect_err("(a) must inherit outer 2024 and hit the modern ambiguity");
+        assert!(
+            err.contains("`src/main.rs` and `src/bin/demo.rs`"),
+            "(a) expected outer-2024 M/F ambiguity, got: {err}"
+        );
+        assert!(
+            !err.contains("has no [workspace.package].edition"),
+            "(a) must skip the edition-less excluding inner ws: {err}"
+        );
+
+        // (b) Inner ws lists `members = [\"demo\"]` AND
+        // `exclude = [\"demo\"]` with no edition. `members` wins, so the
+        // inner ws is selected and its missing edition is a hard error
+        // (R6 P1 #4 intact); the outer 2015 must NOT be consulted.
+        let b = TempDir::new("r7-b-members-beats-exclude");
+        let b_member = r7_write_nested_case(
+            &b,
+            R7_OUTER_2015_DEMO,
+            "inner",
+            Some(b"[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n"),
+            "inner/demo",
+        );
+        let err = discover_crate_targets(&b_member)
+            .expect_err("(b) members precedence selects the edition-less inner ws");
+        assert!(err.contains("nearest workspace manifest"), "(b) {err}");
+        assert!(
+            err.contains("inner/Cargo.toml"),
+            "(b) names inner manifest: {err}"
+        );
+        assert!(err.contains("[workspace.package].edition"), "(b) {err}");
+
+        // (c) Inner ws `exclude = [\"sub\"]` excludes the descendant package
+        // at `inner/sub/demo` via directory-prefix; skip to outer @2024.
+        let c = TempDir::new("r7-c-exclude-dir-prefix");
+        let c_member = r7_write_nested_case(
+            &c,
+            R7_OUTER_2024_SUB,
+            "inner",
+            Some(b"[workspace]\nexclude = [\"sub\"]\n"),
+            "inner/sub/demo",
+        );
+        let err = discover_crate_targets(&c_member)
+            .expect_err("(c) descendant of an excluded dir must skip inner");
+        assert!(
+            err.contains("`src/main.rs` and `src/bin/demo.rs`"),
+            "(c) expected outer-2024 M/F ambiguity, got: {err}"
+        );
+
+        // (d1) Glob `exclude = [\"crates/*\"]` with no matching members
+        // entry covers `crates/demo`; the inner ws is skipped -> outer 2024.
+        let d1 = TempDir::new("r7-d1-glob-exclude-skips");
+        let d1_member = r7_write_nested_case(
+            &d1,
+            R7_OUTER_2024_CRATES,
+            "inner",
+            Some(b"[workspace]\nexclude = [\"crates/*\"]\n"),
+            "inner/crates/demo",
+        );
+        let err = discover_crate_targets(&d1_member)
+            .expect_err("(d1) glob exclude must skip the inner ws");
+        assert!(
+            err.contains("`src/main.rs` and `src/bin/demo.rs`"),
+            "(d1) expected outer-2024 M/F ambiguity, got: {err}"
+        );
+
+        // (d2) `members = [\"crates/demo\"]` overrides
+        // `exclude = [\"crates/*\"]`; the inner ws declares edition 2015, so
+        // the legacy chain resolves the top-level `src/demo.rs` exactly
+        // (proving the INNER workspace and its edition were selected).
+        let d2 = TempDir::new("r7-d2-members-overrides-glob");
+        let d2_member = r7_write_nested_case(
+            &d2,
+            R7_OUTER_2024_CRATES,
+            "inner",
+            Some(
+                b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n\n\
+                  [workspace.package]\nedition = \"2015\"\n",
+            ),
+            "inner/crates/demo",
+        );
+        assert_eq!(
+            paths(&d2_member),
+            vec!["src/demo.rs".to_string()],
+            "(d2) explicit members must beat the glob exclude and select inner 2015"
+        );
+
+        // (d3) Same members-over-glob precedence but the inner ws has no
+        // edition: selecting inner is a hard missing-edition error rather
+        // than falling through to the outer 2024.
+        let d3 = TempDir::new("r7-d3-members-overrides-glob-no-ed");
+        let d3_member = r7_write_nested_case(
+            &d3,
+            R7_OUTER_2024_CRATES,
+            "inner",
+            Some(b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n"),
+            "inner/crates/demo",
+        );
+        let err = discover_crate_targets(&d3_member)
+            .expect_err("(d3) members precedence selects edition-less inner");
+        assert!(
+            err.contains("inner/Cargo.toml") && err.contains("[workspace.package].edition"),
+            "(d3) must fail against the inner manifest only: {err}"
+        );
+    }
+
+    // ---- Codex R7 P1 #2: explicit-file walk starts from the lexical path ----
+
+    #[cfg(unix)]
+    #[test]
+    fn r7_explicit_symlink_outside_package_uses_lexical_manifest_walk() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("r7-symlink-outside");
+        let root = tmp.path();
+        let crate_dir = root.join("demo");
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        );
+        // The real binary implementation lives OUTSIDE the package tree.
+        write(
+            root,
+            "shared/tool_impl.rs",
+            b"#![forbid(unsafe_code)]\n\nfn main() {}\n",
+        );
+        fs::create_dir_all(crate_dir.join("src/bin")).expect("create src/bin");
+        let link = crate_dir.join("src/bin/tool.rs");
+        // From `demo/src/bin/`, three `..` reach the temp root, then shared/.
+        symlink("../../../shared/tool_impl.rs", &link).expect("create outside-target symlink");
+        assert!(
+            link.symlink_metadata()
+                .expect("lstat link")
+                .file_type()
+                .is_symlink(),
+            "fixture must be a symlink"
+        );
+
+        // The supplied symlink path is inside demo/: the lexical walk finds
+        // demo/Cargo.toml and canonical identity matches the resolved flat bin.
+        assert!(
+            explicit_file_is_crate_root(&link).expect("lexical walk + canonical match"),
+            "symlinked src/bin/tool.rs pointing outside the package must be a crate root"
+        );
+
+        // The out-of-tree target file named directly has no Cargo.toml above
+        // it (root/shared is not a package) and is not a conventional root
+        // name, so it is not classified as a root on its own.
+        let outside_target = root.join("shared/tool_impl.rs");
+        assert!(
+            !explicit_file_is_crate_root(&outside_target).expect("outside target classification"),
+            "the out-of-tree symlink target alone is not a crate root"
         );
     }
 }
