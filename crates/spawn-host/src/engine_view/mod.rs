@@ -99,6 +99,7 @@ mod paths;
 mod policy;
 mod program;
 mod refuse;
+mod sandbox_wire;
 mod secrets;
 mod targets;
 mod validate;

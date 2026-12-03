@@ -1454,6 +1454,7 @@
         "crates/spawn-host/src/engine_view/policy.rs",
         "crates/spawn-host/src/engine_view/program.rs",
         "crates/spawn-host/src/engine_view/refuse.rs",
+        "crates/spawn-host/src/engine_view/sandbox_wire.rs",
         "crates/spawn-host/src/engine_view/secrets.rs",
         "crates/spawn-host/src/engine_view/targets.rs",
         "crates/spawn-host/src/engine_view/tests/claude.rs",
