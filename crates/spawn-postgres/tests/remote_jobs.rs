@@ -9026,3 +9026,405 @@ fn matching_label_worker_missing_registry_gets_stripped_need_sync_then_leases() 
     );
     assert_eq!(answer2["need_sync"], json!({}), "{answer2}");
 }
+
+// `remote_agent_revisions_waiting` (Part 2 auto re-dispatch selection).
+
+/// Build one fully eligible waiting-revision row through the real delivery
+/// and review path: an open mission, an ephemeral task delivered to an
+/// unattended agent job linked as the task's latest remote job, a reported
+/// return, the job completed, and a supervisor send-back (revision 1).
+/// `reviewed = false` stops before the send-back (task stays `reported`);
+/// `completed = false` leaves the job queued. Returns `(mission, task, job)`.
+fn revision_candidate(
+    store: &PostgresStore,
+    schema: &str,
+    job: &str,
+    reviewed: bool,
+    completed: bool,
+) -> (i64, i64, String) {
+    let mission = store
+        .mission_add(&format!("revision matrix {job}"), &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            &format!("revision matrix brief {job}"),
+            "default",
+        )
+        .expect("a task");
+    let mut agent = agent_job(job, None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    store
+        .task_delivered_remote(task, &worker_fence(&worker_of(store, task)), &agent)
+        .expect("delivered");
+    store
+        .task_reported_remote(task, job, "done", &"c".repeat(40))
+        .expect("reported");
+    if completed {
+        completed_at(schema, job, 1);
+    }
+    if reviewed {
+        store
+            .task_review(task, false, "another pass is needed", None)
+            .expect("sent back");
+    }
+    (mission, task, job.to_string())
+}
+
+/// One predicate of `remote_agent_revisions_waiting` a candidate must fail.
+#[derive(Clone, Copy)]
+enum RevisionBlocker {
+    /// A coord contract exists for the task.
+    Contract,
+    /// The mission is owner-paused.
+    Paused,
+    /// The mission is halt-held.
+    Halted,
+    /// The mission reached a terminal state.
+    MissionDone,
+    /// A sibling task of the same session is `delivered`.
+    SiblingDelivered,
+    /// A return publication lock is still open.
+    ReturnLock,
+    /// The latest job is an attended (interactive) session.
+    Attended,
+    /// The latest job never completed.
+    JobNotCompleted,
+    /// The task itself never reached `revise` (setup omits the review).
+    TaskNotRevise,
+}
+
+/// Apply one disqualifying condition to a candidate through the owner
+/// connection, exercising exactly the SQL predicate under test.
+fn block_revision_candidate(
+    client: &mut Client,
+    blocker: RevisionBlocker,
+    mission: i64,
+    task: i64,
+    job: &str,
+) {
+    match blocker {
+        RevisionBlocker::Contract => {
+            client
+                .execute(
+                    "insert into coord_contracts
+                         (task, revision, mission, source, digest, contract, event, at_ms)
+                     values ($1, 1, $2, 'source',
+                             'sha256:' || repeat('0', 64), $3::jsonb, 0, spawn_now_ms())",
+                    &[&task, &mission, &json!({"blocked": "contract"})],
+                )
+                .expect("a coord contract row");
+        }
+        RevisionBlocker::Paused => {
+            client
+                .execute(
+                    "update mission_missions set pause_event = spawn_now_ms() where id = $1",
+                    &[&mission],
+                )
+                .expect("pause the mission");
+        }
+        RevisionBlocker::Halted => {
+            client
+                .execute(
+                    "update mission_missions set halted = 'halted by the matrix' where id = $1",
+                    &[&mission],
+                )
+                .expect("halt the mission");
+        }
+        RevisionBlocker::MissionDone => {
+            client
+                .execute(
+                    "update mission_missions set state = 'done' where id = $1",
+                    &[&mission],
+                )
+                .expect("close the mission");
+        }
+        RevisionBlocker::SiblingDelivered => {
+            let session: String = client
+                .query_one(
+                    "select session_id from mission_tasks where id = $1",
+                    &[&task],
+                )
+                .expect("the candidate session")
+                .get(0);
+            client
+                .execute(
+                    "insert into mission_tasks
+                         (mission_id, kind, agent_id, session_id, brief, state,
+                          created_by, created_at_ms, updated_at_ms)
+                     values ($1, 'ephemeral', $2, $3, 'a delivered sibling of the session',
+                             'delivered', 'human', spawn_now_ms(), spawn_now_ms())",
+                    &[&mission, &format!("agent_sibling_{task}"), &session],
+                )
+                .expect("a delivered sibling");
+        }
+        RevisionBlocker::ReturnLock => {
+            client
+                .execute(
+                    "insert into spawn_remote_return_locks
+                         (task_id, job_id, lease_epoch, head, reserved_at_ms,
+                          writer_id, fence_token, deadline_ms, state)
+                     values ($1, $2, 1, $3, spawn_now_ms(), 'collector-matrix',
+                             'fence-matrix', spawn_now_ms() + 60000, 'publishing')",
+                    &[&task, &job, &"d".repeat(40)],
+                )
+                .expect("an open return lock");
+        }
+        RevisionBlocker::Attended => {
+            client
+                .execute(
+                    "update spawn_remote_jobs set attended_on = 'node-matrix' where job_id = $1",
+                    &[&job],
+                )
+                .expect("mark the job attended");
+        }
+        RevisionBlocker::JobNotCompleted => {
+            client
+                .execute(
+                    "update spawn_remote_jobs set state = 'queued' where job_id = $1",
+                    &[&job],
+                )
+                .expect("reopen the job state");
+        }
+        RevisionBlocker::TaskNotRevise => {
+            // The setup built the candidate without the send-back review.
+        }
+    }
+}
+
+/// The waiting query returns the one fully eligible baseline and rejects
+/// every candidate carrying a single blocking condition.
+#[test]
+fn remote_agent_revisions_waiting_matrix() {
+    let (store, schema) = store("rj_revisions_waiting_matrix");
+    let mut client = admin(&schema);
+
+    let (good_mission, good_task, good_job) =
+        revision_candidate(&store, &schema, "agent-rev-wait-good01", true, true);
+    let baseline = store
+        .remote_agent_revisions_waiting()
+        .expect("the baseline waiting rows");
+    assert_eq!(
+        baseline.len(),
+        1,
+        "the baseline alone is eligible: {baseline:?}"
+    );
+    assert_eq!(baseline[0].task_id, good_task);
+    assert_eq!(baseline[0].mission_id, good_mission);
+    assert_eq!(baseline[0].revisions, 1);
+    assert!(baseline[0].updated_at_ms > 0);
+    assert_eq!(baseline[0].engine.as_deref(), Some("claude"));
+    assert_eq!(baseline[0].model, None);
+    assert_eq!(baseline[0].timeout_s, Some(14_400));
+    assert_eq!(good_job, "agent-rev-wait-good01");
+
+    let cases: [(&str, RevisionBlocker, bool, bool); 9] = [
+        (
+            "agent-rev-block-contract",
+            RevisionBlocker::Contract,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-paused",
+            RevisionBlocker::Paused,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-halted",
+            RevisionBlocker::Halted,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-done",
+            RevisionBlocker::MissionDone,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-sibling",
+            RevisionBlocker::SiblingDelivered,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-lock",
+            RevisionBlocker::ReturnLock,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-attended",
+            RevisionBlocker::Attended,
+            true,
+            true,
+        ),
+        (
+            "agent-rev-block-queued",
+            RevisionBlocker::JobNotCompleted,
+            true,
+            false,
+        ),
+        (
+            "agent-rev-block-norevise",
+            RevisionBlocker::TaskNotRevise,
+            false,
+            true,
+        ),
+    ];
+    for (job, blocker, reviewed, completed) in cases {
+        let (mission, task, job_id) = revision_candidate(&store, &schema, job, reviewed, completed);
+        block_revision_candidate(&mut client, blocker, mission, task, &job_id);
+    }
+
+    let waiting = store
+        .remote_agent_revisions_waiting()
+        .expect("the waiting rows after the matrix");
+    let ids: Vec<i64> = waiting.iter().map(|row| row.task_id).collect();
+    assert_eq!(
+        ids,
+        vec![good_task],
+        "every single-predicate blocker excludes its candidate: {waiting:?}"
+    );
+}
+
+/// The row maps the prior job's engine/model/timeout (including absent
+/// model and a null timeout) and comes back oldest `updated_at_ms` first,
+/// then by task id.
+#[test]
+fn remote_agent_revisions_waiting_maps_shape_and_orders_oldest_first() {
+    let (store, schema) = store("rj_revisions_shape_order");
+    let mut client = admin(&schema);
+
+    let (old_mission, old_task, old_job) =
+        revision_candidate(&store, &schema, "agent-rev-shape-old01", true, true);
+    client
+        .execute(
+            "update spawn_remote_jobs
+                set spec = jsonb_set(
+                       jsonb_set(
+                           jsonb_set(spec, '{inputs,engine}', to_jsonb('codex'::text)),
+                           '{inputs,model}', to_jsonb('codex-gpt-5'::text)),
+                       '{timeout_s}', to_jsonb(3600::bigint))
+              where job_id = $1",
+            &[&old_job],
+        )
+        .expect("shape the older job's spec");
+    client
+        .execute(
+            "update mission_tasks set revisions = 3, updated_at_ms = 1_700_000_000_000
+              where id = $1",
+            &[&old_task],
+        )
+        .expect("age the older task");
+
+    let (_, new_task, _new_job) =
+        revision_candidate(&store, &schema, "agent-rev-shape-new01", true, true);
+    client
+        .execute(
+            "update mission_tasks set updated_at_ms = 1_700_000_001_000 where id = $1",
+            &[&new_task],
+        )
+        .expect("age the newer task");
+    // A third row carries no timeout at all: the mapping must yield None.
+    let (null_mission, null_task, null_job) =
+        revision_candidate(&store, &schema, "agent-rev-shape-null01", true, true);
+    client
+        .execute(
+            "update spawn_remote_jobs set spec = spec - 'timeout_s' where job_id = $1",
+            &[&null_job],
+        )
+        .expect("drop the timeout from the spec");
+    client
+        .execute(
+            "update mission_tasks set updated_at_ms = 1_700_000_002_000 where id = $1",
+            &[&null_task],
+        )
+        .expect("age the null-timeout task");
+
+    let rows = store
+        .remote_agent_revisions_waiting()
+        .expect("the shaped waiting rows");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0].task_id, old_task);
+    assert_eq!(rows[0].mission_id, old_mission);
+    assert_eq!(rows[0].revisions, 3);
+    assert_eq!(rows[0].updated_at_ms, 1_700_000_000_000);
+    assert_eq!(rows[0].engine.as_deref(), Some("codex"));
+    assert_eq!(rows[0].model.as_deref(), Some("codex-gpt-5"));
+    assert_eq!(rows[0].timeout_s, Some(3_600));
+    assert_eq!(rows[1].task_id, new_task);
+    assert_eq!(rows[1].engine.as_deref(), Some("claude"));
+    assert_eq!(rows[1].model, None);
+    assert_eq!(rows[1].timeout_s, Some(14_400));
+    assert_eq!(rows[2].task_id, null_task);
+    assert_eq!(rows[2].mission_id, null_mission);
+    assert_eq!(rows[2].timeout_s, None, "a missing timeout maps to None");
+    assert_eq!(rows[2].engine.as_deref(), Some("claude"));
+}
+
+/// R2 P1-3 CLI-half recheck predicate: `mission_remote_dispatch_open`
+/// tracks exactly the live-mission condition the Auto dispatch tests
+/// immediately before its fenced delivery — state `open`/`active` with
+/// `pause_event` and `halted` null — over existing tables only.
+#[test]
+fn mission_remote_dispatch_open_tracks_live_mission_state() {
+    let (store, schema) = store("rj_mission_dispatch_open");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Dispatch open", &json!([]), "human")
+        .expect("a mission");
+    assert!(
+        store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a fresh open mission with no pause or halt is dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set pause_event = spawn_now_ms() where id = $1",
+            &[&mission],
+        )
+        .expect("pause the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a paused mission is not dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set pause_event = null, halted = 'halted by test' where id = $1",
+            &[&mission],
+        )
+        .expect("halt the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a halted mission is not dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set halted = null, state = 'done' where id = $1",
+            &[&mission],
+        )
+        .expect("close the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a terminal mission is not dispatch-open"
+    );
+    assert!(
+        !store
+            .mission_remote_dispatch_open(9_999_999)
+            .expect("the predicate reads"),
+        "a missing mission is not dispatch-open"
+    );
+}

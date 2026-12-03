@@ -368,6 +368,30 @@ pub struct RemoteAgentCompleted {
     pub node: String,
 }
 
+/// A remote `revise` task the integrator may automatically re-dispatch
+/// ([`PostgresStore::remote_agent_revisions_waiting`]): the task and its
+/// revision round, ordered oldest first, with the engine/model/timeout of
+/// the completed unattended job its latest delivery named so the
+/// re-dispatch preserves them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAgentRevision {
+    /// The task waiting for another remote delivery.
+    pub task_id: i64,
+    /// Its mission.
+    pub mission_id: i64,
+    /// How many times it was sent back (the revision round).
+    pub revisions: i32,
+    /// The task's last update time (milliseconds since the epoch), the
+    /// ordering key.
+    pub updated_at_ms: i64,
+    /// The prior job's engine (`spec.inputs.engine`), when recorded.
+    pub engine: Option<String>,
+    /// The prior job's model (`spec.inputs.model`), when recorded.
+    pub model: Option<String>,
+    /// The prior job's timeout in seconds (`spec.timeout_s`), when recorded.
+    pub timeout_s: Option<u64>,
+}
+
 /// Stored node enrollment/lifecycle state in `spawn_node_state.status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2205,6 +2229,83 @@ impl PostgresStore {
             .iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect())
+    }
+
+    /// Every unattended remote `revise` task the integrator may
+    /// automatically re-dispatch, oldest `updated_at_ms` first (then id).
+    ///
+    /// The predicates are the work order's exact set, over existing tables
+    /// only (no schema change): the task is `revise` in an open, active,
+    /// non-paused, non-halted mission; it has no `coord_contracts` row (a
+    /// contracted task is delivered to a host session, never re-dispatched
+    /// remotely); its latest delivery's job (`spawn_task_remote_job`) is an
+    /// `agent` job that `completed` and was unattended (`attended_on is
+    /// null`); no return publication lock is open for it (a collection is
+    /// still publishing its last return); and no sibling task of the same
+    /// session is currently `delivered` (one remote session per task
+    /// chain). The engine/model/timeout come from that completed job's spec
+    /// so the re-dispatch preserves the prior run's shape.
+    pub fn remote_agent_revisions_waiting(&self) -> Result<Vec<RemoteAgentRevision>, StoreError> {
+        Ok(self
+            .query(
+                "select k.id, k.mission_id, k.revisions, k.updated_at_ms,
+                        j.spec->'inputs'->>'engine',
+                        j.spec->'inputs'->>'model',
+                        (j.spec->>'timeout_s')::bigint
+                   from mission_tasks k
+                   join mission_missions m on m.id = k.mission_id
+                   join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id)
+                  where k.state = 'revise'
+                    and m.state in ('open', 'active')
+                    and m.pause_event is null
+                    and m.halted is null
+                    and not exists (select 1 from coord_contracts c where c.task = k.id)
+                    and j.kind = 'agent'
+                    and j.state = 'completed'
+                    and j.attended_on is null
+                    and not exists (select 1 from spawn_remote_return_locks l
+                                     where l.task_id = k.id)
+                    and not exists (select 1 from mission_tasks sib
+                                     where sib.session_id = k.session_id
+                                       and sib.id <> k.id
+                                       and sib.state = 'delivered')
+                  order by k.updated_at_ms asc, k.id asc",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                let timeout_s: Option<i64> = row.get(6);
+                RemoteAgentRevision {
+                    task_id: row.get(0),
+                    mission_id: row.get(1),
+                    revisions: row.get::<_, i32>(2),
+                    updated_at_ms: row.get(3),
+                    engine: row.get(4),
+                    model: row.get(5),
+                    timeout_s: timeout_s.and_then(|value| u64::try_from(value).ok()),
+                }
+            })
+            .collect())
+    }
+
+    /// Whether mission `mission_id` is still live for a remote dispatch at
+    /// the exact pre-delivery point: its state is `open` or `active` and
+    /// neither a pause event nor a halt is recorded. This is the CLI-half
+    /// recheck for automatic re-dispatch (the waiting query filters the
+    /// same predicates at pass-read time; this closes the preparation
+    /// window between that read and the fenced delivery). Pure read over
+    /// existing tables; the atomic lock-check half is tracked separately.
+    pub fn mission_remote_dispatch_open(&self, mission_id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select exists(select 1 from mission_missions m
+                                where m.id = $1
+                                  and m.state in ('open', 'active')
+                                  and m.pause_event is null
+                                  and m.halted is null)",
+                &[&mission_id],
+            )?
+            .get(0))
     }
 
     /// What a remote delivery of `task` and the collection of its agent's
