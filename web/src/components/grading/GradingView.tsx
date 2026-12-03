@@ -1,7 +1,8 @@
 import { Check, ChevronDown, ChevronRight, Clock, Layers, Lock, OctagonAlert, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { apiHeaders, usePoll } from "../../api";
+import { apiHeaders } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import {
   EPISODE_OUTCOMES,
   availableMissionIds,
@@ -85,7 +86,7 @@ export async function warmGrading(): Promise<void> {
  */
 export function GradingView() {
   const { locale } = useLocale();
-  const grading = usePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, { initial: peekGrading });
+  const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, { initial: peekGrading });
   const episodes = useOptionalEpisodesState();
   const data = grading.data;
   const routableCount = data?.presets.filter((preset) => preset.routing_grade !== null).length ?? 0;

@@ -1,7 +1,8 @@
 import { ChevronRight, Gauge, Info, OctagonAlert, Target } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { peekApi, readApi, usePoll } from "../../api";
+import { peekApi, readApi } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import type { FleetHealth } from "../../fleet";
 import { decisionsFromApi, decisionsFromHealth } from "../../fleetDecisions";
 import { relativeTime } from "../../format";
@@ -96,7 +97,7 @@ export function ScorecardView({
   const [mission, setMission] = useState<number | null>(null);
   const query = { mission, since };
   const scorecardKey = `scorecard${scorecardQuery(query)}`;
-  const scorecard = usePoll<Loaded>(
+  const scorecard = useStorePoll<Loaded>(
     scorecardKey,
     async (signal) => {
       const loaded = { card: await fetchScorecard(query, signal), at_ms: Date.now() };
@@ -120,7 +121,7 @@ export function ScorecardView({
   const data = loaded?.card ?? null;
   // "How the fleet decides" over the page's window, from the experience
   // views; home's health (the last hour and 24 h) until it answers.
-  const fleetWindow = usePoll(
+  const fleetWindow = useStorePoll(
     `scorecard-fleet?window=${since}`,
     (signal) => readApi(`/api/scorecard/fleet?window=${since}`, signal, decisionsFromApi),
     POLL_MS,

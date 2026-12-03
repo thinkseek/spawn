@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "./RouteErrorBoundary";
 
-import { sessionReader, usePoll } from "../api";
+import { sessionReader } from "../api";
+import { useStorePoll } from "../storePoll";
 import { fetchCommands } from "../fleet";
 import type { CommandRecord } from "../fleet";
 import type { KnownCommand } from "../trace";
@@ -76,7 +77,7 @@ export function Timeline({
   const earlier = hasEarlier(held);
 
   // What each command was, for the trace's command rows (UI note §4.3).
-  const commandPoll = usePoll<CommandRecord[]>(
+  const commandPoll = useStorePoll<CommandRecord[]>(
     `trace-commands:${sessionId}`,
     (signal) => fetchCommands(sessionId, signal, COMMANDS_READ),
     15_000,

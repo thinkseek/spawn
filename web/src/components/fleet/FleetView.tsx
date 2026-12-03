@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useMemo } from "react";
 
-import type { PollResult } from "../../api";
+import type { PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
 import { agentNames, nameTask } from "../../home";

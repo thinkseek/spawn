@@ -1,20 +1,40 @@
-// Ratchet for Wave 6 Slice 1 / issue #484 deliverable A: the framework layer
-// under `web/src/framework/` is a self-contained, acyclic kernel. After the
-// `ResourceStore` decoupling it must:
+// Ratchet for Wave 6 Slice 1 / issue #484 (framework decouple) and Wave 6
+// Slice 2 (delete-first polling unification): the framework layer under
+// `web/src/framework/` is a self-contained, acyclic kernel, and the
+// app-shell poll modules form a pinned acyclic induced graph with the
+// unified `storePoll` hook at its centre.
 //
-//   1. contain ZERO upward (`../`) import/export/dynamic-import specifiers
-//      in any top-level `framework/*.ts` / `framework/*.tsx` — the prose in
-//      comments that names `../validated.ts` / `../stream.ts` is not code
-//      and must not count (the TypeScript AST below is comment-aware);
-//   2. resolve every relative specifier to a real file inside framework/;
-//   3. have an acyclic internal import graph (the kernel never loops);
-//   4. keep `store.ts` itself import-free — every collaborator (reader,
-//      fresh-signal marker, topic resolver, clocks, knobs) is injected;
-//   5. keep the app-shell resource/triage modules named by the decouple
-//      brief (`appStore`, `homeResource`, `taskGateResource`,
-//      `causalTrace`, `triage`, `api`) free of cycles among themselves;
-//   6. let `framework/index.ts` export `useKeyScrollAnchor` directly and
-//      never re-export the app-shell `../keys.ts` / `../theme.ts` modules.
+// The AST extraction is comment-aware (comments are never nodes) and sees
+// every way a module specifier can appear in TypeScript source:
+//
+//   1. static `import ... from "..."` / `export ... from "..."`;
+//   2. plain-string dynamic `import("...")`;
+//   3. template-literal dynamic `import(\`...\`)` — both a plain template
+//      (no substitutions, resolved as a static specifier) and an
+//      interpolated template (the static head is recorded; an upward
+//      `../` head is still a boundary violation);
+//   4. `ts.isImportTypeNode` type-position imports (`import("./x").T`).
+//
+// The ratchet then pins:
+//
+//   A. every relative specifier in the RECURSIVE framework tree stays
+//      inside `framework/` with no upward `../` path and resolves to a
+//      real file;
+//   B. the recursive framework internal graph is acyclic;
+//   C. `framework/store.ts` itself is import-free — every collaborator
+//      (reader, fresh-signal marker, topic resolver, clocks, knobs) is
+//      injected;
+//   D. the AST extractor actually sees template/import-type specifiers
+//      (teeth for the new branches);
+//   E. the seven app-shell poll modules — `appStore`, `storePoll`,
+//      `homeResource`, `taskGateResource`, `causalTrace`, `triage`,
+//      `api` — form the exact pinned induced edge map and no cycle;
+//   F. `api.ts` remains the low-level reader leaf: it must not import
+//      `./framework/*`, `./appStore`, or `./storePoll`, and the deleted
+//      legacy `usePoll` identifier must never return as an export,
+//      declaration, import binding or call;
+//   G. `framework/index.ts` exports `useKeyScrollAnchor` directly and
+//      never re-exports the app-shell `../keys.ts` / `../theme.ts`.
 //
 // The test parses sources with the TypeScript compiler API already used by
 // the DOM-test loader preludes; it does not import any application module.
@@ -32,16 +52,25 @@ const WEB_ROOT = resolve(TEST_DIR, "..");
 const SRC_DIR = join(WEB_ROOT, "src");
 const FRAMEWORK_DIR = join(SRC_DIR, "framework");
 
+type ModuleRefKind =
+  | "import"
+  | "export"
+  | "dynamic"
+  | "dynamic-template"
+  | "import-type";
+
 interface ModuleRef {
   specifier: string;
-  kind: "import" | "export" | "dynamic";
+  kind: ModuleRefKind;
   line: number;
+  /** Set for interpolated template dynamic imports; `specifier` is the
+   *  static template head before the first `${...}`. */
+  interpolated?: boolean;
 }
 
-/** Extract every module specifier from a source file via the TS AST.
+/** Extract every module specifier from source via the TS AST.
  * Comments are never nodes, so header prose mentioning `../...` is ignored. */
-function extractModuleRefs(filePath: string): ModuleRef[] {
-  const source = readFileSync(filePath, "utf8");
+function collectModuleRefs(source: string, filePath: string): ModuleRef[] {
   const scriptKind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sourceFile = ts.createSourceFile(filePath, source, ts.ScriptTarget.ES2022, true, scriptKind);
   const refs: ModuleRef[] = [];
@@ -56,15 +85,45 @@ function extractModuleRefs(filePath: string): ModuleRef[] {
     } else if (
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments[0] &&
-      ts.isStringLiteral(node.arguments[0])
+      node.arguments[0]
     ) {
-      refs.push({ specifier: node.arguments[0].text, kind: "dynamic", line: lineOf(node) });
+      const arg = node.arguments[0];
+      if (ts.isStringLiteral(arg)) {
+        refs.push({ specifier: arg.text, kind: "dynamic", line: lineOf(node) });
+      } else if (ts.isNoSubstitutionTemplateLiteral(arg)) {
+        // `import("./plain.ts")` written as a backtick template with no `${}`.
+        refs.push({ specifier: arg.text, kind: "dynamic", line: lineOf(node) });
+      } else if (ts.isTemplateExpression(arg)) {
+        // Interpolated: only the static head is knowable; record it so the
+        // boundary ratchet still inspects the call.
+        refs.push({
+          specifier: arg.head.text,
+          kind: "dynamic-template",
+          line: lineOf(node),
+          interpolated: true,
+        });
+      }
+    } else if (ts.isImportTypeNode(node)) {
+      // Type-position `import("./x.ts").Thing` (TS 5.x wraps the string in a
+      // LiteralTypeNode; tolerate a bare StringLiteral too).
+      const argument = node.argument as ts.StringLiteral | ts.LiteralTypeNode;
+      const specifier = ts.isStringLiteral(argument)
+        ? argument.text
+        : ts.isLiteralTypeNode(argument) && ts.isStringLiteral(argument.literal)
+          ? argument.literal.text
+          : null;
+      if (specifier !== null) {
+        refs.push({ specifier, kind: "import-type", line: lineOf(node) });
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
   return refs;
+}
+
+function extractModuleRefs(filePath: string): ModuleRef[] {
+  return collectModuleRefs(readFileSync(filePath, "utf8"), filePath);
 }
 
 /** Resolve a relative specifier the way the bundler/Node loader does
@@ -89,12 +148,21 @@ function resolveRelative(fromFile: string, specifier: string): string | null {
   return null;
 }
 
+/** Recursively list every `.ts`/`.tsx` file under the framework tree. */
 function listFrameworkFiles(): string[] {
-  return readdirSync(FRAMEWORK_DIR)
-    .filter((name) => /\.(ts|tsx)$/.test(name))
-    .map((name) => join(FRAMEWORK_DIR, name))
-    .filter((file) => statSync(file).isFile())
-    .sort();
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+  };
+  walk(FRAMEWORK_DIR);
+  return files.sort();
 }
 
 /** DFS cycle search over an induced node set. Returns the cycle as an
@@ -135,12 +203,23 @@ function findCycle(nodes: readonly string[], edges: Map<string, string[]>): stri
 
 const FRAMEWORK_FILES = listFrameworkFiles();
 
-test("framework layer: every relative specifier stays inside framework/ with no upward ../ import", () => {
+test("framework layer: every relative specifier (recursive tree, all import forms) stays inside framework/ with no upward ../ import", () => {
+  assert.ok(FRAMEWORK_FILES.length >= 7, `framework tree has the kernel modules (found ${FRAMEWORK_FILES.length})`);
   const violations: string[] = [];
   for (const file of FRAMEWORK_FILES) {
     const relativeFile = file.slice(WEB_ROOT.length + 1);
     for (const ref of extractModuleRefs(file)) {
       if (!ref.specifier.startsWith(".")) continue; // bare packages (react, …) are allowed
+      if (ref.interpolated) {
+        // Only the template head is static; an upward prefix is an escape
+        // no matter what the interpolation span evaluates to.
+        if (ref.specifier.includes("../")) {
+          violations.push(
+            `${relativeFile}:${ref.line} ${ref.kind} head "${ref.specifier}" uses an upward ../ path`,
+          );
+        }
+        continue;
+      }
       if (ref.specifier.includes("../")) {
         violations.push(`${relativeFile}:${ref.line} ${ref.kind} "${ref.specifier}" uses an upward ../ path`);
         continue;
@@ -160,12 +239,12 @@ test("framework layer: every relative specifier stays inside framework/ with no 
   assert.deepEqual(violations, [], "framework sources must be self-contained (comments are ignored by the AST)");
 });
 
-test("framework layer: the internal import graph is acyclic", () => {
+test("framework layer: the recursive internal import graph is acyclic", () => {
   const edges = new Map<string, string[]>();
   for (const file of FRAMEWORK_FILES) {
     const targets: string[] = [];
     for (const ref of extractModuleRefs(file)) {
-      if (!ref.specifier.startsWith(".")) continue;
+      if (ref.interpolated || !ref.specifier.startsWith(".")) continue;
       const resolved = resolveRelative(file, ref.specifier);
       if (resolved && FRAMEWORK_FILES.includes(resolved)) targets.push(resolved);
     }
@@ -185,49 +264,115 @@ test("framework/store.ts is a zero-import kernel with all collaborators injected
   );
 });
 
-test("the six app-shell decouple modules form an acyclic induced graph", () => {
-  const SIX = [
+test("the AST extractor sees plain-string, plain-template and interpolated dynamic imports plus import-type nodes", () => {
+  const synthetic = `
+import { a } from "./imp.ts";
+export { b } from "./exp.ts";
+const plain = import("./dyn.ts");
+const templated = import(\`./tpl.ts\`);
+const interpolated = import(\`./dir/\${name}.ts\`);
+type OfType = import("./itype.ts").Foo;
+`;
+  const refs = collectModuleRefs(synthetic, "/virtual/framework/synthetic.ts");
+  const bySpec = new Map(refs.map((ref) => [ref.specifier, ref]));
+  assert.equal(bySpec.get("./imp.ts")?.kind, "import");
+  assert.equal(bySpec.get("./exp.ts")?.kind, "export");
+  assert.equal(bySpec.get("./dyn.ts")?.kind, "dynamic");
+  assert.equal(bySpec.get("./tpl.ts")?.kind, "dynamic", "a substitution-free template literal is a static specifier");
+  const interp = bySpec.get("./dir/");
+  assert.equal(interp?.kind, "dynamic-template");
+  assert.equal(interp?.interpolated, true);
+  assert.equal(bySpec.get("./itype.ts")?.kind, "import-type", "type-position import() is inspected");
+});
+
+test("the seven app-shell poll modules form the pinned acyclic induced graph", () => {
+  const SEVEN = [
     "appStore.ts",
+    "storePoll.ts",
     "homeResource.ts",
     "taskGateResource.ts",
     "causalTrace.ts",
     "triage.ts",
     "api.ts",
   ].map((name) => join(SRC_DIR, name));
+  const sevenSet = new Set(SEVEN);
 
   const edges = new Map<string, string[]>();
-  for (const file of SIX) {
+  for (const file of SEVEN) {
     const targets: string[] = [];
     for (const ref of extractModuleRefs(file)) {
-      if (!ref.specifier.startsWith(".")) continue;
+      if (ref.interpolated || !ref.specifier.startsWith(".")) continue;
       const resolved = resolveRelative(file, ref.specifier);
-      if (resolved && SIX.includes(resolved)) targets.push(resolved);
+      if (resolved && sevenSet.has(resolved)) targets.push(resolved);
     }
-    edges.set(file, [...new Set(targets)]);
+    edges.set(file, [...new Set(targets)].sort());
   }
 
-  // Teeth: the induced graph must actually contain the wiring the decouple
-  // produced (otherwise the cycle check below could pass on an empty graph).
   const byName = (file: string): string => file.slice(SRC_DIR.length + 1);
-  assert.deepEqual(
-    (edges.get(join(SRC_DIR, "appStore.ts")) ?? []).map(byName),
-    ["api.ts"],
-    "appStore depends on the shared api reader/headers/fail only through the injected surface",
-  );
-  assert.deepEqual(
-    (edges.get(join(SRC_DIR, "homeResource.ts")) ?? []).map(byName).sort(),
-    ["api.ts", "appStore.ts"],
-  );
-  assert.deepEqual(
-    (edges.get(join(SRC_DIR, "taskGateResource.ts")) ?? []).map(byName).sort(),
-    ["api.ts", "appStore.ts"],
-  );
-  assert.deepEqual(edges.get(join(SRC_DIR, "causalTrace.ts")) ?? [], []);
-  assert.deepEqual(edges.get(join(SRC_DIR, "triage.ts")) ?? [], []);
-  assert.deepEqual(edges.get(join(SRC_DIR, "api.ts")) ?? [], []);
+  const actual = Object.fromEntries(
+    SEVEN.map((file) => [byName(file), (edges.get(file) ?? []).map(byName)]),
+  ) as Record<string, string[]>;
 
-  const cycle = findCycle(SIX, edges);
+  // Exact induced wiring after the delete-first unification:
+  //   appStore is the singleton kernel bridge and reaches the shared api
+  //   reader leaf; storePoll is the thin React projection over appStore;
+  //   the two URL resource bindings use appStore + the shared PollResult
+  //   type from storePoll; causalTrace/triage are pure model modules and
+  //   api is the low-level reader — none of them point back into the poll
+  //   stack inside this induced set.
+  assert.deepEqual(actual, {
+    "appStore.ts": ["api.ts"],
+    "storePoll.ts": ["appStore.ts"],
+    "homeResource.ts": ["appStore.ts", "storePoll.ts"],
+    "taskGateResource.ts": ["appStore.ts", "storePoll.ts"],
+    "causalTrace.ts": [],
+    "triage.ts": [],
+    "api.ts": [],
+  });
+
+  const cycle = findCycle(SEVEN, edges);
   assert.equal(cycle, null, `app-shell module cycle detected: ${cycle?.map(byName).join(" -> ")}`);
+});
+
+test("api.ts is the low-level reader leaf: no framework/appStore/storePoll edge and no legacy usePoll identifier", () => {
+  const apiFile = join(SRC_DIR, "api.ts");
+  const violations: string[] = [];
+
+  for (const ref of extractModuleRefs(apiFile)) {
+    if (!ref.specifier.startsWith(".")) continue;
+    if (ref.specifier.startsWith("./framework/") || ref.specifier.startsWith("../framework/")) {
+      violations.push(`api.ts:${ref.line} ${ref.kind} "${ref.specifier}" must not reach the framework kernel`);
+      continue;
+    }
+    const resolved = resolveRelative(apiFile, ref.specifier);
+    if (
+      resolved === join(SRC_DIR, "appStore.ts") ||
+      resolved === join(SRC_DIR, "storePoll.ts") ||
+      (resolved !== null && resolved.startsWith(FRAMEWORK_DIR + "/"))
+    ) {
+      violations.push(
+        `api.ts:${ref.line} ${ref.kind} "${ref.specifier}" -> ${resolved} would invert the poll-stack dependency`,
+      );
+    }
+  }
+
+  // AST teeth for the deleted legacy hook: every identifier node named
+  // `usePoll` — function declaration, variable binding, import binding,
+  // export specifier or call callee — is a violation. Comments and string
+  // literals are not identifier nodes and do not count.
+  const source = readFileSync(apiFile, "utf8");
+  const sourceFile = ts.createSourceFile(apiFile, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const lineOf = (node: ts.Node): number =>
+    sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+  const visitIdentifiers = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === "usePoll") {
+      violations.push(`api.ts:${lineOf(node)} contains the deleted legacy usePoll identifier`);
+    }
+    ts.forEachChild(node, visitIdentifiers);
+  };
+  visitIdentifiers(sourceFile);
+
+  assert.deepEqual(violations, [], "api.ts must stay a leaf below the unified poll stack");
 });
 
 test("framework/index.ts exports useKeyScrollAnchor directly and drops the keys/theme re-exports", () => {
