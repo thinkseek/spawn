@@ -387,15 +387,28 @@ kbd {
   overflow-x: auto;
   overflow-y: hidden;
   /* Real xterm geometry is built pre-live but hidden so it can never paint
-     over the snapshot underlay; the viewport flips this on the first ready
-     frame via data-xterm-live="1". */
+     over the snapshot underlay. AgentObserveViewport's state funnel binds
+     data-xterm-live strictly to the controller ADT: "1" only while
+     kind==="live"; the base state (no attr yet / "0") is both invisible
+     and pointer-transparent. */
   visibility: hidden;
-  pointer-events: auto;
+  pointer-events: none;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 .agent-observe-host[data-xterm-live="1"] {
   visibility: visible;
+  /* Only the confirmed live surface accepts pointer/selection events; the
+     observe layer itself stays pointer-transparent. */
+  pointer-events: auto;
+}
+/* R3 P1: the drop edge (reconnecting/connecting/fallback/idle) must remove
+   the opaque frozen xterm from BOTH paint and hit-testing immediately, so
+   the 2s-polled snapshot <pre> underneath stays visible, uncovered and
+   interactive through the whole recovery window. */
+.agent-observe-host[data-xterm-live="0"] {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .agent-observe-host .xterm {

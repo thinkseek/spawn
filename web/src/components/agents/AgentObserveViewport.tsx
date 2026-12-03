@@ -204,8 +204,19 @@ export function AgentObserveViewport({
     let sessionSeq = 0;
     let readyCount = 0;
 
+    // R3 P1: data-xterm-live is driven STRICTLY by the current controller
+    // state through this single funnel. It is "1" only on the `live`
+    // emission (ready/size); every connecting/reconnecting/fallback/idle
+    // transition drops it to "0" in the same synchronous call that forwards
+    // the ADT to the panel. The CSS [data-xterm-live="0"] rule then hides
+    // the frozen xterm host and removes its hit-testing, so the polled
+    // snapshot <pre> stays visible/uncovered/interactive through recovery.
+    // The ready edge also sets "1" explicitly below as the edge belt-and-
+    // braces (the controller emits `live` immediately before onReady).
     const emitState = (state: AttachConnectionState): void => {
-      if (!disposed) onStateChangeRef.current?.(state);
+      if (disposed) return;
+      host.dataset.xtermLive = state.kind === "live" ? "1" : "0";
+      onStateChangeRef.current?.(state);
     };
 
     // Dispose one session's FIFO and xterm engine. Defined at effect scope so

@@ -202,3 +202,102 @@ test("snapshot poll cadence is 2s default and 5s while live is visible", () => {
   assert.equal(SNAPSHOT_POLL_LIVE_MS, 5_000);
   assert.ok(SNAPSHOT_POLL_LIVE_MS > SNAPSHOT_POLL_MS);
 });
+
+// ---------------------------------------------------------------------------
+// R3 P1/P2-1/P2-2 source contracts: state-bound live attr + drop hide rule,
+// fallback unmount, effective-attach-only gate, console panel-presence reset,
+// and the 768px tablet breakpoint. The browser journey (J-UI-09e) drives the
+// same behavior end-to-end; these scans lock the wiring against regressions.
+// ---------------------------------------------------------------------------
+
+test("R3 P1: data-xterm-live is funneled strictly from controller state and the CSS hides the drop edge", () => {
+  const viewportUrl = new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url);
+  const viewport = readFileSync(viewportUrl, "utf8");
+  // The single emitState funnel writes the attr from the ADT kind before
+  // forwarding the state; no other path may leave a stale "1".
+  assert.match(
+    viewport,
+    /const emitState = \(state: AttachConnectionState\): void => \{\s*if \(disposed\) return;\s*host\.dataset\.xtermLive = state\.kind === "live" \? "1" : "0";\s*onStateChangeRef\.current\?\.\(state\);\s*\};/,
+    "emitState binds host.dataset.xtermLive to state.kind === 'live' through one funnel",
+  );
+
+  const cssUrl = new URL("../src/styles/spawn.css", import.meta.url);
+  const css = readFileSync(cssUrl, "utf8");
+  // Base host is hidden and hit-test transparent (pre-live and any drop).
+  const baseRule = css.match(/\.agent-observe-host\s*\{([\s\S]*?)\}/);
+  assert.ok(baseRule, ".agent-observe-host base rule exists");
+  assert.match(baseRule[1], /visibility:\s*hidden/, "base host is visibility:hidden");
+  assert.match(baseRule[1], /pointer-events:\s*none/, "base host is pointer-events:none");
+  // Explicit drop-edge rule removes paint AND hit-testing immediately.
+  const dropRule = css.match(/\.agent-observe-host\[data-xterm-live="0"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(dropRule, "[data-xterm-live='0'] rule exists");
+  assert.match(dropRule[1], /visibility:\s*hidden/, "drop rule hides the host");
+  assert.match(dropRule[1], /pointer-events:\s*none/, "drop rule removes pointer hit-testing");
+  // Live edge restores both.
+  const liveRule = css.match(/\.agent-observe-host\[data-xterm-live="1"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(liveRule, "[data-xterm-live='1'] rule exists");
+  assert.match(liveRule[1], /visibility:\s*visible/, "live rule shows the host");
+  assert.match(liveRule[1], /pointer-events:\s*auto/, "live rule restores pointer events");
+});
+
+test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconnecting and gates all chrome on attachGateOpen", () => {
+  const panelUrl = new URL("../src/components/agents/AgentScreenPanel.tsx", import.meta.url);
+  const panel = readFileSync(panelUrl, "utf8");
+  // Fallback (terminal_exited / retries_exhausted) unmounts the layer even
+  // after a prior ready: the mount predicate enumerates the three phases.
+  assert.match(
+    panel,
+    /\{attachGateOpen &&\s*\(effectiveAttach\.kind === "connecting" \|\|\s*effectiveAttach\.kind === "live" \|\|\s*effectiveAttach\.kind === "reconnecting"\) && \(/,
+    "observe layer mounts only for connecting/live/reconnecting",
+  );
+  // The gate predicate is derived once and every toolbar/notice/layer block
+  // is gated on it; raw attachState must not drive rendered chrome.
+  assert.match(
+    panel,
+    /const attachGateOpen = observeLive && observeVisible && !directKeyboard;/,
+    "attachGateOpen is the single effective gate predicate",
+  );
+  assert.ok(
+    !/data-attach-state=\{attachState\.kind\}/.test(panel),
+    "badge never reads raw attachState.kind",
+  );
+  assert.ok(
+    !/disabled=\{attachState\.kind/.test(panel),
+    "Retry disabled never reads raw attachState",
+  );
+  // Gate edges clear state and bump the scoped generation (render-phase
+  // adjusted-state pattern with a seeded ref).
+  assert.match(
+    panel,
+    /const prevAttachGateOpenRef = useRef\(attachGateOpen\);/,
+    "gate-edge ref is seeded to the initial gate",
+  );
+  assert.match(
+    panel,
+    /if \(prevAttachGateOpenRef\.current !== attachGateOpen\) \{[\s\S]{0,400}?setAttachScope\(\(scope\) => \(\{ address: selectedAddress, generation: scope\.generation \+ 1 \}\)\);\s*\}/,
+    "every gate edge resets connecting state and bumps attach scope generation",
+  );
+});
+
+test("R3 P2-1/P2-2: console resets observeLive on panel absence and uses the 768px md breakpoint", () => {
+  const viewUrl = new URL("../src/components/agents/AgentsConsoleView.tsx", import.meta.url);
+  const view = readFileSync(viewUrl, "utf8");
+  assert.match(
+    view,
+    /const DESKTOP_VIEWPORT_QUERY = "\(min-width: 768px\)";/,
+    "desktop/tablet viewport query is Tailwind md (min-width: 768px)",
+  );
+  assert.ok(!/min-width:\s*1024px/.test(view), "the stale 1024px gate is gone");
+  // Transition-only true->false reset of observeLive when the panel is not
+  // rendered (null selection or a terminal snapshot gate).
+  assert.match(
+    view,
+    /const agentScreenPanelRendered =\s*selectedAddress !== null &&\s*scopedSnapshotState\.kind !== "forbidden_external" &&\s*scopedSnapshotState\.kind !== "unauthorized" &&\s*scopedSnapshotState\.kind !== "not_found";/,
+    "panel-presence predicate matches the render branch",
+  );
+  assert.match(
+    view,
+    /const prevPanelRenderedRef = useRef\(agentScreenPanelRendered\);\s*useEffect\(\(\) => \{\s*if \(prevPanelRenderedRef\.current && !agentScreenPanelRendered\) \{\s*setObserveLive\(false\);\s*\}\s*prevPanelRenderedRef\.current = agentScreenPanelRendered;\s*\}, \[agentScreenPanelRendered\]\);/,
+    "observeLive resets only on a true->false panel-presence transition",
+  );
+});

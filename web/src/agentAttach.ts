@@ -172,30 +172,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * R3 P2-3: the ticket rides as a single `Sec-WebSocket-Protocol` token
+ * entry (`spawn-attach-ticket-<ticket>`), so the ticket itself must be one
+ * RFC 7230 `token` (the exact grammar the Author R3 brief prescribes). The
+ * class rejects `/`, `=`, `:`, `;`, `,`, `?`, `@`, parentheses/brackets/braces,
+ * quotes, backslash, whitespace and controls. The Rust minter
+ * (`mint_ticket_token`) emits unpadded URL-safe base64
+ * (`[A-Za-z0-9_-]{43}`), a strict subset of this grammar; the E2E fixture's
+ * `fixture-ticket-452-<n>-<hex>` tokens are a subset too.
+ */
+const ATTACH_TICKET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
  * Strictly validate the attach-ticket POST body. This is the ONE shared
  * parser used by both the HTTP API client (`agentRuntimeApi`) and the
  * controller before it builds the subprotocol offer. The Rust endpoint emits
  * exactly `{ ticket, subprotocol:"spawn-terminal.v1",
  * protocol:"spawn-attach-ticket", mode:"observe", expires_in_secs:30 }`;
- * any drift — missing discriminator, a whitespace/comma-bearing one-shot
- * token, or a non-positive TTL — fails closed as a protocol error instead of
- * opening a socket with a malformed offer.
+ * any drift — missing discriminator, a non-token ticket (slash/separator
+ * chars), or a non-integer/non-positive TTL — fails closed as a protocol
+ * error instead of opening a socket with a malformed offer.
  */
 export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | null {
   if (!isRecord(raw)) return null;
   const { ticket, subprotocol, protocol, mode, expires_in_secs } = raw;
   if (typeof ticket !== "string" || ticket.length === 0) return null;
-  // The ticket rides as a single Sec-WebSocket-Protocol token entry; header
-  // token grammar forbids whitespace and comma separators.
-  if (/\s/.test(ticket) || ticket.includes(",")) return null;
+  // The ticket is embedded in a Sec-WebSocket-Protocol token entry; enforce
+  // the full RFC 7230 token grammar rather than only rejecting whitespace
+  // and commas (R3 P2-3: `/` and other separator characters are rejected).
+  if (!ATTACH_TICKET_TOKEN_RE.test(ticket)) return null;
   if (subprotocol !== ATTACH_WS_PROTOCOL) return null;
   if (protocol !== ATTACH_TICKET_KIND_PROTOCOL) return null;
   if (mode !== "observe") return null;
-  if (
-    typeof expires_in_secs !== "number" ||
-    !Number.isFinite(expires_in_secs) ||
-    expires_in_secs <= 0
-  ) {
+  // R3 P2-3: the TTL is an integer second count; fractional values such as
+  // 1.5 cannot be honored by the one-shot ticket expiry contract.
+  if (!isPositiveInteger(expires_in_secs)) {
     return null;
   }
   return { ticket, subprotocol, protocol, mode, expires_in_secs };

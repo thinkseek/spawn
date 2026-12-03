@@ -222,6 +222,28 @@ export function AgentScreenPanel({
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
   }
+  // R3 P2-1: the toolbar badge / Retry / notice / layer all read the
+  // EFFECTIVE state, and the effective live gate is exactly this prop-level
+  // predicate (scope match is folded into effectiveAttachState below).
+  const attachGateOpen = observeLive && observeVisible && !directKeyboard;
+  // Clear/bump the scoped attach on EVERY gate edge (Live<->Snapshot, the
+  // responsive visibility gate, Direct Keyboard arm/disarm). Closing the
+  // gate unmounts the keyed viewport; reopening starts a fresh scope at
+  // `connecting` so the toolbar can never flash the previous session's
+  // stale Live/Retry UI. The ref is seeded with the first render's gate so
+  // the initial deep-link mount does not burn a generation.
+  const prevAttachGateOpenRef = useRef(attachGateOpen);
+  if (prevAttachGateOpenRef.current !== attachGateOpen) {
+    prevAttachGateOpenRef.current = attachGateOpen;
+    setAttachState({
+      kind: "connecting",
+      reason: "connecting",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    });
+    setAttachScope((scope) => ({ address: selectedAddress, generation: scope.generation + 1 }));
+  }
   const handleAttachRetry = useCallback(() => {
     setAttachState({
       kind: "connecting",
@@ -579,27 +601,33 @@ export function AgentScreenPanel({
                 {tr(locale, "快照", "Snapshot")}
               </button>
             </div>
-            {observeLive && (
+            {/* R3 P2-1: the badge/Retry are part of the effective live gate
+                only. In Snapshot mode, with the responsive gate closed
+                (mobile list/hidden detail) or while Direct Keyboard owns
+                the guarded snapshot, NO stale Live/Retry UI is rendered;
+                every hook reads effectiveAttach (scope-folded), never the
+                raw attachState. */}
+            {attachGateOpen && (
               <span
                 className="agent-observe-badge"
-                data-attach-state={attachState.kind}
-                data-attach-reason={attachState.reason}
-                title={attachState.detail ?? undefined}
+                data-attach-state={effectiveAttach.kind}
+                data-attach-reason={effectiveAttach.reason}
+                title={effectiveAttach.detail ?? undefined}
               >
                 <span
                   className="agent-observe-dot"
-                  data-attach-dot={attachState.kind}
+                  data-attach-dot={effectiveAttach.kind}
                   aria-hidden="true"
                 />
-                {attachBadgeLabel(attachState, locale)}
+                {attachBadgeLabel(effectiveAttach, locale)}
               </span>
             )}
-            {observeLive && (
+            {attachGateOpen && (
               <button
                 type="button"
                 data-attach-retry
                 onClick={handleAttachRetry}
-                disabled={attachState.kind !== "fallback" || !attachState.canRetry}
+                disabled={effectiveAttach.kind !== "fallback" || !effectiveAttach.canRetry}
                 title={tr(locale, "重新连接实时屏幕（使用新票据）", "Reconnect the live screen with a fresh ticket")}
                 className={cx(
                   "inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
@@ -609,7 +637,7 @@ export function AgentScreenPanel({
               >
                 <RefreshCw
                   size={11}
-                  className={attachState.kind === "reconnecting" ? "animate-spin" : undefined}
+                  className={effectiveAttach.kind === "reconnecting" ? "animate-spin" : undefined}
                 />
                 {tr(locale, "重连", "Retry")}
               </button>
@@ -685,8 +713,10 @@ export function AgentScreenPanel({
             and scrollable underneath; this strip states the EFFECTIVE attach
             state and offers Retry exactly when the reason is retryable. The
             derivation already folds in scope match, Live mode, the responsive
-            visibility gate and Direct Keyboard. */}
-        {observeLive && observeVisible && !directKeyboard && effectiveAttach.kind !== "live" && (
+            visibility gate and Direct Keyboard. R3 P2-1: the strip (like
+            the badge/Retry/layer) is gated on the same attachGateOpen and
+            reads ONLY effectiveAttach — never the raw scoped ADT. */}
+        {attachGateOpen && effectiveAttach.kind !== "live" && (
           <div
             className="agent-observe-notice"
             data-attach-fallback=""
@@ -802,21 +832,30 @@ export function AgentScreenPanel({
             )}
           </div>
 
-          {/* Strictly passive live layer (R2 P1-2/P1-4/P1-7). Mounted only
-              for the effective open gate; the keyed session remounts on
-              address/generation change so every reconnect-ready disposes the
-              old Terminal, replaces host children and creates a fresh Terminal
-              at the new dims. The host stays visibility:hidden until the
-              viewport marks data-xterm-live="1", so real xterm geometry never
-              paints over the snapshot before the first ready frame. The layer
-              itself is pointer-transparent; only the live xterm host accepts
+          {/* Strictly passive live layer (R2 P1-2/P1-4/P1-7; R3 P1). Mounted
+              only for the effective open gate AND while the controller is in
+              a phase that owns a live/recovering xterm surface: connecting,
+              live or reconnecting. On fallback — including a post-ready 1000
+              terminal_exited or retries_exhausted — the viewport UNMOUNTS
+              even after a prior ready, so no frozen opaque xterm host can
+              linger with data-xterm-live="1"; the compact notice + Retry
+              own recovery and the snapshot underlay is the sole screen.
+              The keyed session remounts on address/generation change so
+              every reconnect-ready disposes the old Terminal, replaces host
+              children and creates a fresh Terminal at the new dims. The host
+              stays hidden (visibility + pointer-events) until the state
+              funnel marks data-xterm-live="1". The layer itself is
+              pointer-transparent; only the live xterm host accepts
               pointer/selection events. */}
-          {observeLive && observeVisible && !directKeyboard && (
+          {attachGateOpen &&
+            (effectiveAttach.kind === "connecting" ||
+              effectiveAttach.kind === "live" ||
+              effectiveAttach.kind === "reconnecting") && (
             <div
               className="agent-observe-layer"
-              data-observe-layer={attachState.kind}
-              data-attach-state={attachState.kind}
-              data-attach-reason={attachState.reason}
+              data-observe-layer={effectiveAttach.kind}
+              data-attach-state={effectiveAttach.kind}
+              data-attach-reason={effectiveAttach.reason}
             >
               <AgentObserveViewport
                 key={`${attachScope.address}:${attachScope.generation}`}
