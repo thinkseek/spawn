@@ -1808,7 +1808,11 @@ pub(crate) const REPORTED_COMMIT: &str = "select coalesce(spawn_commit_now(kind 
 // Residents and workspaces.
 
 /// Approved residents that have run before, as (agent, session, charter).
-pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.charter
+pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.charter,
+                        exists (select 1 from mission_missions m
+                                 where m.state in ('open', 'active')
+                                   and m.objectives ->> 'resident' = r.name
+                                   and m.objectives ->> 'placement' = 'remote') as remote
                    from mission_residents r
                   where r.state = 'approved'
                     and exists (select 1 from spawn_events e
@@ -2841,6 +2845,20 @@ impl PostgresStore {
     }
 }
 
+/// One approved resident the liveness rule and the recovery keep
+/// ([`PostgresStore::residents_to_keep`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentToKeep {
+    /// Its agent.
+    pub agent_id: String,
+    /// Its session.
+    pub session_id: String,
+    /// Its approved charter.
+    pub charter: String,
+    /// An open mission names it its resident with `placement` `remote`.
+    pub remote: bool,
+}
+
 /// Reads for the board, the dispatcher and the supervisor's digest.
 impl PostgresStore {
     /// Missions with their tasks, and the resident roster.
@@ -2979,12 +2997,20 @@ impl PostgresStore {
     }
 
     /// Approved residents that have run before: the ones the liveness rule
-    /// keeps, as (agent, session, charter).
-    pub fn residents_to_keep(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+    /// keeps (`RESIDENTS_TO_KEEP`), each with whether an open mission runs
+    /// it remotely (`objectives.placement = 'remote'`): such a resident's
+    /// continuity is the dispatch's, and no terminal on this host is kept
+    /// for it.
+    pub fn residents_to_keep(&self) -> Result<Vec<ResidentToKeep>, StoreError> {
         let rows = self.query(RESIDENTS_TO_KEEP, &[])?;
         Ok(rows
             .iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .map(|row| ResidentToKeep {
+                agent_id: row.get(0),
+                session_id: row.get(1),
+                charter: row.get(2),
+                remote: row.get(3),
+            })
             .collect())
     }
 

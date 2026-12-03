@@ -19,7 +19,13 @@
 //!   `needs_human`, `unreachable`, `not_started`), with its notes for the
 //!   owner.
 //! - `always_on`: the supervisor and the residents expected to run;
-//!   `running + missing.len() == expected`.
+//!   `running + missing.len() == expected`. A resident placed remotely
+//!   (`objectives.placement` `remote`) is never missing for want of a
+//!   terminal here; each resident's state (`idle`, `working`, `waiting`,
+//!   `down`) is read from its missions' tasks.
+//! - Healthy idle: with no open task on the board and a live worker, a lost
+//!   worker is history and leaves the status healthy; it is an outage while
+//!   work is open or when no worker is live.
 //! - `agents`: every agent that has not ended, in exactly one bucket by its
 //!   status (serve/agent_status.rs): `running + idle + waiting_human +
 //!   unreachable == total`.
@@ -400,7 +406,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
     let host_resources = host_resources(&inputs.memory, &inputs.disk);
     let mut reasons = Vec::new();
     reasons.extend(outage_reason(alerts.as_ref(), rows));
-    reasons.extend(fleet::node_reasons(&cluster));
+    reasons.extend(fleet::node_reasons(&cluster, context.idle()));
     if let Some(halted) = missions.halted_refs() {
         reasons.push(HealthReason::MissionHalted { missions: halted });
     }

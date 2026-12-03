@@ -207,8 +207,8 @@ use spawn_core::tui::{TerminalAddress, TuiAction};
 use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
 
 use crate::objectives::{
-    Landing, Outcome, Task, attempts, choose, holds, landed_value, load_backlog, metric_lines,
-    overruns,
+    BacklogAt, Direction, Landing, Outcome, Task, attempts, choose, holds, landed_value,
+    load_backlog, metric_lines, overruns,
 };
 use crate::{Flags, env_or, env_value};
 use input_cache::{Freshness, TtlCache};
@@ -7546,6 +7546,7 @@ fn with_activity(board: &mut Value, activity: &Value) {
 ///       "metric": "ingest_total_ns" | null, "unit": "ns",
 ///       "direction": "lower" | "higher", "target": 1100 | null,
 ///       "owner_judged": false,            // the owner judges it, not the fleet
+///       "feature": "cap-engine" | null,   // the FeatureMap capability it advances
 ///       "status": "open" | "solved" | "met" | "owner",   // "solved" by a landing
 ///                                         // or by an objective.solved record
 ///       "solved_on_base": {"event": 109278, "task": 201, "base": "<commit>",
@@ -7665,6 +7666,14 @@ fn resolve_mission_backlog(
     bool,
     Option<String>,
 ) {
+    // A relative backlog is a directory of the source's main, read from
+    // its mirror (`spawn project up`): no host directory to fall back to.
+    if !Path::new(path).is_absolute() {
+        return match BacklogAt::of(path, mission_source(mission), None).and_then(|at| at.load()) {
+            Ok(objectives) => (objectives, Some(path.to_string()), None, false, None),
+            Err(error) => (Vec::new(), Some(path.to_string()), Some(error), false, None),
+        };
+    }
     resolve_mission_backlog_with(
         mission,
         path,
@@ -7707,11 +7716,32 @@ fn resolve_mission_backlog_with(
     }
 }
 
+/// The first source a mission row names (`sources`), if any.
+fn mission_source(mission: &Value) -> Option<&str> {
+    mission["sources"]
+        .as_array()
+        .and_then(|sources| sources.first())
+        .and_then(Value::as_str)
+}
+
+/// The mirror a mission row's backlog is read from, when its backlog is a
+/// directory of the source's main ([`BacklogAt::Mirror`]): the feature map
+/// reads the mission's registry from the same mirror.
+fn backlog_mirror(mission: &Value, backlog: &str) -> Option<String> {
+    match BacklogAt::of(backlog, mission_source(mission), None) {
+        Ok(BacklogAt::Mirror { mirror, .. }) => Some(mirror.display().to_string()),
+        Ok(BacklogAt::Disk(_)) | Err(_) => None,
+    }
+}
+
 pub(crate) fn with_objectives(mut mission: Value) -> Value {
     let configured_backlog = mission
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let mirror = configured_backlog
+        .as_deref()
+        .and_then(|backlog| backlog_mirror(&mission, backlog));
     let features_file = mission
         .pointer("/objectives/features")
         .and_then(Value::as_str)
@@ -7777,6 +7807,9 @@ pub(crate) fn with_objectives(mut mission: Value) -> Value {
             );
         }
         fields.insert("features_file".to_string(), json!(features_file));
+        if let Some(mirror) = mirror {
+            fields.insert("backlog_mirror".to_string(), json!(mirror));
+        }
         fields.insert("next_objective".to_string(), json!(next));
         fields.insert("objectives".to_string(), Value::Array(rows));
     }
@@ -7911,7 +7944,7 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
         // The owner's, not the fleet's: it is never assigned, and
         // `next_objective` below (which reads status "open") never names it.
         "owner"
-    } else if objective.recurring {
+    } else if objective.kind.is_recurring() {
         if current.is_some_and(|value| objective.meets(value)) {
             "met"
         } else {
@@ -7929,8 +7962,8 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
             let line = task["metric"].as_str();
             let metric = line.and_then(|line| {
                 let mut metrics = metric_lines(line);
-                match &objective.metric {
-                    Some(name) => metrics.into_iter().find(|metric| &metric.name == name),
+                match objective.kind.metric() {
+                    Some(name) => metrics.into_iter().find(|metric| metric.name == name),
                     None => metrics.pop(),
                 }
             });
@@ -7947,11 +7980,12 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
         "id": objective.id,
         "title": objective.title,
         "prompt": objective.prompt,
-        "recurring": objective.recurring,
-        "metric": objective.metric,
+        "recurring": objective.kind.is_recurring(),
+        "metric": objective.kind.metric(),
         "unit": objective.unit,
-        "direction": if objective.lower_is_better { "lower" } else { "higher" },
-        "target": objective.target,
+        "direction": objective.kind.direction().map_or("lower", Direction::word),
+        "target": objective.kind.target(),
+        "feature": objective.feature,
         "owner_judged": objective.owner_judged,
         "status": status,
         "current": current,
@@ -8047,16 +8081,18 @@ fn rsi_objective(rest: &str) -> Result<Value, String> {
 /// Objective `objective` of mission `mission` among the open objective
 /// `missions`, with its whole prompt, from the mission's backlog.
 fn objective_prompt(missions: &Value, mission: i64, objective: u32) -> Result<Value, String> {
-    let backlog = missions
+    let row = missions
         .as_array()
         .into_iter()
         .flatten()
         .find(|row| row["id"].as_i64() == Some(mission))
-        .ok_or_else(|| format!("mission {mission} is not an open objective mission"))?
+        .ok_or_else(|| format!("mission {mission} is not an open objective mission"))?;
+    let backlog = row
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("mission {mission} names no backlog"))?;
-    let found = load_backlog(Path::new(backlog))?
+    let found = BacklogAt::of(backlog, mission_source(row), None)?
+        .load()?
         .into_iter()
         .find(|task| task.id == objective)
         .ok_or_else(|| format!("objective {objective} is not in mission {mission}'s backlog"))?;
@@ -11003,19 +11039,7 @@ mod tests {
     }
 
     fn objective(id: u32, recurring: bool) -> Task {
-        Task {
-            id,
-            title: format!("objective {id}"),
-            prompt: "do it".to_string(),
-            recurring,
-            metric: recurring.then(|| "ingest_total_ns".to_string()),
-            unit: "ns".to_string(),
-            lower_is_better: true,
-            target: recurring.then_some(1100.0),
-            after: Vec::new(),
-            owner_judged: false,
-            model: None,
-        }
+        Task::for_test(id, recurring)
     }
 
     fn task(

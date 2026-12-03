@@ -4913,7 +4913,8 @@ impl Integrator {
         );
         if mission.state != MissionState::Done
             && !mission.paused
-            && let Err(error) = objectives::assign_next(store, mission, &settled)
+            && let Err(error) =
+                objectives::assign_next(store, Some(self.judge.root.as_path()), mission, &settled)
         {
             eprintln!("integrate: mission {}: {error}", mission.id);
         }
@@ -7092,7 +7093,7 @@ impl Judge {
             Ok(verdict)
                 if verdict.reason.trim() == SOLVED_ON_BASE
                     && task.objective.is_some_and(|objective| {
-                        !crate::objectives::recurring(mission, objective)
+                        !crate::objectives::recurring(Some(self.root.as_path()), mission, objective)
                     }) =>
             {
                 solved_on_base(

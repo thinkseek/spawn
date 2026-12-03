@@ -9,6 +9,7 @@ use super::ControlPlaneFallback;
 use super::mapping::parse_mapping;
 use super::model::{Native, Source, Spec};
 use super::spawn_repo::is_spawn_repo_mission_with;
+use crate::feature_inventory::DEFAULT_REGISTRY_REL;
 
 /// The largest mapping file read. A capability list is identities, not
 /// prose: a megabyte is already far more than any mission needs.
@@ -74,6 +75,23 @@ pub(super) fn specs_for_with_fallback(
     cp: Option<ControlPlaneFallback<'_>>,
 ) -> (Vec<Spec>, Value) {
     let fallback = fallback_specs(mission);
+    // A mission whose backlog is a directory of its source's main reads
+    // its registry from the same mirror: a relative `features` there, or
+    // the project's `docs/feature-map/registry.json`; never a file on this
+    // host, nor the control plane's registry. An absolute `features` is
+    // still the file it names.
+    if let Some(mirror) = mission["backlog_mirror"].as_str()
+        && !mission["features_file"]
+            .as_str()
+            .is_some_and(|given| Path::new(given).is_absolute())
+    {
+        return mirror_specs(
+            mission,
+            Path::new(mirror),
+            mission["features_file"].as_str(),
+            fallback,
+        );
+    }
     let Some(given) = mission["features_file"].as_str() else {
         if fallback.is_empty()
             && let Some(backlog_err) = mission["backlog_error"].as_str()
@@ -124,6 +142,72 @@ pub(super) fn specs_for_with_fallback(
             &error,
         ),
     }
+}
+
+/// The capabilities of a mission whose backlog is read from `mirror`: the
+/// registry at main (`given`, else [`DEFAULT_REGISTRY_REL`]). A registry
+/// main does not hold yet is no error unless the mission names one: each
+/// objective is then its own capability, as without a mapping.
+fn mirror_specs(
+    mission: &Value,
+    mirror: &Path,
+    given: Option<&str>,
+    fallback: Vec<Spec>,
+) -> (Vec<Spec>, Value) {
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
+    let path = given.unwrap_or(DEFAULT_REGISTRY_REL);
+    let shown = format!("main:{path}");
+    let read = crate::objectives::mirror_directory(path)
+        .and_then(|path| crate::sources::main_blob(mirror, &path));
+    let text = match read {
+        Ok(Some(text)) => text,
+        Ok(None) if given.is_none() => {
+            return (
+                fallback,
+                json!({"kind": "objectives", "path": null, "error": null}),
+            );
+        }
+        Ok(None) => {
+            return (
+                fallback,
+                json!({"kind": "objectives", "path": shown,
+                       "error": format!("{shown} is not in the source's main")}),
+            );
+        }
+        Err(error) => {
+            return (
+                fallback,
+                json!({"kind": "objectives", "path": shown, "error": error}),
+            );
+        }
+    };
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_MAPPING_BYTES {
+        let error = format!(
+            "{shown} is {} bytes; a feature map is at most {MAX_MAPPING_BYTES}",
+            text.len()
+        );
+        return (
+            fallback,
+            json!({"kind": "objectives", "path": shown, "error": error}),
+        );
+    }
+    match parse_mapping_text(&text, &shown, mission_id) {
+        Ok(specs) => (
+            specs,
+            json!({"kind": "file", "path": shown, "error": null, "mirror": true}),
+        ),
+        Err(error) => (
+            fallback,
+            json!({"kind": "objectives", "path": shown, "error": error}),
+        ),
+    }
+}
+
+/// A mapping's text, `at` naming where it was read: parsed and checked.
+fn parse_mapping_text(text: &str, at: &str, mission_id: i64) -> Result<Vec<Spec>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| format!("parse {at}: {error}"))?;
+    parse_mapping(&value, mission_id)
 }
 
 /// `given` against the mission's backlog: an absolute path as it is, a
@@ -183,13 +267,7 @@ fn read_mapping_classified(path: &Path, mission_id: i64) -> MappingRead {
             return MappingRead::Invalid(format!("read {}: {error}", path.display()));
         }
     };
-    let value: Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(error) => {
-            return MappingRead::Invalid(format!("parse {}: {error}", path.display()));
-        }
-    };
-    match parse_mapping(&value, mission_id) {
+    match parse_mapping_text(&text, &path.display().to_string(), mission_id) {
         Ok(specs) => MappingRead::Loaded(specs),
         Err(error) => MappingRead::Invalid(error),
     }

@@ -966,7 +966,8 @@ fn objectives_at_their_limit_yield_and_the_next_get_the_slots() {
     let mission = backlog_mission(&db, &base, "ry", &[19, 21, 23, 25], 3, None);
     let none = std::collections::BTreeSet::new();
     let pass = || {
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass")
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+            .expect("a pass")
     };
     pass();
     let first = flying(&db, mission);
@@ -1089,7 +1090,8 @@ fn three_rejections_of_one_objective_yield_it_and_halt_nothing() {
     let mission = backlog_mission(&db, &base, "rh", &[19, 21], 1, None);
     let none = std::collections::BTreeSet::new();
     let pass = || {
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass")
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+            .expect("a pass")
     };
     pass();
     let t19 = objective_task(&db, mission, 19).id;
@@ -1162,7 +1164,8 @@ fn an_owners_cancel_of_the_runs_objective_ends_the_run() {
     let db = Db::new("halt_owner_cancel");
     let mission = backlog_mission(&db, &base, "rc", &[19, 21], 2, None);
     let none = std::collections::BTreeSet::new();
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     let (t19, t21) = (
         objective_task(&db, mission, 19).id,
         objective_task(&db, mission, 21).id,
@@ -1194,7 +1197,8 @@ fn rejections_across_objectives_still_halt() {
     let db = Db::new("halt_mixed");
     let mission = backlog_mission(&db, &base, "rm", &[19, 21], 2, None);
     let none = std::collections::BTreeSet::new();
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     let (t19, t21) = (
         objective_task(&db, mission, 19).id,
         objective_task(&db, mission, 21).id,
@@ -1292,7 +1296,8 @@ fn an_overrun_at_the_limit_is_no_yield() {
     );
     let none = std::collections::BTreeSet::new();
     let pass = || {
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass")
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+            .expect("a pass")
     };
     pass();
     let first = objective_task(&db, mission, 23);
@@ -1397,7 +1402,8 @@ fn an_aborted_objective_is_not_reissued_at_once() {
         Some(&json!({"minutes": 60})),
     );
     let none = std::collections::BTreeSet::new();
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("first fill");
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("first fill");
     let task = objective_task(&db, mission, 23);
     db.store.task_delivered(task.id, 1).expect("delivered");
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
@@ -1419,14 +1425,14 @@ fn an_aborted_objective_is_not_reissued_at_once() {
     assert_eq!(raw[0]["measure"], "active", "{raw}");
     let settled = over.into_iter().collect();
     assert!(
-        crate::objectives::assign_next(&db.store, &pass, &settled)
+        crate::objectives::assign_next(&db.store, None, &pass, &settled)
             .expect("the same pass")
             .is_empty(),
         "nothing in the pass that overran"
     );
     // The next pass assigns the overrun's continuation, and it says so:
     // the work is continued, not redone.
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none)
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
         .expect("the next pass");
     let next: Vec<(i64, u32)> = flying(&db, mission)
         .into_iter()
@@ -10463,7 +10469,8 @@ fn an_objective_solved_on_the_base_ends_its_task_without_a_rejection() {
     let mission = backlog_mission(&db, &base, "solved", &[23], 1, None);
     std::fs::write(scenarios.join("023.sh"), "exit 0\n").expect("the scenario");
     let none = std::collections::BTreeSet::new();
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("assign");
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("assign");
     let task = objective_task(&db, mission, 23);
     db.store.task_delivered(task.id, 1).expect("delivered");
     assert!(db.store.task_reported(task.id, "done").expect("reported"));
@@ -10501,7 +10508,7 @@ fn an_objective_solved_on_the_base_ends_its_task_without_a_rejection() {
     assert!(db.mission(mission)["halted"].is_null());
     assert_eq!(db.mission(mission)["tasks"][0]["state"], "cancelled");
     // No task for it again: the objective is a landing.
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none)
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
         .expect("the next pass");
     assert!(
         flying(&db, mission).is_empty(),
@@ -10527,7 +10534,8 @@ fn an_objective_solved_on_the_base_is_solved_unless_the_backlog_reads_it_recurri
         let mission = backlog_mission(&db, &base, "solved", &[23], 1, None);
         std::fs::write(scenarios.join("023.sh"), "exit 0\n").expect("the scenario");
         let none = std::collections::BTreeSet::new();
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("assign");
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+            .expect("assign");
         let task = objective_task(&db, mission, 23);
         db.store.task_delivered(task.id, 1).expect("delivered");
         assert!(db.store.task_reported(task.id, "done").expect("reported"));
@@ -10590,7 +10598,8 @@ fn an_objective_task_whose_work_changes_nothing_is_judged_not_rejected() {
     let mission = backlog_mission(&db, &base, "solved", &[23], 1, None);
     std::fs::write(scenarios.join("023.sh"), "exit 0\n").expect("the scenario");
     let none = std::collections::BTreeSet::new();
-    crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("assign");
+    crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("assign");
     let task = objective_task(&db, mission, 23);
     db.store.task_delivered(task.id, 1).expect("delivered");
     assert!(db.store.task_reported(task.id, "done").expect("reported"));
@@ -12285,8 +12294,8 @@ fn an_objective_without_a_catalog_that_takes_it_is_assigned_as_before() {
     let db = Db::new("objective_ungraded");
     let mission = prompted_mission(&db, &base, "ru", &[(1, "Do it."), (2, "Do that.")]);
     let none = std::collections::BTreeSet::new();
-    let first =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let first = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     assert_eq!(first.len(), 2, "both assigned on an empty catalog");
     for task in &first {
         let record = assigned_record(&db, *task);
@@ -12311,8 +12320,8 @@ fn an_objective_without_a_catalog_that_takes_it_is_assigned_as_before() {
     let db = Db::new("objective_uncovered");
     graded_preset(&db, "small", "cheap", 0, "l1");
     let mission = prompted_mission(&db, &base_l1, "rv", &[(3, "Do it.")]);
-    let assigned =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let assigned = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     assert_eq!(assigned.len(), 1);
     assert_eq!(
         grading_of(&db, assigned[0]),
@@ -12348,8 +12357,8 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
         ],
     );
     let none = std::collections::BTreeSet::new();
-    let assigned =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let assigned = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     assert_eq!(assigned.len(), 2);
     let (typo, security) = (
         objective_task(&db, mission, 1).id,
@@ -12420,8 +12429,8 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
         .expect("starve the presets");
     let base_l2 = base.join("l2");
     let mission = prompted_mission(&db, &base_l2, "rp", &[(5, "Do it.")]);
-    let probed =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let probed = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     if crate::grading::reprobe_interval_ms() == i64::MAX {
         assert_eq!(
             grading_of(&db, probed[0]).1.as_deref(),
@@ -12479,7 +12488,7 @@ fn an_objective_is_classified_and_routed_through_the_catalog() {
             "the starved l2 preset is re-probed"
         );
         db.store.task_cancel(probed[0]).expect("cancel");
-        let next = crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none)
+        let next = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
             .expect("a pass");
         assert_eq!(
             grading_of(&db, next[0]).1.as_deref(),
@@ -12505,8 +12514,8 @@ fn a_routed_objectives_gate_rejection_steps_its_rework_up() {
     graded_preset(&db, "strong", "default", 2, "l3");
     let mission = prompted_mission(&db, &base, "rs", &[(1, "Fix the typo in README.md")]);
     let none = std::collections::BTreeSet::new();
-    let assigned =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let assigned = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     let task = assigned[0];
     assert_eq!(grading_of(&db, task).1.as_deref(), Some("small"));
     db.store.task_delivered(task, 1).expect("delivered");
@@ -12586,7 +12595,7 @@ fn an_overrun_continuation_keeps_the_stepped_up_grading() {
     graded_preset(&db, "strong", "default", 2, "l3");
     let mission = prompted_mission(&db, &base, "rc", &[(1, "Fix the typo in README.md")]);
     let none = std::collections::BTreeSet::new();
-    let first = crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none)
+    let first = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
         .expect("a pass")[0];
     gate_rejected(&db, first, 0);
     assert_eq!(grading_of(&db, first).1.as_deref(), Some("mid"));
@@ -12594,8 +12603,8 @@ fn an_overrun_continuation_keeps_the_stepped_up_grading() {
     db.record(&json!({"type": "task.over_budget", "id": first,
                       "reason": "the task made more than 5 tool calls",
                       "tool_calls": 6, "elapsed_ms": 1_000, "budget": {"tool_calls": 5}}));
-    let next =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let next = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     assert_eq!(next.len(), 1);
     let continuation = next[0];
     assert_eq!(continues_of(&db, continuation), Some(first));
@@ -12644,14 +12653,14 @@ fn a_fresh_task_after_a_yield_is_routed_afresh() {
     graded_preset(&db, "strong", "default", 2, "l3");
     let mission = prompted_mission(&db, &base, "ry", &[(1, "Fix the typo in README.md")]);
     let none = std::collections::BTreeSet::new();
-    let first = crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none)
+    let first = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
         .expect("a pass")[0];
     for revision in 0..3 {
         gate_rejected(&db, first, revision);
     }
     assert_eq!(grading_of(&db, first).1.as_deref(), Some("strong"));
-    let next =
-        crate::objectives::assign_next(&db.store, &snapshot(&db, mission), &none).expect("a pass");
+    let next = crate::objectives::assign_next(&db.store, None, &snapshot(&db, mission), &none)
+        .expect("a pass");
     assert_eq!(task_state(&db, mission, first), "cancelled", "yielded");
     assert_eq!(next.len(), 1);
     let fresh = next[0];
@@ -12699,7 +12708,7 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
         ],
     );
     let none = std::collections::BTreeSet::new();
-    let assigned_2 = crate::objectives::assign_next(&db.store, &snapshot(&db, m2), &none)
+    let assigned_2 = crate::objectives::assign_next(&db.store, None, &snapshot(&db, m2), &none)
         .expect("assign 2-tier");
     assert_eq!(assigned_2.len(), 3);
 
@@ -12762,7 +12771,7 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
         .to_string(),
     )
     .expect("rewrite objective 2 with explicit model override");
-    let assigned_3 = crate::objectives::assign_next(&db.store, &snapshot(&db, m3), &none)
+    let assigned_3 = crate::objectives::assign_next(&db.store, None, &snapshot(&db, m3), &none)
         .expect("assign 3-tier");
     assert_eq!(assigned_3.len(), 2);
 
@@ -12798,8 +12807,9 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
             &[&m_cfg, &json!({"objectives": {"model": "cheap"}})],
         )
         .expect("set mission objectives.model");
-    let assigned_cfg = crate::objectives::assign_next(&db.store, &snapshot(&db, m_cfg), &none)
-        .expect("assign mission override");
+    let assigned_cfg =
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, m_cfg), &none)
+            .expect("assign mission override");
     let r_cfg = assigned_record(&db, assigned_cfg[0]);
     assert_eq!(r_cfg["model"], json!("cheap"));
     assert!(r_cfg.get("preset_id").is_none(), "{r_cfg}");
@@ -12819,8 +12829,9 @@ fn topdown_stack_routes_objectives_and_respects_explicit_model_overrides() {
         "tdnd",
         &[(1, "Write the schema migration")],
     );
-    let assigned_nd = crate::objectives::assign_next(&db.store, &snapshot(&db, m_nodown), &none)
-        .expect("assign L3 without L3 coverage");
+    let assigned_nd =
+        crate::objectives::assign_next(&db.store, None, &snapshot(&db, m_nodown), &none)
+            .expect("assign L3 without L3 coverage");
     assert_eq!(
         grading_of(&db, assigned_nd[0]),
         (2, None, None, "default".to_string(), "resident".to_string())

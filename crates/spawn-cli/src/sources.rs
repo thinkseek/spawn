@@ -2334,6 +2334,62 @@ pub(crate) fn ref_commit(repo: &Path, reference: &str) -> Option<String> {
     .ok()
 }
 
+/// The text of `path` at `main` of the bare repository `mirror`, read
+/// through the controller's git (never a checkout on this host): `None`
+/// when main holds no file there. `path` is relative to the repository's
+/// root, as a mission's mirror-backed backlog and registry name theirs.
+pub(crate) fn main_blob(mirror: &Path, path: &str) -> Result<Option<String>, String> {
+    let repo = mirror.to_string_lossy();
+    let listed = git(&["--git-dir", &repo, "ls-tree", "-z", MAIN_REF, path])
+        .map_err(|error| error.to_string())?;
+    let blob = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .any(|(meta, named)| named == path && meta.split_whitespace().nth(1) == Some("blob"));
+    if !blob {
+        return Ok(None);
+    }
+    let spec = format!("{MAIN_REF}:{path}");
+    git(&["--git-dir", &repo, "cat-file", "blob", &spec])
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// Every file directly in `directory` at `main` of the bare repository
+/// `mirror` whose name ends with `suffix`, as `(path, text)` by path, read
+/// through the controller's git. A directory main does not hold has none.
+pub(crate) fn main_blobs(
+    mirror: &Path,
+    directory: &str,
+    suffix: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let repo = mirror.to_string_lossy();
+    let inside = format!("{}/", directory.trim_end_matches('/'));
+    let listed = git(&["--git-dir", &repo, "ls-tree", "-z", MAIN_REF, &inside])
+        .map_err(|error| error.to_string())?;
+    let mut paths: Vec<&str> = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .filter(|(meta, path)| {
+            meta.split_whitespace().nth(1) == Some("blob") && path.ends_with(suffix)
+        })
+        .map(|(_, path)| path)
+        .collect();
+    paths.sort_unstable();
+    paths
+        .into_iter()
+        .map(|path| {
+            let spec = format!("{MAIN_REF}:{path}");
+            git(&["--git-dir", &repo, "cat-file", "blob", &spec])
+                .map(|text| (path.to_string(), text))
+                .map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+/// The branch a mirror-backed read takes its files from.
+const MAIN_REF: &str = "refs/heads/main";
+
 /// Whether a bare repository already has a branch.
 fn has_branch(repo: &Path, branch: &str) -> bool {
     ref_commit(repo, &format!("refs/heads/{branch}")).is_some()
