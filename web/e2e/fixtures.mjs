@@ -25,7 +25,26 @@
 
 import { readFileSync } from "node:fs";
 
-export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator"];
+export const SCENARIOS = [
+  "remote-operator",
+  "remote-readonly",
+  "local-operator",
+  "observe-452",
+  "observe-ext-403",
+  "observe-switch-452",
+];
+
+/** J-UI-09 Track 2B addresses: the Spawn-managed observe terminal whose
+ * scripted RFC6455 stream lives in fixture-server.mjs, and an external
+ * terminal whose attach ticket is refused 403. */
+export const OBSERVE_ADDRESS = "observe-452";
+export const OBSERVE_EXT_ADDRESS = "observe-ext-403";
+export const OBSERVE_UNDERLAY_MARKER = "SNAPSHOT-UNDERLAY-452";
+/** J-UI-09c switch-scope scenario: the two-agent roster lists the 403
+ * external A first and the live Spawn-managed B second. A carries its own
+ * distinct underlay marker so a scope switch is provable from the DOM. */
+export const OBSERVE_SWITCH_SCENARIO = "observe-switch-452";
+export const OBSERVE_EXT_UNDERLAY_MARKER = "SNAPSHOT-EXT-403-UNDERLAY";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -814,24 +833,36 @@ export function answer(scenario, url, state) {
   const now = Date.now();
   const path = url.pathname;
   const query = url.searchParams;
+  // J-UI-09 scenarios own only the agent observe reads (observeAnswer below
+  // and the attach simulator in fixture-server.mjs). Every shell/fleet/home
+  // builder is keyed by the four classic scenarios, so serve the known-good
+  // remote-operator shell for the surrounding chrome instead of indexing
+  // HOME.answers/HOME.nodes by an unknown scenario (which would throw inside
+  // the request listener).
+  const shellScenario =
+    scenario === OBSERVE_ADDRESS ||
+    scenario === OBSERVE_EXT_ADDRESS ||
+    scenario === OBSERVE_SWITCH_SCENARIO
+      ? "remote-operator"
+      : scenario;
   let match;
   switch (path) {
     case "/api/auth/session":
-      return authSession(scenario);
+      return authSession(shellScenario);
     case "/api/auth/devices":
       return devices(now);
     case "/api/overview":
-      return overview(now, scenario);
+      return overview(now, shellScenario);
     case "/api/home":
-      return home(now, scenario, state);
+      return home(now, shellScenario, state);
     case "/api/fleet":
-      return fleet(now, scenario, state);
+      return fleet(now, shellScenario, state);
     case "/api/attention":
-      return attention(now, scenario);
+      return attention(now, shellScenario);
     case "/api/alerts":
       return [];
     case "/api/approvals":
-      return approvals(now, scenario);
+      return approvals(now, shellScenario);
     case "/api/missions":
       return missions(now, query.get("summary") === "1");
     case "/api/hardware":
@@ -854,7 +885,187 @@ export function answer(scenario, url, state) {
     const after = Math.min(Number(query.get("after") ?? 0), 1e9);
     return session(now, scenario, decodeURIComponent(match[1]), after, Number(query.get("limit") ?? 300));
   }
+  const observe = observeAnswer(scenario, url, now);
+  if (observe !== undefined) return observe;
   return extraAnswer(scenario, url, now);
+}
+
+/**
+ * J-UI-09 Track 2B answers for the deep-linked Agents Console addresses.
+ * The attach-ticket POST and the RFC6455 upgrade are handled directly by
+ * fixture-server.mjs; here we answer the console's snapshot/events/queue
+ * reads with shapes web/src/agentRuntime.ts strictly parses. The snapshot
+ * carries the SNAPSHOT-UNDERLAY-452 marker so the Snapshot mode (and the
+ * live underlay) is asserted from the DOM.
+ *
+ * The `observe-switch-452` scenario additionally serves a two-agent
+ * discovery list (A = the 403 external, B = the live observe terminal) so
+ * J-UI-09c can prove the scoped `{address,generation}` reset and J-UI-09d
+ * can drive the mobile list/detail gate from a bare `#/agents` load.
+ */
+function observeAnswer(scenario, url, now) {
+  const path = url.pathname;
+  if (scenario === OBSERVE_SWITCH_SCENARIO) {
+    if (path === "/api/agents") return { agents: observeSwitchAgents(), count: 2 };
+    for (const address of [OBSERVE_EXT_ADDRESS, OBSERVE_ADDRESS]) {
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/snapshot$`).exec(path)) {
+        return observeSnapshot(address, address === OBSERVE_EXT_ADDRESS ? OBSERVE_EXT_UNDERLAY_MARKER : OBSERVE_UNDERLAY_MARKER);
+      }
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/events$`).exec(path)) {
+        return observeEventsReport(address, now);
+      }
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/queue$`).exec(path)) {
+        return { address, count: 0, queued_count: 0, items: [] };
+      }
+    }
+    return undefined;
+  }
+  if (scenario !== "observe-452" && scenario !== "observe-ext-403") return undefined;
+  const address = scenario === "observe-452" ? OBSERVE_ADDRESS : OBSERVE_EXT_ADDRESS;
+
+  if (path === "/api/agents") {
+    // The deep-linked address is selected from the hash; the discovery list
+    // stays empty so the roster never auto-selects another terminal.
+    return { agents: [], count: 0 };
+  }
+  let match;
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/snapshot$`).exec(path))) {
+    return observeSnapshot(address);
+  }
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/events$`).exec(path))) {
+    return observeEventsReport(address, now);
+  }
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/queue$`).exec(path))) {
+    return { address, count: 0, queued_count: 0, items: [] };
+  }
+  return undefined;
+}
+
+/** The two strictly-shaped DiscoveredTerminal rows for J-UI-09c/09d.
+ * A is the external 403 terminal (first row, so bare `#/agents`
+ * auto-selects it); B is the Spawn-managed live 160×32 observe terminal.
+ * Neither owner_session matches a fleet session id, so agentRoster keeps
+ * both in "This host's terminals" with unique data-agent-row-address. */
+function observeSwitchAgents() {
+  return [
+    {
+      address: OBSERVE_EXT_ADDRESS,
+      machine: null,
+      name: "external-ext-403",
+      origin: { kind: "external" },
+      state: { state: "live", pid: 4031 },
+      cwd: "/data01/external-ext",
+      title: "external-menu",
+      argv: ["python3", "external_menu.py"],
+      labels: {},
+      cols: 80,
+      rows: 24,
+      agent: null,
+      agent_status: "blocked",
+      turn: 0,
+      keep: true,
+    },
+    {
+      address: OBSERVE_ADDRESS,
+      machine: null,
+      name: "observe-shell-452",
+      origin: {
+        kind: "spawn_managed",
+        owner_session: "sess-observe-switch-452",
+        terminal_name: "observe-452",
+        workspace: "/data01/observe-452",
+      },
+      state: { state: "live", pid: 4614 },
+      cwd: "/data01/observe-452",
+      title: "observe-shell-452",
+      argv: ["bash"],
+      labels: { spawn_owner: "sess-observe-switch-452", spawn_terminal: "observe-452" },
+      cols: 160,
+      rows: 32,
+      agent: "claude",
+      agent_status: "idle",
+      turn: 12,
+      keep: false,
+    },
+  ];
+}
+
+/** A styled_vt snapshot whose lines name the Track 2B underlay marker. */
+function observeSnapshot(address, marker = OBSERVE_UNDERLAY_MARKER) {
+  const underlayLine = `${marker} 快照底图 · snapshot underlay`;
+  const isExt = address === OBSERVE_EXT_ADDRESS;
+  const rows = isExt ? 24 : 32;
+  // R3 P1 hit-test tooth: a real VT snapshot fills its declared grid with
+  // line boxes, so the centre of the observe host (which mirrors the
+  // snapshot content box) elementFromPoint lands on a <pre> line rather than
+  // the sparse container. Pad the three scripted lines with blank rows; the
+  // snapshot group scrolls internally, so page-level overflow is unaffected.
+  const scriptedLines = [
+    `spawn observe fixture (Track 2B / #452) ${address}`,
+    underlayLine,
+    "ready: the Live xterm layer overlays this snapshot",
+  ];
+  const paddedLines = [...scriptedLines];
+  while (paddedLines.length < rows) paddedLines.push("");
+  return {
+    address,
+    cols: isExt ? 80 : 160,
+    rows,
+    live_state: { state: "live", pid: isExt ? 4031 : 4614 },
+    title: isExt ? "observe-ext-shell-403" : "observe-shell-452",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 2, col: 0 },
+      alt_screen: false,
+      styled_lines: paddedLines,
+    },
+    plain_lines: paddedLines,
+    agent: isExt ? null : "claude",
+    agent_status: "idle",
+    rule: null,
+    blocker_visible: false,
+    choices: [],
+    guard: isExt ? "0x4030000000000001" : "0x4520000000000001",
+  };
+}
+
+/** An empty but fully-valid FusedEventsReport (every required summary
+ * sub-field present, as parseFusedEventsReport demands). */
+function observeEventsReport(address, now) {
+  return {
+    address,
+    engine: null,
+    session: null,
+    fidelity: "screen_only",
+    summary: {
+      health: { health: "healthy" },
+      discovery_status: { status: "no_live_pid" },
+      sources_observed: [],
+      in_flight_tools: [],
+      turn_count: 0,
+      tool_call_count: 0,
+      tool_error_count: 0,
+      error_count: 0,
+      blocked_count: 0,
+      usage_totals: {
+        last_model: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+      },
+      first_event_at_ms: now - 60_000,
+      last_event_at_ms: now,
+      last_tool_name: null,
+      last_error: null,
+    },
+    process_tree: null,
+    latest_key: null,
+    cursor_reset: false,
+    count: 0,
+    truncated: false,
+    events: [],
+  };
 }
 
 function costEntry(usd, input) {

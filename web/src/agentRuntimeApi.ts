@@ -2,7 +2,13 @@
 // Connects pure fetch helpers in `./agentRuntime.ts` with the dashboard's
 // shared Bearer token headers, ETag cache, and 401 auth gate signaling.
 
-import { apiHeaders, reportUnauthorizedStatus, subscribeAuthSync } from "./api";
+import {
+  AttachTicketHttpError,
+  attachTicketPath,
+  parseAttachTicketResponse,
+  type AttachTicketResponse,
+} from "./agentAttach.ts";
+import { apiHeaders, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
 import {
   agentEventsUrl,
   agentQueueItemUrl,
@@ -353,4 +359,56 @@ export function postGlobalAgentEventsSync(
     signal,
     onUnauthorized,
   });
+}
+
+/**
+ * Mint a one-shot observe WebSocket ticket for Issue #452 PR 2B (Track 2B).
+ * The attach state machine needs the precise HTTP status for its
+ * classification table (401 -> global auth gate + no retry; 403 -> forbidden;
+ * 404 -> manual retry; 429/5xx -> bounded auto-reconnect), so unlike the
+ * structured `AgentResult` wrappers this throws `AttachTicketHttpError` on
+ * every non-OK response instead of returning a result envelope.
+ */
+export async function postGlobalAgentAttachTicket(
+  address: string,
+  signal?: AbortSignal,
+): Promise<AttachTicketResponse> {
+  if (!validateTerminalAddress(address)) {
+    throw new AttachTicketHttpError(400, `invalid terminal address: ${address}`);
+  }
+  const url = attachTicketPath(address);
+  const res = await browserFetch(url, {
+    method: "POST",
+    headers: apiHeaders(),
+    signal,
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+  }
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = (await res.json()) as { error?: unknown; message?: unknown };
+      if (typeof body?.error === "string") detail = body.error;
+      else if (typeof body?.message === "string") detail = body.message;
+    } catch {
+      // Non-JSON error body: the status code alone drives classification.
+    }
+    throw new AttachTicketHttpError(
+      res.status,
+      detail
+        ? `attach-ticket ${res.status}: ${detail}`
+        : `attach-ticket request failed with status ${res.status}`,
+    );
+  }
+  const body: unknown = await res.json();
+  // P2-1: one shared strict parser for the wire contract (discriminator
+  // protocol/mode, exact subprotocol, non-empty token grammar, positive
+  // TTL). A 200 with a drifted body is a 502-class protocol failure rather
+  // than a socket opened on an unverified ticket shape.
+  const parsed = parseAttachTicketResponse(body);
+  if (parsed === null) {
+    throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");
+  }
+  return parsed;
 }

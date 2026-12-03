@@ -117,6 +117,7 @@ import {
   EVENTS_POLL_MS,
   QUEUE_POLL_MS,
   SNAPSHOT_POLL_MS,
+  SNAPSHOT_POLL_LIVE_MS,
   matchesSearch,
   primaryAgentStatus,
   queueModeForComposerIntent,
@@ -167,6 +168,56 @@ function useDraft(): Draft {
   return { text, set, version, release };
 }
 
+/**
+ * R2 P1-8 / R3 P2-2: the responsive visibility gate for the observe layer.
+ * The Agents console is a two-pane layout at Tailwind `md` (768px), and the
+ * observe surface is safe to mount at that same breakpoint: 768–1023px
+ * tablets attach Live with the detail pane side-by-side with the list.
+ * Below 768px the console shows the list OR the detail pane, and the live
+ * viewport mounts only while the mobile detail pane is open with a
+ * selection. `matchMedia` is read lazily with a `true` default so the
+ * MiniDom rendered harness (no matchMedia) and first paint on an unknown
+ * environment keep the desktop behavior; the subscription keeps the gate
+ * live across rotation/resize.
+ */
+const DESKTOP_VIEWPORT_QUERY = "(min-width: 768px)";
+
+function useDesktopViewport(): boolean {
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    try {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+        return true;
+      }
+      return window.matchMedia(DESKTOP_VIEWPORT_QUERY).matches;
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    let mql: MediaQueryList;
+    try {
+      mql = window.matchMedia(DESKTOP_VIEWPORT_QUERY);
+    } catch {
+      return;
+    }
+    setIsDesktopViewport(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsDesktopViewport(event.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    // Older Safari MediaQueryList only exposes addListener/removeListener.
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
+  }, []);
+
+  return isDesktopViewport;
+}
+
 interface AgentsConsoleViewProps {
   role: SessionRole;
   selectedAddress: string | null;
@@ -193,10 +244,27 @@ export function AgentsConsoleView({
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
   const [query, setQuery] = useState("");
   const [refreshSeq, setRefreshSeq] = useState(0);
+  // Track 2B: the Live @xterm observe viewport is the default screen source
+  // whenever the platform offers WebSocket. The operator can switch to the
+  // classic Snapshot poll; the choice lifts here so the snapshot poll cadence
+  // (5s while live underlay, 2s in Snapshot mode) follows the mode.
+  const [observeLive, setObserveLive] = useState<boolean>(
+    () => typeof WebSocket !== "undefined",
+  );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(
     () => selectedAddress !== null,
   );
   const [serverReadOnlyRefused, setServerReadOnlyRefused] = useState(false);
+  // R2 P1-8: desktop viewport always shows the split list+detail layout; on
+  // narrow viewports the observe layer exists only while the mobile detail
+  // pane is open for a selected terminal (bare #/agents list mounts no
+  // viewport and opens no attach socket).
+  const isDesktopViewport = useDesktopViewport();
+  // R2 P1-3/P1-7: the panel reports the EFFECTIVE live gate (scope matches,
+  // Live mode, visible, Direct Keyboard off); it drives the 5s vs 2s poll.
+  const [attachLive, setAttachLive] = useState(false);
+  const observeVisible =
+    isDesktopViewport || (mobileDetailOpen && selectedAddress !== null);
 
   const isReadOnly = role.kind === "viewer" || serverReadOnlyRefused;
   const { locale } = useLocale();
@@ -738,7 +806,14 @@ export function AgentsConsoleView({
       if (!pageHidden(document)) void tick();
     };
     void tick();
-    const timer = window.setInterval(() => void tick(), SNAPSHOT_POLL_MS);
+    // While the EFFECTIVE live xterm surface is on screen (scope matches the
+    // selection, Live mode, responsive gate open, Direct Keyboard off) the WS
+    // carries output, so the snapshot underlay only needs the slow 5s
+    // backstop. Connecting/fallback/Snapshot mode/Direct Keyboard/mobile list
+    // keep the classic 2s cadence.
+    const pollLive = observeLive && attachLive && observeVisible;
+    const pollMs = pollLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
+    const timer = window.setInterval(() => void tick(), pollMs);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
@@ -746,7 +821,23 @@ export function AgentsConsoleView({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [selectedAddress, refreshSeq, refreshSnapshotOnce]);
+  }, [
+    selectedAddress,
+    refreshSeq,
+    refreshSnapshotOnce,
+    observeLive,
+    attachLive,
+    observeVisible,
+  ]);
+
+  // Track 2B: the observe stream closed with 1000 because the PTY exited.
+  // Force an immediate snapshot refresh so the fallback/underlay shows the
+  // exited screen; the panel offers manual Retry for a fresh attach session.
+  const handleAttachTerminalExited = useCallback(() => {
+    if (!selectedAddress) return;
+    const ctrl = new AbortController();
+    void refreshSnapshotOnce(selectedAddress, true, ctrl.signal).catch(() => undefined);
+  }, [selectedAddress, refreshSnapshotOnce]);
 
   // Incremental observability events & process tree polling
   useEffect(() => {
@@ -834,6 +925,29 @@ export function AgentsConsoleView({
     }
     return { kind: "loading", address: selectedAddress, previous: null };
   }, [snapshotState, selectedAddress]);
+
+  // R3 P2-1: AgentScreenPanel is only rendered for a selected address whose
+  // snapshot is not a terminal gate (forbidden/unauthorized/not-found) — see
+  // the render branch below. When that presence flips true -> false (panel
+  // unmount, or an HTTP snapshot error removing the panel), force Observe
+  // mode off so the snapshot poll effect cannot stay pinned at the 5000 ms
+  // fallback cadence for a panel that no longer exists. The ref is seeded to
+  // the initial value and the reset is transition-only: on first mount with a
+  // bare list the panel is not yet rendered (selectedAddress === null), and
+  // the J-UI-09d tap-to-Live flow relies on observeLive staying at its
+  // default until the user picks an agent.
+  const agentScreenPanelRendered =
+    selectedAddress !== null &&
+    scopedSnapshotState.kind !== "forbidden_external" &&
+    scopedSnapshotState.kind !== "unauthorized" &&
+    scopedSnapshotState.kind !== "not_found";
+  const prevPanelRenderedRef = useRef(agentScreenPanelRendered);
+  useEffect(() => {
+    if (prevPanelRenderedRef.current && !agentScreenPanelRendered) {
+      setObserveLive(false);
+    }
+    prevPanelRenderedRef.current = agentScreenPanelRendered;
+  }, [agentScreenPanelRendered]);
 
   const scopedQueueState: AgentQueueLoadState = useMemo(() => {
     if (selectedAddress === null) return { kind: "idle" };
@@ -2034,13 +2148,21 @@ export function AgentsConsoleView({
         >
           {selectedAddress !== null && (
             <div className="mb-2 flex items-center justify-between gap-2 md:hidden">
-              <Button
+              {/* Native button with the legacy ui.tsx Button's exact classes:
+                  that primitive only forwards children/onClick/title/className
+                  and would drop the data-mobile-back E2E hook (J-UI-09d). */}
+              <button
+                type="button"
+                data-mobile-back=""
                 onClick={() => setMobileDetailOpen(false)}
-                className="pointer-coarse:h-11"
+                className={cx(
+                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-caption font-medium text-muted-foreground shadow-hairline transition-[color,box-shadow,background-color] hover:bg-surface-hover hover:text-foreground hover:shadow-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  "pointer-coarse:h-11",
+                )}
               >
                 <ArrowLeft size={14} />
                 {tr(locale, "终端列表", "Terminals")}
-              </Button>
+              </button>
               <span className="truncate font-mono text-caption text-muted-foreground">
                 {selectedAddress}
               </span>
@@ -2133,6 +2255,11 @@ export function AgentsConsoleView({
                 capabilities={capabilities}
                 actionSubmitting={actionSubmitting}
                 onChoiceClick={handleChoiceClick}
+                observeLive={observeLive}
+                onObserveModeChange={setObserveLive}
+                observeVisible={observeVisible}
+                onAttachLiveChange={setAttachLive}
+                onAttachTerminalExited={handleAttachTerminalExited}
                 locale={locale}
               />
 
