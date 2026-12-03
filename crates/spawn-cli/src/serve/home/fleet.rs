@@ -1,14 +1,14 @@
 //! Home's fleet parts: the cluster's nodes, the supervisor, the always-on
 //! agents and every agent by its status ([`super`]'s module docs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use super::missions::{Task, mission_name};
 use super::{CONTROL_PLANE, HealthReason, SupervisorDownCause, int, items, text};
-use crate::supervise::SUPERVISOR_SESSION;
+use crate::supervise::{Placement, SUPERVISOR_SESSION};
 
 // ---------------------------------------------------------------------------
 // The missions' view of the fleet
@@ -20,6 +20,19 @@ struct Resident {
     session_id: Option<String>,
     /// Approved: expected to run.
     approved: bool,
+    /// An open mission names it its resident with `objectives.placement`
+    /// `remote` ([`Placement::Remote`]): no terminal here is expected.
+    remote: bool,
+}
+
+/// An open task of a mission that names a resident (`objectives.resident`),
+/// as the board holds it: what the resident waits on when another worker
+/// holds it.
+struct MissionTask {
+    resident: String,
+    task: i64,
+    session_id: Option<String>,
+    agent_id: Option<String>,
 }
 
 /// A task an agent holds, as a row names it.
@@ -43,6 +56,11 @@ pub(in crate::serve) struct HomeTaskRef {
 pub(in crate::serve) struct Context {
     residents: Vec<Resident>,
     open_tasks: BTreeMap<String, HomeTaskRef>,
+    /// The open tasks of the missions that name a resident.
+    mission_tasks: Vec<MissionTask>,
+    /// How many tasks on the board are open; none when the board was not
+    /// read (then the fleet is never taken for idle).
+    open: Option<usize>,
 }
 
 impl Context {
@@ -50,12 +68,16 @@ impl Context {
     pub(in crate::serve) fn new(board: Option<&Value>) -> Self {
         let mut residents = Vec::new();
         let mut open_tasks: BTreeMap<String, HomeTaskRef> = BTreeMap::new();
+        let mut mission_tasks = Vec::new();
         let Some(board) = board else {
             return Self {
                 residents,
                 open_tasks,
+                mission_tasks,
+                open: None,
             };
         };
+        let remote = remote_residents(board);
         for resident in items(board, "residents") {
             let state = text(resident, "state").unwrap_or_default();
             if state == "retired" {
@@ -69,18 +91,32 @@ impl Context {
                 .or_else(|| session_id.clone())
                 .unwrap_or_else(|| "resident".to_string());
             residents.push(Resident {
+                remote: remote.contains(name.as_str()),
                 name,
                 agent_id,
                 session_id,
                 approved: state == "approved",
             });
         }
+        let mut open = 0;
         for mission in items(board, "missions") {
             let name = mission_name(mission);
+            let resident = mission
+                .pointer("/objectives/resident")
+                .and_then(Value::as_str);
             for raw in items(mission, "tasks") {
                 let task = Task::new(raw, mission);
                 if !task.is_open() {
                     continue;
+                }
+                open += 1;
+                if let (Some(resident), Some(id)) = (resident, int(raw, "id")) {
+                    mission_tasks.push(MissionTask {
+                        resident: resident.to_string(),
+                        task: id,
+                        session_id: text(raw, "session_id").map(str::to_string),
+                        agent_id: text(raw, "agent_id").map(str::to_string),
+                    });
                 }
                 let held = HomeTaskRef {
                     mission_id: int(mission, "id"),
@@ -107,6 +143,79 @@ impl Context {
         Self {
             residents,
             open_tasks,
+            mission_tasks,
+            open: Some(open),
+        }
+    }
+
+    /// Whether the board was read and holds no open task: the fleet is
+    /// idle, and has no work a lost node could be holding.
+    pub(in crate::serve) fn idle(&self) -> bool {
+        self.open == Some(0)
+    }
+
+    /// Where `resident` runs: remotely when an open mission says so, else
+    /// a terminal here, in its session (`id` when the board names none).
+    fn placement(resident: &Resident, id: &str) -> Placement {
+        if resident.remote {
+            Placement::Remote
+        } else {
+            Placement::Local {
+                session: resident
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| id.to_string()),
+            }
+        }
+    }
+
+    /// What `resident` is doing. A resident placed here is down when its
+    /// best `row` does not run ([`missing_reason`]); one placed remotely is
+    /// never down for want of a terminal here. Otherwise it works on the
+    /// open task it holds, waits on the open tasks other workers hold in
+    /// the missions it is the resident of, or is idle.
+    fn resident_state(
+        &self,
+        resident: &Resident,
+        row: Option<&Value>,
+        placement: &Placement,
+    ) -> ResidentState {
+        if let Placement::Local { .. } = placement
+            && let Some(reason) = missing_reason(row)
+        {
+            return ResidentState::Down(reason);
+        }
+        let mine = |session: Option<&String>, agent: Option<&String>| {
+            (session.is_some() && session == resident.session_id.as_ref())
+                || (agent.is_some() && agent == resident.agent_id.as_ref())
+        };
+        let held = resident
+            .session_id
+            .as_deref()
+            .and_then(|session| self.open_tasks.get(session))
+            .or_else(|| {
+                resident
+                    .agent_id
+                    .as_deref()
+                    .and_then(|agent| self.open_tasks.get(agent))
+            })
+            .and_then(|task| task.task_id);
+        if let Some(task) = held {
+            return ResidentState::Working { task };
+        }
+        let children: Vec<i64> = self
+            .mission_tasks
+            .iter()
+            .filter(|open| {
+                open.resident == resident.name
+                    && !mine(open.session_id.as_ref(), open.agent_id.as_ref())
+            })
+            .map(|open| open.task)
+            .collect();
+        if children.is_empty() {
+            ResidentState::Idle
+        } else {
+            ResidentState::Waiting { children }
         }
     }
 
@@ -124,6 +233,26 @@ impl Context {
             .and_then(|session| self.open_tasks.get(session))
             .or_else(|| text(row, "agent_id").and_then(|agent| self.open_tasks.get(agent)))
     }
+}
+
+/// The residents an open mission of the board runs remotely
+/// (`objectives.placement` `remote`, [`Placement::Remote`]), by name.
+fn remote_residents(board: &Value) -> BTreeSet<String> {
+    items(board, "missions")
+        .filter(|mission| matches!(text(mission, "state"), Some("open" | "active")))
+        .filter(|mission| {
+            mission
+                .pointer("/objectives/placement")
+                .and_then(Value::as_str)
+                == Some("remote")
+        })
+        .filter_map(|mission| {
+            mission
+                .pointer("/objectives/resident")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Delivered work outranks a task still queued for delivery; then the
@@ -375,7 +504,17 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
 }
 
 /// The nodes' reasons: the lost workers, then the degraded ones.
-pub(in crate::serve) fn node_reasons(cluster: &ClusterNodesSummary) -> Vec<HealthReason> {
+///
+/// Healthy idle (owner acceptance standard #1): while the fleet is `idle`
+/// (the board was read and holds no open task) and at least one worker is
+/// live, a lost worker is history, not an outage: nothing waits on it and
+/// the cluster has capacity, so it pins no `degraded`. A lost worker still
+/// says so whenever work is open (it may be what the work waits on) or no
+/// worker is live (the cluster has lost its capacity).
+pub(in crate::serve) fn node_reasons(
+    cluster: &ClusterNodesSummary,
+    idle: bool,
+) -> Vec<HealthReason> {
     let named = |state: NodeState| -> Vec<String> {
         cluster
             .nodes
@@ -386,7 +525,9 @@ pub(in crate::serve) fn node_reasons(cluster: &ClusterNodesSummary) -> Vec<Healt
     };
     let mut reasons = Vec::new();
     let lost = named(NodeState::Lost);
-    if !lost.is_empty() {
+    // Idle with a live worker: a lost one is history (nothing waits on it).
+    let history = idle && !named(NodeState::Live).is_empty();
+    if !lost.is_empty() && !history {
         reasons.push(HealthReason::NodeOffline { nodes: lost });
     }
     let degraded = named(NodeState::Degraded);
@@ -736,6 +877,30 @@ pub(in crate::serve) enum MissingReason {
     Unreachable,
 }
 
+/// What a resident is doing ([`Context::resident_state`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum ResidentState {
+    /// It holds no open task and none of its missions' tasks is open.
+    Idle,
+    /// It holds open task `task`.
+    Working { task: i64 },
+    /// Other workers hold these open tasks of the missions it is the
+    /// resident of.
+    Waiting { children: Vec<i64> },
+    /// Placed here, and its terminal does not run.
+    Down(MissingReason),
+}
+
+/// One resident of `always_on`: where it runs and what it is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct AlwaysOnResident {
+    pub(in crate::serve) name: String,
+    /// Placed remotely ([`Placement::Remote`]): no terminal here.
+    pub(in crate::serve) remote: bool,
+    pub(in crate::serve) state: ResidentState,
+}
+
 /// An always-on agent expected to run that does not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(in crate::serve) struct MissingAlwaysOn {
@@ -754,6 +919,8 @@ pub(in crate::serve) struct AlwaysOnSummary {
     /// Automatic restarts of always-on agents in the last 24 h.
     pub(in crate::serve) restarts_24h: i64,
     pub(in crate::serve) missing: Vec<MissingAlwaysOn>,
+    /// Every expected resident, by the board's order.
+    pub(in crate::serve) residents: Vec<AlwaysOnResident>,
 }
 
 impl AlwaysOnSummary {
@@ -770,17 +937,32 @@ impl AlwaysOnSummary {
     }
 }
 
-/// One always-on agent expected, and its best row.
-struct Expected<'a> {
+/// One always-on agent expected, and why it does not run, if it does not.
+struct Expected {
     id: String,
     role: AlwaysOnRole,
     name: String,
-    row: Option<&'a Value>,
+    down: Option<MissingReason>,
+}
+
+/// Why an agent whose best row is `row` does not run: no row, an ended
+/// one, or one no Bridge vouches for; none when it is live and watched.
+fn missing_reason(row: Option<&Value>) -> Option<MissingReason> {
+    match row.map(bucket) {
+        None => Some(MissingReason::NoSession),
+        Some(None) => Some(MissingReason::Ended),
+        Some(Some(AgentLiveBucket::Unreachable)) => Some(MissingReason::Unreachable),
+        Some(Some(_)) => None,
+    }
 }
 
 /// `always_on`: the supervisor (when this host runs one, or a supervisor
 /// session is on the board) and every approved resident, or one not retired
-/// that has a session; each runs when its best row is live and watched.
+/// that has a session. The supervisor and a resident placed here run when
+/// their best row is live and watched; a resident placed remotely
+/// ([`Placement::Remote`]) runs where the dispatch puts its work, so it is
+/// never missing for want of a terminal here (its state is read from its
+/// missions' tasks).
 pub(in crate::serve) fn always_on(
     rows: &[Value],
     context: &Context,
@@ -788,6 +970,7 @@ pub(in crate::serve) fn always_on(
     restarts_24h: i64,
 ) -> AlwaysOnSummary {
     let mut expected = Vec::new();
+    let mut residents = Vec::new();
     let supervisor = supervisor_row(rows);
     if supervised || supervisor.is_some() {
         expected.push(Expected {
@@ -797,7 +980,7 @@ pub(in crate::serve) fn always_on(
                 .to_string(),
             role: AlwaysOnRole::Supervisor,
             name: "supervisor".to_string(),
-            row: supervisor,
+            down: missing_reason(supervisor),
         });
     }
     for resident in &context.residents {
@@ -812,41 +995,48 @@ pub(in crate::serve) fn always_on(
         if !resident.approved && row.is_none() {
             continue;
         }
-        expected.push(Expected {
-            id: resident
-                .session_id
-                .clone()
-                .or_else(|| resident.agent_id.clone())
-                .unwrap_or_else(|| resident.name.clone()),
-            role: AlwaysOnRole::Resident,
-            name: resident.name.clone(),
-            row,
-        });
-    }
-    let mut running = 0;
-    let mut missing = Vec::new();
-    for agent in &expected {
-        let reason = match agent.row.map(bucket) {
-            None => MissingReason::NoSession,
-            Some(None) => MissingReason::Ended,
-            Some(Some(AgentLiveBucket::Unreachable)) => MissingReason::Unreachable,
-            Some(Some(_)) => {
-                running += 1;
-                continue;
+        let id = resident
+            .session_id
+            .clone()
+            .or_else(|| resident.agent_id.clone())
+            .unwrap_or_else(|| resident.name.clone());
+        let placement = Context::placement(resident, &id);
+        let state = context.resident_state(resident, row, &placement);
+        let down = match &state {
+            ResidentState::Down(reason) => Some(*reason),
+            ResidentState::Idle | ResidentState::Working { .. } | ResidentState::Waiting { .. } => {
+                None
             }
         };
-        missing.push(MissingAlwaysOn {
-            id: agent.id.clone(),
-            role: agent.role,
-            name: agent.name.clone(),
-            reason,
+        residents.push(AlwaysOnResident {
+            name: resident.name.clone(),
+            remote: placement == Placement::Remote,
+            state,
+        });
+        expected.push(Expected {
+            id,
+            role: AlwaysOnRole::Resident,
+            name: resident.name.clone(),
+            down,
         });
     }
+    let missing: Vec<MissingAlwaysOn> = expected
+        .iter()
+        .filter_map(|agent| {
+            agent.down.map(|reason| MissingAlwaysOn {
+                id: agent.id.clone(),
+                role: agent.role,
+                name: agent.name.clone(),
+                reason,
+            })
+        })
+        .collect();
     AlwaysOnSummary {
-        running,
+        running: expected.len() - missing.len(),
         expected: expected.len(),
         restarts_24h,
         missing,
+        residents,
     }
 }
 

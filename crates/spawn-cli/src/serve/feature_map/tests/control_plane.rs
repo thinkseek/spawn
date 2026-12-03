@@ -293,3 +293,72 @@ fn external_mission_preserves_missing_backlog_error_even_with_cp_fallback() {
     assert_eq!(answer["missions"][0]["backlog_mode"], "error");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 3: a mission whose backlog is a directory of its source's main
+/// (`backlog_mirror`) reads its registry from that mirror at main, never
+/// from this host's disk or the control plane's registry; with no registry
+/// on main and none named, each objective is its own capability, quietly;
+/// a named one main does not hold says so.
+#[test]
+fn a_mirror_backed_mission_reads_its_registry_at_main() {
+    use crate::sources::test_git;
+    let (dir, reg_path) = write_cp_fallback_fixture();
+    let work = dir.join("acme");
+    std::fs::create_dir_all(work.join("docs/feature-map")).expect("the registry's place");
+    std::fs::copy(&reg_path, work.join("docs/feature-map/registry.json")).expect("the registry");
+    let path = work.display().to_string();
+    test_git(&["init", "-q", "-b", "main", &path]).expect("init");
+    test_git(&["-C", &path, "add", "-A"]).expect("add");
+    test_git(&["-C", &path, "commit", "-q", "-m", "registry"]).expect("commit");
+    let mirror = work.join(".git").display().to_string();
+    let canonical_spawn = Path::new("/home/worker/.local/share/spawn-rsi/missions/spawn.git");
+    let cp = super::ControlPlaneFallback {
+        registry: Path::new("/nonexistent/control-plane/registry.json"),
+        canonical_spawn_repo: Some(canonical_spawn),
+    };
+    let mission = json!({
+        "id": 9,
+        "text": "acme: Core",
+        "state": "open",
+        "sources": [path],
+        "accept": "gate",
+        "backlog": "rsi/backlog/core",
+        "backlog_mirror": mirror,
+        "backlog_error": null,
+        "features_file": null,
+        "objectives": [{"id": 1, "title": "One"}],
+    });
+    let (specs, mapping) = super::specs_for_with_fallback(&mission, Some(cp));
+    assert_eq!(specs.len(), 2, "{mapping}");
+    assert_eq!(mapping["kind"], "file");
+    assert_eq!(mapping["path"], "main:docs/feature-map/registry.json");
+    assert_eq!(mapping["mirror"], true);
+    assert_eq!(mapping["error"], Value::Null);
+
+    let mut named = mission.clone();
+    named["features_file"] = json!("docs/missing.json");
+    let (specs, mapping) = super::specs_for_with_fallback(&named, Some(cp));
+    assert_eq!(specs.len(), 1, "the objective is its own capability");
+    assert_eq!(mapping["kind"], "objectives");
+    assert_eq!(
+        mapping["error"],
+        "main:docs/missing.json is not in the source's main"
+    );
+
+    let mut bare = mission.clone();
+    bare["backlog_mirror"] = json!(dir.join("empty.git").display().to_string());
+    test_git(&[
+        "init",
+        "-q",
+        "--bare",
+        "-b",
+        "main",
+        &dir.join("empty.git").display().to_string(),
+    ])
+    .expect("an empty mirror");
+    let (specs, mapping) = super::specs_for_with_fallback(&bare, Some(cp));
+    assert_eq!(specs.len(), 1);
+    assert_eq!(mapping["kind"], "objectives");
+    assert!(mapping["error"].is_string(), "main is unborn: {mapping}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

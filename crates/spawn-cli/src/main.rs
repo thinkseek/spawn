@@ -11,7 +11,9 @@
 //! - `tick` runs one Bridge and Observer pass.
 //! - `loop` runs the fleet until killed: Bridge, Observer, dispatcher and
 //!   the supervisor's liveness rule.
-//! - `mission`, `task`, `resident` manage the mission layer; `objective`
+//! - `mission`, `task`, `resident` manage the mission layer; `project up`
+//!   makes one resident and one objective mission per FeatureMap domain of
+//!   a source (Phase 3); `objective`
 //!   retires an objective; `verify` records an objective's verification
 //!   after its landing and lists what is landed and not verified.
 //! - `follow-up` sets, lists and cancels the dispatcher's scheduled
@@ -168,6 +170,7 @@ const MORE_USAGE: &str = concat!(
      spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]\n       \
      spawn context show <digest> [--cas-dir <dir>]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
+     spawn project up --source <path|url> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
      spawn scratch renew <dir> [--lease-hours <h>]\n       \
      spawn scratch release <dir>\n       \
@@ -405,6 +408,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[objectives::RETIRE_USAGE],
         run: objectives::command,
+    },
+    Command {
+        name: "project",
+        aliases: &[],
+        usage: &[objectives::project::USAGE],
+        run: objectives::project::command,
     },
     Command {
         name: "follow-up",
@@ -1045,7 +1054,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 42, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 43, "the commands: {words:?}");
     }
 
     #[test]

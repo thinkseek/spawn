@@ -310,7 +310,7 @@ pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,
 };
-pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest};
+pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep};
 pub use nodes::StoreConnector;
 pub use passfile::resolve_passfile_path;
 pub use provenance::{

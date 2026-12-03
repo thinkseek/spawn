@@ -61,11 +61,14 @@ pub(crate) fn step(state: &mut Recovery, world: &World<'_>) -> Result<Vec<String
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| format!("recovery sessions: {error}"))?;
+    // A resident placed remotely has no terminal here to recover: its
+    // continuity is the dispatch's (`crate::supervise::Placement`).
     let residents: BTreeMap<String, String> = store
         .residents_to_keep()
         .map_err(|error| error.to_string())?
         .into_iter()
-        .map(|(_, session, charter)| (session, charter))
+        .filter(|resident| !resident.remote)
+        .map(|resident| (resident.session_id, resident.charter))
         .collect();
     let retired: Vec<String> = store
         .retired_residents()
