@@ -32,9 +32,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use spawn_core::node_proto::grant::AgentInputs;
-use spawn_postgres::{DeliveryFence, PostgresStore, RemoteAgentRevision, RemoteJobSpec};
+use spawn_postgres::{PostgresStore, RemoteAgentRevision};
 
 use crate::agent_jobs::{self, Remote};
 use crate::integrate::AgentResults;
@@ -50,8 +48,6 @@ pub(crate) mod judge_t1;
 pub(crate) mod watchdog;
 
 use effect_pool::{EffectKey, EffectOutcome, EffectPool, SubmitError};
-
-const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget ...]\n";
 
 /// Default cap on a task's revision rounds the automatic re-dispatch
 /// drives (the initial delivery is not a revision). Past it the task waits
@@ -200,180 +196,17 @@ pub(crate) fn refresh_mirror_bounded(
     .map_err(|error| format!("could not refresh {path} from {source}: {error}"))
 }
 
-/// Task facts read at re-dispatch time for revision validation and prompting.
-#[derive(Debug, Clone, Deserialize)]
-struct RedispatchTaskFacts {
-    mission_id: i64,
-    state: String,
-    #[serde(default)]
-    revisions: i32,
-    #[serde(default)]
-    review_note: Option<String>,
-    #[serde(default)]
-    brief: String,
-    agent_id: String,
-    session_id: String,
-    #[serde(default)]
-    source: Option<String>,
-    #[serde(default)]
-    contracted: bool,
-}
-
-fn validate_revision_facts<'a>(
-    row: &RemoteAgentRevision,
-    facts: &'a RedispatchTaskFacts,
-) -> Result<&'a str, String> {
-    if facts.state != "revise" {
-        return Err(format!(
-            "task {} is {}: only a sent-back task may be automatically re-dispatched",
-            row.task_id, facts.state
-        ));
-    }
-    if facts.revisions != row.revisions {
-        return Err(format!(
-            "task {} moved from revision {} to {}; refusing stale queued re-dispatch",
-            row.task_id, row.revisions, facts.revisions
-        ));
-    }
-    if facts.mission_id != row.mission_id {
-        return Err(format!(
-            "task {} mission {} changed from submitted mission {}",
-            row.task_id, facts.mission_id, row.mission_id
-        ));
-    }
-    if facts.contracted {
-        return Err(format!(
-            "task {} has a contract: its report is a handoff sealed under it, which a remote \
-             agent does not seal; deliver it to a session on this host",
-            row.task_id
-        ));
-    }
-    facts.source.as_deref().ok_or_else(|| {
-        format!(
-            "task {}'s mission has no source: a remote agent works on a repository",
-            row.task_id
-        )
-    })
-}
-
-fn check_agent_bound(
-    store: &PostgresStore,
-    task: i64,
-    agent: &str,
-    source: &str,
-) -> Result<(), String> {
-    let bound = store
-        .agent_source(agent)
-        .map_err(|error| format!("task {task}: {error}"))?;
-    match bound {
-        Some(Some(bound)) if bound == source => Ok(()),
-        other => {
-            let works_on = match &other {
-                Some(Some(other)) => other.as_str(),
-                Some(None) => "a scratch workspace",
-                None => "the default repository",
-            };
-            Err(format!(
-                "task {task}'s agent {agent} works on {works_on}, not on its mission's source \
-                 {source}: deliver it to a session on this host"
-            ))
-        }
-    }
-}
-
-fn revise_task_prompt(
-    task: i64,
-    facts: &RedispatchTaskFacts,
-    sync: Option<&crate::remote_main_sync::MainSync>,
-) -> Result<String, String> {
-    let note = facts
-        .review_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .unwrap_or("see the review");
-    let compose = |note: &str, sync_block: &str| {
-        let mut text = format!(
-            "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
-             work is on your branch, where this session starts.",
-            facts.brief.trim_end()
-        );
-        if !sync_block.is_empty() {
-            text.push_str("\n\n");
-            text.push_str(sync_block);
-        }
-        text
-    };
-    let skeleton_base = agent_jobs::prompt(&compose("", ""))?;
-    let slack = agent_jobs::MAX_PROMPT_BYTES.saturating_sub(skeleton_base.len());
-    let sync_budget = slack
-        .saturating_sub(2)
-        .min(crate::remote_main_sync::SYNC_BLOCK_MAX_BYTES);
-    let sync_block = crate::remote_main_sync::prompt_block_budgeted(sync, sync_budget);
-    let skeleton = agent_jobs::prompt(&compose("", &sync_block))?;
-    let room = agent_jobs::MAX_PROMPT_BYTES.saturating_sub(skeleton.len());
-    agent_jobs::prompt(&compose(&bounded_note(note, room), &sync_block))
-}
-
-fn bounded_note(note: &str, room: usize) -> String {
-    if note.len() <= room {
-        return note.to_string();
-    }
-    let Some(kept) = room.checked_sub(NOTE_CUT.len()) else {
-        return String::new();
-    };
-    let mut head = kept * 3 / 5;
-    while !note.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = note.len() - (kept - head);
-    while !note.is_char_boundary(tail) {
-        tail += 1;
-    }
-    format!("{}{NOTE_CUT}{}", &note[..head], &note[tail..])
-}
-
-fn check_remote_inputs(spec: &RemoteJobSpec) -> Result<(), String> {
-    let inputs: AgentInputs = serde_json::from_value(spec.spec["inputs"].clone())
-        .map_err(|error| format!("the agent's inputs: {error}"))?;
-    inputs
-        .validate()
-        .map_err(|error| format!("the agent's inputs: {error:?}"))
-}
-
-/// Dispatch one waiting remote revision while preserving its prior engine,
-/// model and timeout and fencing delivery strictly on `row.revisions`.
+/// Dispatch one waiting remote revision through the one remote delivery
+/// ([`agent_jobs::dispatch_revision`]: its context pack and contract fence
+/// among it), preserving its prior engine, model and timeout and fenced on
+/// the revision `row` read.
 fn dispatch_remote_row(
     store: &PostgresStore,
     root: &Path,
     row: &RemoteAgentRevision,
 ) -> Result<(), String> {
-    let task = row.task_id;
-    let value = store
-        .task_remote_facts(task)
-        .map_err(|error| format!("task {task}: {error}"))?
-        .ok_or_else(|| format!("no task {task}"))?;
-    let facts: RedispatchTaskFacts =
-        serde_json::from_value(value).map_err(|error| format!("task {task}: {error}"))?;
-    let source = validate_revision_facts(row, &facts)?;
-    check_agent_bound(store, task, &facts.agent_id, source)?;
-    revise_task_prompt(task, &facts, None)?;
-    let returned = store
-        .agent_remote_return_head(&facts.agent_id)
-        .map_err(|error| format!("task {task}: {error}"))?;
-    let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
-    let base = crate::integrate::publish_agent_base(
-        root,
-        source,
-        &facts.agent_id,
-        true,
-        returned.as_ref().map(|(_, commit)| commit.as_str()),
-        &crate::config::env_value,
-    )?;
-    let prompt = revise_task_prompt(task, &facts, Some(&base.main_sync))?;
-    let job_id = crate::integrate::agent_job_id(&base.base);
     let remote = Remote {
-        task,
+        task: row.task_id,
         engine: row
             .engine
             .clone()
@@ -384,45 +217,12 @@ fn dispatch_remote_row(
             .timeout_s
             .unwrap_or(agent_jobs::DEFAULT_TIMEOUT.as_secs()),
     };
-    let spec = agent_jobs::job_spec(&agent_jobs::Job {
-        id: &job_id,
-        task,
-        mission: facts.mission_id,
-        repo: &base.repo,
-        base: &base.base,
-        prompt: &prompt,
-        remote: &remote,
-        artifacts: std::slice::from_ref(&base.baseline),
-    });
-    check_remote_inputs(&spec)?;
-    let mode = agent_jobs::DispatchMode::Auto;
-    if mode == agent_jobs::DispatchMode::Auto
-        && !store
-            .mission_remote_dispatch_open(facts.mission_id)
-            .map_err(|error| format!("task {task}: {error}"))?
-    {
-        return Err(format!(
-            "task {task}: mission {} is paused or halted (or no longer open/active); automatic \
-             re-dispatch is skipped before delivery",
-            facts.mission_id
-        ));
-    }
-    let fence = DeliveryFence {
+    let revision = agent_jobs::Revision {
+        mission: row.mission_id,
         revisions: row.revisions,
-        agent_id: &facts.agent_id,
-        session_id: &facts.session_id,
     };
-    let delivered = store
-        .task_delivered_remote_fenced(task, &fence, &spec, Some(expected_gen))
-        .map_err(|error| format!("task {task}: {error}"))?;
-    if !delivered {
-        return Err(format!(
-            "task {task} was not delivered at revision {}: its state or revision changed before \
-             delivery",
-            row.revisions
-        ));
-    }
-    Ok(())
+    agent_jobs::dispatch_revision(store, root, &remote, &crate::config::env_value, revision)
+        .map(drop)
 }
 
 /// The state key: a task and the revision round it is waiting in.
@@ -816,47 +616,27 @@ mod tests {
 
     #[test]
     fn revision_fence_rejects_advanced_or_non_revise_facts() {
-        let base_row = row(10, 2);
-        let matching = RedispatchTaskFacts {
-            mission_id: 3,
-            state: "revise".to_string(),
+        let read = agent_jobs::Revision {
+            mission: 3,
             revisions: 2,
-            review_note: None,
-            brief: "fix it".to_string(),
-            agent_id: "a1".to_string(),
-            session_id: "s1".to_string(),
-            source: Some("https://example.invalid/repo.git".to_string()),
-            contracted: false,
         };
-        assert_eq!(
-            validate_revision_facts(&base_row, &matching).unwrap(),
-            "https://example.invalid/repo.git"
+        read.check(10, "revise", 3, 2)
+            .expect("still the revision read");
+        let advanced = read.check(10, "revise", 3, 3).unwrap_err();
+        assert!(
+            advanced.contains("moved from revision 2 to 3"),
+            "{advanced}"
         );
-
-        let advanced = RedispatchTaskFacts {
-            revisions: 3,
-            ..matching.clone()
-        };
-        let err = validate_revision_facts(&base_row, &advanced).unwrap_err();
-        assert!(err.contains("moved from revision 2 to 3"), "{err}");
-
-        let wrong_state = RedispatchTaskFacts {
-            state: "delivered".to_string(),
-            ..matching.clone()
-        };
-        assert!(validate_revision_facts(&base_row, &wrong_state).is_err());
-
-        let wrong_mission = RedispatchTaskFacts {
-            mission_id: 99,
-            ..matching.clone()
-        };
-        assert!(validate_revision_facts(&base_row, &wrong_mission).is_err());
-
-        let contracted = RedispatchTaskFacts {
-            contracted: true,
-            ..matching
-        };
-        assert!(validate_revision_facts(&base_row, &contracted).is_err());
+        let wrong_state = read.check(10, "delivered", 3, 2).unwrap_err();
+        assert!(
+            wrong_state.contains("only a sent-back task"),
+            "{wrong_state}"
+        );
+        let wrong_mission = read.check(10, "revise", 99, 2).unwrap_err();
+        assert!(
+            wrong_mission.contains("changed from submitted mission 3"),
+            "{wrong_mission}"
+        );
     }
 
     #[test]
