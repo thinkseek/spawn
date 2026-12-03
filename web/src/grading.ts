@@ -1,3 +1,8 @@
+import {
+  isRecord as isObject,
+  readOptionalText as optionalText,
+  readOptionalNumber as optionalNumber,
+} from "./wire.ts";
 // Read model for `/api/grading`: normalizes the grading catalog and groups
 // presets by the top-down 3-tier model stack (`T3 top-decision`, `T2 mainline`,
 // `T1 mechanical-offload`), degrading gracefully when fields are absent.
@@ -79,20 +84,6 @@ export interface TaskGradingSummary {
   modelLabel: string | null;
   executionProfile: string | null;
   reworkStepUp: TaskReworkStepUp | null;
-}
-
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 export function normalizeSkillGrade(value: unknown): SkillGrade | null {

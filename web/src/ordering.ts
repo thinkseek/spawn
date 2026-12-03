@@ -725,14 +725,6 @@ export function effectiveSnapshotFreshness(
   return snapshotFreshness(freshnessAt, now, latestNodeBeatMs, locale);
 }
 
-/** How long an agent's current execution has run, while it runs. */
-export function uptimeMs(
-  agent: Pick<FleetAgent, "live" | "started_at_ms">,
-  now = Date.now(),
-): number | null {
-  return agent.live && agent.started_at_ms !== null ? Math.max(0, now - agent.started_at_ms) : null;
-}
-
 /** Liveness of the always-on agents, as the health strip's first cell reads it. */
 export interface Liveness {
   /** Always-on agents (the supervisor and the residents) and how many run. */

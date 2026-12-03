@@ -1,3 +1,4 @@
+import { readObject as record, readNumber as num, readOptionalNumber as maybeNum } from "./wire.ts";
 // How the fleet decides, for the scorecard (design-ui-information §2.8: the
 // two health cards moved from home). One window's figures in one shape:
 // the page reads the Scorecard's window from /api/scorecard/fleet (objective
@@ -80,20 +81,6 @@ const WINDOW_WORDS: Record<string, string> = { "24h": "24 h", "7d": "7 d", "30d"
 /** A window's name in words: "7d" is "7 d". */
 export function windowWords(window: string): string {
   return WINDOW_WORDS[window] ?? window;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function num(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function maybeNum(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /** A window's figures, from /api/scorecard/fleet's answer (read leniently:

@@ -1,3 +1,4 @@
+import { isRecord as isObject, readOptionalText as text } from "./wire.ts";
 // The Show view's model, kept pure so `node --test` checks it without a
 // browser: which scene path each logged event travels, which compute nodes
 // are on stage, and the few live numbers. The view (components/show/)
@@ -74,14 +75,6 @@ export function controlRecord(event: LogEvent): Record<string, unknown> | null {
   const detail = event.detail;
   if (!isObject(detail) || !isObject(detail.record)) return null;
   return detail.record;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
 }
 
 /** The node an event comes from: the agent that did it, or the control

@@ -27,16 +27,6 @@ export { missionName };
 
 export type Phase = "queued" | "working" | "review" | "gate" | "landing" | "revise";
 
-/** Display order of the phases (the legend's). */
-export const PHASES: readonly Phase[] = [
-  "queued",
-  "working",
-  "review",
-  "gate",
-  "landing",
-  "revise",
-];
-
 export const PHASE_LABEL: Record<Phase, string> = {
   queued: "assigned",
   working: "working",

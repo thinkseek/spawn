@@ -1,6 +1,7 @@
 "use client";
 
-import { createElement, type ComponentPropsWithRef, type ReactNode } from "react";
+import type { ComponentPropsWithRef, ReactNode } from "react";
+import { Glyph, type HugeIcon } from "./hugeicon.tsx";
 
 /*
  * Empty State – a single self-contained file, clean style.
@@ -10,7 +11,7 @@ import { createElement, type ComponentPropsWithRef, type ReactNode } from "react
  */
 
 /** An icon from Hugeicons (e.g. `import { Plug01Icon } from "@hugeicons/core-free-icons"`) – drawn inline */
-export type HugeIcon = readonly (readonly [string, { readonly [key: string]: string | number }])[];
+export type { HugeIcon } from "./hugeicon.tsx";
 
 export type EmptyStateProps = Omit<ComponentPropsWithRef<"div">, "title"> & {
   /** What's empty, e.g. "No schedules yet" */
@@ -38,7 +39,7 @@ export function EmptyState({ title, text, action, icon = FILE, bare, tall, class
         {/* icon={null}: no tile at all, the title moves up */}
         {icon != null && icon !== false && (
           <span className="ui-estc__icon" aria-hidden="true">
-            <Glyph icon={icon} />
+            <Glyph icon={icon} stroke={1.9} />
           </span>
         )}
         <p className="ui-estc__title">{title}</p>
@@ -49,21 +50,6 @@ export function EmptyState({ title, text, action, icon = FILE, bare, tall, class
   );
 }
 
-const isHugeIcon = (icon: unknown): icon is HugeIcon =>
-  Array.isArray(icon) && icon.length > 0 && icon.every((part) => Array.isArray(part) && typeof part[0] === "string");
-
-/** Draws a Hugeicons icon object as an inline SVG; anything else is shown as it is */
-function Glyph({ icon }: { icon: ReactNode | HugeIcon }) {
-  if (!isHugeIcon(icon)) return <>{icon}</>;
-  return (
-    <svg viewBox="0 0 24 24" fill="none" focusable="false">
-      {icon.map(([tag, { key, ...attrs }], i) =>
-        createElement(tag, { ...attrs, key: String(key ?? i), ...("strokeWidth" in attrs ? { strokeWidth: STROKE } : null) }),
-      )}
-    </svg>
-  );
-}
-const STROKE = 1.9;
 
 /** The default glyph: a file – Hugeicons Free (MIT, © Hugeicons, hugeicons.com) */
 const line = { stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "1.5" };

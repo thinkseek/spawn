@@ -8,6 +8,15 @@ import { readApi } from "./api";
 import { isCut } from "./validated";
 import type { Labels } from "./label.ts";
 import { labels } from "./label.ts";
+import {
+  readObject as object,
+  isRecord as isObject,
+  readList as list,
+  readText as text,
+  readOptionalText as optionalText,
+  readNumber as number,
+  readOptionalNumber as optionalNumber,
+} from "./wire.ts";
 
 export type Direction = "lower" | "higher";
 
@@ -177,38 +186,6 @@ const SETTLED = new Set(["landed", "cancelled"]);
 
 export function isSettled(state: string): boolean {
   return SETTLED.has(state);
-}
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
-
-function isObject(value: unknown): boolean {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function number(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function normalizeGate(value: unknown): GateVerdict {
@@ -407,21 +384,6 @@ export function normalizePane(value: unknown): RsiPane {
   };
 }
 
-/** Every gate verdict of a mission, newest first. */
-export function verdictsOf(mission: RsiMission): TaskVerdict[] {
-  return mission.tasks
-    .flatMap((task) =>
-      task.gates.map((gate, index) => ({
-        ...gate,
-        task: task.id,
-        objective: task.objective,
-        round: index + 1,
-        label: task.label,
-      })),
-    )
-    .sort((left, right) => right.at_ms - left.at_ms || right.task - left.task);
-}
-
 /** The mission's task still in flight, if any (one at a time). */
 export function openTask(mission: RsiMission): RsiTask | null {
   return mission.tasks.find((task) => !isSettled(task.state)) ?? null;
@@ -435,21 +397,6 @@ export function focusObjective(mission: RsiMission): RsiObjective | null {
   return (
     mission.objectives.find((objective) => objective.id === id) ??
     mission.objectives[mission.objectives.length - 1] ??
-    null
-  );
-}
-
-/** The objective the metric chart shows by default: the focus objective
- * when it has a metric, else the latest objective with a measured landing. */
-export function chartObjective(mission: RsiMission): RsiObjective | null {
-  const focus = focusObjective(mission);
-  if (focus?.metric) return focus;
-  const measured = mission.objectives.filter(
-    (objective) => objective.metric && objective.landings.length > 0,
-  );
-  return (
-    measured[measured.length - 1] ??
-    mission.objectives.find((objective) => objective.metric) ??
     null
   );
 }

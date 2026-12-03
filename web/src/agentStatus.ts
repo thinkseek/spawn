@@ -16,6 +16,7 @@
 
 import { tr, type Locale } from "./i18n.ts";
 import type { RsiPane } from "./rsi.ts";
+import { readObjectOrNull as object } from "./wire.ts";
 
 /** What an agent that needs its owner waits on. */
 export type Ask =
@@ -48,14 +49,6 @@ export type AgentStatus =
   /** Recorded running, but no Bridge watches it: nothing can tell whether
    * its engine still runs, and nothing typed reaches it. */
   | { kind: "unreachable"; since_ms: number | null };
-
-export type StatusKind = AgentStatus["kind"];
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : null;
-}
 
 function time(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
