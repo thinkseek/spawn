@@ -1092,7 +1092,7 @@ impl HerdrGlobalClient {
     ) -> Result<Option<String>, GlobalHerdrError> {
         let deadline = Instant::now() + CAPTURE_LIMIT;
         let ctx = "herdr-core terminal.attach";
-        let mut stream = UnixStream::connect(&self.socket).map_err(|err| {
+        let mut stream = connect_unix_deadline(&self.socket, deadline).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Unavailable,
                 format!("{ctx} connect {}: {err}", self.socket.display()),
@@ -1174,7 +1174,7 @@ impl HerdrGlobalClient {
     ) -> Result<Value, RpcFailure> {
         let deadline = Instant::now() + limit;
         let ctx = format!("herdr-core {method}");
-        let mut stream = UnixStream::connect(&self.socket).map_err(|err| {
+        let mut stream = connect_unix_deadline(&self.socket, deadline).map_err(|err| {
             let unreachable = matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
@@ -1286,9 +1286,25 @@ impl HerdrAttachStream {
         cols: u16,
         rows: u16,
     ) -> Result<Self, GlobalHerdrError> {
-        let deadline = Instant::now() + CALL_LIMIT;
+        Self::open_with_limit(socket, address, cols, rows, CALL_LIMIT)
+    }
+
+    /// Like [`Self::open`] but with an explicit total budget for the bounded
+    /// non-blocking UDS connect and the deadline-driven handshake I/O.
+    ///
+    /// R12 F3: production callers use [`Self::open`] with [`CALL_LIMIT`];
+    /// tests pass a short `limit` to deterministically exercise the
+    /// full-accept-backlog timeout path without pinning a worker thread.
+    pub fn open_with_limit(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+        limit: Duration,
+    ) -> Result<Self, GlobalHerdrError> {
+        let deadline = Instant::now() + limit;
         let ctx = "herdr-core terminal.attach stream";
-        let mut stream = UnixStream::connect(socket).map_err(|err| {
+        let mut stream = connect_unix_deadline(socket, deadline).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Unavailable,
                 format!("{ctx} connect {}: {err}", socket.display()),
@@ -1740,6 +1756,97 @@ fn read_attach_channel_reply(
             .unwrap_or(false);
         return Ok((ch, resize_notifications));
     }
+}
+
+/// R12 F3: bounded non-blocking `AF_UNIX` connect with a hard `deadline`.
+///
+/// A blocking [`UnixStream::connect`] sleeps in the kernel when the peer's
+/// accept backlog is saturated (Linux returns `EAGAIN` to a non-blocking
+/// connect in that state; a blocking connect instead waits for an accept
+/// slot), which can pin an HTTP worker thread well past the caller's deadline
+/// on the `attach.rs::open_attach` path. This helper drives a
+/// `NONBLOCK|CLOEXEC` socket through `connect`/`poll`/`SO_ERROR` itself,
+/// retrying `EINTR` and the full-backlog `EAGAIN` within the remaining budget,
+/// and returns a blocking [`UnixStream`] (non-blocking mode cleared) on
+/// success. The raw `Errno` is converted with `std::io::Error::from`, which
+/// preserves `NotFound` / `ConnectionRefused` kinds so
+/// `call_rpc_raw` can still classify them as `RpcFailure::ConnectUnreachable`.
+fn connect_unix_deadline(socket: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+        sockopt::socket_error,
+    };
+
+    let addr = SocketAddrUnix::new(socket).map_err(std::io::Error::from)?;
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(std::io::Error::from)?;
+
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "unix connect deadline elapsed before the socket connected",
+        )
+    };
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        match connect(&fd, &addr) {
+            Ok(()) => break,
+            // EINTR: the match is the loop's last statement, so an empty arm
+            // falls through to the next iteration with a fresh budget.
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::INPROGRESS) => {
+                // Wait for the socket to become writable (connect completed or
+                // failed), bounded by the remaining deadline; a signal
+                // interrupting poll is retried with the fresh budget.
+                let mut poll_remaining = remaining;
+                loop {
+                    if poll_remaining.is_zero() {
+                        return Err(timed_out());
+                    }
+                    let timeout = Timespec {
+                        tv_sec: i64::try_from(poll_remaining.as_secs()).unwrap_or(i64::MAX),
+                        tv_nsec: i64::from(poll_remaining.subsec_nanos()),
+                    };
+                    let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(0) => return Err(timed_out()),
+                        Ok(_) => break,
+                        Err(rustix::io::Errno::INTR) => {
+                            // Refresh the budget; the inner loop repeats.
+                            poll_remaining = deadline.saturating_duration_since(Instant::now());
+                        }
+                        Err(err) => return Err(std::io::Error::from(err)),
+                    }
+                }
+                // Fetch the asynchronous connect result. Both error layers
+                // are rustix `Errno` (the outer call result and SO_ERROR).
+                match socket_error(&fd) {
+                    Ok(Ok(())) => break,
+                    Ok(Err(err)) | Err(err) => return Err(std::io::Error::from(err)),
+                }
+            }
+            Err(rustix::io::Errno::AGAIN) => {
+                // Full accept backlog: back off briefly and retry the same
+                // socket until the deadline.
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, GlobalHerdrError> {
@@ -4555,5 +4662,168 @@ time.sleep(30)
         let _ = std::io::BufReader::new(&stop).read_line(&mut stop_line);
         server.join().expect("mock rpc server thread joined");
         drop(dir);
+    }
+
+    /// R12 F3: a `AF_UNIX` listener whose one-slot accept queue is saturated
+    /// and never accepted must make the bounded connector time out at the
+    /// deadline instead of blocking the worker thread; `open_with_limit`
+    /// maps that to `GlobalErrorKind::Unavailable`.
+    #[test]
+    fn r12_connect_unix_deadline_full_backlog_times_out() {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
+            socket_with,
+        };
+
+        let dir = temp_dir("r12-uds-backlog");
+        let sock = dir.0.join("backlog.sock");
+        let addr = SocketAddrUnix::new(&sock).expect("unix addr");
+
+        // Listener with a one-slot accept queue and ZERO accepts.
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("listener socket");
+        bind(&listener, &addr).expect("bind backlog listener");
+        listen(&listener, 1).expect("listen backlog 1");
+
+        // Prefill the single accept-queue slot with a live connection, then
+        // probe until a non-blocking connect hits EAGAIN (queue saturated).
+        let mut prefill = Vec::new();
+        let mut saturated = false;
+        for _ in 0..8 {
+            let client = socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("prefill client socket");
+            match connect(&client, &addr) {
+                Ok(()) => prefill.push(client),
+                Err(rustix::io::Errno::AGAIN) => {
+                    saturated = true;
+                    drop(client);
+                    break;
+                }
+                Err(err) => panic!("unexpected prefill connect error: {err}"),
+            }
+        }
+        assert!(
+            saturated,
+            "a backlog=1 listener with no accepts must saturate via EAGAIN"
+        );
+        assert!(
+            !prefill.is_empty(),
+            "at least one queued prefill connection"
+        );
+
+        // The bounded connector must time out at ~150 ms, never block.
+        let start = Instant::now();
+        let err = connect_unix_deadline(&sock, Instant::now() + Duration::from_millis(150))
+            .expect_err("full-backlog connect must time out");
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "deadline must be honored (elapsed {elapsed:?} < 120 ms)"
+        );
+        assert!(
+            elapsed <= Duration::from_secs(1),
+            "connect must not pin the thread past the deadline (elapsed {elapsed:?})"
+        );
+
+        // The attach entry point maps the same bounded timeout to Unavailable.
+        let start = Instant::now();
+        let attach_err = HerdrAttachStream::open_with_limit(
+            &sock,
+            "r12-backlog-term",
+            80,
+            24,
+            Duration::from_millis(150),
+        )
+        .expect_err("attach open against a saturated backlog must fail");
+        let elapsed = start.elapsed();
+        assert_eq!(
+            attach_err.kind,
+            GlobalErrorKind::Unavailable,
+            "{attach_err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(120) && elapsed <= Duration::from_secs(1),
+            "open_with_limit must bound the connect (elapsed {elapsed:?})"
+        );
+
+        drop(prefill);
+        drop(listener);
+    }
+
+    /// R12 F3: with the accept queue initially saturated, a delayed accept
+    /// (~50 ms) frees a slot; the EAGAIN-retry loop must recover and connect
+    /// cleanly within the 2 s deadline.
+    #[test]
+    fn r12_connect_unix_deadline_delayed_accept_recovers() {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, accept, bind, connect, listen,
+            socket_with,
+        };
+
+        let dir = temp_dir("r12-uds-recover");
+        let sock = dir.0.join("recover.sock");
+        let addr = SocketAddrUnix::new(&sock).expect("unix addr");
+
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("listener socket");
+        bind(&listener, &addr).expect("bind recovery listener");
+        listen(&listener, 1).expect("listen backlog 1");
+
+        // Fill the one-slot queue so the connector enters the EAGAIN retry path.
+        let prefill = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("prefill client socket");
+        connect(&prefill, &addr).expect("prefill connect fills the backlog");
+
+        // After ~50 ms the server accepts the queued prefill connection,
+        // freeing the accept slot for the retrying connector.
+        let acceptor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            match accept(&listener) {
+                Ok(accepted) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    drop(accepted);
+                }
+                Err(err) => panic!("delayed accept failed: {err}"),
+            }
+        });
+
+        let start = Instant::now();
+        let stream = connect_unix_deadline(&sock, Instant::now() + Duration::from_secs(2))
+            .expect("connect must recover after the delayed accept");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "recovery should follow the ~50 ms accept, got {elapsed:?}"
+        );
+        // The returned stream is blocking by default; switching it proves the
+        // fd is a live, owned UnixStream.
+        stream
+            .set_nonblocking(true)
+            .expect("returned stream must be a live UnixStream");
+
+        acceptor.join().expect("acceptor thread joined");
+        drop(stream);
+        drop(prefill);
     }
 }
