@@ -1,3 +1,4 @@
+import { readObject as object } from "./wire.ts";
 // A person's input to a session, typed on this page: `POST
 // /api/sessions/<id>/input` (crates/spawn-cli/src/serve.rs), the one thing
 // the page writes. This module holds the rules the input box follows: what
@@ -43,14 +44,6 @@ export type Writable =
   | { state: "checking" }
   | { state: "yes" }
   | { state: "no"; reason: string };
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
 
 function errorText(body: unknown): string | null {
   const error = object(body).error;

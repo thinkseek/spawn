@@ -1,3 +1,12 @@
+import {
+  isRecord,
+  readObject as obj,
+  readList as arr,
+  readText as str,
+  readOptionalTextAny as optStr,
+  readNumber as num,
+  type JsonObject,
+} from "./wire.ts";
 // Pure read model for Feature Map file coverage & one-click unassociated-file
 // ("野文件") scan (t559u Slice B / t565u). No fetch, no DOM — testable under
 // `node --test`.
@@ -143,30 +152,6 @@ export interface FeatureCoverageResponse {
   report: ScanReport;
   features: CoverageFeatureSummary[];
   update: AssociationUpdate | null;
-}
-
-type JsonObject = Record<string, unknown>;
-
-function obj(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
-
-function arr(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function str(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optStr(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
-function num(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 function strList(value: unknown): string[] {
@@ -368,7 +353,7 @@ export function normalizeFeatureCoverage(value: unknown): FeatureCoverageRespons
 }
 
 function isPlainObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  return isRecord(value);
 }
 
 /** Strict validator for HTTP coverage responses. Rejects non-object payloads

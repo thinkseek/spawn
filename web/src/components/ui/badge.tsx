@@ -1,6 +1,7 @@
 "use client";
 
-import { createElement, type ComponentPropsWithRef, type ReactNode } from "react";
+import type { ComponentPropsWithRef, ReactNode } from "react";
+import { Glyph, type HugeIcon } from "./hugeicon.tsx";
 
 /*
  * Badge – a single self-contained file, clean style.
@@ -10,7 +11,7 @@ import { createElement, type ComponentPropsWithRef, type ReactNode } from "react
  */
 
 /** An icon from Hugeicons (e.g. `import { Clock01Icon } from "@hugeicons/core-free-icons"`) – drawn inline */
-export type HugeIcon = readonly (readonly [string, { readonly [key: string]: string | number }])[];
+export type { HugeIcon } from "./hugeicon.tsx";
 
 export type BadgeTone = "neutral" | "info" | "success" | "warning" | "danger" | "purple";
 
@@ -58,7 +59,7 @@ export function Badge({ tone = "neutral", size = "sm", dot, live, icon, count, m
         {lead === "dot" && <span className="ui-bdgc__dot" data-live={live ? "" : undefined} aria-hidden="true" />}
         {lead === "icon" && (
           <span className="ui-bdgc__icon" aria-hidden="true">
-            <Glyph icon={icon} />
+            <Glyph icon={icon} stroke={2} />
           </span>
         )}
         {isCount ? formatCount(count, max) : <span className="ui-bdgc__label">{children}</span>}
@@ -77,21 +78,6 @@ const formatCount = (count: number, max: number) => {
   return n > top ? `${format(top)}+` : format(n);
 };
 
-const isHugeIcon = (icon: unknown): icon is HugeIcon =>
-  Array.isArray(icon) && icon.length > 0 && icon.every((part) => Array.isArray(part) && typeof part[0] === "string");
-
-/** Draws a Hugeicons icon object as an inline SVG at the badge's stroke; anything else is shown as it is */
-function Glyph({ icon }: { icon: ReactNode | HugeIcon }) {
-  if (!isHugeIcon(icon)) return <>{icon}</>;
-  return (
-    <svg viewBox="0 0 24 24" fill="none" focusable="false">
-      {icon.map(([tag, { key, ...attrs }], i) =>
-        createElement(tag, { ...attrs, key: String(key ?? i), ...("strokeWidth" in attrs ? { strokeWidth: STROKE } : null) }),
-      )}
-    </svg>
-  );
-}
-const STROKE = 2;
 
 /* ---------- Styles ---------- */
 

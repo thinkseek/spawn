@@ -12,6 +12,13 @@
 
 import type { Labels } from "./label.ts";
 import { labels } from "./label.ts";
+import {
+  readObjectOrNull as object,
+  readList as list,
+  readText as text,
+  readOptionalText as optionalText,
+  readOptionalNumber as optionalNumber,
+} from "./wire.ts";
 
 /** One escalation of the dispatcher's plan. */
 export interface AttentionItem extends Labels {
@@ -156,30 +163,6 @@ export interface AttentionGroups {
   forOwner: OwnerNote[];
   /** Workers on their own background jobs: working, not counted. */
   onOwnJobs: OnOwnJob[];
-}
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : null;
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function normalizeItem(value: unknown, told: boolean): AttentionItem | null {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import { normalizeAttention, type Attention } from "./attention.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -50,6 +50,14 @@ import type { Approvals } from "./approvals.ts";
 import { actUrl, normalizeApprovals } from "./approvals.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
 import type { EventWindow, PageReader } from "./sessionWindow.ts";
+import {
+  readObject as object,
+  readList as list,
+  readText as text,
+  readNumber as number,
+  readOptionalNumber as optionalNumber,
+  readOptionalTextAny as optionalText,
+} from "./wire.ts";
 
 export type SessionState =
   "working" | "waiting" | "blocked" | "completed" | "unknown";
@@ -194,34 +202,6 @@ export interface SessionDetail {
   open_tools: OpenTool[];
   freshness: Freshness | null;
   timeline: TimelineEvent[];
-}
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function number(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
 }
 
 function state(value: unknown): SessionState {
@@ -744,10 +724,6 @@ export function peekAttention(): Attention | null {
   return peekApi("/api/attention", normalizeAttention);
 }
 
-export function peekActiveAlerts(): Alert[] | null {
-  return peekApi("/api/alerts?active=1", normalizeAlerts);
-}
-
 /** GET an API read and normalize it; answered "not modified" (304), the
  * value read last time, the same object. Every module's reads go here. */
 export function readApi<T>(
@@ -945,16 +921,6 @@ export const live = new LiveStream({
   document: typeof document !== "undefined" ? document : null,
   online: typeof window !== "undefined" ? window : null,
 });
-
-const subscribeStatus = (onChange: () => void) =>
-  live.subscribe((signal) => {
-    if (signal.kind === "status") onChange();
-  });
-
-/** The live stream's status, rendered again when it changes. */
-export function useLiveStatus(): LiveStatus {
-  return useSyncExternalStore(subscribeStatus, () => live.status);
-}
 
 /** A poll that names live topics polls this many times slower while the
  * stream is live: its events say when to read again. */

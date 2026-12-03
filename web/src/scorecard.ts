@@ -10,6 +10,14 @@ import { tr } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
 import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
 import { tokenReachOf } from "./tokenReach.ts";
+import {
+  readObject as object,
+  readList as list,
+  readText as text,
+  readNumber as number,
+  readOptionalNumber as optionalNumber,
+  type JsonObject,
+} from "./wire.ts";
 
 export { formatDecimal };
 
@@ -159,30 +167,6 @@ export interface Scorecard {
 
 // ---------------------------------------------------------------------------
 // Normalization
-
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function number(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
 
 function counts(value: unknown): Record<string, number> {
   const out: Record<string, number> = {};
@@ -719,15 +703,6 @@ export function gateRunsText(d: Pick<GateTime, "runs" | "owner_runs">): string {
   if (d.owner_runs <= 0) return `${runs}, none the owner's`;
   if (d.runs === 1 && d.owner_runs === 1) return `${runs}, the owner's`;
   return `${runs}, ${formatDecimal(d.owner_runs, 0)} of them the owner's`;
-}
-
-/** An epoch-millisecond time as a UTC ISO string, whole seconds without
- * the `.000`: "2026-10-02T00:00:00Z". */
-export function isoUtc(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms)) return "—";
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toISOString().replace(".000Z", "Z");
 }
 
 /** How a scope is named: "Fleet", or "Mission #2". */

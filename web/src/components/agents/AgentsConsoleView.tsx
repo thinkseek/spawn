@@ -63,6 +63,7 @@ import {
   type AgentEventsLoadState,
   type AgentHttpError,
   type AgentQueueDrainRequest,
+  type AgentQueueItem,
   type AgentQueueLoadState,
   type AgentQueueMode,
   type AgentQueuePromoteRequest,
@@ -71,6 +72,7 @@ import {
   type HeldQueueKey,
   type LatestSnapshot,
   type QueueKeyUse,
+  type QueueMutationOp,
   type QueueMutationState,
   type QueueRequestIdentity,
   type ReorderDirection,
@@ -1565,6 +1567,42 @@ export function AgentsConsoleView({
     [refreshSnapshotOnce],
   );
 
+  /** Fold one item the server returned into the list on show. */
+  const upsertQueueItem = (address: string, item: AgentQueueItem) => {
+    setQueueState((curr) =>
+      reduceAgentQueue(curr, {
+        type: "item_upserted",
+        address,
+        item,
+        nowMs: Date.now(),
+      }),
+    );
+  };
+
+  /** Put a queue mutation on show as running; its answer replaces this. */
+  const beginQueueMutation = (address: string, op: QueueMutationOp) => {
+    setQueueMutationState((curr) =>
+      reduceQueueMutation(curr, { type: "started", address, op }),
+    );
+  };
+
+  /** Put a queue mutation on show as done with `message`. */
+  const succeedQueueMutation = (
+    address: string,
+    op: QueueMutationOp,
+    message: string,
+  ) => {
+    setQueueMutationState((curr) =>
+      reduceQueueMutation(curr, {
+        type: "succeeded",
+        address,
+        op,
+        message,
+        nowMs: Date.now(),
+      }),
+    );
+  };
+
   /** A queue request that can deliver (a dispatch, a drain, a promote) got its
    * answer; true when the selection it was sent in, `epoch`, is still on show
    * and the answer is its to report.
@@ -1672,13 +1710,7 @@ export function AgentsConsoleView({
       request: identity,
     });
     const draftVersion = textDraft.version();
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "dispatch",
-      }),
-    );
+    beginQueueMutation(targetAddress, "dispatch");
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
     if (res.ok) retireQueueKey(leaving);
@@ -1686,29 +1718,14 @@ export function AgentsConsoleView({
     if (res.ok) {
       const { item, dispatched, replayed } = res.data;
       setQueueNowMs(Date.now());
-      setQueueState((curr) =>
-        reduceAgentQueue(curr, {
-          type: "item_upserted",
-          address: targetAddress,
-          item,
-          nowMs: Date.now(),
-        }),
-      );
+      upsertQueueItem(targetAddress, item);
       const replayNote = replayed
         ? tr(locale, " · 重复提交已合并", " · duplicate merged")
         : "";
       const summaryMsg = dispatched
         ? tr(locale, `#${item.id} 已送达${replayNote}`, `#${item.id} delivered${replayNote}`)
         : tr(locale, `#${item.id} 已加入队列${replayNote}`, `#${item.id} queued${replayNote}`);
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "dispatch",
-          message: summaryMsg,
-          nowMs: Date.now(),
-        }),
-      );
+      succeedQueueMutation(targetAddress, "dispatch", summaryMsg);
       // Only the draft that was dispatched: one typed since stays.
       textDraft.release(draftVersion);
       refreshAfterQueueMutation(targetAddress, true);
@@ -1736,13 +1753,7 @@ export function AgentsConsoleView({
       return;
     }
     const req: AgentQueueDrainRequest = guard.fields;
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "drain",
-      }),
-    );
+    beginQueueMutation(targetAddress, "drain");
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDrain(targetAddress, req);
     if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
@@ -1750,14 +1761,7 @@ export function AgentsConsoleView({
       const { drained, reason, item } = res.data;
       setQueueNowMs(Date.now());
       if (item) {
-        setQueueState((curr) =>
-          reduceAgentQueue(curr, {
-            type: "item_upserted",
-            address: targetAddress,
-            item,
-            nowMs: Date.now(),
-          }),
-        );
+        upsertQueueItem(targetAddress, item);
       }
       const msg = drained
         ? tr(
@@ -1772,15 +1776,7 @@ export function AgentsConsoleView({
               `暂未送出${item ? ` #${item.id}` : ""}${reason ? `（${reason}）` : ""}`,
               `Not sent yet${item ? ` #${item.id}` : ""}${reason ? ` (${reason})` : ""}`,
             );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "drain",
-          message: msg,
-          nowMs: Date.now(),
-        }),
-      );
+      succeedQueueMutation(targetAddress, "drain", msg);
       refreshAfterQueueMutation(targetAddress, true);
     } else {
       handleQueueMutationFailure(targetAddress, "drain", res.error);
@@ -1791,13 +1787,7 @@ export function AgentsConsoleView({
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const targetAddress = selectedAddress;
     const draftVersion = editDraft.version();
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "edit",
-      }),
-    );
+    beginQueueMutation(targetAddress, "edit");
     const epoch = selectionEpochRef.current;
     const res = await patchGlobalAgentQueueItem(
       targetAddress,
@@ -1808,23 +1798,8 @@ export function AgentsConsoleView({
     if (res.ok) {
       // The editor closes on the text it saved; one typed since stays open.
       if (editDraft.release(draftVersion)) setEditingItemId(null);
-      setQueueState((curr) =>
-        reduceAgentQueue(curr, {
-          type: "item_upserted",
-          address: targetAddress,
-          item: res.data,
-          nowMs: Date.now(),
-        }),
-      );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "edit",
-          message: tr(locale, `已保存队列项 #${id}`, `Updated queue item #${id}`),
-          nowMs: Date.now(),
-        }),
-      );
+      upsertQueueItem(targetAddress, res.data);
+      succeedQueueMutation(targetAddress, "edit", tr(locale, `已保存队列项 #${id}`, `Updated queue item #${id}`));
       refreshAfterQueueMutation(targetAddress, false);
     } else {
       handleQueueMutationFailure(targetAddress, "edit", res.error);
@@ -1834,13 +1809,7 @@ export function AgentsConsoleView({
   const handleQueueCancel = async (id: number) => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const targetAddress = selectedAddress;
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "cancel",
-      }),
-    );
+    beginQueueMutation(targetAddress, "cancel");
     const epoch = selectionEpochRef.current;
     const res = await deleteGlobalAgentQueueItem(targetAddress, id);
     if (selectionEpochRef.current !== epoch) return;
@@ -1852,26 +1821,15 @@ export function AgentsConsoleView({
       if (requeueConfirmItemId === id) {
         setRequeueConfirmItemId(null);
       }
-      setQueueState((curr) =>
-        reduceAgentQueue(curr, {
-          type: "item_upserted",
-          address: targetAddress,
-          item: res.data,
-          nowMs: Date.now(),
-        }),
-      );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "cancel",
-          message: tr(
-            locale,
-            `已取消队列项 #${id}`,
-            `Cancelled queue item #${id}`,
-          ),
-          nowMs: Date.now(),
-        }),
+      upsertQueueItem(targetAddress, res.data);
+      succeedQueueMutation(
+        targetAddress,
+        "cancel",
+        tr(
+        locale,
+        `已取消队列项 #${id}`,
+        `Cancelled queue item #${id}`,
+        ),
       );
       refreshAfterQueueMutation(targetAddress, false);
     } else {
@@ -1887,13 +1845,7 @@ export function AgentsConsoleView({
     const target = computeReorderTargetBeforeId(queueData.items, id, direction);
     if (!target.ok) return;
     const targetAddress = selectedAddress;
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "reorder",
-      }),
-    );
+    beginQueueMutation(targetAddress, "reorder");
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueReorder(
       targetAddress,
@@ -1910,18 +1862,14 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "reorder",
-          message: tr(
-            locale,
-            `已调整 #${res.data.item.id} 的顺序`,
-            `Moved #${res.data.item.id}`,
-          ),
-          nowMs: Date.now(),
-        }),
+      succeedQueueMutation(
+        targetAddress,
+        "reorder",
+        tr(
+        locale,
+        `已调整 #${res.data.item.id} 的顺序`,
+        `Moved #${res.data.item.id}`,
+        ),
       );
       refreshAfterQueueMutation(targetAddress, false);
     } else {
@@ -1948,40 +1896,23 @@ export function AgentsConsoleView({
       return;
     }
     const req: AgentQueuePromoteRequest = guard.fields;
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "promote",
-      }),
-    );
+    beginQueueMutation(targetAddress, "promote");
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueuePromote(targetAddress, id, req);
     if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       setQueueNowMs(Date.now());
-      setQueueState((curr) =>
-        reduceAgentQueue(curr, {
-          type: "item_upserted",
-          address: targetAddress,
-          item: res.data.item,
-          nowMs: Date.now(),
-        }),
-      );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "promote",
-          message: res.data.dispatched
-            ? tr(
-                locale,
-                `#${id} 已插队并送达`,
-                `#${id} moved up and delivered`,
-              )
-            : tr(locale, `#${id} 已插到最前`, `#${id} moved to the front`),
-          nowMs: Date.now(),
-        }),
+      upsertQueueItem(targetAddress, res.data.item);
+      succeedQueueMutation(
+        targetAddress,
+        "promote",
+        res.data.dispatched
+        ? tr(
+        locale,
+        `#${id} 已插队并送达`,
+        `#${id} moved up and delivered`,
+        )
+        : tr(locale, `#${id} 已插到最前`, `#${id} moved to the front`),
       );
       refreshAfterQueueMutation(targetAddress, true);
     } else {
@@ -1997,37 +1928,20 @@ export function AgentsConsoleView({
     }
     setRequeueConfirmItemId(null);
     const targetAddress = selectedAddress;
-    setQueueMutationState((curr) =>
-      reduceQueueMutation(curr, {
-        type: "started",
-        address: targetAddress,
-        op: "requeue",
-      }),
-    );
+    beginQueueMutation(targetAddress, "requeue");
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueRequeue(targetAddress, id);
     if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
-      setQueueState((curr) =>
-        reduceAgentQueue(curr, {
-          type: "item_upserted",
-          address: targetAddress,
-          item: res.data,
-          nowMs: Date.now(),
-        }),
-      );
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          op: "requeue",
-          message: tr(
-            locale,
-            `#${id} 已重新排队（可能重复送达）`,
-            `#${id} requeued (may be delivered twice)`,
-          ),
-          nowMs: Date.now(),
-        }),
+      upsertQueueItem(targetAddress, res.data);
+      succeedQueueMutation(
+        targetAddress,
+        "requeue",
+        tr(
+        locale,
+        `#${id} 已重新排队（可能重复送达）`,
+        `#${id} requeued (may be delivered twice)`,
+        ),
       );
       refreshAfterQueueMutation(targetAddress, false);
     } else {
