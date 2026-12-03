@@ -1,0 +1,1120 @@
+// Pure observe-only attach session core for Issue #452 PR 2B (Track 2B,
+// Umbrella #263): ticket/URL helpers, strict server-message parsers, the
+// ack credit tracker, close/HTTP classification, bounded reconnect policy,
+// and an injectable state-machine controller.
+//
+// This module imports neither React nor the DOM nor @xterm/xterm, so the whole
+// state machine is deterministic under `node --test` with fake timers and
+// fake sockets. The browser adapter lives in
+// `components/agents/AgentObserveViewport.tsx`.
+//
+// Protocol truth: `crates/spawn-cli/src/serve/attach.rs`
+//   * ticket POST `/api/agents/<address>/attach-ticket` returns
+//     `{ ticket, subprotocol:"spawn-terminal.v1", protocol, mode:"observe",
+//        expires_in_secs:30 }`;
+//   * the WS upgrade offers `spawn-terminal.v1` plus
+//     `spawn-attach-ticket-<ticket>` and the server echoes ONLY
+//     `spawn-terminal.v1`;
+//   * the first server text frame is `{type:"ready",mode:"observe",address,
+//     cols,rows}` (a `size` frame may follow on resize);
+//   * server binary frames are raw PTY output bytes and each adds its length
+//     to the server's `pending_ack`; the only accepted client frame is
+//     `{"type":"ack","bytes":n}` with integer `1 <= n <= pending_ack`
+//     (u32); anything else -> close 1008; client binary -> close 1008;
+//   * herdr/terminal exit -> close 1000 after queued output; drain/restart
+//     -> 1012; policy/protocol failures -> 1008/1002/1007/1009.
+
+import { validateTerminalAddress } from "./agentRuntime.ts";
+
+export const ATTACH_WS_PROTOCOL = "spawn-terminal.v1";
+export const ATTACH_TICKET_PROTOCOL_PREFIX = "spawn-attach-ticket-";
+/** The ticket-response `protocol` discriminator emitted by the Rust ticket
+ * endpoint (`crates/spawn-cli/src/serve/attach.rs` ticket JSON body). */
+export const ATTACH_TICKET_KIND_PROTOCOL = "spawn-attach-ticket";
+
+/** Maximum automatic reconnect attempts per live budget. A `ready` frame
+ * resets the budget, so a long-lived session that drops later gets a fresh
+ * six-attempt sequence. Manual Retry always starts a fresh budget. */
+export const ATTACH_MAX_ATTEMPTS = 6;
+export const ATTACH_BACKOFF_BASE_MS = 250;
+export const ATTACH_BACKOFF_CAP_MS = 8_000;
+export const ATTACH_JITTER_MAX_MS = 250;
+
+export const ATTACH_CLOSE_NORMAL = 1000;
+export const ATTACH_CLOSE_POLICY = 1008;
+export const ATTACH_CLOSE_PROTOCOL = 1002;
+
+export const ATTACH_ACK_FRAME_TYPE = "ack" as const;
+
+// ---------------------------------------------------------------------------
+// State ADT
+// ---------------------------------------------------------------------------
+
+export type AttachStateKind =
+  | "idle"
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | "fallback";
+
+/** Structured reason for the current state. Failure reasons double as the
+ * `data-attach-reason` hook and the bilingual fallback copy key. */
+export type AttachReason =
+  | "idle"
+  | "connecting"
+  | "ready"
+  | "terminal_exited"
+  | "policy_closed"
+  | "protocol_error"
+  | "drain"
+  | "service_restart"
+  | "bad_gateway"
+  | "internal_error"
+  | "going_away"
+  | "abnormal_closure"
+  | "ticket_unauthorized"
+  | "ticket_forbidden"
+  | "ticket_not_found"
+  | "ticket_rate_limited"
+  | "ticket_unavailable"
+  | "ticket_server_error"
+  | "ticket_bad_request"
+  | "network_error"
+  | "retries_exhausted"
+  | "canceled";
+
+export interface AttachConnectionState {
+  kind: AttachStateKind;
+  reason: AttachReason;
+  /** Whether the manual Retry control is offered for this state. */
+  canRetry: boolean;
+  /** 1-based attempt currently running / about to run; 0 when idle/live. */
+  attempt: number;
+  maxAttempts: number;
+  /** Backoff delay scheduled before the next automatic attempt. */
+  delayMs?: number;
+  /** Reconnect is paused because the document is hidden. */
+  pausedHidden?: boolean;
+  /** Grid dimensions from the latest ready/size frame. */
+  cols?: number;
+  rows?: number;
+  /** Optional machine-readable detail (close reason / HTTP status / error). */
+  detail?: string;
+}
+
+export const IDLE_ATTACH_STATE: AttachConnectionState = {
+  kind: "idle",
+  reason: "idle",
+  canRetry: false,
+  attempt: 0,
+  maxAttempts: ATTACH_MAX_ATTEMPTS,
+};
+
+// ---------------------------------------------------------------------------
+// Ticket / URL / protocol helpers
+// ---------------------------------------------------------------------------
+
+export interface AttachLocation {
+  protocol: string;
+  host: string;
+}
+
+export interface AttachTicketResponse {
+  ticket: string;
+  subprotocol?: string;
+  protocol?: string;
+  mode?: string;
+  expires_in_secs?: number;
+}
+
+/** POST endpoint that mints a one-shot observe ticket. */
+export function attachTicketPath(address: string): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address for attach ticket: ${JSON.stringify(address)}`);
+  }
+  return `/api/agents/${encodeURIComponent(address)}/attach-ticket`;
+}
+
+/** WebSocket upgrade path for the observe stream. */
+export function attachStreamPath(address: string): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address for attach stream: ${JSON.stringify(address)}`);
+  }
+  return `/api/agents/${encodeURIComponent(address)}/attach`;
+}
+
+/** Build the ws/wss URL from the page location so the stream is same-origin
+ * in both http and https deployments. */
+export function attachWebSocketUrl(location: AttachLocation, address: string): string {
+  const scheme = location.protocol === "https:" || location.protocol === "wss:" ? "wss:" : "ws:";
+  return `${scheme}//${location.host}${attachStreamPath(address)}`;
+}
+
+/** The exact subprotocol offer list: the stable protocol first, then the
+ * one-shot ticket entry the server validates. */
+export function attachSubprotocols(ticket: string): readonly [string, string] {
+  if (typeof ticket !== "string" || ticket.length === 0) {
+    throw new Error("attach ticket must be a non-empty string");
+  }
+  return [ATTACH_WS_PROTOCOL, `${ATTACH_TICKET_PROTOCOL_PREFIX}${ticket}`];
+}
+
+// ---------------------------------------------------------------------------
+// Strict server-message parsers
+// ---------------------------------------------------------------------------
+
+export function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * R3 P2-3: the ticket rides as a single `Sec-WebSocket-Protocol` token
+ * entry (`spawn-attach-ticket-<ticket>`), so the ticket itself must be one
+ * RFC 7230 `token` (the exact grammar the Author R3 brief prescribes). The
+ * class rejects `/`, `=`, `:`, `;`, `,`, `?`, `@`, parentheses/brackets/braces,
+ * quotes, backslash, whitespace and controls. The Rust minter
+ * (`mint_ticket_token`) emits unpadded URL-safe base64
+ * (`[A-Za-z0-9_-]{43}`), a strict subset of this grammar; the E2E fixture's
+ * `fixture-ticket-452-<n>-<hex>` tokens are a subset too.
+ */
+const ATTACH_TICKET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Strictly validate the attach-ticket POST body. This is the ONE shared
+ * parser used by both the HTTP API client (`agentRuntimeApi`) and the
+ * controller before it builds the subprotocol offer. The Rust endpoint emits
+ * exactly `{ ticket, subprotocol:"spawn-terminal.v1",
+ * protocol:"spawn-attach-ticket", mode:"observe", expires_in_secs:30 }`;
+ * any drift — missing discriminator, a non-token ticket (slash/separator
+ * chars), or a non-integer/non-positive TTL — fails closed as a protocol
+ * error instead of opening a socket with a malformed offer.
+ */
+export function parseAttachTicketResponse(raw: unknown): AttachTicketResponse | null {
+  if (!isRecord(raw)) return null;
+  const { ticket, subprotocol, protocol, mode, expires_in_secs } = raw;
+  if (typeof ticket !== "string" || ticket.length === 0) return null;
+  // The ticket is embedded in a Sec-WebSocket-Protocol token entry; enforce
+  // the full RFC 7230 token grammar rather than only rejecting whitespace
+  // and commas (R3 P2-3: `/` and other separator characters are rejected).
+  if (!ATTACH_TICKET_TOKEN_RE.test(ticket)) return null;
+  if (subprotocol !== ATTACH_WS_PROTOCOL) return null;
+  if (protocol !== ATTACH_TICKET_KIND_PROTOCOL) return null;
+  if (mode !== "observe") return null;
+  // R3 P2-3: the TTL is an integer second count; fractional values such as
+  // 1.5 cannot be honored by the one-shot ticket expiry contract.
+  if (!isPositiveInteger(expires_in_secs)) {
+    return null;
+  }
+  return { ticket, subprotocol, protocol, mode, expires_in_secs };
+}
+
+export interface AttachReadyMessage {
+  type: "ready";
+  mode: "observe";
+  address: string;
+  cols: number;
+  rows: number;
+}
+
+export interface AttachSizeMessage {
+  type: "size";
+  cols: number;
+  rows: number;
+}
+
+/** Parse and validate a `ready` frame. Malformed frames return null and are
+ * ignored by the controller (the server never sends them). */
+export function parseReadyMessage(raw: unknown): AttachReadyMessage | null {
+  if (!isRecord(raw) || raw.type !== "ready") return null;
+  if (raw.mode !== "observe") return null;
+  if (typeof raw.address !== "string" || raw.address.length === 0) return null;
+  if (!isPositiveInteger(raw.cols) || !isPositiveInteger(raw.rows)) return null;
+  return {
+    type: "ready",
+    mode: "observe",
+    address: raw.address,
+    cols: raw.cols,
+    rows: raw.rows,
+  };
+}
+
+/** Parse and validate a `size` frame. */
+export function parseSizeMessage(raw: unknown): AttachSizeMessage | null {
+  if (!isRecord(raw) || raw.type !== "size") return null;
+  if (!isPositiveInteger(raw.cols) || !isPositiveInteger(raw.rows)) return null;
+  return { type: "size", cols: raw.cols, rows: raw.rows };
+}
+
+/** Parse a raw WS text payload (JSON string). Unparseable / unknown shapes
+ * return null; callers ignore them rather than tearing the session down. */
+export function parseAttachTextMessage(text: string): AttachReadyMessage | AttachSizeMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return parseReadyMessage(parsed) ?? parseSizeMessage(parsed);
+}
+
+/** Build the ONLY client frame this observe session is allowed to send. */
+export function buildAckFrame(bytes: number): { type: "ack"; bytes: number } {
+  if (!isPositiveInteger(bytes)) {
+    throw new Error(`ack bytes must be a positive integer, got ${String(bytes)}`);
+  }
+  return { type: ATTACH_ACK_FRAME_TYPE, bytes };
+}
+
+// ---------------------------------------------------------------------------
+// Ack credit tracker
+// ---------------------------------------------------------------------------
+
+/**
+ * Mirrors the server's per-session `pending_ack` accounting on the client.
+ *
+ * `receive(n)` records n wire bytes from a server binary frame (the server
+ * added n to pending_ack). `writeCompleted(n)` records that xterm's
+ * `write(data, cb)` callback fired for n bytes (the parser consumed them).
+ * `collectAck()` coalesces every completed-but-unacked chunk into ONE ack
+ * frame whose bytes are clamped to the outstanding credit, so the client can
+ * never send 0, a negative, or an over-ack (all of which make the server
+ * close 1008). Debit happens exactly once per collected frame.
+ *
+ * A fresh tracker (or `reset()`) is required per WebSocket session because
+ * the server's pending_ack starts at zero on every upgrade.
+ */
+export class AckCreditTracker {
+  private credit = 0;
+  private ackable = 0;
+  private receivedTotal = 0;
+  private ackedTotal = 0;
+  private framesSent = 0;
+
+  /** A server binary frame of `bytes` arrived. */
+  receive(bytes: number): void {
+    if (!isPositiveInteger(bytes)) return;
+    this.credit += bytes;
+    this.receivedTotal += bytes;
+  }
+
+  /** xterm's write callback reported completion for `bytes`. */
+  writeCompleted(bytes: number): void {
+    if (!isPositiveInteger(bytes)) return;
+    this.ackable += bytes;
+  }
+
+  /**
+   * Return the coalesced ack frame to flush now, or null when there is
+   * nothing safe to acknowledge. The returned frame is already debited from
+   * both counters; callers must send it exactly once.
+   */
+  collectAck(): { type: "ack"; bytes: number } | null {
+    if (this.ackable <= 0 || this.credit <= 0) return null;
+    const bytes = Math.min(this.ackable, this.credit);
+    if (!isPositiveInteger(bytes)) return null;
+    this.ackable -= bytes;
+    this.credit -= bytes;
+    this.ackedTotal += bytes;
+    this.framesSent += 1;
+    return buildAckFrame(bytes);
+  }
+
+  /** Outstanding server-side credit not yet covered by a sent ack. */
+  get outstandingCredit(): number {
+    return this.credit;
+  }
+
+  /** Write-completed bytes waiting to be coalesced into an ack. */
+  get coalescedBytes(): number {
+    return this.ackable;
+  }
+
+  get totals(): { received: number; acked: number; framesSent: number } {
+    return { received: this.receivedTotal, acked: this.ackedTotal, framesSent: this.framesSent };
+  }
+
+  reset(): void {
+    this.credit = 0;
+    this.ackable = 0;
+    this.receivedTotal = 0;
+    this.ackedTotal = 0;
+    this.framesSent = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ordered terminal writer (FIFO data + resize tasks)
+// ---------------------------------------------------------------------------
+
+/**
+ * Serializes `Terminal.write` chunks and `Terminal.resize` calls for one
+ * xterm session in WIRE ORDER.
+ *
+ * xterm's `write(data, cb)` callback fires when the parser consumed the chunk;
+ * a `size` frame can arrive while a binary chunk is still being parsed, and
+ * the resize must be applied AFTER the preceding output is consumed (the
+ * server frames are ordered: output then size). Chaining every task on one
+ * tail promise guarantees write(A) → resize → write(B) call order even when
+ * write callbacks are delayed. `dispose()` drops the queue; the adapter's
+ * completion callback additionally guards session identity so a disposed
+ * session never touches a live tracker/ack.
+ */
+export class OrderedTerminalWriter {
+  private tail: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private queuedCount = 0;
+
+  /** Number of data/resize tasks not yet settled (test/diagnostic hook). */
+  get pending(): number {
+    return this.queuedCount;
+  }
+
+  private enqueue(task: () => void | Promise<void>): void {
+    if (this.disposed) return;
+    this.queuedCount += 1;
+    this.tail = this.tail
+      .then(() => {
+        if (this.disposed) return;
+        return task();
+      })
+      .catch(() => {
+        // A failing write/resize must never poison the FIFO chain; the data
+        // task itself converts a synchronous write throw into completion.
+      })
+      .then(() => {
+        this.queuedCount -= 1;
+      });
+  }
+
+  /** Enqueue one raw PTY chunk; `onDone` runs exactly once after xterm's
+   * write callback (or a synchronous throw / disposal). */
+  enqueueData(
+    data: Uint8Array,
+    write: (data: Uint8Array, callback: () => void) => void,
+    onDone?: () => void,
+  ): void {
+    this.enqueue(
+      () =>
+        new Promise<void>((resolve) => {
+          if (this.disposed) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            onDone?.();
+            resolve();
+          };
+          try {
+            write(data, finish);
+          } catch {
+            finish();
+          }
+        }),
+    );
+  }
+
+  /** Enqueue a grid resize after all preceding queued output. */
+  enqueueSize(cols: number, rows: number, resize: (cols: number, rows: number) => void): void {
+    this.enqueue(() => {
+      if (this.disposed) return;
+      try {
+        resize(cols, rows);
+      } catch {
+        // Terminal disposed mid-queue; the resize is moot.
+      }
+    });
+  }
+
+  /** Drop all pending work. In-flight xterm callbacks may still fire; the
+   * adapter guards their effects by session identity. */
+  dispose(): void {
+    this.disposed = true;
+    this.tail = Promise.resolve();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped effective attach state
+// ---------------------------------------------------------------------------
+
+export interface AttachScopeInput {
+  /** Address the mounted viewport's controller is bound to (scope key). */
+  scopeAddress: string;
+  /** Address selected in the console (drives route + snapshot poll). */
+  selectedAddress: string | null;
+  /** Panel mode: live xterm layer vs guarded snapshot underlay. */
+  viewMode: "live" | "snapshot";
+  /** Responsive visibility gate: desktop wide viewport, or mobile detail open. */
+  observeVisible: boolean;
+  /** Direct-keyboard guarded snapshot owns the screen. */
+  directKeyboard: boolean;
+  /** Latest controller state for the scoped viewport. */
+  state: AttachConnectionState;
+}
+
+/**
+ * Derive the EFFECTIVE attach state the panel renders and reports upward.
+ * The controller state belongs to a scoped viewport keyed by
+ * `${scopeAddress}:${generation}`. While the scope does not match the
+ * selection, the user is in Snapshot mode, the pane is hidden (mobile list
+ * with no detail), or Direct Keyboard owns the screen, the live layer is not
+ * mounted and the effective state is the idle sentinel. This single
+ * derivation drives both the compact notice strip and the parent's poll
+ * cadence/live callback, so the 5000 ms live poll runs only while a live
+ * viewport is actually on screen.
+ */
+export function effectiveAttachState(input: AttachScopeInput): AttachConnectionState {
+  const open =
+    input.scopeAddress === input.selectedAddress &&
+    input.viewMode === "live" &&
+    input.observeVisible &&
+    !input.directKeyboard;
+  return open ? input.state : IDLE_ATTACH_STATE;
+}
+
+// ---------------------------------------------------------------------------
+// Classification tables
+// ---------------------------------------------------------------------------
+
+export interface AttachClassification {
+  reason: AttachReason;
+  /** Manual Retry is offered in the fallback state. */
+  canRetry: boolean;
+  /** The controller schedules a bounded automatic reconnect. */
+  autoReconnect: boolean;
+  /** Surface the global 401 auth gate (agentRuntimeApi onUnauthorized). */
+  unauthorized?: boolean;
+}
+
+const CLOSE_CLASSIFICATIONS: Readonly<Record<number, AttachClassification>> = {
+  // Graceful terminal/process exit: the snapshot underlay is refreshed and
+  // the user can manually reopen; no automatic reconnect (the terminal is
+  // gone, not the network).
+  1000: { reason: "terminal_exited", canRetry: true, autoReconnect: false },
+  // Endpoint going away (page/server shutdown): transient.
+  1001: { reason: "going_away", canRetry: true, autoReconnect: true },
+  // Protocol violations are deterministic for the session shape: manual.
+  1002: { reason: "protocol_error", canRetry: true, autoReconnect: false },
+  1007: { reason: "protocol_error", canRetry: true, autoReconnect: false },
+  // Policy close (bad ack / binary frame / ticket policy): manual.
+  1008: { reason: "policy_closed", canRetry: true, autoReconnect: false },
+  1009: { reason: "protocol_error", canRetry: true, autoReconnect: false },
+  // Server-side transient conditions the coordinator brief lists for the
+  // bounded auto-reconnect budget.
+  1011: { reason: "internal_error", canRetry: true, autoReconnect: true },
+  1012: { reason: "drain", canRetry: true, autoReconnect: true },
+  1013: { reason: "service_restart", canRetry: true, autoReconnect: true },
+  1014: { reason: "bad_gateway", canRetry: true, autoReconnect: true },
+};
+
+/** Classify a WebSocket close code. A missing/unknown code (1005/1006/1015
+ * or a raw network drop) is treated as a transient abnormal closure. */
+export function classifyCloseCode(code: number | null | undefined): AttachClassification {
+  if (typeof code === "number" && Number.isInteger(code)) {
+    const known = CLOSE_CLASSIFICATIONS[code];
+    if (known) return known;
+  }
+  return { reason: "abnormal_closure", canRetry: true, autoReconnect: true };
+}
+
+/** Classify the attach-ticket HTTP response status. */
+export function classifyTicketStatus(status: number): AttachClassification {
+  switch (status) {
+    case 401:
+      return { reason: "ticket_unauthorized", canRetry: false, autoReconnect: false, unauthorized: true };
+    case 403:
+      return { reason: "ticket_forbidden", canRetry: false, autoReconnect: false };
+    case 404:
+      return { reason: "ticket_not_found", canRetry: true, autoReconnect: false };
+    case 429:
+      return { reason: "ticket_rate_limited", canRetry: true, autoReconnect: true };
+    case 503:
+      return { reason: "ticket_unavailable", canRetry: true, autoReconnect: true };
+    case 500:
+      return { reason: "ticket_server_error", canRetry: true, autoReconnect: true };
+    default:
+      if (status >= 500 && status <= 599) {
+        return { reason: "ticket_server_error", canRetry: true, autoReconnect: true };
+      }
+      if (status >= 400 && status <= 499) {
+        return { reason: "ticket_bad_request", canRetry: false, autoReconnect: false };
+      }
+      // 2xx/3xx reaching the classifier is unexpected; treat as transient.
+      return { reason: "network_error", canRetry: true, autoReconnect: true };
+  }
+}
+
+/** Error thrown by the ticket port for a non-OK HTTP response. */
+export class AttachTicketHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "AttachTicketHttpError";
+    this.status = status;
+  }
+}
+
+/** Classify a ticket-mint rejection: HTTP errors carry a status; anything
+ * else (fetch TypeError, abort handled separately by the controller) is a
+ * network failure. */
+export function classifyTicketError(error: unknown): AttachClassification {
+  if (error instanceof AttachTicketHttpError) {
+    return classifyTicketStatus(error.status);
+  }
+  return { reason: "network_error", canRetry: true, autoReconnect: true };
+}
+
+/** Exponential backoff with full jitter-ish additive jitter:
+ * `min(cap, base * 2^(failedAttempt-1)) + floor(random * jitterMax)`.
+ * `failedAttempt` is the number of attempts already started (>=1). */
+export function reconnectDelayMs(
+  failedAttempt: number,
+  random: () => number = Math.random,
+): number {
+  const n = Number.isInteger(failedAttempt) && failedAttempt > 0 ? failedAttempt : 1;
+  const exponential = ATTACH_BACKOFF_BASE_MS * 2 ** (n - 1);
+  const base = Math.min(ATTACH_BACKOFF_CAP_MS, exponential);
+  const jitter = Math.max(0, Math.floor(random() * ATTACH_JITTER_MAX_MS));
+  return base + jitter;
+}
+
+// ---------------------------------------------------------------------------
+// Injectable controller
+// ---------------------------------------------------------------------------
+
+/** Minimal structural WebSocket shape the controller drives. The browser's
+ * `WebSocket` satisfies it; tests supply a fake. */
+export interface AttachWebSocketLike {
+  protocol: string;
+  readyState: number;
+  binaryType?: string;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((event?: unknown) => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null;
+  onerror: ((event?: unknown) => void) | null;
+}
+
+/**
+ * Socket-bound context delivered with every binary frame. The `ack` closure
+ * is bound to the EXACT WebSocket instance that received the bytes. After a
+ * 1012 drain reconnect replaces the controller's current socket, a stale
+ * session's context reports `isActive() === false` and its ack is dropped
+ * instead of being written onto the new socket — which would corrupt the new
+ * session's server-side pending_ack credit (and could trigger a 1008).
+ */
+export interface AttachBinaryContext {
+  readonly connId: number;
+  /** True while this exact socket is still the controller's current open
+   * socket in the current generation and the controller is not destroyed. */
+  isActive(): boolean;
+  /** Send an ack frame on this context's own socket; false when stale,
+   * closed, or the byte count is invalid. */
+  ack(bytes: number): boolean;
+}
+
+export const WS_READY_STATE_OPEN = 1;
+export const WS_READY_STATE_CONNECTING = 0;
+export const WS_READY_STATE_CLOSING = 2;
+export const WS_READY_STATE_CLOSED = 3;
+
+export type AttachTimerHandle = number;
+
+export interface AgentAttachPorts {
+  /** Page location used to derive ws/wss + host. */
+  location: AttachLocation;
+  /** Mint a fresh one-shot ticket. Respects the per-epoch AbortSignal. */
+  mintTicket: (address: string, signal: AbortSignal) => Promise<AttachTicketResponse>;
+  /** Construct the transport socket (browser: `new WebSocket(url, protos)`). */
+  createWebSocket: (url: string, protocols: readonly string[]) => AttachWebSocketLike;
+  /** Schedulers (browser: window.setTimeout/clearTimeout). */
+  setTimer: (fn: () => void, delayMs: number) => AttachTimerHandle;
+  clearTimer: (handle: AttachTimerHandle) => void;
+  /** Injectable RNG for deterministic jitter in tests. */
+  random?: () => number;
+  /** Document hidden probe (defaults to false). */
+  isDocumentHidden?: () => boolean;
+  /** Subscribe to visibility changes; returns an unsubscribe function. */
+  onVisibilityChange?: (handler: () => void) => () => void;
+  /** State ADT updates (always emitted on transitions). */
+  onState?: (state: AttachConnectionState) => void;
+  /** Validated ready frame (grid + address). */
+  onReady?: (message: AttachReadyMessage) => void;
+  /** Validated size frame. */
+  onSize?: (message: AttachSizeMessage) => void;
+  /** Raw server binary PTY bytes, bound to the receiving socket's context
+   *  so the adapter can ack on the exact connection (stale reconnect
+   *  sessions must not ack the new socket). */
+  onBinary?: (bytes: ArrayBuffer, ctx: AttachBinaryContext) => void;
+  /** HTTP 401 on the ticket endpoint: drive the global auth gate. */
+  onUnauthorized?: () => void;
+  /** Terminal-exited close (1000): refresh the snapshot underlay. */
+  onTerminalExited?: () => void;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function errorDetail(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
+/**
+ * Epoch-cancelled observe session controller.
+ *
+ * One instance serves one mounted viewport; `start(address)` may be called
+ * again on address change (or `retry()` for a manual reopen). Every start
+ * bumps the generation: in-flight ticket fetches are aborted, the old socket
+ * is detached and closed with 1000, and late events from the stale epoch are
+ * ignored. `stop()` (viewport unmount / Snapshot mode) tears everything down.
+ */
+export class AgentAttachController {
+  private readonly ports: AgentAttachPorts;
+  private readonly unsubscribeVisibility: (() => void) | null;
+
+  private generation = 0;
+  private address: string | null = null;
+  private ws: AttachWebSocketLike | null = null;
+  /** Monotonic per-controller connection id; each created socket gets a
+   * unique `AttachBinaryContext.connId`. */
+  private connSeq = 0;
+  private timer: AttachTimerHandle | null = null;
+  private abort: AbortController | null = null;
+  private attemptsStarted = 0;
+  private pausedHidden = false;
+  private destroyed = false;
+  private state: AttachConnectionState = IDLE_ATTACH_STATE;
+
+  constructor(ports: AgentAttachPorts) {
+    this.ports = ports;
+    this.unsubscribeVisibility =
+      ports.onVisibilityChange?.(() => this.handleVisibilityChange()) ?? null;
+  }
+
+  getState(): AttachConnectionState {
+    return this.state;
+  }
+
+  /** Start (or restart) the observe session for `address` with a fresh
+   * attempt budget and a fresh ticket. */
+  start(address: string): void {
+    if (this.destroyed) return;
+    if (!validateTerminalAddress(address)) {
+      this.emit({
+        kind: "fallback",
+        reason: "ticket_bad_request",
+        canRetry: false,
+        attempt: 0,
+        maxAttempts: ATTACH_MAX_ATTEMPTS,
+        detail: `invalid address ${JSON.stringify(address)}`,
+      });
+      return;
+    }
+    this.address = address;
+    const epoch = this.bumpGeneration();
+    this.clearScheduledTimer();
+    this.abortTicket();
+    this.closeCurrentSocket();
+    this.attemptsStarted = 0;
+    this.pausedHidden = false;
+    void this.connect(epoch);
+  }
+
+  /** Manual Retry: fresh budget, fresh ticket, same address. */
+  retry(): void {
+    if (this.destroyed || this.address === null) return;
+    this.start(this.address);
+  }
+
+  /** Tear down the controller and close the socket with normal code 1000. */
+  stop(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    const epoch = this.bumpGeneration();
+    this.clearScheduledTimer();
+    this.abortTicket();
+    this.closeCurrentSocket("viewport unmount");
+    this.unsubscribeVisibility?.();
+    this.emit({ ...IDLE_ATTACH_STATE, reason: "canceled", canRetry: false }, epoch);
+  }
+
+  /** Send the only permitted client frame on a SPECIFIC socket instance.
+   * Returns false when that socket is no longer the controller's current
+   * open socket or the frame is invalid; the caller's tracker must not debit
+   * unless the frame was handed to the socket. */
+  private sendAckOn(ws: AttachWebSocketLike, bytes: number): boolean {
+    if (this.ws !== ws || ws.readyState !== WS_READY_STATE_OPEN) return false;
+    if (!isPositiveInteger(bytes)) return false;
+    try {
+      ws.send(JSON.stringify(buildAckFrame(bytes)));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Send the only permitted client frame on the current socket. */
+  sendAck(bytes: number): boolean {
+    const ws = this.ws;
+    if (!ws) return false;
+    return this.sendAckOn(ws, bytes);
+  }
+
+  // -- internals -----------------------------------------------------------
+
+  private bumpGeneration(): number {
+    this.generation += 1;
+    return this.generation;
+  }
+
+  private emit(state: AttachConnectionState, epoch?: number): void {
+    if (epoch !== undefined && epoch !== this.generation) return;
+    this.state = state;
+    this.ports.onState?.(state);
+  }
+
+  private emitState(
+    kind: AttachStateKind,
+    reason: AttachReason,
+    canRetry: boolean,
+    extra: Partial<AttachConnectionState> = {},
+  ): void {
+    this.emit({
+      kind,
+      reason,
+      canRetry,
+      attempt: this.attemptsStarted,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+      ...extra,
+    });
+  }
+
+  private emitFallback(
+    epoch: number,
+    classification: AttachClassification,
+    detail?: string,
+  ): void {
+    if (epoch !== this.generation || this.destroyed) return;
+    this.emit(
+      {
+        kind: "fallback",
+        reason: classification.reason,
+        canRetry: classification.canRetry,
+        attempt: this.attemptsStarted,
+        maxAttempts: ATTACH_MAX_ATTEMPTS,
+        detail,
+      },
+      epoch,
+    );
+  }
+
+  private clearScheduledTimer(): void {
+    if (this.timer !== null) {
+      try {
+        this.ports.clearTimer(this.timer);
+      } catch {
+        // Timer already fired / port teardown race; nothing to do.
+      }
+      this.timer = null;
+    }
+  }
+
+  private abortTicket(): void {
+    if (this.abort !== null) {
+      try {
+        this.abort.abort();
+      } catch {
+        // AbortController already settled.
+      }
+      this.abort = null;
+    }
+  }
+
+  private detachAndClose(ws: AttachWebSocketLike, code: number = ATTACH_CLOSE_NORMAL, reason?: string): void {
+    // Detach handlers first so the close echo / late events cannot re-enter
+    // the state machine under a stale epoch.
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Fake/broken socket; the epoch cancellation is what matters.
+    }
+  }
+
+  private closeCurrentSocket(reason = "viewport switch"): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) this.detachAndClose(ws, ATTACH_CLOSE_NORMAL, reason);
+  }
+
+  private isDocumentHidden(): boolean {
+    try {
+      return this.ports.isDocumentHidden?.() ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  private handleVisibilityChange(): void {
+    if (this.destroyed) return;
+    if (!this.isDocumentHidden() && this.pausedHidden) {
+      this.pausedHidden = false;
+      const epoch = this.generation;
+      this.clearScheduledTimer();
+      void this.connect(epoch);
+    }
+  }
+
+  private async connect(epoch: number): Promise<void> {
+    if (this.destroyed || epoch !== this.generation || this.address === null) return;
+    this.attemptsStarted += 1;
+    const attempt = this.attemptsStarted;
+    this.emitState("connecting", "connecting", false, { attempt });
+
+    const abort = new AbortController();
+    this.abort = abort;
+
+    let ticket: AttachTicketResponse;
+    try {
+      ticket = await this.ports.mintTicket(this.address, abort.signal);
+    } catch (error) {
+      if (epoch !== this.generation) return;
+      if (abort.signal.aborted || isAbortError(error)) return;
+      this.abort = null;
+      this.handleFailure(epoch, classifyTicketError(error), `ticket mint failed: ${errorDetail(error)}`);
+      return;
+    }
+    if (epoch !== this.generation) return;
+    this.abort = null;
+
+    const parsedTicket = parseAttachTicketResponse(ticket);
+    if (parsedTicket === null) {
+      this.handleFailure(
+        epoch,
+        { reason: "protocol_error", canRetry: true, autoReconnect: true },
+        "attach-ticket response failed strict validation",
+      );
+      return;
+    }
+
+    const url = attachWebSocketUrl(this.ports.location, this.address);
+    const protocols = attachSubprotocols(parsedTicket.ticket);
+
+    let ws: AttachWebSocketLike;
+    try {
+      ws = this.ports.createWebSocket(url, protocols);
+    } catch (error) {
+      if (epoch !== this.generation) return;
+      this.handleFailure(
+        epoch,
+        { reason: "network_error", canRetry: true, autoReconnect: true },
+        `WebSocket construction failed: ${errorDetail(error)}`,
+      );
+      return;
+    }
+
+    this.ws = ws;
+    const connId = (this.connSeq += 1);
+    // Bound every binary frame's ack path to THIS socket instance. The
+    // closure captures `ws`; after reconnect `this.ws` points elsewhere and
+    // `isActive()` goes false for the stale context.
+    const binaryCtx: AttachBinaryContext = {
+      connId,
+      isActive: () => !this.destroyed && this.ws === ws && epoch === this.generation,
+      ack: (bytes: number) => this.sendAckOn(ws, bytes),
+    };
+    if ("binaryType" in ws) {
+      try {
+        ws.binaryType = "arraybuffer";
+      } catch {
+        // Some fakes reject assignment; message normalization handles views.
+      }
+    }
+    ws.onopen = () => this.handleOpen(epoch, ws);
+    ws.onmessage = (event) => this.handleMessage(epoch, event?.data, binaryCtx);
+    ws.onerror = () => {
+      // The subsequent close event carries the classified code; nothing to
+      // do here (browsers fire error before close).
+    };
+    ws.onclose = (event) => this.handleClose(epoch, ws, event?.code, event?.reason);
+  }
+
+  private handleOpen(epoch: number, ws: AttachWebSocketLike): void {
+    if (epoch !== this.generation) {
+      this.detachAndClose(ws, ATTACH_CLOSE_NORMAL, "stale epoch open");
+      return;
+    }
+    // The server must echo exactly spawn-terminal.v1. A missing/different
+    // protocol means the ticket/subprotocol handshake did not bind. The
+    // client-side close uses 1000 (not 1008): the WHATWG WebSocket.close()
+    // grammar only permits undefined/1000/3000-4999, so a browser would
+    // throw InvalidAccessError on 1008 and never actually close the socket.
+    // The state machine still classifies the mismatch as a manual protocol
+    // error via handleFailure below.
+    if (ws.protocol !== ATTACH_WS_PROTOCOL) {
+      const detail = `negotiated protocol ${ws.protocol === "" ? "(none)" : JSON.stringify(ws.protocol)}`;
+      if (this.ws === ws) this.ws = null;
+      this.detachAndClose(ws, ATTACH_CLOSE_NORMAL, "unexpected subprotocol");
+      this.handleFailure(
+        epoch,
+        { reason: "protocol_error", canRetry: true, autoReconnect: false },
+        detail,
+      );
+    }
+  }
+
+  private handleMessage(
+    epoch: number,
+    data: unknown,
+    ctx: AttachBinaryContext,
+  ): void {
+    if (epoch !== this.generation || this.destroyed) return;
+
+    if (typeof data === "string") {
+      const message = parseAttachTextMessage(data);
+      if (message === null) return; // malformed/unknown text: ignore
+      if (message.type === "ready") {
+        // A confirmed observe session resets the reconnect budget.
+        this.attemptsStarted = 0;
+        this.pausedHidden = false;
+        this.emitState("live", "ready", false, {
+          attempt: 0,
+          cols: message.cols,
+          rows: message.rows,
+        });
+        this.ports.onReady?.(message);
+      } else {
+        this.emitState("live", "ready", false, {
+          attempt: 0,
+          cols: message.cols,
+          rows: message.rows,
+        });
+        this.ports.onSize?.(message);
+      }
+      return;
+    }
+
+    const bytes = normalizeBinary(data);
+    if (bytes !== null) {
+      this.ports.onBinary?.(bytes, ctx);
+    }
+  }
+
+  private handleClose(
+    epoch: number,
+    ws: AttachWebSocketLike,
+    code: number | undefined,
+    reason: string | undefined,
+  ): void {
+    if (epoch !== this.generation) return;
+    if (this.ws === ws) this.ws = null;
+    const classification = classifyCloseCode(code);
+    this.handleFailure(epoch, classification, reason ? `close ${code ?? "?"}: ${reason}` : `close code ${code ?? "missing"}`);
+  }
+
+  /** Route a classified failure to auto-reconnect scheduling or fallback. */
+  private handleFailure(
+    epoch: number,
+    classification: AttachClassification,
+    detail?: string,
+  ): void {
+    if (epoch !== this.generation || this.destroyed) return;
+
+    if (classification.unauthorized) {
+      this.ports.onUnauthorized?.();
+    }
+
+    if (!classification.autoReconnect) {
+      this.emitFallback(epoch, classification, detail);
+      if (classification.reason === "terminal_exited") {
+        this.ports.onTerminalExited?.();
+      }
+      return;
+    }
+
+    if (this.attemptsStarted >= ATTACH_MAX_ATTEMPTS) {
+      this.emitFallback(
+        epoch,
+        { reason: "retries_exhausted", canRetry: true, autoReconnect: false },
+        `after ${ATTACH_MAX_ATTEMPTS} attempts: ${classification.reason}${detail ? ` (${detail})` : ""}`,
+      );
+      return;
+    }
+
+    this.scheduleReconnect(epoch, classification.reason, detail);
+  }
+
+  private scheduleReconnect(
+    epoch: number,
+    reason: AttachReason,
+    detail?: string,
+  ): void {
+    const failedAttempt = Math.max(1, this.attemptsStarted);
+    const delayMs = reconnectDelayMs(failedAttempt, this.ports.random ?? Math.random);
+    const hidden = this.isDocumentHidden();
+    this.pausedHidden = hidden;
+    // `kind:"reconnecting"` carries the phase; `reason` keeps the structured
+    // failure cause (drain/network_error/ticket_rate_limited/...) so the UI
+    // badge and the E2E hooks can explain the retry.
+    this.emitState("reconnecting", reason, true, {
+      attempt: this.attemptsStarted + 1,
+      delayMs,
+      pausedHidden: hidden,
+      detail: detail || undefined,
+    });
+
+    if (hidden) {
+      // The visibility handler resumes with an immediate connect when the
+      // document becomes visible again.
+      return;
+    }
+
+    this.timer = this.ports.setTimer(() => {
+      this.timer = null;
+      if (epoch !== this.generation || this.destroyed) return;
+      if (this.isDocumentHidden()) {
+        this.pausedHidden = true;
+        this.emit({ ...this.state, pausedHidden: true }, epoch);
+        return;
+      }
+      void this.connect(epoch);
+    }, delayMs);
+  }
+}
+
+/** Normalize WS binary payloads to a fresh ArrayBuffer. The browser adapter
+ * sets binaryType="arraybuffer"; this also tolerates Node Buffer / views. */
+export function normalizeBinary(data: unknown): ArrayBuffer | null {
+  if (data instanceof ArrayBuffer) return data;
+  if (ArrayBuffer.isView(data)) {
+    const view = data as ArrayBufferView;
+    return view.buffer.slice(
+      view.byteOffset,
+      view.byteOffset + view.byteLength,
+    ) as ArrayBuffer;
+  }
+  return null;
+}

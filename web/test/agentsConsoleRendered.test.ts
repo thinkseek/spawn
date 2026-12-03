@@ -3736,6 +3736,19 @@ test("QA454-R3-seed-render-E: a manual drawer close survives REAL 2s snapshot po
   host.snapshotFor = (address, turn) =>
     menuMode === "menu" ? footerMenuSnapshot(address, turn, 2) : null;
   const view = await mountConsole(host, "t1");
+  // Track 2B defaults the console to the @xterm Live observe layer, which
+  // stretches the snapshot underlay poll to SNAPSHOT_POLL_LIVE_MS (5s). This
+  // timing contract exercises the classic SNAPSHOT_POLL_MS (2s) cadence, so
+  // switch to Snapshot mode before the first real-time wait. The MiniDom
+  // harness has no ResizeObserver, so the xterm viewport never boots here;
+  // the snapshot <pre> remains the rendered screen.
+  const snapshotModeToggle = view.container.find(
+    "observe Snapshot mode toggle",
+    (element) =>
+      element.nodeName === "BUTTON" &&
+      element.getAttribute("data-observe-mode") === "snapshot",
+  );
+  await view.click(snapshotModeToggle);
   const chordFields = () =>
     view.container.findAll((element) => element.getAttribute("aria-label") === CHORD_DRAFT);
   const toggle = () => view.button(KEYS_DRAWER_TOGGLE);
