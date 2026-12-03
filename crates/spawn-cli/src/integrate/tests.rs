@@ -4050,16 +4050,7 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
     // A `LocalWorkspaceStore` sharing the exact CAS and ledger of the test
     // D6 store, so the production `Judge::store_conflict_markers` entry point
     // and the `judge_pushed` helper run against the same state.
-    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
-    let local = spawn_host::LocalWorkspaceStore::d6(
-        store.project_name().to_string(),
-        root,
-        spawn_host::workspace::D6StoreOptions::new(
-            store.store().clone(),
-            ledger_arc as spawn_host::DynRefLedger,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        ),
-    );
+    let local = local_d6_for_project(&store, &root, store.project_name());
 
     // Precondition: the external main is NotInD6 while the worker head is Found.
     assert!(matches!(
@@ -4127,6 +4118,72 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn local_d6_for_project(
+    store: &TestD6Store,
+    root: &std::path::Path,
+    project: &str,
+) -> spawn_host::LocalWorkspaceStore {
+    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
+    spawn_host::LocalWorkspaceStore::d6(
+        project,
+        root,
+        spawn_host::workspace::D6StoreOptions::new(
+            store.store().clone(),
+            ledger_arc as spawn_host::DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    )
+}
+
+fn assert_private_tracking_refs_absent(store: &TestD6Store, project: &str) {
+    use spawn_host::RefLedger as _;
+
+    let ledger_refs = store
+        .ledger()
+        .list_refs(Some(project))
+        .expect("list D6 refs after pinned import");
+    assert!(
+        ledger_refs
+            .iter()
+            .all(|reference| !reference.name.starts_with("refs/spawn-integrate/")),
+        "private tracking refs must never be published to D6: {ledger_refs:?}"
+    );
+}
+
+fn assert_worker_d6_reads(
+    local: &spawn_host::LocalWorkspaceStore,
+    mirror_s: &str,
+    main: &str,
+    worker_hex: &str,
+    task: u32,
+) {
+    let markers = super::Judge::store_conflict_markers(local, mirror_s, main, worker_hex)
+        .expect("conflict markers must resolve after importing the remote branch");
+    assert!(
+        markers.is_empty(),
+        "disjoint main/worker changes must yield no conflict markers: {markers:?}"
+    );
+    let patch_len = super::Judge::store_patch_len(local, mirror_s, main, worker_hex)
+        .expect("patch length must resolve after importing the remote branch");
+    assert!(patch_len > 0, "worker-only change must have a patch size");
+
+    let landing_message = format!(
+        "Remote work (task {task})\n\nThe returned work.\n\nSpawn-Task: {task}\nSpawn-Head: \
+         {worker_hex}\n"
+    );
+    let candidate = super::Judge::d6_landing_candidate(
+        local.d6_workspace(),
+        main,
+        worker_hex,
+        &landing_message,
+    )
+    .expect("landing candidate must resolve after importing the remote branch");
+    assert!(
+        candidate.is_some(),
+        "disjoint main/worker changes must produce a clean landing candidate"
+    );
 }
 
 /// Push a native worker to the source and run the production fetch into the
@@ -4206,7 +4263,6 @@ fn fetch_remote_worker_into_private_tracking(
 #[test]
 fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
     use crate::sources::test_git as git;
-    use spawn_host::RefLedger as _;
 
     let tag = format!("d6-judge-branch-sync-{}", fastrand_name());
     let (base, source, root, mirror, store) = world(&tag);
@@ -4219,16 +4275,7 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
     let (worker_hex, tracking_ref) =
         fetch_remote_worker_into_private_tracking(&base, &source, &mirror, agent);
 
-    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
-    let local = spawn_host::LocalWorkspaceStore::d6(
-        store.project_name().to_string(),
-        root,
-        spawn_host::workspace::D6StoreOptions::new(
-            store.store().clone(),
-            ledger_arc as spawn_host::DynRefLedger,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        ),
-    );
+    let local = local_d6_for_project(&store, &root, store.project_name());
 
     assert!(matches!(
         super::Judge::lookup_d6_snapshot(&store, &main).expect("lookup main"),
@@ -4259,42 +4306,141 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
         super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("re-lookup worker"),
         super::D6SnapshotLookup::Found(_)
     ));
-    let ledger_refs = store
+    assert_private_tracking_refs_absent(&store, store.project_name());
+    assert_worker_d6_reads(&local, &mirror_s, &main, &worker_hex, 18);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Push `A` then its descendant `B`; the production fetch records only `B` in
+/// the judge's private tracking ref. Neither commit is publicly contained.
+fn fetch_two_commit_worker(
+    base: &std::path::Path,
+    source: &str,
+    mirror: &std::path::Path,
+    agent: &str,
+) -> (String, String, String) {
+    use crate::sources::test_git as git;
+
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let tracking_ref = super::integrator_ref(agent);
+    let clone = base.join(format!("cross-project-worker-{}", fastrand_name()));
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(&["clone", "-q", source, &clone_s]).expect("clone source");
+    std::fs::write(clone.join("ancestor-worker.txt"), b"ancestor\n")
+        .expect("write ancestor worker file");
+    commit_in(&clone_s, "ancestor worker");
+    let a_hex = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("A oid");
+    std::fs::write(clone.join("descendant-worker.txt"), b"descendant\n")
+        .expect("write descendant worker file");
+    commit_in(&clone_s, "descendant worker");
+    let b_hex = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("B oid");
+    let source_worker_ref = format!("refs/heads/spawn/{agent}");
+    git(&[
+        "-C",
+        &clone_s,
+        "push",
+        "-q",
+        source,
+        &format!("HEAD:{source_worker_ref}"),
+    ])
+    .expect("push worker B to source");
+    let fetched = crate::sources::fetch_pushed_into(mirror, source, agent, &tracking_ref)
+        .expect("production judge fetch");
+    assert_eq!(fetched.as_deref(), Some(b_hex.as_str()));
+
+    for oid in [&a_hex, &b_hex] {
+        let contained = git(&[
+            "--git-dir",
+            &mirror_s,
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("--contains={oid}"),
+            "refs/heads",
+            "refs/tags",
+        ])
+        .expect("list public refs containing worker");
+        assert!(
+            contained.trim().is_empty(),
+            "unexpected public pin: {contained}"
+        );
+    }
+    assert!(
+        git(&[
+            "--git-dir",
+            &mirror_s,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/spawn/{agent}^{{commit}}"),
+        ])
+        .is_err(),
+        "mirror must not have refs/heads/spawn/{agent}"
+    );
+    (a_hex, b_hex, tracking_ref)
+}
+
+#[test]
+fn judge_sync_tracks_tip_when_ancestor_is_another_projects_snapshot() {
+    use crate::sources::test_git as git;
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-cross-project-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "agent_worker_objective_19";
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+    let (a_hex, b_hex, tracking_ref) = fetch_two_commit_worker(&base, &source, &mirror, agent);
+    let a_oid = spawn_cas::GitOid::parse_hex(&a_hex).expect("parse A");
+
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_commit(
+            store.store(),
+            store.ledger().as_ref(),
+            "other-project",
+            &mirror,
+            a_oid,
+            "other-project-pin",
+        )
+        .expect("other project records A");
+    let a_row = store
         .ledger()
-        .list_refs(Some(store.project_name()))
-        .expect("list D6 refs after pinned import");
-    assert!(
-        ledger_refs
-            .iter()
-            .all(|reference| !reference.name.starts_with("refs/spawn-integrate/")),
-        "private tracking refs must never be published to D6: {ledger_refs:?}"
-    );
-    let markers = super::Judge::store_conflict_markers(&local, &mirror_s, &main, &worker_hex)
-        .expect("conflict markers must resolve after importing the remote branch");
-    assert!(
-        markers.is_empty(),
-        "disjoint main/worker changes must yield no conflict markers: {markers:?}"
-    );
+        .get_snapshot_by_oid(&a_oid)
+        .expect("read A row")
+        .expect("A row exists");
+    assert_eq!(a_row.project, "other-project");
 
-    let patch_len = super::Judge::store_patch_len(&local, &mirror_s, &main, &worker_hex)
-        .expect("patch length must resolve after importing the remote branch");
-    assert!(patch_len > 0, "worker-only change must have a patch size");
+    // The project identifier is the mirror path in production, so this also
+    // exercises the direct-ref roots used by project_authorizes.
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(local.d6_workspace(), &main).expect("lookup main"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(local.d6_workspace(), &a_hex).expect("pre-sync A"),
+        super::D6SnapshotLookup::NotInD6
+    ));
 
-    let landing_message = format!(
-        "Remote work (task 18)\n\nThe returned work.\n\nSpawn-Task: 18\nSpawn-Head: \
-         {worker_hex}\n"
-    );
-    let candidate = super::Judge::d6_landing_candidate(
+    super::Judge::sync_judge_main_into_d6(
         local.d6_workspace(),
+        &mirror,
         &main,
-        &worker_hex,
-        &landing_message,
+        Some(&a_hex),
+        Some(&tracking_ref),
     )
-    .expect("landing candidate must resolve after importing the remote branch");
-    assert!(
-        candidate.is_some(),
-        "disjoint main/worker changes must produce a clean landing candidate"
-    );
+    .expect("sync imports tracking tip B");
+
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(local.d6_workspace(), &a_hex).expect("post-sync A"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(local.d6_workspace(), &b_hex).expect("post-sync B"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert_private_tracking_refs_absent(&store, &mirror_s);
+    assert_worker_d6_reads(&local, &mirror_s, &main, &a_hex, 19);
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -4320,16 +4466,7 @@ fn judge_sync_bogus_branch_is_a_fail_closed_noop() {
     });
     let bogus = "0000000000000000000000000000000000000000";
 
-    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
-    let local = spawn_host::LocalWorkspaceStore::d6(
-        store.project_name().to_string(),
-        root,
-        spawn_host::workspace::D6StoreOptions::new(
-            store.store().clone(),
-            ledger_arc as spawn_host::DynRefLedger,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        ),
-    );
+    let local = local_d6_for_project(&store, &root, store.project_name());
 
     assert!(matches!(
         super::Judge::lookup_d6_snapshot(&store, &main).expect("lookup main"),
@@ -4420,16 +4557,7 @@ fn judge_sync_unpinned_commit_stays_unimported() {
         "dangling worker must not be reached by a head/tag: {contained}"
     );
 
-    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
-    let local = spawn_host::LocalWorkspaceStore::d6(
-        store.project_name().to_string(),
-        root,
-        spawn_host::workspace::D6StoreOptions::new(
-            store.store().clone(),
-            ledger_arc as spawn_host::DynRefLedger,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        ),
-    );
+    let local = local_d6_for_project(&store, &root, store.project_name());
 
     super::Judge::sync_judge_main_into_d6(
         local.d6_workspace(),

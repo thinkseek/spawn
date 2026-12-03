@@ -980,7 +980,23 @@ impl GitBorderAdapter {
             kind: D6RefKind::Branch,
             commit_oid,
         }];
+        let type_out = self
+            .git_bare(source_repo)
+            .args(["cat-file", "-t", &commit_oid.to_hex()])
+            .output()?;
+        ensure_git_ok("cat-file -t", &type_out)?;
+        let kind = String::from_utf8_lossy(&type_out.stdout).trim().to_string();
+        if kind != "commit" {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git object {commit_oid} is {kind}, expected commit"
+            )));
+        }
         let commit_order = self.topo_rev_list(source_repo, &[commit_oid])?;
+        if commit_order.last() != Some(&commit_oid) {
+            return Err(D6StoreError::InvalidInput(format!(
+                "rev-list for {commit_oid} did not end at requested commit"
+            )));
+        }
         let (_commit_map, snapshots_imported) = self.import_snapshots(
             store,
             ledger,
@@ -2658,6 +2674,97 @@ mod rev_list_tips_tests {
             .topo_rev_list(&repo, &tips)
             .expect("60,000 tips are read from stdin");
         assert_eq!(commits.len(), COMMITS);
+    }
+}
+
+#[cfg(test)]
+mod import_commit_type_tests {
+    use super::{D6StoreError, GitBorderAdapter, GitOid};
+    use crate::Scratch;
+    use crate::cas_merkle::{CasMerkleStore, InMemoryRefLedger, RefLedger};
+    use std::sync::Arc;
+
+    #[test]
+    fn bare_commit_import_rejects_blobs_and_annotated_tags() {
+        let scratch = Scratch::new("import-commit-type");
+        let work = scratch.join("work");
+        let work_s = work.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let out = crate::test_git_command()
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", &work_s]);
+        std::fs::write(work.join("file.txt"), b"content\n").expect("write blob");
+        git(&["-C", &work_s, "add", "file.txt"]);
+        git(&[
+            "-C",
+            &work_s,
+            "-c",
+            "user.name=Spawn Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ]);
+        git(&[
+            "-C",
+            &work_s,
+            "-c",
+            "user.name=Spawn Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "tag",
+            "-a",
+            "-m",
+            "annotated",
+            "v1",
+        ]);
+        let parse = |hex: String| GitOid::parse_hex(&hex).expect("parse oid");
+        let commit_oid = parse(git(&["-C", &work_s, "rev-parse", "HEAD"]));
+        let blob_oid = parse(git(&["-C", &work_s, "rev-parse", "HEAD:file.txt"]));
+        let tag_oid = parse(git(&["-C", &work_s, "rev-parse", "refs/tags/v1"]));
+        assert_eq!(
+            git(&["-C", &work_s, "cat-file", "-t", &tag_oid.to_hex()]),
+            "tag"
+        );
+
+        let store = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open CAS"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let adapter = GitBorderAdapter::new();
+        let repo = work.join(".git");
+        for (kind, oid) in [("blob", blob_oid), ("annotated tag", tag_oid)] {
+            let error = adapter
+                .import_bare_commit(
+                    &store,
+                    ledger.as_ref(),
+                    "test-project",
+                    &repo,
+                    oid,
+                    "test-pin",
+                )
+                .expect_err(&format!("{kind} must not import as a commit"));
+            assert!(
+                matches!(error, D6StoreError::InvalidInput(_)),
+                "{kind}: {error}"
+            );
+        }
+        let recorded = ledger
+            .recorded_snapshots(&[commit_oid, blob_oid, tag_oid])
+            .expect("count recorded objects");
+        assert!(
+            recorded.is_empty(),
+            "rejected objects recorded no snapshots"
+        );
     }
 }
 
