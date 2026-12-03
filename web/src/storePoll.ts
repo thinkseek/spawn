@@ -156,13 +156,19 @@ export function nextCheckedAt(decision: CheckedAtDecision): number | null {
 }
 
 /** The memoized projection cache for one hook instance. The cache is keyed
- * by (storeKey, checked, snapshot revision): the store replaces its
- * snapshot only per revision, so a repeated getter call with the same
+ * by (storeKey, checked, reset epoch, snapshot revision): the store replaces
+ * its snapshot only per revision, so a repeated getter call with the same
  * revision returns the exact same `PollResult` object — which is what lets
- * `useSyncExternalStore` bail out on 304 `updatedAt`-only ticks. */
+ * `useSyncExternalStore` bail out on 304 `updatedAt`-only ticks. The reset
+ * epoch is part of the key because a `resetData()` wipes the kernel entry and
+ * the replacement synthetic seed snapshot is again `revision: 0`; matching on
+ * revision alone would fast-path the pre-reset projection (and its stale
+ * seed) onto the first post-reset commit. */
 interface PollProjection<T> {
   key: string;
   checked: boolean;
+  /** `appStore.resetCount` epoch this projection was built in (R4 R3-1). */
+  resetCount: number;
   revision: number;
   data: T | null;
   error: string | null;
@@ -180,6 +186,7 @@ function projectPollResult<T>(
   checked: boolean,
   snapshot: ResourceSnapshot<T>,
   cache: PollProjection<T> | null,
+  resetCount: number,
 ): PollProjection<T> {
   const data = snapshot.data;
   const error = snapshot.error?.message ?? null;
@@ -188,18 +195,29 @@ function projectPollResult<T>(
     cache &&
     cache.key === storeKey &&
     cache.checked === checked &&
-    cache.revision === snapshot.revision
+    cache.resetCount === resetCount &&
+    cache.revision === snapshot.revision &&
+    Object.is(cache.data, data) &&
+    cache.error === error &&
+    cache.lastUpdatedAt === snapshot.updatedAt
   ) {
     return cache;
   }
 
-  // A new key (dynamic key switch) or a checked-mode change starts a fresh
-  // projection: the old key's checkedAt must not leak onto the new key.
-  if (!cache || cache.key !== storeKey || cache.checked !== checked) {
+  // A new key (dynamic key switch), a checked-mode change, or a reset epoch
+  // starts a fresh projection: the old key's/epoch's checkedAt and seed must
+  // not leak onto the new projection even when both snapshots are revision 0.
+  if (
+    !cache ||
+    cache.key !== storeKey ||
+    cache.checked !== checked ||
+    cache.resetCount !== resetCount
+  ) {
     const result: PollResult<T> = { data, error, checkedAt: null };
     return {
       key: storeKey,
       checked,
+      resetCount,
       revision: snapshot.revision,
       data,
       error,
@@ -243,6 +261,7 @@ function projectPollResult<T>(
   return {
     key: storeKey,
     checked,
+    resetCount,
     revision: snapshot.revision,
     data,
     error,
@@ -367,7 +386,13 @@ export function useStorePoll<T>(
       ? appStore.getSnapshot<T>(storeKey)
       : getSyntheticSnapshot();
     const cache = projectionRef.current.get(storeKey) ?? null;
-    const projection = projectPollResult(storeKey, checked, snapshot, cache);
+    const projection = projectPollResult(
+      storeKey,
+      checked,
+      snapshot,
+      cache,
+      appStore.resetCount,
+    );
     projectionRef.current.set(storeKey, projection);
     return projection.result;
     // `getSyntheticSnapshot` is a per-render closure over stable refs and

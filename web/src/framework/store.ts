@@ -1095,7 +1095,17 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
           // that superseded us) instead of starting a competing read that would
           // supersede it in turn. Any HTTP error/503 from this promise rejects
           // the commit; removal happens only on a later `ok`.
-          outcome = await active.promise;
+          try {
+            outcome = await active.promise;
+          } catch (error) {
+            // R4 R3-2: the joined replacement read can reject with its raw
+            // error while the last consumer releases in the reaction gap
+            // before this continuation runs. The claim-epoch guard must win
+            // exactly as on the first settlement catch: reject AbortError and
+            // leave the optimistic overlay record intact.
+            if (releasedOrReplaced()) throw abortError();
+            throw error;
+          }
           continue;
         }
 

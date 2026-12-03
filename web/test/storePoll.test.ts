@@ -201,6 +201,32 @@ class MiniElement extends MiniNode {
   value?: string;
   isContentEditable = false;
 
+  // MiniDom has no native <option> selectedness / single-select deselection.
+  // react-dom's select commit (`updateOptions`) only marks the matching
+  // <option> `selected = true` and relies on the browser to clear its
+  // siblings; emulate that invariant here so a select's effective value
+  // (resolved from the selected option by `miniSelectValue`) matches a real
+  // browser across controlled value changes and option removal.
+  #selected = false;
+  get selected(): boolean {
+    return this.#selected;
+  }
+  set selected(next: boolean) {
+    this.#selected = Boolean(next);
+    if (next && this.nodeName === "OPTION") {
+      const parent = this.parentNode;
+      if (
+        parent instanceof MiniElement &&
+        parent.nodeName === "SELECT" &&
+        !(parent as unknown as { multiple?: boolean }).multiple
+      ) {
+        for (const sibling of parent.findAll((element) => element.nodeName === "OPTION")) {
+          if (sibling !== this) sibling.selected = false;
+        }
+      }
+    }
+  }
+
   constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
     super(1, namespaceURI === MINI_HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
     this.tagName = this.nodeName;
@@ -424,6 +450,7 @@ const storePoll = await import("../src/storePoll.ts");
 const { appStore, APP_STORE_MAX_ENTRIES } = await import("../src/appStore.ts");
 const {
   useStorePoll,
+  useStoreResetCount,
   nextCheckedAt,
   resolveSseIntervalMs,
   pollStoreKey,
@@ -1339,9 +1366,27 @@ test("R2 P1-6: ScorecardView has no module-level LAST_LOADED cache; resetData wi
     source.includes("seenState") && source.includes("seenState.epoch === resetCount"),
     "seen mission ids are epoch-tagged and gated to the current reset epoch",
   );
+  // PR #506 R4 R3-3: the picked mission is cleared SYNCHRONOUSLY by an
+  // epoch-tagged missionState derivation. The old passive
+  // `useEffect(() => setMission(null), [resetCount])` let the first
+  // post-reset commit still render mission=42 (and fire one extra
+  // mission=42 poll); it must be gone, and the epoch-tagged state must
+  // derive `mission` to null on a new epoch's very first render.
   assert.ok(
-    source.includes("setMission(null)") && source.includes("[resetCount]"),
-    "a reset epoch clears the picked mission in an effect",
+    source.includes("missionState") &&
+      source.includes("missionState.epoch === resetCount"),
+    "the picked mission lives in epoch-tagged missionState and is derived null across epochs",
+  );
+  assert.ok(
+    /useState<\{ epoch: number; id: number \| null \}>\(\{\s*epoch: resetCount,\s*id: null,\s*\}\)/.test(
+      source,
+    ),
+    "missionState initializes with the current reset epoch and a null id",
+  );
+  assert.equal(
+    /useEffect\(\(\) => \{\s*setMission\(null\);\s*\}, \[resetCount\]\)/.test(source),
+    false,
+    "the passive setMission(null) reset effect is deleted (the first post-reset commit must already drop the old mission)",
   );
 
   // Behavioral tooth: a scorecard-shaped poll entry on the singleton is wiped
@@ -1431,6 +1476,22 @@ function optionValues(container: MiniElement): string[] {
       const propertyValue = (element as unknown as { value?: unknown }).value;
       return typeof propertyValue === "string" ? propertyValue : (element.getAttribute("value") ?? "");
     });
+}
+
+/** Browser-faithful current value of a MiniDom <select>: the value of the
+ *  selected <option> (React marks it via the `selected` accessor, which
+ *  emulates single-select sibling deselection), falling back to the first
+ *  option as browsers do before an explicit selection. MiniDom's plain
+ *  `select.value` data field is NOT written by react-dom's select commit
+ *  (React only updates option selectedness), so reading it directly would
+ *  report the test's manual assignment or the constructor default. */
+function miniSelectValue(select: MiniElement): string {
+  const options = select.findAll((element) => element.nodeName === "OPTION");
+  const chosen =
+    options.find((option) => (option as unknown as { selected?: boolean }).selected === true) ?? options[0];
+  if (!chosen) return "";
+  const propertyValue = (chosen as unknown as { value?: unknown }).value;
+  return typeof propertyValue === "string" ? propertyValue : (chosen.getAttribute("value") ?? "");
 }
 
 /** Minimal Response-like surface the `Validated` read path consumes. */
@@ -1747,6 +1808,123 @@ test("R3 R2-1(2): a discarded B key-render captures a pre-reset seed; after rese
   }
 });
 
+test("R4 R3-1: B's FIRST post-reset layout commit projects null via the reset epoch, never the stale revision-0 pre-reset seed", async () => {
+  // Mirrors the R3 R2-1(2) suspended-seed-across-reset scenario, but adds a
+  // useLayoutEffect commit log: the R3 projection cache had no reset epoch,
+  // and both the pre-reset synthetic seed and the post-reset null synthetic
+  // snapshot carry revision 0, so the 0===0 fast path returned the stale
+  // pre-reset PollResult on B's very first post-reset COMMIT (the settled
+  // assertions in R2-1(2) only observed the later effect-driven repaint).
+  const keyA = uniqueKey("r4-layout-a");
+  const keyB = uniqueKey("r4-layout-b");
+  const loaderA = scriptedLoader<{ v: string }>();
+  const loaderB = scriptedLoader<{ v: string }>();
+  const seedHolder: { value: { v: string } | null } = { value: { v: "pre-reset-seed" } };
+  const epochBefore = appStore.resetCount;
+  let resolveGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+  const controller: { mode: "A" | "B"; gateArmed: boolean } = { mode: "A", gateArmed: false };
+  const layoutLog: Array<{ key: string; epoch: number; data: unknown }> = [];
+
+  function SeedLayoutProbe() {
+    const isA = controller.mode === "A";
+    const key = isA ? keyA : keyB;
+    const poll = useStorePoll<{ v: string }>(key, isA ? loaderA.load : loaderB.load, 600_000, {
+      checked: false,
+      // Only B carries the epoch-gated hydration thunk.
+      initial: isA ? undefined : () => seedHolder.value,
+    });
+    // No dependency array: record the projected data of EVERY committed pass.
+    React.useLayoutEffect(() => {
+      layoutLog.push({ key, epoch: appStore.resetCount, data: poll.data });
+    });
+    if (controller.gateArmed) throw gate;
+    return React.createElement(
+      "div",
+      { "data-role": "r4-seed-row" },
+      React.createElement("span", { "data-role": "r4-seed-key" }, key),
+      React.createElement(
+        "span",
+        { "data-role": "r4-seed-data" },
+        poll.data === null || poll.data === undefined ? "none" : JSON.stringify(poll.data),
+      ),
+    );
+  }
+  const Tree = () =>
+    React.createElement(
+      React.Suspense,
+      { fallback: React.createElement("div", { "data-role": "r4-b-fallback" }, "B-fallback") },
+      React.createElement(SeedLayoutProbe),
+    );
+
+  const mounted = await mountProbe(Tree);
+  try {
+    // A is the committed hook instance and confirms.
+    assert.equal(roleText(mounted.container, "r4-seed-key"), keyA);
+    loaderA.resolveNext({ v: "A-ok" });
+    await miniSettle();
+    assert.equal(roleText(mounted.container, "r4-seed-data"), JSON.stringify({ v: "A-ok" }));
+
+    // The discarded B render memoizes the pre-reset seed under epoch E.
+    controller.mode = "B";
+    controller.gateArmed = true;
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+    assert.equal(loaderB.calls.length, 0, "the discarded B render never starts a read");
+    assert.equal(appStore.has(pollStoreKey(keyB)), false, "no poll:B registration from the discarded render");
+
+    // Reset advances the epoch and empties the seed source while B is still
+    // suspended (so B's first commit happens only after the gate release).
+    seedHolder.value = null;
+    appStore.resetData({ revalidate: true });
+    assert.equal(appStore.resetCount, epochBefore + 1, "resetData advances the reset epoch exactly once");
+    await miniSettle();
+
+    // Release the gate: B's FIRST committed layout pass is already in epoch
+    // E+1 and must project the fresh null seed.
+    controller.gateArmed = false;
+    resolveGate();
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+
+    const bLayouts = layoutLog.filter((entry) => entry.key === keyB);
+    assert.ok(bLayouts.length >= 1, "B committed at least one layout pass after the gate release");
+    const firstB = bLayouts[0];
+    assert.equal(firstB.epoch, epochBefore + 1, "B's first layout commit is tagged with the post-reset epoch");
+    assert.equal(
+      firstB.data,
+      null,
+      "B's VERY FIRST post-reset layout commit sees null via the epoch-fresh projection, never the stale pre-reset seed",
+    );
+    assert.equal(
+      layoutLog.some(
+        (entry) =>
+          entry.data !== null &&
+          typeof entry.data === "object" &&
+          (entry.data as { v?: string }).v === "pre-reset-seed",
+      ),
+      false,
+      "no layout commit of any epoch paints the stale pre-reset seed",
+    );
+    assert.equal(roleText(mounted.container, "r4-seed-key"), keyB, "B is the committed key");
+    assert.equal(roleText(mounted.container, "r4-seed-data"), "none", "B's committed paint is null after the reset");
+
+    // The real server answer arrives in the new epoch.
+    loaderB.resolveNext({ v: "B-answer" });
+    await miniSettle();
+    assert.equal(
+      roleText(mounted.container, "r4-seed-data"),
+      JSON.stringify({ v: "B-answer" }),
+      "B's real answer paints after the null seed",
+    );
+  } finally {
+    await unmountProbe(mounted);
+    appStore.resume();
+  }
+});
+
 test("R3 R2-5: real ScorecardView drops the prior epoch's card and mission 42 choices on resetData; mission 99 then arrives and 42 never returns", async () => {
   const { ScorecardView } = await import("../src/components/scorecard/ScorecardView.tsx");
   const router = installScorecardFetchRouter();
@@ -1832,6 +2010,191 @@ test("R3 R2-5: real ScorecardView drops the prior epoch's card and mission 42 ch
   } finally {
     router.restore();
     await unmountProbe(mounted);
+    appStore.resume();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #506 Round 4 surgical-fix regressions (Codex R3 CR micro-gaps).
+// ---------------------------------------------------------------------------
+
+/** Dispatch a bubbling `change` event at a MiniDom <select> the way a browser
+ *  does (capture down the ancestor chain, then bubble back up through React's
+ *  root listener). The select's own `value` property must already hold the
+ *  wanted value: React's Select onChange wrapper reads `event.target.value`.
+ *  Mirrors the proven `fire` helper in agentsConsoleRendered.test.ts. */
+function fireSelectChange(target: MiniElement): void {
+  const win = target.ownerDocument?.defaultView;
+  if (!win) throw new Error("fireSelectChange: the target has no window");
+  if (!target.isConnected) throw new Error("fireSelectChange: the select is not in the document");
+  let stopped = false;
+  const event: MiniEvent = {
+    type: "change",
+    target,
+    bubbles: true,
+    cancelable: true,
+    defaultPrevented: false,
+    timeStamp: performance.now(),
+    preventDefault() {
+      event.defaultPrevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+  };
+  const path: MiniEventTarget[] = [];
+  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
+  path.push(win);
+  win.event = event;
+  try {
+    for (const node of [...path].reverse()) {
+      if (!stopped) node.deliver(event, true);
+    }
+    for (const node of path) {
+      if (!stopped) node.deliver(event, false);
+    }
+  } finally {
+    win.event = undefined;
+  }
+}
+
+test("R4 R3-3: real ScorecardView clears mission 42 on the FIRST post-reset commit (epoch state) and logs no mission=42 refetch after reset", async () => {
+  const { ScorecardView } = await import("../src/components/scorecard/ScorecardView.tsx");
+  const router = installScorecardFetchRouter();
+
+  // Manual mount (same MiniDom + createRoot path as mountProbe) so the layout
+  // probe closes over the root container and records the committed select
+  // values/options on EVERY layout pass.
+  installMiniDom();
+  const container = document.body.appendChild(document.createElement("div")) as unknown as MiniElement;
+  const root = createRoot(container as unknown as Element);
+  interface MissionLayoutEntry {
+    epoch: number;
+    values: string[];
+    optionSets: string[][];
+  }
+  const layoutLog: MissionLayoutEntry[] = [];
+  function MissionLayoutProbe() {
+    // Subscribe the PROBE itself to the reset epoch: the wrapper re-renders
+    // (and its layout effect re-records the committed selectors) on the same
+    // reset commit that re-renders the real ScorecardView, while the pick
+    // interaction is proven through the loader call log below.
+    const epoch = useStoreResetCount();
+    React.useLayoutEffect(() => {
+      const selects = container.findAll((el) => el.nodeName === "SELECT");
+      layoutLog.push({
+        epoch,
+        values: selects.map((el) => miniSelectValue(el)),
+        optionSets: selects.map((el) => optionValues(el)),
+      });
+    });
+    return React.createElement(ScorecardView, { missions: null, health: null });
+  }
+  root.render(React.createElement(MissionLayoutProbe));
+  await miniSettle();
+
+  try {
+    // Mount read #0: the default all-scopes 7d scorecard is gated.
+    assert.equal(router.scorecardGates.length, 1, "the scorecard poll issued exactly one gated read on mount");
+    assert.ok(
+      router.calls.some((url) => url === "/api/scorecard?since=7d"),
+      `the default query is the exact 7d all-scopes URL (calls: ${router.calls.join(", ")})`,
+    );
+
+    // Mission 42's rich card arrives and populates both ScopeSelect choices.
+    router.resolveScorecard(0, r3ScorecardFixture(42, true));
+    await miniSettle();
+    await miniSettle();
+    let values = optionValues(container);
+    assert.ok(values.includes("42"), `mission 42 is a scope choice after A loads (options: ${values.join("|")})`);
+    assert.equal(values.filter((value) => value === "42").length, 2, "both desktop and mobile ScopeSelect list 42");
+
+    // The user picks mission 42 in the desktop select through a real change
+    // event (MiniDom has no input dispatch otherwise).
+    let selects = container.findAll((el) => el.nodeName === "SELECT");
+    assert.equal(selects.length, 2, "the desktop and mobile ScopeSelect both render");
+    const desktopSelect = selects[0] as MiniElement & { value: string };
+    desktopSelect.value = "42";
+    fireSelectChange(desktopSelect);
+    await miniSettle();
+    await miniSettle();
+
+    assert.ok(
+      router.calls.some((url) => url === "/api/scorecard?mission=42&since=7d"),
+      `selecting mission 42 issues the mission=42 query (calls: ${router.calls.join(", ")})`,
+    );
+    assert.equal(router.scorecardGates.length, 2, "the mission=42 poll is the second gated scorecard read");
+    assert.ok(
+      appStore.has(pollStoreKey("scorecard?mission=42&since=7d")),
+      "the hook committed the mission=42 key (the select change reached the epoch-tagged state)",
+    );
+    const pickedSelects = container.findAll((el) => el.nodeName === "SELECT");
+    assert.equal(
+      miniSelectValue(pickedSelects[0]),
+      "42",
+      "the desktop select's browser-effective committed value is 42 after the pick",
+    );
+    assert.equal(
+      miniSelectValue(pickedSelects[1]),
+      "42",
+      "the mobile select's browser-effective committed value is 42 after the pick",
+    );
+
+    // Reset epoch while mission 42 is selected and its read is still parked.
+    // Slice the call log and layout log at this boundary.
+    const epochAtReset = appStore.resetCount;
+    const callsBeforeReset = router.calls.length;
+    appStore.resetData({ revalidate: true });
+    await miniSettle();
+    await miniSettle();
+
+    const firstPostResetIndex = layoutLog.findIndex((entry) => entry.epoch === epochAtReset + 1);
+    assert.ok(firstPostResetIndex >= 0, "a post-reset layout commit was recorded");
+    const firstPostReset = layoutLog[firstPostResetIndex];
+    assert.deepEqual(
+      firstPostReset.values,
+      ["", ""],
+      "the VERY FIRST post-reset commit renders both selects at All-scopes",
+    );
+    assert.ok(
+      firstPostReset.optionSets.every((options) => !options.includes("42")),
+      `42 is absent from both selectors' options on the first post-reset commit (${JSON.stringify(firstPostReset.optionSets)})`,
+    );
+    const postResetLayouts = layoutLog.slice(firstPostResetIndex);
+    assert.ok(
+      postResetLayouts.every(
+        (entry) =>
+          entry.values.every((value) => value !== "42") &&
+          entry.optionSets.every((options) => !options.includes("42")),
+      ),
+      "no post-reset layout commit keeps mission 42 selected or listed before the new card answers",
+    );
+
+    // (b) Loader call log: ZERO mission=42 request after the reset; the
+    // post-reset revalidation uses the mission=null / all-scopes query.
+    const callsAfterReset = router.calls.slice(callsBeforeReset);
+    assert.equal(
+      callsAfterReset.some((url) => url.includes("mission=42")),
+      false,
+      `no mission=42 fetch is issued after reset (post-reset calls: ${callsAfterReset.join(", ")})`,
+    );
+    assert.ok(
+      callsAfterReset.some((url) => url === "/api/scorecard?since=7d"),
+      `the post-reset request uses mission=null/all scopes (post-reset calls: ${callsAfterReset.join(", ")})`,
+    );
+
+    // The settled DOM agrees: the loading branch returns and every 42 marker
+    // (options in both selects) is gone.
+    assert.ok(
+      container.textContent.includes("正在加载评分卡…"),
+      "the scorecard loading text returns immediately after reset",
+    );
+    values = optionValues(container);
+    assert.equal(values.includes("42"), false, `mission 42 option vanished after reset (options: ${values.join("|")})`);
+  } finally {
+    router.restore();
+    root.unmount();
+    await miniSettle();
     appStore.resume();
   }
 });
