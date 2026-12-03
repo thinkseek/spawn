@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
 
-import { peekApi, readApi, usePoll } from "../../api";
+import { peekApi, readApi } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
   diskSpace,
@@ -444,7 +445,7 @@ export function HardwareView() {
   const { locale } = useLocale();
   const [windowSpan, setWindowSpan] = useState<HardwareWindow>("24h");
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
-  const poll = usePoll<HardwareResponse>(
+  const poll = useStorePoll<HardwareResponse>(
     `hardware:${windowSpan}:${selectedNode ?? "all"}`,
     (signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware),
     POLL_MS,

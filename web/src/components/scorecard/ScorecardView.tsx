@@ -1,7 +1,8 @@
 import { ChevronRight, Gauge, Info, OctagonAlert, Target } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { peekApi, readApi, usePoll } from "../../api";
+import { peekApi, readApi } from "../../api";
+import { useStorePoll, useStoreResetCount } from "../../storePoll";
 import type { FleetHealth } from "../../fleet";
 import { decisionsFromApi, decisionsFromHealth } from "../../fleetDecisions";
 import { relativeTime } from "../../format";
@@ -63,9 +64,12 @@ interface Loaded {
   at_ms: number;
 }
 
-/** The last card read for each query, kept while the page is open: going
- * back to the Scorecard, or to a window read before, paints it at once. */
-const LAST_LOADED = new Map<string, Loaded>();
+// PR #506 R2 P1-6: the module-level `LAST_LOADED` Map was a delete-first
+// cache that survived sign-out / auth-epoch wipes (it keyed only by query,
+// never by auth epoch), so a signed-out session could paint the previous
+// user's scorecard. Cross-query instant paint is now provided by the
+// kernel's per-key snapshot + the component-local `lastLoaded` ref below;
+// no module-scope data cache remains.
 
 /**
  * How the fleet and each mission did over a window: nine dimensions
@@ -93,34 +97,69 @@ export function ScorecardView({
     WINDOW_PRESETS,
     "7d",
   );
-  const [mission, setMission] = useState<number | null>(null);
+  // PR #506 R4 R3-3: the store reset epoch is read BEFORE the picked-mission
+  // state so the mission is derived synchronously for the current epoch. The
+  // previous implementation cleared `mission` in a passive useEffect keyed on
+  // resetCount: the FIRST post-reset commit still rendered mission=42 (both
+  // selectors carried 42 and the poll key stayed `mission=42`, firing one
+  // extra mission=42 request before the effect ran). The epoch-tagged state
+  // makes the derived `mission` null on the very first new-epoch render; the
+  // setter re-tags every new pick with the current epoch.
+  const resetCount = useStoreResetCount();
+  const [missionState, setMissionState] = useState<{ epoch: number; id: number | null }>({
+    epoch: resetCount,
+    id: null,
+  });
+  const mission = missionState.epoch === resetCount ? missionState.id : null;
+  const setMission = (
+    next: number | null | ((prev: number | null) => number | null),
+  ): void =>
+    setMissionState((prev) => {
+      const current = prev.epoch === resetCount ? prev.id : null;
+      const id = typeof next === "function" ? next(current) : next;
+      return { epoch: resetCount, id };
+    });
   const query = { mission, since };
   const scorecardKey = `scorecard${scorecardQuery(query)}`;
-  const scorecard = usePoll<Loaded>(
+  const scorecard = useStorePoll<Loaded>(
     scorecardKey,
-    async (signal) => {
-      const loaded = { card: await fetchScorecard(query, signal), at_ms: Date.now() };
-      LAST_LOADED.set(scorecardKey, loaded);
-      return loaded;
-    },
+    async (signal) => ({ card: await fetchScorecard(query, signal), at_ms: Date.now() }),
     POLL_MS,
-    { initial: () => LAST_LOADED.get(scorecardKey) ?? null },
   );
-  // Keep the last card on screen while a new window or scope loads: a click
-  // on the window toggle must not blank the table and re-render it.
-  // A failed read of the new window or scope shows that it failed, never
-  // the previous selection's card (keptAnswer).
-  const lastLoaded = useRef<Loaded | null>(null);
-  if (scorecard.data) lastLoaded.current = scorecard.data;
+  // PR #506 R3 R2-5: the store reset epoch invalidates every component-local
+  // cache that could repaint the previous auth/reset epoch's card or mission
+  // choices. The epoch advances on every appStore.resetData (auth epoch /
+  // sign-out / credential update) and is subscribed via useStoreResetCount.
+  // The newest card is captured in a COMMIT effect into epoch-tagged state
+  // (never a render-phase ref write); a card tagged with a prior epoch is
+  // not passed to keptAnswer, so the old card vanishes on the reset render.
+  const [lastLoadedState, setLastLoadedState] = useState<{
+    epoch: number;
+    value: Loaded;
+  } | null>(null);
+  useEffect(() => {
+    if (scorecard.data) {
+      setLastLoadedState({ epoch: resetCount, value: scorecard.data });
+    }
+  }, [scorecard.data, resetCount]);
+  const effectiveLastLoaded =
+    lastLoadedState !== null && lastLoadedState.epoch === resetCount
+      ? lastLoadedState.value
+      : null;
+  // Keep the last card on screen while a new window or scope loads WITHIN
+  // the same epoch: a click on the window toggle must not blank the table
+  // and re-render it. A failed read of the new window or scope shows that
+  // it failed, never the previous selection's card (keptAnswer). Across a
+  // reset epoch the kept card is dropped immediately.
   const { shown: loaded, refreshing } = keptAnswer(
     scorecard.data,
     scorecard.error,
-    lastLoaded.current,
+    effectiveLastLoaded,
   );
   const data = loaded?.card ?? null;
   // "How the fleet decides" over the page's window, from the experience
   // views; home's health (the last hour and 24 h) until it answers.
-  const fleetWindow = usePoll(
+  const fleetWindow = useStorePoll(
     `scorecard-fleet?window=${since}`,
     (signal) => readApi(`/api/scorecard/fleet?window=${since}`, signal, decisionsFromApi),
     POLL_MS,
@@ -148,18 +187,35 @@ export function ScorecardView({
   );
 
   // Every mission the scorecard has answered for stays a choice, so picking
-  // one does not hide the others.
-  const [seen, setSeen] = useState<number[]>([]);
+  // one does not hide the others. PR #506 R3 R2-5: the seen ids are tagged
+  // with the reset epoch they were merged in. After a resetData the prior
+  // epoch's ids (e.g. mission 42 from the previous user) are gated to [] on
+  // the very next render and can never merge back into the new epoch's
+  // choices; the new card's ids seed the fresh epoch.
+  const [seenState, setSeenState] = useState<{ epoch: number; ids: number[] }>({
+    epoch: 0,
+    ids: [],
+  });
   useEffect(() => {
     const ids = (data?.scopes ?? [])
       .map((scope) => scope.mission)
       .filter((id): id is number => id !== null);
     if (ids.length === 0) return;
-    setSeen((current) => {
-      const merged = new Set([...current, ...ids]);
-      return merged.size === current.length ? current : [...merged];
+    setSeenState((current) => {
+      if (current.epoch !== resetCount) {
+        return { epoch: resetCount, ids };
+      }
+      const merged = new Set([...current.ids, ...ids]);
+      return merged.size === current.ids.length
+        ? current
+        : { epoch: resetCount, ids: [...merged] };
     });
-  }, [data]);
+  }, [data, resetCount]);
+  const seen = seenState.epoch === resetCount ? seenState.ids : [];
+
+  // The picked scope is epoch-cleared synchronously via the epoch-tagged
+  // missionState above (R4 R3-3): no passive reset effect may leave the
+  // first post-reset commit pinned to the previous epoch's mission id.
 
   const choices = useMemo(() => {
     const ids = new Set<number>([...seen, ...titles.keys()]);

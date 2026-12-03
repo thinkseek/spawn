@@ -3,8 +3,9 @@
 // - the frame kinds are the server's: every name the log writes and every
 //   control record type, as spawn-core lists them (crates/spawn-core), and
 //   Spawn's own frames (`ready`, `resync`, `restart`, `cost`);
-// - the live reads are found in the source in two shapes: every `usePoll(...,
-//   { live: [...] })` call (the eight board polls), and every shared
+// - the live reads are found in the source in two shapes: every `useStorePoll(...,
+//   { live: [...] })` call (the eight board polls, unified in Wave 6 Slice 2
+//   through storePoll.ts), and every shared
 //   `appStore.register<...>({ url, topics })` ResourceStore entry (the Home
 //   aggregate and the per-task gate detail, Wave 5 / #472), with the
 //   `/api/*` its URL reads (following fetchers, `*Url` builders, ALL_CAPS URL
@@ -341,12 +342,15 @@ interface LivePoll {
   endpoints: string[];
 }
 
-/** Every `usePoll(..., { live: [...] })` call in src, with the endpoints
- * its loader reads. This is the scanner half of the contract. */
+/** Every `useStorePoll(..., { live: [...] })` call in src, with the
+ * endpoints its loader reads. The hook definition itself and
+ * storePoll.ts's internal `appStore.register({ key, load, ... })` carry no
+ * `live: [` array literal in their call text and are skipped. This is the
+ * scanner half of the contract. */
 function scanLivePolls(): LivePoll[] {
   const polls: LivePoll[] = [];
   for (const { path, text } of FILES) {
-    for (const match of text.matchAll(/\busePoll\s*(?:<[^>(]*>)?\s*\(/g)) {
+    for (const match of text.matchAll(/\buseStorePoll\s*(?:<[^>(]*>)?\s*\(/g)) {
       const call = balanced(text, match.index + match[0].length - 1);
       const live = /\blive:\s*\[([^\]]*)\]/.exec(call);
       if (!live) continue;
@@ -446,8 +450,9 @@ const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [
   },
 ];
 
-/** The exact eight-poll graph the current tree ships as `usePoll` calls
- * with a `live` array (ADR-003 Finding 3 alignment + main #397/#451/#453
+/** The exact eight-poll graph the current tree ships as `useStorePoll`
+ * calls with a `live` array (Wave 6 Slice 2 delete-first unification;
+ * ADR-003 Finding 3 alignment + main #397/#451/#453
  * non-live polls are deliberately NOT here: `/api/agents`, `/api/scorecard*`
  * and App's session-tail poll carry no `live` array and are pinned by their
  * own view tests). Home's aggregate `/api/home` left this list in Wave 5 /
@@ -579,6 +584,21 @@ test("the scanner pins the exact eight live-poll graph and the two resource regi
   assert.deepEqual(LIVE_POLLS, EXPECTED_LIVE_POLLS);
   assert.equal(LIVE_RESOURCES.length, EXPECTED_LIVE_RESOURCES.length, "every tagged resource is pinned");
   assert.deepEqual(LIVE_RESOURCES, EXPECTED_LIVE_RESOURCES);
+});
+
+test("Wave 6 Slice 2: no legacy bare usePoll token remains anywhere in web/src", () => {
+  // The old api.ts usePoll family was deleted; every board poll goes through
+  // storePoll.ts's useStorePoll (the name does not contain the contiguous
+  // `usePoll` token). Scan RAW source so comments and strings are covered
+  // too, matching `git grep -n '\busePoll\b' web/src/` = 0.
+  const legacyToken = /\busePoll\b/;
+  const offenders: string[] = [];
+  for (const file of sources(SRC)) {
+    if (legacyToken.test(readFileSync(file, "utf8"))) {
+      offenders.push(file.slice(REPO.length + 1));
+    }
+  }
+  assert.deepEqual(offenders, []);
 });
 
 test("the live readers' endpoints are exactly the described readers and every topic is subscribed", () => {

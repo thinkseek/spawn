@@ -69,11 +69,15 @@ export {
   DEFAULT_LIVE_INTERVAL_MS,
   DEFAULT_HIDDEN_INTERVAL_MS,
   ResourceStore,
+  resourceSpecKey,
 } from "./store.ts";
 export type {
   ResourceStatus,
   ResourceSnapshot,
-  ResourceOptions,
+  ResourceSpec,
+  ResourceCadence,
+  ResourceUrlSpec,
+  ResourceLoadSpec,
   ResourceHandle,
   ResourceStoreDeps,
   ResourceReader,

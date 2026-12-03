@@ -5,8 +5,7 @@
 import { MotionConfig, motion, useMotionValueEvent, useReducedMotion, useTransform } from "motion/react";
 import { useState } from "react";
 
-import type { PollResult } from "../../api";
-import { usePoll } from "../../api";
+import { useStorePoll, type PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { clockTime } from "../../format";
 import { focusObjective, fetchDashboard } from "../../rsi";
@@ -28,7 +27,7 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
   const [hours, setHours] = useState<number>(3);
   const reduced = useReducedMotion() ?? false;
   const feed = useShowFeed({ mode, speed, hours, fleetAgents: fleet.data?.agents ?? null });
-  const missions = usePoll("show-missions", fetchDashboard, 15_000);
+  const missions = useStorePoll("show-missions", fetchDashboard, 15_000);
 
   return (
     <MotionConfig reducedMotion="user">

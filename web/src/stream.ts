@@ -234,7 +234,8 @@ export function frameSignal(frame: SseFrame, cursor: number | null): { signal: L
 }
 
 /** What a view reads again for a signal: one per live board, each named
- * by the `usePoll(..., { live: [...] })` that reads it. */
+ * by the `useStorePoll(..., { live: [...] })` call (or the shared
+ * `appStore.register({ topics })` resource) that reads it. */
 export type LiveTopic =
   | "fleet"
   | "overview"

@@ -6,7 +6,7 @@
 import { ArrowRight, ChevronRight, ListChecks } from "lucide-react";
 import { useState } from "react";
 
-import { usePoll } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import { relativeTime } from "../../format";
 import type { RsiMission, RsiObjective } from "../../rsi";
 import { fetchWholePrompt, focusObjective, metricPoints, promptTitle, solvedOnBaseNote } from "../../rsi";
@@ -147,7 +147,7 @@ function ObjectiveRow({
  * and the chart of its landed values when it is measured. */
 function ObjectiveDetail({ mission, objective }: { mission: number; objective: RsiObjective }) {
   const { locale } = useLocale();
-  const whole = usePoll(
+  const whole = useStorePoll(
     `objective-${mission}-${objective.id}`,
     (signal) => fetchWholePrompt(mission, objective.id, signal),
     600_000,
