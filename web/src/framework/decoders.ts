@@ -69,6 +69,50 @@ function typeName(raw: unknown): string {
   return typeof raw;
 }
 
+/** Maximum string-preview length (UTF-16 code units) embedded in an error. */
+const DESCRIBE_STRING_PREVIEW = 48;
+
+/**
+ * Render an arbitrary runtime value as a short, side-effect-free tag for
+ * decode error messages. Unlike template interpolation / `String(value)` /
+ * `JSON.stringify(value)`, this NEVER invokes a user-defined
+ * `toString`/`valueOf`/`toJSON` (which can throw a raw `TypeError` for
+ * `JSON.parse('{"toString":null}')` or `Object.create(null)`) and NEVER
+ * recurses into containers (which can overflow the call stack with a
+ * `RangeError` on deeply nested arrays/objects). Primitives are rendered
+ * exactly; strings get a length-capped, JSON-escaped preview; containers
+ * get a type tag (and an array length, which is a plain integer access).
+ */
+export function describeValue(value: unknown): string {
+  if (value === null) return "null";
+  switch (typeof value) {
+    case "undefined":
+      return "undefined";
+    case "boolean":
+      return value ? "true" : "false";
+    case "number":
+      return Number.isNaN(value) ? "NaN" : String(value);
+    case "bigint":
+      return `${String(value)}n`;
+    case "string": {
+      const text = value as string;
+      if (text.length <= DESCRIBE_STRING_PREVIEW) return JSON.stringify(text);
+      const head = JSON.stringify(text.slice(0, DESCRIBE_STRING_PREVIEW));
+      return `${head}…<+${text.length - DESCRIBE_STRING_PREVIEW} chars>`;
+    }
+    case "symbol":
+      return "symbol";
+    case "function":
+      return "function";
+    case "object":
+      return Array.isArray(value)
+        ? `array(length=${(value as readonly unknown[]).length})`
+        : "object";
+    default:
+      return "unknown";
+  }
+}
+
 /** Run `decoder` on `raw`; a thrown [`DecodeError`] propagates. */
 export function decode<T>(decoder: Decoder<T>, raw: unknown): T {
   return decoder(raw, rootContext());
@@ -108,6 +152,11 @@ export function wireStringIssue(text: string): string | null {
     const unit = text.charCodeAt(i);
     if (unit === 0) return "contains a NUL byte";
     if (unit >= 0xd800 && unit <= 0xdbff) {
+      // A high surrogate must be followed by a low surrogate. At the end of
+      // the string `charCodeAt(i + 1)` is NaN, and the naive
+      // `next < 0xdc00 || next > 0xdfff` test is false for NaN, so check the
+      // bounds explicitly first (R2 trailing-surrogate fix).
+      if (i + 1 >= text.length) return "contains a lone high surrogate";
       const next = text.charCodeAt(i + 1);
       if (next < 0xdc00 || next > 0xdfff) return "contains a lone high surrogate";
       i += 1; // skip the paired low surrogate
@@ -150,7 +199,8 @@ export const decodeFiniteNumber: Decoder<number> = (raw, ctx) => {
  * numbers must survive JSON round-trips exactly. */
 export const decodeSafeInt: Decoder<number> = (raw, ctx) => {
   if (typeof raw !== "number" || !Number.isSafeInteger(raw)) {
-    fail(ctx, `expected safe integer, got ${String(raw)}`);
+    // describeValue is bounded and never calls a hostile toString.
+    fail(ctx, `expected safe integer, got ${describeValue(raw)}`);
   }
   return raw;
 };
@@ -219,7 +269,10 @@ export function decodeLiteral<const V extends string | number | boolean>(
   const allowed = new Set<unknown>(values);
   return (raw, ctx) => {
     if (!allowed.has(raw)) {
-      fail(ctx, `expected one of ${values.map((v) => JSON.stringify(v)).join(", ")}, got ${JSON.stringify(raw)}`);
+      fail(
+        ctx,
+        `expected one of ${values.map((v) => describeValue(v)).join(", ")}, got ${describeValue(raw)}`,
+      );
     }
     return raw as V;
   };
@@ -288,7 +341,7 @@ export function decodeTaggedUnion<K extends string>(
     if (issue) fail(childContext(ctx, tagKey), `invalid wire tag: ${issue}`);
     const decoder = byTag.get(tagRaw);
     if (!decoder) {
-      fail(childContext(ctx, tagKey), `unknown tag ${JSON.stringify(tagRaw)}; expected one of ${allowed.join(", ")}`);
+      fail(childContext(ctx, tagKey), `unknown tag ${describeValue(tagRaw)}; expected one of ${allowed.join(", ")}`);
     }
     return decoder(raw, ctx);
   };
