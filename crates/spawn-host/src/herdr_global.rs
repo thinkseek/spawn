@@ -7,7 +7,9 @@
 //! digests, interrupt, and wait on both Spawn-managed and external/human terminals.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{BufRead as _, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,9 +43,75 @@ const WIRE_HEADER_LEN: usize = 9;
 const WIRE_DATA: u8 = 0;
 const WIRE_CREDIT: u8 = 1;
 const WIRE_CLOSE: u8 = 2;
+const WIRE_RESIZE: u8 = 3;
 const MAX_WIRE_PAYLOAD: usize = 16 << 20;
 const MAX_PAINT_BYTES: usize = 2 << 20;
 const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
+
+/// R7 P2-7: bounded blocking write budget for the Drop-time tail + WIRE_CLOSE
+/// flush. A peer that never reads must not pin the session thread (or the
+/// test runner) in an unbounded blocking `write_all`; the helper honors this
+/// deadline via per-write `SO_SNDTIMEO` and a remaining-time check.
+const DROP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// R7 P2-8: once the write cursor has advanced past this many bytes and the
+/// unsent remainder is at most half of the accumulated outbound buffer,
+/// compact the written prefix out of `outbound` so sustained partial writes
+/// (many queue_credit calls interleaved with slow flushes) cannot grow the
+/// buffer without bound.
+const OUTBOUND_COMPACT_THRESHOLD: usize = 4096;
+
+/// Maximum number of UTF-8 chars copied from an untrusted attach reply or
+/// core refusal into a [`GlobalHerdrError`] message. Error strings are logged
+/// and may be forwarded to the browser, so malformed/oversized replies must
+/// never produce unbounded or raw-payload error text.
+const ATTACH_ERROR_TEXT_MAX_CHARS: usize = 256;
+/// Maximum chars kept from a JSON-RPC refusal `data.kind` token.
+const ATTACH_ERROR_KIND_MAX_CHARS: usize = 64;
+
+/// Escape the C0 control characters and DEL in a single-line attach text so
+/// that a terminal/engine reply embedded in a JSON error or a browser line
+/// cannot carry raw newlines, carriage returns, tabs or ESC sequences that
+/// forge log lines or terminal control. The common controls use their
+/// backslash escapes; every other control (and DEL) uses `\u00xx`. All other
+/// Unicode scalar values (including multi-byte UTF-8 and printable ASCII)
+/// pass through unchanged. The output is itself a single line with no raw
+/// control bytes.
+fn escape_single_line_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other if (other as u32) < 0x20 || other == '\u{7f}' => {
+                let _ = write!(&mut escaped, "\\u{:04x}", other as u32);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Redact credentials, escape line/control characters, then truncate to at
+/// most `max_chars` Unicode scalar values on a char boundary, appending an
+/// ASCII `...` marker when something was dropped. Bounding is applied to the
+/// ESCAPED form so an expanded control escape (`\u001b` is 6 chars) counts
+/// against the same budget and the returned text can never contain a raw
+/// control byte or an obvious credential.
+fn bounded_attach_text(text: &str, max_chars: usize) -> String {
+    let redacted = spawn_core::redact::redact(text);
+    let escaped = escape_single_line_controls(&redacted);
+    let mut chars = escaped.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut bounded = kept;
+        bounded.push_str("...");
+        bounded
+    } else {
+        kept
+    }
+}
 
 /// Visibility filter applied to global Herdr terminal discovery and snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +189,12 @@ impl RpcFailure {
     fn into_error(self, method: &str) -> GlobalHerdrError {
         match self {
             Self::Refused { kind, message } => {
+                // R4 P2-4: classify from the RAW kind token first (the closed
+                // mapping must see the exact protocol value), then bound and
+                // sanitize both strings for the forwarded diagnostic. The
+                // helpers redact credentials, escape C0/DEL controls (so a
+                // mock or compromised daemon cannot inject newlines/ESC into
+                // logs or browser lines) and truncate on char boundaries.
                 let mapped = match kind.as_str() {
                     "not_found" => GlobalErrorKind::NotFound,
                     "invalid_params" => GlobalErrorKind::InvalidParams,
@@ -130,9 +204,11 @@ impl RpcFailure {
                     "unavailable" | "timeout" => GlobalErrorKind::Unavailable,
                     _ => GlobalErrorKind::Internal,
                 };
+                let kind_text = bounded_attach_text(&kind, ATTACH_ERROR_KIND_MAX_CHARS);
+                let message_text = bounded_attach_text(&message, ATTACH_ERROR_TEXT_MAX_CHARS);
                 GlobalHerdrError::new(
                     mapped,
-                    format!("herdr-core {method} refused ({kind}): {message}"),
+                    format!("herdr-core {method} refused ({kind_text}): {message_text}"),
                 )
             }
             Self::ConnectUnreachable(err) | Self::Other(err) => err,
@@ -353,6 +429,33 @@ impl HerdrGlobalClient {
                 }
             }
         }
+    }
+
+    /// Lightweight existence + visibility gate for the WebSocket observe path
+    /// (issue #452 PR 2A): one `terminal.get`, then the same Spawn-managed label
+    /// rule [`HerdrGlobalClient::snapshot_scoped`] applies before reading a
+    /// screen. Unlike a snapshot this captures no VT, so ticket minting and
+    /// the upgrade handshake pay only the metadata round trip.
+    pub fn check_observe_allowed(
+        &self,
+        address: &str,
+        visibility: DiscoveryScope,
+    ) -> Result<(), GlobalHerdrError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
+        let info = self.call_rpc("terminal.get", &json!({ "terminal": address }), CALL_LIMIT)?;
+        if visibility == DiscoveryScope::SpawnManagedOnly {
+            let origin = TerminalOrigin::from_labels(&parse_labels(&info["labels"]));
+            if !matches!(origin, TerminalOrigin::SpawnManaged { .. }) {
+                return Err(GlobalHerdrError::new(
+                    GlobalErrorKind::ForbiddenExternal,
+                    format!(
+                        "forbidden: read-only viewer cannot observe external terminal {address}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Discovers every terminal visible on this `herdr-core` (and federated peers)
@@ -989,7 +1092,7 @@ impl HerdrGlobalClient {
     ) -> Result<Option<String>, GlobalHerdrError> {
         let deadline = Instant::now() + CAPTURE_LIMIT;
         let ctx = "herdr-core terminal.attach";
-        let mut stream = UnixStream::connect(&self.socket).map_err(|err| {
+        let mut stream = connect_unix_deadline(&self.socket, deadline).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Unavailable,
                 format!("{ctx} connect {}: {err}", self.socket.display()),
@@ -1020,7 +1123,10 @@ impl HerdrGlobalClient {
         let hello_resp: Value = serde_json::from_str(&hello_line).map_err(|err| {
             GlobalHerdrError::new(
                 GlobalErrorKind::Internal,
-                format!("herdr-core hello invalid JSON: {err}"),
+                format!(
+                    "herdr-core hello invalid JSON: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
             )
         })?;
         if hello_resp.get("error").is_some() || hello_resp["result"]["framed"] != true {
@@ -1068,7 +1174,7 @@ impl HerdrGlobalClient {
     ) -> Result<Value, RpcFailure> {
         let deadline = Instant::now() + limit;
         let ctx = format!("herdr-core {method}");
-        let mut stream = UnixStream::connect(&self.socket).map_err(|err| {
+        let mut stream = connect_unix_deadline(&self.socket, deadline).map_err(|err| {
             let unreachable = matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
@@ -1117,6 +1223,712 @@ impl HerdrGlobalClient {
         }
         Ok(parsed["result"].clone())
     }
+}
+
+/// One validated frame delivered on a [`HerdrAttachStream`]'s negotiated channel.
+///
+/// The handle owns exactly one `terminal.attach` channel; frames addressed to
+/// other channels on the same connection are skipped by the decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HerdrAttachFrame {
+    /// Terminal output bytes (`WIRE_DATA`), each already bounded by the wire
+    /// payload limit (the core chunks VT at 16 KiB).
+    Data(Vec<u8>),
+    /// The terminal's real grid size (`WIRE_RESIZE`, `u16le` columns then rows).
+    Resize {
+        /// Terminal columns.
+        cols: u16,
+        /// Terminal rows.
+        rows: u16,
+    },
+    /// The channel ended (`WIRE_CLOSE`). The payload is the core's reason
+    /// bytes (a short status for a finished program; empty when the close
+    /// echoes this observer's own detach).
+    Close(Vec<u8>),
+}
+
+/// A streaming, non-blocking passive `terminal.attach(observe: true)` handle
+/// for the web observe path (issue #452 PR 2A).
+///
+/// The handshake — framed `hello` JSON-RPC line, the `terminal.attach` request
+/// as a channel-0 data frame, and its channel reply — runs synchronously with
+/// deadlines exactly like [`HerdrGlobalClient::capture_styled_vt`]. The socket
+/// is then switched to non-blocking mode: [`HerdrAttachStream::poll_frame`]
+/// reassembles wire frames across `WouldBlock` reads, while outbound CREDIT
+/// and CLOSE frames are queued and flushed by the caller's poll loop.
+#[derive(Debug)]
+pub struct HerdrAttachStream {
+    stream: UnixStream,
+    channel: u32,
+    resize_notifications: bool,
+    /// Accumulated unparsed wire bytes (header + payload reassembly).
+    inbound: Vec<u8>,
+    /// Clean EOF observed after a zero-length read.
+    eof: bool,
+    /// Encoded outbound frames not yet fully written.
+    outbound: Vec<u8>,
+    /// Number of bytes of `outbound` already written.
+    out_sent: usize,
+    /// A CLOSE frame has been queued (or the Drop fallback ran); never send twice.
+    close_queued: bool,
+}
+
+impl HerdrAttachStream {
+    /// Open the framed hello + passive attach handshake against `socket`.
+    ///
+    /// `cols`/`rows` are the observer's claimed size. With `observe: true` the
+    /// core does not resize the PTY; when `resize_notifications` is accepted
+    /// the core queues the terminal's real size as the first RESIZE frame
+    /// (boundary 0, before the first paint).
+    pub fn open(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, GlobalHerdrError> {
+        Self::open_with_limit(socket, address, cols, rows, CALL_LIMIT)
+    }
+
+    /// Like [`Self::open`] but with an explicit total budget for the bounded
+    /// non-blocking UDS connect and the deadline-driven handshake I/O.
+    ///
+    /// R12 F3: production callers use [`Self::open`] with [`CALL_LIMIT`];
+    /// tests pass a short `limit` to deterministically exercise the
+    /// full-accept-backlog timeout path without pinning a worker thread.
+    pub fn open_with_limit(
+        socket: &Path,
+        address: &str,
+        cols: u16,
+        rows: u16,
+        limit: Duration,
+    ) -> Result<Self, GlobalHerdrError> {
+        let deadline = Instant::now() + limit;
+        let ctx = "herdr-core terminal.attach stream";
+        let mut stream = connect_unix_deadline(socket, deadline).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                format!("{ctx} connect {}: {err}", socket.display()),
+            )
+        })?;
+
+        let hello_req = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "hello",
+            "params": { "generation": 1, "framed": true },
+        })
+        .to_string();
+        write_all_deadline(
+            &mut stream,
+            format!("{hello_req}\n").as_bytes(),
+            deadline,
+            ctx,
+        )?;
+
+        let hello_line = read_line_unbuffered_deadline(&mut stream, deadline, ctx)?;
+        if hello_line.is_empty() {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                "herdr-core hello closed socket without reply",
+            ));
+        }
+        let hello_resp: Value = serde_json::from_str(&hello_line).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!(
+                    "herdr-core hello invalid JSON: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
+            )
+        })?;
+        if hello_resp.get("error").is_some() || hello_resp["result"]["framed"] != true {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                "herdr-core refused the framed hello (result.framed != true)",
+            ));
+        }
+
+        let attach_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "terminal.attach",
+            "params": {
+                "terminal": address,
+                "observe": true,
+                "history": 0,
+                "cols": cols,
+                "rows": rows,
+                "resize_notifications": true,
+            }
+        }))
+        .map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("encode terminal.attach: {err}"),
+            )
+        })?;
+        write_wire_frame_deadline(&mut stream, 0, WIRE_DATA, &attach_req, deadline, ctx)?;
+
+        let (channel, resize_notifications) =
+            read_attach_channel_reply(&mut stream, deadline, ctx)?;
+
+        stream.set_nonblocking(true).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!("{ctx}: set nonblocking: {err}"),
+            )
+        })?;
+
+        Ok(Self {
+            stream,
+            channel,
+            resize_notifications,
+            inbound: Vec::new(),
+            eof: false,
+            outbound: Vec::new(),
+            out_sent: 0,
+            close_queued: false,
+        })
+    }
+
+    /// Negotiated attach channel id.
+    #[must_use]
+    pub fn channel(&self) -> u32 {
+        self.channel
+    }
+
+    /// Whether the core accepted RESIZE notifications for this channel.
+    #[must_use]
+    pub fn resize_notifications(&self) -> bool {
+        self.resize_notifications
+    }
+
+    /// Whether a clean EOF has been observed on the socket.
+    #[must_use]
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Queue a CREDIT frame granting `bytes` more bytes of terminal output.
+    ///
+    /// `bytes` must be the number of VT bytes consumed/forwarded since the
+    /// previous credit (the browser's acknowledged count). The core starts
+    /// the channel with a 256 KiB window, so credits track forwarded bytes
+    /// exactly and the core's remaining credit never goes negative. Zero is
+    /// a no-op.
+    pub fn queue_credit(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        self.queue_frame(WIRE_CREDIT, &bytes.to_le_bytes());
+    }
+
+    /// Queue a CLOSE frame detaching this observer. Idempotent.
+    pub fn queue_close(&mut self) {
+        if self.close_queued {
+            return;
+        }
+        self.close_queued = true;
+        self.queue_frame(WIRE_CLOSE, &[]);
+    }
+
+    /// Whether encoded outbound frames are still waiting to be written.
+    #[must_use]
+    pub fn outbound_pending(&self) -> bool {
+        self.out_sent < self.outbound.len()
+    }
+
+    /// Write as much of the queued outbound frames as the socket accepts.
+    ///
+    /// Returns `Ok(true)` when the queue is fully flushed and reset;
+    /// `Ok(false)` when the socket would block and the remainder stays queued
+    /// for the next poll. A hard I/O error is classified as a
+    /// [`GlobalHerdrError`].
+    pub fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+        while self.out_sent < self.outbound.len() {
+            match self.stream.write(&self.outbound[self.out_sent..]) {
+                Ok(0) => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Unavailable,
+                        "herdr attach outbound write returned 0 bytes",
+                    ));
+                }
+                Ok(n) => self.out_sent += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    // R7 P2-8: drop the already-written prefix so a queue that
+                    // has accumulated many frames under slow consumption does
+                    // not retain the whole history in `outbound`.
+                    self.compact_outbound();
+                    return Ok(false);
+                }
+                Err(err) => return Err(classify_io_error(&err, "herdr attach outbound write")),
+            }
+        }
+        self.outbound.clear();
+        self.out_sent = 0;
+        Ok(true)
+    }
+
+    /// R7 P2-8: reclaim the written prefix of [`HerdrAttachStream::outbound`].
+    ///
+    /// - If nothing has been sent, there is nothing to reclaim.
+    /// - If the whole buffer has been sent, reset both cursors.
+    /// - Otherwise compact only when the cursor is past
+    ///   [`OUTBOUND_COMPACT_THRESHOLD`] AND at least half the buffer is
+    ///   already written (`out_sent * 2 >= outbound.len()`); the threshold
+    ///   avoids a `drain` copy on every small partial write. After compaction
+    ///   `out_sent` is zero and the unsent tail is the whole buffer.
+    fn compact_outbound(&mut self) {
+        if self.out_sent == 0 {
+            return;
+        }
+        if self.out_sent >= self.outbound.len() {
+            self.outbound.clear();
+            self.out_sent = 0;
+            return;
+        }
+        if self.out_sent >= OUTBOUND_COMPACT_THRESHOLD && self.out_sent * 2 >= self.outbound.len() {
+            self.outbound.drain(..self.out_sent);
+            self.out_sent = 0;
+        }
+    }
+
+    /// Return the next complete frame addressed to this channel.
+    ///
+    /// Buffered bytes are decoded first; if no complete frame is available the
+    /// method performs one non-blocking read (looping internally while data
+    /// keeps arriving). Returns `Ok(None)` when no frame is available right
+    /// now (`WouldBlock`, or EOF after buffered frames are drained).
+    pub fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        loop {
+            if let Some(frame) = self.decode_buffered()? {
+                return Ok(Some(frame));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let mut chunk = [0_u8; 16 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    if !self.inbound.is_empty() {
+                        // A clean EOF may only follow a complete frame boundary.
+                        // Bytes left in `inbound` are the head of a frame whose
+                        // header/payload never arrived: surface a truncation
+                        // error instead of silently dropping the tail.
+                        return Err(GlobalHerdrError::new(
+                            GlobalErrorKind::Internal,
+                            format!(
+                                "herdr attach stream ended with a truncated frame ({} buffered byte(s))",
+                                self.inbound.len()
+                            ),
+                        ));
+                    }
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    self.inbound.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(err) => return Err(classify_io_error(&err, "herdr attach read")),
+            }
+        }
+    }
+
+    fn queue_frame(&mut self, kind: u8, payload: &[u8]) {
+        // R7 P2-8: reclaim a written prefix before appending so a long run of
+        // small CREDIT frames against a slow peer cannot retain the full
+        // history alongside the unsent tail.
+        self.compact_outbound();
+        // Callers queue only 4-byte CREDIT and empty CLOSE payloads.
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        self.outbound.extend_from_slice(&self.channel.to_le_bytes());
+        self.outbound.push(kind);
+        self.outbound.extend_from_slice(&len.to_le_bytes());
+        self.outbound.extend_from_slice(payload);
+    }
+
+    /// Decode one frame from the front of `inbound`, draining frames for other
+    /// channels and returning the first frame addressed to this channel.
+    fn decode_buffered(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        loop {
+            if self.inbound.len() < WIRE_HEADER_LEN {
+                return Ok(None);
+            }
+            let channel = u32::from_le_bytes([
+                self.inbound[0],
+                self.inbound[1],
+                self.inbound[2],
+                self.inbound[3],
+            ]);
+            let kind = self.inbound[4];
+            let len = u32::from_le_bytes([
+                self.inbound[5],
+                self.inbound[6],
+                self.inbound[7],
+                self.inbound[8],
+            ]) as usize;
+            if len > MAX_WIRE_PAYLOAD {
+                return Err(GlobalHerdrError::new(
+                    GlobalErrorKind::Internal,
+                    format!("herdr attach frame payload {len} exceeds {MAX_WIRE_PAYLOAD}"),
+                ));
+            }
+            let frame_len = WIRE_HEADER_LEN + len;
+            if self.inbound.len() < frame_len {
+                return Ok(None);
+            }
+            let payload = self.inbound[WIRE_HEADER_LEN..frame_len].to_vec();
+            self.inbound.drain(..frame_len);
+
+            if channel != self.channel {
+                continue;
+            }
+            let frame = match kind {
+                WIRE_DATA => HerdrAttachFrame::Data(payload),
+                WIRE_RESIZE => {
+                    if payload.len() != 4 {
+                        return Err(GlobalHerdrError::new(
+                            GlobalErrorKind::Internal,
+                            format!(
+                                "herdr attach RESIZE payload must be 4 bytes, got {}",
+                                payload.len()
+                            ),
+                        ));
+                    }
+                    HerdrAttachFrame::Resize {
+                        cols: u16::from_le_bytes([payload[0], payload[1]]),
+                        rows: u16::from_le_bytes([payload[2], payload[3]]),
+                    }
+                }
+                WIRE_CLOSE => HerdrAttachFrame::Close(payload),
+                WIRE_CREDIT => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Internal,
+                        "herdr-core sent CREDIT to an observer; credit flows viewer to core",
+                    ));
+                }
+                // Unknown/future frame kinds are skipped rather than tearing
+                // down a session against a newer core.
+                _ => continue,
+            };
+            return Ok(Some(frame));
+        }
+    }
+}
+
+impl AsFd for HerdrAttachStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+/// R7 P2-7: write every byte of `bytes` to `stream` before `deadline`,
+/// advancing through the slice as writes accept bytes. The caller switches
+/// the stream to blocking mode (the Drop impl does); each write gets a fresh
+/// `SO_SNDTIMEO` equal to the remaining budget so a peer that never reads
+/// cannot stall the dropping thread beyond [`DROP_CLOSE_TIMEOUT`].
+///
+/// Returns `true` only when the whole slice was written. Returns `false` at
+/// zero remaining budget, a timeout/`WouldBlock`, `Ok(0)`, or any
+/// non-`Interrupted` I/O error. `Interrupted` retries with a fresh deadline
+/// check.
+fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> bool {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return false,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+impl Drop for HerdrAttachStream {
+    fn drop(&mut self) {
+        // R7 P2-7: detach at a clean wire-frame boundary with a BOUNDED
+        // blocking flush. Any queued frame that was only partially written
+        // (the socket was non-blocking and `flush` returned WouldBlock) is
+        // completed first; the CLOSE frame is always queued AFTER the
+        // preceding frames, so it can never be appended in the middle of a
+        // CREDIT/DATA frame. If the tail write fails or exceeds the 200 ms
+        // budget (the core closed the socket or stopped reading), skip the
+        // standalone CLOSE: the fd close detaches the viewer regardless.
+        // All errors are ignored.
+        if !self.outbound_pending() && self.close_queued {
+            return;
+        }
+        let _ = self.stream.set_nonblocking(false);
+        let deadline = Instant::now() + DROP_CLOSE_TIMEOUT;
+        let tail_ok = write_all_until(&mut self.stream, &self.outbound[self.out_sent..], deadline);
+        if tail_ok {
+            self.outbound.clear();
+            self.out_sent = 0;
+        }
+        if !tail_ok || self.close_queued {
+            return;
+        }
+        // No CLOSE was queued yet: emit the standalone 9-byte WIRE_CLOSE at
+        // the current wire boundary, under the same deadline budget.
+        self.close_queued = true;
+        let mut frame = [0_u8; WIRE_HEADER_LEN];
+        frame[0..4].copy_from_slice(&self.channel.to_le_bytes());
+        frame[4] = WIRE_CLOSE;
+        frame[5..9].copy_from_slice(&0_u32.to_le_bytes());
+        let _ = write_all_until(&mut self.stream, &frame, deadline);
+    }
+}
+
+/// Read the `terminal.attach` JSON-RPC reply carried as a channel-0 DATA frame.
+///
+/// Returns `(channel, resize_notifications)`. A JSON-RPC error is mapped
+/// through [`RpcFailure::into_error`] so callers classify `not_found`,
+/// `finished`, `blocked` and the rest exactly like the one-shot client.
+fn read_attach_channel_reply(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    ctx: &str,
+) -> Result<(u32, bool), GlobalHerdrError> {
+    loop {
+        let Some((channel, kind, payload)) = read_wire_frame_deadline(stream, deadline)? else {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Unavailable,
+                format!("{ctx}: socket closed before attach reply"),
+            ));
+        };
+        if channel != 0 || kind != WIRE_DATA {
+            // The attach reply is the first channel-0 data frame; any earlier
+            // unexpected frame is skipped until the reply or clean EOF.
+            continue;
+        }
+        let reply: Value = serde_json::from_slice(&payload).map_err(|err| {
+            GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                format!(
+                    "{ctx} invalid JSON reply: {}",
+                    bounded_attach_text(&err.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                ),
+            )
+        })?;
+        if let Some(error) = reply.get("error") {
+            // R5 point 9 (QA R4 regression): pass the RAW protocol fields here
+            // and let `RpcFailure::into_error` perform the single
+            // redact→escape→bound pass. Pre-bounding with
+            // `bounded_attach_text` ran redact twice: the second pass
+            // re-matched the escaped `Authorization:` tail (the escaped C0
+            // sequences are printable backslash runs with no ASCII whitespace)
+            // and collapsed the preserved control suffix to one marker,
+            // dropping `\nsecond\tline\u001b[31mRED`. This aligns this path
+            // with the raw-field `call_rpc_raw` / `read_attach_first_paint`
+            // paths.
+            let refusal = RpcFailure::Refused {
+                kind: error["data"]["kind"]
+                    .as_str()
+                    .unwrap_or("internal")
+                    .to_owned(),
+                message: error["message"].as_str().unwrap_or_default().to_owned(),
+            };
+            return Err(refusal.into_error("terminal.attach"));
+        }
+        let ch = reply["result"]["channel"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                GlobalHerdrError::new(
+                    GlobalErrorKind::Internal,
+                    format!(
+                        "terminal.attach missing channel: {}",
+                        bounded_attach_text(&reply.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
+                    ),
+                )
+            })?;
+        let resize_notifications = reply["result"]["resize_notifications"]
+            .as_bool()
+            .unwrap_or(false);
+        return Ok((ch, resize_notifications));
+    }
+}
+
+/// Create a `AF_UNIX` `SOCK_STREAM` socket that is non-blocking and
+/// close-on-exec. The `SocketFlags::NONBLOCK | SocketFlags::CLOEXEC`
+/// combination only exists on Linux/Android in the pinned rustix 1.1.6
+/// (Apple targets omit those flags), so on every other Unix target the same
+/// two properties are applied through `fcntl`/`ioctl`, mirroring
+/// `spawn-cli/src/serve/transport.rs` `socket()`.
+///
+/// R14 M1: every UDS connect / backlog-fill / test-listener site in this
+/// module routes through this helper so the portability split stays in one
+/// place; the saturation error (`EAGAIN` on Linux/Android,
+/// `ECONNREFUSED`/`EAGAIN` on Darwin/BSD) is then handled by the caller.
+fn nonblocking_unix_socket() -> std::io::Result<rustix::fd::OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType};
+        rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        use rustix::net::{AddressFamily, SocketType};
+        let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+            .map_err(std::io::Error::from)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+        rustix::io::ioctl_fionbio(&fd, true).map_err(std::io::Error::from)?;
+        Ok(fd)
+    }
+}
+
+/// R12 F3 / R14 M1: bounded non-blocking `AF_UNIX` connect with a hard
+/// `deadline`, driving [`connect_unix_deadline_inner`] with a no-op EAGAIN
+/// hook.
+///
+/// A blocking [`UnixStream::connect`] sleeps in the kernel when the peer's
+/// accept backlog is saturated (Linux returns `EAGAIN` to a non-blocking
+/// connect in that state; a blocking connect instead waits for an accept
+/// slot), which can pin an HTTP worker thread well past the caller's deadline
+/// on the `attach.rs::open_attach` path.
+///
+/// Platform saturation semantics (R14 M1, Codex R12 P1):
+/// - Linux/Android: a full accept queue makes the non-blocking `connect`
+///   fail with `EAGAIN` (an in-progress connect completes via
+///   `poll(OUT)` + `SO_ERROR`); the loop backs off briefly and retries the
+///   same socket until the deadline.
+/// - Darwin/BSD (including macOS): XNU `uipc_connect` returns
+///   `ECONNREFUSED` for BOTH a stale/unlistening socket and a full accept
+///   queue (a full backlog never blocks a connect there). `CONNREFUSED` is
+///   therefore returned IMMEDIATELY as
+///   [`std::io::ErrorKind::ConnectionRefused`] and never retried: retrying
+///   would break `RpcFailure::ConnectUnreachable` discovery and stall
+///   stale-socket scans. `EAGAIN` is still retried on those targets if the
+///   kernel ever reports it.
+///
+/// The raw `Errno` is converted with `std::io::Error::from`, which preserves
+/// `NotFound` / `ConnectionRefused` kinds so `call_rpc_raw` can still
+/// classify them as `RpcFailure::ConnectUnreachable`. On success the returned
+/// stream is restored to blocking mode.
+fn connect_unix_deadline(socket: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    connect_unix_deadline_inner(socket, deadline, &mut || {})
+}
+
+/// The retry loop behind [`connect_unix_deadline`]. `on_eagain` runs
+/// immediately BEFORE every `EAGAIN` backoff sleep (R14 M5): the
+/// deterministic delayed-accept tooth uses it as a scheduler-immune
+/// rendezvous point with its acceptor thread. The hook is `FnMut` because
+/// it fires once per retry.
+fn connect_unix_deadline_inner<F>(
+    socket: &Path,
+    deadline: Instant,
+    mut on_eagain: F,
+) -> std::io::Result<UnixStream>
+where
+    F: FnMut(),
+{
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::net::{SocketAddrUnix, connect, sockopt::socket_error};
+
+    let addr = SocketAddrUnix::new(socket).map_err(std::io::Error::from)?;
+    let fd = nonblocking_unix_socket()?;
+
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "unix connect deadline elapsed before the socket connected",
+        )
+    };
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        // R14 M1: the `CONNREFUSED` arm is deliberately kept separate from
+        // the catch-all even though both currently return the preserved error:
+        // it is the documented Darwin/BSD full-backlog/stale-socket
+        // classification that must return IMMEDIATELY with no retry (see the
+        // arm comment and the R14 portability audit). The named pattern is the
+        // anchor for that contract and its teeth.
+        #[allow(clippy::match_same_arms)]
+        match connect(&fd, &addr) {
+            Ok(()) => break,
+            // EINTR: the match is the loop's last statement, so an empty arm
+            // falls through to the next iteration with a fresh budget.
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::INPROGRESS) => {
+                // Wait for the socket to become writable (connect completed or
+                // failed), bounded by the remaining deadline; a signal
+                // interrupting poll is retried with the fresh budget.
+                let mut poll_remaining = remaining;
+                loop {
+                    if poll_remaining.is_zero() {
+                        return Err(timed_out());
+                    }
+                    // Convert the remaining budget to a `Timespec`; the
+                    // `Duration -> Timespec` conversion only fails when the
+                    // second count exceeds `i64::MAX`, which a deadline-bounded
+                    // wait cannot reach — clamp to the widest representable
+                    // timeout rather than panicking.
+                    let timeout = match Timespec::try_from(poll_remaining) {
+                        Ok(timeout) => timeout,
+                        Err(_) => Timespec {
+                            tv_sec: i64::MAX,
+                            tv_nsec: 999_999_999,
+                        },
+                    };
+                    let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(0) => return Err(timed_out()),
+                        Ok(_) => break,
+                        Err(rustix::io::Errno::INTR) => {
+                            // Refresh the budget; the inner loop repeats.
+                            poll_remaining = deadline.saturating_duration_since(Instant::now());
+                        }
+                        Err(err) => return Err(std::io::Error::from(err)),
+                    }
+                }
+                // Fetch the asynchronous connect result. Both error layers
+                // are rustix `Errno` (the outer call result and SO_ERROR).
+                match socket_error(&fd) {
+                    Ok(Ok(())) => break,
+                    Ok(Err(err)) | Err(err) => return Err(std::io::Error::from(err)),
+                }
+            }
+            Err(rustix::io::Errno::AGAIN) => {
+                // Full accept backlog (Linux/Android): invoke the rendezvous
+                // hook BEFORE the backoff sleep so a test acceptor can align
+                // its drain with the exact retry point (R14 M5).
+                on_eagain();
+                // Back off briefly and retry the same socket until the deadline.
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            // R14 M1: Darwin/BSD XNU reports a saturated accept queue (and a
+            // stale/unlistening socket) as ECONNREFUSED. Return immediately
+            // with the preserved `ConnectionRefused` kind — never retry — so
+            // `RpcFailure::ConnectUnreachable` discovery stays exact and
+            // stale-socket scans do not burn the deadline. On Linux/Android a
+            // saturated queue reports EAGAIN in the arm above; this arm is
+            // then only a genuine refused/unlistening socket.
+            Err(err @ rustix::io::Errno::CONNREFUSED) => return Err(std::io::Error::from(err)),
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn remaining_until(deadline: Instant, context: &str) -> Result<Duration, GlobalHerdrError> {
@@ -1658,6 +2470,7 @@ fn parse_labels(value: &Value) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2973,5 +3786,1466 @@ time.sleep(30)
 
         let _ = client.call_rpc("__stop", &json!({}), CALL_LIMIT);
         let _ = srv.join();
+    }
+
+    fn attach_wire_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(WIRE_HEADER_LEN + payload.len());
+        out.extend_from_slice(&channel.to_le_bytes());
+        out.push(kind);
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_attach_test_frame(stream: &mut UnixStream) -> Option<(u32, u8, Vec<u8>)> {
+        let mut header = [0_u8; WIRE_HEADER_LEN];
+        let mut filled = 0;
+        while filled < WIRE_HEADER_LEN {
+            match stream.read(&mut header[filled..]) {
+                Ok(0) => return None,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => panic!("read attach frame header: {err}"),
+            }
+        }
+        let channel = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let kind = header[4];
+        let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+        let mut payload = vec![0_u8; len];
+        filled = 0;
+        while filled < len {
+            match stream.read(&mut payload[filled..]) {
+                Ok(0) => panic!("short attach frame payload"),
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => panic!("read attach frame payload: {err}"),
+            }
+        }
+        Some((channel, kind, payload))
+    }
+
+    fn attach_stream_pair(channel: u32) -> (HerdrAttachStream, UnixStream) {
+        let (client_sock, peer) = UnixStream::pair().expect("unix pair");
+        client_sock.set_nonblocking(true).expect("nonblocking");
+        let stream = HerdrAttachStream {
+            stream: client_sock,
+            channel,
+            resize_notifications: true,
+            inbound: Vec::new(),
+            eof: false,
+            outbound: Vec::new(),
+            out_sent: 0,
+            close_queued: false,
+        };
+        (stream, peer)
+    }
+
+    #[test]
+    fn herdr_attach_stream_codec_reassembles_partial_frames_and_skips_channels() {
+        let (mut att, mut peer) = attach_stream_pair(3);
+
+        // Only the first four header bytes (the channel id) have arrived.
+        peer.write_all(&[3_u8, 0, 0, 0])
+            .expect("send partial header");
+        assert_eq!(att.poll_frame().expect("poll partial"), None);
+
+        // The rest of the RESIZE header plus its 4-byte payload arrive together.
+        let resize = attach_wire_frame(3, WIRE_RESIZE, &[200_u8, 0, 50, 0]);
+        peer.write_all(&resize[4..]).expect("send resize remainder");
+        assert_eq!(
+            att.poll_frame().expect("poll resize"),
+            Some(HerdrAttachFrame::Resize {
+                cols: 200,
+                rows: 50
+            })
+        );
+
+        // Our DATA frame followed by a foreign-channel frame in one write.
+        let mut bundled = attach_wire_frame(3, WIRE_DATA, b"abc");
+        bundled.extend(attach_wire_frame(9, WIRE_DATA, b"skip"));
+        peer.write_all(&bundled).expect("send bundled frames");
+        assert_eq!(
+            att.poll_frame().expect("poll data"),
+            Some(HerdrAttachFrame::Data(b"abc".to_vec()))
+        );
+        // The foreign frame is drained internally; with nothing else readable
+        // the poll reports WouldBlock as None.
+        assert_eq!(att.poll_frame().expect("poll foreign skip"), None);
+
+        // A header declaring an over-limit payload fails closed.
+        let mut bad_header = [0_u8; WIRE_HEADER_LEN];
+        bad_header[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        bad_header[4] = WIRE_DATA;
+        let over = u32::try_from(MAX_WIRE_PAYLOAD + 1).unwrap();
+        bad_header[5..9].copy_from_slice(&over.to_le_bytes());
+        peer.write_all(&bad_header).expect("send oversized header");
+        let err = att.poll_frame().expect_err("oversized frame must error");
+        assert_eq!(err.kind, GlobalErrorKind::Internal);
+    }
+
+    #[test]
+    fn herdr_attach_stream_queues_credit_close_and_drop_frames() {
+        let (mut att, mut peer) = attach_stream_pair(11);
+
+        att.queue_credit(0);
+        assert!(!att.outbound_pending());
+
+        att.queue_credit(0x0102_0304);
+        assert!(att.outbound_pending());
+        assert!(att.flush_outbound().expect("flush credit"));
+        assert!(!att.outbound_pending());
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("credit frame");
+        assert_eq!(ch, 11);
+        assert_eq!(kind, WIRE_CREDIT);
+        assert_eq!(payload, 0x0102_0304_u32.to_le_bytes());
+
+        att.queue_close();
+        att.queue_close(); // idempotent
+        assert!(att.flush_outbound().expect("flush close"));
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("close frame");
+        assert_eq!(ch, 11);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+
+        // Dropping a handle that never queued CLOSE writes the best-effort frame.
+        let (dropped, mut peer2) = attach_stream_pair(12);
+        drop(dropped);
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer2).expect("drop close frame");
+        assert_eq!(ch, 12);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn herdr_attach_stream_open_completes_handshake_and_streams_frames() {
+        let dir = temp_dir("shg-attach-open");
+        let sock = dir.0.join("attach.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock attach socket");
+        let observed_credit = Arc::new(Mutex::new(None::<u32>));
+        let server_credit = Arc::clone(&observed_credit);
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+
+            // Hello line.
+            let mut hello_line = Vec::new();
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+                hello_line.push(byte[0]);
+            }
+            let hello: Value = serde_json::from_slice(&hello_line).expect("hello json");
+            assert_eq!(hello["method"], "hello");
+            assert_eq!(hello["params"]["generation"], 1);
+            assert_eq!(hello["params"]["framed"], true);
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+
+            // Attach request as a channel-0 DATA frame.
+            let (ch, kind, payload) = read_attach_test_frame(&mut conn).expect("attach frame");
+            assert_eq!(ch, 0);
+            assert_eq!(kind, WIRE_DATA);
+            let req: Value = serde_json::from_slice(&payload).expect("attach json");
+            assert_eq!(req["method"], "terminal.attach");
+            assert_eq!(req["params"]["terminal"], "t1");
+            assert_eq!(req["params"]["observe"], true);
+            assert_eq!(req["params"]["history"], 0);
+            assert_eq!(req["params"]["resize_notifications"], true);
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "channel": 7, "resize_notifications": true }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, reply.as_bytes()))
+                .expect("attach reply");
+
+            // Core ordering: real-size RESIZE at boundary 0, then paint DATA,
+            // plus a frame on a channel this handle does not own.
+            let size = [200_u16.to_le_bytes(), 50_u16.to_le_bytes()].concat();
+            conn.write_all(&attach_wire_frame(7, WIRE_RESIZE, &size))
+                .expect("resize");
+            conn.write_all(&attach_wire_frame(7, WIRE_DATA, b"hello-vt"))
+                .expect("data");
+            conn.write_all(&attach_wire_frame(9, WIRE_DATA, b"foreign"))
+                .expect("foreign");
+
+            while let Some((ch, kind, payload)) = read_attach_test_frame(&mut conn) {
+                if ch == 7 && kind == WIRE_CREDIT && payload.len() == 4 {
+                    *server_credit.lock().expect("credit lock") =
+                        Some(u32::from_le_bytes(payload.try_into().unwrap()));
+                }
+                if ch == 7 && kind == WIRE_CLOSE {
+                    break;
+                }
+            }
+        });
+
+        let mut att = HerdrAttachStream::open(&sock, "t1", 120, 40).expect("open attach");
+        assert_eq!(att.channel(), 7);
+        assert!(att.resize_notifications());
+
+        assert_eq!(
+            att.poll_frame().expect("resize poll"),
+            Some(HerdrAttachFrame::Resize {
+                cols: 200,
+                rows: 50
+            })
+        );
+        assert_eq!(
+            att.poll_frame().expect("data poll"),
+            Some(HerdrAttachFrame::Data(b"hello-vt".to_vec()))
+        );
+        assert_eq!(att.poll_frame().expect("drain foreign"), None);
+
+        att.queue_credit(9);
+        assert!(att.flush_outbound().expect("credit flush"));
+        att.queue_close();
+        assert!(att.flush_outbound().expect("close flush"));
+        drop(att);
+
+        srv.join().expect("mock core thread");
+        assert_eq!(*observed_credit.lock().expect("credit lock"), Some(9));
+    }
+
+    #[test]
+    fn herdr_attach_stream_open_rejects_bad_hello_and_attach_error() {
+        // A core that does not honor framed hello is an Unavailable failure.
+        let dir = temp_dir("shg-attach-bad-hello");
+        let sock = dir.0.join("bad-hello.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":false}}\n",
+            )
+            .expect("reply");
+        });
+        let err = HerdrAttachStream::open(&sock, "t1", 80, 24).expect_err("unframed hello");
+        assert_eq!(err.kind, GlobalErrorKind::Unavailable);
+        assert!(err.message.contains("framed hello"), "{}", err.message);
+        srv.join().expect("server");
+
+        // A terminal.attach JSON-RPC error classifies through RpcFailure.
+        let dir = temp_dir("shg-attach-missing");
+        let sock = dir.0.join("missing.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+            let _ = read_attach_test_frame(&mut conn).expect("attach request");
+            let error = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32_000,
+                    "message": "terminal not found",
+                    "data": { "kind": "not_found" }
+                }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, error.as_bytes()))
+                .expect("error reply");
+        });
+        let err = HerdrAttachStream::open(&sock, "gone", 80, 24).expect_err("attach error");
+        assert_eq!(err.kind, GlobalErrorKind::NotFound, "{err}");
+        srv.join().expect("server");
+    }
+
+    #[test]
+    fn bounded_attach_text_truncates_on_char_boundary() {
+        assert_eq!(bounded_attach_text("short", 256), "short");
+        assert_eq!(bounded_attach_text("abcdef", 3), "abc...");
+        // Exactly at the limit is not truncated.
+        let exact = "x".repeat(10);
+        assert_eq!(bounded_attach_text(&exact, 10), exact);
+        // Multibyte text: truncation never splits a UTF-8 sequence.
+        let text = "é".repeat(100);
+        let bounded = bounded_attach_text(&text, 10);
+        assert_eq!(bounded.chars().count(), 13); // 10 kept chars + "..."
+        assert!(bounded.ends_with("..."));
+        assert!(bounded[..bounded.len() - 3].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn bounded_attach_text_redacts_credentials_and_escapes_controls() {
+        // A credential header value is redacted before bounding; the secret
+        // material never reaches the bounded string and the marker is present.
+        let secret = "dXNlcjpwYXNzLXNlY3JldA";
+        let raw = format!("Authorization: Basic {secret}\nsecond line");
+        let bounded = bounded_attach_text(&raw, 256);
+        assert!(
+            !bounded.contains(secret),
+            "credential secret must be redacted: {bounded}"
+        );
+        assert!(
+            bounded.contains("[redacted]"),
+            "expected the redaction marker: {bounded}"
+        );
+        assert!(
+            bounded.contains("Authorization: Basic"),
+            "the scheme word stays while the value is redacted: {bounded}"
+        );
+
+        // The escaper turns raw line/control bytes into literal backslash
+        // sequences and leaves no C0/DEL scalar in the output.
+        let controls = "line1\nline2\r\n\ttab\x1b[31mred\x07\x7fend";
+        let escaped = escape_single_line_controls(controls);
+        assert!(
+            escaped.contains("line1\\nline2\\r\\n\\ttab"),
+            "newline/CR/tab escapes: {escaped:?}"
+        );
+        assert!(escaped.contains("\\u001b"), "ESC escape: {escaped:?}");
+        assert!(escaped.contains("\\u0007"), "BEL escape: {escaped:?}");
+        assert!(escaped.contains("\\u007f"), "DEL escape: {escaped:?}");
+        assert!(
+            !escaped.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "escaped text has no raw control bytes: {escaped:?}"
+        );
+        // Printable Unicode passes through unchanged.
+        assert_eq!(escape_single_line_controls("héllo → 终端"), "héllo → 终端");
+
+        // End-to-end bounding also yields a single control-free line.
+        let bounded_controls = bounded_attach_text(controls, 256);
+        assert!(!bounded_controls.contains('\n'));
+        assert!(!bounded_controls.contains('\r'));
+        assert!(!bounded_controls.contains('\u{1b}'));
+        assert!(bounded_controls.contains("\\n"));
+        assert!(bounded_controls.contains("\\u001b"));
+    }
+
+    /// The exact decoded `error.message` from the Seed QA R4 tooth
+    /// `host_attach_rpc_error_redacts_escapes_and_classifies`
+    /// (`crates/spawn-host/tests/qa_460_r3_herdr_attach.rs`): the wire
+    /// JSON carries `\n` / `\t` / `\u001b` JSON escapes which serde
+    /// decodes into real LF/TAB/ESC control bytes, and the message embeds
+    /// a Bearer credential that must be redacted.
+    const QA460_R3_ATTACH_REFUSAL_MESSAGE: &str = "attach failed Authorization: Bearer \
+         qa460R3HOSTSECRET9fK2mX7\nsecond\tline\u{1b}[31mRED";
+
+    fn assert_qa460_r3_refusal_contract(message: &str) {
+        // Byte-exact pinned output of the single redact→escape→bound pass
+        // over the QA fixture. The credential value is replaced by one
+        // marker (the `Authorization: Bearer` scheme words stay), and the
+        // decoded C0 controls are re-escaped to literal backslash sequences
+        // with the ANSI tail intact. The R4 double-pass produced only
+        // `…Authorization: Bearer [redacted]` (tail collapsed).
+        const EXPECTED: &str = "herdr-core terminal.attach refused (busy): attach failed \
+             Authorization: Bearer [redacted]\\nsecond\\tline\\u001b[31mRED";
+        assert_eq!(message, EXPECTED, "exact single-sanitize refusal wire text");
+        // The closed kind token classifies as StateConflict and the mapped
+        // diagnostic keeps the method/kind prefix.
+        assert!(
+            message.starts_with("herdr-core terminal.attach refused (busy): "),
+            "unexpected mapped prefix/message: {message:?}"
+        );
+        // The credential value never survives any sanitize pass.
+        assert!(
+            !message.contains("qa460R3HOSTSECRET9fK2mX7"),
+            "raw credential leaked through the attach refusal mapping: {message:?}"
+        );
+        assert!(
+            message.contains("[redacted]"),
+            "redaction marker missing: {message:?}"
+        );
+        // No raw C0/DEL control byte may reach the forwarded diagnostic.
+        assert!(!message.contains('\n'), "raw LF survived: {message:?}");
+        assert!(!message.contains('\t'), "raw TAB survived: {message:?}");
+        assert!(!message.contains('\u{1b}'), "raw ESC survived: {message:?}");
+        // The control suffix must be preserved as literal backslash escapes
+        // AFTER the single redact→escape→bound pass. This is the exact tail
+        // the R4 double-sanitize regression collapsed: the second
+        // `redact::headers` SchemeCarrying pass re-matched the escaped
+        // `Authorization:` run (printable backslash sequences with no ASCII
+        // whitespace) and folded `\nsecond\tline\u001b[31mRED` into the
+        // marker.
+        assert!(
+            message.contains("\\nsecond\\tline\\u001b[31mRED"),
+            "escaped control tail was dropped or re-collapsed: {message:?}"
+        );
+    }
+
+    #[test]
+    fn rpc_failure_refused_sanitizes_raw_fields_exactly_once() {
+        // R5 point 9: `read_attach_channel_reply` passes the RAW kind and
+        // message into `RpcFailure::Refused`; `into_error` owns the single
+        // `bounded_attach_text` (redact → escape C0/DEL → char bound).
+        // Calling `into_error` directly on the raw decoded payload pins the
+        // single-pass contract and the preserved control tail.
+        let err = RpcFailure::Refused {
+            kind: "busy".to_owned(),
+            message: QA460_R3_ATTACH_REFUSAL_MESSAGE.to_owned(),
+        }
+        .into_error("terminal.attach");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        assert_qa460_r3_refusal_contract(&err.message);
+    }
+
+    #[test]
+    fn attach_channel_rpc_error_frame_redacts_escapes_and_classifies() {
+        // End-to-end replica of the Seed QA R4 tooth through the real framed
+        // attach path: mock herdr core performs the framed hello handshake,
+        // answers the attach request with a channel-0 DATA frame carrying
+        // the exact QA JSON-RPC error (built via `serde_json`, so the real
+        // controls are serialized as JSON `\n`/`\t`/`\u001b` escapes and
+        // decoded back by `read_attach_channel_reply`), then
+        // `HerdrAttachStream::open` returns the mapped `GlobalHerdrError`.
+        // This fails against the R4 double-bounding wiring and passes with
+        // the R5 raw-field / single-sanitize fix.
+        let dir = temp_dir("shg-attach-rpc-error-r5");
+        let sock = dir.0.join("rpc-error.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            // Consume the framed hello line (terminated by LF).
+            let mut byte = [0_u8; 1];
+            loop {
+                conn.read_exact(&mut byte).expect("hello byte");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            conn.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"generation\":1,\"framed\":true}}\n",
+            )
+            .expect("hello reply");
+            let _ = read_attach_test_frame(&mut conn).expect("attach request frame");
+            // serde_json emits the C0 controls as JSON string escapes,
+            // byte-for-byte equivalent to the QA fixture literal.
+            let error = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32_000,
+                    "data": { "kind": "busy" },
+                    "message": QA460_R3_ATTACH_REFUSAL_MESSAGE,
+                }
+            })
+            .to_string();
+            conn.write_all(&attach_wire_frame(0, WIRE_DATA, error.as_bytes()))
+                .expect("rpc error frame");
+            conn.flush().expect("flush error frame");
+        });
+        let err = HerdrAttachStream::open(&sock, "qa460host", 80, 24)
+            .expect_err("JSON-RPC error must fail open");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        assert_qa460_r3_refusal_contract(&err.message);
+        srv.join().expect("mock herdr thread");
+    }
+
+    #[test]
+    fn herdr_attach_stream_drop_skips_close_when_tail_write_fails() {
+        let (mut att, peer) = attach_stream_pair(32);
+
+        // Queue one CREDIT frame and simulate a flush that wrote only its
+        // first 3 bytes before WouldBlock (those bytes are already in the
+        // peer receive buffer; `out_sent` accounts for them).
+        att.queue_credit(0x1122_3344);
+        att.stream
+            .write_all(&att.outbound[..3])
+            .expect("write first 3 credit bytes");
+        att.out_sent = 3;
+        assert!(!att.close_queued);
+
+        // The core end vanishes: the bounded tail write fails with
+        // BrokenPipe. The extracted helper reports failure and must not arm
+        // close_queued (the standalone CLOSE is skipped on a dead socket).
+        // R7 P2-7: the old `write_outbound_tail_blocking` method is replaced
+        // by the deadline-bounded free helper the Drop impl now uses.
+        // R17-1 (Codex High CR R15, Darwin/XNU teardown determinism): a
+        // sibling `fork()..exec()` test can transiently retain a duplicate of
+        // `peer` before O_CLOEXEC closes it on exec. On Darwin/XNU,
+        // `peer.shutdown(Shutdown::Both)` then leaves `att.stream` writable:
+        // XNU discards bytes sent to a shut-down receive buffer while
+        // reporting `Ok`, so the tail `write_all_until` could still succeed
+        // and the BrokenPipe arm would flake on macOS. Shutting down
+        // `att.stream`'s OWN write side forces a deterministic EPIPE on both
+        // Linux and macOS regardless of transient `peer` dups.
+        att.stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown attach stream write side");
+        drop(peer);
+        let tail_deadline = Instant::now() + DROP_CLOSE_TIMEOUT;
+        assert!(
+            !write_all_until(
+                &mut att.stream,
+                &att.outbound[att.out_sent..],
+                tail_deadline
+            ),
+            "tail write to a closed peer must fail"
+        );
+        assert!(
+            !att.close_queued,
+            "CLOSE must not be queued after tail failure"
+        );
+        assert!(
+            att.out_sent < att.outbound.len(),
+            "tail remains for drop fallback"
+        );
+
+        // Dropping the stream runs the same guarded path and must not panic.
+        drop(att);
+    }
+
+    /// R7 P2-7: the Drop-time tail/close flush is bounded by
+    /// [`DROP_CLOSE_TIMEOUT`]. A peer that never reads keeps the kernel send
+    /// buffer full; even with a 10 s send timeout configured on the socket,
+    /// `drop` must return well under 600 ms (the helper overrides the timeout
+    /// with the 200 ms remaining budget before each write).
+    #[test]
+    fn r7_herdr_attach_stream_drop_bounds_blocking_flush_to_timeout() {
+        let (mut att, _peer) = attach_stream_pair(32);
+        att.stream
+            .set_nonblocking(true)
+            .expect("fixture socket starts nonblocking");
+
+        // Fill the kernel send buffer with direct writes until WouldBlock;
+        // the peer (`_peer`) is never read and stays alive until test end.
+        let fill_bytes = vec![0xAB_u8; 1 << 20];
+        let mut accepted_bytes = 0usize;
+        loop {
+            match att.stream.write(&fill_bytes) {
+                Ok(n) => accepted_bytes += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("filling the send buffer must succeed until full: {err}"),
+            }
+            assert!(accepted_bytes < 16 << 20, "send buffer never filled");
+        }
+        assert!(accepted_bytes > 0, "at least one filler byte was accepted");
+
+        // A large unsent userspace tail awaits the Drop flush.
+        att.outbound = vec![0xCD_u8; 8 << 20];
+        att.out_sent = 0;
+        att.close_queued = false;
+        // The test's own long timeout must be overridden by the Drop budget.
+        att.stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("set a long write timeout");
+
+        let started = Instant::now();
+        drop(att);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "Drop blocking flush was not bounded: elapsed={elapsed:?}"
+        );
+    }
+
+    /// R7 P2-7: the deadline helper's pure control flow: empty slices are
+    /// trivially complete; an already-expired deadline fails; a dead peer
+    /// fails fast with a non-Interrupted error.
+    #[test]
+    fn r7_write_all_until_deadline_control_flow() {
+        let (mut att, peer) = attach_stream_pair(33);
+        assert!(write_all_until(
+            &mut att.stream,
+            &[],
+            Instant::now() + Duration::from_secs(1)
+        ));
+        assert!(!write_all_until(
+            &mut att.stream,
+            b"not-empty",
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("the monotonic clock is at least 1 ms past its epoch")
+        ));
+        drop(peer);
+        let payload = vec![0xEF_u8; 64 * 1024];
+        assert!(
+            !write_all_until(
+                &mut att.stream,
+                &payload,
+                Instant::now() + DROP_CLOSE_TIMEOUT
+            ),
+            "write to a closed peer must report failure"
+        );
+    }
+
+    /// R7 P2-8: the compaction predicate table.
+    #[test]
+    fn r7_compact_outbound_table_reclaims_written_prefix() {
+        // (buffer len, out_sent, expected len after compact, expected sent)
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (0, 0, 0, 0),
+            (100, 0, 100, 0),             // nothing written
+            (100, 100, 0, 0),             // whole buffer sent -> reset
+            (4095, 4095, 0, 0),           // cursor at end -> reset
+            (10_000, 4000, 10_000, 4000), // below threshold
+            (10_000, 4096, 10_000, 4096), // threshold met but < half
+            (8192, 4096, 4096, 0),        // exactly half + threshold
+            (10_000, 5000, 5000, 0),      // at least half -> drain prefix
+            (20_000, 12_000, 8000, 0),    // majority written -> drain
+        ];
+        for &(len, sent, exp_len, exp_sent) in cases {
+            let (mut att, _peer) = attach_stream_pair(1);
+            att.outbound = vec![0_u8; len];
+            att.out_sent = sent;
+            att.compact_outbound();
+            assert_eq!(att.outbound.len(), exp_len, "len for ({len},{sent})");
+            assert_eq!(att.out_sent, exp_sent, "sent for ({len},{sent})");
+        }
+
+        // Compaction preserves exactly the unsent suffix byte-for-byte.
+        let (mut att, _peer) = attach_stream_pair(2);
+        att.outbound = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let original = att.outbound.clone();
+        att.out_sent = 5000;
+        att.compact_outbound();
+        assert_eq!(att.outbound, original[5000..]);
+        assert_eq!(att.out_sent, 0);
+    }
+
+    /// R7 P2-8: `queue_frame` compacts a qualifying written prefix BEFORE
+    /// appending the new frame, preserving wire order.
+    #[test]
+    fn r7_queue_frame_compacts_before_append() {
+        let (mut att, _peer) = attach_stream_pair(7);
+        att.outbound = vec![0xAA_u8; 10_000];
+        att.out_sent = 5000;
+        att.queue_credit(0x0102_0304);
+
+        assert_eq!(att.out_sent, 0);
+        assert_eq!(att.outbound.len(), 5000 + WIRE_HEADER_LEN + 4);
+        assert!(
+            att.outbound[..5000].iter().all(|&byte| byte == 0xAA),
+            "the unsent prefix tail is retained"
+        );
+        let frame = &att.outbound[5000..];
+        assert_eq!(frame[0..4], 7_u32.to_le_bytes());
+        assert_eq!(frame[4], WIRE_CREDIT);
+        assert_eq!(frame[5..9], 4_u32.to_le_bytes());
+        assert_eq!(frame[9..13], 0x0102_0304_u32.to_le_bytes());
+    }
+
+    /// R7 P2-8: the real `flush_outbound` WouldBlock arm compacts a
+    /// qualifying queue against a genuinely full kernel send buffer.
+    #[test]
+    fn r7_flush_outbound_wouldblock_compacts_qualifying_state() {
+        let (mut att, _peer) = attach_stream_pair(9);
+        att.stream.set_nonblocking(true).expect("nonblocking");
+
+        // Fill the kernel send buffer with direct writes.
+        let fill_bytes = vec![0x55_u8; 1 << 20];
+        let mut accepted_bytes = 0usize;
+        loop {
+            match att.stream.write(&fill_bytes) {
+                Ok(n) => accepted_bytes += n,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("fill: {err}"),
+            }
+            assert!(accepted_bytes < 16 << 20);
+        }
+
+        // A qualifying partial-write state: 5000 of 10000 queued bytes were
+        // accepted (cursor simulated exactly as a successful write advances
+        // it); the next flush hits the full buffer immediately.
+        att.outbound = vec![0x77_u8; 10_000];
+        att.out_sent = 5000;
+        let flushed = att
+            .flush_outbound()
+            .expect("WouldBlock is Ok(false), not an error");
+        assert!(!flushed);
+        assert_eq!(att.out_sent, 0, "WouldBlock arm compacts the prefix");
+        assert_eq!(att.outbound.len(), 5000, "only the unsent tail remains");
+        assert!(att.outbound.iter().all(|&byte| byte == 0x77));
+    }
+
+    /// R7 P2-8: sustained cycles of many CREDIT queueings plus simulated
+    /// partial-write progress leave `outbound.len()` bounded by the
+    /// compaction threshold rather than retaining every round's history
+    /// (the pre-fix buffer would grow to 200 * 64 * 13 = 166_400 bytes).
+    #[test]
+    fn r7_sustained_partial_writes_and_credits_keep_outbound_bounded() {
+        const CREDITS_PER_CYCLE: usize = 64;
+        const FRAME_BYTES: usize = WIRE_HEADER_LEN + 4;
+        let (mut att, _peer) = attach_stream_pair(5);
+        let batch_bytes = CREDITS_PER_CYCLE * FRAME_BYTES;
+        let mut max_after_compact = 0usize;
+        let mut saw_drain_shrink = false;
+
+        for cycle in 0..200u32 {
+            for _ in 0..CREDITS_PER_CYCLE {
+                att.queue_credit(cycle);
+            }
+            // Simulate a non-blocking flush that accepted a 3/4 prefix and
+            // then hit WouldBlock; run the exact compaction the flush arm
+            // runs. Early small queues do not meet the threshold and keep
+            // their cursor; once the predicate fires the prefix is drained
+            // and the cursor resets.
+            att.out_sent = (att.outbound.len() * 3 / 4).max(att.out_sent);
+            let before = att.outbound.len();
+            att.compact_outbound();
+            if att.outbound.len() < before {
+                saw_drain_shrink = true;
+            }
+            max_after_compact = max_after_compact.max(att.outbound.len());
+            assert!(att.out_sent <= att.outbound.len());
+        }
+
+        assert!(
+            saw_drain_shrink,
+            "the drain branch must reclaim a qualifying prefix at least once"
+        );
+        assert!(
+            max_after_compact <= OUTBOUND_COMPACT_THRESHOLD + 2 * batch_bytes,
+            "outbound retained written history: max_after_compact={max_after_compact}"
+        );
+        // Sanity: the raw queue volume this simulation generated is large.
+        assert_eq!(200 * batch_bytes, 166_400);
+    }
+
+    #[test]
+    fn herdr_attach_stream_partial_eof_reports_truncation() {
+        let (mut att, mut peer) = attach_stream_pair(21);
+
+        // A frame header declaring 10 payload bytes, but only 3 payload
+        // bytes arrive before the core closes the socket.
+        let mut truncated = [0_u8; WIRE_HEADER_LEN];
+        truncated[0..4].copy_from_slice(&21_u32.to_le_bytes());
+        truncated[4] = WIRE_DATA;
+        truncated[5..9].copy_from_slice(&10_u32.to_le_bytes());
+        peer.write_all(&truncated).expect("send partial header");
+        peer.write_all(&[1_u8, 2, 3]).expect("send partial payload");
+        assert_eq!(
+            att.poll_frame().expect("incomplete frame waits for more"),
+            None
+        );
+
+        drop(peer);
+        // The session loop polls repeatedly; retry briefly so a heavily
+        // loaded host cannot hide the just-closed EOF behind one WouldBlock.
+        let mut truncation = None;
+        for _ in 0..50 {
+            match att.poll_frame() {
+                Err(error) => {
+                    truncation = Some(error);
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let err = truncation.expect("EOF mid-frame must be a truncation error");
+        assert_eq!(err.kind, GlobalErrorKind::Internal);
+        assert!(err.message.contains("truncated frame"), "{}", err.message);
+        assert!(err.message.contains("12 buffered"), "{}", err.message);
+    }
+
+    #[test]
+    fn herdr_attach_stream_drop_completes_partial_frame_then_close_at_boundary() {
+        let (mut att, mut peer) = attach_stream_pair(31);
+
+        // Queue one CREDIT frame and simulate a flush that wrote only its
+        // first 3 bytes before WouldBlock: those bytes are already in the
+        // socket, `out_sent` accounts for them.
+        att.queue_credit(0x1122_3344);
+        let partial = att.outbound[..3].to_vec();
+        att.stream
+            .write_all(&partial)
+            .expect("write first 3 credit bytes");
+        att.out_sent = 3;
+        assert!(!att.close_queued);
+
+        // Drop must finish the CREDIT tail with blocking writes and then emit
+        // exactly one CLOSE at the clean frame boundary.
+        drop(att);
+
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("completed credit");
+        assert_eq!(ch, 31);
+        assert_eq!(kind, WIRE_CREDIT);
+        assert_eq!(payload, 0x1122_3344_u32.to_le_bytes());
+
+        let (ch, kind, payload) = read_attach_test_frame(&mut peer).expect("boundary close");
+        assert_eq!(ch, 31);
+        assert_eq!(kind, WIRE_CLOSE);
+        assert!(payload.is_empty());
+
+        // The peer end is closed with the handle; no duplicate CLOSE follows.
+        assert_eq!(read_attach_test_frame(&mut peer), None);
+    }
+
+    /// R4 required test 9 (P2-4): a JSON-RPC refusal carrying an adversarial
+    /// message (raw C0/DEL controls, an embedded `Authorization: Basic`
+    /// credential, a 300-char padding run) and a `busy` kind propagates
+    /// through `client_for_address`'s Discovered branch — the branch that
+    /// deliberately does NOT swallow non-`not_found` refusals — and through
+    /// `check_observe_allowed`. The forwarded diagnostic classifies from the
+    /// RAW kind (`busy` -> StateConflict) and is redacted, control-escaped
+    /// and char-bounded. A 300-char unknown kind maps to Internal and is
+    /// bounded to 64 chars plus the truncation marker.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn refused_busy_terminal_get_sanitizes_and_propagates_through_client_for_address() {
+        let dir = temp_dir("shg-r4-busy");
+        let sock = dir.0.join("busy.sock");
+        let listener = UnixListener::bind(&sock).expect("bind busy mock socket");
+
+        let secret = "dXNlcjpwYXNzLXNlY3JldA";
+        // Sanitization payload FIRST so the 256-char bound keeps the
+        // escaped/redacted prefix and drops the long padding tail.
+        let evil_message = format!(
+            "busy refusal\n\r\t\x1b[31m\x07\x7f Authorization: Basic {secret} | {}",
+            "A".repeat(300)
+        );
+        let long_kind = "k".repeat(300);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).expect("valid rpc request");
+                let method = req["method"].as_str().unwrap_or_default();
+                if method == "__stop" {
+                    let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n");
+                    break;
+                }
+                let terminal = req["params"]["terminal"].as_str().unwrap_or_default();
+                let (kind, message) = if terminal == "t2" {
+                    (long_kind.as_str(), "long-kind probe")
+                } else {
+                    ("busy", evil_message.as_str())
+                };
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32_000,
+                        "message": message,
+                        "data": { "kind": kind }
+                    }
+                });
+                let _ = stream.write_all(format!("{resp}\n").as_bytes());
+            }
+        });
+
+        // 1) client_for_address(Discovered) propagates the busy refusal.
+        let scope = SocketScope::Discovered(vec![sock.clone()]);
+        let err = HerdrGlobalClient::client_for_address(&scope, "t1")
+            .expect_err("busy terminal.get must propagate out of discovery");
+        assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
+        assert!(
+            err.message
+                .starts_with("herdr-core terminal.get refused (busy): "),
+            "unexpected forwarded prefix: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(secret),
+            "credential secret must be redacted in the propagated error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("[redacted]"),
+            "redaction marker expected in: {}",
+            err.message
+        );
+        assert!(
+            !err.message
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "no raw C0/DEL control may survive: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\n"),
+            "newline must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\r"),
+            "CR must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\t"),
+            "tab must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u001b"),
+            "ESC must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u0007"),
+            "BEL must be escaped: {:?}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\\u007f"),
+            "DEL must be escaped: {:?}",
+            err.message
+        );
+        // The fixed prefix is 40 chars; the detail is at most 256 kept chars
+        // plus the 3-char truncation marker.
+        assert!(
+            err.message.chars().count() <= 40 + ATTACH_ERROR_TEXT_MAX_CHARS + 3,
+            "forwarded error must be bounded, got {} chars: {}",
+            err.message.chars().count(),
+            err.message
+        );
+
+        // 2) check_observe_allowed maps the same refusal through call_rpc.
+        let client = HerdrGlobalClient::at_socket(&sock);
+        let observe_err = client
+            .check_observe_allowed("t1", DiscoveryScope::All)
+            .expect_err("observe gate must surface the busy refusal");
+        assert_eq!(observe_err.kind, GlobalErrorKind::StateConflict);
+        assert!(!observe_err.message.contains(secret));
+        assert!(observe_err.message.contains("[redacted]"));
+        assert!(
+            !observe_err
+                .message
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c == '\u{7f}'),
+            "observe error must be a single control-free line: {:?}",
+            observe_err.message
+        );
+
+        // 3) A 300-char unknown kind classifies Internal and the kind token
+        //    is bounded to 64 chars plus "...".
+        let long_err = HerdrGlobalClient::client_for_address(&scope, "t2")
+            .expect_err("long-kind refusal must propagate");
+        assert_eq!(long_err.kind, GlobalErrorKind::Internal, "{long_err}");
+        let expected_kind_fragment = format!("refused ({}...):", "k".repeat(64));
+        assert!(
+            long_err.message.contains(&expected_kind_fragment),
+            "kind must be bounded to 64 chars + marker: {}",
+            long_err.message
+        );
+        assert!(
+            !long_err.message.contains(&"k".repeat(65)),
+            "a 65-char raw kind run must not survive: {}",
+            long_err.message
+        );
+
+        // Tear down the mock thread and its socket directory.
+        let mut stop = std::os::unix::net::UnixStream::connect(&sock).expect("connect stop socket");
+        stop.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"__stop\"}\n")
+            .expect("write stop request");
+        let mut stop_line = String::new();
+        let _ = std::io::BufReader::new(&stop).read_line(&mut stop_line);
+        server.join().expect("mock rpc server thread joined");
+        drop(dir);
+    }
+
+    /// Fill a listening `AF_UNIX` socket's accept queue with non-blocking
+    /// clients until a connect reports queue saturation. The returned client
+    /// fds hold the queued slots; dropping them releases the connections.
+    /// Uses the portable `nonblocking_unix_socket` helper so the saturation
+    /// path compiles and behaves on every Unix target.
+    ///
+    /// R14 M1 saturation signal differs by kernel: Linux/Android report
+    /// `EAGAIN` for a full backlog; Darwin/BSD XNU report `ECONNREFUSED`
+    /// (and may also report `EAGAIN`), so both are accepted there and the
+    /// helper never panics on `ECONNREFUSED`.
+    ///
+    /// R15-2: returns the EXACT saturation `Errno` observed on this run
+    /// (strictly `AGAIN` on Linux/Android; `CONNREFUSED` or `AGAIN` on the
+    /// other Unix targets). The assertion/recovery dispatch keys off that
+    /// runtime value instead of a compile-time `cfg`, so the unified helper
+    /// arms compile and are clippy-clean on every target.
+    fn fill_unix_backlog(
+        addr: &rustix::net::SocketAddrUnix,
+    ) -> (Vec<rustix::fd::OwnedFd>, rustix::io::Errno) {
+        let mut prefill = Vec::new();
+        let mut saturation_errno: Option<rustix::io::Errno> = None;
+        for _ in 0..64 {
+            let client = nonblocking_unix_socket().expect("prefill client socket");
+            match rustix::net::connect(&client, addr) {
+                Ok(()) => prefill.push(client),
+                // Linux/Android: a saturated accept queue surfaces as EAGAIN.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                Err(rustix::io::Errno::AGAIN) => {
+                    saturation_errno = Some(rustix::io::Errno::AGAIN);
+                    drop(client);
+                    break;
+                }
+                // Darwin/BSD: XNU returns ECONNREFUSED for a full queue (and
+                // for a stale socket); EAGAIN is accepted as saturation too.
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                Err(err @ (rustix::io::Errno::CONNREFUSED | rustix::io::Errno::AGAIN)) => {
+                    saturation_errno = Some(err);
+                    drop(client);
+                    break;
+                }
+                Err(err) => panic!("unexpected prefill connect error: {err}"),
+            }
+        }
+        let saturation_errno = saturation_errno.expect(
+            "a backlog=1 listener with no accepts must saturate \
+             (EAGAIN on Linux/Android; ECONNREFUSED/EAGAIN on Darwin/BSD)",
+        );
+        assert!(
+            !prefill.is_empty(),
+            "at least one queued prefill connection"
+        );
+        (prefill, saturation_errno)
+    }
+
+    /// R12 F3 / R14 M1 / R15-2: a `AF_UNIX` listener whose one-slot accept
+    /// queue is saturated and never accepted must make the bounded connector
+    /// fail at the deadline when the observed saturation errno is `AGAIN`
+    /// (Linux/Android: `TimedOut`, ~150 ms) or immediately with
+    /// `ConnectionRefused` when the observed errno is `CONNREFUSED`
+    /// (Darwin/BSD XNU full-queue semantics), never block the worker thread;
+    /// `open_with_limit` maps the failure to `GlobalErrorKind::Unavailable`.
+    /// The kind/elapsed assertions dispatch on the runtime-observed errno via
+    /// the unified helpers below (both arms compile on every target).
+    #[test]
+    fn r12_connect_unix_deadline_full_backlog_times_out() {
+        use rustix::net::{SocketAddrUnix, bind, listen};
+
+        let dir = temp_dir("r12-uds-backlog");
+        let sock = dir.0.join("backlog.sock");
+        let addr = SocketAddrUnix::new(&sock).expect("unix addr");
+
+        // Listener with a one-slot accept queue and ZERO accepts.
+        let listener = nonblocking_unix_socket().expect("listener socket");
+        bind(&listener, &addr).expect("bind backlog listener");
+        listen(&listener, 1).expect("listen backlog 1");
+
+        // Saturate the accept queue deterministically and capture the exact
+        // saturation errno (EAGAIN on Linux; CONNREFUSED/EAGAIN on Darwin).
+        let (prefill, saturation_errno) = fill_unix_backlog(&addr);
+
+        // The bounded connector must fail within the budget and never block.
+        let start = Instant::now();
+        let connect_err = connect_unix_deadline(&sock, Instant::now() + Duration::from_millis(150))
+            .expect_err("full-backlog connect must fail");
+        let connect_elapsed = start.elapsed();
+        r14_assert_backlog_connector_error(saturation_errno, &connect_err, connect_elapsed);
+
+        // The attach entry point maps the same failure to Unavailable.
+        let start = Instant::now();
+        let attach_err = HerdrAttachStream::open_with_limit(
+            &sock,
+            "r12-backlog-term",
+            80,
+            24,
+            Duration::from_millis(150),
+        )
+        .expect_err("attach open against a saturated backlog must fail");
+        let attach_elapsed = start.elapsed();
+        assert_eq!(
+            attach_err.kind,
+            GlobalErrorKind::Unavailable,
+            "{attach_err}"
+        );
+        r14_assert_backlog_open_limit_elapsed(saturation_errno, attach_elapsed);
+
+        drop(prefill);
+        drop(listener);
+    }
+
+    /// R15-2: single saturation-errno dispatcher for the bounded connector's
+    /// error kind and elapsed window. The errno is the one OBSERVED by
+    /// [`fill_unix_backlog`] on this run, so the assertions track the exact
+    /// kernel signal rather than the compile target. `AGAIN` means the
+    /// connector retried to the 150 ms deadline -> `TimedOut` inside
+    /// `[120 ms, 1 s]`; `CONNREFUSED` means the immediate XNU refusal ->
+    /// `ConnectionRefused` within 1 s. Both arms are compiled and referenced
+    /// on every target (the recovery test dispatches the same errno).
+    fn r14_assert_backlog_connector_error(
+        saturation_errno: rustix::io::Errno,
+        err: &std::io::Error,
+        elapsed: Duration,
+    ) {
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+                assert!(
+                    elapsed >= Duration::from_millis(120),
+                    "deadline must be honored (elapsed {elapsed:?} < 120 ms)"
+                );
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "connect must not pin the thread past the deadline (elapsed {elapsed:?})"
+                );
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused,
+                    "observed saturation errno was CONNREFUSED; the connector must fail \
+                     immediately with ConnectionRefused, got {err}"
+                );
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "the refused connect must not block (elapsed {elapsed:?})"
+                );
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
+    }
+
+    /// R15-2: single saturation-errno dispatcher for the `open_with_limit`
+    /// elapsed bound. `AGAIN` honors the 150 ms deadline window
+    /// `[120 ms, 1 s]`; `CONNREFUSED` returns promptly within 1 s.
+    fn r14_assert_backlog_open_limit_elapsed(
+        saturation_errno: rustix::io::Errno,
+        elapsed: Duration,
+    ) {
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                assert!(
+                    elapsed >= Duration::from_millis(120) && elapsed <= Duration::from_secs(1),
+                    "open_with_limit must honor the 150 ms deadline (elapsed {elapsed:?})"
+                );
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "open_with_limit must return promptly on the immediate refusal \
+                     (elapsed {elapsed:?})"
+                );
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
+    }
+
+    /// R12 F3 / R13 F6 / R14 M1+M5 / R15-2: with the accept queue provably
+    /// saturated (the fill helper observes the saturation signal), a
+    /// delayed accept frees slots and the bounded connector recovers with
+    /// the 13-byte `b"r13-recovered"` liveness payload.
+    ///
+    /// R15-2 dispatches on the OBSERVED saturation errno with no `cfg`
+    /// hiding either recovery helper, so both the `AGAIN` rendezvous tooth
+    /// and the `CONNREFUSED` drain-rendezvous tooth compile and are
+    /// clippy-clean on Linux and macOS alike (on this Linux host the fill
+    /// observes `AGAIN`, so the EAGAIN path executes; the CONNREFUSED path
+    /// is compile-covered and runs on Darwin/BSD where XNU reports
+    /// `ECONNREFUSED`).
+    ///
+    /// `AGAIN` uses the R14 M5 deterministic `EAGAIN` rendezvous: the
+    /// connector's `on_eagain` hook counts retries and signals the acceptor
+    /// once immediately before its first backoff sleep; the acceptor waits
+    /// for that signal before its 60 ms settle, making the
+    /// `elapsed >= 50 ms` lower bound scheduler-immune. `CONNREFUSED` first
+    /// observes the immediate `ConnectionRefused` on the saturated queue
+    /// (preserving `ConnectUnreachable`), then the acceptor drains the
+    /// prefill peers FIFO and signals drain-complete over an mpsc BEFORE the
+    /// main thread issues the recovery connect.
+    #[test]
+    fn r12_connect_unix_deadline_delayed_accept_recovers() {
+        use rustix::net::{SocketAddrUnix, bind, listen};
+
+        let dir = temp_dir("r12-uds-recover");
+        let sock = dir.0.join("recover.sock");
+        let addr = SocketAddrUnix::new(&sock).expect("unix addr");
+
+        let listener = nonblocking_unix_socket().expect("listener socket");
+        bind(&listener, &addr).expect("bind recovery listener");
+        listen(&listener, 1).expect("listen backlog 1");
+
+        // Fill the queue until a connect observes saturation — strict proof
+        // the connector below must enter its retry/refusal path.
+        // `prefill.len()` is the exact number of queued prefill peers the
+        // acceptor must drain before the connector's own connection can be
+        // accepted unambiguously.
+        let (prefill, saturation_errno) = fill_unix_backlog(&addr);
+        let prefill_len = prefill.len();
+        assert!(prefill_len >= 1, "fill helper must queue at least one peer");
+
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                r14_recover_eagain_rendezvous(&sock, &listener, prefill_len);
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                r14_recover_connrefused_then_recover(&sock, &listener, prefill_len);
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
+
+        drop(prefill);
+        drop(listener);
+    }
+
+    /// R14 M5 / R15-2 `AGAIN` recovery tooth with a deterministic EAGAIN
+    /// rendezvous (compiled on every target; selected at runtime when the
+    /// fill observed `AGAIN`). The acceptor thread waits for the connector's
+    /// first EAGAIN hook signal, settles 60 ms, drains exactly `prefill_len`
+    /// queued prefill accepts (FIFO), then accepts the retrying connector
+    /// as the NEXT connection and writes `b"r13-recovered"`.
+    fn r14_recover_eagain_rendezvous(
+        sock: &Path,
+        listener: &rustix::fd::OwnedFd,
+        prefill_len: usize,
+    ) {
+        use rustix::net::accept;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::mpsc;
+
+        let retries = Arc::new(AtomicUsize::new(0));
+        let signaled_once = Arc::new(AtomicBool::new(false));
+        let (eagain_tx, eagain_rx) = mpsc::channel::<()>();
+
+        // The acceptor owns a dup of the listener fd (dup shares the
+        // non-blocking open-file flag, so accepts are polled with short
+        // retries).
+        let acceptor_listener =
+            rustix::io::dup(listener).expect("dup listener for the acceptor thread");
+        let acceptor = std::thread::spawn(move || {
+            // R14 M5: rendezvous on the connector's FIRST EAGAIN hook, which
+            // fires immediately before its 10 ms backoff. Only then settle
+            // 60 ms: the elapsed lower bound is driven by this wait rather
+            // than by scheduler luck on a fixed sleep.
+            eagain_rx
+                .recv()
+                .expect("connector EAGAIN rendezvous signal must arrive");
+            std::thread::sleep(Duration::from_millis(60));
+
+            // Drain the N prefill connections queued at fill time. FIFO order
+            // plus the fixed count makes these accepts return only prefill
+            // peers: the connector cannot enqueue until a drain accept frees
+            // a slot, and any retry that succeeds then queues behind all
+            // remaining prefill entries.
+            let mut drained = Vec::with_capacity(prefill_len);
+            for _ in 0..prefill_len {
+                let mut accepted = None;
+                for _ in 0..200 {
+                    match accept(&acceptor_listener) {
+                        Ok(stream) => {
+                            accepted = Some(stream);
+                            break;
+                        }
+                        Err(rustix::io::Errno::AGAIN) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("drain prefill accept failed: {err}"),
+                    }
+                }
+                drained.push(accepted.expect("a queued prefill connection to drain"));
+            }
+
+            // The next accepted connection is the retrying connector.
+            let connector_server = {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut found = None;
+                while Instant::now() < deadline {
+                    match accept(&acceptor_listener) {
+                        Ok(stream) => {
+                            found = Some(stream);
+                            break;
+                        }
+                        Err(rustix::io::Errno::AGAIN) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("recovered connector accept failed: {err}"),
+                    }
+                }
+                found.expect("the recovered connector connection to be accepted")
+            };
+            rustix::io::write(&connector_server, b"r13-recovered")
+                .expect("write liveness byte to the recovered server end");
+            // `drained` and `connector_server` drop at thread exit, after the
+            // write has been handed to the kernel socket buffer.
+        });
+
+        let retries_for_hook = Arc::clone(&retries);
+        let signaled_for_hook = Arc::clone(&signaled_once);
+        let start = Instant::now();
+        let mut stream =
+            connect_unix_deadline_inner(sock, Instant::now() + Duration::from_secs(2), move || {
+                retries_for_hook.fetch_add(1, AtomicOrdering::Relaxed);
+                // Signal the acceptor exactly once; later EAGAIN retries only
+                // bump the counter.
+                if !signaled_for_hook.swap(true, AtomicOrdering::AcqRel) {
+                    let _ = eagain_tx.send(());
+                }
+            })
+            .expect("connect must recover after the deterministic accept rendezvous");
+        let elapsed = start.elapsed();
+        assert!(
+            retries.load(AtomicOrdering::Acquire) >= 1,
+            "the EAGAIN hook must observe at least one full-queue retry"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "the rendezvous plus 60 ms settle must make recovery take >= 50 ms; \
+             elapsed={elapsed:?} is too short"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "recovery should follow the ~60 ms accept, got {elapsed:?}"
+        );
+
+        // Bounded read: if the accepted peer were ever the wrong connection,
+        // this fails in 5 s instead of hanging the whole test binary.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set liveness read timeout");
+        let mut liveness = [0_u8; 13];
+        stream
+            .read_exact(&mut liveness)
+            .expect("read the liveness payload from the recovered client stream");
+        assert_eq!(&liveness, b"r13-recovered");
+
+        acceptor.join().expect("acceptor thread joined");
+
+        // The returned stream is a live, owned UnixStream; switching it to
+        // non-blocking mode also proves the fd is valid.
+        stream
+            .set_nonblocking(true)
+            .expect("returned stream must be a live UnixStream");
+        drop(stream);
+    }
+
+    /// R15-2 `CONNREFUSED` recovery tooth (the former cfg-gated BSD tooth,
+    /// now compiled on every target and selected at runtime when the fill
+    /// observed `CONNREFUSED`). While the queue is still saturated the
+    /// connector must fail IMMEDIATELY with `ConnectionRefused` (XNU
+    /// full-backlog semantics, preserving `ConnectUnreachable` and never
+    /// retrying); then the acceptor drains `prefill_len` queued peers FIFO
+    /// and signals drain-complete over an mpsc channel ONLY after the last
+    /// prefill accept is held — the R15 drain race fix: the main thread
+    /// waits on `drained_rx` before issuing the recovery connect, so that
+    /// connect can never race the final prefill drain. The acceptor then
+    /// accepts the post-drain connector and writes `b"r13-recovered"`.
+    fn r14_recover_connrefused_then_recover(
+        sock: &Path,
+        listener: &rustix::fd::OwnedFd,
+        prefill_len: usize,
+    ) {
+        use rustix::net::accept;
+        use std::sync::mpsc;
+
+        // (i) First connector against the still-saturated queue: immediate
+        // ConnectionRefused, non-blocking.
+        let start = Instant::now();
+        let refused = connect_unix_deadline(sock, Instant::now() + Duration::from_secs(2))
+            .expect_err("a saturated CONNREFUSED queue must refuse immediately");
+        let refused_elapsed = start.elapsed();
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "CONNREFUSED saturation must surface ConnectionRefused, got {refused}"
+        );
+        assert!(
+            refused_elapsed <= Duration::from_secs(1),
+            "the refused connect must be non-blocking; took {refused_elapsed:?}"
+        );
+
+        // (ii) Drain-complete rendezvous. The sender moves into the acceptor
+        // thread; the receiver stays on the main thread.
+        let (drained_tx, drained_rx) = mpsc::channel::<()>();
+
+        let acceptor_listener =
+            rustix::io::dup(listener).expect("dup listener for the acceptor thread");
+        let acceptor = std::thread::spawn(move || {
+            // Drain the N prefill queued peers (FIFO, fixed count).
+            let mut drained = Vec::with_capacity(prefill_len);
+            for _ in 0..prefill_len {
+                let mut accepted = None;
+                for _ in 0..200 {
+                    match accept(&acceptor_listener) {
+                        Ok(stream) => {
+                            accepted = Some(stream);
+                            break;
+                        }
+                        // XNU may report either saturation errno on accept.
+                        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::CONNREFUSED) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("drain prefill accept failed: {err}"),
+                    }
+                }
+                drained.push(accepted.expect("a queued prefill connection to drain"));
+            }
+
+            // (iii) Every prefill peer is accepted and held (`drained` keeps
+            // the fds alive until thread exit): only now signal the main
+            // thread that the backlog is drained.
+            drained_tx.send(()).expect("signal prefill backlog drained");
+
+            // The next accepted connection is the clean post-drain connector.
+            let connector_server = {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut found = None;
+                while Instant::now() < deadline {
+                    match accept(&acceptor_listener) {
+                        Ok(stream) => {
+                            found = Some(stream);
+                            break;
+                        }
+                        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::CONNREFUSED) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("recovered connector accept failed: {err}"),
+                    }
+                }
+                found.expect("the subsequent connector connection to be accepted")
+            };
+            rustix::io::write(&connector_server, b"r13-recovered")
+                .expect("write liveness byte to the recovered server end");
+            // `drained` and `connector_server` drop at thread exit, after the
+            // write has been handed to the kernel socket buffer.
+        });
+
+        // (iv) Wait for the drain rendezvous BEFORE the recovery connect. A
+        // 5 s bound turns a broken acceptor into a failing test instead of a
+        // hang.
+        drained_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acceptor must drain prefill peers before recovery connect");
+
+        let start = Instant::now();
+        let mut stream = connect_unix_deadline(sock, Instant::now() + Duration::from_secs(2))
+            .expect("the post-drain connect must succeed cleanly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the clean connect after the drain must be prompt; got {elapsed:?}"
+        );
+
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set liveness read timeout");
+        let mut liveness = [0_u8; 13];
+        stream
+            .read_exact(&mut liveness)
+            .expect("read the liveness payload from the recovered client stream");
+        assert_eq!(&liveness, b"r13-recovered");
+
+        acceptor.join().expect("acceptor thread joined");
+        stream
+            .set_nonblocking(true)
+            .expect("returned stream must be a live UnixStream");
+        drop(stream);
     }
 }

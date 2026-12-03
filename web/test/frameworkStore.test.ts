@@ -1,0 +1,1102 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { ResourceStore } from "../src/framework/store.ts";
+import type { ResourceSnapshot } from "../src/framework/store.ts";
+import type { FetchLike } from "../src/validated.ts";
+import type { LiveSignal } from "../src/stream.ts";
+
+// ---------------------------------------------------------------------------
+// Deterministic harnesses: a manual timer clock and a scripted fetch. The
+// store's timers/clock/fetch are all injected, so every scheduler and
+// reconciliation path runs synchronously under test control.
+// ---------------------------------------------------------------------------
+
+const T0 = 1_700_000_000_000;
+
+/** Drain every microtask/promise chain (and the async response bodies). */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+interface RequestRecord {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly init: RequestInit;
+}
+
+class FakeHeaders {
+  private readonly map: Map<string, string>;
+  constructor(headers: Record<string, string>) {
+    this.map = new Map();
+    for (const [key, value] of Object.entries(headers)) this.map.set(key.toLowerCase(), value);
+  }
+  get(name: string): string | null {
+    return this.map.get(name.toLowerCase()) ?? null;
+  }
+}
+
+class FakeResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: FakeHeaders;
+  private readonly body: unknown;
+  constructor(status: number, body: unknown, headers: Record<string, string> = {}) {
+    this.status = status;
+    this.ok = status >= 200 && status < 300;
+    this.body = body;
+    this.headers = new FakeHeaders(headers);
+  }
+  async json(): Promise<unknown> {
+    return this.body;
+  }
+  async arrayBuffer(): Promise<ArrayBuffer> {
+    return new ArrayBuffer(0);
+  }
+}
+
+type FetchHandler = (req: RequestRecord, index: number) => FakeResponse | Promise<FakeResponse>;
+
+class ScriptedFetch {
+  readonly requests: RequestRecord[] = [];
+  handler: FetchHandler;
+  constructor(handler: FetchHandler) {
+    this.handler = handler;
+  }
+  readonly fetcher: FetchLike = async (url, init) => {
+    const headers = { ...(((init?.headers as Record<string, string> | undefined) ?? {}) as Record<string, string>) };
+    const req: RequestRecord = { url, headers, init: init ?? {} };
+    this.requests.push(req);
+    return (await this.handler(req, this.requests.length - 1)) as unknown as Response;
+  };
+}
+
+interface ControlledCall {
+  readonly request: RequestRecord;
+  readonly signal: AbortSignal;
+  resolve(response: FakeResponse): void;
+  reject(error: unknown): void;
+}
+
+/** A fetch whose responses are settled explicitly by index, so overlapping
+ * reads can be resolved out of order (the stale one last) and abort signals
+ * inspected. The deferred promise is NOT tied to the signal, mirroring a
+ * fetch whose response arrives after an abort was requested. */
+class ControlledFetch {
+  readonly requests: RequestRecord[] = [];
+  readonly calls: ControlledCall[] = [];
+  readonly fetcher: FetchLike = async (url, init) => {
+    const headers = { ...(((init?.headers as Record<string, string> | undefined) ?? {}) as Record<string, string>) };
+    const request: RequestRecord = { url, headers, init: init ?? {} };
+    this.requests.push(request);
+    const signal = (init?.signal as AbortSignal | undefined) ?? new AbortController().signal;
+    let resolve!: (response: FakeResponse) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<FakeResponse>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.calls.push({
+      request,
+      signal,
+      resolve: (response) => resolve(response),
+      reject: (error) => reject(error),
+    });
+    return promise as unknown as Response;
+  };
+  resolve(index: number, response: FakeResponse): void {
+    this.calls[index].resolve(response);
+  }
+  reject(index: number, error: unknown): void {
+    this.calls[index].reject(error);
+  }
+  resolveAll(response: FakeResponse): void {
+    for (const call of this.calls) call.resolve(response);
+  }
+}
+
+class ManualClock {
+  now = T0;
+  private readonly timers = new Map<number, { id: number; cb: () => void; at: number }>();
+  private nextId = 1;
+  readonly setTimer = (cb: () => void, delayMs: number): number => {
+    const id = this.nextId += 1;
+    this.timers.set(id, { id, cb, at: this.now + delayMs });
+    return id;
+  };
+  readonly clearTimer = (handle: unknown): void => {
+    if (typeof handle === "number") this.timers.delete(handle);
+  };
+  get pendingTimers(): number {
+    return this.timers.size;
+  }
+  /** Advance the clock, firing every timer due by the target in due order. */
+  advance(ms: number): void {
+    const target = this.now + ms;
+    const due = [...this.timers.values()]
+      .filter((timer) => timer.at <= target)
+      .sort((a, b) => a.at - b.at || a.id - b.id);
+    for (const timer of due) {
+      if (!this.timers.has(timer.id)) continue;
+      this.timers.delete(timer.id);
+      this.now = timer.at;
+      timer.cb();
+    }
+    this.now = target;
+  }
+}
+
+function jsonOk(body: unknown, etag?: string): FakeResponse {
+  return new FakeResponse(200, body, etag ? { ETag: etag } : {});
+}
+
+function makeStore(clock: ManualClock, fetch: FetchLike, extra: Parameters<typeof ResourceStore>[0] = {}) {
+  return new ResourceStore({
+    fetch,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: () => clock.now,
+    ...extra,
+  });
+}
+
+const normalizeNumber = (raw: unknown): { n: number } => ({ n: (raw as { n: number }).n });
+
+// ---------------------------------------------------------------------------
+
+test("retain starts one read with max-age=1 and no ETag; snapshots advance only on change", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({ n: 1 }, "v1"));
+  const store = makeStore(clock, sf.fetcher, { headers: () => ({ Authorization: "Bearer token" }) });
+  const handle = store.register<{ n: number }>({ url: "/api/thing", normalize: normalizeNumber });
+
+  const revisions: number[] = [];
+  const unsubscribe = store.subscribe(() => revisions.push(handle.snapshot().revision));
+  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(handle.snapshot().revision, 0);
+
+  const release = handle.retain();
+  // The read is dispatched synchronously up to the fetch call.
+  assert.equal(sf.requests.length, 1);
+  const first = sf.requests[0];
+  assert.equal(first.url, "/api/thing");
+  assert.equal(first.headers["Cache-Control"], "max-age=1");
+  assert.equal(first.headers["Authorization"], "Bearer token");
+  assert.equal(first.headers["If-None-Match"], undefined);
+  // The loading bump published revision 1.
+  assert.equal(handle.snapshot().status, "loading");
+  assert.equal(handle.snapshot().revision, 1);
+
+  await flush();
+  const ready = handle.snapshot();
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(ready.data, { n: 1 });
+  assert.equal(ready.etag, "v1");
+  assert.equal(ready.revision, 2);
+  assert.equal(ready.error, null);
+  assert.ok(ready.updatedAt !== null);
+  assert.deepEqual(revisions, [1, 2]);
+
+  // A second retain is a second claim, not a second read; the release is
+  // idempotent and the last release stops the poll timer.
+  const release2 = handle.retain();
+  assert.equal(sf.requests.length, 1);
+  release();
+  assert.equal(clock.pendingTimers, 1); // still claimed once
+  release2();
+  assert.equal(clock.pendingTimers, 0);
+  release(); // idempotent: no throw, refcount stays clamped
+  unsubscribe();
+  store.dispose();
+});
+
+test("a 304 returns the same normalized reference and emits no snapshot change", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) => {
+    if (index === 0) return jsonOk({ n: 42 }, "etag-1");
+    if (index === 1) return new FakeResponse(304, null);
+    return jsonOk({ n: 43 }, "etag-2");
+  });
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/unchanged", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const firstData = handle.snapshot().data;
+  const firstServer = handle.snapshot().serverData;
+  const revisionAfterFirst = handle.snapshot().revision;
+  assert.deepEqual(firstData, { n: 42 });
+
+  let emits = 0;
+  store.subscribe(() => {
+    emits += 1;
+  });
+
+  // Non-fresh revalidation carries the ETag and accepts 304.
+  const refreshed = await handle.refresh();
+  assert.deepEqual(refreshed, { n: 42 });
+  assert.equal(sf.requests[1].headers["If-None-Match"], "etag-1");
+  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
+  assert.equal(handle.snapshot().data, firstData, "304 keeps the same normalized object");
+  assert.equal(handle.snapshot().serverData, firstServer);
+  assert.equal(handle.snapshot().revision, revisionAfterFirst, "304 must not bump");
+  assert.equal(emits, 0, "no listener notification on a structural 304");
+
+  // A real new answer changes the data and publishes exactly once.
+  const next = await handle.refresh({ fresh: true });
+  assert.deepEqual(next, { n: 43 });
+  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
+  assert.equal(sf.requests[2].headers["If-None-Match"], "etag-1");
+  assert.deepEqual(handle.snapshot().data, { n: 43 });
+  assert.equal(handle.snapshot().etag, "etag-2");
+  assert.equal(handle.snapshot().revision, revisionAfterFirst + 1);
+  assert.equal(emits, 1);
+
+  release();
+  store.dispose();
+});
+
+test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; signals map via topicsOf", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((req) => {
+    const etag =
+      req.url === "/api/missions" ? "et-m" : req.url === "/api/nodes" ? "et-n" : req.url === "/api/overview" ? "et-o" : "et-p";
+    return jsonOk({ url: req.url }, etag);
+  });
+  const store = makeStore(clock, sf.fetcher);
+  const missions = store.register({ url: "/api/missions", normalize: (r: unknown) => r, topics: ["missions"] });
+  const nodes = store.register({ url: "/api/nodes", normalize: (r: unknown) => r, topics: ["nodes"] });
+  const overview = store.register({ url: "/api/overview", normalize: (r: unknown) => r, topics: ["overview"] });
+  const plain = store.register({ url: "/api/plain", normalize: (r: unknown) => r });
+  // Registration is idempotent per URL: a second definition (even naming
+  // other topics and a different normalizer) returns the existing handle
+  // and does not retag the URL.
+  const missionsAgain = store.register({
+    url: "/api/missions",
+    normalize: (r: unknown) => ({ ...(r as object), duplicate: true }),
+    topics: ["nodes", "overview"],
+  });
+  assert.equal(missionsAgain.url, "/api/missions");
+
+  const relM = missions.retain();
+  const relN = nodes.retain();
+  const relO = overview.retain();
+  const relP = plain.retain();
+  assert.equal(sf.requests.length, 4);
+  await flush();
+
+  assert.deepEqual(store.urlsForTopic("missions"), ["/api/missions"]);
+  assert.deepEqual(store.urlsForTopic("nodes"), ["/api/nodes"]);
+  assert.deepEqual(store.urlsForTopic("overview"), ["/api/overview"]);
+
+  // Release overview: topic invalidation must skip inactive resources.
+  relO();
+  const before = sf.requests.length;
+  store.invalidateTopics("overview");
+  assert.equal(sf.requests.length, before, "inactive tagged URL is not revalidated");
+
+  store.invalidateTopics("missions");
+  assert.equal(sf.requests.length, before + 1);
+  const missionInvalidation = sf.requests.at(-1)!;
+  assert.equal(missionInvalidation.url, "/api/missions");
+  assert.equal(missionInvalidation.headers["Cache-Control"], "no-cache");
+  assert.equal(missionInvalidation.headers["If-None-Match"], "et-m");
+  await flush();
+
+  // A union of topics kicks every active member once per URL.
+  const countBeforeUnion = sf.requests.length;
+  store.invalidateTopics(["nodes", "missions"]);
+  const unionUrls = sf.requests.slice(countBeforeUnion).map((req) => req.url).sort();
+  assert.deepEqual(unionUrls, ["/api/missions", "/api/nodes"]);
+  for (const req of sf.requests.slice(countBeforeUnion)) {
+    assert.equal(req.headers["Cache-Control"], "no-cache");
+    assert.ok(req.headers["If-None-Match"]);
+  }
+  await flush();
+
+  // A resync signal maps to ALL_TOPICS: active tagged resources refresh;
+  // the untagged URL is not in any topic index and stays untouched.
+  const countBeforeResync = sf.requests.length;
+  const resync: LiveSignal = { kind: "resync", reason: "server_reset", latest_event_id: 12 };
+  store.invalidateSignal(resync);
+  const resyncUrls = sf.requests.slice(countBeforeResync).map((req) => req.url).sort();
+  assert.deepEqual(resyncUrls, ["/api/missions", "/api/nodes"]);
+  await flush();
+
+  // A status signal maps to no topics.
+  const countBeforeStatus = sf.requests.length;
+  const status: LiveSignal = {
+    kind: "status",
+    status: { state: "live", retry_at_ms: null, error: null, leader: true, last_event_id: 12 },
+  };
+  store.invalidateSignal(status);
+  assert.equal(sf.requests.length, countBeforeStatus);
+
+  relM();
+  relN();
+  relP();
+  store.dispose();
+});
+
+test("visibility/SSE-aware scheduler cadence and immediate recovery transitions", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({ n: 1 }, "v1"));
+  const store = makeStore(clock, sf.fetcher); // visible + SSE down defaults
+  assert.equal(store.isVisible, true);
+  assert.equal(store.isSseConnected, false);
+  const handle = store.register<{ n: number }>({ url: "/api/poll", normalize: normalizeNumber });
+  const release = handle.retain();
+
+  assert.equal(sf.requests.length, 1); // immediate read
+  assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
+  await flush();
+  assert.equal(clock.pendingTimers, 1); // 2000 ms fast poll armed
+
+  clock.advance(1_999);
+  assert.equal(sf.requests.length, 1);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 2); // 2 s poll
+  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
+  assert.equal(sf.requests[1].headers["If-None-Match"], "v1");
+  await flush();
+  assert.equal(clock.pendingTimers, 1);
+
+  // SSE healthy: immediate fresh recovery read, then the 4× backstop.
+  store.setSseConnected(true);
+  assert.equal(store.isSseConnected, true);
+  assert.equal(sf.requests.length, 3);
+  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(7_999);
+  assert.equal(sf.requests.length, 3);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 4); // 8 s backstop poll
+  assert.equal(sf.requests[3].headers["Cache-Control"], "max-age=1");
+  await flush();
+
+  // Hidden + SSE healthy: polling pauses entirely.
+  store.setVisibility(false);
+  assert.equal(store.isVisible, false);
+  assert.equal(clock.pendingTimers, 0);
+  clock.advance(120_000);
+  assert.equal(sf.requests.length, 4);
+
+  // SSE drops while hidden: immediate fresh read, then the 60 s slow cadence.
+  store.setSseConnected(false);
+  assert.equal(sf.requests.length, 5);
+  assert.equal(sf.requests[4].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(59_999);
+  assert.equal(sf.requests.length, 5);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 6); // 60 s hidden poll
+  assert.equal(sf.requests[5].headers["Cache-Control"], "max-age=1");
+  await flush();
+
+  // Return to visible: immediate fresh revalidation, then the 2 s fast loop.
+  store.setVisibility(true);
+  assert.equal(store.isVisible, true);
+  assert.equal(sf.requests.length, 7);
+  assert.equal(sf.requests[6].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(1_999);
+  assert.equal(sf.requests.length, 7);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 8); // 2 s poll again
+  assert.equal(sf.requests[7].headers["Cache-Control"], "max-age=1");
+
+  // Same-value transitions are no-ops.
+  const timersBefore = clock.pendingTimers;
+  store.setVisibility(true);
+  store.setSseConnected(false);
+  assert.equal(clock.pendingTimers, timersBefore);
+  assert.equal(sf.requests.length, 8);
+
+  release();
+  store.dispose();
+});
+
+test("a failed first read records the error and the poll loop recovers", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? new FakeResponse(500, { error: "boom" }) : jsonOk({ n: 7 }, "e7"),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/flaky", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const failed = handle.snapshot();
+  assert.equal(failed.status, "error");
+  assert.ok(failed.error instanceof Error);
+  assert.equal(failed.error?.message, "HTTP 500: boom");
+  assert.equal(failed.data, null);
+  assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
+  assert.equal(clock.pendingTimers, 1, "the loop keeps scheduling after failure");
+
+  clock.advance(2_000);
+  await flush();
+  const recovered = handle.snapshot();
+  assert.equal(recovered.status, "ready");
+  assert.equal(recovered.error, null);
+  assert.deepEqual(recovered.data, { n: 7 });
+  assert.equal(recovered.etag, "e7");
+
+  release();
+  store.dispose();
+});
+
+test("optimistic overlays stack, reconcile atomically on commit and roll back deterministically", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? jsonOk({ n: 1 }, "e1") : jsonOk({ n: 100 }, "e2"),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const seed = store.register<{ n: number }>({ url: "/api/seed", normalize: normalizeNumber, initial: { n: 0 } });
+
+  // A seeded resource is ready before any fetch and can take an overlay.
+  assert.equal(seed.snapshot().status, "ready");
+  assert.deepEqual(seed.snapshot().data, { n: 0 });
+  assert.equal(sf.requests.length, 0);
+
+  const release = handle.retain();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  const serverRef = handle.snapshot().serverData;
+  const revisionAtReady = handle.snapshot().revision;
+
+  let emits = 0;
+  store.subscribe(() => {
+    emits += 1;
+  });
+
+  // Overlays compose in application order.
+  const id1 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n + 1 }));
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 1);
+
+  const id2 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n * 10 }));
+  assert.deepEqual(handle.snapshot().data, { n: 20 });
+  assert.equal(emits, 2);
+
+  // An identity mutator still records the overlay and republishes the
+  // overlay-set change (the `optimistic` flag); the chain is recomputed
+  // deterministically from server truth, so the composed value is unchanged.
+  const id3 = store.applyOptimistic("/api/counter", (d) => d);
+  assert.deepEqual(handle.snapshot().data, { n: 20 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 3);
+
+  // The cached snapshot object is stable until a bump.
+  const stableSnapshot: ResourceSnapshot<{ n: number }> = handle.snapshot();
+  assert.equal(handle.snapshot(), stableSnapshot);
+
+  // Duplicate ids and pre-server applies fail loudly.
+  assert.throws(() => store.applyOptimistic("/api/counter", (d) => d, { id: id1 }), /duplicate optimistic mutation/);
+  store.register({ url: "/api/late", normalize: normalizeNumber });
+  assert.throws(() => store.applyOptimistic("/api/late", (d) => d), /before the first read/);
+
+  // Seeded resource overlay works without a read.
+  store.applyOptimistic("/api/seed", (d) => ({ n: d.n + 1 }), { id: "seed-1" });
+  assert.deepEqual(seed.snapshot().data, { n: 1 });
+  assert.equal(emits, 4);
+  assert.equal(sf.requests.length, 1, "seeded URL still has no fetch");
+
+  // Commit id2: a quiet fresh revalidation replaces server truth, then the
+  // one mutation is removed and a single snapshot is published.
+  const commitRequestCount = sf.requests.length;
+  await store.commitMutation(id2);
+  assert.equal(sf.requests.length, commitRequestCount + 1);
+  const commitReq = sf.requests.at(-1)!;
+  assert.equal(commitReq.headers["Cache-Control"], "no-cache");
+  assert.equal(commitReq.headers["If-None-Match"], "e1");
+  // Remaining overlays id1 (+1) and id3 (identity) compose over server 100.
+  assert.deepEqual(handle.snapshot().serverData, { n: 100 });
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(handle.snapshot().data, { n: 101 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 5, "the quiet read does not emit; the reconcile bump emits once");
+  assert.ok(handle.snapshot().revision > revisionAtReady);
+
+  // Roll back id1: id3 (identity) still overlays, so data is server truth.
+  store.rollbackMutation(id1);
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 6);
+  assert.equal(handle.snapshot().data, handle.snapshot().serverData);
+
+  // Rolling back the last overlay clears the optimistic flag.
+  store.rollbackMutation(id3);
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, false);
+  assert.equal(emits, 7);
+
+  // Unknown rollback ids are idempotent no-ops.
+  store.rollbackMutation(id1);
+  store.rollbackMutation("never-existed");
+  assert.equal(emits, 7);
+
+  // rollbackAll targets one URL.
+  store.rollbackAll("/api/seed");
+  assert.equal(seed.snapshot().optimistic, false);
+  assert.deepEqual(seed.snapshot().data, { n: 0 });
+  assert.equal(emits, 8);
+  store.rollbackAll(); // nothing pending anywhere → no emit
+  assert.equal(emits, 8);
+
+  assert.notEqual(serverRef, handle.snapshot().serverData); // reconciled reference
+  release();
+  store.dispose();
+});
+
+test("a failed commit keeps the overlay and rejects; rollback restores server data", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? jsonOk({ n: 1 }, "e1") : new FakeResponse(500, { error: "reconcile failed" }),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const id = store.applyOptimistic("/api/counter", (d) => ({ n: d.n + 10 }));
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  await assert.rejects(store.commitMutation(id), /HTTP 500: reconcile failed/);
+  const afterFailure = handle.snapshot();
+  assert.deepEqual(afterFailure.data, { n: 11 }, "overlay survives a failed reconciliation");
+  assert.equal(afterFailure.optimistic, true);
+  assert.equal(afterFailure.status, "ready", "previously loaded resource stays ready");
+  assert.equal(afterFailure.error?.message, "HTTP 500: reconcile failed");
+
+  // The mutation is still pending and can be rolled back.
+  store.rollbackMutation(id);
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(handle.snapshot().optimistic, false);
+
+  // A later successful refresh clears the recorded error.
+  sf.handler = () => jsonOk({ n: 2 }, "e2");
+  const data = await handle.refresh({ fresh: true });
+  assert.deepEqual(data, { n: 2 });
+  assert.equal(handle.snapshot().error, null);
+  assert.equal(handle.snapshot().etag, "e2");
+
+  release();
+  store.dispose();
+});
+
+test("getSnapshot for an unregistered URL returns one stable idle snapshot", () => {
+  const store = new ResourceStore();
+  const a = store.getSnapshot("/api/ghost");
+  const b = store.getSnapshot("/api/ghost");
+  assert.equal(a, b);
+  assert.equal(a.status, "idle");
+  assert.equal(a.data, null);
+  assert.equal(a.optimistic, false);
+  assert.notEqual(store.getSnapshot("/api/other"), a);
+  store.dispose();
+});
+
+test("dispose clears timers and aborts an in-flight read; no work is scheduled afterwards", async () => {
+  const clock = new ManualClock();
+  let capturedSignal: AbortSignal | null = null;
+  let resolveRead: ((response: FakeResponse) => void) | null = null;
+  const pendingFetch: FetchLike = (url, init) => {
+    capturedSignal = init?.signal ?? null;
+    return new Promise<Response>((resolve) => {
+      resolveRead = resolve as unknown as (response: FakeResponse) => void;
+    });
+  };
+  const store = makeStore(clock, pendingFetch);
+  const handle = store.register({ url: "/api/inflight", normalize: (raw: unknown) => raw });
+  const release = handle.retain();
+  assert.ok(capturedSignal);
+  assert.equal(capturedSignal?.aborted, false);
+  assert.equal(clock.pendingTimers, 0); // read still in flight
+
+  store.dispose();
+  assert.equal(capturedSignal?.aborted, true);
+  assert.equal(clock.pendingTimers, 0);
+
+  // Resolving the abandoned read must not resurrect scheduling or throw.
+  resolveRead?.(jsonOk({ ok: true }, "z"));
+  await flush();
+  assert.equal(clock.pendingTimers, 0);
+
+  // Post-dispose invalidation is a no-op.
+  store.invalidateTopics("missions");
+  clock.advance(60_000);
+  assert.equal(clock.pendingTimers, 0);
+
+  release();
+});
+
+// ---------------------------------------------------------------------------
+// R2 race regressions (PR #471 P1-1 / P1-2)
+// ---------------------------------------------------------------------------
+
+test("a stale overlapping read resolving after a fresh one never overwrites snapshot or the Validated ETag", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/race", normalize: normalizeNumber });
+  const release = handle.retain();
+
+  // Read 0: the initial load, settled with ETag e1.
+  assert.equal(cf.requests.length, 1);
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(handle.snapshot().etag, "e1");
+  assert.equal(store.validated.etagOf("/api/race"), "e1");
+
+  // Read 1: an older poll/refresh that stays in flight (carries If-None-Match
+  // e1). It is the slow old response.
+  const oldRead = handle.refresh();
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["If-None-Match"], "e1");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Read 2: a newer SSE/fresh revalidation that starts after it and resolves
+  // first with e2. Starting it supersedes (aborts) the older read.
+  const newRead = handle.refresh({ fresh: true });
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, true, "the prior controller is aborted on supersession");
+
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+  await newRead;
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.equal(store.validated.etagOf("/api/race"), "e2", "the fresh ETag is kept");
+
+  const revisionAfterFresh = handle.snapshot().revision;
+  let lateEmits = 0;
+  store.subscribe(() => {
+    lateEmits += 1;
+  });
+
+  // The slow old read finally settles with the OLDER answer e1. Without the
+  // sequence token + isCurrent guard it would fold {n:1}/e1 over the fresh
+  // snapshot and overwrite Validated's kept ETag.
+  cf.resolve(1, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await oldRead;
+  await flush();
+
+  assert.deepEqual(handle.snapshot().data, { n: 2 }, "stale data must not fold");
+  assert.equal(handle.snapshot().etag, "e2", "stale ETag must not restore the snapshot");
+  assert.equal(store.validated.etagOf("/api/race"), "e2", "Validated kept ETag stays fresh (e2, not e1)");
+  assert.equal(handle.snapshot().revision, revisionAfterFresh, "the stale read emits no snapshot change");
+  assert.equal(lateEmits, 0);
+
+  release();
+  store.dispose();
+});
+
+test("a stale overlapping 304 after a fresh answer is rejected by the isCurrent epoch guard", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/race304", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+
+  const oldRead = handle.refresh(); // read 1, pending
+  const freshRead = handle.refresh({ fresh: true }); // read 2, supersedes read 1
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+  await freshRead;
+  assert.equal(store.validated.etagOf("/api/race304"), "e2");
+
+  // The superseded poll answers 304 against the now-fresh kept entry.
+  cf.resolve(1, new FakeResponse(304, null));
+  await flush();
+  await oldRead;
+  await flush();
+
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(store.validated.etagOf("/api/race304"), "e2");
+
+  release();
+  store.dispose();
+});
+
+test("dispose aborts every overlapping read controller and emits nothing after disposal", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register({ url: "/api/multi", normalize: (raw: unknown) => raw });
+  const release = handle.retain();
+  assert.equal(cf.requests.length, 1);
+
+  // Two more overlapping reads on the same entry; none settle yet.
+  const read1 = handle.refresh();
+  const read2 = handle.refresh({ fresh: true });
+  assert.equal(cf.requests.length, 3);
+  const signals = cf.calls.map((call) => call.signal);
+  assert.equal(signals.every((signal) => signal instanceof AbortSignal), true);
+
+  const revisionAtDispose = handle.snapshot().revision;
+  store.dispose();
+
+  // Every captured controller — including the superseded ones still pending —
+  // is aborted by dispose.
+  for (const signal of signals) assert.equal(signal.aborted, true);
+
+  // A listener attached after dispose must never be called by the settling
+  // reads or their promise chains.
+  let postDisposeEmits = 0;
+  store.subscribe(() => {
+    postDisposeEmits += 1;
+  });
+
+  cf.resolveAll(jsonOk({ ok: true }, "z"));
+  await flush();
+  await flush();
+  await Promise.allSettled([read1, read2]);
+  await flush();
+
+  assert.equal(postDisposeEmits, 0, "no snapshot emissions after dispose");
+  assert.equal(handle.snapshot().revision, revisionAtDispose, "no revision after dispose");
+  assert.equal(clock.pendingTimers, 0);
+
+  release();
+});
+
+test("a stale commit after rollback and same-id retry keeps the retry overlay active", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  // First optimistic update with external id "op-1".
+  const firstId = store.applyOptimistic(
+    "/api/counter",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-1" },
+  );
+  assert.equal(firstId, "op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  // Its commit starts a quiet fresh read that stays in flight.
+  const commit = store.commitMutation("op-1");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+
+  // The caller rolls the first update back mid-flight and retries with the
+  // SAME external id: a brand-new record/token.
+  store.rollbackMutation("op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 1 }, "rollback drops the first overlay");
+  const retryId = store.applyOptimistic(
+    "/api/counter",
+    (d) => ({ n: d.n + 100 }),
+    { id: "op-1" },
+  );
+  assert.equal(retryId, "op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 101 }, "retry overlay composes over server 1");
+  assert.equal(handle.snapshot().optimistic, true);
+
+  // The stale first commit's reconciliation read settles with fresh server
+  // truth e2 ({n:100}). The stale commit must reconcile server state but must
+  // NOT remove the retry's record (same external id, different token).
+  cf.resolve(1, jsonOk({ n: 100 }, "e2"));
+  await flush();
+  await commit;
+  await flush();
+
+  const settled = handle.snapshot();
+  assert.deepEqual(settled.serverData, { n: 100 }, "the commit's fresh server truth folds");
+  assert.equal(settled.etag, "e2");
+  assert.equal(settled.optimistic, true, "the retry overlay survives the stale commit");
+  assert.deepEqual(settled.data, { n: 200 }, "retry overlay (+100) recomposes over reconciled server 100");
+
+  // The id map now points at the retry record: rolling back the id removes
+  // exactly the retry overlay and returns to server truth.
+  store.rollbackMutation("op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, false);
+  await assert.rejects(store.commitMutation("op-1"), /unknown optimistic mutation/);
+
+  release();
+  store.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// R3 P1 regression (Mac24 Codex High CR R2): a cancelled reconciliation must
+// not discard an optimistic update. An SSE invalidation supersedes the read
+// started by commitMutation; the commit must follow the replacement read and
+// only remove its captured record on a current, successful reconciliation.
+// ---------------------------------------------------------------------------
+
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and same-id retry recovers", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/topics-r3-1",
+    normalize: normalizeNumber,
+    topics: ["topics-r3"],
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  // Record the effective `n` at every publication so the intermediate
+  // snapshots prove the overlay never reverts to the stale cached server.
+  const seen: number[] = [];
+  store.subscribe(() => {
+    seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
+  });
+
+  const id = store.applyOptimistic(
+    "/api/topics-r3-1",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-1" },
+  );
+  assert.equal(id, "op-r3-1");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  assert.deepEqual(seen, [11]);
+
+  // Call 1: the commit's quiet fresh (no-cache) reconciliation read.
+  const commit = store.commitMutation("op-r3-1");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Call 2: the SSE invalidation's fresh replacement read. Starting it
+  // supersedes and aborts the commit's read (call 1).
+  store.invalidateTopics("topics-r3");
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
+
+  // The aborted commit read settles as a supersession (a real fetch rejects
+  // with AbortError once its signal aborts; the controlled harness settles
+  // the deferred explicitly because it is not tied to the signal).
+  cf.reject(1, abortError());
+  await flush();
+
+  // The replacement read returns HTTP 503. The commit must reject with that
+  // error while leaving the optimistic record and snapshot intact.
+  cf.resolve(2, new FakeResponse(503, { error: "upstream unavailable" }));
+  await assert.rejects(commit, /HTTP 503: upstream unavailable/);
+  await flush();
+
+  const failed = handle.snapshot();
+  assert.equal(failed.status, "ready", "the previously loaded resource stays ready");
+  assert.equal(failed.error?.message, "HTTP 503: upstream unavailable");
+  assert.equal(failed.optimistic, true, "the optimistic overlay survives the replacement 503");
+  assert.deepEqual(failed.data, { n: 11 }, "snapshot must not revert to the stale cached server {n:1}");
+  assert.deepEqual(failed.serverData, { n: 1 });
+  // apply publish (11) + the 503 error publish recomposing the overlay (11).
+  assert.deepEqual(seen, [11, 11]);
+
+  // Upstream recovers. Retrying the SAME external id must find the still
+  // pending captured record — the old bug deleted it when the cancelled read
+  // returned the cached value, producing `unknown optimistic mutation`.
+  const retry = store.commitMutation("op-r3-1");
+  assert.equal(cf.requests.length, 4, "the retry starts a fresh reconciliation read");
+  cf.resolve(3, jsonOk({ n: 50 }, "e3"));
+  await retry;
+  await flush();
+
+  const recovered = handle.snapshot();
+  assert.deepEqual(recovered.serverData, { n: 50 });
+  assert.equal(recovered.etag, "e3");
+  assert.equal(recovered.error, null);
+  assert.equal(recovered.optimistic, false, "the overlay is removed by the successful retry");
+  assert.deepEqual(recovered.data, { n: 50 });
+  assert.deepEqual(seen, [11, 11, 50]);
+
+  release();
+  store.dispose();
+});
+
+test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server state and removes the overlay once", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/topics-r3-2",
+    normalize: normalizeNumber,
+    topics: ["topics-r3-2"],
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+
+  const seen: number[] = [];
+  store.subscribe(() => {
+    seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
+  });
+
+  const id = store.applyOptimistic(
+    "/api/topics-r3-2",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-2" },
+  );
+  assert.equal(id, "op-r3-2");
+
+  const commit = store.commitMutation("op-r3-2");
+  assert.equal(cf.requests.length, 2);
+
+  store.invalidateTopics("topics-r3-2");
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[1].signal.aborted, true);
+
+  cf.reject(1, abortError());
+  await flush();
+
+  // The replacement read succeeds with updated server state {n:200}.
+  cf.resolve(2, jsonOk({ n: 200 }, "e3"));
+  await commit;
+  await flush();
+
+  const settled = handle.snapshot();
+  assert.deepEqual(settled.serverData, { n: 200 }, "the replacement server truth folds");
+  assert.equal(settled.etag, "e3");
+  assert.equal(settled.optimistic, false, "the captured overlay is removed after reconciliation");
+  assert.deepEqual(settled.data, { n: 200 });
+  // apply publish → 11; the replacement fold publishes with the overlay
+  // STILL present over the new server → 210 (never the stale revert to 1);
+  // the commit's single reconcile bump removes the overlay → 200.
+  assert.deepEqual(seen, [11, 210, 200]);
+
+  // The id was consumed exactly once by the successful commit.
+  await assert.rejects(store.commitMutation("op-r3-2"), /unknown optimistic mutation/);
+
+  release();
+  store.dispose();
+});
+
+test("R3-3: dispose during an in-flight commit rejects AbortError, keeps the overlay and emits nothing after disposal", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/dispose-r3",
+    normalize: normalizeNumber,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  const id = store.applyOptimistic(
+    "/api/dispose-r3",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-dispose" },
+  );
+  assert.equal(id, "op-r3-dispose");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  const commit = store.commitMutation("op-r3-dispose");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Attach the rejection expectation before the read settles so the rejected
+  // commit promise is always handled (the rejection only propagates after
+  // the controlled read is settled below).
+  const commitRejects = assert.rejects(
+    commit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+
+  const revisionAtDispose = handle.snapshot().revision;
+  store.dispose();
+  assert.equal(cf.calls[1].signal.aborted, true, "dispose aborts the commit read controller");
+  assert.equal(clock.pendingTimers, 0, "dispose clears the poll timer");
+
+  // A listener attached after disposal must never be called by the settling
+  // cancelled commit or its promise chain.
+  let postDisposeEmits = 0;
+  store.subscribe(() => {
+    postDisposeEmits += 1;
+  });
+
+  cf.reject(1, abortError());
+  await commitRejects;
+  await flush();
+  await flush();
+
+  const snapshot = handle.snapshot();
+  assert.equal(snapshot.revision, revisionAtDispose, "no revision increment after disposal");
+  assert.equal(snapshot.optimistic, true, "the optimistic record is untouched");
+  assert.deepEqual(snapshot.data, { n: 11 });
+  assert.equal(postDisposeEmits, 0, "zero listener emissions after dispose");
+
+  // A commit started after disposal fails fast with AbortError and still
+  // changes neither the overlay nor the revision.
+  await assert.rejects(
+    store.commitMutation("op-r3-dispose"),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(postDisposeEmits, 0);
+  assert.equal(handle.snapshot().revision, revisionAtDispose);
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  release();
+});
+
+test("R3-4: a periodic max-age poll skips its tick while a fresh commit read is in flight", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/poll-guard-r3",
+    normalize: normalizeNumber,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.equal(clock.pendingTimers, 1, "the 2 s fast poll is armed after the initial read");
+
+  store.applyOptimistic("/api/poll-guard-r3", (d) => ({ n: d.n + 1 }), { id: "op-r3-poll" });
+  const commit = store.commitMutation("op-r3-poll");
+  assert.equal(cf.requests.length, 2, "the commit's fresh read is in flight");
+
+  // Advance through the 2 s poll deadline while the commit read is pending.
+  clock.advance(2_000);
+  assert.equal(
+    cf.requests.length,
+    2,
+    "the poll tick must skip instead of starting a max-age read that supersedes the commit",
+  );
+  assert.equal(clock.pendingTimers, 1, "the skipped tick reschedules the poll loop");
+
+  // The commit read settles successfully and reconciles.
+  cf.resolve(1, jsonOk({ n: 2 }, "e2"));
+  await commit;
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().optimistic, false);
+
+  // The rescheduled poll fires on its next deadline as a normal max-age read.
+  clock.advance(2_000);
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+
+  release();
+  store.dispose();
+});

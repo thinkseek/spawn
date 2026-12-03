@@ -10750,6 +10750,51 @@ language sql immutable as $$
                 then jsonb_array_length(p_beat -> 'unready_reasons') = 0
                 else false end $$;
 
+-- Effective holds for placement: the explicit `spec.holds` map wins for
+-- every key. For the platform keys `os`/`arch`, the default spawn-node
+-- worker publishes its platform only in `spec.labels` (e.g.
+-- ["linux","x86_64"], ["linux","aarch64"], ["darwin","aarch64"]; preserved
+-- by daemon.go WithHolds), never in `spec.holds`. Derive the normalized
+-- platform from those labels when holds omits the key: darwin/macos ->
+-- macos; amd64 -> x86_64; arm64 -> aarch64. A missing or conflicting label
+-- family fails closed by omitting the key, so a job requiring that platform
+-- cannot match (`NULL IS NOT DISTINCT FROM 'x'` is false). Mirrors
+-- `spawn_core::node_proto::spec::NodeSpec::effective_holds` and the Rust
+-- oracle `node_matches_packed_gate` in spawn-cli integrate::remote.
+create or replace function spawn_node_effective_holds(p_spec jsonb) returns jsonb
+language sql immutable as $$
+    with spec as (
+        select coalesce(p_spec -> 'holds', '{}'::jsonb) as holds,
+               case when jsonb_typeof(p_spec -> 'labels') = 'array'
+                    then p_spec -> 'labels' else '[]'::jsonb end as labels
+    ),
+    derived as (
+        select
+            (select case
+                        when bool_or(label in ('linux'))
+                             and bool_or(label in ('darwin', 'macos')) then null
+                        when bool_or(label in ('linux')) then 'linux'
+                        when bool_or(label in ('darwin', 'macos')) then 'macos'
+                        else null
+                    end
+               from spec, jsonb_array_elements_text(spec.labels) as label) as os,
+            (select case
+                        when bool_or(label in ('x86_64', 'amd64'))
+                             and bool_or(label in ('aarch64', 'arm64')) then null
+                        when bool_or(label in ('x86_64', 'amd64')) then 'x86_64'
+                        when bool_or(label in ('aarch64', 'arm64')) then 'aarch64'
+                        else null
+                    end
+               from spec, jsonb_array_elements_text(spec.labels) as label) as arch
+    )
+    select spec.holds
+           || case when not (spec.holds ? 'os') and derived.os is not null
+                   then jsonb_build_object('os', derived.os) else '{}'::jsonb end
+           || case when not (spec.holds ? 'arch') and derived.arch is not null
+                   then jsonb_build_object('arch', derived.arch) else '{}'::jsonb end
+      from spec cross join derived
+$$;
+
 -- Null when the node `p_name` (its `p_spec`, what its beat says is free
 -- `p_avail`, its warm bases and 1-minute load) may not run `p_job`.
 -- Otherwise the cost to grant (L0, or spilled to L1 when the RAM tier is
@@ -10764,12 +10809,19 @@ language sql immutable as $$
 -- job needs spawn-hc, agent runtime 2 and its engine's pool, and, when
 -- unattended, the jail and its namespace sandbox, or else, attended, is
 -- its operator's node's only.
+-- R3 P1 #3: the os/arch platform clauses apply to EVERY job kind, evaluated
+-- through spawn_node_effective_holds (labels-derived for default workers),
+-- and run here BEFORE the gw_beat `limit 32` candidate cut so an
+-- incompatible worker never sees the job, never starves later jobs and
+-- never receives a bogus need_sync for os/arch.
 create or replace function spawn_node_admits(p_name text, p_spec jsonb, p_job spawn_remote_jobs)
 returns boolean language sql immutable as $$
-    select p_job.kind <> 'agent' or coalesce(
+    select (p_job.kind <> 'agent' or coalesce(
                -- #400 engine identifier grammar: the capacity key suffix is
                -- built from this value, so it must be a bounded safe token
-               -- (replaces the old fixed engine allowlist).
+               -- (replaces the old fixed engine allowlist). PR #450 wraps the
+               -- whole agent clause in outer parentheses so the os/arch
+               -- effective_holds clauses below bind for EVERY job kind.
                (p_job.spec #>> '{inputs,engine}') ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
            and coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
            and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
@@ -10778,7 +10830,13 @@ returns boolean language sql immutable as $$
            and case when p_job.attended_on is null
                     then coalesce(p_spec #>> '{versions,agent-jail}', '') <> ''
                          and coalesce(p_spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
-                    else p_job.attended_on = p_name end, false)
+                    else p_job.attended_on = p_name end, false))
+       and (not (p_job.requires ? 'os')
+            or (spawn_node_effective_holds(p_spec) ->> 'os')
+               is not distinct from (p_job.requires ->> 'os'))
+       and (not (p_job.requires ? 'arch')
+            or (spawn_node_effective_holds(p_spec) ->> 'arch')
+               is not distinct from (p_job.requires ->> 'arch'))
 $$;
 
 create or replace function spawn_node_place(
@@ -10791,7 +10849,7 @@ declare
     v_total  bigint := greatest(coalesce((p_spec -> 'capacities_total' ->> v_pool)::bigint, 0), 1);
     v_cores  bigint := greatest(coalesce((p_spec #>> '{resources_total,cores}')::bigint, 1), 1);
 begin
-    if not coalesce(p_job.requires <@ coalesce(p_spec -> 'holds', '{}'::jsonb), false) then
+    if not coalesce(p_job.requires <@ spawn_node_effective_holds(p_spec), false) then
         return;
     end if;
     if not spawn_node_admits(p_name, p_spec, p_job) then
@@ -11007,9 +11065,16 @@ begin
              limit 32
         loop
             exit when v_granted >= c_max_grants;
-            if not (v_job.requires <@ coalesce(v_n.spec -> 'holds', '{}'::jsonb)) then
+            if not (v_job.requires <@ spawn_node_effective_holds(v_n.spec)) then
                 -- need_registry_sync and its kin: never leased until held.
-                if v_need_sync = '{}'::jsonb then v_need_sync := v_job.requires; end if;
+                -- Strip the static platform keys: os/arch are derived from
+                -- spec.labels by spawn_node_effective_holds (and matched in
+                -- spawn_node_admits before the limit), so the spawn-node
+                -- syncer only receives syncable holds (registry, web_lock,
+                -- toolchain, pg).
+                if v_need_sync = '{}'::jsonb then
+                    v_need_sync := v_job.requires - 'os' - 'arch';
+                end if;
                 continue;
             end if;
             select p.o_cost, p.o_rank into v_cost, v_rank
@@ -13303,6 +13368,7 @@ begin
         'spawn_remote_job_valid(text, bigint)',
         'spawn_node_beat_valid(jsonb)', 'spawn_node_fits(jsonb, jsonb)',
         'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
+        'spawn_node_effective_holds(jsonb)',
         'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
         'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',

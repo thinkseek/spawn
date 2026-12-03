@@ -913,6 +913,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "signal-hook",
  "spawn-cas",
@@ -967,6 +968,19 @@ dependencies = [
  "spawn-core",
  "spawn-jev",
  "thiserror",
+]
+
+[[package]]
+name = "spawn-gate"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "spawn-check",
+ "spawn-sandbox",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

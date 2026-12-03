@@ -88,10 +88,7 @@
 #      password reaches pg_dump through PGPASSWORD, never argv);
 #   5. HEAD is exported (`git archive`, so nothing untracked or ignored in
 #      the checkout is built) to $TMPDIR/spawn-deploy-export-<uid>, with the
-#      checkout's web/node_modules linked in; the controller for HEAD is
-#      built beside the current one ($live/controllers/spawn-<head>, its
-#      web/node_modules a reflink copy of the checkout's, which must be
-#      installed from HEAD's lockfile); a release build without the
+#      checkout's web/node_modules linked in; a release build without the
 #      compiler cache into the persistent SPAWN_DEPLOY_TARGET (default
 #      ~/.cache/spawn/deploy-target) and the UI build (only
 #      web/vite.config.ts, named with --config; postcss configured inline)
@@ -100,8 +97,15 @@
 #      directory): proc-macros and the UI's build tools run the candidate's
 #      code, not the owner's. The binaries and UI are staged in $live
 #      (spawn.staged, spawn-hc.staged, spawn-node-gateway.staged, web.staged),
-#      not installed; the export and anything still staged are removed on
-#      every exit;
+#      not installed. Only after the release build has produced
+#      $target/release/spawn-gate (checked to be a regular executable) is
+#      the controller for HEAD built beside the current one
+#      ($live/controllers/spawn-<head>, its web/node_modules a reflink copy
+#      of the checkout's, which must be installed from HEAD's lockfile),
+#      passing that gate binary as controller.sh's optional fifth argument
+#      so the revision switched to in step 6 carries bin/spawn-gate and
+#      gate.sh resolves it first; the export and anything still staged are
+#      removed on every exit;
 #   6. the integrator is stopped, its gates left running in their units
 #      (below, "Gates outlive the integrator"), or drained and stopped
 #      (below, "Draining") when its binary runs them as children, main is
@@ -1980,6 +1984,11 @@ publish_mirror() {
 export_dir=${TMPDIR:-/tmp}/spawn-deploy-export-$(id -u)
 stopped=0
 completing_at_start=0
+# Set only after controller.sh activate returns: the build->activate pin
+# marker (named with this deploy's PID) is removed by activate itself on
+# success; on_exit removes it when the deploy aborts in the build->activate
+# window so no stale live-looking pin outlives this process (Codex R4 P1 #1).
+controller_activated=0
 on_exit() {
   local status=$?
   # R6-3: the trap must run every cleanup/restart/release/record step even if
@@ -1991,6 +2000,13 @@ on_exit() {
   set +e
   rm -rf "$export_dir" || true
   [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir" || true
+  # main #473: remove the build->activate pin marker named with this deploy's
+  # PID when controller.sh activate did not return (abort in the
+  # build->activate window). On success activate clears the markers itself and
+  # sets controller_activated=1. Best-effort like every other trap step.
+  if [ "$controller_activated" != 1 ] && [ -n "${controller_dir-}" ]; then
+    rm -f -- "$(dirname "$controller_dir")/.pins/$(basename "$controller_dir").$$" 2>/dev/null || true
+  fi
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
     [ "$completing_at_start" = 1 ] || (complete_pending) || printf "deploy: the pending deploy is not complete: %s\n" "$pending" >&2
@@ -2773,10 +2789,11 @@ node_modules=$(readlink -f "$repo/web/node_modules") ||
   die "no web/node_modules in $repo: install the UI's dependencies"
 [ -d "$node_modules" ] || die "no web/node_modules in $repo: install the UI's dependencies"
 ln -s "$node_modules" "$export_dir/web/node_modules"
-# The controller for HEAD (deploy/controller.sh): built now, beside the
-# current one, and made current with the install below. It refuses a
+# The controller for HEAD (deploy/controller.sh) is built only after the
+# release build below has produced spawn-gate: its build takes the gate
+# binary as the optional fifth argument and installs bin/spawn-gate. It is
+# made current with the switch after install. The build refuses a
 # node_modules installed from another lockfile than HEAD's.
-bash "$repo/deploy/controller.sh" build spawn "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" >/dev/null
 sandbox_rw "$export_dir" "$target"
 sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"
@@ -2817,6 +2834,27 @@ sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
 cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
+# The workspace release build also produces spawn-gate (a default workspace
+# binary). Verify it before assembling the controller revision: the
+# controller's bin/spawn-gate is what gate.sh resolves first on this host
+# and what the remote controller tarball packs.
+gate_bin="$target/release/spawn-gate"
+[ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
+  die "the release build did not produce an executable spawn-gate at $gate_bin"
+# Publish the controller generation BEFORE stopping the integrator. build
+# only writes a fresh read-only generation directory (the primary
+# spawn-<head>, or a content-addressed spawn-<head>-<gate8> generation for
+# a same-commit rebuild) and prints its path; it never renames or mutates
+# the directory the live spawn symlink points at, so gates and the
+# integrator keep running on the old generation until the cutover activate
+# below flips the pointer with one atomic symlink rename (Codex R3 P1 #2).
+# SPAWN_CONTROLLER_PIN_PID stamps the build->activate pin markers with this
+# long-lived deploy PID: a concurrent gc keeps the published generation
+# until the activate below clears the markers (Codex R4 P1 #1).
+controller_dir=$(SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
+  "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin")
+[ -n "$controller_dir" ] && [ -f "$controller_dir/.controller" ] ||
+  die "controller build did not print a built controller directory"
 rm -rf "$live/web.staged"
 cp -r "$export_dir/web-dist" "$live/web.staged"
 
@@ -2832,9 +2870,14 @@ stop_integrator
 check_landing_cutover
 install_build
 # What the integrator (restarted below) and the maintenance timer read: the
-# gate, the scenarios, the backlog. Switched with the integrator stopped, so
-# no gate of this host runs across it.
-bash "$repo/deploy/controller.sh" switch spawn "$head"
+# gate, the scenarios, the backlog. The pointer flips to the generation the
+# pre-stop build published, with the atomic activate symlink swap, while the
+# integrator is stopped, so no gate of this host runs across it. activate
+# also runs the generation-aware cleanup (the previous target becomes
+# spawn.prev and is retained). The same deploy PID owns the pin markers the
+# build wrote; activate clears that generation's markers after the swap.
+SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
+controller_activated=1
 if [ "$old" != "$head" ]; then
   # Written before the push, removed once the missions took the new main:
   # a deploy that dies in between is completed by on_exit or the next deploy.
