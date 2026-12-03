@@ -1319,6 +1319,52 @@ mod tests {
         assert!(build_grant(&unnamed, node, 9).is_err());
     }
 
+    /// A context pack (Track 2B) is never stripped as a warm node's
+    /// baseline is: the grant keeps it beside the digest its inputs name,
+    /// and a lease whose pack and digest disagree makes no grant.
+    #[test]
+    fn an_agent_lease_keeps_its_context_pack_and_refuses_a_mismatched_one() {
+        let node = "0".repeat(64);
+        let pack = format!("sha256:{}", "c".repeat(64));
+        let url = |role: &str, digest: &str| {
+            json!({"role": role, "digest": digest, "size": 10,
+                   "url": format!("/node/v1/artifacts/{digest}")})
+        };
+        let baseline = format!("sha256:{}", "b".repeat(64));
+        let mut lease = agent_lease();
+        lease["needs_baseline"] = false.into();
+        lease["spec"]["inputs"]["context_digest"] = pack.clone().into();
+        lease["spec"]["artifact_urls"] = json!([
+            url("baseline_bundle", &baseline),
+            url("context_pack", &pack)
+        ]);
+        let bytes = build_grant(&lease, &node, 9).unwrap();
+        assert_eq!(roles(&bytes), [ArtifactRole::ContextPack]);
+        let grant: Grant = serde_json::from_slice(&bytes).unwrap();
+        let Some(GrantInputs::Agent(inputs)) = grant.inputs else {
+            panic!("an agent's inputs");
+        };
+        assert_eq!(inputs.context_digest.as_deref(), Some(pack.as_str()));
+        lease["needs_baseline"] = true.into();
+        assert_eq!(
+            roles(&build_grant(&lease, &node, 9).unwrap()),
+            [ArtifactRole::BaselineBundle, ArtifactRole::ContextPack]
+        );
+        let mut mismatched = lease.clone();
+        mismatched["spec"]["inputs"]["context_digest"] =
+            format!("sha256:{}", "d".repeat(64)).into();
+        assert!(build_grant(&mismatched, &node, 9).is_err());
+        let mut unnamed = lease.clone();
+        unnamed["spec"]["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("context_digest");
+        assert!(build_grant(&unnamed, &node, 9).is_err());
+        let mut packless = lease;
+        packless["spec"]["artifact_urls"] = json!([url("baseline_bundle", &baseline)]);
+        assert!(build_grant(&packless, &node, 9).is_err());
+    }
+
     #[test]
     fn a_lease_that_makes_no_valid_grant_is_refused() {
         let node = "0".repeat(64);

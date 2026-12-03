@@ -184,8 +184,11 @@ pub struct NodeReturn<'a> {
     pub lease_epoch: i64,
     /// The returned head on the agent's branch.
     pub artifact: spawn_core::event::ArtifactRef,
-    /// The agent's report.
+    /// The agent's report: prose, for a task without a contract.
     pub report: &'a str,
+    /// The handoff sealed from the returned commit, for a contracted task
+    /// (Phase 2A): the report is then its summary, never `report`.
+    pub handoff: Option<&'a spawn_core::coord::HandoffPacket>,
     /// The collector that reserved the publication.
     pub writer: &'a ReturnWriter,
 }
@@ -2236,9 +2239,10 @@ impl PostgresStore {
     ///
     /// The predicates are the work order's exact set, over existing tables
     /// only (no schema change): the task is `revise` in an open, active,
-    /// non-paused, non-halted mission; it has no `coord_contracts` row (a
-    /// contracted task is delivered to a host session, never re-dispatched
-    /// remotely); its latest delivery's job (`spawn_task_remote_job`) is an
+    /// non-paused, non-halted mission, contracted or not (Phase 2A: a
+    /// contracted task goes back to a node with its context pack, its
+    /// handoff sealed from the returned commit); its latest delivery's job
+    /// (`spawn_task_remote_job`) is an
     /// `agent` job that `completed` and was unattended (`attended_on is
     /// null`); no return publication lock is open for it (a collection is
     /// still publishing its last return); and no sibling task of the same
@@ -2259,7 +2263,6 @@ impl PostgresStore {
                     and m.state in ('open', 'active')
                     and m.pause_event is null
                     and m.halted is null
-                    and not exists (select 1 from coord_contracts c where c.task = k.id)
                     and j.kind = 'agent'
                     and j.state = 'completed'
                     and j.attended_on is null
@@ -2314,8 +2317,8 @@ impl PostgresStore {
     /// remote_job, contracted}` (`source` the
     /// mission's first, or null; `remote_job` the job its latest
     /// `task.delivered` names, or null; `contracted` whether it has a
-    /// contract, whose handoff a remote agent does not seal), or `None` when
-    /// there is no such task.
+    /// contract, whose handoff the collection seals from the returned
+    /// commit), or `None` when there is no such task.
     pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
         Ok(self
             .query_one(
@@ -2559,7 +2562,9 @@ impl PostgresStore {
     /// the writer still holds this publication's reservation and the return
     /// is current ([`Self::remote_return_reserve`]), the return is recorded as the
     /// agent's checkpoint ([`Self::node_return_record`]'s event), the report
-    /// (`spawn_task_reported_remote`) in a savepoint of its own, and the
+    /// (`spawn_task_reported_remote`: prose, or the sealed handoff of a
+    /// contracted task, whose summary is the report) in a savepoint of its
+    /// own, and the
     /// reservation released whatever its state (its head is recorded), all
     /// committed together, the job's ledger row held meanwhile so no
     /// judging moves its epoch: a report refused
@@ -2573,9 +2578,18 @@ impl PostgresStore {
             job_id,
             lease_epoch,
             report,
+            handoff,
             writer,
             ..
         } = returned;
+        // A handoff the store refuses (credential-shaped text) is the
+        // report's refusal, never the publication's: the checkpoint and the
+        // release are recorded whatever the report comes to.
+        let sealed = handoff.map(crate::coord::handoff_args).transpose();
+        let text = match handoff {
+            Some(packet) => packet.summary.as_str().to_string(),
+            None => crate::missions::masked(report),
+        };
         let fence = writer.fence.as_str();
         let head = returned.artifact.commit.as_str().to_string();
         let mut event = node_return_event(
@@ -2615,19 +2629,25 @@ impl PostgresStore {
             ],
         )
         .map_err(|error| backend(&error))?;
-        let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
-        let reported = savepoint.query_one(
-            "select spawn_task_reported_remote($1, $2, $3, $4)",
-            &[&task, &job_id, &crate::missions::masked(report), &head],
-        );
-        let reported = match reported {
-            Ok(row) => {
-                savepoint.commit().map_err(|error| backend(&error))?;
-                Ok(row.get(0))
-            }
-            Err(error) => {
-                savepoint.rollback().map_err(|error| backend(&error))?;
-                Err(backend(&error))
+        let reported = match sealed {
+            Err(refused) => Err(refused),
+            Ok(sealed) => {
+                let (packet, digest) = sealed.unzip();
+                let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
+                let reported = savepoint.query_one(
+                    "select spawn_task_reported_remote($1, $2, $3, $4, $5, $6)",
+                    &[&task, &job_id, &text, &head, &packet, &digest],
+                );
+                match reported {
+                    Ok(row) => {
+                        savepoint.commit().map_err(|error| backend(&error))?;
+                        Ok(row.get(0))
+                    }
+                    Err(error) => {
+                        savepoint.rollback().map_err(|error| backend(&error))?;
+                        Err(backend(&error))
+                    }
+                }
             }
         };
         tx.execute(

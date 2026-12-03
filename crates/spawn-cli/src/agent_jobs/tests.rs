@@ -6,6 +6,9 @@
 
 use std::cell::Cell;
 
+use spawn_core::coord::{
+    Canonical, FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
+};
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
 use spawn_postgres::testing::{TestSchema, test_connect_options};
@@ -18,6 +21,9 @@ const JOB: &str = "agent-111111111111-k3x9q2ma";
 const SPEC_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const BOOT: &str = "00000000000000018796a5b4c3d2e1f0";
 const CHEAP: &str = "claude-haiku-5-5";
+
+/// The golden contract (`spawn-context-v1`), rebound per case.
+const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 
 /// The deployment's settings a test reads: only the cheap profile is set.
 fn profiles(name: &str) -> Option<String> {
@@ -557,13 +563,22 @@ impl World {
     /// The session's work as the node returns it: a commit on the source's
     /// main (the base), and the bundle of `base..head`.
     fn work(&self) -> (String, String, Vec<u8>) {
+        self.work_with(&[("work.txt", "the agent's work\n")])
+    }
+
+    /// [`Self::work`] writing `files` (path and text) in its commit.
+    fn work_with(&self, files: &[(&str, &str)]) -> (String, String, Vec<u8>) {
         self.clones.set(self.clones.get() + 1);
         let clone = self.dir.0.join(format!("node-work-{}", self.clones.get()));
         let path = clone.to_string_lossy().to_string();
         git(&["clone", "-q", &self.source, &path]);
         let base = git(&["-C", &path, "rev-parse", "HEAD"]);
         git(&["-C", &path, "checkout", "-q", "-b", "work"]);
-        std::fs::write(clone.join("work.txt"), "the agent's work\n").expect("write");
+        for (name, text) in files {
+            let file = clone.join(name);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+            std::fs::write(file, text).expect("write");
+        }
         commit_in(&path, "work");
         let head = git(&["-C", &path, "rev-parse", "HEAD"]);
         let bundle = clone.join("work.bundle").to_string_lossy().to_string();
@@ -772,6 +787,35 @@ impl World {
     fn job(&self, job: &str) -> spawn_postgres::RemoteJob {
         let found = self.store.remote_job(job).expect("the ledger");
         found.expect("the job")
+    }
+
+    /// The task contracted on its source (Phase 2A), holding `leases`
+    /// and keeping only `LeasesRespected`, its bundle put in the host's
+    /// context store when `stored`: its held contract.
+    fn contract(&self, leases: &[FileLockLease], stored: bool) -> spawn_postgres::HeldContract {
+        let cas_dir = crate::config::D6RuntimeConfig::from_env()
+            .expect("the D6 settings")
+            .effective_cas_dir(&self.root());
+        let cas = crate::coord_cli::cas::ContextCas::new(
+            spawn_cas::Store::open(cas_dir).expect("the host's store"),
+        );
+        let bundle = b"spawn-context-v1\n{\"bundle\":\"remote\"}";
+        let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
+        contract.task = self.task;
+        contract.mission = self.facts().mission_id;
+        contract.source = Text::new(self.source.as_str()).expect("a source");
+        contract.leases = leases.iter().cloned().collect();
+        contract.invariants = [Invariant::LeasesRespected].into();
+        contract.context.bundle = if stored {
+            cas.put_bytes(bundle).expect("the bundle")
+        } else {
+            spawn_core::coord::Sha256::of(bundle)
+        };
+        self.store.task_contract(&contract).expect("contracted");
+        self.store
+            .task_contract_held(self.task)
+            .expect("read")
+            .expect("held")
     }
 
     fn queued_agents(&self) -> Vec<spawn_postgres::RemoteJob> {
@@ -1534,30 +1578,31 @@ fn assert_marker_guard_settled(world: &World, merge: &str, tip: &str) {
     );
 }
 
-/// A task with a contract is refused before anything is published or
-/// queued: its report is a handoff sealed under the contract, which a
-/// remote agent does not seal. The ledger refuses its delivery too.
+/// A lease of the directory `path`, held exclusively.
+fn dir_lease(path: &str) -> FileLockLease {
+    FileLockLease {
+        path: LeasePath::Dir(RepoPath::new(path).expect("a path")),
+        mode: LeaseMode::Exclusive,
+    }
+}
+
+/// A contracted task whose context store lacks a record its contract names
+/// is refused before anything is published or queued: no node is sent a
+/// contract it cannot read. The ledger refuses a contracted task's job that
+/// names no context pack too (22023).
 #[test]
-fn a_contracted_task_is_refused_with_nothing_published_or_queued() {
+fn a_contracted_task_missing_its_records_is_refused_with_nothing_published_or_queued() {
     let world = World::new("contracted", "Fix the parser.");
     let mission = world.facts().mission_id;
-    world
-        .admin()
-        .execute(
-            "insert into coord_contracts (task, revision, mission, source, digest, contract,
-                                          event, at_ms)
-             values ($1, 1, $2, $3, 'sha256:' || repeat('0', 64), '{}', 0, 0)",
-            &[&world.task, &mission, &world.source],
-        )
-        .expect("a contract");
+    world.contract(&[dir_lease("src")], false);
     assert!(world.facts().contracted);
-    let refused = world.dispatch().expect_err("contracted");
-    assert!(refused.contains("has a contract"), "{refused}");
+    let refused = world.dispatch().expect_err("a record missing");
+    assert!(refused.contains("does not hold"), "{refused}");
     let facts = world.facts();
     assert_eq!((facts.state.as_str(), facts.remote_job), ("assigned", None));
     assert!(world.queued_agents().is_empty());
     let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
-    assert_eq!(published, 0, "nothing is published for a contracted task");
+    assert_eq!(published, 0, "nothing is published for it");
     let artifacts = [baseline()];
     let spec = job_spec(&Job {
         id: JOB,
@@ -1575,7 +1620,203 @@ fn a_contracted_task_is_refused_with_nothing_published_or_queued() {
         .task_delivered_remote(world.task, &facts.fence(), &spec);
     let refused = refused.expect_err("the ledger refuses it").to_string();
     assert!(refused.contains("has a contract"), "{refused}");
+    assert!(refused.contains("context pack"), "{refused}");
     assert!(world.queued_agents().is_empty());
+}
+
+/// Phase 2A: a contracted task goes to a node with its context pack (the
+/// grant's `context_pack`, its digest the inputs' `context_digest`, the
+/// archive published beside the base and holding the contract and its
+/// records), its prompt saying where the context is, never what it holds;
+/// the `.spawn/handoff.json` its agent commits is sealed from the returned
+/// head and recorded as its report, its summary the report.
+#[test]
+fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff() {
+    let world = World::new("contracted_pack", "Fix the parser.");
+    let held = world.contract(&[dir_lease("src")], true);
+    let said = world.dispatch().expect("delivered with its context");
+    let digest = said["context_digest"]
+        .as_str()
+        .expect("its context digest")
+        .to_string();
+    let queued = world.queued_agents();
+    let [job] = queued.as_slice() else {
+        panic!("one job queued: {queued:?}");
+    };
+    assert_eq!(job.spec["inputs"]["context_digest"], digest.as_str());
+    let artifacts = job.spec["artifact_urls"].as_array().expect("its artifacts");
+    let roles: Vec<&str> = artifacts
+        .iter()
+        .map(|artifact| artifact["role"].as_str().expect("a role"))
+        .collect();
+    assert_eq!(roles, ["baseline_bundle", "context_pack"]);
+    assert_eq!(artifacts[1]["digest"], digest.as_str());
+    // The archive published is the pack its digest names.
+    let hex = digest.strip_prefix("sha256:").expect("a sha256");
+    let archive = std::fs::read(world.artifacts().join("sha256").join(&hex[..2]).join(hex))
+        .expect("the archive published");
+    assert_eq!(sha256_hex(&archive), hex);
+    assert_eq!(artifacts[1]["size"], archive.len());
+    let members = crate::deliver::unpack(&archive).expect("a plain ustar");
+    assert_eq!(
+        members["contract.json"],
+        held.contract.encode().expect("canonical")
+    );
+    for name in ["bundle.json", "manifest.json"] {
+        assert!(members.contains_key(name), "{name}: {:?}", members.keys());
+    }
+    // Its prompt says where the context is, and how the handoff comes back.
+    let prompt = job.spec["inputs"]["initial_prompt"]
+        .as_str()
+        .expect("a prompt");
+    assert!(prompt.starts_with("Fix the parser."), "{prompt}");
+    assert!(prompt.ends_with(HANDOFF_FOOTER), "{prompt}");
+    assert!(!prompt.contains(held.contract.goal.as_str()), "{prompt}");
+    // A node takes the grant made of it.
+    let spec = RemoteJobSpec {
+        job_id: job.job_id.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(world.facts().mission_id),
+        task_id: Some(world.task),
+        spec: job.spec.clone(),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            (TMPFS_MB.to_string(), UNATTENDED_TMPFS_MB),
+        ]),
+        base_commit: job.base_commit.clone(),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+    };
+    grant_of(&spec).validate().expect("a grant a node takes");
+    // The node's work: the fix, and the handoff its agent committed.
+    let (job_id, epoch, _) = world.lease();
+    let draft = json!({
+        "contract": held.digest.to_string(),
+        "outcome": {"type": "done"},
+        "summary": "Fixed the parser.",
+        "facts": [{"claim": "The fix is in.",
+                   "evidence": {"type": "blob", "path": "src/fix.rs"}}],
+        "artifacts": ["src/fix.rs"],
+        "open": [],
+    })
+    .to_string();
+    let (base, head, bundle) = world.work_with(&[
+        ("src/fix.rs", "pub fn fixed() {}\n"),
+        (".spawn/handoff.json", draft.as_str()),
+    ]);
+    let (meta, log) = meta(
+        &job_id,
+        epoch,
+        Some(agent_return(
+            &base,
+            &head,
+            &bundle,
+            "prose the contract never takes",
+        )),
+    );
+    world.finish(&meta, &log, &bundle);
+    let reported = Collected::Reported {
+        task: world.task,
+        head: head.clone(),
+    };
+    assert_eq!(world.collect(), [(job_id, reported)]);
+    let records = world.records("task.reported");
+    let record = records.last().expect("the report");
+    assert_eq!(record["report"], "Fixed the parser.");
+    assert_eq!(record["commit"], head.as_str());
+    let handoff = &record["handoff"];
+    assert_eq!(handoff["contract"], held.digest.to_string());
+    assert_eq!(handoff["commit"], head.as_str());
+    assert_eq!(handoff["touched"], json!(["src/fix.rs"]), "never .spawn/");
+    assert_eq!(
+        handoff["artifacts"][0]["blob"],
+        spawn_core::coord::Sha256::of(b"pub fn fixed() {}\n").to_string()
+    );
+    let facts = world.facts();
+    assert_eq!(facts.state, "reported");
+    assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+}
+
+/// A contracted task's return with no handoff in its commit is never taken
+/// as prose: a person is told why no handoff sealed, the run is judged
+/// valid, its work kept on the agent's branch, the task still delivered.
+#[test]
+fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
+    let world = World::new("contracted_unsealed", "Fix the parser.");
+    world.contract(&[dir_lease("src")], true);
+    let (job, epoch, head) = world.complete_delivery();
+    let collected = world.collect();
+    let [(id, Collected::Unclaimed(why))] = collected.as_slice() else {
+        panic!("unclaimed: {collected:?}");
+    };
+    assert_eq!(id, &job);
+    assert!(why.contains("its handoff was not sealed"), "{why}");
+    assert!(why.contains(".spawn/handoff.json"), "{why}");
+    let key = format!("remote_agent_unreported:{job}");
+    let alerts: Vec<Value> = world
+        .records("alert.fired")
+        .into_iter()
+        .filter(|record| record["key"] == key.as_str())
+        .collect();
+    assert_eq!(alerts.len(), 1, "a person is told once");
+    assert_eq!(world.facts().state, "delivered");
+    assert!(world.records("task.reported").is_empty(), "no prose taken");
+    assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
+    assert!(world.completed().is_empty(), "judged valid at {epoch}");
+}
+
+/// The prompt names the context by what its job carries, within the same
+/// bound: none, a resident's memory (prose still), or a contract (the
+/// handoff); and a job's `context_pack` is named as its `context_digest`.
+#[test]
+fn the_prompt_and_the_job_name_the_context_by_what_it_carries() {
+    assert_eq!(Footer::of(None), Footer::Report);
+    assert_eq!(prompt_with("Fix it.", Footer::Report), prompt("Fix it."));
+    let memory = prompt_with("Fix it.", Footer::Memory).expect("a prompt");
+    assert!(memory.contains(PROMPT_FOOTER) && memory.ends_with(MEMORY_NOTE));
+    let handoff = prompt_with("Fix it.", Footer::Handoff).expect("a prompt");
+    assert!(handoff.ends_with(HANDOFF_FOOTER) && !handoff.contains(PROMPT_FOOTER));
+    let room = MAX_PROMPT_BYTES - HANDOFF_FOOTER.len() - 2;
+    assert_eq!(
+        prompt_with(&"b".repeat(room), Footer::Handoff)
+            .expect("at the bound")
+            .len(),
+        MAX_PROMPT_BYTES
+    );
+    assert!(prompt_with(&"b".repeat(room + 1), Footer::Handoff).is_err());
+    let pack_digest = format!("sha256:{}", "c".repeat(64));
+    let pack = ArtifactUrl {
+        role: ArtifactRole::ContextPack,
+        url: format!("/node/v1/artifacts/{pack_digest}"),
+        digest: pack_digest.clone(),
+        size: 2048,
+    };
+    let artifacts = [baseline(), pack];
+    let remote = remote(None, None);
+    let job = |artifacts: &[ArtifactUrl]| {
+        job_spec(&Job {
+            id: JOB,
+            task: 7,
+            mission: 3,
+            repo: "spawn",
+            base: BASE,
+            prompt: "Fix it.",
+            remote: &remote,
+            artifacts,
+        })
+    };
+    let spec = job(&artifacts);
+    assert_eq!(spec.spec["inputs"]["context_digest"], pack_digest.as_str());
+    check_inputs(&spec).expect("inputs a node takes");
+    grant_of(&spec).validate().expect("a grant a node takes");
+    let bare = job(&artifacts[..1]);
+    assert!(bare.spec["inputs"].get("context_digest").is_none());
+    grant_of(&bare).validate().expect("as before");
 }
 
 /// One delivery wins, under the mission's lock: a local delivery's command

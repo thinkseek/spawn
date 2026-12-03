@@ -508,6 +508,7 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
             model: parsed.model,
             turn_timeout_s: Some(900),
             herdr_session: None,
+            context_digest: None,
         },
         env: OrderedMap::default(),
         requires: BTreeMap::new(),
@@ -1699,6 +1700,7 @@ mod tests {
                 model: Some("claude-opus-5-5".into()),
                 turn_timeout_s: None,
                 herdr_session: None,
+                context_digest: None,
             })),
             env: Some(OrderedMap(vec![
                 ("SPAWN_EXECUTION_ID".into(), JOB.into()),

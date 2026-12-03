@@ -334,6 +334,7 @@ mod tests {
             model: Some("claude-opus-5-5".into()),
             turn_timeout_s: Some(900),
             herdr_session: None,
+            context_digest: None,
         }
     }
 

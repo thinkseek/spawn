@@ -4,7 +4,8 @@
 //!
 //! The contract is the task. Its canonical bytes are written into the
 //! worker's workspace as `.spawn/context/contract.json`, with every record
-//! it names as `.spawn/context/<hex>.json` ([`super::context_files`]),
+//! it names as `.spawn/context/records/<hex>.json`
+//! ([`super::context_files`], [`super::context_pack`]),
 //! never committed. The stub's first line is its binding ([`binding`]: the
 //! task, the contract's revision and digest), the one place a start reads
 //! the contract it was rendered under from ([`claimed_binding`]). It names
@@ -19,7 +20,6 @@
 //! read for what it is, then to who the worker is (a resident's charter
 //! included), then to the goal, each cut to what is left.
 
-use spawn_core::coord::Sha256;
 use spawn_postgres::HeldContract;
 
 use super::lines::{CREDENTIALS_LINE, PROCESSES_LINE, one_line};
@@ -36,11 +36,15 @@ pub(crate) const CONTEXT_DIR: &str = ".spawn/context";
 /// Where a worker writes its handoff draft, relative to its workspace.
 pub(crate) const HANDOFF: &str = ".spawn/handoff.json";
 
-/// The file of the record `digest` in [`CONTEXT_DIR`].
-pub(crate) fn record_file(digest: &Sha256) -> String {
-    let text = digest.to_string();
-    let hex = text.strip_prefix("sha256:").unwrap_or(&text);
-    format!("{CONTEXT_DIR}/{hex}.json")
+/// The file of the record `digest` in [`CONTEXT_DIR`]: its pack's entry
+/// ([`super::context_pack::record_entry`], `records/<hex>.json`), as a
+/// test finds it.
+#[cfg(test)]
+pub(crate) fn record_file(digest: &spawn_core::coord::Sha256) -> String {
+    format!(
+        "{CONTEXT_DIR}/{}",
+        super::context_pack::record_entry(digest)
+    )
 }
 
 /// The bundle's delta since the one the session held.
@@ -107,7 +111,7 @@ pub(crate) fn stub(
     let intro = format!(
         "Read `{CONTRACT_FILE}` first (its sha256 is that digest): its goal, non-goals, leases \
 (the only paths you may change), invariants and acceptance are the task. Records it names are in \
-`{CONTEXT_DIR}/<hex>.json`. Context bundle: {delta} (through event {through}).",
+`{CONTEXT_DIR}/records/<hex>.json`. Context bundle: {delta} (through event {through}).",
         delta = delta(held),
         through = held.contract.context.through_event,
     );

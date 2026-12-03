@@ -407,11 +407,12 @@ fn a_task_delivered_to_a_remote_node_takes_no_new_contract() {
     hold(&store, m, local, &[lease("src/l/", Exclusive)]).expect("a task delivered here takes one");
 }
 
-/// A task sent back from a node's work (AR-5C) takes no contract (22023):
-/// its revision goes to a node too, which seals no handoff, and is never
-/// delivered here, so a contract would strand it.
+/// A task sent back from a node's work (AR-5C) takes a contract (Phase
+/// 2A): its revision goes to a node with its context pack, and its handoff
+/// is sealed from the returned commit, so the contract no longer strands
+/// it. Its leases are taken as any task's.
 #[test]
-fn a_task_sent_back_from_a_remote_node_takes_no_contract() {
+fn a_task_sent_back_from_a_remote_node_takes_a_contract() {
     let (store, schema) = store("coord_remote_revise_contract");
     let m = mission(&store, "remote revise");
     let remote = task(&store, m, "r");
@@ -440,11 +441,16 @@ fn a_task_sent_back_from_a_remote_node_takes_no_contract() {
         .expect("sent back");
     let mut client = admin(&schema);
     let revised = contract(remote, m, SOURCE, 1, &[lease("src/r/", Exclusive)]);
-    let (code, message) = refusal(&contract_on(&mut client, &revised).expect_err("refused"));
-    assert_eq!(code, "22023", "{message}");
-    assert!(
-        message.contains("sent back from a remote node"),
-        "{message}"
+    contract_on(&mut client, &revised).expect("a remote revision takes a contract");
+    assert_eq!(
+        leases_of(&schema, remote),
+        vec![row("dir", "src/r", "exclusive")],
+        "its lease is taken"
     );
-    assert!(leases_of(&schema, remote).is_empty(), "no lease taken");
+    assert!(
+        store
+            .task_contract_held(remote)
+            .expect("its contract")
+            .is_some()
+    );
 }
