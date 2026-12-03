@@ -5682,3 +5682,297 @@ fn judge_broken_mirror_git_errors_propagate() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn judge_broken_alternates_are_not_clean_absence() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-alternates-{}", fastrand_name());
+    let (base, _source, _root, mirror, _store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let oid = git(&["--git-dir", &mirror_s, "rev-parse", "HEAD"]).expect("main oid");
+    let info = mirror.join("objects/info");
+    std::fs::create_dir_all(&info).expect("create objects/info");
+    let missing = base.join("missing-alternate-objects");
+    std::fs::write(info.join("alternates"), format!("{}\n", missing.display()))
+        .expect("plant nonexistent alternate object directory");
+
+    let error = super::Judge::rev_object_is_commit(&mirror, &oid)
+        .expect_err("an alternates error must not be reported as absent");
+    assert!(error.contains("object directory"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn seed_nested_outer_only_ref(
+    store: &TestD6Store,
+    mirror: &std::path::Path,
+    mirror_s: &str,
+    pair: &NativeJudgePair,
+    tracking_ref: &str,
+) {
+    use crate::sources::test_git as git;
+
+    let worker_hex = pair.worker_git_oid.to_hex();
+    spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            store.store(),
+            Some(store.ledger().as_ref()),
+            mirror,
+            &[spawn_host::BorderRefTarget {
+                git_ref: tracking_ref.to_string(),
+                snapshot: pair.worker_snapshot.clone(),
+            }],
+        )
+        .expect("export native pair");
+    git(&[
+        "--git-dir",
+        mirror_s,
+        "tag",
+        "-a",
+        "nested-inner",
+        "-m",
+        "inner tag",
+        &worker_hex,
+    ])
+    .expect("create inner tag");
+    let inner_hex = git(&["--git-dir", mirror_s, "rev-parse", "refs/tags/nested-inner"])
+        .expect("inner tag oid");
+    git(&[
+        "--git-dir",
+        mirror_s,
+        "tag",
+        "-a",
+        "nested-outer",
+        "-m",
+        "outer tag",
+        &inner_hex,
+    ])
+    .expect("create outer tag");
+    for reference in ["refs/tags/nested-inner", tracking_ref, "refs/heads/main"] {
+        git(&["--git-dir", mirror_s, "update-ref", "-d", reference])
+            .expect("leave outer tag as the only live ref");
+    }
+}
+
+#[test]
+fn judge_nested_annotated_tag_roots_gc_and_repairs_missing_worker_commit() {
+    let tag = format!("d6-judge-nested-tag-{}", fastrand_name());
+    let (base, _source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_row = store
+        .main_snapshot()
+        .expect("read main row")
+        .expect("main snapshot exists");
+    let pair = seed_native_judge_pair(&store, &main_row, &mirror_s);
+    let ancestor_hex = pair.ancestor_git_oid.to_hex();
+    let worker_hex = pair.worker_git_oid.to_hex();
+    let tracking_ref = super::integrator_ref("agent_nested_tag_r7");
+    seed_nested_outer_only_ref(&store, &mirror, &mirror_s, &pair, &tracking_ref);
+
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+    match super::Judge::pinned_judge_branch_ref(&mirror, &worker_hex, None)
+        .expect("resolve nested public pin")
+    {
+        Some(super::JudgeBranchPin::PublicRef { ref_name, tip_oid }) => {
+            assert_eq!(ref_name, "refs/tags/nested-outer");
+            assert_eq!(tip_oid.to_hex(), worker_hex);
+        }
+        Some(super::JudgeBranchPin::TrackingRef { .. }) => {
+            panic!("tracking ref was deleted; expected outer public tag")
+        }
+        None => panic!("nested outer tag must reach the worker"),
+    }
+    assert!(
+        d6.try_resolve_authorized_snapshot(&ancestor_hex)
+            .expect("authorize ancestor through nested tag")
+            .is_some()
+    );
+    run_test_persistent_gc(d6);
+    for (label, id) in [("A", &pair.ancestor_snapshot), ("B", &pair.worker_snapshot)] {
+        assert!(
+            d6.store().cas().has(id),
+            "native {label} must survive GC through the nested tag"
+        );
+    }
+
+    let worker_row = authorized_judge_snapshot(d6, &worker_hex, "worker");
+    let leaves = d6
+        .store()
+        .flatten_tree(&worker_row.tree)
+        .expect("read worker tree before removing a blob");
+    let worker_blob = leaves
+        .get(b"native-worker.txt".as_slice())
+        .and_then(spawn_cas::TreeEntry::digest)
+        .expect("native worker blob");
+    let worker_object = d6.store().cas().object_path(&worker_blob);
+    std::fs::remove_file(worker_object).expect("remove worker blob");
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_row.git_oid.to_hex(),
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("nested tag must support exact worker reimport");
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(d6, &worker_hex).expect("resolve reimported worker"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert_d6_snapshot_complete(d6, &worker_hex);
+    assert_private_tracking_refs_absent(&store, &mirror_s);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn fetch_large_blob_worker(
+    base: &std::path::Path,
+    source: &str,
+    mirror: &std::path::Path,
+    bytes: &[u8],
+) -> (String, String) {
+    use crate::sources::test_git as git;
+
+    let agent = format!("agent_chunk_repair_{}", fastrand_name());
+    let clone = base.join(format!("large-worker-{}", fastrand_name()));
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(&["clone", "-q", source, &clone_s]).expect("clone source");
+    std::fs::write(clone.join("big.bin"), bytes).expect("write large blob");
+    commit_in(&clone_s, "large blob worker");
+    let worker = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("worker oid");
+    let source_ref = format!("refs/heads/spawn/{agent}");
+    git(&[
+        "-C",
+        &clone_s,
+        "push",
+        "-q",
+        source,
+        &format!("HEAD:{source_ref}"),
+    ])
+    .expect("push large worker");
+    let tracking = super::integrator_ref(&agent);
+    let fetched = crate::sources::fetch_pushed_into(mirror, source, &agent, &tracking)
+        .expect("fetch large worker");
+    assert_eq!(fetched.as_deref(), Some(worker.as_str()));
+    (worker, tracking)
+}
+
+fn corrupt_worker_chunk<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    row: &spawn_host::LedgerSnapshot,
+    oversized: bool,
+) -> (spawn_cas::Digest, spawn_cas::Digest) {
+    let leaves = d6.store().flatten_tree(&row.tree).expect("flatten worker");
+    let blob = leaves
+        .get(b"big.bin".as_slice())
+        .and_then(spawn_cas::TreeEntry::digest)
+        .expect("large worker blob");
+    let index = d6
+        .store()
+        .cas()
+        .read_chunk_index(&blob)
+        .expect("read blob chunk index");
+    let chunk = index
+        .chunks
+        .iter()
+        .find(|chunk| chunk.len > 1)
+        .expect("corruptible chunk");
+    let path = d6.store().cas().object_path(&chunk.id);
+    let mut damaged = std::fs::read(&path).expect("read original chunk");
+    assert_eq!(damaged.len(), chunk.len as usize);
+    if oversized {
+        damaged.push(0xa5);
+    } else {
+        damaged[0] ^= 0xff;
+    }
+    std::fs::remove_file(&path).expect("remove read-only chunk before corruption");
+    std::fs::write(&path, damaged).expect("plant damaged chunk");
+    (blob, chunk.id.clone())
+}
+
+#[test]
+fn judge_repairs_corrupt_chunked_blob_from_git() {
+    let mut bytes = vec![0_u8; 5 * 1024 * 1024 + 123];
+    let mut random = 0x5eed_c0de_f00d_beef_u64;
+    for byte in &mut bytes {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        *byte = random.to_le_bytes()[0];
+    }
+
+    for oversized in [false, true] {
+        let label = if oversized { "oversized" } else { "flipped" };
+        let tag = format!("d6-judge-chunk-{label}-{}", fastrand_name());
+        let (base, source, root, mirror, store) = world(&tag);
+        let mirror_s = mirror.to_string_lossy().into_owned();
+        let main_hex =
+            crate::sources::test_git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"])
+                .expect("main oid");
+        let (worker_hex, tracking_ref) = fetch_large_blob_worker(&base, &source, &mirror, &bytes);
+        let local = local_d6_for_project(&store, &root, &mirror_s);
+        let d6 = local.d6_workspace();
+
+        super::Judge::sync_judge_main_into_d6(
+            d6,
+            &mirror,
+            &main_hex,
+            Some(&worker_hex),
+            Some(&tracking_ref),
+        )
+        .expect("initial large-blob import");
+        let worker_oid = spawn_cas::GitOid::parse_hex(&worker_hex).expect("worker oid");
+        let row = d6
+            .ledger()
+            .get_snapshot_by_oid(&worker_oid)
+            .expect("read worker row")
+            .expect("worker row exists");
+        let (blob, corrupt_chunk) = corrupt_worker_chunk(d6, &row, oversized);
+        assert!(
+            d6.store().cas().verify_stored_chunk_index(&blob).is_err(),
+            "{label}: damaged chunk must fail verification"
+        );
+        let missing = d6
+            .store()
+            .missing_object(
+                &row.id,
+                &row.tree,
+                &mut spawn_host::VerifiedCasObjects::default(),
+            )
+            .expect("inspect and repair damaged chunk");
+        assert_eq!(missing.as_ref(), Some(&blob), "{label}: blob is repairable");
+        assert!(
+            !d6.store().cas().has(&corrupt_chunk),
+            "{label}: judge verification must unlink the corrupt chunk"
+        );
+
+        super::Judge::sync_judge_main_into_d6(
+            d6,
+            &mirror,
+            &main_hex,
+            Some(&worker_hex),
+            Some(&tracking_ref),
+        )
+        .unwrap_or_else(|error| panic!("{label}: judge chunk repair failed: {error}"));
+        assert_eq!(
+            d6.store()
+                .cas()
+                .read_blob(&blob)
+                .expect("intact repaired blob"),
+            bytes,
+            "{label}: repaired bytes must match the Git file"
+        );
+        super::Judge::sync_judge_main_into_d6(
+            d6,
+            &mirror,
+            &main_hex,
+            Some(&worker_hex),
+            Some(&tracking_ref),
+        )
+        .expect("retry after chunk repair");
+        assert_d6_snapshot_complete(d6, &worker_hex);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -1475,25 +1475,78 @@ impl GitBorderAdapter {
         Ok(imported_refs)
     }
 
+    fn peel_nested_bare_tag(
+        &self,
+        repo: &Path,
+        tag_oid: &str,
+    ) -> Result<Option<GitOid>, D6StoreError> {
+        let out = self
+            .git_bare(repo)
+            .args(["rev-parse", "--verify"])
+            .arg(format!("{tag_oid}^{{}}"))
+            .output()?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "rev-parse nested tag^{}".to_string(),
+                detail: format!(
+                    "status {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        let final_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let kind_out = self
+            .git_bare(repo)
+            .args(["cat-file", "-t", &final_oid])
+            .output()?;
+        if !kind_out.status.success() || !kind_out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "cat-file -t nested tag".to_string(),
+                detail: format!(
+                    "status {}: {}",
+                    kind_out.status,
+                    String::from_utf8_lossy(&kind_out.stderr).trim()
+                ),
+            });
+        }
+        match String::from_utf8_lossy(&kind_out.stdout).trim() {
+            "commit" => Ok(Some(GitOid::parse_hex(&final_oid)?)),
+            "tree" | "blob" => Ok(None),
+            other => Err(D6StoreError::InvalidInput(format!(
+                "nested tag {tag_oid} peeled to unsupported object type {other:?}"
+            ))),
+        }
+    }
+
     fn list_bare_commit_refs(&self, repo: &Path) -> Result<Vec<SourceRef>, D6StoreError> {
         let out = self
             .git_bare(repo)
             .args([
                 "for-each-ref",
-                "--format=%(refname)%09%(objecttype)%09%(*objectname)%09%(objectname)%00",
+                "--format=%(refname)%09%(objecttype)%09%(*objecttype)%09%(*objectname)%09%(objectname)%00",
                 "refs/heads",
                 "refs/tags",
             ])
             .output()?;
         ensure_git_ok("for-each-ref", &out)?;
+        if !out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "for-each-ref".to_string(),
+                detail: format!(
+                    "ref enumeration emitted warnings: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
         let mut items = Vec::new();
         for raw_rec in out.stdout.split(|&b| b == 0) {
             let rec = raw_rec.strip_prefix(b"\n").unwrap_or(raw_rec);
             if rec.is_empty() {
                 continue;
             }
-            let fields: Vec<&[u8]> = rec.splitn(4, |&b| b == b'\t').collect();
-            if fields.len() != 4 {
+            let fields: Vec<&[u8]> = rec.splitn(5, |&b| b == b'\t').collect();
+            if fields.len() != 5 {
                 return Err(D6StoreError::InvalidInput(
                     "malformed for-each-ref record".to_string(),
                 ));
@@ -1503,20 +1556,21 @@ impl GitBorderAdapter {
                 .trim()
                 .to_string();
             let obj_type = std::str::from_utf8(fields[1]).unwrap_or("").trim();
-            let peeled = std::str::from_utf8(fields[2]).unwrap_or("").trim();
-            let direct = std::str::from_utf8(fields[3]).unwrap_or("").trim();
+            let peeled_type = std::str::from_utf8(fields[2]).unwrap_or("").trim();
+            let peeled = std::str::from_utf8(fields[3]).unwrap_or("").trim();
+            let direct = std::str::from_utf8(fields[4]).unwrap_or("").trim();
 
             let commit_hex = if obj_type == "tag" {
-                let peeled_oid = GitOid::parse_hex(peeled)?;
-                let kind_out = self
-                    .git_bare(repo)
-                    .args(["cat-file", "-t", peeled])
-                    .output()?;
-                ensure_git_ok("cat-file -t", &kind_out)?;
-                if String::from_utf8_lossy(&kind_out.stdout).trim() != "commit" {
-                    continue;
+                match peeled_type {
+                    "commit" => GitOid::parse_hex(peeled)?,
+                    "tag" => {
+                        let Some(oid) = self.peel_nested_bare_tag(repo, peeled)? else {
+                            continue;
+                        };
+                        oid
+                    }
+                    _ => continue,
                 }
-                peeled_oid
             } else if obj_type == "commit" {
                 GitOid::parse_hex(direct)?
             } else {
