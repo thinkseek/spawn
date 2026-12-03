@@ -49,7 +49,10 @@ const FLOOR_STRICT: &str = r#"
         protected_paths = ["crates/", "specs/"];
         min_sandbox = "strict";
         require_static_audit = false;
-        forbid_empty_tests = true;
+        // Round 2: the empty-tests structural requirement is enforced by
+        // dedicated fixtures below; the shared build-only `doc()` stages
+        // exercise the rest of the contract.
+        forbid_empty_tests = false;
         max_timeout_s = 3600;
     }
 "#;
@@ -207,6 +210,7 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
         rust.ir.topo_order,
         vec![
             "rust-static-audit",
+            "rust-clippy",
             "rust-build",
             "rust-cargo-tests",
             "rust-latency-bench",
@@ -222,6 +226,7 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             .collect::<Vec<_>>(),
         vec![
             "rust-static-audit",
+            "rust-clippy",
             "rust-build",
             "rust-cargo-tests",
             "rust-queue-core",
@@ -243,40 +248,121 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             "rust_test_policy"
         ]
     );
-    // `env` is a BTreeMap too (uppercase keys sort before lowercase).
+    // Round 2 floor audit stage: a real `static_audit` builtin with an empty
+    // trigger list and no environment.
     let audit = rust
         .ir
         .stages
         .iter()
         .find(|s| s.id == "rust-static-audit")
         .expect("audit stage");
+    assert_eq!(audit.kind, StageKindIr::StaticAudit);
     assert_eq!(
-        audit.env.keys().map(String::as_str).collect::<Vec<_>>(),
+        audit.action,
+        ActionIr::Builtin {
+            name: "static_audit".to_string()
+        }
+    );
+    assert!(audit.when_changed.is_empty());
+    assert!(audit.env.is_empty());
+    assert!(audit.depends_on.is_empty());
+    assert!(matches!(
+        audit.policy.as_slice(),
+        [PolicyCombinatorIr::PassKOfN { k: 1, n: 1 }]
+    ));
+    // The clippy stage carries the toolchain environment (BTreeMap order).
+    let clippy_stage = rust
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "rust-clippy")
+        .expect("clippy stage");
+    assert_eq!(
+        clippy_stage
+            .env
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         vec!["CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"]
     );
-    // Named policy chains are flattened into the referencing stage.
+    assert_eq!(
+        clippy_stage.action,
+        ActionIr::Plugin {
+            plugin: "rust-clippy-runner".to_string(),
+            args: vec!["--workspace".to_string(), "--all-targets".to_string()]
+        }
+    );
+    assert_eq!(
+        clippy_stage.depends_on,
+        vec!["rust-static-audit".to_string()]
+    );
+    // Named policy chains are flattened into the referencing stage. Round 2
+    // keeps exactly one attempt-driver per chain: pass(3 of 3) plus the
+    // non-driving test-count metric guard (the old retry driver moved out).
     let tests = rust
         .ir
         .stages
         .iter()
         .find(|s| s.id == "rust-cargo-tests")
         .expect("tests stage");
-    assert_eq!(tests.policy.len(), 3);
+    assert_eq!(tests.policy.len(), 2);
     assert!(matches!(
         tests.policy[0],
         PolicyCombinatorIr::PassKOfN { k: 3, n: 3 }
     ));
     assert!(matches!(
-        tests.policy[1],
-        PolicyCombinatorIr::RetryOnFlake { max_retries: 1 }
-    ));
-    assert!(matches!(
-        &tests.policy[2],
+        &tests.policy[1],
         PolicyCombinatorIr::MetricGuard {
             metric,
             op: MetricOpIr::GeBaselineRatio,
             value
         } if metric == "rust_test_count" && (*value - 0.98).abs() < 1e-12
+    ));
+    // The red-green stage keeps its sole red_before_green driver.
+    let red_green = rust
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "rust-red-green")
+        .expect("red-green stage");
+    assert!(matches!(
+        red_green.policy.as_slice(),
+        [PolicyCombinatorIr::RedBeforeGreen]
+    ));
+    assert_eq!(
+        red_green.action,
+        ActionIr::Scenario {
+            path: "rsi/scenarios/check-tests.sh".to_string()
+        }
+    );
+    // The latency bench stage now runs a real cargo command (no unknown
+    // builtin) and keeps the p99 baseline-ratio guard.
+    let bench = rust
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "rust-latency-bench")
+        .expect("bench stage");
+    assert_eq!(
+        bench.action,
+        ActionIr::Command {
+            argv: vec![
+                "cargo".to_string(),
+                "bench".to_string(),
+                "--workspace".to_string(),
+                "--no-run".to_string(),
+                "--offline".to_string(),
+                "--locked".to_string(),
+            ]
+        }
+    );
+    assert!(matches!(
+        bench.policy[0],
+        PolicyCombinatorIr::MetricGuard {
+            metric: ref m,
+            op: MetricOpIr::LeBaselineRatio,
+            value
+        } if m == "p99_ms" && (value - 1.10).abs() < 1e-12
     ));
     // Real SHA-256 pins survive lowering.
     let clippy_plugin = rust
@@ -290,11 +376,42 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
         Some("c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3")
     );
     assert_eq!(clippy_plugin.kind, PluginKindIr::Executable);
+    // Round 2 P1-5: the queue GateSpec plugin pins the GENERATED POSIX entry
+    // point with its real on-disk sha256 (not the .gate source).
+    let queue_plugin = rust
+        .ir
+        .plugins
+        .iter()
+        .find(|p| p.name == "rust-queue-gate-spec")
+        .expect("queue gate-spec plugin");
+    assert_eq!(queue_plugin.kind, PluginKindIr::GateSpec);
+    assert_eq!(
+        queue_plugin.entrypoint,
+        "specs/generated/gates/040-queue-core.sh"
+    );
+    assert_eq!(
+        queue_plugin.sha256.as_deref(),
+        Some("9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d")
+    );
+    let queue_stage = rust
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "rust-queue-core")
+        .expect("queue stage");
+    assert_eq!(
+        queue_stage.action,
+        ActionIr::Plugin {
+            plugin: "rust-queue-gate-spec".to_string(),
+            args: vec!["--queue".to_string(), "core".to_string()]
+        }
+    );
 
     let web = load("web-frontend");
     assert_eq!(
         web.ir.topo_order,
         vec![
+            "web-static-audit",
             "web-typecheck",
             "web-build-bundle",
             "web-unit-tests",
@@ -302,6 +419,44 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             "web-bundle-size-judge"
         ]
     );
+    // Round 2: the web floor audit is a genuine unconditional builtin stage.
+    let web_audit = web
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "web-static-audit")
+        .expect("web static audit stage");
+    assert_eq!(web_audit.kind, StageKindIr::StaticAudit);
+    assert_eq!(
+        web_audit.action,
+        ActionIr::Builtin {
+            name: "static_audit".to_string()
+        }
+    );
+    assert!(web_audit.when_changed.is_empty());
+    let web_typecheck = web
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "web-typecheck")
+        .expect("web typecheck stage");
+    assert_eq!(
+        web_typecheck.depends_on,
+        vec!["web-static-audit".to_string()]
+    );
+    // The sole retry driver in the web golden is retry_on_flake(1); the old
+    // chain carried no other driver, and the audit/typecheck chains are
+    // single pass(1 of 1) drivers.
+    let web_tests = web
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "web-unit-tests")
+        .expect("web unit tests stage");
+    assert!(matches!(
+        web_tests.policy.as_slice(),
+        [PolicyCombinatorIr::RetryOnFlake { max_retries: 1 }]
+    ));
     let judge = web
         .ir
         .plugins
@@ -309,9 +464,14 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
         .find(|p| p.name == "web-bundle-judge")
         .expect("bundle judge plugin");
     assert_eq!(judge.kind, PluginKindIr::HttpJudge);
+    assert_eq!(
+        judge.entrypoint,
+        "https://judge.spawn.internal/v1/bundle-size"
+    );
     assert!(
         judge.sha256.is_none(),
-        "unpinned http judge serializes null"
+        "http_judge must not carry a sha256 pin (got {:?})",
+        judge.sha256
     );
     let bundle_stage = web
         .ir
@@ -334,6 +494,20 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             "quorum-judge"
         ]
     );
+    // Round 2 P1-4: the poly quorum judge is an internal HTTPS DNS endpoint
+    // (SSRF-safe host) with no sha256 pin.
+    let poly_judge_plugin = poly
+        .ir
+        .plugins
+        .iter()
+        .find(|p| p.name == "poly-quorum-judge")
+        .expect("poly quorum judge plugin");
+    assert_eq!(poly_judge_plugin.kind, PluginKindIr::HttpJudge);
+    assert_eq!(
+        poly_judge_plugin.entrypoint,
+        "https://judge.spawn.internal/v1/polyglot-quorum"
+    );
+    assert!(poly_judge_plugin.sha256.is_none());
     // Quorum stage list preserves authored order (not topo/lex order).
     let quorum_policy = &poly.ir.policies["poly_quorum_policy"];
     let quorum_stages = match &quorum_policy[0] {
@@ -398,9 +572,11 @@ fn golden_json_pins_contract_key_order_and_tag_first_enums() {
     );
 
     // First stage object: the exact StageIr field order from the contract.
+    // Round 2 the first rust stage is the floor `static_audit` builtin; the
+    // clippy scenario stage follows it.
     let stage_marker = "\"id\": \"rust-static-audit\"";
     let stage_start = text.find(stage_marker).expect("first stage id");
-    let next_stage_marker = "\"id\": \"rust-build\"";
+    let next_stage_marker = "\"id\": \"rust-clippy\"";
     let search_from = stage_start + stage_marker.len();
     let stage_end = text[search_from..]
         .find(next_stage_marker)
@@ -423,13 +599,33 @@ fn golden_json_pins_contract_key_order_and_tag_first_enums() {
         ],
     );
 
-    // Internally-tagged action: `kind` is the first key of the action object.
+    // Internally-tagged builtin action: `kind` is the first key of the
+    // action object and the audit lowers to `builtin("static_audit")`.
     let action_at = stage_slice.find("\"action\"").expect("action key");
     let action_block = &stage_slice[action_at..];
     let tag_at = action_block.find("\"kind\"").expect("action tag");
-    let plugin_at = action_block.find("\"plugin\"").expect("plugin field");
-    assert!(tag_at < plugin_at);
-    assert!(action_block.contains("\"kind\": \"plugin\""));
+    let name_at = action_block.find("\"name\"").expect("builtin name field");
+    assert!(tag_at < name_at);
+    assert!(action_block.contains("\"kind\": \"builtin\""));
+    assert!(action_block.contains("\"name\": \"static_audit\""));
+
+    // The clippy stage carries the internally-tagged plugin action; its tag
+    // must precede the `plugin` name field.
+    let clippy_marker = "\"id\": \"rust-clippy\"";
+    let clippy_start = text.find(clippy_marker).expect("clippy stage id");
+    let build_marker = "\"id\": \"rust-build\"";
+    let clippy_search = clippy_start + clippy_marker.len();
+    let clippy_end = text[clippy_search..]
+        .find(build_marker)
+        .map_or(text.len(), |offset| clippy_search + offset);
+    let clippy_slice = &text[clippy_start..clippy_end];
+    let clippy_action_at = clippy_slice.find("\"action\"").expect("clippy action");
+    let clippy_action = &clippy_slice[clippy_action_at..];
+    let clippy_tag = clippy_action.find("\"kind\"").expect("plugin action tag");
+    let plugin_field = clippy_action.find("\"plugin\"").expect("plugin field");
+    assert!(clippy_tag < plugin_field);
+    assert!(clippy_action.contains("\"kind\": \"plugin\""));
+    assert!(clippy_action.contains("\"plugin\": \"rust-clippy-runner\""));
 
     // Internally-tagged combinator in the named test policy chain.
     let policy_at = text
@@ -489,6 +685,7 @@ fn spec_referenced_entrypoints_exist_and_plugin_fixtures_are_executable() {
         "rsi/scenarios/check-web.sh",
         "rsi/scenarios/check-tests.sh",
         "specs/gates/040-queue-core.gate",
+        "specs/generated/gates/040-queue-core.sh",
         "specs/pipelines/plugins/py-hot-reload.sh",
         "specs/pipelines/plugins/go-hot-reload.sh",
         "specs/pipelines/plugins/rust-hot-reload.sh",
@@ -503,6 +700,7 @@ fn spec_referenced_entrypoints_exist_and_plugin_fixtures_are_executable() {
     {
         use std::os::unix::fs::PermissionsExt;
         for rel in [
+            "specs/generated/gates/040-queue-core.sh",
             "specs/pipelines/plugins/py-hot-reload.sh",
             "specs/pipelines/plugins/go-hot-reload.sh",
             "specs/pipelines/plugins/rust-hot-reload.sh",
@@ -627,60 +825,89 @@ pipeline "args" version 1 {
 
 #[test]
 fn every_combinator_and_metric_operator_lowers_in_chain_order() {
+    // Round 2 contract: a chain may carry at most ONE attempt-driver. The
+    // mixed chain below keeps `pass(2 of 3)` as its sole driver and covers
+    // all four metric operators plus a topology-valid quorum anchored by a
+    // stage that depends on every quorum member. `red_before_green` and
+    // `retry_on_flake` each get their own single-driver policy so their
+    // lowering/order coverage is preserved.
     let src = doc(
-        r#"policy all_kinds = pass(2 of 3) + red_before_green + retry_on_flake(2)
+        r#"policy chain_all = pass(2 of 3)
             + metric_guard "ratio_up" <= baseline * 1.5
             + metric_guard "ratio_down" >= baseline * 0.5
             + metric_guard "abs_upper" <= 10
             + metric_guard "abs_lower" >= 0.25
-            + quorum(2 of ["s1", "s2"]);"#,
-        &format!(
-            "{}\n{}",
-            builtin_stage("s1"),
-            builtin_stage("s2").replace("\"s1\"", "\"s2\"")
-        ),
+            + quorum(2 of ["q-member-a", "q-member-b"]);
+           policy red_only = red_before_green;
+           policy retry_only = retry_on_flake(2);"#,
+        r#"stage "q-member-a" {
+            kind = "build"; timeout_s = 10; action = builtin("ok");
+        }
+        stage "q-member-b" {
+            kind = "build"; timeout_s = 10; action = builtin("ok");
+        }
+        stage "q-anchor" {
+            kind = "judge"; timeout_s = 10;
+            depends_on = ["q-member-a", "q-member-b"];
+            action = builtin("ok");
+            policy = chain_all;
+        }"#,
     );
-    let bundle = compile_pipeline(&src).expect("full combinator chain compiles");
-    let chain = &bundle.ir.policies["all_kinds"];
-    // Source chain order: pass, red_before_green, retry, four metric guards,
-    // quorum -> eight combinators total.
-    assert_eq!(chain.len(), 8);
+    let bundle = compile_pipeline(&src).expect("single-driver mixed chain compiles");
+    let chain = &bundle.ir.policies["chain_all"];
+    // Source chain order: pass, four metric guards, quorum -> six nodes.
+    assert_eq!(chain.len(), 6);
 
     assert!(matches!(
         &chain[0],
         PolicyCombinatorIr::PassKOfN { k: 2, n: 3 }
     ));
-    assert!(matches!(chain[1], PolicyCombinatorIr::RedBeforeGreen));
     assert!(matches!(
-        chain[2],
-        PolicyCombinatorIr::RetryOnFlake { max_retries: 2 }
-    ));
-    assert!(matches!(
-        &chain[3],
+        &chain[1],
         PolicyCombinatorIr::MetricGuard { op: MetricOpIr::LeBaselineRatio, value, .. }
             if (*value - 1.5).abs() < 1e-12
     ));
     assert!(matches!(
-        &chain[4],
+        &chain[2],
         PolicyCombinatorIr::MetricGuard { op: MetricOpIr::GeBaselineRatio, value, .. }
             if (*value - 0.5).abs() < 1e-12
     ));
     assert!(matches!(
-        &chain[5],
+        &chain[3],
         PolicyCombinatorIr::MetricGuard { op: MetricOpIr::Le, value, .. }
             if (*value - 10.0).abs() < 1e-12
     ));
     assert!(matches!(
-        &chain[6],
+        &chain[4],
         PolicyCombinatorIr::MetricGuard { op: MetricOpIr::Ge, value, .. }
             if (*value - 0.25).abs() < 1e-12
     ));
     assert!(matches!(
-        &chain[7],
+        &chain[5],
         PolicyCombinatorIr::Quorum { required: 2, stages }
             if stages.iter().map(String::as_str).collect::<Vec<_>>()
-                == vec!["s1", "s2"]
+                == vec!["q-member-a", "q-member-b"]
     ));
+    assert!(matches!(
+        bundle.ir.policies["red_only"].as_slice(),
+        [PolicyCombinatorIr::RedBeforeGreen]
+    ));
+    assert!(matches!(
+        bundle.ir.policies["retry_only"].as_slice(),
+        [PolicyCombinatorIr::RetryOnFlake { max_retries: 2 }]
+    ));
+    // The anchor stage flattens the same chain into its policy.
+    let anchor = bundle
+        .ir
+        .stages
+        .iter()
+        .find(|s| s.id == "q-anchor")
+        .expect("quorum anchor");
+    assert_eq!(anchor.policy.len(), 6);
+    assert_eq!(
+        bundle.ir.topo_order,
+        vec!["q-member-a", "q-member-b", "q-anchor"]
+    );
 }
 
 #[test]
@@ -703,15 +930,15 @@ fn cycle_is_reported_with_exact_chain_and_all_stage_ids() {
     let src = doc(
         "",
         r#"stage "cyc-a" {
-        kind = "build"; timeout_s = 10; action = builtin("b");
+        kind = "build"; timeout_s = 10; action = builtin("ok");
         depends_on = ["cyc-c"];
     }
     stage "cyc-b" {
-        kind = "build"; timeout_s = 10; action = builtin("b");
+        kind = "build"; timeout_s = 10; action = builtin("ok");
         depends_on = ["cyc-a"];
     }
     stage "cyc-c" {
-        kind = "build"; timeout_s = 10; action = builtin("b");
+        kind = "build"; timeout_s = 10; action = builtin("ok");
         depends_on = ["cyc-b"];
     }"#,
     );
@@ -740,9 +967,9 @@ fn unknown_references_are_rejected() {
     assert_rejected(
         &doc(
             "",
-            &stage_with_action(r#"builtin("b")"#).replace(
-                "action = builtin(\"b\");",
-                "depends_on = [\"ghost\"];\n        action = builtin(\"b\");",
+            &stage_with_action(r#"builtin("ok")"#).replace(
+                "action = builtin(\"ok\");",
+                "depends_on = [\"ghost\"];\n        action = builtin(\"ok\");",
             ),
         ),
         "references unknown stage `ghost`",
@@ -751,7 +978,7 @@ fn unknown_references_are_rejected() {
     let unknown_policy = doc(
         "",
         r#"stage "s1" {
-        kind = "build"; timeout_s = 10; action = builtin("b");
+        kind = "build"; timeout_s = 10; action = builtin("ok");
         policy = ghost_policy;
     }"#,
     );
@@ -976,7 +1203,7 @@ fn trust_floor_sandbox_is_a_lower_bound() {
         "",
         r#"stage "s1" {
         kind = "build"; timeout_s = 10; sandbox = "strict";
-        action = builtin("b");
+        action = builtin("ok");
     }"#,
     );
     assert!(compile_pipeline(&stronger).is_ok());
@@ -993,14 +1220,16 @@ pipeline "t" version 1 {
         forbid_empty_tests = true;
         max_timeout_s = 3600;
     }
-    stage "build-only" { kind = "build"; timeout_s = 10; action = builtin("b"); }
+    stage "build-only" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
 }
 "#;
     assert_rejected(
         missing_audit,
-        "require_static_audit = true requires at least one stage with `kind = \"static_audit\"`",
+        "require_static_audit = true requires a stage with",
     );
 
+    // A conforming audit stage plus a downstream build and a verification
+    // scenario satisfies BOTH floor flags.
     let with_audit = r#"
 pipeline "t" version 1 {
     trust_floor {
@@ -1010,12 +1239,22 @@ pipeline "t" version 1 {
         forbid_empty_tests = true;
         max_timeout_s = 3600;
     }
-    stage "audit" { kind = "static_audit"; timeout_s = 10; action = builtin("a"); }
-    stage "build" { kind = "build"; timeout_s = 10; depends_on = ["audit"]; action = builtin("b"); }
+    stage "audit" {
+        kind = "static_audit"; timeout_s = 10;
+        action = builtin("static_audit");
+    }
+    stage "build" {
+        kind = "build"; timeout_s = 10; depends_on = ["audit"];
+        action = builtin("ok");
+    }
+    stage "tests" {
+        kind = "scenario"; timeout_s = 10; depends_on = ["build"];
+        action = builtin("ok");
+    }
 }
 "#;
-    let bundle = compile_pipeline(with_audit).expect("static audit stage satisfies floor");
-    assert_eq!(bundle.ir.topo_order, vec!["audit", "build"]);
+    let bundle = compile_pipeline(with_audit).expect("conforming audit + tests satisfy floor");
+    assert_eq!(bundle.ir.topo_order, vec!["audit", "build", "tests"]);
 }
 
 #[test]
@@ -1070,7 +1309,9 @@ fn ast_with_metric(value: f64, op: MetricOp) -> PipelineAst {
             protected_paths: vec![spanned("crates/".to_string())],
             min_sandbox: SandboxLevel::Strict,
             require_static_audit: false,
-            forbid_empty_tests: true,
+            // Build-only AST fixture: the empty-tests structural rule has its
+            // own dedicated source-level tests below.
+            forbid_empty_tests: false,
             max_timeout_s: 3600,
             max_timeout_span: zero,
         },
@@ -1101,7 +1342,7 @@ fn ast_with_metric(value: f64, op: MetricOp) -> PipelineAst {
             cache_inputs: Vec::new(),
             env: Vec::new(),
             action: ActionAst::Builtin {
-                name: spanned("b".to_string()),
+                name: spanned("ok".to_string()),
                 span: zero,
             },
             policy: Some(StagePolicyAst::Named(spanned("edge_policy".to_string()))),
@@ -1141,7 +1382,7 @@ pipeline "cli-mini" version 1 {
         protected_paths = ["crates/"];
         min_sandbox = "build";
         require_static_audit = false;
-        forbid_empty_tests = true;
+        forbid_empty_tests = false;
         max_timeout_s = 600;
     }
     stage "only" { kind = "build"; timeout_s = 30; action = builtin("ok"); }
@@ -1307,5 +1548,614 @@ fn cli_checks_every_committed_golden_with_zero_drift() {
             "CLI pipeline check for {stem} failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 regression matrix (Codex R1 P1/P2 closure + Track 4B IR v1 parity)
+// ---------------------------------------------------------------------------
+
+/// Build an `http_judge` plugin document with the given endpoint and an
+/// optional extra plugin body line (used for the sha256 rejection case).
+fn http_judge_pipeline(url: &str, extra_line: &str) -> String {
+    let plugin = format!(
+        "plugin \"judge\" {{\n        kind = \"http_judge\";\n        entrypoint = \"{url}\";\n        capabilities = [\"judge\"];\n        {extra_line}\n    }}"
+    );
+    doc(&plugin, &builtin_stage("s1"))
+}
+
+/// Join `count` metric-guard combinators with ` + ` (each a valid finite,
+/// positive absolute guard).
+fn metric_chain(count: usize) -> String {
+    let guard = r#"metric_guard "m" <= 1"#;
+    let mut out = String::new();
+    for i in 0..count {
+        if i > 0 {
+            out.push_str(" + ");
+        }
+        out.push_str(guard);
+    }
+    out
+}
+
+/// A pipeline document whose floor requires a conforming static audit but does
+/// not also require verification stages (so audit-shape defects are isolated).
+fn audit_floor_pipeline(stages: &str) -> String {
+    r#"pipeline "audit-shape" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = true;
+        forbid_empty_tests = false;
+        max_timeout_s = 3600;
+    }
+    __STAGES__
+}
+"#
+    .replace("__STAGES__", stages)
+}
+
+#[test]
+fn r2_at_most_one_attempt_driver_per_chain() {
+    // The exact old #476 rust_test_policy shape that the Track 4B R1
+    // acceptance rejected: pass(k of n) plus retry_on_flake in one chain.
+    assert_rejected(
+        &doc(
+            r"policy p = pass(3 of 3) + retry_on_flake(1);",
+            &builtin_stage("s1"),
+        ),
+        "may contain at most one",
+    );
+    // The exact old red-green shape: red_before_green plus pass.
+    assert_rejected(
+        &doc(
+            r"policy p = red_before_green + pass(1 of 1);",
+            &builtin_stage("s1"),
+        ),
+        "may contain at most one",
+    );
+    // Three drivers in one named chain.
+    assert_rejected(
+        &doc(
+            r"policy p = pass(1 of 1) + red_before_green + retry_on_flake(1);",
+            &builtin_stage("s1"),
+        ),
+        "may contain at most one",
+    );
+    // The same rule applies to inline stage chains.
+    let inline_two_drivers = doc(
+        "",
+        r#"stage "s1" {
+            kind = "scenario"; timeout_s = 10;
+            action = builtin("ok");
+            policy = pass(1 of 1) + retry_on_flake(1);
+        }"#,
+    );
+    assert_rejected(&inline_two_drivers, "may contain at most one");
+
+    // A single driver (here retry) in an inline chain is accepted.
+    let inline_one_driver = doc(
+        "",
+        r#"stage "s1" {
+            kind = "scenario"; timeout_s = 10;
+            action = builtin("ok");
+            policy = retry_on_flake(1);
+        }"#,
+    );
+    compile_pipeline(&inline_one_driver).expect("single inline driver compiles");
+}
+
+#[test]
+fn r2_pass_and_retry_bounds_match_track4b_kernel() {
+    assert_rejected(
+        &doc("policy p = pass(17 of 17);", &builtin_stage("s1")),
+        "MAX_PASS_N = 16",
+    );
+    assert_rejected(
+        &doc("policy p = pass(1 of 17);", &builtin_stage("s1")),
+        "MAX_PASS_N = 16",
+    );
+    assert_rejected(
+        &doc("policy p = retry_on_flake(0);", &builtin_stage("s1")),
+        "max_retries >= 1",
+    );
+    assert_rejected(
+        &doc("policy p = retry_on_flake(17);", &builtin_stage("s1")),
+        "MAX_RETRY_ATTEMPTS = 16",
+    );
+
+    for chain in [
+        "policy p = pass(16 of 16);",
+        "policy p = pass(1 of 16);",
+        "policy p = retry_on_flake(16);",
+    ] {
+        let src = doc(chain, &builtin_stage("s1"));
+        let result = compile_pipeline(&src);
+        assert!(
+            result.is_ok(),
+            "boundary chain `{chain}` must compile: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_identifier_rule_is_unified_across_all_named_entities() {
+    // Leading underscore is rejected for every named entity (the lexer still
+    // tokenizes it; the checker owns the aligned rule).
+    let pipeline_leading_underscore = format!(
+        "pipeline \"_bad\" version 1 {{\n{FLOOR_STRICT}\n{}\n}}\n",
+        builtin_stage("s1")
+    );
+    assert_rejected(
+        &pipeline_leading_underscore,
+        "must start with an ASCII letter or digit",
+    );
+
+    assert_rejected(
+        &doc(
+            "",
+            r#"stage "_s" { kind = "build"; timeout_s = 10; action = builtin("ok"); }"#,
+        ),
+        "must start with an ASCII letter or digit",
+    );
+    assert_rejected(
+        &doc(r"policy _p = pass(1 of 1);", &builtin_stage("s1")),
+        "must start with an ASCII letter or digit",
+    );
+    assert_rejected(
+        &doc(
+            r#"plugin "_p" { kind = "executable"; entrypoint = "a.sh"; capabilities = ["c"]; }"#,
+            &builtin_stage("s1"),
+        ),
+        "must start with an ASCII letter or digit",
+    );
+    assert_rejected(
+        &doc(
+            r#"policy p = metric_guard "_m" <= 1;"#,
+            &builtin_stage("s1"),
+        ),
+        "must start with an ASCII letter or digit",
+    );
+
+    // A dot is not in the aligned identifier alphabet.
+    assert_rejected(
+        &doc(
+            "",
+            r#"stage "a.b" { kind = "build"; timeout_s = 10; action = builtin("ok"); }"#,
+        ),
+        "may only contain ASCII letters, digits, `_`, and `-`",
+    );
+
+    // 65 bytes exceeds the 64-byte limit; exactly 64 is accepted.
+    let too_long = "a".repeat(65);
+    let long_src = doc(
+        "",
+        &format!(
+            "stage \"{too_long}\" {{ kind = \"build\"; timeout_s = 10; action = builtin(\"ok\"); }}"
+        ),
+    );
+    assert_rejected(&long_src, "64-byte identifier limit");
+
+    let exactly_long = "a".repeat(64);
+    let ok_src = doc(
+        "",
+        &format!(
+            "stage \"{exactly_long}\" {{ kind = \"build\"; timeout_s = 10; action = builtin(\"ok\"); }}"
+        ),
+    );
+    let bundle = compile_pipeline(&ok_src).expect("64-byte identifier is at the limit");
+    assert_eq!(bundle.ir.topo_order, vec![exactly_long.as_str()]);
+}
+
+#[test]
+fn r2_absolute_paths_and_negation_are_rejected_in_all_path_fields() {
+    let abs_protected = r#"
+pipeline "t" version 1 {
+    trust_floor {
+        protected_paths = ["/etc/passwd"];
+        min_sandbox = "strict";
+        require_static_audit = false;
+        forbid_empty_tests = false;
+        max_timeout_s = 3600;
+    }
+    stage "s1" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+}
+"#;
+    assert_rejected(abs_protected, "absolute paths (leading `/`)");
+
+    let negated_protected = r#"
+pipeline "t" version 1 {
+    trust_floor {
+        protected_paths = ["!crates/"];
+        min_sandbox = "strict";
+        require_static_audit = false;
+        forbid_empty_tests = false;
+        max_timeout_s = 3600;
+    }
+    stage "s1" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+}
+"#;
+    assert_rejected(negated_protected, "must not start with `!`");
+
+    let abs_when_changed = doc(
+        "",
+        r#"stage "s1" {
+            kind = "build"; timeout_s = 10;
+            when_changed = ["/etc/passwd"];
+            action = builtin("ok");
+        }"#,
+    );
+    assert_rejected(&abs_when_changed, "absolute paths (leading `/`)");
+
+    let abs_cache = doc(
+        "",
+        r#"stage "s1" {
+            kind = "build"; timeout_s = 10;
+            cache_inputs = ["/etc/passwd"];
+            action = builtin("ok");
+        }"#,
+    );
+    assert_rejected(&abs_cache, "absolute paths (leading `/`)");
+
+    let abs_plugin_exec = doc(
+        r#"plugin "p" { kind = "executable"; entrypoint = "/bin/x"; capabilities = ["c"]; }"#,
+        &builtin_stage("s1"),
+    );
+    assert_rejected(&abs_plugin_exec, "absolute paths (leading `/`)");
+
+    let abs_plugin_gate_spec = doc(
+        r#"plugin "p" { kind = "gate_spec"; entrypoint = "/specs/gates/x.gate"; capabilities = ["c"]; }"#,
+        &builtin_stage("s1"),
+    );
+    assert_rejected(&abs_plugin_gate_spec, "absolute paths (leading `/`)");
+
+    let abs_scenario = doc("", &stage_with_action(r#"scenario("/etc/passwd")"#));
+    assert_rejected(&abs_scenario, "absolute paths (leading `/`)");
+}
+
+#[test]
+fn r2_http_judge_rejects_sha256_pin() {
+    let src = http_judge_pipeline(
+        "https://judge.spawn.internal/v1/bundle-size",
+        r#"sha256 = "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d";"#,
+    );
+    assert_rejected(&src, "must not declare `sha256`");
+}
+
+#[test]
+fn r2_http_judge_ssrf_blocklist_is_fail_closed() {
+    // Every target below is a loopback / special-range / obfuscated literal
+    // that the compile-time SSRF contract must reject before any IR is emitted.
+    let blocked = [
+        "http://127.0.0.1:18091/x",
+        "http://localhost:8080/x",
+        "http://foo.localhost/x",
+        "http://2130706433/x",         // decimal integer == 127.0.0.1
+        "http://0177.0.0.1/x",         // leading-zero octal first component
+        "http://0x7f000001/x",         // hex integer == 127.0.0.1
+        "http://[::1]/x",              // IPv6 loopback
+        "http://[::]/x",               // IPv6 unspecified
+        "http://[fe80::1]/x",          // link-local
+        "http://[fc00::1]/x",          // unique-local
+        "http://[ff00::1]/x",          // multicast
+        "http://[::ffff:127.0.0.1]/x", // IPv4-mapped loopback
+        "http://[::ffff:7f00:1]/x",    // mapped loopback in hex groups
+        "http://169.254.1.1/x",        // link-local IPv4
+        "http://0.0.0.0/x",            // this-network / unspecified
+        "http://224.0.0.1/x",          // multicast
+        "http://255.255.255.255/x",    // limited broadcast
+    ];
+    for url in blocked {
+        let src = http_judge_pipeline(url, "");
+        assert_rejected(&src, "blocked by the SSRF contract");
+    }
+}
+
+#[test]
+fn r2_http_judge_url_syntax_rejects_bad_scheme_userinfo_port_and_space() {
+    let bad_scheme = http_judge_pipeline("ftp://judge.internal/x", "");
+    assert_rejected(&bad_scheme, "uses scheme `ftp`");
+
+    let userinfo = http_judge_pipeline("http://user:pass@judge.internal/x", "");
+    assert_rejected(&userinfo, "must not contain userinfo");
+
+    for bad_port in ["99999", "0", "abc"] {
+        let url = format!("http://judge.internal:{bad_port}/x");
+        let src = http_judge_pipeline(&url, "");
+        assert_rejected(&src, "invalid port");
+    }
+
+    let whitespace = http_judge_pipeline("http://bad host/x", "");
+    assert_rejected(&whitespace, "without whitespace or control characters");
+}
+
+#[test]
+fn r2_http_judge_allows_public_dns_and_rfc1918_lan_hosts() {
+    for url in [
+        "https://judge.spawn.internal/v1/bundle-size",
+        "https://judge.spawn.internal/v1/polyglot-quorum",
+        "https://example.com/path",
+        "http://10.0.0.5:8080/judge",
+        "http://192.168.1.10/judge",
+        "http://172.16.0.1/judge",
+    ] {
+        let src = http_judge_pipeline(url, "");
+        let result = compile_pipeline(&src);
+        assert!(
+            result.is_ok(),
+            "SSRF allowlist must accept `{url}`: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_builtin_action_allowlist_is_exact() {
+    assert_rejected(
+        &doc("", &stage_with_action(r#"builtin("rust-workspace-bench")"#)),
+        "unknown builtin action",
+    );
+    assert_rejected(
+        &doc("", &stage_with_action(r#"builtin("b")"#)),
+        "unknown builtin action",
+    );
+    // Iterate the checker's own allowlist so the test cannot drift from the
+    // compiler contract.
+    for name in spawn_dsl::pipeline::check::ALLOWED_BUILTINS {
+        let action = format!(r#"builtin("{name}")"#);
+        let src = doc("", &stage_with_action(action.as_str()));
+        let result = compile_pipeline(&src);
+        assert!(
+            result.is_ok(),
+            "allowlisted builtin `{name}` must compile: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn r2_quorum_topology_requires_distinct_non_self_prerequisites() {
+    // A quorum member equal to the anchoring stage lists itself.
+    let self_quorum = doc(
+        r#"policy qself = quorum(1 of ["q-anchor"]);"#,
+        r#"stage "q-anchor" {
+            kind = "judge"; timeout_s = 10; action = builtin("ok");
+            policy = qself;
+        }"#,
+    );
+    assert_rejected(&self_quorum, "lists itself");
+
+    // Members that are not prerequisites of the anchor are rejected.
+    let non_prereq = doc(
+        r#"policy q = quorum(2 of ["m1", "m2"]);"#,
+        r#"stage "m1" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+        stage "m2" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+        stage "q-anchor" {
+            kind = "judge"; timeout_s = 10; action = builtin("ok");
+            policy = q;
+        }"#,
+    );
+    assert_rejected(
+        &non_prereq,
+        "must be a direct or transitive `depends_on` prerequisite",
+    );
+
+    // A transitive prerequisite (anchor -> mid -> member) satisfies topology.
+    let transitive = doc(
+        r#"policy q = quorum(1 of ["m"]);"#,
+        r#"stage "m" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+        stage "mid" {
+            kind = "build"; timeout_s = 10; depends_on = ["m"]; action = builtin("ok");
+        }
+        stage "q-anchor" {
+            kind = "judge"; timeout_s = 10; depends_on = ["mid"];
+            action = builtin("ok"); policy = q;
+        }"#,
+    );
+    let bundle = compile_pipeline(&transitive).expect("transitive quorum prerequisite is valid");
+    assert_eq!(bundle.ir.topo_order, vec!["m", "mid", "q-anchor"]);
+}
+
+#[test]
+fn r2_static_audit_stage_must_be_builtin_unconditional_and_unconditional_prereqs() {
+    let wrong_action = audit_floor_pipeline(
+        r#"stage "audit" {
+            kind = "static_audit"; timeout_s = 10;
+            action = command("true");
+        }"#,
+    );
+    assert_rejected(
+        &wrong_action,
+        "must use `action = builtin(\"static_audit\")`",
+    );
+
+    let conditional_audit = audit_floor_pipeline(
+        r#"stage "audit" {
+            kind = "static_audit"; timeout_s = 10;
+            when_changed = ["crates/**"];
+            action = builtin("static_audit");
+        }"#,
+    );
+    assert_rejected(&conditional_audit, "must have an empty `when_changed` list");
+
+    let conditional_prereq = audit_floor_pipeline(
+        r#"stage "pre" {
+            kind = "build"; timeout_s = 10;
+            when_changed = ["crates/**"];
+            action = builtin("ok");
+        }
+        stage "audit" {
+            kind = "static_audit"; timeout_s = 10;
+            depends_on = ["pre"];
+            action = builtin("static_audit");
+        }"#,
+    );
+    assert_rejected(
+        &conditional_prereq,
+        "every prerequisite of the audit must also be unconditional",
+    );
+
+    // The fully conforming shape compiles.
+    let conforming = audit_floor_pipeline(
+        r#"stage "audit" {
+            kind = "static_audit"; timeout_s = 10;
+            action = builtin("static_audit");
+        }"#,
+    );
+    let bundle = compile_pipeline(&conforming).expect("conforming static audit compiles");
+    assert_eq!(bundle.ir.topo_order, vec!["audit"]);
+}
+
+#[test]
+fn r2_forbid_empty_tests_requires_a_verification_stage() {
+    let build_only = r#"
+pipeline "t" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = true;
+        max_timeout_s = 3600;
+    }
+    stage "build-only" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+}
+"#;
+    assert_rejected(build_only, "requires at least one verification stage");
+
+    let with_scenario = r#"
+pipeline "t" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = true;
+        max_timeout_s = 3600;
+    }
+    stage "build" { kind = "build"; timeout_s = 10; action = builtin("ok"); }
+    stage "tests" { kind = "scenario"; timeout_s = 10; depends_on = ["build"]; action = builtin("ok"); }
+}
+"#;
+    compile_pipeline(with_scenario).expect("a scenario stage satisfies forbid_empty_tests");
+}
+
+#[test]
+fn r2_lexer_and_checker_caps_are_enforced() {
+    // Source byte cap: a >1 MiB comment-only source fails in the lexer.
+    let too_many_bytes = format!("// {}\n", "a".repeat(1_048_577));
+    assert_rejected(&too_many_bytes, "MAX_SOURCE_BYTES");
+
+    // Token cap: ~70k identifier tokens in a 140 KiB source trip the token
+    // counter before the parser can make sense of the stream.
+    let too_many_tokens = "a ".repeat(70_000);
+    assert_rejected(&too_many_tokens, "MAX_TOKENS");
+
+    // Per-chain combinator cap: 33 metric guards in one policy chain.
+    let chain_too_long = doc(
+        &format!("policy r2long = {};", metric_chain(33)),
+        &builtin_stage("s1"),
+    );
+    assert_rejected(&chain_too_long, "MAX_STAGE_COMBINATORS = 32");
+
+    // Expanded total cap: nine policies of 32 guards each = 288 nodes.
+    let total_too_large = {
+        let decls = (0..9)
+            .map(|p| format!("policy r2cap{p} = {};", metric_chain(32)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        doc(&decls, &builtin_stage("s1"))
+    };
+    assert_rejected(&total_too_large, "MAX_TOTAL_EXPANDED_COMBINATORS = 256");
+
+    // Boundary: exactly 32 combinators in one chain is accepted.
+    let chain_at_limit = doc(
+        &format!("policy r2edge = {};", metric_chain(32)),
+        &builtin_stage("s1"),
+    );
+    compile_pipeline(&chain_at_limit).expect("32 combinators is exactly at the per-chain cap");
+}
+
+#[test]
+fn r2_cli_missing_spec_exits_1_and_directory_spec_exits_2() {
+    let sandbox = CliSandbox::new();
+    let out = sandbox.path("out");
+    let out_s = out.display().to_string();
+
+    let missing = sandbox.path("does-not-exist.pipeline");
+    let missing_s = missing.display().to_string();
+    let missing_run = run_cli(&[
+        "pipeline",
+        "compile",
+        missing_s.as_str(),
+        "--out-dir",
+        out_s.as_str(),
+    ]);
+    assert_eq!(missing_run.status.code(), Some(1));
+    let missing_err = String::from_utf8_lossy(&missing_run.stderr);
+    assert!(
+        missing_err.contains("drift: missing"),
+        "missing spec must be a drift-class exit 1: {missing_err}"
+    );
+
+    // Passing a directory as the spec is a hard IO fault -> exit 2.
+    let dir_spec = sandbox.path(".");
+    let dir_s = dir_spec.display().to_string();
+    let dir_run = run_cli(&[
+        "pipeline",
+        "compile",
+        dir_s.as_str(),
+        "--out-dir",
+        out_s.as_str(),
+    ]);
+    assert_eq!(dir_run.status.code(), Some(2));
+    let dir_err = String::from_utf8_lossy(&dir_run.stderr);
+    assert!(
+        dir_err.contains("failed to read"),
+        "directory spec must map to exit 2 read failure: {dir_err}"
+    );
+}
+
+#[test]
+fn r2_committed_plugin_sha_pins_match_disk_sha256sum() {
+    let root = repo_root();
+    let cases = [
+        (
+            "specs/generated/gates/040-queue-core.sh",
+            "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d",
+        ),
+        (
+            "rsi/scenarios/check-clippy.sh",
+            "c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3",
+        ),
+        (
+            "rsi/scenarios/check-web.sh",
+            "5b71bca50c1782fe4df9e816a18641d86eff8804d50d001c41041f4c16792845",
+        ),
+        (
+            "specs/pipelines/plugins/py-hot-reload.sh",
+            "cf43e3d47a1538c215195916f64df9cd53cfda9f4d31db7645bb29a01b21ad22",
+        ),
+        (
+            "specs/pipelines/plugins/go-hot-reload.sh",
+            "12d91e57eed822c2f613fbdc70157d1ad7ab1889e063329380c588b445547982",
+        ),
+        (
+            "specs/pipelines/plugins/rust-hot-reload.sh",
+            "b39886f69e573c2df81196e8a6385a2f83dc5f15d58c631e266e81aa05712264",
+        ),
+    ];
+    for (rel, expected) in cases {
+        let output = Command::new("sha256sum")
+            .arg(root.join(rel))
+            .output()
+            .expect("sha256sum binary must be available");
+        assert!(
+            output.status.success(),
+            "sha256sum failed for {rel}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let digest = stdout
+            .split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("sha256sum produced no digest for {rel}"));
+        assert_eq!(digest, expected, "committed sha256 pin mismatch for {rel}");
     }
 }

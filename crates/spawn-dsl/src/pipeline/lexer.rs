@@ -9,6 +9,17 @@
 
 use crate::span::{DslError, Span};
 
+/// Maximum accepted `.pipeline` source size in bytes (1 MiB).
+///
+/// The cap is a deterministic DoS bound shared with the checker's expansion
+/// limits; a larger source is rejected at lex time with a compile error (rc1).
+pub const MAX_SOURCE_BYTES: usize = 1_048_576;
+
+/// Maximum number of lexed tokens (the synthetic trailing `Eof` token is not
+/// counted). Enforced incrementally so a token-dense source cannot grow an
+/// unbounded token vector before the checker runs.
+pub const MAX_TOKENS: usize = 65_536;
+
 /// Token kind for `.pipeline` source.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokKind {
@@ -67,6 +78,16 @@ pub(crate) struct Token {
 
 /// Lex `.pipeline` source into tokens.
 pub(crate) fn lex(src: &str) -> Result<Vec<Token>, DslError> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return Err(DslError::new(
+            Span::default(),
+            format!(
+                "pipeline source is {} bytes, exceeding MAX_SOURCE_BYTES = {MAX_SOURCE_BYTES} (1 MiB); \
+                 split the pipeline into smaller specs or reduce the source",
+                src.len()
+            ),
+        ));
+    }
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -100,28 +121,34 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, DslError> {
         if let Some((kind, len)) = lex_punct(b, two) {
             i += len;
             col += len;
-            tokens.push(tok(kind, line, start_col, start, i));
+            push_token(&mut tokens, tok(kind, line, start_col, start, i))?;
             continue;
         }
         if b == b'"' {
             let (text, next_i, next_col) = lex_string(src, i, line, start_col)?;
             i = next_i;
             col = next_col;
-            tokens.push(tok(TokKind::Str(text), line, start_col, start, i));
+            push_token(
+                &mut tokens,
+                tok(TokKind::Str(text), line, start_col, start, i),
+            )?;
             continue;
         }
         if b.is_ascii_digit() {
             let (kind, next_i) = lex_number(src, i, line, start_col)?;
             col += next_i - i;
             i = next_i;
-            tokens.push(tok(kind, line, start_col, start, i));
+            push_token(&mut tokens, tok(kind, line, start_col, start, i))?;
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let (ident, next_i) = lex_ident(src, i);
             col += next_i - i;
             i = next_i;
-            tokens.push(tok(TokKind::Ident(ident), line, start_col, start, i));
+            push_token(
+                &mut tokens,
+                tok(TokKind::Ident(ident), line, start_col, start, i),
+            )?;
             continue;
         }
 
@@ -150,6 +177,22 @@ fn tok(kind: TokKind, line: usize, col: usize, start: usize, end: usize) -> Toke
             end,
         },
     }
+}
+
+/// Push one lexed token while enforcing [`MAX_TOKENS`]. The synthetic EOF
+/// token is appended directly by [`lex`] and is not counted.
+fn push_token(tokens: &mut Vec<Token>, token: Token) -> Result<(), DslError> {
+    if tokens.len() >= MAX_TOKENS {
+        return Err(DslError::new(
+            token.span,
+            format!(
+                "pipeline lexer exceeded MAX_TOKENS = {MAX_TOKENS} tokens; reduce the pipeline \
+                 (the source byte cap is MAX_SOURCE_BYTES = {MAX_SOURCE_BYTES})"
+            ),
+        ));
+    }
+    tokens.push(token);
+    Ok(())
 }
 
 fn lex_punct(b: u8, two: Option<u8>) -> Option<(TokKind, usize)> {

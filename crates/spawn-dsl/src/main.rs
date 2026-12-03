@@ -248,10 +248,24 @@ fn run_pipeline(args: &[String], check_only: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let src = match read_spec_source(&spec_path) {
+    // Pipeline spec reads distinguish a missing source (a drift/orphan
+    // condition, exit 1 like a compile/drift failure) from hard IO faults such
+    // as passing a directory or an unreadable file (usage/environment error,
+    // exit 2). Fold/Gate keep the uniform exit-2 read mapping above.
+    let src = match fs::read_to_string(&spec_path) {
         Ok(src) => src,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "spawn-dsl pipeline: drift: missing spec `{}`: {err}",
+                spec_path.display()
+            );
+            return ExitCode::from(1);
+        }
         Err(err) => {
-            eprintln!("spawn-dsl pipeline: {err}");
+            eprintln!(
+                "spawn-dsl pipeline: failed to read `{}`: {err}",
+                spec_path.display()
+            );
             return ExitCode::from(2);
         }
     };
