@@ -151,8 +151,11 @@ if [ ! -f "$j02" ]; then
     done
     [ -n "$j02_src" ] ||
         harness "no check-j02-lands.sh in $controller/rsi/scenarios, its nightly/ or $PWD/rsi/scenarios/nightly"
+    j02_lib=$(cd "$(dirname "$j02_src")/.." && pwd)/lib
     mkdir -p "$WORK/cj02/rsi/scenarios" && cp "$j02_src" "$WORK/cj02/rsi/scenarios/check-j02-lands.sh" &&
-        ln -s "$controller/scripts" "$WORK/cj02/scripts" || harness "cannot stage $j02_src under $WORK/cj02"
+        ln -s "$controller/scripts" "$WORK/cj02/scripts" &&
+        { [ ! -d "$j02_lib" ] || ln -s "$j02_lib" "$WORK/cj02/rsi/scenarios/lib"; } ||
+        harness "cannot stage $j02_src under $WORK/cj02"
     j02=$WORK/cj02/rsi/scenarios/check-j02-lands.sh
 fi
 code=0
