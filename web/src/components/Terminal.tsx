@@ -172,7 +172,7 @@ export function LiveBadge({
             : "bg-muted-foreground",
         )}
       />
-      {known ? (label ?? (live ? tr(locale, "在线", "Live") : tr(locale, "已结束", "Ended"))) : "…"}
+      {label ?? (known ? (live ? tr(locale, "在线", "Live") : tr(locale, "已结束", "Ended")) : "…")}
     </span>
   );
 }

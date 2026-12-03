@@ -920,6 +920,38 @@ function formatFactMs(value: string): string {
 
 type ScreenView = "live" | "judged";
 
+export interface StreamScopeState {
+  scopeKey: string;
+  preferLive: boolean;
+  attach: AttachConnectionState;
+  gen: number;
+}
+
+export function makeInitialStreamScope(scopeKey: string): StreamScopeState {
+  return {
+    scopeKey,
+    preferLive: true,
+    attach: IDLE_ATTACH_STATE,
+    gen: 0,
+  };
+}
+
+export function syncStreamScope(curr: StreamScopeState, scopeKey: string): StreamScopeState {
+  return curr.scopeKey === scopeKey ? curr : makeInitialStreamScope(scopeKey);
+}
+
+export function applyScopedAttachUpdate(
+  curr: StreamScopeState,
+  callbackScope: string,
+  activeScope: string,
+  next: AttachConnectionState | ((prev: AttachConnectionState) => AttachConnectionState),
+): StreamScopeState {
+  if (callbackScope !== activeScope) return curr;
+  const base = syncStreamScope(curr, activeScope);
+  const attach = typeof next === "function" ? next(base.attach) : next;
+  return { ...base, attach };
+}
+
 /**
  * The agent's terminal pane, once: "Current screen" is its screen now (read
  * every 3 s from Herdr, the `herdr ${terminal}` tooltip names it) or, when
@@ -976,35 +1008,27 @@ function AgentScreen({
 
   const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
-  const [streamView, setStreamView] = useState<{
-    scopeKey: string;
-    preferLive: boolean;
-    attach: AttachConnectionState;
-    gen: number;
-  }>({
-    scopeKey,
-    preferLive: true,
-    attach: IDLE_ATTACH_STATE,
-    gen: 0,
-  });
+  const [streamView, setStreamView] = useState<StreamScopeState>(() =>
+    makeInitialStreamScope(scopeKey),
+  );
 
-  const preferLiveStream = streamView.scopeKey === scopeKey ? streamView.preferLive : true;
-  const attachState = streamView.scopeKey === scopeKey ? streamView.attach : IDLE_ATTACH_STATE;
-  const attachGen = streamView.scopeKey === scopeKey ? streamView.gen : 0;
+  // Reset stored attach state whenever scopeKey changes (including when a live
+  // terminal temporarily disappears and later returns on the same address).
+  if (streamView.scopeKey !== scopeKey) {
+    setStreamView(makeInitialStreamScope(scopeKey));
+  }
+  const effectiveStreamView = syncStreamScope(streamView, scopeKey);
+  const preferLiveStream = effectiveStreamView.preferLive;
+  const attachState = effectiveStreamView.attach;
+  const attachGen = effectiveStreamView.gen;
 
-  const updateStreamAttach = (
+  const updateStreamAttachFor = (
+    forScope: string,
     next:
       | AttachConnectionState
       | ((curr: AttachConnectionState) => AttachConnectionState),
   ) => {
-    setStreamView((curr) => {
-      const base =
-        curr.scopeKey === scopeKey
-          ? curr
-          : { scopeKey, preferLive: true, attach: IDLE_ATTACH_STATE, gen: 0 };
-      const attach = typeof next === "function" ? next(base.attach) : next;
-      return { ...base, attach };
-    });
+    setStreamView((curr) => applyScopedAttachUpdate(curr, forScope, scopeKey, next));
   };
 
   const data = pane.data;
@@ -1100,7 +1124,7 @@ function AgentScreen({
       tag={liveAddress ?? data?.terminal ?? null}
       widthMode={widthMode}
       onWidthModeChange={setWidthMode}
-      colsHint={matchedTerminal?.cols ?? null}
+      colsHint={live ? (matchedTerminal?.cols ?? null) : null}
       tabs={
         <div
           role="tablist"
@@ -1209,9 +1233,9 @@ function AgentScreen({
               key={`${liveAddress}:${attachGen}`}
               address={liveAddress}
               widthMode={widthMode}
-              onStateChange={updateStreamAttach}
+              onStateChange={(next) => updateStreamAttachFor(scopeKey, next)}
               onTerminalExited={() => {
-                updateStreamAttach((curr) =>
+                updateStreamAttachFor(scopeKey, (curr) =>
                   curr.kind === "fallback"
                     ? curr
                     : {
@@ -1300,9 +1324,11 @@ function AgentScreen({
                 live={screen.kind === "live"}
                 known={screen.kind !== "connecting"}
                 label={
-                  screen.kind === "live"
-                    ? tr(locale, "屏幕实时", "Screen live")
-                    : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
+                  screen.kind === "connecting"
+                    ? undefined
+                    : screen.kind === "live"
+                      ? tr(locale, "屏幕实时", "Screen live")
+                      : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
                 }
               />
             </>

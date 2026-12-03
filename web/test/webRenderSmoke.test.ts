@@ -866,3 +866,69 @@ test("AgentDetail SSR renders live screen card and wires matchAgentTerminal + Ag
   assert.ok(source.includes("AgentObserveViewport"), "AgentDetail embeds live @xterm viewport");
   assert.ok(source.includes('reason: "terminal_exited"'), "AgentDetail stops observe mount on terminal_exited");
 });
+
+test("LiveBadge displays explicit connecting/reconnecting labels even when known=false and separates judged colsHint", async () => {
+  const { LiveBadge } = await import("../src/components/Terminal.tsx");
+  const {
+    applyScopedAttachUpdate,
+    makeInitialStreamScope,
+    syncStreamScope,
+  } = await import("../src/components/fleet/AgentDetail.tsx");
+  const { IDLE_ATTACH_STATE } = await import("../src/agentAttach.ts");
+
+  setEn();
+  const connecting = render(
+    h(LiveBadge, { live: false, known: false, label: "Connecting live…" }),
+  );
+  assert.ok(connecting.includes("Connecting live…"));
+
+  const reconnecting = render(
+    h(LiveBadge, { live: false, known: false, label: "Reconnecting…" }),
+  );
+  assert.ok(reconnecting.includes("Reconnecting…"));
+
+  const unknownOmitted = render(h(LiveBadge, { live: false, known: false }));
+  assert.ok(unknownOmitted.includes("…"));
+
+  // Scope disappearance + same-address rediscovery must reset stored fallback state.
+  const scopeA = "session_supervisor\0orb/t1";
+  const scopeEmpty = "session_supervisor\0";
+  let state = makeInitialStreamScope(scopeA);
+  state = applyScopedAttachUpdate(state, scopeA, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(state.attach.kind, "fallback");
+
+  // Discovery returns 403 / empty -> scope resets immediately.
+  state = syncStreamScope(state, scopeEmpty);
+  assert.equal(state.scopeKey, scopeEmpty);
+  assert.equal(state.attach.kind, "idle");
+  assert.equal(state.preferLive, true);
+
+  // Late callback from old scope cannot poison new empty scope.
+  const ignoredLate = applyScopedAttachUpdate(state, scopeA, scopeEmpty, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(ignoredLate.attach.kind, "idle");
+
+  // Same address orb/t1 is rediscovered -> starts fresh instead of restoring fallback.
+  const rediscovered = syncStreamScope(ignoredLate, scopeA);
+  assert.equal(rediscovered.scopeKey, scopeA);
+  assert.equal(rediscovered.attach.kind, "idle");
+  assert.equal(rediscovered.preferLive, true);
+
+  // AgentScreen passes colsHint only when live view is active.
+  const detailSrc = readFileSync(
+    new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(detailSrc, /colsHint=\{live \? \(matchedTerminal\?\.cols \?\? null\) : null\}/);
+});

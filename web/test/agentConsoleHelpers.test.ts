@@ -309,10 +309,26 @@ test("shared Terminal/Panel sizing helpers estimate columns, clamp widths, and d
   assert.equal(estimateTextCols(""), 80);
   assert.equal(estimateTextCols("short line\n"), 40);
   assert.equal(estimateTextCols("x".repeat(95) + "\ny"), 95);
+  assert.equal(estimateTextCols("中文测试".repeat(25)), 200);
+  assert.equal(estimateTextCols("🎉".repeat(30)), 60);
   assert.equal(estimateTextCols("z".repeat(400)), 240);
 
   assert.equal(measureContentWidthPx({ clientWidth: 0 }), null);
   assert.equal(measureContentWidthPx({}), null);
   assert.equal(measureContentWidthPx({ clientWidth: 360 }, 24), 336);
   assert.equal(measureCharAdvanceRatio(), MONO_CHAR_ADVANCE_RATIO);
+});
+
+test("PR #485 CR: observe host permits vertical scrolling to bottom rows without resizing PTY", () => {
+  const cssUrl = new URL("../src/styles/spawn.css", import.meta.url);
+  const css = readFileSync(cssUrl, "utf8");
+  const baseRule = css.match(/\.agent-observe-host\s*\{([\s\S]*?)\}/);
+  assert.ok(baseRule, ".agent-observe-host rule exists");
+  assert.match(baseRule[1], /overflow-x:\s*auto/);
+  assert.match(baseRule[1], /overflow-y:\s*auto/);
+
+  const xtermRule = css.match(/\.agent-observe-host\s+\.xterm\s*\{([\s\S]*?)\}/);
+  assert.ok(xtermRule, ".agent-observe-host .xterm rule exists");
+  assert.match(xtermRule[1], /min-height:\s*100%/);
+  assert.match(xtermRule[1], /height:\s*auto/);
 });

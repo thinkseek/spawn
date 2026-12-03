@@ -385,7 +385,7 @@ kbd {
   min-height: 0;
   background: var(--terminal);
   overflow-x: auto;
-  overflow-y: hidden;
+  overflow-y: auto;
   /* Real xterm geometry is built pre-live but hidden so it can never paint
      over the snapshot underlay. AgentObserveViewport's state funnel binds
      data-xterm-live strictly to the controller ADT: "1" only while
@@ -412,7 +412,8 @@ kbd {
 }
 
 .agent-observe-host .xterm {
-  height: 100%;
+  min-height: 100%;
+  height: auto;
 }
 
 /* Horizontal host scrollbar (1:1 fixed 12px grid / fit floor overflow). */

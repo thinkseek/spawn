@@ -195,15 +195,53 @@ export function measureContentWidthPx(
   return Math.max(0, clientWidth - paddingX);
 }
 
-/** Estimate column width of plain terminal text for Fit scaling (clamped in
- * `[40, 240]`; empty text defaults to 80 columns). */
+function charDisplayWidth(codePoint: number): number {
+  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) {
+    return 0;
+  }
+  if (
+    codePoint >= 0x1100 &&
+    (codePoint <= 0x115f ||
+      codePoint === 0x2329 ||
+      codePoint === 0x232a ||
+      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+      (codePoint >= 0x1f300 && codePoint <= 0x1faf8) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function lineDisplayCols(line: string): number {
+  let cols = 0;
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) {
+      cols += charDisplayWidth(cp);
+      if (cols >= 240) return 240;
+    }
+  }
+  return cols;
+}
+
+/** Estimate display-column width of plain terminal text for Fit scaling
+ * (counting fullwidth/CJK glyphs as 2 columns, clamped in `[40, 240]`;
+ * empty text defaults to 80 columns). */
 export function estimateTextCols(text: string): number {
   const trimmed = text.replace(/\n+$/, "");
   if (trimmed === "") return 80;
   let maxCols = 40;
   for (const line of trimmed.split("\n")) {
-    if (line.length > maxCols) {
-      maxCols = line.length;
+    const cols = lineDisplayCols(line);
+    if (cols > maxCols) {
+      maxCols = cols;
       if (maxCols >= 240) return 240;
     }
   }
