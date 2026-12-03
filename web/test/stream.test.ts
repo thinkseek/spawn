@@ -6,7 +6,6 @@ import {
   ALL_TOPICS,
   BACKOFF_MAX_MS,
   STALE_MS,
-  controlTopics,
   recordType,
   LiveStream,
   SseParser,
@@ -114,14 +113,11 @@ test("a resume carries the cursor as Last-Event-ID and ?after=, never a token in
 });
 
 test("signals name the views they make stale", () => {
+  // Each event domain's exact boards: liveTopics.test.ts.
   const event = (name: string): LiveSignal => ({ kind: "event", id: 1, name, data: null });
-  assert.ok(topicsOf(event("mission.halted")).includes("missions"));
   assert.ok(topicsOf(event("task.verdict")).includes("missions"));
-  assert.ok(topicsOf(event("node.heartbeat")).includes("nodes"));
-  assert.ok(!topicsOf(event("command.accepted")).includes("nodes"));
-  assert.ok(topicsOf(event("command.accepted")).includes("approvals"));
   assert.deepEqual(topicsOf({ kind: "resync", reason: "behind", latest_event_id: 1 }), ALL_TOPICS);
-  assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 0 }), []);
+  assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 0 }), ["nodes"]);
   assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 2 }), ALL_TOPICS);
 });
 
@@ -407,30 +403,18 @@ function controlFrame(id: number, record: Record<string, unknown> | null) {
 }
 
 test("control.recorded frames make the boards of their record's type stale", () => {
+  // Each record type's exact boards: liveTopics.test.ts.
   const topics = (record: Record<string, unknown> | null) => {
     const { signal } = frameSignal(controlFrame(90, record), 89);
     assert.ok(signal && signal.kind === "event");
     return topicsOf(signal);
   };
-  const has = (list: readonly string[], ...wanted: string[]) => wanted.every((topic) => list.includes(topic));
-  for (const type of ["task.assigned", "task.gated", "task.landed", "objective.verified", "mission.configured", "mission.halted"]) {
-    const list = topics({ type, id: 7 });
-    assert.ok(has(list, "missions", "fleet", "approvals", "digest"), `${type}: ${list}`);
-    assert.ok(!list.includes("nodes") && !list.includes("alerts"), `${type}: ${list}`);
-  }
-  for (const type of ["alert.fired", "alert.cleared"]) {
-    const list = topics({ type, key: "agent_stuck:s" });
-    assert.ok(has(list, "alerts") && !list.includes("missions"), `${type}: ${list}`);
-  }
-  assert.ok(has(topics({ type: "node.joined", name: "laptop" }), "nodes"));
-  // A record of no type known, or none, marks all three.
-  assert.ok(has(topics({ type: "something.new" }), "missions", "alerts", "nodes"));
-  assert.ok(has(topics(null), "missions", "alerts", "nodes"));
+  assert.ok(topics({ type: "task.gated", id: 7 }).includes("missions"));
+  assert.ok(!topics({ type: "alert.fired", key: "agent_stuck:s" }).includes("missions"));
+  assert.deepEqual(topics(null), ALL_TOPICS);
   assert.equal(recordType({ detail: { record: { type: "task.gated" } } }), "task.gated");
   assert.equal(recordType({ detail: { record: { type: "" } } }), null);
   assert.equal(recordType(null), null);
-  assert.deepEqual(controlTopics(null), ["missions", "alerts", "nodes"]);
-  assert.deepEqual(controlTopics("resident.started"), ["missions"]);
 });
 
 test("a server that never sends its headers is a quiet stream, dropped and made again", async () => {

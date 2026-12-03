@@ -3212,6 +3212,16 @@ begin
         returning 1
     )
     select count(*) into v_count from upserted;
+    -- The record changed (`/api/hardware`'s tokens and cost read it): say so
+    -- on `spawn_cost`, delivered at commit, after the change is visible;
+    -- serve's stream tells every page (serve/stream.rs, the `cost` frame).
+    -- The payload is the schema of the record that changed
+    -- (`PostgresStore::cost_record_schema` reads the same): a server acts
+    -- only on its own.
+    if v_count > 0 then
+        perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
+                                         where c.oid = 'spawn_cost_messages'::regclass));
+    end if;
     return v_count;
 end $$;
 
@@ -3358,6 +3368,11 @@ begin
     select (select count(*) from added),
            (select count(*) from given) - (select count(*) from placed)
       into v_counted, v_unplaced;
+    -- As spawn_cost_record says a change of the record.
+    if v_counted > 0 then
+        perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
+                                         where c.oid = 'spawn_cost_messages'::regclass));
+    end if;
     return jsonb_build_object('counted', v_counted, 'unplaced', v_unplaced);
 end $$;
 
@@ -9966,6 +9981,14 @@ create index if not exists spawn_remote_jobs_held
     on spawn_remote_jobs (node_id) where state in ('leased', 'result_pending');
 create index if not exists spawn_remote_jobs_judging
     on spawn_remote_jobs (judging_id) where judging_id is not null;
+-- R2-5 (PR#400): one recovery successor per old job. A repeated
+-- `spawn_remote_job_recover` whose response was lost finds the canonical
+-- successor by this key and returns its id instead of inserting a second
+-- job from the same checkpoint. Non-recovery rows carry no key and are
+-- excluded from the partial index.
+create unique index if not exists spawn_remote_jobs_recovered_from_unique
+    on spawn_remote_jobs ((spec ->> 'recovered_from_job_id'))
+    where (spec ->> 'recovered_from_job_id') is not null;
 
 -- AR-5C: an `agent` job (a remote agent session). A database made before
 -- it gets the kind here; a fresh one has it above, and this does nothing.
@@ -10007,6 +10030,35 @@ end $$;
 -- terminal's usage reaches the job's execution from any of them, also
 -- after a fence or a W3 requeue took the job from it (AR-5C).
 alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
+
+create table if not exists spawn_remote_checkpoints (
+    job_id                 text not null references spawn_remote_jobs(job_id) on delete cascade,
+    lease_epoch            bigint not null check (lease_epoch >= 1),
+    turn_seq               bigint not null check (turn_seq >= 1),
+    node_id                text not null,
+    snapshot_digest        text not null check (snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    tree_digest            text not null check (tree_digest ~ '^sha256:[0-9a-f]{64}$'),
+    parent_snapshot_digest text check (parent_snapshot_digest is null
+                                       or parent_snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    context_bundle_digest  text check (context_bundle_digest is null
+                                       or context_bundle_digest ~ '^sha256:[0-9a-f]{64}$'),
+    transcript_tail_digest text check (transcript_tail_digest is null
+                                       or transcript_tail_digest ~ '^sha256:[0-9a-f]{64}$'),
+    native_session_id      text,
+    source_event_id        text not null,
+    idempotency_key        text not null,
+    reason                 text not null default 'turn_end'
+                           check (reason in ('periodic', 'pre_drain', 'preempt', 'turn_end',
+                                             'final', 'manual')),
+    summary                text,
+    delta_bytes            bigint check (delta_bytes is null or delta_bytes >= 0),
+    recorded_at_ms         bigint not null,
+    primary key (job_id, lease_epoch, turn_seq),
+    unique (job_id, idempotency_key)
+);
+
+create index if not exists spawn_remote_checkpoints_latest_idx
+    on spawn_remote_checkpoints (job_id, recorded_at_ms desc, lease_epoch desc, turn_seq desc);
 
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
@@ -10185,6 +10237,228 @@ begin
     );
 end $$;
 
+-- Issue #350: the control-plane half of fleet node auto-upgrade. Exactly one
+-- ledger row (id = 1) names the active release; no row means release off.
+-- `seq` comes from a monotonic sequence that survives `off` (the row is
+-- deleted on clear), so a stale `rolled_back` beat carrying an old seq can
+-- never halt a later release that reuses a small ordinal. `assets` maps the
+-- spawn-node release's GOOS/GOARCH platform keys (`linux/amd64`,
+-- `linux/arm64` — see thinkseek/spawn-node scripts/build-release.sh) to the
+-- content-addressed digest `sha256:<64 lowercase hex>` staged under
+-- `SPAWN_NODE_ARTIFACTS/sha256/<shard>/<hex>`.
+create sequence if not exists spawn_node_release_seq;
+
+create table if not exists spawn_node_release (
+    id integer primary key check (id = 1),
+    seq bigint not null check (seq >= 1),
+    tag text not null,
+    -- R3 P2 parity with Rust `is_release_tag`/`valid_tag`
+    -- (crates/spawn-node-proto/src/heartbeat.rs): one optional leading
+    -- lowercase `v`, then 1..=64 chars of [A-Za-z0-9._-]. The bare literal
+    -- "v" must be rejected: the regex alone accepts it by backtracking
+    -- (the optional `v?` matches empty and the body class consumes the v).
+    constraint spawn_node_release_tag_grammar_chk check (
+        tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
+    build_sha text not null check (build_sha ~ '^[0-9a-f]{7,64}$'),
+    assets jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(assets) = 'object'),
+    updated_at_ms bigint not null default 0,
+    -- Issue #350 R2: the atomic fleet offer slot. `spawn_node_gw_beat`
+    -- takes this singleton row FOR UPDATE and records the one node that
+    -- holds the active offer BEFORE returning `release`; concurrent and
+    -- sequential beats then see the live reservation and the second gets
+    -- no offer. All three columns are null together (no slot) or set
+    -- together; the slot is cleared on target-SHA success, matching
+    -- rollback, lost/revoke sweep paths, and every new set/clear.
+    offer_node_id text,
+    offer_seq bigint,
+    offer_at_ms bigint,
+    -- Issue #350 R3 P1#1: release-scoped per-node unacked-offer cooldown
+    -- map: `node_id -> cooldown_expiry_ms`. When a reserved holder's offer
+    -- ages past the 180 s TTL WITHOUT a matching fresh `upgrading` beat,
+    -- that holder (a legacy node that claims but ignores `release`) is
+    -- entered here for another TTL and the slot is freed; cooldown-active
+    -- claimers are skipped unless their beat reports matching active
+    -- upgrade progress (which also clears their entry). Pruned on every
+    -- update; reset to `{}` by set_release/clear_release semantics.
+    offer_cooldowns jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(offer_cooldowns) = 'object'),
+    constraint spawn_node_release_offer_triplet_chk check (
+        (offer_node_id is null and offer_seq is null and offer_at_ms is null)
+        or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
+            and offer_seq >= 1 and offer_at_ms >= 0))
+);
+revoke all on spawn_node_release from public;
+
+-- R2 idempotent migration for ledgers created by the R1 revision (the
+-- `create table if not exists` above does not add columns to an existing
+-- table). The named triplet constraint is created here only when the
+-- fresh-CREATE constraint of the same name is absent.
+alter table spawn_node_release add column if not exists offer_node_id text;
+alter table spawn_node_release add column if not exists offer_seq bigint;
+alter table spawn_node_release add column if not exists offer_at_ms bigint;
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_offer_triplet_chk'
+                      and conrelid = 'spawn_node_release'::regclass) then
+        alter table spawn_node_release
+            add constraint spawn_node_release_offer_triplet_chk check (
+                (offer_node_id is null and offer_seq is null and offer_at_ms is null)
+                or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
+                    and offer_seq >= 1 and offer_at_ms >= 0));
+    end if;
+end $$;
+
+-- R3 idempotent migration: the per-node offer cooldown map and the tightened
+-- tag grammar. Pre-R3 tables carry the inline tag CHECK under Postgres'
+-- auto-generated name `spawn_node_release_tag_check` (whose regex accepts
+-- the bare literal "v" via backtracking); replace it with the named
+-- parity constraint. Fresh CREATEs already carry
+-- `spawn_node_release_tag_grammar_chk` and have no legacy constraint.
+alter table spawn_node_release add column if not exists offer_cooldowns jsonb
+    not null default '{}'::jsonb;
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_grammar_chk'
+                      and conrelid = 'spawn_node_release'::regclass) then
+        if exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_check'
+                      and conrelid = 'spawn_node_release'::regclass) then
+            alter table spawn_node_release
+                drop constraint spawn_node_release_tag_check;
+        end if;
+        alter table spawn_node_release
+            add constraint spawn_node_release_tag_grammar_chk check (
+                tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$');
+    end if;
+end $$;
+
+-- Owner side (never granted to the gateway): arm the active fleet release.
+-- The CLI stages every asset blob and writes this row LAST, so a failure
+-- while staging leaves the previous release (or no release) active.
+create or replace function spawn_node_set_release(
+    p_tag text, p_build_sha text, p_assets jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+    v_key text;
+    v_value jsonb;
+    v_count integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner sets the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    -- R3 P2: reject the bare literal "v" so the RPC matches the table
+    -- CHECK and the Rust `is_release_tag` (strip one leading v, require a
+    -- 1..=64 body). The regex alone accepts "v" by backtracking.
+    if p_tag is null or p_tag = 'v' or p_tag !~ '^v?[A-Za-z0-9._-]{1,64}$' then
+        raise exception 'tag must be one optional leading v plus 1..=64 [A-Za-z0-9._-] chars (bare "v" is invalid)'
+            using errcode = '22023';
+    end if;
+    if p_build_sha is null or p_build_sha !~ '^[0-9a-f]{7,64}$' then
+        raise exception 'build_sha must be 7..64 lowercase hex' using errcode = '22023';
+    end if;
+    if jsonb_typeof(p_assets) is distinct from 'object' then
+        raise exception 'assets must be a JSON object of platform -> sha256:<hex>'
+            using errcode = '22023';
+    end if;
+    -- R2 P2#6a: iterate the JSON values (not `jsonb_each_text`, which
+    -- renders a JSON `null` as SQL NULL and lets the regex OR fall through
+    -- the 3-valued-logic IF). Every value must be a JSON string whose text
+    -- is exactly `sha256:<64 lowercase hex>`; null/number/object values and
+    -- missing fields are rejected with 22023.
+    for v_key, v_value in select key, value from jsonb_each(p_assets) loop
+        v_count := v_count + 1;
+        if jsonb_typeof(v_value) is distinct from 'string'
+           or v_key !~ '^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$'
+           or (v_value #>> '{}') !~ '^sha256:[0-9a-f]{64}$' then
+            raise exception 'asset % must be platform/arch -> sha256:<64 lowercase hex>', v_key
+                using errcode = '22023';
+        end if;
+    end loop;
+    if v_count not between 1 and 16 then
+        raise exception 'assets must contain 1..=16 platform entries (got %)', v_count
+            using errcode = '22023';
+    end if;
+    v_seq := nextval('spawn_node_release_seq');
+    insert into spawn_node_release (id, seq, tag, build_sha, assets, updated_at_ms)
+    values (1, v_seq, p_tag, p_build_sha, p_assets, v_now)
+    on conflict (id) do update
+       set seq = excluded.seq,
+           tag = excluded.tag,
+           build_sha = excluded.build_sha,
+           assets = excluded.assets,
+           updated_at_ms = excluded.updated_at_ms,
+           -- A new release invalidates every outstanding offer slot and
+           -- every per-node cooldown: the old holder's reservation and
+           -- cooldown entries belong to the previous seq.
+           offer_node_id = null,
+           offer_seq = null,
+           offer_at_ms = null,
+           offer_cooldowns = '{}'::jsonb;
+    return jsonb_build_object(
+        'seq', v_seq, 'tag', p_tag, 'build_sha', p_build_sha,
+        'assets', p_assets, 'updated_at_ms', v_now);
+end $$;
+
+-- Owner side: disarm the active release. Idempotent: with no row it returns
+-- cleared = true and seq = null. The monotonic sequence is not reset.
+create or replace function spawn_node_clear_release() returns jsonb
+language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner clears the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    select seq into v_seq from spawn_node_release where id = 1;
+    delete from spawn_node_release where id = 1;
+    return jsonb_build_object('cleared', true, 'seq', v_seq, 'server_time_ms', v_now);
+end $$;
+
+-- The canonical release platform for a node's spec labels. NodeSpec carries
+-- no arch field; the labels are the same markers spawn-cli's
+-- `known_os`/`known_arch` read (serve/hardware.rs), canonicalized to the
+-- spawn-node release's GOOS/GOARCH keys. Null when no linux/amd64 or
+-- linux/arm64 marker pair is present, so the offer never matches.
+create or replace function spawn_node_platform(p_labels jsonb) returns text
+language sql immutable as $$
+    select case when jsonb_typeof(p_labels) = 'array' then
+        case
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('amd64', 'x86_64', 'arch:amd64', 'arch:x86_64'))
+                then 'linux/amd64'
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('arm64', 'aarch64', 'arch:arm64', 'arch:aarch64'))
+                then 'linux/arm64'
+        end
+    end
+$$;
+
+-- Whether a node-reported build SHA is the release target. Both must be
+-- 7..=64 lowercase hex; equality or a prefix in either direction accepts a
+-- short SHA against a full one (mirrors spawn-cli nodes/rollout.rs).
+create or replace function spawn_build_sha_same(p_reported text, p_target text)
+returns boolean language sql immutable as $$
+    select p_reported is not null and p_target is not null
+       and p_reported ~ '^[0-9a-f]{7,64}$' and p_target ~ '^[0-9a-f]{7,64}$'
+       and (p_reported = p_target
+            or p_target like p_reported || '%'
+            or p_reported like p_target || '%')
+$$;
+
 -- AR-5C placement (docs/ar-5b-remote-agent-contract.md §4). Pure helpers
 -- of spawn_node_gw_beat: closed to public, run as their caller's owner.
 
@@ -10324,6 +10598,32 @@ begin
             v_prev := v #>> '{}';
         end loop;
     end if;
+    -- Issue #350: the node's auto-upgrade progress (spawn-node-proto
+    -- `Upgrade`). Absent on older daemons. Strictly closed: one of two
+    -- states, a seq in 1..=2^53-1, a 7..64 lowercase-hex target SHA, and
+    -- the four closed reason words; `rolled_back` must carry a reason.
+    if p_beat ? 'upgrade' then
+        -- R2 P2#6a: every scalar field gets an explicit jsonb_typeof check.
+        -- `->> 'state'` on a JSON null yields SQL NULL, and `NULL not in (...)`
+        -- is NULL (not false), which the IF would treat as pass; the typeof
+        -- predicates make null/missing-typed values fail closed.
+        if jsonb_typeof(p_beat -> 'upgrade') is distinct from 'object'
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'seq') is distinct from 'number'
+           or (p_beat -> 'upgrade' ->> 'seq') !~ '^[0-9]{1,16}$'
+           or (p_beat -> 'upgrade' ->> 'seq')::numeric not between 1 and c_max
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'state') is distinct from 'string'
+           or (p_beat -> 'upgrade' ->> 'state') not in ('upgrading', 'rolled_back')
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'build_sha') is distinct from 'string'
+           or (p_beat -> 'upgrade' ->> 'build_sha') !~ '^[0-9a-f]{7,64}$'
+           or (p_beat -> 'upgrade' ? 'reason'
+               and (jsonb_typeof(p_beat -> 'upgrade' -> 'reason') is distinct from 'string'
+                    or (p_beat -> 'upgrade' ->> 'reason') not in
+                        ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
+           or ((p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
+               and not (p_beat -> 'upgrade' ? 'reason')) then
+            return false;
+        end if;
+    end if;
     return true;
 end $$;
 
@@ -10372,7 +10672,11 @@ language sql immutable as $$
 create or replace function spawn_node_admits(p_name text, p_spec jsonb, p_job spawn_remote_jobs)
 returns boolean language sql immutable as $$
     select p_job.kind <> 'agent' or coalesce(
-               coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
+               -- #400 engine identifier grammar: the capacity key suffix is
+               -- built from this value, so it must be a bounded safe token
+               -- (replaces the old fixed engine allowlist).
+               (p_job.spec #>> '{inputs,engine}') ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
+           and coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
            and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
            and coalesce((p_spec -> 'capacities_total'
                          ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
@@ -10448,10 +10752,22 @@ declare
     v_load1 bigint;
     c_defer_ms constant bigint := 10000;
     c_fresh_ms constant bigint := 15000;
+    -- R2: an offer reservation (and an `upgrading` beat) stays authoritative
+    -- for this long. A slot older than the TTL is treated as stale and does
+    -- not block another node; the sweep's lost window (30 s default) clears
+    -- the slot explicitly once a node is recorded lost.
+    c_offer_ttl_ms constant bigint := 180000;
     v_grants jsonb := '[]'::jsonb;
     v_granted integer := 0;
     v_need_sync jsonb := '{}'::jsonb;
     v_facts jsonb := '[]'::jsonb;
+    v_release jsonb;
+    v_rel spawn_node_release;
+    -- R3 P1#1: progress-gated offer liveness and the release-scoped
+    -- per-node cooldown map (node_id -> expiry_ms).
+    v_progress boolean := false;
+    v_holder_progress boolean := false;
+    v_cooldowns jsonb := '{}'::jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000)
@@ -10583,6 +10899,13 @@ begin
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id
                and not (p_node_id = any(j.excluded_nodes))
+               -- PR #400 recovery/pin dispatch: a job carrying target_node_id
+               -- is only eligible for the pinned node (name-or-id resolved to
+               -- the node id by the CLI/recovery wrapper before enqueue).
+               and (j.spec ->> 'target_node_id' is null
+                    or j.spec ->> 'target_node_id' = p_node_id)
+               -- AR-5B/AR-5C generalized engine capability + sandbox gate
+               -- (includes the #400 engine-identifier grammar predicate).
                and spawn_node_admits(v_n.name, v_n.spec, j)
              order by j.priority desc, j.enqueued_at_ms
              for update skip locked
@@ -10646,6 +10969,194 @@ begin
            warm_bases = v_warm
      where name = v_n.name;
 
+    -- Issue #350 R2/R3 offer rule with an ATOMIC fleet slot. This node's
+    -- beat row was persisted just above, so its own fresh `upgrade` block is
+    -- visible to every predicate below. The singleton ledger row is locked
+    -- FOR UPDATE: concurrent beats first lock their own distinct node rows
+    -- and then serialize on this row; under READ COMMITTED the loser's
+    -- `select ... for update` re-reads the winner's committed reservation.
+    -- Sequential beats persist the same columns, so the guarantee covers
+    -- both races and ordinary ordering.
+    select * into v_rel from spawn_node_release r where r.id = 1 for update;
+    if found then
+        -- Reconcile a slot held by THIS node against the progress its
+        -- just-persisted beat reports: reaching the target SHA (success) or
+        -- a valid rolled_back for the reserved seq releases the slot.
+        if v_rel.offer_node_id = p_node_id
+           and v_rel.offer_seq = v_rel.seq then
+            if spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+               or (jsonb_typeof(p_beat -> 'upgrade') = 'object'
+                   and (p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
+                   and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                   and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq) then
+                update spawn_node_release r
+                   set offer_node_id = null, offer_seq = null, offer_at_ms = null
+                 where r.id = 1;
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+            end if;
+        end if;
+
+        -- R3 P1#1: does THIS beat report active matching upgrade progress
+        -- for the live seq? The exact wire state is
+        -- `upgrade.state = 'upgrading'` (spawn-node-proto UpgradeState) and
+        -- the seq uses the same 1..=16-digit guard as beat validation.
+        -- ONLY this progress may advance offer_at_ms: an ordinary heartbeat
+        -- from the reserved holder (a legacy node that claims the offer but
+        -- ignores `release`) must not refresh the TTL, or the 180 s slot
+        -- never expires and upgrade-capable nodes are starved forever.
+        v_progress := jsonb_typeof(p_beat -> 'upgrade') = 'object'
+            and (p_beat -> 'upgrade' ->> 'state') = 'upgrading'
+            and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+            and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq;
+
+        -- R3 P1#1: an aged current-seq slot whose holder has no FRESH
+        -- matching upgrading progress expires into a release-scoped
+        -- per-node cooldown. The old holder is recorded for one more TTL
+        -- (so a legacy node beating first after expiry cannot immediately
+        -- re-claim ahead of a capable node), the triplet is freed, and
+        -- cooldown entries at or past v_now are pruned. A holder that IS
+        -- actively upgrading this seq keeps the slot; the progress branch
+        -- below extends its timestamp instead.
+        if v_rel.offer_node_id is not null
+           and v_rel.offer_seq = v_rel.seq
+           and v_rel.offer_at_ms is not null
+           and v_now - v_rel.offer_at_ms >= c_offer_ttl_ms then
+            select exists (
+                select 1 from spawn_node_state o
+                 where o.node_id = v_rel.offer_node_id
+                   and o.status = 'active'
+                   and not o.lost_recorded
+                   and o.beat -> 'upgrade' ->> 'state' = 'upgrading'
+                   and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                   and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq
+                   and o.last_beat_ms >= v_now - c_offer_ttl_ms
+            ) into v_holder_progress;
+            if not v_holder_progress then
+                select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+                  into v_cooldowns
+                  from jsonb_each(coalesce(v_rel.offer_cooldowns, '{}'::jsonb)) e(k, val)
+                 where (val #>> '{}') ~ '^[0-9]+$'
+                   and (val #>> '{}')::bigint > v_now;
+                v_cooldowns := v_cooldowns
+                    || jsonb_build_object(v_rel.offer_node_id, v_now + c_offer_ttl_ms);
+                update spawn_node_release r
+                   set offer_node_id = null,
+                       offer_seq = null,
+                       offer_at_ms = null,
+                       offer_cooldowns = v_cooldowns
+                 where r.id = 1;
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+                v_rel.offer_cooldowns := v_cooldowns;
+            end if;
+        end if;
+
+        -- R3 P1#1: a matching `upgrading` beat is real upgrade progress. It
+        -- alone refreshes the reservation timestamp (retaining the slot)
+        -- and clears the beating node's cooldown entry (a progress beat
+        -- proves the node is upgrade-capable). This runs after the expiry
+        -- reconciliation, so a backdated slot held by the progressing node
+        -- is extended rather than cooled.
+        if v_progress then
+            select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+              into v_cooldowns
+              from jsonb_each(v_rel.offer_cooldowns) e(k, val)
+             where k <> p_node_id;
+            update spawn_node_release r
+               set offer_at_ms = case
+                       when r.offer_node_id = p_node_id and r.offer_seq = r.seq
+                       then v_now else r.offer_at_ms end,
+                   offer_cooldowns = v_cooldowns
+             where r.id = 1;
+            v_rel.offer_cooldowns := v_cooldowns;
+            if v_rel.offer_node_id = p_node_id and v_rel.offer_seq = v_rel.seq then
+                v_rel.offer_at_ms := v_now;
+            end if;
+        end if;
+
+        -- Evaluate the offer. All gates must hold:
+        --   (a) an asset exists for this node's canonical platform;
+        --   (b) the reported build SHA is not the release target;
+        --   (c) no LIVE, FRESH node beat reports `upgrading` for THIS seq
+        --       (R2 P1#2: lost/revoked nodes, stale upgrading beats and a
+        --       newer release seq no longer wedge the rollout);
+        --   (d) no node reports `rolled_back` for THIS seq (the per-release
+        --       circuit breaker; a new monotonic seq recovers);
+        --   (e) no FRESH reservation is held by a DIFFERENT live node — the
+        --       explicit one-slot claim that closes the concurrent race
+        --       before either racer persists `upgrading`. A slot held by
+        --       this same node does not block (it is re-offered; R3 stops
+        --       refreshing its timestamp on ordinary beats);
+        --   (f) R3 P1#1: this node has no ACTIVE cooldown for the release
+        --       unless its beat reports matching upgrade progress (the
+        --       progress branch above already cleared its entry).
+        select jsonb_build_object('seq', v_rel.seq, 'tag', v_rel.tag,
+                                  'build_sha', v_rel.build_sha, 'assets', v_rel.assets)
+          into v_release
+          from (select 1) as guard
+         where v_rel.assets ? spawn_node_platform(v_n.spec -> 'labels')
+           and not spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+           and not exists (select 1 from spawn_node_state o
+                            where o.beat -> 'upgrade' ->> 'state' = 'upgrading'
+                              and o.status = 'active'
+                              and not o.lost_recorded
+                              and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                              and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq
+                              and o.last_beat_ms >= v_now - c_offer_ttl_ms)
+           and not exists (select 1 from spawn_node_state o
+                            where o.beat -> 'upgrade' ->> 'state' = 'rolled_back'
+                              and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                              and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq)
+           and not exists (select 1 from spawn_node_release h
+                            where h.id = 1
+                              and h.offer_node_id is not null
+                              and h.offer_seq = h.seq
+                              and h.offer_at_ms >= v_now - c_offer_ttl_ms
+                              and h.offer_node_id <> p_node_id
+                              and exists (select 1 from spawn_node_state o
+                                            where o.node_id = h.offer_node_id
+                                              and o.status = 'active'
+                                              and not o.lost_recorded
+                                              and o.last_beat_ms >= v_now - c_offer_ttl_ms))
+           and (v_progress
+                or not (coalesce(v_rel.offer_cooldowns ->> p_node_id, '') ~ '^[0-9]+$'
+                        and (v_rel.offer_cooldowns ->> p_node_id)::bigint > v_now));
+
+        -- Atomic claim / same-holder re-offer. The singleton row lock held
+        -- since the SELECT FOR UPDATE makes this check-then-write serial
+        -- with every other beat; exactly one node per seq can arm the slot.
+        if v_release is not null then
+            if v_rel.offer_node_id is distinct from p_node_id
+               or v_rel.offer_seq is distinct from v_rel.seq then
+                -- Fresh claim (an empty slot, an expired-and-cooled slot, a
+                -- lost/revoked-cleared slot or a new seq): arm the triplet
+                -- at v_now and drop the claimer's cooldown entry — a
+                -- successful claim is itself a cooldown reset.
+                update spawn_node_release
+                   set offer_node_id = p_node_id,
+                       offer_seq = v_rel.seq,
+                       offer_at_ms = v_now,
+                       offer_cooldowns = v_rel.offer_cooldowns - p_node_id
+                 where id = 1;
+                v_rel.offer_node_id := p_node_id;
+                v_rel.offer_seq := v_rel.seq;
+                v_rel.offer_at_ms := v_now;
+                v_rel.offer_cooldowns := v_rel.offer_cooldowns - p_node_id;
+            else
+                -- Same holder + same seq on an ordinary beat: the answer
+                -- still carries `release` (the guard passed), but the
+                -- reservation timestamp is NOT advanced. Only the
+                -- `v_progress` branch refreshes offer_at_ms; otherwise a
+                -- release-ignoring legacy holder would re-arm the TTL on
+                -- every heartbeat and stall the rollout indefinitely.
+                null;
+            end if;
+        end if;
+    end if;
+
     -- Rows are done: the recorded transitions, under the append lock, last.
     if v_n.lost_recorded then
         v_facts := v_facts || jsonb_build_array(jsonb_build_object(
@@ -10683,7 +11194,12 @@ begin
         'next_beat_ms', 5000,
         'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', v_need_spec, 'need_sync', v_need_sync,
         'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', v_acked,
-        'grants', v_grants, 'drain', v_n.drained);
+        'grants', v_grants, 'drain', v_n.drained)
+        -- Absent key (not a null) when no offer: the golden heartbeat answer
+        -- and old-node parsers stay byte/shape stable.
+        || case when v_release is not null
+                then jsonb_build_object('release', v_release)
+                else '{}'::jsonb end;
 end $$;
 
 -- 3 of 4. POST /node/v1/spec: the node's labels, totals and what it holds.
@@ -11069,6 +11585,508 @@ begin
     );
 end $$;
 
+-- 6 of 7. CAS sync authorization (`POST /node/v1/cas/have`, `GET|PUT /node/v1/cas/objects/...`):
+-- verifies enrolled active boot_id and that `(p_node_id, p_lease_epoch)` currently owns `p_job_id`.
+-- `p_write` distinguishes write vs read intent while both currently enforce active lease ownership.
+create or replace function spawn_node_gw_cas_auth(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_write boolean
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_pub text;
+    v_base_oid text;
+    v_roots jsonb := '[]'::jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0
+       or p_write is null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    -- PR#399 R2 P1 #5: the job-scoped CAS grant roots. The gateway combines
+    -- these ledger-declared roots with the digests this node has uploaded in
+    -- this process and expands each root's Merkle closure before authorizing
+    -- `have`/GET. Every candidate is regex-filtered to canonical sha256 ids;
+    -- the set covers spec-embedded snapshots, the job's base-commit snapshot,
+    -- all five checkpoint digest columns, and the same three categories for
+    -- a parent job named by `recovered_from_job_id` (cross-host recovery).
+    v_base_oid := coalesce(nullif(btrim(v_j.spec ->> 'base_commit'), ''), v_j.base_commit);
+    select coalesce(jsonb_agg(distinct d), '[]'::jsonb) into v_roots
+      from (
+        select d from (
+            select unnest(array[
+                v_j.spec ->> 'base_snapshot',
+                v_j.spec ->> 'snapshot',
+                v_j.spec #>> '{workspace,snapshot}',
+                v_j.spec #>> '{checkpoint,snapshot_digest}',
+                v_j.spec #>> '{checkpoint,context_bundle_digest}',
+                v_j.spec #>> '{checkpoint,transcript_tail_digest}',
+                v_j.spec #>> '{inputs,base_snapshot}',
+                v_j.spec #>> '{inputs,snapshot}',
+                v_j.spec #>> '{inputs,workspace,snapshot}',
+                v_j.spec #>> '{inputs,checkpoint,snapshot_digest}',
+                v_j.spec #>> '{inputs,checkpoint,context_bundle_digest}',
+                v_j.spec #>> '{inputs,checkpoint,transcript_tail_digest}'
+            ]) as d
+        ) spec_roots
+         where d ~ '^sha256:[0-9a-f]{64}$'
+        union
+        select s.id
+          from spawn_snapshots s
+         where v_base_oid ~ '^[0-9a-f]{40}$'
+           and s.git_oid = v_base_oid
+        union
+        select c.snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.tree_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.parent_snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.context_bundle_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select c.transcript_tail_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
+        union
+        select d from (
+            select unnest(array[
+                pj.spec ->> 'base_snapshot',
+                pj.spec ->> 'snapshot',
+                pj.spec #>> '{workspace,snapshot}',
+                pj.spec #>> '{checkpoint,snapshot_digest}',
+                pj.spec #>> '{checkpoint,context_bundle_digest}',
+                pj.spec #>> '{checkpoint,transcript_tail_digest}',
+                pj.spec #>> '{inputs,base_snapshot}',
+                pj.spec #>> '{inputs,snapshot}',
+                pj.spec #>> '{inputs,workspace,snapshot}',
+                pj.spec #>> '{inputs,checkpoint,snapshot_digest}',
+                pj.spec #>> '{inputs,checkpoint,context_bundle_digest}',
+                pj.spec #>> '{inputs,checkpoint,transcript_tail_digest}'
+            ]) as d
+            from spawn_remote_jobs pj
+           where pj.job_id = v_j.spec ->> 'recovered_from_job_id'
+        ) parent_spec_roots
+         where d ~ '^sha256:[0-9a-f]{64}$'
+        union
+        select ps.id
+          from spawn_remote_jobs pj
+          join spawn_snapshots ps
+            on ps.git_oid = coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit)
+         where pj.job_id = v_j.spec ->> 'recovered_from_job_id'
+           and coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit)
+               ~ '^[0-9a-f]{40}$'
+        union
+        select pc.snapshot_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.tree_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.parent_snapshot_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.context_bundle_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+        union
+        select pc.transcript_tail_digest from spawn_remote_checkpoints pc
+         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
+    ) authorized(d);
+
+    -- PR#399 R5 P1-3: canonical projected git OIDs for the authorized roots
+    -- that already have a ledger row. The gateway resolves checkpoint OIDs
+    -- 1:1 with CasMerkleStore's projection, but an authoritative
+    -- spawn_snapshots.git_oid row (e.g. a host-landed main or a prior
+    -- checkpoint) wins over recursive projection so the journal entry and
+    -- the ledger never disagree. Only canonical 40-hex OIDs are exported.
+    return jsonb_build_object(
+        'ok', true, 'pubkey', v_pub, 'server_time_ms', v_now,
+        'authorized_roots', v_roots,
+        'known_snapshot_oids', coalesce((
+            select jsonb_object_agg(s.id, s.git_oid)
+              from spawn_snapshots s
+             where s.git_oid ~ '^[0-9a-f]{40}$'
+               and s.id in (select jsonb_array_elements_text(v_roots))
+        ), '{}'::jsonb)
+    );
+end $$;
+
+-- 7 of 7. POST /node/v1/jobs/<job_id>/checkpoint: verify-then-commit durable workspace checkpoint
+-- fenced by `(p_node_id, p_lease_epoch)`, idempotent on `idempotency_key` and monotone in `turn_seq`.
+create or replace function spawn_node_gw_checkpoint(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_checkpoint jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_existing spawn_remote_checkpoints;
+    v_pub text;
+    v_turn_seq bigint;
+    v_max_seq bigint;
+    v_snapshot text;
+    v_tree text;
+    v_parent text;
+    v_bundle text;
+    v_tail text;
+    v_native text;
+    v_src_ev text;
+    v_idem text;
+    v_reason text;
+    v_summary text;
+    v_delta bigint;
+    v_project text;
+    v_old_snapshot text;
+    v_ref_seq bigint;
+    v_git_oid text;
+    -- PR#399 R6 P1-3: optional exact parent-digest list of the projected
+    -- Git commit and the canonical snapshot id the ref ledger must name.
+    v_snapshot_parents jsonb;
+    v_parents text[];
+    v_ref_snapshot text;
+    v_inserted_snapshot text;
+    -- Scalar projections of an existing spawn_snapshots row. Do NOT declare
+    -- `spawn_snapshots%rowtype` here: this function is created before the
+    -- spawn_snapshots table DDL later in schema.sql, and %rowtype resolves
+    -- the relation at CREATE FUNCTION time (body DML is late-bound).
+    v_existing_id text;
+    v_existing_git_oid text;
+    v_existing_tree text;
+    v_existing_parents text[];
+    -- PR#399 R7 P1-1: the canonical row's lifecycle state. A checkpoint that
+    -- canonicalizes onto a `collected` snapshot must fail with 55000 (the
+    -- same `snapshot % is %, not live` contract as spawn_ref_cas) so the
+    -- checkpoint insert and its ref ledger writes roll back together.
+    v_existing_state text;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0 then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_checkpoint is null or jsonb_typeof(p_checkpoint) is distinct from 'object'
+       or coalesce(p_checkpoint ->> 'turn_seq', '') !~ '^[0-9]{1,16}$' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_turn_seq := (p_checkpoint ->> 'turn_seq')::bigint;
+    v_snapshot := p_checkpoint ->> 'snapshot_digest';
+    v_tree := p_checkpoint ->> 'tree_digest';
+    v_parent := p_checkpoint ->> 'parent_snapshot_digest';
+    v_bundle := p_checkpoint ->> 'context_bundle_digest';
+    v_tail := p_checkpoint ->> 'transcript_tail_digest';
+    v_native := p_checkpoint ->> 'native_session_id';
+    v_src_ev := p_checkpoint ->> 'source_event_id';
+    v_idem := p_checkpoint ->> 'idempotency_key';
+    v_reason := coalesce(p_checkpoint ->> 'reason', 'turn_end');
+    v_summary := p_checkpoint ->> 'summary';
+    -- PR#399 R5 P1-3 / R6 P1-4: the gateway projects the canonical Git OID
+    -- 1:1 with CasMerkleStore and carries it on every checkpoint. R6 makes
+    -- it mandatory and strictly 40-hex: the old `substr(snapshot, 8, 40)`
+    -- fallback projected a sha256 prefix that is not a Git OID and could
+    -- collide with a real one in `spawn_snapshots.git_oid` canonicalization.
+    v_git_oid := nullif(btrim(p_checkpoint ->> 'git_oid'), '');
+    -- R6 P1-3: optional JSON array of the checkpoint commit's exact parent
+    -- snapshot digests (the gateway ClosureGraph parents). Absent/null falls
+    -- back to the single `parent_snapshot_digest` column below.
+    v_snapshot_parents := p_checkpoint -> 'snapshot_parents';
+    if v_turn_seq < 1
+       or coalesce(v_snapshot, '') !~ '^sha256:[0-9a-f]{64}$'
+       or coalesce(v_tree, '') !~ '^sha256:[0-9a-f]{64}$'
+       or (v_parent is not null and v_parent !~ '^sha256:[0-9a-f]{64}$')
+       or (v_bundle is not null and v_bundle !~ '^sha256:[0-9a-f]{64}$')
+       or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$')
+       or coalesce(v_git_oid, '') !~ '^[0-9a-f]{40}$'
+       or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256
+       or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
+       or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    -- Validate the optional parents array shape element-by-element before
+    -- any ledger write: a non-array, a non-string element or a malformed
+    -- digest is a client bad_request.
+    -- R6b polish: an explicit JSON `"snapshot_parents": null` arrives as the
+    -- jsonb null value (a real jsonb value, NOT SQL NULL), so the old
+    -- `is not null` guard entered the array branch and rejected it as
+    -- bad_request. Compare against `'null'::jsonb` exactly like the
+    -- `delta_bytes` guard below; JSON null then falls through to the same
+    -- scalar-parent / empty-array fallback as an absent key (per the
+    -- contract comment on `v_snapshot_parents` above).
+    if v_snapshot_parents is not null and v_snapshot_parents <> 'null'::jsonb then
+        if jsonb_typeof(v_snapshot_parents) <> 'array'
+           or exists (
+               select 1
+                 from jsonb_array_elements(v_snapshot_parents) as e
+                where jsonb_typeof(e) <> 'string'
+                   or (e #>> '{}') !~ '^sha256:[0-9a-f]{64}$'
+           ) then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        select coalesce(array_agg(value #>> '{}' order by ordinality), '{}'::text[])
+          into v_parents
+          from jsonb_array_elements(v_snapshot_parents) with ordinality as e(value, ordinality);
+    else
+        v_parents := case when v_parent is null then '{}'::text[] else array[v_parent] end;
+    end if;
+    if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
+        if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        v_delta := (p_checkpoint ->> 'delta_bytes')::bigint;
+    end if;
+
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    select c.* into v_existing
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.idempotency_key = v_idem;
+    if found then
+        -- PR#399 R2 P1 #6: an idempotency key identifies one exact checkpoint
+        -- submission. Compare EVERY persisted metadata field with NULL-safe
+        -- `is not distinct from` (missing optional JSON fields arrive as SQL
+        -- NULL exactly like the nullable columns); any drift is a conflict the
+        -- gateway maps to a signed 409 `idempotency_conflict` (PR#399 R3 F6).
+        -- The answer carries `pubkey` so the gateway's verify-then-commit
+        -- callback can sign it.
+        if v_existing.lease_epoch is not distinct from p_lease_epoch
+           and v_existing.turn_seq is not distinct from v_turn_seq
+           and v_existing.snapshot_digest is not distinct from v_snapshot
+           and v_existing.tree_digest is not distinct from v_tree
+           and v_existing.parent_snapshot_digest is not distinct from v_parent
+           and v_existing.context_bundle_digest is not distinct from v_bundle
+           and v_existing.transcript_tail_digest is not distinct from v_tail
+           and v_existing.native_session_id is not distinct from v_native
+           and v_existing.source_event_id is not distinct from v_src_ev
+           and v_existing.reason is not distinct from v_reason
+           and v_existing.summary is not distinct from v_summary
+           and v_existing.delta_bytes is not distinct from v_delta then
+            return jsonb_build_object(
+                'ok', true, 'dedup', true,
+                'recorded_at_ms', v_existing.recorded_at_ms,
+                'pubkey', v_pub, 'server_time_ms', v_now
+            );
+        end if;
+        return jsonb_build_object(
+            'ok', false, 'error', 'idempotency_conflict',
+            'pubkey', v_pub, 'server_time_ms', v_now
+        );
+    end if;
+
+    select coalesce(max(c.turn_seq), 0) into v_max_seq
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.lease_epoch = p_lease_epoch;
+    if v_turn_seq <= v_max_seq then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    insert into spawn_remote_checkpoints (
+        job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
+        parent_snapshot_digest, context_bundle_digest, transcript_tail_digest,
+        native_session_id, source_event_id, idempotency_key, reason, summary,
+        delta_bytes, recorded_at_ms
+    ) values (
+        p_job_id, p_lease_epoch, v_turn_seq, p_node_id, v_snapshot, v_tree,
+        v_parent, v_bundle, v_tail,
+        v_native, v_src_ev, v_idem, v_reason, v_summary,
+        v_delta, v_now
+    );
+
+    -- PR#399 R2 P1 #2: pin this checkpoint's recovery graph in the D6 ref
+    -- ledger so persistent GC cannot collect the snapshot/tree/file blobs or
+    -- the bundle/tail recovery blobs. The checkpoint row's five digest
+    -- columns are additionally advertised as extra GC blob roots by
+    -- `PostgresStore::list_remote_checkpoint_gc_roots`. These direct
+    -- security-definer writes bypass the owner-only `spawn_snapshot_record` /
+    -- `spawn_ref_cas` wrappers (the gateway role may not call them); the
+    -- snapshot guard trigger only governs UPDATE/DELETE, so the INSERT is
+    -- accepted. Everything runs in this transaction: a later failure rolls
+    -- the checkpoint and its GC roots back together.
+    v_project := coalesce(
+        nullif(btrim(v_j.spec #>> '{inputs,workspace,repo}'), ''),
+        nullif(btrim(v_j.spec -> 'workspace' ->> 'repo'), ''),
+        '_remote_checkpoints'
+    );
+    -- PR#399 R6 P1-3: canonicalize the checkpoint snapshot row with the
+    -- same three-step rule as `spawn_snapshot_record`. The wire
+    -- `v_snapshot` is the gateway's V1 commit-projection digest; the same
+    -- Git commit content may already be recorded under a different digest
+    -- (a host-landed V2 commit object has different SHA-256 framing but the
+    -- same git_oid/tree/parents). The ref row and journal must name the
+    -- canonical id (`v_ref_snapshot`); the checkpoint row keeps the
+    -- gateway's own `v_snapshot`. A content collision raises 23505, which
+    -- the gateway maps to a store backend error.
+    -- PR#399 R7 P1-1: take the same snapshot-canonicalization advisory xact
+    -- lock as spawn_ref_cas / spawn_ref_land_main / spawn_snapshot_mark_collected
+    -- immediately before touching spawn_snapshots. The lock is held to commit,
+    -- so the conflict selects below and the remote-ckpt ref writes are
+    -- serialized against a concurrent live -> collected transition: a row that
+    -- mark_collected commits first is observed `collected` and rejected with
+    -- 55000 instead of anchoring a dead snapshot.
+    perform pg_advisory_xact_lock(1399957360);
+    insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms)
+    values (
+        v_snapshot,
+        v_git_oid,
+        v_tree,
+        v_parents,
+        v_project,
+        'live',
+        v_now
+    )
+    on conflict do nothing
+    returning id into v_inserted_snapshot;
+
+    if v_inserted_snapshot is not null then
+        v_ref_snapshot := v_inserted_snapshot;
+    else
+        select id, git_oid, tree, parents, state
+          into v_existing_id, v_existing_git_oid, v_existing_tree, v_existing_parents,
+               v_existing_state
+          from spawn_snapshots
+         where id = v_snapshot;
+        if found then
+            if v_existing_git_oid = v_git_oid
+               and v_existing_tree = v_tree
+               and v_existing_parents is not distinct from v_parents then
+                if v_existing_state <> 'live' then
+                    raise exception 'snapshot % is %, not live',
+                        v_existing_id, v_existing_state using errcode = '55000';
+                end if;
+                v_ref_snapshot := v_existing_id;
+            else
+                raise exception 'checkpoint snapshot % is recorded already with different content',
+                    v_snapshot using errcode = '23505';
+            end if;
+        else
+            select id, tree, parents, state
+              into v_existing_id, v_existing_tree, v_existing_parents, v_existing_state
+              from spawn_snapshots
+             where git_oid = v_git_oid;
+            if found then
+                if v_existing_tree = v_tree
+                   and v_existing_parents is not distinct from v_parents then
+                    if v_existing_state <> 'live' then
+                        raise exception 'snapshot % is %, not live',
+                            v_existing_id, v_existing_state using errcode = '55000';
+                    end if;
+                    v_ref_snapshot := v_existing_id;
+                else
+                    raise exception 'git_oid % is recorded already as snapshot % with different content',
+                        v_git_oid, v_existing_id using errcode = '23505';
+                end if;
+            else
+                raise exception 'checkpoint snapshot % conflicts with a row that is not visible',
+                    v_snapshot using errcode = '23505';
+            end if;
+        end if;
+    end if;
+
+    select s.snapshot into v_old_snapshot
+      from spawn_refs s
+     where s.project = v_project
+       and s.name = 'remote-ckpt/' || p_job_id;
+
+    insert into spawn_refs (project, name, kind, snapshot, updated_at_ms)
+    values (v_project, 'remote-ckpt/' || p_job_id, 'wip', v_ref_snapshot, v_now)
+    on conflict (project, name) do update
+       set snapshot = excluded.snapshot,
+           kind = excluded.kind,
+           updated_at_ms = excluded.updated_at_ms;
+
+    insert into spawn_ref_log (project, name, kind, old_snapshot, new_snapshot, reason, at_ms)
+    values (
+        v_project, 'remote-ckpt/' || p_job_id, 'wip',
+        v_old_snapshot, v_ref_snapshot, 'remote_checkpoint', v_now
+    )
+    returning seq into v_ref_seq;
+
+    perform spawn_node_events(jsonb_build_array(jsonb_build_object(
+        'name', v_n.name,
+        'type', 'remote_job.checkpointed',
+        'fields', jsonb_build_object(
+            'job_id', p_job_id, 'lease_epoch', p_lease_epoch, 'turn_seq', v_turn_seq,
+            'snapshot_digest', v_snapshot, 'tree_digest', v_tree, 'reason', v_reason
+        ),
+        'key', 'remote_job:' || p_job_id || ':' || p_lease_epoch || ':ckpt:' || v_turn_seq
+    )));
+
+    return jsonb_build_object(
+        'ok', true, 'dedup', false,
+        'recorded_at_ms', v_now,
+        'pubkey', v_pub, 'server_time_ms', v_now,
+        -- PR#399 R3 F2b: the gateway holds the unified refs-journal lock
+        -- across this commit and appends the matching `refs.journal` entry
+        -- using these exact fields, keeping PG `spawn_ref_log.seq` and the
+        -- CAS journal sequence aligned for GC fence verification.
+        'ref_seq', v_ref_seq,
+        'ref_project', v_project,
+        'ref_name', 'remote-ckpt/' || p_job_id,
+        'old_snapshot', v_old_snapshot,
+        -- R6 P1-3: the canonical spawn_snapshots id the ref row and log
+        -- actually name (may differ from the wire snapshot_digest when the
+        -- same Git content was first recorded under another digest).
+        'ref_snapshot', v_ref_snapshot,
+        'git_oid', v_git_oid
+    );
+end $$;
+
 -- Owner side (never granted to the gateway). The level-triggered sweep, run
 -- from the integrator's pass: a lease past its time waits `result_pending`
 -- for the configured grace window (default 30 s), then is fenced; a node
@@ -11139,6 +12157,16 @@ begin
                                             'silent_ms', v_now - l.last_beat_ms))
                order by l.name), '[]'::jsonb)
       into v_lost from lost l;
+    -- R2 P1#1/P1#2: a node recorded lost (or already revoked) can no longer
+    -- hold the atomic offer slot; release it so the next live node claims
+    -- the same seq instead of waiting on the TTL.
+    update spawn_node_release r
+       set offer_node_id = null, offer_seq = null, offer_at_ms = null
+     where r.id = 1
+       and r.offer_node_id is not null
+       and exists (select 1 from spawn_node_state n
+                     where n.node_id = r.offer_node_id
+                       and (n.status = 'revoked' or n.lost_recorded));
     perform spawn_node_events(v_facts || v_lost);
     return jsonb_build_object('waiting', v_waiting, 'fenced', v_fenced,
                               'lost', jsonb_array_length(v_lost));
@@ -11254,6 +12282,11 @@ begin
            set status = 'revoked', revoked_at_ms = v_now, enroll_token_sha256 = null,
                enroll_expires_ms = null
          where name = p_name;
+        -- R2 P1#2: the revoked node's atomic offer slot is released at once;
+        -- a revoked node also returns `revoked` from every later beat.
+        update spawn_node_release r
+           set offer_node_id = null, offer_seq = null, offer_at_ms = null
+         where r.id = 1 and r.offer_node_id = v_n.node_id;
         -- An attended agent job runs on this node alone (spawn_node_admits),
         -- and a revoked name never comes back: every one not yet run is
         -- dead-lettered first, in one step, never queued for it again; the
@@ -11613,7 +12646,15 @@ begin
     -- An attended job runs on its operator's node alone (spawn_node_admits):
     -- a requeue that excludes that node leaves it nowhere to run, so it is
     -- dead-lettered at once (a spill keeps the node, and stays queued).
-    if v_next = 'queued' and not v_spill and v_j.attended_on is not null then
+    -- R2-3 (PR#400): an unattended job explicitly pinned to one node via
+    -- `spec.target_node_id` is equally unschedulable once that pinned node is
+    -- excluded by a non-spill host fault: dead-letter instead of looping in
+    -- `queued` with zero eligible nodes. An unpinned unattended job carries
+    -- no pin (the CLI leaves target_node_id null) and fails over to another
+    -- node in its cell; a spill keeps the faulting node and stays queued.
+    if v_next = 'queued' and not v_spill
+       and (v_j.attended_on is not null
+            or (v_j.spec ->> 'target_node_id') = v_j.node_id) then
         v_next := 'dead_letter';
     end if;
     -- A spill is a requeue on L1, the node not excluded: the row is queued
@@ -11713,6 +12754,410 @@ begin
                               'strikes', 0);
 end $$;
 
+-- Owner-only latest durable checkpoint lookup for a remote agent job.
+create or replace function spawn_remote_job_latest_checkpoint(p_job_id text)
+returns jsonb language plpgsql security definer as $$
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner reads remote job checkpoints; % may not', session_user
+            using errcode = '42501';
+    end if;
+    perform spawn_lock_migrate_shared();
+    return (
+        select to_jsonb(c)
+          from spawn_remote_checkpoints c
+         where c.job_id = p_job_id
+         order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+         limit 1
+    );
+end $$;
+
+-- Owner-only atomic task recovery: loads latest durable checkpoint, fences an
+-- active prior lease so the stale holder can no longer checkpoint or mutate CAS,
+-- and enqueues `p_new_job_id` carrying recovery checkpoint metadata and optional
+-- `target_node_id` pin.
+create or replace function spawn_remote_job_recover(
+    p_job_id text, p_new_job_id text, p_target_node_id text, p_recovery_spec jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_old spawn_remote_jobs;
+    v_ckpt spawn_remote_checkpoints;
+    v_target spawn_node_state;
+    v_existing spawn_remote_jobs;
+    v_origin_node text;
+    v_origin_name text := 'control';
+    v_event_name text := 'control';
+    v_fenced_epoch bigint;
+    v_spec jsonb;
+    v_problem text;
+    v_effective_target text;
+    -- R5-1 (PR#400): the caller's opt-in to refuse fencing a lease that is
+    -- still live under the FOR UPDATE lock. Defaults false so every direct
+    -- SQL caller that omits `require_lease_expired` keeps the exact R4
+    -- fence behaviour.
+    v_require_lease_expired boolean := false;
+    -- R4-3: the resolved destination node id for the exclusion/append logic:
+    -- the explicit pin when present, otherwise the unpinned attended job's
+    -- operator node (read by `attended_on` name). NULL for unpinned
+    -- unattended recoveries (cross-host planning always passes a pin from
+    -- the CLI, but direct SQL callers may omit it).
+    v_dest_node text;
+    v_excluded text[];
+    v_cand spawn_remote_jobs;
+    v_facts jsonb := '[]'::jsonb;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner recovers remote jobs; % may not', session_user
+            using errcode = '42501';
+    end if;
+    perform spawn_lock_migrate_shared();
+    -- R2-1: the successor id uses the runtime-2 job-id grammar (the same
+    -- predicate `spawn_remote_agent_job_problem` applies to `job_id`).
+    if coalesce(p_new_job_id, '') !~ '^[a-z0-9][a-z0-9_-]{7,63}$'
+       or (p_recovery_spec is not null and jsonb_typeof(p_recovery_spec) is distinct from 'object') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+    -- R3-2: the explicit target parameter, when present, is a non-empty id.
+    if p_target_node_id is not null and p_target_node_id = '' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+    -- R5-1: `require_lease_expired` is a caller opt-in, not part of the
+    -- persisted successor spec. A present value must be JSON null or a
+    -- boolean; anything else is a bad request before the job row is locked
+    -- or any write happens. Extraction happens here; the key is stripped
+    -- from the merged spec below so it never reaches `spawn_remote_jobs.spec`.
+    if p_recovery_spec ? 'require_lease_expired'
+       and jsonb_typeof(p_recovery_spec -> 'require_lease_expired') not in ('null', 'boolean') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+    v_require_lease_expired := coalesce(
+        (p_recovery_spec ->> 'require_lease_expired')::boolean, false
+    );
+
+    select j.* into v_old from spawn_remote_jobs j where j.job_id = p_job_id for update;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'unknown_job');
+    end if;
+
+    -- R6-1A (PR#400 R6 P1): re-sample the ledger clock ONLY AFTER the FOR
+    -- UPDATE row lock is acquired. The `v_now` initializer at function entry
+    -- uses volatile `spawn_now_ms()` (`clock_timestamp()`), but this call can
+    -- block on the row lock behind a renewing/fencing transaction for longer
+    -- than the lease's remaining lifetime. Judging
+    -- `v_old.lease_expires_ms > v_now` against the pre-wait sample would
+    -- falsely return `lease_still_live` for a lease that expired while this
+    -- call waited. Every timestamp written below (fence `finished_at_ms`,
+    -- successor `enqueued_at_ms`/`queue_deadline_ms`) likewise uses this
+    -- post-lock sample. Under READ COMMITTED the locked `v_old` row is also
+    -- the latest committed version (EvalPlanQual), so the guard compares the
+    -- renewed/expired row against a clock taken after the wait.
+    v_now := spawn_now_ms();
+
+    -- R2-5: a job that already reached its successful terminal state is not
+    -- recovered. The ledger's success state is `completed`; `succeeded` is
+    -- accepted as well for callers using the CR's vocabulary.
+    if v_old.state in ('completed', 'succeeded') then
+        return jsonb_build_object('ok', false, 'error', 'already_succeeded');
+    end if;
+
+    -- R2-5/R3-5: single-successor idempotency. The partial unique index
+    -- `spawn_remote_jobs_recovered_from_unique` is the hard guarantee; this
+    -- lookup lets a lost-response retry return the canonical first successor
+    -- and emit neither a second job nor a second recovery event. The full
+    -- row is fetched so the dedup answer carries the successor's canonical
+    -- pin and embedded recovery plan (a retry may name a different target).
+    select j.* into v_existing
+      from spawn_remote_jobs j
+     where (j.spec ->> 'recovered_from_job_id') = p_job_id
+     limit 1;
+    if found then
+        select c.* into v_ckpt
+          from spawn_remote_checkpoints c
+         where c.job_id = p_job_id
+         order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+         limit 1;
+        return jsonb_build_object(
+            'ok', true,
+            'dedup', true,
+            'old_job_id', p_job_id,
+            'new_job_id', v_existing.job_id,
+            'fenced_epoch', v_old.lease_epoch,
+            'checkpoint', to_jsonb(v_ckpt),
+            'target_node_id', v_existing.spec ->> 'target_node_id',
+            'recovery_plan', coalesce(v_existing.spec -> 'recovery_plan', 'null'::jsonb)
+        );
+    end if;
+
+    -- R2-1: only a runtime-2 agent job whose spec carries an object `inputs`
+    -- can be copied into a valid successor.
+    if v_old.kind is distinct from 'agent'
+       or jsonb_typeof(v_old.spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+
+    select c.* into v_ckpt
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id
+     order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+     limit 1;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'no_checkpoint');
+    end if;
+
+    -- R5-1 (P1): never fence a lease a heartbeat has just renewed. The CLI
+    -- samples its clock BEFORE reading the job, so a stale "expired" read can
+    -- race a renewal that commits while this call waits on the row lock. Under
+    -- the FOR UPDATE lock READ COMMITTED re-reads the committed renewed row
+    -- (EvalPlanQual); when the caller opted in and the row is still leased to
+    -- the exact checkpoint's node/epoch with a future expiry, refuse with
+    -- `lease_still_live` and perform ZERO mutation: no fence, no successor,
+    -- no event. The CLI converts this into a SameHostHotAdopt report. The
+    -- conjunction on node_id + lease_epoch means a checkpoint from an older
+    -- epoch (or another node) never blocks a legitimate failover.
+    -- R6-1A (P2): `turn_seq` AND `native_session_id` are both echoed from the
+    -- SAME locked `v_ckpt` row (the latest checkpoint read after the job row
+    -- lock), so the CLI pairs one checkpoint's turn with its own native
+    -- session id and never mixes a stale pre-lock CLI checkpoint read with a
+    -- newer SQL turn_seq.
+    if v_require_lease_expired
+       and v_old.state = 'leased'
+       and v_old.lease_expires_ms > v_now
+       and v_old.node_id = v_ckpt.node_id
+       and v_old.lease_epoch = v_ckpt.lease_epoch then
+        return jsonb_build_object(
+            'ok', false,
+            'error', 'lease_still_live',
+            'node_id', v_old.node_id,
+            'lease_epoch', v_old.lease_epoch,
+            'turn_seq', v_ckpt.turn_seq,
+            'native_session_id', v_ckpt.native_session_id
+        );
+    end if;
+
+    -- R3-1: build the merged successor spec and rewrite `inputs.terminal` to
+    -- the NEW job id BEFORE any fencing or other write, then validate the
+    -- complete successor against the same runtime-2 contract the enqueue
+    -- path applies. A malformed recovery spec (`{"inputs":{}}`, non-object
+    -- inputs, bad prompt_mode, ...) returns `bad_request` with the predicate
+    -- reason and leaves `v_old` exactly as it was.
+    v_spec := coalesce(v_old.spec, '{}'::jsonb)
+              || coalesce(p_recovery_spec, '{}'::jsonb)
+              || jsonb_build_object(
+                  'recovered_from_job_id', p_job_id,
+                  'checkpoint', to_jsonb(v_ckpt)
+              );
+    -- R5-1: the guard flag is control-plane only; remove it from the spec
+    -- that becomes the successor row (and from any re-merged old spec).
+    v_spec := v_spec - 'require_lease_expired';
+    if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
+    end if;
+    -- `create_if_missing = true` keeps a spec whose inputs object exists
+    -- well-formed; the object guard above is what makes a missing/non-object
+    -- `inputs` fail instead of corrupting the merge.
+    v_spec := jsonb_set(v_spec, '{inputs,terminal}', to_jsonb(p_new_job_id), true);
+    if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
+    end if;
+    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
+        'job_id', p_new_job_id,
+        'kind', 'agent',
+        'spec', v_spec,
+        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'attended_on', v_old.attended_on
+    ));
+    if v_problem is not null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
+    end if;
+
+    -- R3-2: the pin carried inside `p_recovery_spec` must be a JSON string
+    -- (or JSON null) and non-empty; when the explicit parameter is also
+    -- present the two must name the same node. The effective pin is the
+    -- parameter, else the spec pin; an absent/null pin strips any stale pin
+    -- inherited from the old spec so an unpinned recovery is never trapped
+    -- by a predecessor's target.
+    if p_recovery_spec ? 'target_node_id' then
+        if jsonb_typeof(p_recovery_spec -> 'target_node_id') not in ('null', 'string')
+           or (jsonb_typeof(p_recovery_spec -> 'target_node_id') = 'string'
+               and (p_recovery_spec ->> 'target_node_id') = '') then
+            return jsonb_build_object('ok', false, 'error', 'bad_request');
+        end if;
+        if p_target_node_id is not null
+           and (p_recovery_spec ->> 'target_node_id') is not null
+           and p_target_node_id is distinct from (p_recovery_spec ->> 'target_node_id') then
+            return jsonb_build_object('ok', false, 'error', 'bad_request');
+        end if;
+    end if;
+    v_effective_target := coalesce(p_target_node_id, p_recovery_spec ->> 'target_node_id');
+    if v_effective_target is not null then
+        v_spec := v_spec || jsonb_build_object('target_node_id', v_effective_target);
+    else
+        v_spec := v_spec - 'target_node_id';
+    end if;
+    -- Final contract check on the normalized spec (the pin is a top-level
+    -- key the problem predicate ignores, but the merged inputs are final).
+    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
+        'job_id', p_new_job_id,
+        'kind', 'agent',
+        'spec', v_spec,
+        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'attended_on', v_old.attended_on
+    ));
+    if v_problem is not null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
+    end if;
+
+    -- R3-3/R4-3: the exclusion set is fixed BEFORE the fence. R4-3 first
+    -- resolves an UNPINNED attended recovery's destination by the operator's
+    -- `attended_on` node name with a plain read, BEFORE the exclusion set is
+    -- computed, so the origin-append comparison below uses the real
+    -- destination id (`v_dest_node`). The old code compared against the NULL
+    -- effective pin: `NULL IS DISTINCT FROM origin` was true, so the
+    -- attended operator's own origin was appended to its exclusion set and
+    -- the attended gate then self-rejected with `ineligible_target` — an
+    -- unpinned attended recovery could never succeed. A pinned call keeps
+    -- `v_dest_node = v_effective_target`.
+    if v_effective_target is null and v_old.attended_on is not null then
+        select n.* into v_target from spawn_node_state n where n.name = v_old.attended_on;
+    end if;
+    v_dest_node := coalesce(
+        v_effective_target,
+        case when v_old.attended_on is not null then v_target.node_id end
+    );
+    v_excluded := coalesce(v_old.excluded_nodes, '{}');
+    v_origin_node := v_old.node_id;
+    -- A pin naming a node the old job already excludes (a prior host fault)
+    -- is refused pre-write with zero mutation.
+    if v_effective_target is not null and v_effective_target = any(v_excluded) then
+        return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+    end if;
+    -- Append the origin to the successor's exclusion set only when the
+    -- destination is a DIFFERENT node and the origin is not already excluded.
+    -- For a healthy unpinned attended recovery the destination IS the
+    -- operator's origin node, so no self-exclusion is appended; the same
+    -- job with an explicit pin naming that node takes the identical path.
+    if v_origin_node is not null
+       and v_dest_node is distinct from v_origin_node
+       and not (v_origin_node = any(v_excluded)) then
+        v_excluded := array_append(v_excluded, v_origin_node);
+    end if;
+
+    -- The synthetic successor row handed to the owner-5A admission
+    -- predicate: new id/spec, the old cost/requires/attendance binding and
+    -- the freshly computed exclusion set.
+    v_cand := v_old;
+    v_cand.job_id := p_new_job_id;
+    v_cand.kind := 'agent';
+    v_cand.spec := v_spec;
+    v_cand.requires := coalesce(v_old.requires, '{}'::jsonb);
+    v_cand.cost := coalesce(v_old.cost, '{}'::jsonb);
+    v_cand.excluded_nodes := v_excluded;
+
+    -- R3-2/R4-4: pre-write eligibility via PLAIN node reads (no `for update`),
+    -- so the lock order stays safe against `spawn_node_gw_beat`, which locks
+    -- the node row before the job rows. Every rejection below returns before
+    -- the fence UPDATE; the `v_old` row lock is released at commit and the
+    -- old job is untouched. R4-4: a node with `lost_recorded = true` is
+    -- known-lost even while its row still says `status = 'active'`; both the
+    -- pinned and the unpinned-attended gates reject it.
+    if v_effective_target is not null then
+        select n.* into v_target from spawn_node_state n where n.node_id = v_effective_target;
+        if not found
+           or v_target.status is distinct from 'active'
+           or v_target.lost_recorded
+           or v_target.drained
+           or v_target.degraded
+           or v_target.cell_id is distinct from v_old.cell_id
+           or not spawn_node_admits(v_target.name, v_target.spec, v_cand) then
+            return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+        end if;
+        v_event_name := v_target.name;
+    elsif v_old.attended_on is not null then
+        -- An unpinned attended recovery can only land on the operator's own
+        -- named node (owner decision 5A). Re-read the row here so this gate is
+        -- self-contained against the final candidate/exclusion state. The
+        -- `node_id = any(v_excluded)` check keeps a fault-excluded attended
+        -- node rejected with `ineligible_target` and ZERO mutation (the
+        -- healthy non-excluded attended node passes with NULL or explicit
+        -- `p_target_node_id` alike thanks to R4-3).
+        select n.* into v_target from spawn_node_state n where n.name = v_old.attended_on;
+        if not found
+           or v_target.status is distinct from 'active'
+           or v_target.lost_recorded
+           or v_target.drained
+           or v_target.degraded
+           or v_target.cell_id is distinct from v_old.cell_id
+           or (v_target.node_id = any(v_excluded))
+           or not spawn_node_admits(v_target.name, v_target.spec, v_cand) then
+            return jsonb_build_object('ok', false, 'error', 'ineligible_target');
+        end if;
+        v_event_name := v_target.name;
+    end if;
+
+    v_fenced_epoch := v_old.lease_epoch;
+    if v_origin_node is not null then
+        select n.name into v_origin_name from spawn_node_state n where n.node_id = v_origin_node;
+        v_origin_name := coalesce(v_origin_name, 'control');
+    end if;
+
+    if v_old.state in ('queued', 'leased', 'result_pending') then
+        v_fenced_epoch := v_old.lease_epoch + 1;
+        update spawn_remote_jobs
+           set state = 'cancelled',
+               lease_epoch = v_fenced_epoch,
+               finished_at_ms = v_now,
+               node_id = null,
+               boot_id = null,
+               lease_expires_ms = null,
+               grace_until_ms = null,
+               grant_seq = null
+         where job_id = p_job_id;
+        v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+            'name', v_origin_name,
+            'type', 'remote_job.lease_fenced',
+            'fields', jsonb_build_object(
+                'job_id', p_job_id, 'lease_epoch', v_fenced_epoch,
+                'reason', 'recovered', 'next', 'cancelled', 'kind', v_old.kind
+            ),
+            'key', 'remote_job:' || p_job_id || ':' || v_fenced_epoch || ':fenced'
+        ));
+    end if;
+
+    insert into spawn_remote_jobs (
+        job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
+        spec, requires, cost, base_commit, excluded_nodes, max_attempts,
+        enqueued_at_ms, queue_deadline_ms, attended_on
+    ) values (
+        p_new_job_id, 'agent', v_old.cell_id, v_old.priority, null, v_old.mission_id, v_old.task_id,
+        v_spec, coalesce(v_old.requires, '{}'::jsonb), coalesce(v_old.cost, '{}'::jsonb),
+        v_old.base_commit, v_excluded, v_old.max_attempts, v_now, v_now + 60000, v_old.attended_on
+    );
+
+    v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+        'name', v_event_name,
+        'type', 'remote_job.recovery_enqueued',
+        'fields', jsonb_build_object(
+            'old_job_id', p_job_id, 'new_job_id', p_new_job_id,
+            'target_node_id', v_effective_target, 'snapshot_digest', v_ckpt.snapshot_digest,
+            'turn_seq', v_ckpt.turn_seq
+        ),
+        'key', 'remote_job:' || p_new_job_id || ':recovery'
+    ));
+    perform spawn_node_events(v_facts);
+
+    return jsonb_build_object(
+        'ok', true,
+        'dedup', false,
+        'old_job_id', p_job_id,
+        'new_job_id', p_new_job_id,
+        'fenced_epoch', v_fenced_epoch,
+        'checkpoint', to_jsonb(v_ckpt),
+        'target_node_id', v_effective_target,
+        'recovery_plan', coalesce(v_spec -> 'recovery_plan', 'null'::jsonb)
+    );
+end $$;
+
 -- The gateway's login (`spawn-node-gateway`): this database's
 -- `spawn_node_gateway_<db>`, made without login like the others
 -- (PostgresStore::migrate gives it one, and its timeouts: statement 5 s,
@@ -11750,7 +13195,12 @@ begin
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
+        'spawn_node_set_release(text, text, jsonb)',
+        'spawn_node_clear_release()',
+        'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)',
         'spawn_remote_job_take_local(text, bigint)',
@@ -11760,7 +13210,9 @@ begin
         'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
         'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
-        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)'] loop
+        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
+        'spawn_remote_job_latest_checkpoint(text)',
+        'spawn_remote_job_recover(text, text, text, jsonb)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;
@@ -11770,12 +13222,19 @@ begin
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
-        'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from %I', v_role);
+    -- Additive merge of PR#399 (spawn_remote_checkpoints D6 ledger) and
+    -- PR#464 (spawn_node_release auto-upgrade ledger): revoke the union of
+    -- both sides' tables from PUBLIC and from the gateway login.
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
+        spawn_node_failover_policy, spawn_node_release from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy, spawn_node_release from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
+    execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
 end
 $$;
 -- spawn-node v1 ledger: end (PR S1).
@@ -13691,6 +15150,23 @@ create index if not exists spawn_ref_log_project_name
     on spawn_ref_log (project, name, seq);
 
 revoke all on spawn_snapshots, spawn_refs, spawn_ref_log from public;
+
+-- PR#399 R3 F2c: explicit defense-in-depth revoke of the three D6 ledger
+-- tables from this database's gateway role (`spawn_node_gateway_<db>`,
+-- resolved through `spawn_login_role` — no role is literally named
+-- `spawn_node_gateway`). The checkpoint path writes these tables only inside
+-- the security-definer `spawn_node_gw_checkpoint` function (owner rights);
+-- the gateway login itself must never read or write them directly (roles
+-- tests assert 42501). Re-runnable: REVOKE on an absent grant is a no-op.
+do $$
+declare
+    v_gw_role text := spawn_login_role('spawn_node_gateway');
+begin
+    execute format(
+        'revoke all on table spawn_snapshots, spawn_refs, spawn_ref_log from %I',
+        v_gw_role
+    );
+end $$;
 
 -- Snapshot rows are immutable except for marking an unreferenced live snapshot
 -- as collected (`live` -> `collected`). Deletes and truncates are forbidden.

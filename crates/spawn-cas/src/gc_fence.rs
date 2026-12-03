@@ -12,7 +12,41 @@ use serde::{Deserialize, Serialize};
 
 use crate::gc::{is_persistent_namespace, read_dir_or_empty};
 use crate::store::{is_shard, open_nofollow, remove_missing_ok};
-use crate::{Algo, CasError, ChunkIndex, Digest, NS_BLOB, NS_TREE, Store, TreeEntryKind, is_hex64};
+use crate::{
+    Algo, CHUNK_MAX, CasError, ChunkIndex, Digest, NS_BLOB, NS_TREE, Store, TreeEntryKind, is_hex64,
+};
+
+/// Typed extra GC roots advertised by a ledger's durable records (PR#399
+/// R3 F2a). The five `spawn_remote_checkpoints` digest columns classify by
+/// how the reachability walk must expand them:
+///
+/// - [`ExtraGcRoots::snapshots`]: `snapshot_digest` (col 0) and
+///   `parent_snapshot_digest` (col 2) — seeded into the snapshot queue, so
+///   each is read as a `spawn-snapshot-v1`/commit object and its tree and
+///   first-parent chain are walked. This is what keeps Turn 1's whole graph
+///   alive after the `remote-ckpt/<job>` wip ref moves to Turn 2.
+/// - [`ExtraGcRoots::trees`]: `tree_digest` (col 1) — seeded directly into
+///   the tree queue and expanded through every nested directory and file.
+/// - [`ExtraGcRoots::blobs`]: `context_bundle_digest` (col 3) and
+///   `transcript_tail_digest` (col 4) — standalone blob roots expanded like
+///   a tree File entry (object + chunk index + chunks).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraGcRoots {
+    /// Snapshot/commit digests (checkpoint columns 0 and 2).
+    pub snapshots: Vec<Digest>,
+    /// Root tree digests (checkpoint column 1).
+    pub trees: Vec<Digest>,
+    /// Standalone blob digests (checkpoint columns 3 and 4).
+    pub blobs: Vec<Digest>,
+}
+
+impl ExtraGcRoots {
+    /// Total number of advertised roots across the three classes (before
+    /// dedup; queue visited-sets make duplicates harmless).
+    pub fn total_len(&self) -> usize {
+        self.snapshots.len() + self.trees.len() + self.blobs.len()
+    }
+}
 
 /// File binding a CAS root to its owning PostgreSQL database/schema.
 pub(crate) const GC_FENCE_FILE: &str = ".gc-fence";
@@ -148,7 +182,45 @@ struct ReachableClosure {
     chunk_indices: BTreeSet<Digest>,
 }
 
-fn collect_reachable(store: &Store, roots: &[Digest]) -> Result<ReachableClosure, CasError> {
+/// Expands one standalone blob root: the object itself plus, when it is a
+/// chunked file (`spawn-chunks-v1` index), its index and every chunk. This is
+/// the same chunk-index expansion the tree-walk applies to File entries, so
+/// checkpoint recovery blobs advertised as extra roots are retained whole.
+fn collect_blob_root(
+    store: &Store,
+    blob: &Digest,
+    reachable_objects: &mut BTreeSet<Digest>,
+    reachable_chunk_indices: &mut BTreeSet<Digest>,
+) -> Result<(), CasError> {
+    reachable_objects.insert(blob.clone());
+    let idx_path = store.chunk_index_path(blob);
+    match fs::symlink_metadata(&idx_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(CasError::NotPlain(idx_path));
+            }
+            reachable_chunk_indices.insert(blob.clone());
+            let index = store.read_chunk_index(blob)?;
+            for chunk in index.chunks {
+                reachable_objects.insert(chunk.id);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Typed reachability collection (PR#399 R3 F2a): ref roots and
+/// [`ExtraGcRoots::snapshots`] seed the snapshot/commit queue (walking each
+/// commit's tree and first-parent chain), [`ExtraGcRoots::trees`] seed the
+/// tree queue directly, and [`ExtraGcRoots::blobs`] expand as standalone
+/// blob roots with chunk-index → chunks closure.
+fn collect_reachable_typed(
+    store: &Store,
+    roots: &[Digest],
+    extra: &ExtraGcRoots,
+) -> Result<ReachableClosure, CasError> {
     let mut reachable_objects = BTreeSet::new();
     let mut reachable_chunk_indices = BTreeSet::new();
     let mut visited_snapshots = BTreeSet::new();
@@ -158,6 +230,12 @@ fn collect_reachable(store: &Store, roots: &[Digest]) -> Result<ReachableClosure
 
     for root in roots {
         snap_queue.push_back(root.clone());
+    }
+    for snapshot in &extra.snapshots {
+        snap_queue.push_back(snapshot.clone());
+    }
+    for tree in &extra.trees {
+        tree_queue.push_back(tree.clone());
     }
 
     while let Some(snap_digest) = snap_queue.pop_front() {
@@ -189,26 +267,28 @@ fn collect_reachable(store: &Store, roots: &[Digest]) -> Result<ReachableClosure
                 }
                 TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                     let blob = Digest::from_raw_sha256(entry.id);
-                    reachable_objects.insert(blob.clone());
-                    let idx_path = store.chunk_index_path(&blob);
-                    match fs::symlink_metadata(&idx_path) {
-                        Ok(meta) => {
-                            if !meta.is_file() {
-                                return Err(CasError::NotPlain(idx_path));
-                            }
-                            reachable_chunk_indices.insert(blob.clone());
-                            let index = store.read_chunk_index(&blob)?;
-                            for chunk in index.chunks {
-                                reachable_objects.insert(chunk.id);
-                            }
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    collect_blob_root(
+                        store,
+                        &blob,
+                        &mut reachable_objects,
+                        &mut reachable_chunk_indices,
+                    )?;
                 }
                 TreeEntryKind::Gitlink => {}
             }
         }
+    }
+
+    // Ledger-advertised standalone roots (remote checkpoint digest columns
+    // such as context bundles and transcript tails): expand exactly like a
+    // tree File entry, including chunked-index → chunks.
+    for blob in &extra.blobs {
+        collect_blob_root(
+            store,
+            blob,
+            &mut reachable_objects,
+            &mut reachable_chunk_indices,
+        )?;
     }
 
     Ok(ReachableClosure {
@@ -411,9 +491,53 @@ impl Store {
     /// if chunked) ONLY when it has been unreachable for `>= 2` consecutive
     /// rounds AND `(now - first_unreachable_at) >= grace` AND its file `mtime`
     /// is at least `grace` old (refreshing under `LOCK_SH` on write reuse).
+    ///
+    /// Backward-compatible entry point with no extra standalone blob roots;
+    /// see [`Store::gc_persistent_with_extra_blob_roots`].
     pub fn gc_persistent(
         &self,
         roots: &[Digest],
+        live_binding: &GcFenceBinding,
+        pg_latest_ref_seq: u64,
+        grace: Duration,
+    ) -> Result<PersistentGcReport, CasError> {
+        self.gc_persistent_with_extra_blob_roots(roots, &[], live_binding, pg_latest_ref_seq, grace)
+    }
+
+    /// Backward-compatible entry point with only standalone extra blob roots
+    /// (the R2 flat classification); see
+    /// [`Store::gc_persistent_with_extra_roots`]. PR#399 R2 P1 #2.
+    pub fn gc_persistent_with_extra_blob_roots(
+        &self,
+        roots: &[Digest],
+        extra_blob_roots: &[Digest],
+        live_binding: &GcFenceBinding,
+        pg_latest_ref_seq: u64,
+        grace: Duration,
+    ) -> Result<PersistentGcReport, CasError> {
+        self.gc_persistent_with_extra_roots(
+            roots,
+            &ExtraGcRoots {
+                blobs: extra_blob_roots.to_vec(),
+                ..ExtraGcRoots::default()
+            },
+            live_binding,
+            pg_latest_ref_seq,
+            grace,
+        )
+    }
+
+    /// Run one persistent GC sweep with typed extra roots (PR#399 R3 F2a).
+    ///
+    /// `extra.snapshots` seed the snapshot/commit queue (commit tree plus
+    /// first-parent chain), `extra.trees` seed the tree queue directly, and
+    /// `extra.blobs` expand as standalone chunked roots. This classifies the
+    /// five `spawn_remote_checkpoints` digest columns correctly so Turn 1's
+    /// whole graph survives after the wip ref moves to Turn 2.
+    pub fn gc_persistent_with_extra_roots(
+        &self,
+        roots: &[Digest],
+        extra: &ExtraGcRoots,
         live_binding: &GcFenceBinding,
         pg_latest_ref_seq: u64,
         grace: Duration,
@@ -424,7 +548,7 @@ impl Store {
 
         let pinned = self.pinned()?;
         let ephemeral = ephemeral_digests(self)?;
-        let closure = collect_reachable(self, roots)?;
+        let closure = collect_reachable_typed(self, roots, extra)?;
 
         let state_path = self.gc_unreach_state_path();
         let prev_state = load_unreach_state(&state_path)?;
@@ -436,7 +560,7 @@ impl Store {
         let grace_millis = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
 
         let mut report = PersistentGcReport {
-            roots: roots.len(),
+            roots: roots.len() + extra.total_len(),
             reachable_objects: closure.objects.len(),
             ..PersistentGcReport::default()
         };
@@ -446,7 +570,9 @@ impl Store {
             if closure.chunk_indices.contains(&file_digest) || pinned.contains(&file_digest) {
                 continue;
             }
-            let index = ChunkIndex::decode(&self.read_plain_bytes(&idx_path)?)?;
+            // Bounded read: a stored index is at most the 4 MiB encoded cap.
+            let index_bytes = Self::read_plain_bytes_bounded(&idx_path, CHUNK_MAX as u64)?;
+            let index = ChunkIndex::decode(&index_bytes)?;
             let (entry, eligible) = next_unreach_entry(
                 prev_state.chunk_indices.get(&file_digest),
                 idx_meta.modified()?,

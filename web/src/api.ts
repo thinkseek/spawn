@@ -984,8 +984,35 @@ export interface PollOptions<T = unknown> {
    * [`LIVE_MIN_GAP_MS`]), and while the stream is live the interval is
    * [`LIVE_STRETCH`] times longer. */
   live?: readonly LiveTopic[];
+  /** Keep `intervalMs` as the timer backstop even while the stream is live
+   * (do not apply [`LIVE_STRETCH`]). Use for a poll whose own cadence must
+   * not stretch: Core Lines' 60 s fold would otherwise become a 4-minute
+   * backstop while the stream is healthy and other topics are quiet
+   * (ADR-003 Finding 6). Live-driven reads are unaffected. */
+  keepInterval?: boolean;
   /** Optional synchronous hydrate reader for instant initial & tab-switch paint. */
   initial?: () => T | null;
+}
+
+/** Whether a non-forced interval tick is skipped by the live-stretch rule.
+ * The timer is only a backstop: when the stream is live and the poll names
+ * topics, its events ask for reads, so the backstop stretches by
+ * [`LIVE_STRETCH`]. A `keepInterval` poll (Core Lines) never stretches. */
+export function backstopTickSkipped(input: {
+  force: boolean;
+  hasLiveTopics: boolean;
+  keepInterval: boolean;
+  state: LiveStatus["state"];
+  elapsedMs: number;
+  intervalMs: number;
+}): boolean {
+  return (
+    !input.force &&
+    input.hasLiveTopics &&
+    !input.keepInterval &&
+    input.state === "live" &&
+    input.elapsedMs < input.intervalMs * LIVE_STRETCH
+  );
 }
 
 /** Poll a read endpoint every `intervalMs`, starting immediately. While
@@ -1010,6 +1037,7 @@ export function usePoll<T>(
   const lastErrorRef = useRef<string | null>(error);
   const lastCheckedAtRef = useRef<number | null>(checkedAt);
   const checked = options.checked === true;
+  const keepInterval = options.keepInterval === true;
   const liveTopics = (options.live ?? []).join(",");
 
   useEffect(() => {
@@ -1040,12 +1068,16 @@ export function usePoll<T>(
         return;
       }
       // While the stream is live its events say when to read; the timer
-      // is only the backstop.
+      // is only the backstop. A `keepInterval` poll keeps its own cadence.
       if (
-        !force &&
-        topics.length > 0 &&
-        live.status.state === "live" &&
-        Date.now() - lastAt < intervalMs * LIVE_STRETCH
+        backstopTickSkipped({
+          force,
+          hasLiveTopics: topics.length > 0,
+          keepInterval,
+          state: live.status.state,
+          elapsedMs: Date.now() - lastAt,
+          intervalMs,
+        })
       ) {
         return;
       }
@@ -1128,7 +1160,7 @@ export function usePoll<T>(
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [key, intervalMs, checked, liveTopics]);
+  }, [key, intervalMs, checked, keepInterval, liveTopics]);
 
   return { data, error, checkedAt };
 }

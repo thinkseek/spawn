@@ -1051,3 +1051,53 @@ fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
     );
     out.stdout
 }
+
+#[test]
+fn put_and_read_chunk_index_bytes_reconstruct_blob_on_replica() {
+    let src_dir = Scratch::new("chunk-idx-src");
+    let dst_dir = Scratch::new("chunk-idx-dst");
+    let src = Store::open(src_dir.0.clone()).expect("open src");
+    let dst = Store::open(dst_dir.0.clone()).expect("open dst");
+
+    // 4.5 MiB deterministic payload (> CHUNK_MAX so it produces spawn-chunks-v1).
+    let payload: Vec<u8> = (0..4_718_592_u64)
+        .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) % 251).expect("byte"))
+        .collect();
+    let stored = src
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("put_blob");
+    assert!(stored.chunked);
+    assert!(stored.chunk_count >= 2);
+
+    let index = src
+        .read_chunk_index(&stored.digest)
+        .expect("read_chunk_index");
+    let raw_index = src
+        .read_chunk_index_bytes(&stored.digest)
+        .expect("read_chunk_index_bytes");
+    assert_eq!(
+        ChunkIndex::decode(&raw_index).expect("decode"),
+        index,
+        "raw bytes round-trip cleanly"
+    );
+
+    for chunk in &index.chunks {
+        let bytes = src.read(&chunk.id).expect("read chunk");
+        let got = dst.put_bytes(NS_BLOB, &bytes).expect("put chunk");
+        assert_eq!(got, chunk.id);
+    }
+    dst.put_chunk_index(NS_BLOB, &index)
+        .expect("put_chunk_index");
+
+    assert_eq!(
+        dst.read_chunk_index_bytes(&stored.digest)
+            .expect("dst raw index"),
+        raw_index
+    );
+    assert!(dst.has_blob(&stored.digest));
+    assert_eq!(
+        dst.read_blob(&stored.digest)
+            .expect("read reconstructed blob"),
+        payload
+    );
+}

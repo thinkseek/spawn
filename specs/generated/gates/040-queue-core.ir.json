@@ -1,0 +1,77 @@
+{
+  "name": "040-queue-core",
+  "flags": {
+    "ratchet": false,
+    "task_only": false
+  },
+  "env": [
+    [
+      "SPAWN_LOG",
+      "off"
+    ]
+  ],
+  "steps": [
+    {
+      "label": "enqueue user prompt",
+      "stmts": [
+        {
+          "op": "submit",
+          "agent": "agent_040_queue_core",
+          "session": "session_040_queue_core",
+          "action": "{\"type\":\"input\",\"text\":\"check queue\"}",
+          "span": {
+            "line": 5,
+            "col": 9,
+            "start": 97,
+            "end": 103
+          }
+        },
+        {
+          "op": "tick_until",
+          "state": "working",
+          "timeout_s": 10,
+          "session": "session_040_queue_core",
+          "span": {
+            "line": 6,
+            "col": 9,
+            "start": 230,
+            "end": 240
+          }
+        },
+        {
+          "op": "run",
+          "argv": [
+            "$SPAWN_BIN",
+            "version"
+          ],
+          "span": {
+            "line": 7,
+            "col": 9,
+            "start": 312,
+            "end": 315
+          }
+        },
+        {
+          "op": "assert_exit",
+          "code": 0,
+          "span": {
+            "line": 8,
+            "col": 9,
+            "start": 348,
+            "end": 359
+          }
+        },
+        {
+          "op": "assert_stdout_contains",
+          "needle": "spawn ",
+          "span": {
+            "line": 9,
+            "col": 9,
+            "start": 371,
+            "end": 393
+          }
+        }
+      ]
+    }
+  ]
+}

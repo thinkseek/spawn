@@ -16,7 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use spawn_postgres::ActiveRemoteJobRefs;
 
 use super::artifacts::sweep_artifacts;
-use super::blobs::confirm_still_expired_before_delete;
+use super::blobs::{
+    ArtifactSweepCtx, RELEASE_GC_LOCK_FILE, acquire_release_gc_lock,
+    confirm_still_expired_before_delete, prune_artifact_blobs,
+};
 use super::host::{
     GcDecision, GcKind, HostFacts, HostFlags, HostGcOutcome, HostPlan, Judged, MemoryPressure,
     Mounts, Procs, Protected, RamAbsence, RamRoot, Removal, SkipReason, Ttls, parse_locks,
@@ -24,6 +27,7 @@ use super::host::{
 };
 use super::options::{GcScope, parse_args};
 use super::releases::sweep_releases;
+use super::report::ArtifactGcOutcome;
 use super::trash::GC_TRASH_PREFIX;
 
 struct TempDir(PathBuf);

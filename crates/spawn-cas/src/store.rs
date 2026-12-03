@@ -26,6 +26,22 @@ const LAYOUT: [&str; 5] = ["objects", "chunk-index", "pins", "access", "tmp"];
 /// starts with a dot, which no pin name can (it is never read as a pin).
 const GC_LOCK: &str = ".lock";
 
+/// The outer lock at the CAS root serializing a PostgreSQL ref-ledger
+/// commit with the `refs.journal` append and with persistent GC's root
+/// sweep (PR#399 R3 F2). It is distinct from the journal file's own
+/// internal `flock`: callers hold this guard across the whole SQL
+/// transaction, closure verification and journal append. The host's legacy
+/// `.refs-journal.lock` name is unified onto this file.
+pub const REFS_JOURNAL_LOCK: &str = "refs.journal.lock";
+
+/// The lock serializing damage-driven object removal against
+/// [`Store::put_or_repair_bytes`]'s bounded probe and staged rename
+/// (PR#399 R5 P1-2). It is deliberately a separate file from
+/// [`REFS_JOURNAL_LOCK`]: a checkpoint holds the journal lock across the
+/// ledger commit and must never be re-entered through the repair path, and
+/// the repair critical section only guards the object path itself.
+const OBJECT_REPAIR_LOCK: &str = ".repair.lock";
+
 /// The clock of access records and of temporary-file ages.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
@@ -137,6 +153,51 @@ pub struct GcLock {
 #[derive(Debug)]
 pub struct GcSharedLock {
     _file: fs::File,
+}
+
+/// The exclusive side of the refs-journal critical section
+/// ([`Store::lock_refs_journal`]), released on drop. The OS lock is tied
+/// to the open file description, so holding the `File` here keeps it.
+#[derive(Debug)]
+pub struct RefsJournalLock {
+    _file: fs::File,
+}
+
+/// The exclusive side of the object-repair lock
+/// ([`Store::lock_object_repair`]), released on drop. The OS lock is tied
+/// to the open file description, so holding the `File` here keeps it.
+#[derive(Debug)]
+pub struct ObjectRepairLock {
+    _file: fs::File,
+}
+
+/// The `(device, inode)` identity of an opened object inode.
+type InodeIdentity = (u64, u64);
+
+/// Capture the identity of the inode backing an opened object file.
+fn opened_identity(file: &fs::File) -> Result<InodeIdentity, CasError> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Remove `path` only when it still names the exact inode `opened` read
+/// from. A repair writer may have atomically renamed a verified replacement
+/// over the damaged path while this reader was hashing; an unconditional
+/// `remove_file(path)` would unlink that fresh inode (PR#399 R5 P1-2).
+/// A missing path is reported as `false`, matching
+/// [`remove_missing_ok`].
+pub(crate) fn remove_damaged_if_same_inode(path: &Path, opened: InodeIdentity) -> io::Result<bool> {
+    let current = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if (current.dev(), current.ino()) != opened {
+        // The path now names a different inode (a repair install won the
+        // race): leave the replacement exactly where it was.
+        return Ok(false);
+    }
+    remove_missing_ok(path)
 }
 
 /// What a verified read does with an object whose bytes do not hash to
@@ -305,17 +366,97 @@ impl Store {
     /// The object's bytes, verified; damaged bytes are refused
     /// ([`CasError::Mismatch`]) and then removed or kept as `on_damage` says.
     pub fn read_with(&self, digest: &Digest, on_damage: OnDamage) -> Result<Vec<u8>, CasError> {
+        let path = self.object_path(digest);
+        // Bind the opened `File` and capture its inode identity BEFORE
+        // reading bytes: a concurrent repair may rename a replacement over
+        // `path` while we hash (PR#399 R5 P1-2). The `File` must stay open
+        // through the repair-lock acquire and the identity-guarded unlink
+        // below so the pinned old inode cannot be reused/replaced behind
+        // our back (PR#399 R6 P1-2).
+        let mut file = self.open_object(digest)?;
+        let opened = opened_identity(&file)?;
         let mut bytes = Vec::new();
-        self.open_object(digest)?.read_to_end(&mut bytes)?;
-        match verify_reader(&mut bytes.as_slice(), digest) {
+        file.read_to_end(&mut bytes)?;
+        let result = match verify_reader(&mut bytes.as_slice(), digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
                 if error.is_mismatch() && on_damage == OnDamage::Remove {
-                    remove_missing_ok(&self.object_path(digest))?;
+                    // Serialize against `put_or_repair_bytes`'s probe +
+                    // rename, then unlink only the exact inode we read.
+                    let _repair_lock = self.lock_object_repair()?;
+                    remove_damaged_if_same_inode(&path, opened)?;
                 }
                 Err(error)
             }
+        };
+        // Explicitly close the reader fd only after the damage arm has run.
+        drop(file);
+        result
+    }
+
+    /// Like [`Store::read_with`], but bounds the materialized read to
+    /// `max_len` bytes (PR#399 R4 Fix 2: the plain-PUT dedup probe caps the
+    /// check at the incoming request length, itself bounded by the 4 MiB
+    /// single-object ceiling). An oversized/corrupt file named by a digest
+    /// cannot drive an unbounded `read_to_end` allocation: the `fstat`
+    /// length must be `<= max_len` and the read is capped at `max_len + 1`
+    /// so a file that grows between metadata and read is still rejected.
+    /// The returned bytes are SHA-256 verified against `digest`; a hash
+    /// mismatch is handled per `on_damage` exactly as in [`Store::read_with`].
+    pub fn read_with_bounded(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+        max_len: u64,
+    ) -> Result<Vec<u8>, CasError> {
+        let path = self.object_path(digest);
+        let too_large = |actual: u64| CasError::TooLarge {
+            kind: "CAS object",
+            size: usize::try_from(actual).unwrap_or(usize::MAX),
+            max: usize::try_from(max_len).unwrap_or(usize::MAX),
+        };
+        let mut file = open_nofollow(&path).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                CasError::NotPlain(path.clone())
+            } else {
+                error.into()
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CasError::NotPlain(path.clone()));
         }
+        // Capture the opened inode identity before any read so the damage
+        // removal can refuse to unlink a repair replacement (P1-2).
+        let opened = (meta.dev(), meta.ino());
+        if meta.len() > max_len {
+            return Err(too_large(meta.len()));
+        }
+        let mut bytes = Vec::new();
+        // `by_ref()` keeps the owned `File` alive: a bare `file.take(..)`
+        // would move the `File` into the `Take` wrapper and close the fd at
+        // the end of the statement, before the mismatch arm can hold the
+        // repair lock and run the inode identity guard (PR#399 R6 P1-2).
+        io::Read::by_ref(&mut file)
+            .take(max_len + 1)
+            .read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
+            return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        let result = match verify_reader(&mut bytes.as_slice(), digest) {
+            Ok(_) => Ok(bytes),
+            Err(error) => {
+                if error.is_mismatch() && on_damage == OnDamage::Remove {
+                    // The reader fd is still open on the exact old inode;
+                    // hold it across the lock + identity-guarded unlink.
+                    let _repair_lock = self.lock_object_repair()?;
+                    remove_damaged_if_same_inode(&path, opened)?;
+                }
+                Err(error)
+            }
+        };
+        drop(file);
+        result
     }
 
     /// Record a use of `digest` in `namespace`, by the store's clock (not
@@ -397,6 +538,12 @@ impl Store {
             remove_missing_ok(staged)?;
             return Err(error);
         }
+        // Serialize the staged-verify + atomic rename install against the
+        // damage-removal path's repair lock (PR#399 R6 P1-1). Lock order is
+        // gc_shared (taken by `commit`/`put` for persistent namespaces) ->
+        // repair_lock, matching `put_or_repair_bytes`. The staged bytes were
+        // already verified above without re-entering this lock.
+        let _repair_lock = self.lock_object_repair()?;
         let target = self.object_path(want);
         self.object_dir(want)?;
         fs::rename(staged, &target)?;
@@ -441,6 +588,80 @@ impl Store {
         let digest = crate::sha256_of(bytes);
         self.put(namespace, &mut &bytes[..], &digest)?;
         Ok(digest)
+    }
+
+    /// Verification-aware, self-healing store of `bytes` under their
+    /// SHA-256 digest (PR#399 R3 F1d).
+    ///
+    /// - If the target object already exists and verifies
+    ///   ([`OnDamage::Keep`], so a corrupt target is not deleted by the
+    ///   probe), this is a dedup: its mtime is refreshed and a use is
+    ///   recorded; the answer is `(digest, false)`.
+    /// - If the target is missing or corrupt, the bytes are staged in
+    ///   `tmp/`, flushed, `sync_all`ed, made read-only (`0444`), renamed
+    ///   over the target (an existing `0444` inode is replaced because the
+    ///   shard directory is writable), and the parent shard directory is
+    ///   fsynced. The answer is `(digest, true)` — a freshly written or
+    ///   repaired object.
+    ///
+    /// The gateway's plain/chunk PUT path uses this so re-PUTting a corrupt
+    /// chunk or object repairs it and reports `stored: true`.
+    pub fn put_or_repair_bytes(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+    ) -> Result<(Digest, bool), CasError> {
+        check_name("namespace", namespace)?;
+        let digest = crate::sha256_of(bytes);
+        let persistent = crate::gc::is_persistent_namespace(namespace);
+        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
+        // The repair lock serializes this probe-and-rename critical section
+        // against damage-driven `read_with(OnDamage::Remove)` unlinks
+        // (PR#399 R5 P1-2). The probe itself uses `OnDamage::Keep`, so it
+        // never re-enters the lock.
+        let _repair_lock = self.lock_object_repair()?;
+        let target = self.object_path(&digest);
+        // P1-1: bound the probe read to the incoming length. A corrupt
+        // on-disk file far larger than `bytes` (e.g. a sparse/truncated
+        // giant) must not drive an unbounded `read_to_end` allocation here;
+        // `TooLarge`/mismatch both fall through to the repair install.
+        let probe = self.read_with_bounded(
+            &digest,
+            OnDamage::Keep,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        );
+        if probe.is_ok() && self.has(&digest) {
+            if persistent {
+                self.refresh_file_mtime(&target)?;
+            }
+            self.touch(namespace, &digest)?;
+            return Ok((digest, false));
+        }
+        let (mut file, staged) = self.temp_file("repair")?;
+        let write_result = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o444)));
+        drop(file);
+        if let Err(error) = write_result {
+            remove_missing_ok(&staged)?;
+            return Err(error.into());
+        }
+        self.object_dir(&digest)?;
+        // Atomic install under the repair lock: any stale Remove reader is
+        // either still hashing its old inode (and will identity-guard its
+        // unlink) or is blocked on this lock until the rename lands.
+        fs::rename(&staged, &target)?;
+        if let Some(parent) = target.parent() {
+            let dir = open_nofollow(parent)?;
+            dir.sync_all()?;
+        }
+        if persistent {
+            self.refresh_file_mtime(&target)?;
+        }
+        self.touch(namespace, &digest)?;
+        Ok((digest, true))
     }
 
     /// Name the object `verified` from `staged`, the file `file` is open
@@ -603,6 +824,43 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Like [`Store::read_plain_bytes`] but refuses to materialize more than
+    /// `max` bytes (PR#399 R3 F1a: the chunk-index read is capped at the
+    /// 4 MiB single-object cap).
+    ///
+    /// Two independent guards bound allocation: the `fstat` length must be
+    /// `<= max` (a sparse or oversized index is rejected before reading), and
+    /// the read is capped at `max + 1` bytes so a file whose metadata lies
+    /// or that grows between `fstat` and read is still rejected rather than
+    /// read unbounded into memory.
+    pub(crate) fn read_plain_bytes_bounded(path: &Path, max: u64) -> Result<Vec<u8>, CasError> {
+        let too_large = |actual: u64| CasError::TooLarge {
+            kind: "bounded plain file",
+            size: usize::try_from(actual).unwrap_or(usize::MAX),
+            max: usize::try_from(max).unwrap_or(usize::MAX),
+        };
+        let file = open_nofollow(path).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                CasError::NotPlain(path.to_path_buf())
+            } else {
+                error.into()
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CasError::NotPlain(path.to_path_buf()));
+        }
+        if meta.len() > max {
+            return Err(too_large(meta.len()));
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+            return Err(too_large(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+        }
+        Ok(bytes)
+    }
+
     /// The namespaces holding an access record of `digest`, sorted: the
     /// users that store it (`artifacts`, `base-cache`, `backup`, `data`,
     /// ...). An object with none belongs to no namespace's lifecycle.
@@ -735,6 +993,83 @@ impl Store {
         let file = self.open_gc_lock()?;
         file.lock_shared()?;
         Ok(GcSharedLock { _file: file })
+    }
+
+    /// Path to the outer refs-journal lock at `<cas_root>/refs.journal.lock`.
+    pub fn refs_journal_lock_path(&self) -> PathBuf {
+        self.root.join(REFS_JOURNAL_LOCK)
+    }
+
+    /// Acquire an exclusive OS-level lock on `<cas_root>/refs.journal.lock`.
+    ///
+    /// This is the single cross-process critical section for a remote
+    /// checkpoint / D6 ref advance: the caller holds the guard across the
+    /// closure verification, the PostgreSQL ref-ledger commit and the
+    /// `refs.journal` append, and persistent GC takes the same lock before
+    /// collecting roots (PR#399 R3 F2). The lock file is opened
+    /// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode `0600`, created when
+    /// absent; a symlink at the lock path is refused.
+    pub fn lock_refs_journal(&self) -> Result<RefsJournalLock, CasError> {
+        let path = self.refs_journal_lock_path();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    CasError::NotPlain(path.clone())
+                } else {
+                    error.into()
+                }
+            })?;
+        if !file.metadata()?.is_file() {
+            return Err(CasError::NotPlain(path));
+        }
+        file.lock()?;
+        Ok(RefsJournalLock { _file: file })
+    }
+
+    /// Path to the object-repair lock at `<cas_root>/.repair.lock`.
+    pub fn object_repair_lock_path(&self) -> PathBuf {
+        self.root.join(OBJECT_REPAIR_LOCK)
+    }
+
+    /// Acquire an exclusive OS-level lock on `<cas_root>/.repair.lock`.
+    ///
+    /// This is the cross-process critical section between a damaged-object
+    /// removal (`read_with`/`read_with_bounded` with [`OnDamage::Remove`])
+    /// and [`Store::put_or_repair_bytes`]'s bounded probe plus staged
+    /// rename install (PR#399 R5 P1-2). The lock file is opened
+    /// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode `0600`, created when
+    /// absent; a symlink at the lock path is refused. It is distinct from
+    /// [`Store::lock_refs_journal`] to avoid any re-entrant lock ordering
+    /// between checkpoint replay and object repair.
+    pub fn lock_object_repair(&self) -> Result<ObjectRepairLock, CasError> {
+        let path = self.object_repair_lock_path();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    CasError::NotPlain(path.clone())
+                } else {
+                    error.into()
+                }
+            })?;
+        if !file.metadata()?.is_file() {
+            return Err(CasError::NotPlain(path));
+        }
+        file.lock()?;
+        Ok(ObjectRepairLock { _file: file })
     }
 
     /// Write `pins/<owner>/<name>`: one digest per line, replaced whole

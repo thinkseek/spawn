@@ -14,7 +14,8 @@
 //! - each open alert that still applies (not about an ended session, not a
 //!   stuck score nothing has confirmed since), of a kind worth acting on
 //!   ([`CRITICAL_ALERT_KINDS`]) or naming its command, and never a low-signal
-//!   kind ([`NOISY_ALERT_KINDS`]): act;
+//!   kind ([`NOISY_ALERT_KINDS`]); a kind [`ALL_ALERT_KINDS`] does not list
+//!   (one a newer server raises) is shown fail-open: act, never hidden;
 //! - each approval of a live pane (`/api/approvals`): a prompt's answers,
 //!   a waiting agent's typed reply, or a halted mission's resume.
 //!
@@ -35,8 +36,10 @@ use super::{int, items, text};
 /// A held source asks for the owner this long before its hold expires.
 pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
 
-/// Alert kinds worth the owner's action on Home.
-pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 11] = [
+/// Alert kinds worth the owner's action on Home even when the alert names
+/// no command: outages, stuck or undelivered work, a halted mission, an
+/// owner verdict wait, a failed restore drill and a recorded server error.
+pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 13] = [
     "owner_request_waiting",
     "deploy_failed",
     "integrator_down",
@@ -48,6 +51,12 @@ pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 11] = [
     "task_undelivered",
     "controller_behind",
     "task_parked",
+    // A restore drill that failed: the backups may not restore. No command
+    // acts on it; the owner has to look (ADR-003 review port).
+    "drill_failed",
+    // #448: a redacted server-error/panic episode is an infrastructure
+    // failure the owner must see even though it names no command.
+    "server_error",
 ];
 
 /// Low-signal alert kinds kept to the alerts log, never on Home.
@@ -59,6 +68,50 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
     "message_not_taken",
     "source_away",
     "guardrail_out_of_range",
+];
+
+/// Every alert kind the alert loop raises today, plus `node_lost`, whose
+/// raiser was retired but whose open rows are still read. This is the Rust
+/// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
+/// the alert step must be placed here (always-action, noisy, or
+/// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 36] = [
+    "admission_wait",
+    "agent_stuck",
+    "archive_failed",
+    "backup_budget",
+    "backup_stale",
+    "command_failed",
+    "controller_behind",
+    "core_lines_stale",
+    "cost_budget",
+    "database_size",
+    "deploy_failed",
+    "disk_low",
+    "drill_failed",
+    "gate_base_disagrees",
+    "guardrail_out_of_range",
+    "integrator_down",
+    "judge_down",
+    "memory_low",
+    "message_not_taken",
+    "mission_halted",
+    "mission_idle",
+    "mission_state",
+    "model_auth",
+    "node_lost",
+    "owner_request_waiting",
+    "postgres_crash",
+    "scenario_red",
+    "server_error",
+    "source_away",
+    "task_parked",
+    "task_stalled",
+    "task_state",
+    "task_undelivered",
+    "tmpfs_high",
+    "unverified_landings",
+    "validator_defect",
 ];
 
 /// Whether the owner acts on an item, or only knows of it.
@@ -411,7 +464,15 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                 text(evidence, "command")
             }
             .map(str::to_string);
-            if !CRITICAL_ALERT_KINDS.contains(&kind) && command.is_none() {
+            // Always-action kinds need no command. Every other KNOWN kind
+            // reaches Home only when it names the command that acts on it
+            // (the command-gated placement). A kind outside
+            // [`ALL_ALERT_KINDS`] is one a newer server raises: show it
+            // fail-open as an action item instead of hiding an alert the
+            // owner may need (the web contract pins the known universe;
+            // the web title map falls back to the humanized kind).
+            let known_kind = ALL_ALERT_KINDS.contains(&kind);
+            if !CRITICAL_ALERT_KINDS.contains(&kind) && command.is_none() && known_kind {
                 return None;
             }
             let row = row_of(sources.rows, subject);

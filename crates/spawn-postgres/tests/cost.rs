@@ -12,8 +12,8 @@ use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, Sou
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
-    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, PostgresStore, SessionFile,
-    SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, Listener, PostgresStore,
+    SessionFile, SessionMessage,
 };
 
 mod common;
@@ -496,6 +496,91 @@ fn an_agents_archive_marks_are_replaced_whole_and_owner_only() {
     assert!(
         refused.code() == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
         "{refused}"
+    );
+}
+
+/// PR #313 round 3: a fold that changed the record says so as it commits,
+/// on `spawn_cost` with its schema (`/api/hardware`'s tokens and dollars
+/// read the record, and serve's stream tells the pages: its `cost` frame);
+/// a fold that changed nothing says nothing, and so for the archive's part.
+/// Another schema's notifications (other tests share the database) are not
+/// this schema's.
+#[test]
+fn a_fold_that_changed_the_record_notifies_its_schema_and_one_that_did_not_is_silent() {
+    let (store, schema) = store("cost_notify");
+    let mut listener = store.listen_with_cost().expect("listen");
+    // ADR-003 Finding 5: the bounded `hear` API collapses a pass's matching
+    // cost notices to one `cost_changed` flag. Count the passes that see this
+    // schema's flag over the window; other schemas' folds and `spawn_events`
+    // noise set neither the cost flag nor this count.
+    let cost_signals = |listener: &mut Listener, within: std::time::Duration| -> usize {
+        let deadline = std::time::Instant::now() + within;
+        let mut signals = 0;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let timeout = (deadline - now).min(std::time::Duration::from_millis(50));
+            let wake = listener.hear(timeout, schema.name()).expect("hear");
+            if wake.cost_changed {
+                signals += 1;
+            }
+        }
+        signals
+    };
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_1", "model-x", now),
+        [10, 20, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("record"), 1);
+    assert_eq!(
+        cost_signals(&mut listener, std::time::Duration::from_secs(2)),
+        1,
+        "the fold that recorded a message says so once"
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("again"), 0);
+    assert_eq!(
+        cost_signals(&mut listener, std::time::Duration::from_millis(500)),
+        0,
+        "a fold that changed nothing is silent"
+    );
+    let messages = [archived(
+        &worker.agent,
+        "msg_old",
+        "model-x",
+        now - DAY_MS,
+        7,
+    )];
+    assert_eq!(
+        store
+            .cost_archive_record(&prices(3.0), &messages)
+            .expect("archive")
+            .counted,
+        1
+    );
+    assert_eq!(
+        cost_signals(&mut listener, std::time::Duration::from_secs(2)),
+        1,
+        "so does the archive's part when it added a message"
+    );
+    assert_eq!(
+        store
+            .cost_archive_record(&prices(3.0), &messages)
+            .expect("archive again")
+            .counted,
+        0
+    );
+    assert_eq!(
+        cost_signals(&mut listener, std::time::Duration::from_millis(500)),
+        0,
+        "and is silent when it added none"
     );
 }
 
