@@ -4756,9 +4756,17 @@ time.sleep(30)
     /// `EAGAIN` for a full backlog; Darwin/BSD XNU report `ECONNREFUSED`
     /// (and may also report `EAGAIN`), so both are accepted there and the
     /// helper never panics on `ECONNREFUSED`.
-    fn fill_unix_backlog(addr: &rustix::net::SocketAddrUnix) -> Vec<rustix::fd::OwnedFd> {
+    ///
+    /// R15-2: returns the EXACT saturation `Errno` observed on this run
+    /// (strictly `AGAIN` on Linux/Android; `CONNREFUSED` or `AGAIN` on the
+    /// other Unix targets). The assertion/recovery dispatch keys off that
+    /// runtime value instead of a compile-time `cfg`, so the unified helper
+    /// arms compile and are clippy-clean on every target.
+    fn fill_unix_backlog(
+        addr: &rustix::net::SocketAddrUnix,
+    ) -> (Vec<rustix::fd::OwnedFd>, rustix::io::Errno) {
         let mut prefill = Vec::new();
-        let mut saturated = false;
+        let mut saturation_errno: Option<rustix::io::Errno> = None;
         for _ in 0..64 {
             let client = nonblocking_unix_socket().expect("prefill client socket");
             match rustix::net::connect(&client, addr) {
@@ -4766,40 +4774,41 @@ time.sleep(30)
                 // Linux/Android: a saturated accept queue surfaces as EAGAIN.
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 Err(rustix::io::Errno::AGAIN) => {
-                    saturated = true;
+                    saturation_errno = Some(rustix::io::Errno::AGAIN);
                     drop(client);
                     break;
                 }
                 // Darwin/BSD: XNU returns ECONNREFUSED for a full queue (and
                 // for a stale socket); EAGAIN is accepted as saturation too.
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                Err(rustix::io::Errno::CONNREFUSED | rustix::io::Errno::AGAIN) => {
-                    saturated = true;
+                Err(err @ (rustix::io::Errno::CONNREFUSED | rustix::io::Errno::AGAIN)) => {
+                    saturation_errno = Some(err);
                     drop(client);
                     break;
                 }
                 Err(err) => panic!("unexpected prefill connect error: {err}"),
             }
         }
-        assert!(
-            saturated,
+        let saturation_errno = saturation_errno.expect(
             "a backlog=1 listener with no accepts must saturate \
-             (EAGAIN on Linux/Android; ECONNREFUSED/EAGAIN on Darwin/BSD)"
+             (EAGAIN on Linux/Android; ECONNREFUSED/EAGAIN on Darwin/BSD)",
         );
         assert!(
             !prefill.is_empty(),
             "at least one queued prefill connection"
         );
-        prefill
+        (prefill, saturation_errno)
     }
 
-    /// R12 F3 / R14 M1: a `AF_UNIX` listener whose one-slot accept queue is
-    /// saturated and never accepted must make the bounded connector fail at
-    /// the deadline on Linux/Android (`TimedOut`) or immediately with
-    /// `ConnectionRefused` on Darwin/BSD (XNU full-queue semantics), never
-    /// block the worker thread; `open_with_limit` maps the failure to
-    /// `GlobalErrorKind::Unavailable`. The platform-specific kind and
-    /// elapsed-window assertions live in the cfg helpers below.
+    /// R12 F3 / R14 M1 / R15-2: a `AF_UNIX` listener whose one-slot accept
+    /// queue is saturated and never accepted must make the bounded connector
+    /// fail at the deadline when the observed saturation errno is `AGAIN`
+    /// (Linux/Android: `TimedOut`, ~150 ms) or immediately with
+    /// `ConnectionRefused` when the observed errno is `CONNREFUSED`
+    /// (Darwin/BSD XNU full-queue semantics), never block the worker thread;
+    /// `open_with_limit` maps the failure to `GlobalErrorKind::Unavailable`.
+    /// The kind/elapsed assertions dispatch on the runtime-observed errno via
+    /// the unified helpers below (both arms compile on every target).
     #[test]
     fn r12_connect_unix_deadline_full_backlog_times_out() {
         use rustix::net::{SocketAddrUnix, bind, listen};
@@ -4813,16 +4822,16 @@ time.sleep(30)
         bind(&listener, &addr).expect("bind backlog listener");
         listen(&listener, 1).expect("listen backlog 1");
 
-        // Saturate the accept queue deterministically (EAGAIN on Linux;
-        // ECONNREFUSED/EAGAIN on Darwin/BSD — see fill_unix_backlog).
-        let prefill = fill_unix_backlog(&addr);
+        // Saturate the accept queue deterministically and capture the exact
+        // saturation errno (EAGAIN on Linux; CONNREFUSED/EAGAIN on Darwin).
+        let (prefill, saturation_errno) = fill_unix_backlog(&addr);
 
         // The bounded connector must fail within the budget and never block.
         let start = Instant::now();
         let connect_err = connect_unix_deadline(&sock, Instant::now() + Duration::from_millis(150))
             .expect_err("full-backlog connect must fail");
         let connect_elapsed = start.elapsed();
-        r14_assert_backlog_connector_error(&connect_err, connect_elapsed);
+        r14_assert_backlog_connector_error(saturation_errno, &connect_err, connect_elapsed);
 
         // The attach entry point maps the same failure to Unavailable.
         let start = Instant::now();
@@ -4840,82 +4849,104 @@ time.sleep(30)
             GlobalErrorKind::Unavailable,
             "{attach_err}"
         );
-        r14_assert_backlog_open_limit_elapsed(attach_elapsed);
+        r14_assert_backlog_open_limit_elapsed(saturation_errno, attach_elapsed);
 
         drop(prefill);
         drop(listener);
     }
 
-    /// R14 M1 Linux/Android arm of the full-backlog tooth: the saturated
-    /// queue makes the connector retry `EAGAIN` until the 150 ms deadline,
-    /// so the error is exactly `TimedOut` and the elapsed time honors the
-    /// deadline inside `[120 ms, 1 s]`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn r14_assert_backlog_connector_error(err: &std::io::Error, elapsed: Duration) {
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
-        assert!(
-            elapsed >= Duration::from_millis(120),
-            "deadline must be honored (elapsed {elapsed:?} < 120 ms)"
-        );
-        assert!(
-            elapsed <= Duration::from_secs(1),
-            "connect must not pin the thread past the deadline (elapsed {elapsed:?})"
-        );
+    /// R15-2: single saturation-errno dispatcher for the bounded connector's
+    /// error kind and elapsed window. The errno is the one OBSERVED by
+    /// [`fill_unix_backlog`] on this run, so the assertions track the exact
+    /// kernel signal rather than the compile target. `AGAIN` means the
+    /// connector retried to the 150 ms deadline -> `TimedOut` inside
+    /// `[120 ms, 1 s]`; `CONNREFUSED` means the immediate XNU refusal ->
+    /// `ConnectionRefused` within 1 s. Both arms are compiled and referenced
+    /// on every target (the recovery test dispatches the same errno).
+    fn r14_assert_backlog_connector_error(
+        saturation_errno: rustix::io::Errno,
+        err: &std::io::Error,
+        elapsed: Duration,
+    ) {
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+                assert!(
+                    elapsed >= Duration::from_millis(120),
+                    "deadline must be honored (elapsed {elapsed:?} < 120 ms)"
+                );
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "connect must not pin the thread past the deadline (elapsed {elapsed:?})"
+                );
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused,
+                    "observed saturation errno was CONNREFUSED; the connector must fail \
+                     immediately with ConnectionRefused, got {err}"
+                );
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "the refused connect must not block (elapsed {elapsed:?})"
+                );
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
     }
 
-    /// R14 M1 Darwin/BSD arm: XNU reports the full queue as
-    /// `ECONNREFUSED` immediately (a `TimedOut` is accepted only if a BSD
-    /// target surfaces `EAGAIN` and retries to the deadline); the call must
-    /// return non-blockingly within 1 s.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn r14_assert_backlog_connector_error(err: &std::io::Error, elapsed: Duration) {
-        assert!(
-            matches!(
-                err.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
-            ),
-            "Darwin/BSD saturated backlog must surface ConnectionRefused \
-             (or TimedOut), got {err}"
-        );
-        assert!(
-            elapsed <= Duration::from_secs(1),
-            "the refused/timed-out connect must not block (elapsed {elapsed:?})"
-        );
+    /// R15-2: single saturation-errno dispatcher for the `open_with_limit`
+    /// elapsed bound. `AGAIN` honors the 150 ms deadline window
+    /// `[120 ms, 1 s]`; `CONNREFUSED` returns promptly within 1 s.
+    fn r14_assert_backlog_open_limit_elapsed(
+        saturation_errno: rustix::io::Errno,
+        elapsed: Duration,
+    ) {
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                assert!(
+                    elapsed >= Duration::from_millis(120) && elapsed <= Duration::from_secs(1),
+                    "open_with_limit must honor the 150 ms deadline (elapsed {elapsed:?})"
+                );
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                assert!(
+                    elapsed <= Duration::from_secs(1),
+                    "open_with_limit must return promptly on the immediate refusal \
+                     (elapsed {elapsed:?})"
+                );
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
     }
 
-    /// R14 M1 Linux/Android elapsed window for `open_with_limit`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn r14_assert_backlog_open_limit_elapsed(elapsed: Duration) {
-        assert!(
-            elapsed >= Duration::from_millis(120) && elapsed <= Duration::from_secs(1),
-            "open_with_limit must bound the connect (elapsed {elapsed:?})"
-        );
-    }
-
-    /// R14 M1 Darwin/BSD elapsed bound for `open_with_limit`: the immediate
-    /// `ECONNREFUSED` maps to `Unavailable` without waiting the deadline.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn r14_assert_backlog_open_limit_elapsed(elapsed: Duration) {
-        assert!(
-            elapsed <= Duration::from_secs(1),
-            "open_with_limit must return promptly on the immediate refusal \
-             (elapsed {elapsed:?})"
-        );
-    }
-
-    /// R12 F3 / R13 F6 / R14 M1+M5: with the accept queue provably
+    /// R12 F3 / R13 F6 / R14 M1+M5 / R15-2: with the accept queue provably
     /// saturated (the fill helper observes the saturation signal), a
     /// delayed accept frees slots and the bounded connector recovers with
     /// the 13-byte `b"r13-recovered"` liveness payload.
     ///
-    /// Linux/Android uses the R14 M5 deterministic `EAGAIN` rendezvous:
-    /// the connector's `on_eagain` hook counts retries and signals the
-    /// acceptor once immediately before its first backoff sleep; the
-    /// acceptor waits for that signal before its 60 ms settle, making the
-    /// `elapsed >= 50 ms` lower bound scheduler-immune. Darwin/BSD first
+    /// R15-2 dispatches on the OBSERVED saturation errno with no `cfg`
+    /// hiding either recovery helper, so both the `AGAIN` rendezvous tooth
+    /// and the `CONNREFUSED` drain-rendezvous tooth compile and are
+    /// clippy-clean on Linux and macOS alike (on this Linux host the fill
+    /// observes `AGAIN`, so the EAGAIN path executes; the CONNREFUSED path
+    /// is compile-covered and runs on Darwin/BSD where XNU reports
+    /// `ECONNREFUSED`).
+    ///
+    /// `AGAIN` uses the R14 M5 deterministic `EAGAIN` rendezvous: the
+    /// connector's `on_eagain` hook counts retries and signals the acceptor
+    /// once immediately before its first backoff sleep; the acceptor waits
+    /// for that signal before its 60 ms settle, making the
+    /// `elapsed >= 50 ms` lower bound scheduler-immune. `CONNREFUSED` first
     /// observes the immediate `ConnectionRefused` on the saturated queue
-    /// (preserving `ConnectUnreachable`), then drains the prefill peers and
-    /// accepts a subsequent clean connector.
+    /// (preserving `ConnectUnreachable`), then the acceptor drains the
+    /// prefill peers FIFO and signals drain-complete over an mpsc BEFORE the
+    /// main thread issues the recovery connect.
     #[test]
     fn r12_connect_unix_deadline_delayed_accept_recovers() {
         use rustix::net::{SocketAddrUnix, bind, listen};
@@ -4933,26 +4964,33 @@ time.sleep(30)
         // `prefill.len()` is the exact number of queued prefill peers the
         // acceptor must drain before the connector's own connection can be
         // accepted unambiguously.
-        let prefill = fill_unix_backlog(&addr);
+        let (prefill, saturation_errno) = fill_unix_backlog(&addr);
         let prefill_len = prefill.len();
         assert!(prefill_len >= 1, "fill helper must queue at least one peer");
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        r14_recover_linux_eagain_rendezvous(&sock, &listener, prefill_len);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        r14_recover_bsd_refused_then_recover(&sock, &listener, prefill_len);
+        match saturation_errno {
+            rustix::io::Errno::AGAIN => {
+                r14_recover_eagain_rendezvous(&sock, &listener, prefill_len);
+            }
+            rustix::io::Errno::CONNREFUSED => {
+                r14_recover_connrefused_then_recover(&sock, &listener, prefill_len);
+            }
+            other => {
+                unreachable!("fill_unix_backlog only returns AGAIN or CONNREFUSED, got {other}")
+            }
+        }
 
         drop(prefill);
         drop(listener);
     }
 
-    /// R14 M5 Linux/Android recovery tooth with a deterministic EAGAIN
-    /// rendezvous. The acceptor thread waits for the connector's first
-    /// EAGAIN hook signal, settles 60 ms, drains exactly `prefill_len`
+    /// R14 M5 / R15-2 `AGAIN` recovery tooth with a deterministic EAGAIN
+    /// rendezvous (compiled on every target; selected at runtime when the
+    /// fill observed `AGAIN`). The acceptor thread waits for the connector's
+    /// first EAGAIN hook signal, settles 60 ms, drains exactly `prefill_len`
     /// queued prefill accepts (FIFO), then accepts the retrying connector
     /// as the NEXT connection and writes `b"r13-recovered"`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn r14_recover_linux_eagain_rendezvous(
+    fn r14_recover_eagain_rendezvous(
         sock: &Path,
         listener: &rustix::fd::OwnedFd,
         prefill_len: usize,
@@ -5076,35 +5114,44 @@ time.sleep(30)
         drop(stream);
     }
 
-    /// R14 M1 Darwin/BSD recovery tooth: while the queue is still saturated
-    /// the connector must fail IMMEDIATELY with `ConnectionRefused` (XNU
+    /// R15-2 `CONNREFUSED` recovery tooth (the former cfg-gated BSD tooth,
+    /// now compiled on every target and selected at runtime when the fill
+    /// observed `CONNREFUSED`). While the queue is still saturated the
+    /// connector must fail IMMEDIATELY with `ConnectionRefused` (XNU
     /// full-backlog semantics, preserving `ConnectUnreachable` and never
-    /// retrying); then the acceptor drains `prefill_len` queued peers and
-    /// accepts a subsequent `connect_unix_deadline` that reads the
-    /// `b"r13-recovered"` payload.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn r14_recover_bsd_refused_then_recover(
+    /// retrying); then the acceptor drains `prefill_len` queued peers FIFO
+    /// and signals drain-complete over an mpsc channel ONLY after the last
+    /// prefill accept is held — the R15 drain race fix: the main thread
+    /// waits on `drained_rx` before issuing the recovery connect, so that
+    /// connect can never race the final prefill drain. The acceptor then
+    /// accepts the post-drain connector and writes `b"r13-recovered"`.
+    fn r14_recover_connrefused_then_recover(
         sock: &Path,
         listener: &rustix::fd::OwnedFd,
         prefill_len: usize,
     ) {
         use rustix::net::accept;
+        use std::sync::mpsc;
 
-        // First connector against the still-saturated queue: immediate
+        // (i) First connector against the still-saturated queue: immediate
         // ConnectionRefused, non-blocking.
         let start = Instant::now();
         let refused = connect_unix_deadline(sock, Instant::now() + Duration::from_secs(2))
-            .expect_err("a saturated Darwin/BSD queue must refuse immediately");
+            .expect_err("a saturated CONNREFUSED queue must refuse immediately");
         let refused_elapsed = start.elapsed();
         assert_eq!(
             refused.kind(),
             std::io::ErrorKind::ConnectionRefused,
-            "Darwin/BSD saturation must surface ConnectionRefused, got {refused}"
+            "CONNREFUSED saturation must surface ConnectionRefused, got {refused}"
         );
         assert!(
-            refused_elapsed <= Duration::from_millis(1_000),
+            refused_elapsed <= Duration::from_secs(1),
             "the refused connect must be non-blocking; took {refused_elapsed:?}"
         );
+
+        // (ii) Drain-complete rendezvous. The sender moves into the acceptor
+        // thread; the receiver stays on the main thread.
+        let (drained_tx, drained_rx) = mpsc::channel::<()>();
 
         let acceptor_listener =
             rustix::io::dup(listener).expect("dup listener for the acceptor thread");
@@ -5120,7 +5167,7 @@ time.sleep(30)
                             break;
                         }
                         // XNU may report either saturation errno on accept.
-                        Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::CONNREFUSED) => {
+                        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::CONNREFUSED) => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(err) => panic!("drain prefill accept failed: {err}"),
@@ -5128,6 +5175,11 @@ time.sleep(30)
                 }
                 drained.push(accepted.expect("a queued prefill connection to drain"));
             }
+
+            // (iii) Every prefill peer is accepted and held (`drained` keeps
+            // the fds alive until thread exit): only now signal the main
+            // thread that the backlog is drained.
+            drained_tx.send(()).expect("signal prefill backlog drained");
 
             // The next accepted connection is the clean post-drain connector.
             let connector_server = {
@@ -5139,7 +5191,7 @@ time.sleep(30)
                             found = Some(stream);
                             break;
                         }
-                        Err(rustix::io::Errno::AGAIN) => {
+                        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::CONNREFUSED) => {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(err) => panic!("recovered connector accept failed: {err}"),
@@ -5149,7 +5201,16 @@ time.sleep(30)
             };
             rustix::io::write(&connector_server, b"r13-recovered")
                 .expect("write liveness byte to the recovered server end");
+            // `drained` and `connector_server` drop at thread exit, after the
+            // write has been handed to the kernel socket buffer.
         });
+
+        // (iv) Wait for the drain rendezvous BEFORE the recovery connect. A
+        // 5 s bound turns a broken acceptor into a failing test instead of a
+        // hang.
+        drained_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acceptor must drain prefill peers before recovery connect");
 
         let start = Instant::now();
         let mut stream = connect_unix_deadline(sock, Instant::now() + Duration::from_secs(2))
