@@ -5,13 +5,14 @@
 //! is rewritten with no relay and its resume recheck fails it cleanly
 //! instead of launching through the removed endpoint.
 
+use std::net::TcpListener;
 use std::sync::Arc;
 
 use super::rig::{command_outcome, drive_work};
 use super::{Bridge, BridgeConfig};
 use crate::bridge::config::ModelRelay;
 use crate::bridge::prompt_state::PreparedStart;
-use crate::command::{CommandAction, Outcome, Submission};
+use crate::command::{Claimed, CommandAction, Outcome, Submission};
 use crate::event::{ENGINE, EventKind, GlobalPosition, LaunchSummary, ModelProfile};
 use crate::id::{AgentId, CommandId, IdempotencyKey, Principal, SessionId};
 use crate::memory::MemoryStore;
@@ -177,4 +178,117 @@ fn a_cheap_prepared_start_fails_resume_cleanly_after_its_relay_is_removed() {
             )
         });
     assert!(!launched, "no execution launches through the removed relay");
+}
+
+/// A minimal leased start for a direct `Bridge::engine_settings` call.
+fn claimed_cheap() -> Claimed {
+    Claimed {
+        command_id: CommandId(42),
+        attempt: 1,
+        agent_id: AgentId::new("agent_settings_r3").expect("agent"),
+        session_id: SessionId::new("session_settings_r3").expect("session"),
+        principal: "tester".to_string(),
+        created_at_ms: 0,
+        action: serde_json::json!({"type": "start", "engine": ENGINE, "prompt": "go"}),
+    }
+}
+
+/// R3 P1-6: the message helper is pure (it opens no socket) and carries the
+/// relay origin for a configured endpoint and the missing-relay guidance
+/// when none is configured.
+#[test]
+fn cheap_relay_blocked_message_is_pure_and_canonical() {
+    let message = super::super::session_setup::cheap_relay_blocked_message(Some(&relay(
+        "http://127.0.0.1:8791",
+    )));
+    assert!(
+        message.contains("the cheap profile needs the model relay"),
+        "{message}"
+    );
+    assert!(message.contains("is unreachable"), "{message}");
+    assert!(message.contains("127.0.0.1:8791"), "{message}");
+
+    let none = super::super::session_setup::cheap_relay_blocked_message(None);
+    assert!(
+        none.contains("none is configured (SPAWN_MODEL_RELAY)"),
+        "{none}"
+    );
+
+    // The shared probe helper still gates on the single probe: a live
+    // listener is reachable and a cheap unlabelled start is not blocked.
+    let up = TcpListener::bind("127.0.0.1:0").expect("a live relay port");
+    let port = up.local_addr().expect("addr").port();
+    let live = relay(&format!("http://127.0.0.1:{port}"));
+    assert!(live.reachable(), "the listener accepts the probe");
+    assert_eq!(
+        super::super::session_setup::cheap_relay_blocked(Some(&live), ModelProfile::Cheap, None),
+        None
+    );
+    // A labelled or default start never probes the relay for the cheap gate.
+    let dead = relay("http://127.0.0.1:1");
+    assert_eq!(
+        super::super::session_setup::cheap_relay_blocked(
+            Some(&dead),
+            ModelProfile::Cheap,
+            Some("gemini-pro")
+        ),
+        None
+    );
+    assert_eq!(
+        super::super::session_setup::cheap_relay_blocked(Some(&dead), ModelProfile::Default, None),
+        None
+    );
+    drop(up);
+}
+
+/// R3 P1-6: `engine_settings` samples reachability exactly once. When that
+/// first probe fails the Cheap arm returns the canonical message as `Err`
+/// cleanly — with no second probe and no `.expect()` that could panic if the
+/// relay recovered between the two probes (the R2 defect). The relay then
+/// comes back on the same endpoint and the next call succeeds.
+#[test]
+fn engine_settings_cheap_dead_relay_errors_cleanly_then_recovers() {
+    // A port with no listener: the loopback connect is refused immediately.
+    let down = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = down.local_addr().expect("local addr").port();
+    drop(down);
+
+    let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+    let store = Arc::new(MemoryStore::new("relay-settings-r3", clock));
+    let mut bridge = Bridge::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store,
+        BridgeConfig::new("tester"),
+    );
+    bridge.set_model_relay(Some(relay(&format!("http://127.0.0.1:{port}"))));
+    let claimed = claimed_cheap();
+
+    // The single sampled probe fails: the result is a clean Err carrying the
+    // pure message. A panic here (old double-probe `.expect()` path) fails
+    // the test outright.
+    let mut report = super::super::report::TickReport::default();
+    let error = bridge
+        .engine_settings(&claimed, ModelProfile::Cheap, &mut report)
+        .expect_err("a cheap start behind a dead relay is refused");
+    assert!(
+        error.contains("the cheap profile needs the model relay"),
+        "{error}"
+    );
+    assert!(error.contains("is unreachable"), "{error}");
+    assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+
+    // The relay recovers immediately on the same endpoint; the next call
+    // samples it once and returns the launch settings.
+    let _up = TcpListener::bind(("127.0.0.1", port)).expect("the relay recovers on the same port");
+    let mut report = super::super::report::TickReport::default();
+    let (out_relay, _config_dir, summary) = bridge
+        .engine_settings(&claimed, ModelProfile::Cheap, &mut report)
+        .expect("the recovered relay serves the cheap start");
+    assert_eq!(
+        out_relay.as_ref().map(|r| r.url.as_str()),
+        Some(format!("http://127.0.0.1:{port}").as_str())
+    );
+    assert_eq!(summary.relay_url, Some(format!("http://127.0.0.1:{port}")));
 }

@@ -151,17 +151,25 @@
 # the missions repo (`spawn mission hold`), so no task lands while the gate
 # judges against a fixed main and the verdict's base stays the live main;
 # spawn-integrate keeps running (every gate, every other source, objective
-# assignment). Once it holds the deploy lock, this script releases that hold
-# (`spawn mission release`) on every exit path: after a success, once main
-# moved forward and `spawn mission moved` recorded it (the tasks that waited
-# land at the next pass, judged again on the new main), and after any
-# failure (after a pending deploy is completed and the services restarted).
-# A release with no hold records nothing, and a release that fails is said,
-# never the deploy's failure. A deploy refused by the lock leaves the hold to
-# the deploy that holds the lock, and so does one refused for its
-# SPAWN_DEPLOY_DRAIN_SECS or SPAWN_DEPLOY_MIRROR_SECS: those checks come
-# before the lock, so the hold may be a running deploy's, and the refusal
-# says the hold stays. So does one refused for its spawn.env
+# assignment). Once it holds the deploy lock, this script releases the hold
+# it owns (`spawn mission release --expect-hold <id>` on a CAS-capable
+# binary, the exact id hold_landings recorded or renewed) on every exit path:
+# after a success, once main moved forward and `spawn mission moved`
+# recorded it (the tasks that waited land at the next pass, judged again on
+# the new main), and after any failure (after a pending deploy is completed
+# and the services restarted). A CAS mismatch means a newer hold replaced
+# ours; that newer hold is logged and left intact. A release with no hold
+# records nothing, and a release that fails is said, never the deploy's
+# failure. hold_landings fails closed if `spawn mission list` fails or its
+# `.holds` is not an array, and Case 1 acquires with `--if-unheld` so a hold
+# won in the race is not stolen; a manual operator hold is never released.
+# The pending-completion path calls hold_landings twice in one process; the
+# second call recognizes the hold this deploy already owns and renews its
+# exact id atomically. A deploy refused by the lock leaves the hold to the
+# deploy that holds the lock, and so does one refused for its
+# SPAWN_DEPLOY_DRAIN_SECS (capped at 85800) or SPAWN_DEPLOY_MIRROR_SECS:
+# those checks come before the lock, so the hold may be a running deploy's,
+# and the refusal says the hold stays. So does one refused for its spawn.env
 # (check_env_file): that check runs once the lock is held but before the
 # exit handler is set, so nothing is released, and the refusal says the hold
 # stays. A hold left by
@@ -186,14 +194,24 @@
 # unchecked is not checked. A held source's tasks were never pushed, and
 # stop nothing.
 #
-# Gates outlive the integrator (gate v2 step 2). When the installed binary
-# runs its gates in systemd user units of their own (its startup line says
-# so; read from the file), stopping the integrator stops no gate: the deploy
-# stops it at once, no drain, also for a pending deploy, and the integrator
-# that starts after it adopts each running gate and records it once. The
-# controller a running judging's gate came from is kept until that judging
-# is gone (deploy/controller.sh). What follows is for a binary without that:
-# the deploy that installs it drains the one before, as before.
+# Gates outlive the integrator (gate v2 step 2). The running integrator
+# records its gate mode atomically at startup in
+# <SPAWN_GATE_ENV_FILE>.mode as "<MainPID> units" or "<MainPID> children"
+# (0600; spawn-cli gate::write_gate_mode). The deploy decides the stop mode
+# ONCE from that record with a strict whole-token match against systemctl's
+# numeric MainPID: only an exact "<pid> units" line means the gates run in
+# systemd user units of their own (spawn-gate-*), so the deploy stops the
+# integrator at once, no drain, also for a pending deploy, and the
+# integrator that starts after it adopts each running gate and records it
+# once. A missing/non-numeric MainPID, a "children" record, a stale pid or
+# an unreadable marker fails CLOSED to draining; the installed binary's
+# strings are never used as a mode fallback. The decision is re-verified
+# immediately before the stop: if the MainPID or marker changed in between,
+# the deploy refuses (stopped stays 0, nothing is killed or drained) and says
+# so. The controller a running judging's gate came from is kept until that
+# judging is gone (deploy/controller.sh). What follows is for a
+# children-mode integrator: the deploy that installs it drains the one
+# before, as before.
 #
 # Draining. Stopping the integrator used to kill every gate it ran, which
 # then started again from nothing (24 gates, 9.7 gate-hours in the 72 h to
@@ -203,8 +221,10 @@
 # is running, the deploy runs `spawn integrate --drain` first: the
 # integrator starts no gate, lets the running ones record their verdicts and
 # exits 0. The deploy waits at most SPAWN_DEPLOY_DRAIN_SECS (default 3600,
-# a whole number from 1 to 86400, refused before anything else otherwise),
-# then stops the unit at once either way: it restarts an integrator that
+# a whole number from 1 to 85800: drain plus the 600 s landing-hold margin
+# must fit the Rust hold's 86400 s cap with no clipping; refused before
+# anything else otherwise), then stops the unit at once either way: it
+# restarts an integrator that
 # exited after RestartSec (10 s), and a stop in that wait cancels it. That
 # stop never drains again: spawn-integrate.service makes a SIGTERM a drain
 # request (SPAWN_INTEGRATE_TERM=drain), so the deploy sends SIGKILL to the
@@ -292,6 +312,19 @@ mirror_secs=${SPAWN_DEPLOY_MIRROR_SECS:-60}
 deploy_hold_id=""
 release_owner_gate_hold=0
 hold_landings_ran=0
+# R3 P1-2/P1-3: the exact hold id this deploy must release. CAS releases
+# pass --expect-hold so a newer hold that replaced ours is never touched;
+# early_id/early_reason carry the one hold inspected on the pre-trap path.
+early_id=""
+early_reason=""
+# R3 P1-4/P1-5: the stop mode is decided ONCE in hold_landings from the
+# running integrator's PID-stamped mode record, and stop_integrator consumes
+# the decision instead of re-probing (a mode change between the two is a
+# refusal, never a silent drain/kill). deploy_stop_mode is now|units|drain;
+# deploy_stop_units_pid is the MainPID the units record named at decision
+# time.
+deploy_stop_mode=""
+deploy_stop_units_pid=""
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set}
 edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 core_sock_timeout_secs=${SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS:-15}
@@ -1603,8 +1636,11 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 
 # The drain's bound (header, "Draining"), checked before anything is done.
-[[ $drain_secs =~ ^[1-9][0-9]*$ ]] && [ "${#drain_secs}" -le 5 ] && [ "$drain_secs" -le 86400 ] ||
-  die "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400, not '$drain_secs'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+# Capped at 85800 so drain_secs + the 600 s landing-hold margin is exactly
+# the Rust hold bound 86400 with no clipping: the hold TTL the deploy asks
+# for must always be representable and must cover the whole wait.
+[[ $drain_secs =~ ^[1-9][0-9]*$ ]] && [ "${#drain_secs}" -le 5 ] && [ "$drain_secs" -le 85800 ] ||
+  die "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 85800 (drain plus the 600s hold margin must fit the 86400s hold cap), not '$drain_secs'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
 # The mirror's bound (header, "The mirror"), checked as early.
 [[ $mirror_secs =~ ^[1-9][0-9]?$ ]] && [ "$mirror_secs" -le 60 ] ||
   die "SPAWN_DEPLOY_MIRROR_SECS must be a whole number of seconds from 1 to 60, not '$mirror_secs'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
@@ -1678,38 +1714,75 @@ check_env_file() {
 }
 check_env_file "$live/spawn.env"
 
-# release_hold: end the hold on the missions repo this deploy owns: the one
-# hold_landings acquired or renewed (deploy_hold_id), or a pre-existing
-# deploy/hold.sh "owner gate ..." hold (release_owner_gate_hold), whose
-# documented contract is that the deploy releases it on every exit path.
-# Never fails: a release that cannot run is said, and the hold then expires
-# on its own. Its own environment, so it runs on any exit. When the exit
-# trap fires before hold_landings ran, inspect once and release ONLY an
-# "owner gate " hold; a pre-existing manual operator hold (any other
-# reason) is never released by a deploy that did not take ownership.
+# hold_cas_supported: the installed binary speaks the R3 hold CAS flags
+# (`mission hold --if-unheld | --expect-hold <id>`, `mission release
+# --expect-hold <id>`). The capability is read from the binary's own usage
+# text, never probed by running it; an older binary keeps the plain path.
+hold_cas_supported() {
+  LC_ALL=C grep -aqF -- '--expect-hold' "$live/bin/spawn" 2>/dev/null &&
+    LC_ALL=C grep -aqF -- '--if-unheld' "$live/bin/spawn" 2>/dev/null
+}
+
+# mission_holds_json: print `spawn mission list` JSON with the live
+# environment sourced. Returns the spawn command's status; callers decide
+# fail-closed (hold_landings) vs tolerant (the exit trap).
+mission_holds_json() {
+  set -a && . "$live/spawn.env" && set +a &&
+    "$live/bin/spawn" mission list 2>/dev/null
+}
+
+# release_owned_hold <hold-id>: release ONLY the exact hold id this deploy
+# owns. On a CAS-capable binary the release carries --expect-hold <id>, so a
+# newer hold that replaced ours is never deleted; the CAS mismatch envelope
+# names it in skipped_active_hold. An older binary gets the plain release.
+# Echoes the combined output; returns the command's exit status.
+release_owned_hold() {
+  local target=$1
+  if hold_cas_supported; then
+    set -a && . "$live/spawn.env" && set +a &&
+      "$live/bin/spawn" mission release --source "$missions" --expect-hold "$target" 2>&1
+  else
+    set -a && . "$live/spawn.env" && set +a &&
+      "$live/bin/spawn" mission release --source "$missions" 2>&1
+  fi
+}
+
+# release_hold: end the hold this deploy owns on every exit path. The exact
+# owned id (deploy_hold_id) is released with a CAS expectation; when the
+# CAS answer says a newer hold replaced ours (skipped_active_hold), that
+# newer hold is logged and left intact. When the exit trap fires before
+# hold_landings ran (or an owner-gate id was not recorded), inspect once and
+# release ONLY an "owner gate " hold by its exact id; a pre-existing manual
+# operator hold (any other reason) is never released by a deploy that did not
+# take ownership. Never fails the deploy: a release that cannot run is said,
+# and the hold then expires on its own.
 release_hold() {
-  local released hold
-  if [ -n "${deploy_hold_id-}" ] || [ "${release_owner_gate_hold-0}" = 1 ]; then
-    if released=$(set -a && . "$live/spawn.env" && set +a &&
-      "$live/bin/spawn" mission release --source "$missions" 2>&1); then
+  local released hold waiting skipped
+  if [ -n "${deploy_hold_id-}" ]; then
+    if released=$(release_owned_hold "$deploy_hold_id"); then
       hold=$(printf '%s' "$released" | jq -r '.released // empty' 2>/dev/null) || hold=""
-      if [ -n "$hold" ]; then
-        say "released the owner's hold $hold on $missions (tasks waiting behind it: $(printf '%s' "$released" | jq -c '.waiting' 2>/dev/null || echo '?'))"
+      skipped=$(printf '%s' "$released" | jq -r '.skipped_active_hold // empty' 2>/dev/null) || skipped=""
+      if [ -n "$skipped" ] && [ "$skipped" != "$deploy_hold_id" ]; then
+        say "our hold $deploy_hold_id was replaced by a newer hold $skipped on $missions; the newer hold is left intact (it expires on its own)"
+      elif [ -n "$hold" ]; then
+        waiting=$(printf '%s' "$released" | jq -c '.waiting' 2>/dev/null || echo '?')
+        say "released the owner's hold $hold on $missions (tasks waiting behind it: $waiting)"
+      else
+        say "the owner's hold $deploy_hold_id on $missions was already gone (the release recorded nothing)"
       fi
     else
-      printf 'deploy: could not release the owner'\''s hold on %s (%s); it expires on its own, or: spawn mission release --source %s\n' \
-        "$missions" "$(printf '%s' "$released" | head -c 300 | tr '\n' ' ')" "$missions" >&2
+      printf 'deploy: could not release the owner'\''s hold %s on %s (%s); it expires on its own, or: spawn mission release --source %s\n' \
+        "$deploy_hold_id" "$missions" "$(printf '%s' "$released" | head -c 300 | tr '\n' ' ')" "$missions" >&2
     fi
     return 0
   fi
-  if [ "${hold_landings_ran-0}" = 0 ]; then
-    local early holds early_id early_reason
-    holds=$(set -a && . "$live/spawn.env" && set +a && "$live/bin/spawn" mission list 2>/dev/null) || holds=""
+  if [ "${hold_landings_ran-0}" = 0 ] || [ "${release_owner_gate_hold-0}" = 1 ]; then
+    local holds
+    holds=$(mission_holds_json) || holds=""
     early_id=$(printf '%s' "$holds" | jq -r --arg s "$missions" '[.holds[]? | select(.source == $s)] | first | .hold // empty' 2>/dev/null) || early_id=""
     early_reason=$(printf '%s' "$holds" | jq -r --arg s "$missions" '[.holds[]? | select(.source == $s)] | first | .reason // ""' 2>/dev/null) || early_reason=""
     if [ -n "$early_id" ] && [[ $early_reason == "owner gate "* ]]; then
-      if released=$(set -a && . "$live/spawn.env" && set +a &&
-        "$live/bin/spawn" mission release --source "$missions" 2>&1); then
+      if released=$(release_owned_hold "$early_id"); then
         hold=$(printf '%s' "$released" | jq -r '.released // empty' 2>/dev/null) || hold=""
         say "released the pre-existing owner-gate hold $hold on $missions"
       else
@@ -1885,40 +1958,42 @@ if [ -n "$mirror" ]; then
   done <<<"$mirror_urls"
 fi
 
-# units_supported: the installed binary runs its gates in systemd user units
-# of their own (gate v2 step 2; its startup line names them, read from the
-# file, nothing is run to ask), so stopping the integrator stops no gate:
-# the next one adopts them.
-units_supported() {
-  LC_ALL=C grep -aqF 'gates run in systemd user units (spawn-gate-*)' "$live/bin/spawn" 2>/dev/null
+# gate_mode_file: the PID-stamped mode record the running integrator writes
+# next to its gate-env file (spawn-cli gate::write_gate_mode): the first
+# line is "<pid> units" or "<pid> children", written atomically mode 0600.
+gate_mode_file() {
+  printf '%s.mode' "${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}"
 }
 
-# integrator_uses_units: the ACTUAL running integrator's gate mode, not the
-# installed binary's string. The persistent integrator writes
-# <SPAWN_GATE_ENV_FILE>.mode atomically at startup ("<pid> units" or
-# "<pid> children", 0600, see spawn-cli gate::write_gate_mode). A numeric
-# MainPID is authoritative: return 0 only on an exact "<pid> units" record;
-# a "children" record, a stale pid or a missing/unreadable file fails CLOSED
-# to draining. When systemctl reports no numeric MainPID (legacy unit or a
-# fake systemctl without FAKE_INTEGRATOR_PID), a mode file ending in
-# " children" still forces the drain; otherwise fall back to the binary
-# marker grep for backward compatibility.
-integrator_uses_units() {
-  local pid mode_file content
+# units_mode_pid: the STRICT P1-4 read of the RUNNING integrator's gate
+# mode. Prints the MainPID and returns 0 ONLY when systemctl reports a
+# positive numeric MainPID AND the mode file is readable AND its first line
+# is exactly "<that pid> units". The exact comparison (the record carries a
+# trailing space before "units" and the pid is the whole token) means pid 42
+# never matches a record stamped 4242 or a lookalike "42429 units". Returns 1
+# with no output for every other state: no numeric MainPID (legacy unit or a
+# fake systemctl without FAKE_INTEGRATOR_PID), a "children" record, a stale
+# pid, an unreadable/replaced marker. There is deliberately NO binary-grep
+# fallback: the installed binary's strings say what it can do, not what the
+# integrator actually chose at startup; every mismatch fails CLOSED to drain.
+units_mode_pid() {
+  local pid content mode_file
   pid=$(systemctl --user show -p MainPID --value spawn-integrate 2>/dev/null) || pid=""
-  mode_file="${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode"
-  if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
-    if [ -r "$mode_file" ] && IFS= read -r content <"$mode_file" 2>/dev/null; then
-      [ "$content" = "$pid units" ] && return 0
-    fi
-    return 1
-  fi
-  if [ -r "$mode_file" ] && IFS= read -r content <"$mode_file" 2>/dev/null; then
-    case $content in
-      *" children") return 1 ;;
-    esac
-  fi
-  units_supported
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  mode_file=$(gate_mode_file)
+  [ -r "$mode_file" ] || return 1
+  IFS= read -r content <"$mode_file" 2>/dev/null || return 1
+  [ "$content" = "$pid units" ] || return 1
+  printf '%s' "$pid"
+}
+
+# integrator_uses_units: boolean wrapper for the hold_landings need
+# calculation. The stop decision itself is captured once (see
+# deploy_stop_mode/deploy_stop_units_pid) and re-verified in stop_integrator.
+integrator_uses_units() {
+  local pid
+  pid=$(units_mode_pid 2>/dev/null) || return 1
+  [ -n "$pid" ]
 }
 
 # drain_supported: the installed binary has `spawn integrate --drain` (its
@@ -1929,33 +2004,52 @@ drain_supported() {
 }
 
 # hold_landings [now]: no task lands on the missions repo while the integrator
-# drains or stops, nor until this deploy ends (header, "Draining"). The hold
-# decision preserves a pre-existing operator hold:
-#   Case 1 no active hold: take the deploy's own with a TTL covering the wait
-#     (SPAWN_SOURCE_HOLD_SECS=$hold_ttl after sourcing spawn.env).
-#   Case 2 an active "owner gate " hold (deploy/hold.sh): this deploy owns
-#     its release at exit; renew it (same reason, enlarged TTL) only when
-#     its remaining bound is shorter than the deploy's need.
-#   Case 3 any other reason (a manual operator hold): never own or release
-#     it; if its remaining bound cannot cover the wait, die BEFORE stopping
-#     the integrator with a stable refusal phrase; otherwise leave it and
-#     log that it survives the deploy.
+# drains or stops, nor until this deploy ends (header, "Draining"). The stop
+# mode is decided ONCE here (R3 P1-5) and published in deploy_stop_mode
+# (now|units|drain) plus deploy_stop_units_pid; stop_integrator consumes the
+# decision and re-verifies the units record before acting. The hold decision
+# preserves ownership and pre-existing holds:
+#   Case 1  no active hold: take the deploy's own with a TTL covering the wait
+#     (SPAWN_SOURCE_HOLD_SECS=$hold_ttl after sourcing spawn.env), atomically
+#     with --if-unheld on a CAS-capable binary so a hold won in the list→hold
+#     race is not stolen (a 40001 conflict fails the deploy closed).
+#   Case 1b the active hold is the one THIS deploy already owns: the pending
+#     completion calls hold_landings with `now` first and the main path calls
+#     it again in the same process (P1-3). Keep ownership; when the remaining
+#     bound is shorter than the new need, renew atomically with
+#     --expect-hold <our id> and record the renewed id; an operator who
+#     replaced our hold makes existing_id differ and falls through to Case 3.
+#   Case 2  an active "owner gate " hold (deploy/hold.sh) we do not own: this
+#     deploy takes its release contract; renew with --expect-hold <id> when
+#     its remaining bound is shorter than the need.
+#   Case 3  any other reason (a manual operator hold, or our id replaced by an
+#     operator): never own or release it; clear our ownership ids so the exit
+#     trap cannot name the new hold; if its remaining bound cannot cover the
+#     wait, die BEFORE stopping the integrator with a stable refusal phrase;
+#     otherwise leave it and log that it survives the deploy.
 # `now` marks the pending-completion path, which stops without a drain; unit
-# mode (integrator_uses_units) likewise stops at once, so both need only the
-# 600 s margin. The main path needs drain_secs + 600. Every TTL is bounded
-# to the Rust hold_bound range 1..=86400. Run before `stopped=1`: a refusal
-# or a hold that cannot be taken stops the deploy with the integrator
-# untouched.
+# mode (strict PID+marker match) likewise stops at once, so both need only
+# the 600 s margin. The main path needs drain_secs + 600; the early bound cap
+# (85800) makes that at most the Rust hold bound 86400 with no clipping. Run
+# before `stopped=1`: a refusal or a hold that cannot be taken stops the
+# deploy with the integrator untouched.
 hold_landings() {
   hold_landings_ran=1
   local now_arg="${1-}" now_ms need_secs configured_hold_secs hold_ttl
   now_ms=$(date +%s%3N)
+  # --- the single stop-mode decision (P1-5) ---
+  deploy_stop_units_pid=""
   if [ "$now_arg" = now ]; then
+    deploy_stop_mode=now
     need_secs=600
-  elif integrator_uses_units; then
+  elif deploy_stop_units_pid=$(units_mode_pid 2>/dev/null); then
+    deploy_stop_mode=units
     need_secs=600
   else
+    deploy_stop_mode=drain
     need_secs=$((drain_secs + 600))
+    # The early cap guarantees need_secs <= 86400; the clamp is a
+    # defense-in-depth no-op for any internal caller.
     [ "$need_secs" -le 86400 ] || need_secs=86400
   fi
   configured_hold_secs=${SPAWN_SOURCE_HOLD_SECS-}
@@ -1968,18 +2062,27 @@ hold_landings() {
   [ "$hold_ttl" -ge "$need_secs" ] || hold_ttl=$need_secs
   [ "$hold_ttl" -le 86400 ] || hold_ttl=86400
 
-  local holds existing_id existing_reason existing_expires_ms rem_secs
-  holds=$(set -a && . "$live/spawn.env" && set +a && "$live/bin/spawn" mission list 2>/dev/null) || holds=""
+  # --- fail-closed hold list (P1-2): a list failure or a non-array shape
+  # means the ownership state is unknown; never guess a Case 1 acquire. ---
+  local holds list_rc=0
+  holds=$(mission_holds_json) || list_rc=$?
+  if [ "$list_rc" -ne 0 ] || ! printf '%s' "$holds" | jq -e '.holds | type == "array"' >/dev/null 2>&1; then
+    die "could not list active holds on $missions before stopping the integrator (spawn mission list failed or returned an unexpected shape); the integrator was not touched"
+  fi
+  local existing_id existing_reason existing_expires_ms rem_secs
   existing_id=$(printf '%s' "$holds" | jq -r --arg s "$missions" '[.holds[]? | select(.source == $s)] | first | .hold // empty' 2>/dev/null) || existing_id=""
   if [ -z "$existing_id" ]; then
     # Case 1 — no active hold: the deploy's own, TTL sized to the wait.
-    local held
+    local held cas_args=()
+    if hold_cas_supported; then cas_args+=(--if-unheld); fi
     held=$(set -a && . "$live/spawn.env" && set +a &&
       SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
-      "$live/bin/spawn" mission hold --source "$missions" --reason "deploy: no landing while the integrator drains and stops") ||
+      "$live/bin/spawn" mission hold --source "$missions" --reason "deploy: no landing while the integrator drains and stops" "${cas_args[@]}" 2>&1) ||
       die "could not hold landings on $missions before stopping the integrator (above); the integrator was not touched"
     deploy_hold_id=$(printf '%s' "$held" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
-    say "held landings on $missions until the deploy ends (hold ${deploy_hold_id:-?}, TTL ${hold_ttl}s covers the ${need_secs}s need)"
+    [ -n "$deploy_hold_id" ] ||
+      die "the hold on $missions was accepted but returned no hold id: $(printf '%s' "$held" | head -c 300 | tr '\n' ' ')"
+    say "held landings on $missions until the deploy ends (hold ${deploy_hold_id}, TTL ${hold_ttl}s covers the ${need_secs}s need; stop mode ${deploy_stop_mode})"
     return 0
   fi
 
@@ -1989,29 +2092,70 @@ hold_landings() {
   rem_secs=$(( (existing_expires_ms - now_ms) / 1000 ))
   [ "$rem_secs" -ge 0 ] || rem_secs=0
 
-  if [[ $existing_reason == "owner gate "* ]]; then
-    # Case 2 — deploy/hold.sh's owner-gate hold: keep the release contract.
-    release_owner_gate_hold=1
+  # Case 1b — P1-3: the active hold is ours from an earlier hold_landings
+  # call in this same process (the pending path's `now` call). Renew the
+  # exact id atomically when the main path's longer need outlives it.
+  if [ -n "${deploy_hold_id-}" ] && [ "$existing_id" = "$deploy_hold_id" ]; then
     if [ "$rem_secs" -lt "$need_secs" ]; then
-      local renewed
-      renewed=$(set -a && . "$live/spawn.env" && set +a &&
-        SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
-        "$live/bin/spawn" mission hold --source "$missions" --reason "$existing_reason") ||
-        die "could not renew the owner-gate hold $existing_id on $missions before stopping the integrator (above); the integrator was not touched"
-      deploy_hold_id=$(printf '%s' "$renewed" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
-      say "renewed the owner-gate hold $existing_id on $missions for ${hold_ttl}s (${rem_secs}s remained; the deploy needs ${need_secs}s)"
+      local renewed_self
+      if hold_cas_supported; then
+        renewed_self=$(set -a && . "$live/spawn.env" && set +a &&
+          SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+          "$live/bin/spawn" mission hold --source "$missions" --reason "$existing_reason" --expect-hold "$deploy_hold_id" 2>&1) ||
+          die "could not renew our own hold $existing_id on $missions atomically before stopping the integrator (above); the integrator was not touched"
+      else
+        renewed_self=$(set -a && . "$live/spawn.env" && set +a &&
+          SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+          "$live/bin/spawn" mission hold --source "$missions" --reason "$existing_reason" 2>&1) ||
+          die "could not renew our own hold $existing_id on $missions before stopping the integrator (above); the integrator was not touched"
+      fi
+      deploy_hold_id=$(printf '%s' "$renewed_self" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
+      [ -n "$deploy_hold_id" ] ||
+        die "the renewed hold on $missions returned no hold id: $(printf '%s' "$renewed_self" | head -c 300 | tr '\n' ' ')"
+      say "renewed our own hold $existing_id on $missions for ${hold_ttl}s as hold $deploy_hold_id (${rem_secs}s remained; the deploy needs ${need_secs}s)"
     else
-      deploy_hold_id="$existing_id"
-      say "keeping the owner-gate hold $existing_id on $missions (${rem_secs}s remain; the deploy needs ${need_secs}s); released when this deploy exits"
+      say "keeping our own hold $existing_id on $missions (${rem_secs}s remain; the deploy needs ${need_secs}s); released with its exact id when this deploy exits"
     fi
     return 0
   fi
 
-  # Case 3 — a pre-existing manual operator hold: never own or release it.
+  if [[ $existing_reason == "owner gate "* ]]; then
+    # Case 2 — deploy/hold.sh's owner-gate hold, not acquired by this
+    # process: take its release contract. Renew the exact id with CAS when
+    # its remaining bound is shorter than the deploy's need.
+    release_owner_gate_hold=1
+    if [ "$rem_secs" -lt "$need_secs" ]; then
+      local renewed
+      if hold_cas_supported; then
+        renewed=$(set -a && . "$live/spawn.env" && set +a &&
+          SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+          "$live/bin/spawn" mission hold --source "$missions" --reason "$existing_reason" --expect-hold "$existing_id" 2>&1) ||
+          die "could not renew the owner-gate hold $existing_id on $missions atomically before stopping the integrator (above); the integrator was not touched"
+      else
+        renewed=$(set -a && . "$live/spawn.env" && set +a &&
+          SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+          "$live/bin/spawn" mission hold --source "$missions" --reason "$existing_reason" 2>&1) ||
+          die "could not renew the owner-gate hold $existing_id on $missions before stopping the integrator (above); the integrator was not touched"
+      fi
+      deploy_hold_id=$(printf '%s' "$renewed" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
+      [ -n "$deploy_hold_id" ] ||
+        die "the renewed owner-gate hold on $missions returned no hold id: $(printf '%s' "$renewed" | head -c 300 | tr '\n' ' ')"
+      say "renewed the owner-gate hold $existing_id on $missions for ${hold_ttl}s as hold $deploy_hold_id (${rem_secs}s remained; the deploy needs ${need_secs}s)"
+    else
+      deploy_hold_id="$existing_id"
+      say "keeping the owner-gate hold $existing_id on $missions (${rem_secs}s remain; the deploy needs ${need_secs}s); released with its exact id when this deploy exits"
+    fi
+    return 0
+  fi
+
+  # Case 3 — a pre-existing manual operator hold, or our own hold id was
+  # replaced by an operator between the two hold_landings calls (P1-3):
+  # never own or release it. Drop our ownership ids so the exit trap's CAS
+  # release cannot name the hold that replaced ours.
   deploy_hold_id=""
   release_owner_gate_hold=0
   if [ "$rem_secs" -lt "$need_secs" ]; then
-    die "refusing to stop the integrator for a deploy on $missions: the active hold $existing_id is a manual operator hold (reason: ${existing_reason:-<none>}) with only ${rem_secs}s remaining but the deploy needs ${need_secs}s (SPAWN_DEPLOY_DRAIN_SECS=$drain_secs plus 600s margin); renew it with SPAWN_SOURCE_HOLD_SECS at least $hold_ttl or shorten SPAWN_DEPLOY_DRAIN_SECS, then deploy again; the integrator and the manual hold are untouched"
+    die "refusing to stop the integrator for a deploy on $missions: the active hold $existing_id is a manual operator hold (reason: ${existing_reason:-<none>}) with only ${rem_secs}s remaining but the deploy needs ${need_secs}s (SPAWN_DEPLOY_DRAIN_SECS=$drain_secs plus 600s margin, capped at 85800); renew it with SPAWN_SOURCE_HOLD_SECS at least $hold_ttl or shorten SPAWN_DEPLOY_DRAIN_SECS, then deploy again; the integrator and the manual hold are untouched"
   fi
   say "leaving the pre-existing manual hold $existing_id on $missions (reason: ${existing_reason:-<none>}; ${rem_secs}s remain, the deploy needs ${need_secs}s): this deploy does not own or release it"
 }
@@ -2027,22 +2171,60 @@ stop_unit_now() {
   systemctl --user stop spawn-integrate
 }
 
-# stop_integrator [now]: stop the unit at once when the RUNNING integrator's
-# gates are in units of their own (integrator_uses_units reads its PID-stamped
-# mode file; they keep running, and the next integrator adopts them); else
-# drain it when its binary can (header, "Draining"), then stop it at once:
-# the drain's bound (SPAWN_DEPLOY_DRAIN_SECS) is the deploy's whole wait.
-# `now`: no drain, whatever the binary can. Its status is the stop's.
-# Landings are held first (hold_landings).
+# stop_integrator [now]: stop the integrator according to the ONE mode
+# decision hold_landings recorded (deploy_stop_mode), re-verifying the units
+# record immediately before acting (R3 P1-5). A mode change or a PID/marker
+# mismatch after the decision is a refusal: stopped is reset to 0 so on_exit
+# does not restart anything, and die runs BEFORE any systemctl stop/kill and
+# before any drain — the running integrator and its gates are untouched.
+#   now  (or $1=now, the pending-completion path): plain stop at once.
+#   units: the strict "<MainPID> units" record still matches the recorded
+#     pid; stop the unit at once; its gate units keep running and the next
+#     integrator adopts them.
+#   drain: a bounded `spawn integrate --drain` (SPAWN_DEPLOY_DRAIN_SECS)
+#     when the installed binary supports it, then stop_unit_now; a binary
+#     without --drain gets the plain stop with the cost said.
+# Landings are held first (hold_landings). Its status is the stop's.
 stop_integrator() {
-  local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short=""
+  local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short="" current_pid
+  # An already-inactive unit needs no mode decision and no drain; the stop
+  # calls below are idempotent cleanup.
   if ! systemctl --user is-active --quiet spawn-integrate; then
-    :
-  elif integrator_uses_units; then
-    say "stopping spawn-integrate: its gates run in systemd units of their own and keep running; the integrator that starts next adopts them and records each once"
-  elif [ "${1-}" = now ]; then
+    stop_unit_now
+    return 0
+  fi
+  if [ "${1-}" = now ] || [ "$deploy_stop_mode" = now ]; then
     say "stopping the integrator without a drain (main must not move past the pending deploy during one); its running gates are lost"
-  elif drain_supported; then
+    stop_unit_now
+    return 0
+  fi
+  if [ "$deploy_stop_mode" = units ]; then
+    current_pid=$(units_mode_pid 2>/dev/null) || current_pid=""
+    if [ -z "$current_pid" ] || [ "$current_pid" != "$deploy_stop_units_pid" ]; then
+      # The decision was made from pid $deploy_stop_units_pid with an exact
+      # units marker; the running integrator has since changed mode or been
+      # replaced. Do not drain (the decision said units) and do not kill
+      # (the recorded unit may no longer be the one we inspected).
+      stopped=0
+      die "the integrator's gate mode changed between the hold decision and the stop (recorded MainPID ${deploy_stop_units_pid:-<none>} units; now ${current_pid:-<no strict units record>}); refusing to stop or drain: check 'systemctl --user status spawn-integrate' and ${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode, then deploy again; the integrator was not touched"
+    fi
+    say "stopping spawn-integrate: its gates run in systemd units of their own and keep running; the integrator that starts next adopts them and records each once (strict marker match, MainPID $current_pid)"
+    stop_unit_now
+    return 0
+  fi
+  # deploy_stop_mode=drain is the normal main-path decision. An unset mode
+  # means a caller skipped hold_landings; decide strictly here rather than
+  # falling back to the deleted binary-grep heuristic.
+  if [ -z "$deploy_stop_mode" ]; then
+    if current_pid=$(units_mode_pid 2>/dev/null); then
+      deploy_stop_mode=units
+      deploy_stop_units_pid="$current_pid"
+      stop_integrator
+      return $?
+    fi
+    deploy_stop_mode=drain
+  fi
+  if drain_supported; then
     # The integrator's own bound, as its unit read it from spawn.env.
     if ! [[ $own =~ ^[1-9][0-9]{0,4}$ ]]; then
       short="the integrator's own bound (SPAWN_INTEGRATE_DRAIN_SECS) is '$own', not a bound the running integrator started with"

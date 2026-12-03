@@ -2447,6 +2447,55 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// Compare-and-swap twin of [`Self::source_hold`] (PR#333 R3 P1-2):
+    /// `expect_unheld` acquires only when no hold is active; `expect_hold`
+    /// renews only when the active hold is exactly that id. The SQL rejects
+    /// naming both (22023) and raises SQLSTATE `40001` on a mismatch, with
+    /// nothing recorded. Must be called while the landing lock guard from
+    /// [`Self::source_hold_lock`] is held, exactly like [`Self::source_hold`].
+    pub fn source_hold_if(
+        &self,
+        source: &str,
+        main: &str,
+        bound_s: i32,
+        reason: Option<&str>,
+        expect_unheld: bool,
+        expect_hold: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_source_hold_if($1, $2, $3, $4, $5, $6)",
+                &[
+                    &source,
+                    &main,
+                    &bound_s,
+                    &reason.map(|reason| masked_within(reason, REASON_CHARS, true)),
+                    &expect_unheld,
+                    &expect_hold,
+                ],
+            )?
+            .get(0))
+    }
+
+    /// Compare-and-swap twin of [`Self::source_release`] (PR#333 R3 P1-2):
+    /// `expect_hold = None` is the unconditional release; `Some(id)`
+    /// releases only the exact active hold. A stale expectation records
+    /// nothing and returns `{source, released: null, waiting: [],
+    /// skipped_active_hold: <active id>}`, so a caller can leave a newer
+    /// owner's hold intact. Owner only.
+    pub fn source_release_if(
+        &self,
+        source: &str,
+        expect_hold: Option<i64>,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_source_release_if($1, $2)",
+                &[&source, &expect_hold],
+            )?
+            .get(0))
+    }
+
     /// The active hold on `source` (its `source.held` event id), read from
     /// the fold now: the integrator reads it under the landing lock, right
     /// before a push.

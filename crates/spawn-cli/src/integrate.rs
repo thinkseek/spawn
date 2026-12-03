@@ -2389,16 +2389,32 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
     // `spawn integrate` (`RunMode::Once`) must never overwrite the
     // service's mode file. A write failure is logged; the deploy then
     // fails closed and drains.
-    if mode == RunMode::Loop
+    //
+    // R3 P1-4: the guard owns the marker for this loop run and removes it
+    // on exit when it still names this pid, so a clean loop shutdown leaves
+    // no stale marker and a replacement integrator's marker is never
+    // deleted by the old process. The binding is intentionally never read:
+    // its Drop is the point, and it lives until `integrate` returns,
+    // across `run_passes`. The underscore prefix only silences the
+    // unused-binding lint; unlike `let _ =`, the value is still dropped at
+    // the end of this function, not immediately.
+    let _gate_mode_guard: Option<gate::GateModeGuard> = if mode == RunMode::Loop
         && let Some(path) = gate_env_file.as_deref()
     {
         let mode_path = format!("{path}.mode");
-        if let Err(error) =
-            crate::gate::write_gate_mode(Path::new(&mode_path), std::process::id(), units)
-        {
-            eprintln!("integrate: write {}: {error}", gate::GATE_ENV_FILE);
+        match crate::gate::write_gate_mode(Path::new(&mode_path), std::process::id(), units) {
+            Ok(()) => Some(gate::GateModeGuard::new(
+                PathBuf::from(mode_path),
+                std::process::id(),
+            )),
+            Err(error) => {
+                eprintln!("integrate: write {}: {error}", gate::GATE_ENV_FILE);
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
     // The base warm after each landing (warm.rs), unless the owner turned
     // it off; its logs and pid file under the user's cache, beside the base
     // cache it fills. A control plane that judges no gate warms nothing
@@ -2808,8 +2824,9 @@ impl OnTerm {
 /// integrator (not `--once`, which has no drain to finish) whose gates are
 /// its own children, which a stop or restart would end mid-run. Gates in
 /// units of their own outlive a restart and the next integrator adopts
-/// them, so TERM keeps ending that integrator at once, as
-/// deploy/deploy.sh's stop expects (`units_supported`).
+/// them, so TERM keeps ending that integrator at once, as the
+/// `"<pid> units"` `.mode` marker this startup writes tells
+/// deploy/deploy.sh's strict reader to stop it (R3 P1-4).
 fn term_drains(on_term: OnTerm, units: bool, mode: RunMode) -> bool {
     on_term == OnTerm::Drain && !units && mode == RunMode::Loop
 }
@@ -2823,9 +2840,12 @@ fn take_term_as_drain(drain_asked: &Arc<std::sync::atomic::AtomicBool>) -> Resul
 }
 
 /// What the integrator says at start when its gates run in units of their
-/// own. deploy/deploy.sh reads the installed binary for these words
-/// (`units_supported`) to stop it at once, without a drain: keep them as
-/// they are, or change both (a test reads deploy.sh for them).
+/// own. This is the human-readable startup announcement only: since R3
+/// P1-4 deploy's stop-mode decision reads the PID-stamped
+/// `<SPAWN_GATE_ENV_FILE>.mode` marker written by `gate::write_gate_mode`
+/// (the exact `"<pid> units"` line matched against systemctl's MainPID),
+/// never a grep of these words in the installed binary. The cross-file
+/// contract is pinned by `integrate::tests::deploy_strictly_matches_the_pid_stamped_units_marker`.
 const UNITS_LINE: &str =
     "gates run in systemd user units (spawn-gate-*): a restart does not stop them";
 

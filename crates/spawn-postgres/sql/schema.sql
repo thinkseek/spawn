@@ -9294,6 +9294,101 @@ begin
     return jsonb_build_object('source', p_source, 'released', v_hold, 'waiting', v_waiting);
 end $$;
 
+-- Compare-and-swap twin of spawn_source_hold for the deploy's hold state
+-- machine (PR#333 R3 P1-2): the caller names the expectation it read under
+-- the same locks. `p_expect_unheld` true acquires only when no active hold
+-- exists; `p_expect_hold` names the active hold id a renewal must match.
+-- Naming both is a caller error (22023); a mismatch against the row under
+-- the mission lock is a CAS conflict (40001) and records nothing. On a
+-- match the behavior is identical to spawn_source_hold (a renewal records
+-- source.held with `renews` = the matched active id and the new hold id is
+-- returned). Owner only; the landing-lock predicate and every argument
+-- validation are the same as spawn_source_hold.
+create or replace function spawn_source_hold_if(p_source text, p_main text, p_bound_s integer,
+                                               p_reason text, p_expect_unheld boolean,
+                                               p_expect_hold bigint)
+returns jsonb language plpgsql security definer as $$
+declare
+    v_renews bigint;
+    v_id bigint;
+    v_unheld boolean := coalesce(p_expect_unheld, false);
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner holds a source' using errcode = '42501';
+    end if;
+    perform spawn_source_holdable(p_source);
+    if not exists (select 1 from pg_locks
+                    where locktype = 'advisory' and pid = pg_backend_pid() and granted
+                      and classid = 0 and objid = 1399957337 and objsubid = 1) then
+        raise exception 'a hold is recorded under the landing lock (spawn_source_hold_lock)';
+    end if;
+    if coalesce(p_main, '') !~ '^[0-9a-f]{40}([0-9a-f]{24})?$' then
+        raise exception 'a hold names the source''s main as a full commit id, not %',
+            coalesce(p_main, 'null') using errcode = '22023';
+    end if;
+    if p_bound_s is null or p_bound_s < 1 or p_bound_s > 86400 then
+        raise exception 'SPAWN_SOURCE_HOLD_SECS is a whole number of seconds from 1 to 86400, not %',
+            coalesce(p_bound_s::text, 'null') using errcode = '22023';
+    end if;
+    if length(p_reason) > 500 then
+        raise exception 'a hold''s reason is at most 500 characters, not %', length(p_reason)
+            using errcode = '22023';
+    end if;
+    if v_unheld and p_expect_hold is not null then
+        raise exception 'spawn_source_hold_if: --if-unheld and --expect-hold are mutually exclusive'
+            using errcode = '22023';
+    end if;
+    select hold into v_renews from mission_source_holds where source = p_source;
+    if (v_unheld and v_renews is not null)
+       or (p_expect_hold is not null and v_renews is distinct from p_expect_hold) then
+        raise exception 'source % hold CAS conflict: expected unheld=% expect_hold=%, active hold=%',
+            p_source, v_unheld, coalesce(p_expect_hold::text, 'null'),
+            coalesce(v_renews::text, 'null') using errcode = '40001';
+    end if;
+    v_id := spawn_control_record(jsonb_build_object(
+        'type', 'source.held', 'source', p_source, 'main', p_main, 'by', 'human',
+        'bound_s', p_bound_s, 'renews', v_renews)
+        || case when p_reason is null then '{}'::jsonb
+                else jsonb_build_object('reason', p_reason) end);
+    return (select jsonb_build_object('hold', h.hold, 'source', h.source, 'main', h.main,
+                                      'expires_ms', h.expires_ms, 'renews', v_renews)
+              from mission_source_holds h where h.source = p_source and h.hold = v_id);
+end $$;
+
+-- Compare-and-swap twin of spawn_source_release (PR#333 R3 P1-2): with
+-- `p_expect_hold` null it is the unconditional release; with an id it
+-- releases only when the active hold is exactly that id. A stale
+-- expectation records NOTHING and returns `skipped_active_hold` naming the
+-- hold a newer owner installed, so the deploy leaves it intact instead of
+-- releasing an operator's or a successor deploy's hold.
+create or replace function spawn_source_release_if(p_source text, p_expect_hold bigint)
+returns jsonb language plpgsql security definer as $$
+declare
+    v_hold bigint;
+    v_waiting jsonb;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner releases a source' using errcode = '42501';
+    end if;
+    select hold into v_hold from mission_source_holds where source = p_source;
+    if v_hold is null then
+        return jsonb_build_object('source', p_source, 'released', null, 'waiting', '[]'::jsonb);
+    end if;
+    if p_expect_hold is not null and v_hold is distinct from p_expect_hold then
+        return jsonb_build_object('source', p_source, 'released', null, 'waiting', '[]'::jsonb,
+                                  'skipped_active_hold', v_hold);
+    end if;
+    select coalesce(jsonb_agg(k.id order by k.id), '[]'::jsonb) into v_waiting
+      from mission_tasks k where k.state = 'landing' and k.held_by = v_hold;
+    perform spawn_control_record(jsonb_build_object(
+        'type', 'source.released', 'source', p_source, 'hold', v_hold, 'by', 'human'));
+    return jsonb_build_object('source', p_source, 'released', v_hold, 'waiting', v_waiting);
+end $$;
+
 -- The records that end a hold, by source, found without reading the rest of
 -- the stream: a landing's stall is measured from the latest one on its
 -- source (dispatch/stall.rs).
@@ -14769,6 +14864,8 @@ begin
         'spawn_landing_hold(bigint)', 'spawn_landing_release()',
         'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)',
         'spawn_source_hold(text, text, integer, text)', 'spawn_source_release(text)',
+        'spawn_source_hold_if(text, text, integer, text, boolean, bigint)',
+        'spawn_source_release_if(text, bigint)',
         'spawn_source_push_request(text, text, text, boolean, boolean, text)',
         'spawn_source_push_hold()',
         'spawn_task_reroute(bigint, text, integer, integer)',

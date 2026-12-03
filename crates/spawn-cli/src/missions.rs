@@ -110,12 +110,19 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission deployed --head <commit> --ok true|false --by landing|owner [--reason <text>]
       (owner: how a deploy ended, recorded as deploy.finished: a failure raises the
        deploy_failed alert, the next success clears it. --reason: at most 500 characters)
-  spawn mission hold --source <path> [--reason <text>]   (owner: no task lands on the source until
-      a record ends the hold: its release, or its expiry SPAWN_SOURCE_HOLD_SECS after it (1 to
+  spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+      (owner: no task lands on the source until a record ends the hold: its release, or its expiry SPAWN_SOURCE_HOLD_SECS after it (1 to
       86400, default 10800); its gates still run and its accepted tasks wait; a hold on a held
-      source renews it. Prints the hold and the main it was taken at: gate against that main)
-  spawn mission release --source <path>   (owner: the waiting tasks land at the next pass; with
-      no hold it records nothing and prints `released` null)
+      source renews it. Prints the hold and the main it was taken at: gate against that main.
+      --if-unheld records the hold only when the source has no active hold (a CAS conflict,
+      SQLSTATE 40001, otherwise and nothing is recorded); --expect-hold <id> renews only the
+      active hold whose event id is <id> (a stale id is the same 40001 conflict). The two are
+      mutually exclusive; without either the command is the unconditional hold/renew.)
+  spawn mission release --source <path> [--expect-hold <id>]
+      (owner: the waiting tasks land at the next pass; with no hold it records nothing and prints `released` null. With --expect-hold <id>
+      the release happens only when the active hold has exactly that id; a mismatch records
+      nothing and prints `released` null with `skipped_active_hold` naming the newer hold,
+      which is left intact)
   spawn mission list [--limit N] [--json | --table]   (every task with its stages and grading: JSON by default, --table for a readable summary)
   spawn mission show --id N [--root <workspace root>] [--json]
       (one mission by id, including one outside list's window: its workspace (kind and summary)
@@ -247,6 +254,58 @@ fn hold_bound(text: Option<&str>) -> Result<i32, String> {
         })
 }
 
+/// Compare-and-swap intent for an owner source hold (PR#333 R3 P1-2).
+///
+/// All fields absent/default means the unconditional hold/renew (the
+/// historical `spawn mission hold` behavior). `if_unheld` acquires only
+/// when no hold is active; `expect_hold` renews only the hold with that
+/// exact event id. The two are rejected together by the CLI and by the SQL
+/// function (22023); a mismatch against the active row is a 40001 conflict
+/// that records nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HoldCas {
+    pub(crate) if_unheld: bool,
+    pub(crate) expect_hold: Option<i64>,
+}
+
+impl HoldCas {
+    /// Whether any CAS expectation is named (so the CAS SQL twin is used).
+    fn named(self) -> bool {
+        self.if_unheld || self.expect_hold.is_some()
+    }
+}
+
+/// Parse `--expect-hold <id>` as a positive hold event id.
+fn expect_hold_id(flags: &Flags) -> Result<Option<i64>, String> {
+    let Some(text) = flags.get("expect-hold") else {
+        return Ok(None);
+    };
+    let id = text
+        .parse::<i64>()
+        .map_err(|_| format!("--expect-hold must be a positive whole hold id, not '{text}'"))?;
+    if id <= 0 {
+        return Err(format!(
+            "--expect-hold must be a positive whole hold id, not '{text}'"
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// Read the hold CAS flags of `spawn mission hold`, rejecting
+/// `--if-unheld` together with `--expect-hold`.
+fn hold_cas(flags: &Flags) -> Result<HoldCas, String> {
+    let cas = HoldCas {
+        if_unheld: flags.switch("if-unheld"),
+        expect_hold: expect_hold_id(flags)?,
+    };
+    if cas.if_unheld && cas.expect_hold.is_some() {
+        return Err(
+            "--if-unheld and --expect-hold are mutually exclusive on `mission hold`".to_string(),
+        );
+    }
+    Ok(cas)
+}
+
 /// `spawn mission landing --source <source> [--deployed <commit>]`: what
 /// deploy/on-landing.sh decides on (#54; [`spawn_postgres::PostgresStore::main_landing`]),
 /// with the source's main read now.
@@ -307,7 +366,8 @@ fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `spawn mission hold --source <source> [--reason <text>]`, its bound from
+/// `spawn mission hold --source <source> [--reason <text>]
+/// [--if-unheld | --expect-hold <id>]`, its bound from
 /// `SPAWN_SOURCE_HOLD_SECS` ([`hold_bound`]): the hold as printed.
 fn hold(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
@@ -321,7 +381,8 @@ fn hold(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, S
             reason.chars().count()
         ));
     }
-    hold_source(store, &source, bound, reason.as_deref())
+    let cas = hold_cas(flags)?;
+    hold_source(store, &source, bound, reason.as_deref(), cas)
 }
 
 /// Hold landings on `source` for `bound` seconds (`spawn mission hold`):
@@ -329,21 +390,45 @@ fn hold(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, S
 /// records its outcome first, the main read here is the one it left, and no
 /// landing starts before the hold is recorded. The hold as printed:
 /// `{hold, source, main, expires_ms, renews}`.
+///
+/// With a named [`HoldCas`] the atomic CAS twin `spawn_source_hold_if` is
+/// used instead of the unconditional `spawn_source_hold`; a CAS conflict
+/// (SQLSTATE 40001) propagates as an error and records nothing.
 pub(crate) fn hold_source(
     store: &spawn_postgres::PostgresStore,
     source: &str,
     bound: i32,
     reason: Option<&str>,
+    cas: HoldCas,
 ) -> Result<Value, String> {
     let lock = store
         .source_hold_lock(source)
         .map_err(|error| error.to_string())?;
     let (_, main) = crate::integrate::source_head(source)?;
-    let held = store
-        .source_hold(source, &main, bound, reason)
-        .map_err(|error| error.to_string())?;
+    let held = if cas.named() {
+        store
+            .source_hold_if(source, &main, bound, reason, cas.if_unheld, cas.expect_hold)
+            .map_err(|error| error.to_string())?
+    } else {
+        store
+            .source_hold(source, &main, bound, reason)
+            .map_err(|error| error.to_string())?
+    };
     drop(lock);
     Ok(held)
+}
+
+/// `spawn mission release --source <source> [--expect-hold <id>]`: release
+/// the active hold, or only the exact hold id named by the deploy's CAS.
+/// The CAS mismatch envelope (`skipped_active_hold`) is printed as JSON like
+/// every other result; the caller decides whether to log and leave it.
+fn release(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let source = text(flags, "source")?;
+    let expect_hold = expect_hold_id(flags)?;
+    let released = store
+        .source_release_if(&source, expect_hold)
+        .map_err(|error| error.to_string())?;
+    Ok(released)
 }
 
 /// Shell-quote one argument with single quotes. Embedded quotes close the
@@ -1307,6 +1392,10 @@ fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
         &["strict", "verify-parity", "json"]
     } else if verb == "show" {
         &["json"]
+    } else if verb == "hold" {
+        // R3 P1-2: --if-unheld is a value-less CAS switch; --expect-hold
+        // is an ordinary value flag parsed by Flags.
+        &["if-unheld"]
     } else {
         &[]
     };
@@ -1807,10 +1896,7 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
         "landing" => print(&landing(&store, &flags)?),
         "deployed" => print(&deployed(&store, &flags)?),
         "hold" => print(&hold(&store, &flags)?),
-        "release" => {
-            let source = text(&flags, "source")?;
-            print(&store.source_release(&source).map_err(err)?);
-        }
+        "release" => print(&release(&store, &flags)?),
         "objectives" => print(&list_objectives(&store, &flags)?),
         "episodes" => return episodes_cmd(&store, &flags),
         "show" => print(&show(&store, &flags)?),
@@ -4078,8 +4164,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        change, hold_bound, model, objectives_row, pushes_commit, pushes_limit, split_mission,
-        withdrawn,
+        HoldCas, change, expect_hold_id, hold_bound, hold_cas, model, objectives_row,
+        pushes_commit, pushes_limit, split_mission, withdrawn,
     };
     use crate::Flags;
 
@@ -4568,6 +4654,84 @@ mod tests {
                 "{bad}: {refused}"
             );
         }
+    }
+
+    /// R3 P1-2: `mission hold`'s CAS flags parse through the verb's flag
+    /// table (`--if-unheld` is a value-less switch, `--expect-hold` a
+    /// positive id value).
+    #[test]
+    fn hold_cas_flags_parse_through_split_mission() {
+        let parsed = |words: &[&str]| {
+            let mut all = vec!["hold"];
+            all.extend_from_slice(words);
+            let owned: Vec<String> = all.iter().map(ToString::to_string).collect();
+            split_mission(&owned).expect("split").1
+        };
+        assert_eq!(
+            hold_cas(&parsed(&["--source", "/s"])).unwrap(),
+            HoldCas::default()
+        );
+        assert_eq!(
+            hold_cas(&parsed(&["--source", "/s", "--if-unheld"])).unwrap(),
+            HoldCas {
+                if_unheld: true,
+                expect_hold: None
+            }
+        );
+        assert_eq!(
+            hold_cas(&parsed(&["--source", "/s", "--expect-hold", "77"])).unwrap(),
+            HoldCas {
+                if_unheld: false,
+                expect_hold: Some(77)
+            }
+        );
+        // The switch is declared: a stray word after it is refused rather
+        // than swallowed as a value.
+        let bad: Vec<String> = ["hold", "--if-unheld", "x"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let error = split_mission(&bad).expect_err("the switch takes no value");
+        assert!(error.contains("--if-unheld takes no value"), "{error}");
+    }
+
+    /// R3 P1-2: naming both CAS expectations is a CLI error before the
+    /// store is opened, and a non-positive / non-numeric id is refused.
+    #[test]
+    fn hold_cas_rejects_both_expectations_and_bad_ids() {
+        let both: Vec<String> = [
+            "hold",
+            "--source",
+            "/s",
+            "--if-unheld",
+            "--expect-hold",
+            "7",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let both_flags = split_mission(&both).expect("flags parse").1;
+        let error = hold_cas(&both_flags).expect_err("both rejected");
+        assert!(error.contains("mutually exclusive"), "{error}");
+
+        assert_eq!(expect_hold_id(&flags(&[])).unwrap(), None);
+        assert_eq!(
+            expect_hold_id(&flags(&["--expect-hold", "123"])).unwrap(),
+            Some(123)
+        );
+        for bad in ["x", "0", "-3", "1.5", "99999999999999999999999"] {
+            let error = expect_hold_id(&flags(&["--expect-hold", bad])).expect_err(bad);
+            assert!(error.contains("--expect-hold"), "{bad}: {error}");
+        }
+
+        // `mission release` accepts the same id flag.
+        let release: Vec<String> = ["release", "--source", "/s", "--expect-hold", "9"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let (verb, flags) = split_mission(&release).expect("release flags");
+        assert_eq!(verb, "release");
+        assert_eq!(expect_hold_id(&flags).unwrap(), Some(9));
     }
 
     fn flags(words: &[&str]) -> Flags {

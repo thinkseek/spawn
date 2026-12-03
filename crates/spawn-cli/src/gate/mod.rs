@@ -115,7 +115,8 @@ pub(crate) use cpu::{Cpu, on_shared_server};
 pub(crate) use decision::{FACT_VERSION, decide};
 pub(crate) use entry::{judge, judge_seeing_base_check, validate_revision};
 pub(crate) use env::{
-    GATE_ENV, GATE_ENV_FILE, gate_env, withhold_owners_cluster, write_gate_env, write_gate_mode,
+    GATE_ENV, GATE_ENV_FILE, GateModeGuard, gate_env, withhold_owners_cluster, write_gate_env,
+    write_gate_mode,
 };
 pub(crate) use facts::{
     SANDBOX_NEVER_STARTED, TEST_SERVER_NEVER_STARTED, VALIDATOR_DEFECT, seen_base_check,

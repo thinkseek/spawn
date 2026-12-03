@@ -107,11 +107,22 @@ default); `TimeoutStopSec=7260` leaves that bound a minute. Raising the
 bound above 7200 s needs a drop-in raising `TimeoutStopSec` too. With gates
 in units of their own (the usual case under a user manager) TERM still ends
 the integrator at once, and the next one adopts them. `deploy/deploy.sh`
-never waits on that stop: it holds landings first (`spawn mission hold`,
-under the integrator's landing lock), runs its own drain within
-`SPAWN_DEPLOY_DRAIN_SECS`, then sends SIGKILL to the integrator's main
-process before `systemctl --user stop`, so the drain's bound is its whole
-wait; completing a pending deploy stops it the same way, without a drain.
+decides which mode the **running** integrator is in from its PID-stamped
+`<SPAWN_GATE_ENV_FILE>.mode` record: only an exact first line
+`<systemctl MainPID> units` (whole-token match) selects the unit stop; a
+missing/non-numeric MainPID, a `children` record, a stale pid or an
+unreadable marker fails closed to a drain. The decision is made once while
+holding landings and re-verified immediately before the stop; a PID/marker
+change in between refuses the deploy with the integrator untouched. It
+holds landings first (`spawn mission hold` under the integrator's landing
+lock: `--if-unheld` for a fresh hold and `--expect-hold <id>` for renewals;
+the hold this deploy owns is released by its exact id on every exit, and a
+newer replacement hold is left intact), runs its own drain within
+`SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus the
+600 s hold margin must fit the 86400 s hold cap), then sends SIGKILL to the
+integrator's main process before `systemctl --user stop`, so the drain's
+bound is its whole wait; completing a pending deploy stops it the same way,
+without a drain.
 A plain `systemctl --user restart spawn-integrate` (self-upgrade.sh's,
 after its own `--drain`) still drains whatever the integrator runs then,
 for up to `TimeoutStopSec`.

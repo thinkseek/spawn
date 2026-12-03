@@ -231,22 +231,56 @@ fn a_task_scenario_is_read_from_the_mission_s_scenarios_as_they_are_now() {
     assert_eq!(task_scenario(now, Some("/")), None);
 }
 
-/// deploy/deploy.sh tells a binary whose gates outlive it by the words
-/// it says at start ([`super::UNITS_LINE`]): the two must not drift.
+/// R3 P1-4: deploy/deploy.sh's units decision is the STRICT read of the
+/// PID-stamped `.mode` marker the integrator writes via
+/// `crate::gate::write_gate_mode` (`"<pid> units\n"`), matched as an exact
+/// whole first line against systemctl's numeric MainPID. The R2 binary-string
+/// grep (`units_supported` grepping [`super::UNITS_LINE`]) was removed by
+/// the R3 CR fix because the installed binary's strings say what it can do,
+/// not what the running integrator chose at startup. This pins the new
+/// cross-file contract so the marker format and the deploy reader cannot
+/// drift back to a grep fallback.
 #[test]
-fn deploy_reads_the_words_the_integrator_says_of_its_units() {
+fn deploy_strictly_matches_the_pid_stamped_units_marker() {
     let deploy = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/deploy.sh"),
     )
     .expect("deploy/deploy.sh");
-    let words = super::UNITS_LINE
-        .split(':')
-        .next()
-        .expect("the words before the colon");
+    // The marker sits next to the gate-env file and is named `<env>.mode`.
     assert!(
-        deploy.contains(&format!("grep -aqF '{words}")),
-        "deploy.sh greps for {words:?}"
+        deploy
+            .contains("printf '%s.mode' \"${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}\""),
+        "deploy derives the mode marker as <SPAWN_GATE_ENV_FILE>.mode"
     );
+    // The MainPID is a positive whole token before any comparison.
+    assert!(
+        deploy.contains("[[ $pid =~ ^[1-9][0-9]*$ ]]"),
+        "deploy accepts only a numeric positive MainPID"
+    );
+    // The decisive comparison is the exact first line against that pid.
+    assert!(
+        deploy.contains("[ \"$content\" = \"$pid units\" ]"),
+        "deploy requires the exact \"<MainPID> units\" marker line"
+    );
+    // The R2 binary-grep fallback must stay removed.
+    assert!(
+        !deploy.contains("units_supported"),
+        "the units_supported binary-grep fallback was removed by R3 P1-4"
+    );
+    assert!(
+        !deploy.contains("grep -aqF 'gates run in systemd user units (spawn-gate-*)'"),
+        "deploy no longer greps the installed binary's UNITS_LINE words"
+    );
+    // The Rust writer emits exactly the token the deploy comparison names.
+    let dir = crate::storage::tests::scratch("integrate-units-marker-contract");
+    let mode = dir.join("gate-env.mode");
+    crate::gate::write_gate_mode(&mode, 4242, true).expect("write the units marker");
+    assert_eq!(
+        std::fs::read_to_string(&mode).expect("marker content"),
+        "4242 units\n",
+        "write_gate_mode's units record is the exact line deploy matches"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4237,5 +4271,75 @@ fn a_persistent_integrator_startup_writes_a_pid_stamped_mode_file() {
         "no `.mode.<pid>` temp sibling may remain: {leftovers:?}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R3 P1-4: the `GateModeGuard` removes the loop's `.mode` marker on exit
+/// when the marker still names this process, so a clean loop shutdown leaves
+/// no stale marker for the deploy's stop decision.
+#[test]
+fn gate_mode_guard_removes_its_own_marker_on_drop() {
+    let dir = crate::storage::tests::scratch("integrate-mode-guard-own");
+    let mode = dir.join("gate-env.mode");
+    crate::gate::write_gate_mode(&mode, 4242, true).expect("write the marker");
+    assert!(mode.exists());
+    {
+        let _guard = crate::gate::GateModeGuard::new(mode.clone(), 4242);
+        assert!(mode.exists(), "the marker stays while the loop runs");
+    }
+    assert!(
+        !mode.exists(),
+        "the guard removes its own marker on loop exit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R3 P1-4: if a newer integrator replaced the marker with its own pid while
+/// the old guard lived (a restart race), the old guard's Drop must NOT
+/// delete the new process's marker. The pid is matched as a whole token
+/// (`"<pid> "` prefix), so a pid-prefix lookalike is preserved too.
+#[test]
+fn gate_mode_guard_never_deletes_a_replaced_or_lookalike_marker() {
+    let dir = crate::storage::tests::scratch("integrate-mode-guard-replaced");
+    let mode = dir.join("gate-env.mode");
+    crate::gate::write_gate_mode(&mode, 4242, true).expect("the old marker");
+    {
+        let _old = crate::gate::GateModeGuard::new(mode.clone(), 4242);
+        // A newer integrator (pid 42420) takes the same path and writes its
+        // own marker atomically over the old one.
+        crate::gate::write_gate_mode(&mode, 42420, true).expect("the replacement marker");
+    }
+    assert!(
+        mode.exists(),
+        "the newer integrator's marker survives the old guard's drop"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mode).expect("the replacement content"),
+        "42420 units\n"
+    );
+
+    // Token-boundary check: a marker whose pid merely starts with the
+    // guard's pid is not claimed by it.
+    let lookalike = dir.join("lookalike.mode");
+    std::fs::write(&lookalike, "42429 units\n").expect("write a lookalike marker");
+    {
+        let _guard = crate::gate::GateModeGuard::new(lookalike.clone(), 4242);
+    }
+    assert!(
+        lookalike.exists(),
+        "pid 42's guard must not remove pid 42429's marker"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R3 P1-4: a guard over a path that is already absent drops without panic.
+#[test]
+fn gate_mode_guard_drop_is_a_noop_when_the_marker_is_absent() {
+    let dir = crate::storage::tests::scratch("integrate-mode-guard-absent");
+    let missing = dir.join("never-written.mode");
+    {
+        let _guard = crate::gate::GateModeGuard::new(missing.clone(), 4242);
+    }
+    assert!(!missing.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

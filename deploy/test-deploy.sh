@@ -83,6 +83,20 @@
 # gate-env.mode record decides drain vs the unit stop over the installed
 # binary's usage marker.
 #
+# R3 (PR#333 Round 3) closes the six CR R2 P1s in this harness: the units
+# decision is the STRICT whole-line "<MainPID> units" match against a numeric
+# systemctl MainPID (a missing/zero MainPID, an unreadable marker, a stale
+# pid or a "children" record all fail closed to exactly one --drain); the
+# drain bound is capped at SPAWN_DEPLOY_DRAIN_SECS=85800 (85801 is refused at
+# the bound check, drain=1 passes it and dies at the disk guard); the stop
+# mode is decided once and a MainPID/marker flip before the stop refuses
+# without any stop/kill; hold acquire/renew/release use the atomic CAS flags
+# (--if-unheld on Case 1, --expect-hold <id> on every renewal and the exact-id
+# exit release, with a renewed owner-gate hold released by its NEW id); and a
+# pending-completion hold re-entering hold_landings in the same process keeps
+# ownership and renews its own id atomically (covered by the targeted R3 fast
+# harness, not by the long build loop here).
+#
 # TEST_DEPLOY_SCRIPT=<path> runs that deploy script instead of the
 # checkout's deploy/deploy.sh (to show which checks fail without a fix).
 set -euo pipefail
@@ -1834,7 +1848,21 @@ case "$*" in "--user stop spawn-integrate")
 esac
 # FAKE_INTEGRATOR_INACTIVE: the integrator unit is not running.
 # FAKE_INTEGRATOR_PID: the integrator's main pid (else none: no warm-up).
-case "$*" in "--user show -p MainPID --value spawn-integrate") [ -z "${FAKE_INTEGRATOR_PID-}" ] || echo "$FAKE_INTEGRATOR_PID" ;; esac
+# FAKE_MAINPID_SEQ="4242 4243" plus FAKE_MAINPID_SEQ_STATE=<file>: successive
+# MainPID calls return the next token (the R3 mode-change-before-stop test);
+# after the sequence is exhausted the FAKE_INTEGRATOR_PID value is used.
+case "$*" in "--user show -p MainPID --value spawn-integrate")
+  if [ -n "${FAKE_MAINPID_SEQ-}" ]; then
+    seq_state=${FAKE_MAINPID_SEQ_STATE:-/tmp/fake-mainpid-seq.state}
+    seq_n=0; [ -f "$seq_state" ] && seq_n=$(cat "$seq_state" 2>/dev/null || echo 0)
+    seq_pid=$(printf '%s\n' $FAKE_MAINPID_SEQ | sed -n "$((seq_n + 1))p")
+    [ -n "$seq_pid" ] || seq_pid="${FAKE_INTEGRATOR_PID-}"
+    echo $((seq_n + 1)) >"$seq_state"
+    [ -n "$seq_pid" ] && echo "$seq_pid"
+  else
+    [ -z "${FAKE_INTEGRATOR_PID-}" ] || echo "$FAKE_INTEGRATOR_PID"
+  fi ;;
+esac
 case "$*" in "--user is-active --quiet spawn-integrate") [ -z "${FAKE_INTEGRATOR_INACTIVE-}" ] || exit 3 ;; esac
 case "$*" in "--user is-active --quiet spawn-core.service" | "--user is-active --quiet spawn-node-edge.service" | "--user is-active --quiet spawn-node-gw.service" | "--user is-active --quiet spawn-node-out.service")
   [ -n "${FAKE_PHASE2_ACTIVE-}" ] || exit 3
@@ -2463,16 +2491,52 @@ check "says the stop loses the running gates" grep -q "the installed binary cann
 check "stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
 check "main moved to HEAD" [ "$(main)" = "$head" ]
 
-echo "-- a binary whose gates run in units of their own (gate v2 step 2)"
+echo "-- a binary whose gates run in units of their own (gate v2 step 2, R3 strict marker)"
+# R3 P1-4: the units decision is the RUNNING integrator's PID-stamped
+# "<pid> units" record matched against fake systemctl's MainPID; the shim's
+# old units marker comment is deliberately irrelevant now.
+units_mode_dir=$scratch/units-mode
+mkdir -p "$units_mode_dir"
+printf '4242 units\n' >"$units_mode_dir/gate-env.mode"
 installed units
-deploy
+deploy FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$units_mode_dir/gate-env"
 check "succeeded (status $status)" [ "$status" -eq 0 ]
 check "never ran --drain" bash -c '! grep -q -- "--drain" "$1"' _ "$SPAWN_CALLS"
 check "says the gates keep running and are adopted" \
   grep -q "its gates run in systemd units of their own and keep running; the integrator that starts next adopts them" "$out"
+check "names the verified MainPID from the marker" grep -q "strict marker match, MainPID 4242" "$out"
 check "says nothing is lost" bash -c '! grep -q "running gates are lost" "$1"' _ "$out"
 check "stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
 check "main moved to HEAD" [ "$(main)" = "$head" ]
+
+echo "-- R3 P1-4: no numeric MainPID despite a units marker fails closed to --drain"
+missing_pid_dir=$scratch/missing-pid-mode
+mkdir -p "$missing_pid_dir"
+printf '4242 units\n' >"$missing_pid_dir/gate-env.mode"
+installed capable
+deploy FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID= \
+  SPAWN_GATE_ENV_FILE="$missing_pid_dir/gate-env" FAKE_GATE_SECS=1
+check "missing MainPID: deploy succeeded via the drain path (status $status)" [ "$status" -eq 0 ]
+check "missing MainPID: exactly one --drain ran" \
+  [ "$(grep -cx -- "integrate --drain" "$SPAWN_CALLS")" -eq 1 ]
+check "missing MainPID: says it drains" grep -q "draining spawn-integrate" "$out"
+check "missing MainPID: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+check "missing MainPID: main moved to HEAD" [ "$(main)" = "$head" ]
+
+echo "-- R3 P1-4: a stale units marker (pid does not match MainPID) fails closed to --drain"
+stale_mode_dir=$scratch/stale-pid-mode
+mkdir -p "$stale_mode_dir"
+printf '9999 units\n' >"$stale_mode_dir/gate-env.mode"
+installed capable
+deploy FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$stale_mode_dir/gate-env" FAKE_GATE_SECS=1
+check "stale marker: deploy succeeded via the drain path (status $status)" [ "$status" -eq 0 ]
+check "stale marker: exactly one --drain ran" \
+  [ "$(grep -cx -- "integrate --drain" "$SPAWN_CALLS")" -eq 1 ]
+check "stale marker: says it drains" grep -q "draining spawn-integrate" "$out"
+check "stale marker: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+check "stale marker: main moved to HEAD" [ "$(main)" = "$head" ]
 
 echo "-- a drain past its bound"
 installed capable
@@ -2605,11 +2669,11 @@ hold_missions
 held=$(missions_hold)
 check "held (hold ${held:-none})" [ -n "$held" ]
 backups_before=$(ls "$live/backups" | wc -l)
-for bad in 0 abc 86401 1.5 -3 999999999999999999999; do
+for bad in 0 abc 85801 86401 1.5 -3 999999999999999999999; do
   : >"$SYSTEMCTL_LOG"
   deploy SPAWN_DEPLOY_DRAIN_SECS="$bad"
   check "'$bad' refused (status $status)" [ "$status" -ne 0 ]
-  check "'$bad': says why" grep -q "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400" "$out"
+  check "'$bad': says why (R3 cap 85800)" grep -q "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 85800" "$out"
   check "'$bad': before touching a service" [ ! -s "$SYSTEMCTL_LOG" ]
 done
 check "says the owner's hold stays, and how to release it" \
@@ -2618,6 +2682,15 @@ check "the owner's hold stays (hold $held)" [ "$(missions_hold)" = "$held" ]
 spawn_live mission release --source "$missions" >/dev/null
 check "before any backup" [ "$(ls "$live/backups" | wc -l)" -eq "$backups_before" ]
 check "main did not move" [ "$(main)" = "$base" ]
+# The cap's inclusive lower bound passes the early validation: drain=1 gets
+# all the way to the disk guard (forced huge), so the refusal is the disk
+# guard's, not the bound's. Runs after the seeded hold was released, so the
+# exit trap's early hold inspection has nothing to release. The upper bound
+# 85800 is exercised by the R2-C scenario below (it passes validation and is
+# refused later by the hold need of exactly 86400).
+deploy SPAWN_DEPLOY_DRAIN_SECS=1 SPAWN_DEPLOY_MIN_FREE_GB=1000000
+check "drain=1 passes the bound check and dies at the disk guard (not the bound)" \
+  bash -c 'grep -q "GB free, the deploy needs 1000000" "$1" && ! grep -q "from 1 to 85800" "$1"' _ "$out"
 
 echo "== the mirror (SPAWN_DEPLOY_MIRROR)"
 # The real binary again, without the drain's shim; no integrator to drain.
@@ -2789,16 +2862,19 @@ cp "$scratch/real-spawn" "$r2/real-spawn"
 # logs every argv, records the SPAWN_SOURCE_HOLD_SECS handed to `mission
 # hold`, scripts `integrate --drain` (sleep FAKE_GATE_SECS, exit 0) and
 # delegates every other call to the real binary. Its marker comments carry
-# the same usage/units text as a gate-v2 units binary, so the binary probes
-# would answer "units-capable"; the PID-stamped mode file is the decisive
-# input under test.
+# the same usage/units/CAS text as the R3 binary, so the binary probes
+# answer "units-capable" and "hold-CAS-capable"; the PID-stamped mode file
+# is the decisive input under test, and the CAS argv is forwarded to the
+# real R3 binary + ephemeral PG.
 r2_shim() {
   local calls=$1 ttl=$2
   cat >"$live/bin/spawn" <<EOF
 #!/bin/sh
-# R2 observing shim; probe markers (same text as a gate-v2 units binary):
+# R2/R3 observing shim; probe markers (same text as the R3 binary):
 # usage: spawn integrate [--once | --drain] [--root <dir>]
 # integrate: gates run in systemd user units (spawn-gate-*): a restart does not stop them
+# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+# spawn mission release --source <path> [--expect-hold <id>]
 printf '%s\n' "\$*" >>"$calls"
 if [ "\${1-}" = mission ] && [ "\${2-}" = hold ]; then
   printf '%s\n' "\${SPAWN_SOURCE_HOLD_SECS-}" >>"$ttl"
@@ -2887,13 +2963,13 @@ r2_seed_manual_hold 3600 "$c_reason"
 c_held=$(missions_hold)
 check "R2-C: expiring manual hold seeded (hold ${c_held:-none})" [ -n "$c_held" ]
 deploy FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
-  SPAWN_GATE_ENV_FILE="$r2/c/gate-env" SPAWN_DEPLOY_DRAIN_SECS=86400
+  SPAWN_GATE_ENV_FILE="$r2/c/gate-env" SPAWN_DEPLOY_DRAIN_SECS=85800
 check "R2-C: deploy refused (status $status)" [ "$status" -ne 0 ]
 check "R2-C: stable refusal phrase names the deploy and source" \
   grep -qF "refusing to stop the integrator for a deploy on $missions" "$out"
 check "R2-C: names the active hold as a manual operator hold" \
   grep -qF "is a manual operator hold (reason: $c_reason)" "$out"
-check "R2-C: names the capped need (86400s) and the TTL bound" \
+check "R2-C: 85800 drain + 600 margin is exactly the capped need 86400, and the TTL bound matches" \
   bash -c 'grep -qF "the deploy needs 86400s" "$1" && grep -qF "SPAWN_SOURCE_HOLD_SECS at least 86400" "$1"' _ "$out"
 check "R2-C: no stop or kill reached the integrator" \
   bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
@@ -2960,6 +3036,101 @@ check "R2-E unit: says the gates run in their own units and keep running" \
   grep -q "its gates run in systemd units of their own and keep running" "$out"
 check "R2-E unit: never says it drains" bash -c '! grep -q "draining spawn-integrate" "$1"' _ "$out"
 check "R2-E unit: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+
+echo "-- R3-F: Case 1 acquires atomically with --if-unheld and the exit releases the exact id"
+r3=$scratch/r3
+mkdir -p "$r3"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r2_mode_fixture "$r3/f-child" 4242 children
+r2_shim "$r3/f-calls.log" "$r3/f-ttl.log"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r3/f-child/gate-env" SPAWN_DEPLOY_DRAIN_SECS=1 \
+  FAKE_GATE_SECS=0 FAKE_SYSTEMD_RUN_LOG="$r3/f-warm.args"
+check "R3-F: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R3-F: Case 1 hold argv carries --if-unheld after the canonical reason" \
+  grep -Fqx "mission hold --source $missions --reason deploy: no landing while the integrator drains and stops --if-unheld" "$r3/f-calls.log"
+f_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R3-F: the output names the acquired hold (hold ${f_hold:-none})" [ -n "$f_hold" ]
+# The exit trap runs AFTER install_build has replaced the observing shim with
+# the staged binary, so the exact-id CAS release is observed through its
+# result line (the CAS response echoes the released id) and the empty hold
+# list; the argv-level --expect-hold contract is pinned by the Rust PG tests
+# and the standalone fast harness's post-install call log.
+check "R3-F: the exit trap reported releasing the exact acquired id" \
+  grep -Fq "released the owner's hold $f_hold on $missions" "$out"
+check "R3-F: no replacement-skip was reported on release" \
+  bash -c '! grep -q "was replaced by a newer hold" "$1"' _ "$out"
+check "R3-F: the CAS release removed the hold" [ -z "$(missions_hold)" ]
+check "R3-F: the children fixture forced exactly one --drain" \
+  [ "$(grep -cx -- "integrate --drain" "$r3/f-calls.log")" -eq 1 ]
+check "R3-F: the hold line records the single drain mode decision" grep -q "stop mode drain" "$out"
+check "R3-F: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+check "R3-F: main moved to HEAD" [ "$(main)" = "$head" ]
+
+echo "-- R3-G: an owner-gate hold is CAS-renewed to a new id and released by that exact id"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+hold_missions
+g_held=$(missions_hold)
+g_reason=$(r2_hold_reason)
+check "R3-G: owner-gate hold seeded (hold ${g_held:-none})" [ -n "$g_held" ]
+check "R3-G: the seeded reason is the owner-gate reason" \
+  bash -c '[[ "$1" == "owner gate "* ]]' _ "$g_reason"
+r2_shim "$r3/g-calls.log" "$r3/g-ttl.log"
+r2_mode_fixture "$r3/g-child" 4242 children
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r3/g-child/gate-env" SPAWN_DEPLOY_DRAIN_SECS=14400 \
+  FAKE_GATE_SECS=1 FAKE_SYSTEMD_RUN_LOG="$r3/g-warm.args"
+check "R3-G: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R3-G: the renewal carried exactly the enlarged TTL 15000 (one hold call)" \
+  bash -c '[ "$(wc -l <"$1")" -eq 1 ] && grep -qx 15000 "$1"' _ "$r3/g-ttl.log"
+check "R3-G: the renewal argv uses --expect-hold with the seeded id" \
+  grep -Fq "mission hold --source $missions --reason $g_reason --expect-hold $g_held" "$r3/g-calls.log"
+g_new=$(grep -oE "renewed the owner-gate hold $g_held on $missions for 15000s as hold [0-9]+" "$out" |
+  sed -E 's/.* as hold ([0-9]+)$/\1/' | head -n1)
+check "R3-G: the renewal output names a new hold id (old $g_held -> new ${g_new:-none})" \
+  bash -c '[ -n "$1" ] && [ "$1" != "$2" ]' _ "$g_new" "$g_held"
+# As in R3-F, the exit release happens through the installed staged binary
+# (the shim is replaced at install_build); its exact renewed id is proven by
+# the release result line plus the empty hold list.
+check "R3-G: the exit trap reported releasing the renewed exact id" \
+  grep -Fq "released the owner's hold $g_new on $missions" "$out"
+check "R3-G: no replacement-skip was reported on release" \
+  bash -c '! grep -q "was replaced by a newer hold" "$1"' _ "$out"
+check "R3-G: the renewed hold was released" [ -z "$(missions_hold)" ]
+check "R3-G: exactly one --drain" \
+  [ "$(grep -cx -- "integrate --drain" "$r3/g-calls.log")" -eq 1 ]
+check "R3-G: main moved to HEAD" [ "$(main)" = "$head" ]
+
+echo "-- R3-H: a MainPID/marker change between the decision and the stop refuses before any stop"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r2_mode_fixture "$r3/h-unit" 4242 units
+r2_shim "$r3/h-calls.log" "$r3/h-ttl.log"
+rm -f "$r3/h-seq.state"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  FAKE_MAINPID_SEQ="4242 4243" FAKE_MAINPID_SEQ_STATE="$r3/h-seq.state" \
+  SPAWN_GATE_ENV_FILE="$r3/h-unit/gate-env" FAKE_SYSTEMD_RUN_LOG="$r3/h-warm.args"
+check "R3-H: the mode flip refuses the deploy (status $status)" [ "$status" -ne 0 ]
+check "R3-H: names the mode-change refusal" \
+  grep -q "the integrator's gate mode changed between the hold decision and the stop" "$out"
+check "R3-H: exactly two MainPID reads happened (decision + re-verify)" \
+  [ "$(cat "$r3/h-seq.state" 2>/dev/null || echo 0)" = "2" ]
+check "R3-H: no stop or kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R3-H: no drain was run" bash -c '! grep -q -- "--drain" "$1"' _ "$r3/h-calls.log"
+h_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R3-H: the decision-time hold was acquired (hold ${h_hold:-none})" [ -n "$h_hold" ]
+check "R3-H: the exit trap released the acquired hold by its exact id" \
+  grep -Fqx "mission release --source $missions --expect-hold $h_hold" "$r3/h-calls.log"
+check "R3-H: the hold is gone" [ -z "$(missions_hold)" ]
+check "R3-H: main did not move" [ "$(main)" = "$base" ]
 
 echo "== R2 hold/mode scenarios done =="
 

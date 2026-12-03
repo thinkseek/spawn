@@ -3,7 +3,7 @@
 //! the owner's cluster.
 
 use super::pg_url::cluster_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The integrator's variables the gate receives (scripts/rsi/gate.sh lists
 /// what it reads). Everything else, the owner's SPAWN_DATABASE_URL first,
@@ -156,6 +156,41 @@ pub(crate) fn write_gate_mode(path: &Path, pid: u32, units: bool) -> std::io::Re
         Err(error) => {
             let _ = std::fs::remove_file(&staged);
             Err(error)
+        }
+    }
+}
+
+/// RAII owner of the persistent integrator's `.mode` marker for one loop run
+/// (PR#333 R3 P1-4). The marker is written by [`write_gate_mode`] with this
+/// process's pid immediately before the guard is created; when the loop
+/// exits (normally, or by unwinding through the integrate entry) the guard
+/// removes the marker — but ONLY when its contents still name this process
+/// (`format!("{pid} ")` as the prefix). A newer integrator that took the
+/// same path and replaced the marker with its own pid is never deleted by
+/// the old process's shutdown, so the deploy's mode decision cannot read a
+/// missing/stale marker as the old run's.
+pub(crate) struct GateModeGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl GateModeGuard {
+    pub(crate) fn new(path: PathBuf, pid: u32) -> Self {
+        Self { path, pid }
+    }
+}
+
+impl Drop for GateModeGuard {
+    fn drop(&mut self) {
+        // Unreadable or already absent: nothing of ours to remove.
+        let Ok(contents) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        // The trailing space anchors the pid as a whole token: the marker
+        // for pid 123 (`"123 units\n"`) does not start with `"12 "`, so a
+        // guard for pid 12 never deletes a newer process's marker.
+        if contents.starts_with(&format!("{} ", self.pid)) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }

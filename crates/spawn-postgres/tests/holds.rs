@@ -436,3 +436,202 @@ fn a_landing_waits_once_per_task_and_hold_and_the_fold_and_refold_agree() {
         .integrator_record(&json!({"type": "task.landed", "id": task, "from": MAIN, "to": "c1"}))
         .expect("landed");
 }
+
+/// Hold through the R3 CAS twin under the same landing lock the CLI's
+/// `hold_source` takes (`source_hold_lock` + `source_hold_if`).
+fn hold_if(
+    store: &PostgresStore,
+    source: &str,
+    main: &str,
+    bound_s: i32,
+    reason: Option<&str>,
+    expect_unheld: bool,
+    expect_hold: Option<i64>,
+) -> Result<Value, spawn_core::port::StoreError> {
+    let lock = store.source_hold_lock(source)?;
+    let held = store.source_hold_if(source, main, bound_s, reason, expect_unheld, expect_hold);
+    drop(lock);
+    held
+}
+
+/// R3 P1-2: the atomic hold CAS state machine — `--if-unheld` acquire,
+/// conflict on an already-held source (40001, nothing recorded), matching
+/// `--expect-hold` renewal, stale expectation conflict (40001, nothing
+/// recorded), exact-id release and stale-id skip that leaves the newer hold
+/// intact.
+#[allow(clippy::too_many_lines)] // one CAS state-machine scenario, ordered beat by beat
+#[test]
+fn source_hold_cas_acquire_conflict_renew_and_release() {
+    let (store, schema) = store("holds_cas");
+    let source = "/tmp/cas-held.git";
+    let (_, task) = landing_task(&store, source);
+    let mut client = admin(&schema);
+
+    // No hold yet: the unheld expectation acquires and records the first hold.
+    let first = hold_if(&store, source, MAIN, 600, Some("cas case 1"), true, None)
+        .expect("if-unheld acquires");
+    assert!(first["renews"].is_null(), "{first}");
+    let id1 = first["hold"].as_i64().expect("hold id");
+    assert_eq!(first["source"], source);
+    assert_eq!(first["main"], MAIN);
+    assert_eq!(source_types(&mut client), ["source.held"]);
+
+    // Both expectations named: caller error 22023, before any CAS read.
+    let both = hold_if(&store, source, MAIN, 600, None, true, Some(id1));
+    let error = refusal(both);
+    assert!(error.contains("22023"), "both expectations: {error}");
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held"],
+        "nothing recorded"
+    );
+
+    // `--if-unheld` against the active hold: 40001 conflict, no record.
+    let conflict = hold_if(&store, source, MAIN, 600, None, true, None);
+    let error = refusal(conflict);
+    assert!(
+        error.contains("40001") && error.contains("CAS conflict"),
+        "{error}"
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held"],
+        "the conflict records nothing"
+    );
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // A stale `--expect-hold` (an id that is not the active one): 40001.
+    let stale = hold_if(
+        &store,
+        source,
+        OTHER_MAIN,
+        600,
+        None,
+        false,
+        Some(id1 + 999),
+    );
+    let error = refusal(stale);
+    assert!(error.contains("40001"), "stale renewal: {error}");
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held"],
+        "stale renewal records nothing"
+    );
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // The matching expectation renews atomically: the new hold names id1 as
+    // `renews` and becomes the active row.
+    let second = hold_if(
+        &store,
+        source,
+        OTHER_MAIN,
+        60,
+        Some("cas renewal"),
+        false,
+        Some(id1),
+    )
+    .expect("matching expect-hold renews");
+    let id2 = second["hold"].as_i64().expect("new hold id");
+    assert_ne!(id2, id1);
+    assert_eq!(second["renews"], id1, "{second}");
+    assert_eq!(second["main"], OTHER_MAIN);
+    assert_eq!(source_types(&mut client), ["source.held", "source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id2));
+    store
+        .task_held(task, id2, source)
+        .expect("the task waits behind id2");
+
+    // Releasing with the OLD id skips: the envelope names the newer active
+    // hold, records no release, and id2 stays active.
+    let skipped = store
+        .source_release_if(source, Some(id1))
+        .expect("stale release is an envelope, not an error");
+    assert_eq!(
+        skipped,
+        json!({"source": source, "released": null, "waiting": [],
+               "skipped_active_hold": id2}),
+        "{skipped}"
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held"],
+        "no release record"
+    );
+    assert_eq!(
+        store.active_hold(source).expect("read"),
+        Some(id2),
+        "the newer hold survives"
+    );
+    assert_eq!(folded(&mut client)["holds"].as_array().unwrap().len(), 1);
+
+    // Releasing with the exact active id releases and aggregates the waiting
+    // task, exactly like the unconditional release.
+    let released = store
+        .source_release_if(source, Some(id2))
+        .expect("matching release");
+    assert_eq!(
+        released,
+        json!({"source": source, "released": id2, "waiting": [task]}),
+        "{released}"
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held", "source.released"]
+    );
+    assert_eq!(store.active_hold(source).expect("read"), None);
+    assert_eq!(folded(&mut client)["holds"], json!([]));
+
+    // A CAS release with no expectation on an empty source is the null
+    // envelope and records nothing.
+    let empty = store.source_release_if(source, None).expect("null release");
+    assert_eq!(
+        empty,
+        json!({"source": source, "released": null, "waiting": []})
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held", "source.released"],
+        "the empty release records nothing"
+    );
+}
+
+/// R3 P1-2: the two CAS functions are owner-only: the node gateway login
+/// (which has no EXECUTE grant and is not the owner) is refused 42501 on
+/// both, exactly as the supervisor is on the unconditional twins.
+#[test]
+fn source_cas_functions_deny_the_node_gateway() {
+    let (store, schema) = store("holds_cas_gateway");
+    let source = "/tmp/cas-gateway.git";
+    store
+        .mission_add("cas gateway", &json!([source]), "human")
+        .expect("add the mission naming the source");
+    // The owner can call them (the hold path needs the landing lock first;
+    // the release twin needs none) — the functions exist and are wired.
+    let none = store
+        .source_release_if(source, None)
+        .expect("owner release_if");
+    assert_eq!(none["released"], Value::Null);
+
+    let mut gateway = common::as_login(&schema, "spawn_node_gateway");
+    for call in [
+        "select spawn_source_hold_if('/tmp/cas-gateway.git', \
+         '1111111111111111111111111111111111111111', 60, null, true, null)",
+        "select spawn_source_hold_if('/tmp/cas-gateway.git', \
+         '1111111111111111111111111111111111111111', 60, null, false, 7)",
+        "select spawn_source_release_if('/tmp/cas-gateway.git', 7)",
+        "select spawn_source_release_if('/tmp/cas-gateway.git', null)",
+    ] {
+        let refused = gateway
+            .batch_execute(call)
+            .expect_err("the gateway is refused the CAS function");
+        assert_eq!(
+            refused.code(),
+            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{call}: {refused}"
+        );
+    }
+    drop(gateway);
+    // The audit's catalog query (run separately in the gate matrix) confirms
+    // zero EXECUTE grants on the two CAS functions to PUBLIC and the
+    // gateway role; here the call itself is the 42501 proof.
+}

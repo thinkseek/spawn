@@ -709,12 +709,41 @@ impl PostgresStore {
     }
 
     /// Put `fresh` in place of the store's session, all under the session
-    /// lock: the Bridge workers it owns are read, let go on the old session,
-    /// and taken on the new one in one stretch that no ownership guard's
-    /// drop and no other reconnect can enter, so a worker whose guard is
-    /// gone is never taken again, and no session takes a worker twice.
-    fn put_session(&self, fresh: Client) -> Result<(), StoreError> {
+    /// lock: the replacement is fully prepared — its schema entered and the
+    /// store's term fence re-applied — BEFORE the installed session is
+    /// touched, so a setup failure drops `fresh` and leaves the current
+    /// (known-good, fenced) session in the mutex; an unfenced or
+    /// wrong-schema session is never installed. Only after that do the
+    /// Bridge workers it owns get let go on the old session, the swap
+    /// happen, the old session close and the statement cache clear, and the
+    /// workers be taken on the new one in one stretch that no ownership
+    /// guard's drop and no other reconnect can enter, so a worker whose
+    /// guard is gone is never taken again, and no session takes a worker
+    /// twice.
+    fn put_session(&self, mut fresh: Client) -> Result<(), StoreError> {
         let mut client = self.lock();
+        // Remember the term fence before any swap: the replacement must carry
+        // the same `<scope>@<epoch>` or its trigger guard would be gone.
+        let fence = self
+            .fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Prepare `fresh` on its own connection first. Nothing here touches
+        // `*client`, so an error returns with the old session still installed
+        // and usable; `fresh` drops with its broken/half-configured session.
+        if let Some(schema) = self.schema.schema_name() {
+            enter_schema(&mut fresh, schema)
+                .map_err(|error| error.during("reconnect: enter the schema"))?;
+        }
+        if let Some(fence) = &fence {
+            fresh
+                .execute(
+                    "select set_config($1, $2, false)",
+                    &[&loop_fence::FENCE_SETTING, fence],
+                )
+                .map_err(|error| backend(&error).during("reconnect: re-apply loop fence"))?;
+        }
         let workers = self
             .workers
             .lock()
@@ -728,30 +757,13 @@ impl PostgresStore {
             }
         }
         drop(std::mem::replace(&mut *client, fresh));
+        // The prepared-statement cache belongs to the old connection, which
+        // just closed; the new session prepares its own on first use.
         self.statements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
             .clear();
-        if let Some(schema) = self.schema.schema_name() {
-            enter_schema(&mut client, schema)
-                .map_err(|error| error.during("reconnect: enter the schema"))?;
-        }
-        // A fenced leader's fresh session must carry the same term fence or
-        // its trigger guard would be gone after the reconnect.
-        if let Some(fence) = self
-            .fence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            client
-                .execute(
-                    "select set_config($1, $2, false)",
-                    &[&loop_fence::FENCE_SETTING, &fence],
-                )
-                .map_err(|error| backend(&error).during("reconnect: re-apply loop fence"))?;
-        }
         for (worker, shard) in workers {
             let taken = self
                 .take_worker(&mut client, &worker, shard)
@@ -2022,6 +2034,139 @@ mod tests {
             store.query(READ, &[]).expect("read in its schema")[0].len(),
             2
         );
+    }
+
+    /// A replacement session whose setup fails must never be swapped in:
+    /// the store keeps its installed session, which still carries the term
+    /// fence and enforces the trigger. A terminated candidate client fails
+    /// the pre-swap schema/fence preparation; writes through the store keep
+    /// raising [`StoreError::Fenced`] on a stale term, and a later real
+    /// reconnect re-applies the remembered fence on the new session and
+    /// recovers once the term matches the epoch row.
+    #[allow(clippy::too_many_lines)] // one failed-swap scenario: dead candidate, fenced incumbent, real reconnect recovery
+    #[test]
+    fn a_failed_put_session_keeps_the_installed_fenced_session() {
+        use super::loop_fence::LoopFence;
+        use spawn_core::port::StoreError;
+
+        let schema = crate::testing::TestSchema::new("put_session_guard");
+        let store = schema.store();
+        let scope = "r3_put_session_guard";
+        // A probe table created after the migration's trigger installer ran,
+        // given the same `spawn_loop_fence` statement trigger the installer
+        // attaches to every user table.
+        let mut admin = admin_in(&schema);
+        admin
+            .batch_execute(&format!(
+                "create table r3_guard_probe (id int);\n\
+                 insert into spawn_loop_fences (scope, epoch) values ('{scope}', 1);\n\
+                 create trigger spawn_loop_fence before insert or update or delete \
+                 on r3_guard_probe for each statement execute function spawn_loop_fence_check();"
+            ))
+            .expect("probe table, fence row and trigger");
+        let store = store
+            .fenced(&LoopFence::new(scope, 1))
+            .expect("fence the installed session at epoch 1");
+        assert_eq!(
+            store.carried_fence().expect("read the fence"),
+            Some(format!("{scope}@1"))
+        );
+        store
+            .execute("insert into r3_guard_probe (id) values (1)", &[])
+            .expect("a write at the matching epoch passes the fence");
+
+        // A successor moves the epoch; this session's @1 term is now stale.
+        admin
+            .execute(
+                "update spawn_loop_fences set epoch = 2 where scope = $1",
+                &[&scope],
+            )
+            .expect("a successor moves the epoch");
+        let stale = store
+            .execute("insert into r3_guard_probe (id) values (2)", &[])
+            .expect_err("a stale term is refused with SPF01");
+        assert!(
+            matches!(stale, StoreError::Fenced(_)),
+            "expected StoreError::Fenced, got {stale:?}"
+        );
+
+        // Fault injection: a candidate session whose backend is terminated
+        // before `put_session` prepares it.
+        let mut dead = postgres::Client::connect(schema.url(), postgres::NoTls)
+            .expect("candidate session connects");
+        let dead_pid: i32 = dead
+            .query_one("select pg_backend_pid()", &[])
+            .expect("candidate backend pid")
+            .get(0);
+        admin
+            .execute("select pg_terminate_backend($1)", &[&dead_pid])
+            .expect("terminate the candidate backend");
+        assert!(
+            dead.query_one("select 1", &[]).is_err(),
+            "the candidate client is dead before put_session"
+        );
+        let put_error = store
+            .put_session(dead)
+            .expect_err("setup on a terminated candidate must fail before the swap");
+        assert!(
+            put_error.to_string().contains("reconnect"),
+            "the failure names the reconnect step: {put_error}"
+        );
+
+        // The installed session is the old one: its GUC is still set and its
+        // trigger still refuses the stale @1 term — no unfenced replacement
+        // was installed, and the refused statements wrote nothing.
+        assert_eq!(
+            store
+                .carried_fence()
+                .expect("the old session still carries its fence"),
+            Some(format!("{scope}@1"))
+        );
+        let still_fenced = store
+            .execute("insert into r3_guard_probe (id) values (3)", &[])
+            .expect_err("the installed fenced session still enforces SPF01");
+        assert!(
+            matches!(still_fenced, StoreError::Fenced(_)),
+            "expected StoreError::Fenced after the failed swap, got {still_fenced:?}"
+        );
+        let count: i64 = store
+            .query_one("select count(*) from r3_guard_probe", &[])
+            .expect("count probe rows")
+            .get(0);
+        assert_eq!(count, 1, "only the matching-epoch insert landed");
+
+        // A genuine reconnect builds a healthy session and re-applies the
+        // remembered fence; the trigger is live on the new session too.
+        store
+            .reconnect()
+            .expect("reconnect builds and prepares a new session");
+        assert_eq!(
+            store
+                .carried_fence()
+                .expect("fence re-applied on the new session"),
+            Some(format!("{scope}@1"))
+        );
+        let after_reconnect = store
+            .execute("insert into r3_guard_probe (id) values (4)", &[])
+            .expect_err("the reconnected session still carries the stale @1 term");
+        assert!(
+            matches!(after_reconnect, StoreError::Fenced(_)),
+            "expected StoreError::Fenced on the reconnected session, got {after_reconnect:?}"
+        );
+
+        // Re-fence at the current epoch (the term a new leader would carry)
+        // and writes flow again on the recovered session.
+        let store = store
+            .fenced(&LoopFence::new(scope, 2))
+            .expect("re-fence at the current epoch");
+        store
+            .execute("insert into r3_guard_probe (id) values (5)", &[])
+            .expect("a write at the current epoch passes after recovery");
+        let count: i64 = store
+            .query_one("select count(*) from r3_guard_probe", &[])
+            .expect("count probe rows after recovery")
+            .get(0);
+        assert_eq!(count, 2, "the two matching-epoch inserts landed");
     }
 
     /// An owner connection in `schema`, beside the stores a case runs.

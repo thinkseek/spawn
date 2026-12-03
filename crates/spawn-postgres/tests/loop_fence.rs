@@ -250,7 +250,17 @@ fn a_loop_whose_lock_session_died_writes_nothing_once_its_successor_leads() {
 #[test]
 fn a_claim_behind_a_stale_for_share_tx_times_out_unlocks_and_reclaims() {
     let (_base, schema) = store("loop_fence_claim_timeout");
-    let scope = scope(&child_store(&schema));
+    // The contender is a second migrating store: connecting through
+    // `connect_in_schema_with_options` takes the database-wide migration
+    // lock. Build it BEFORE opening the stale `FOR SHARE` transaction below.
+    // Under parallel test load the old order could form a circular wait: a
+    // sibling case's `CREATE INDEX CONCURRENTLY` migration waited on this
+    // stale transaction's virtualxid while this contender queued for that
+    // migration's lock (only the 10-minute lock timeout broke it). Migrating
+    // the contender first leaves no migration pending while the stale tx is
+    // held, so the bounded 2 s claim timeout runs as designed.
+    let contender = child_store(&schema);
+    let scope = scope(&contender);
     let key = scope.key();
 
     let mut observer = admin(&schema);
@@ -279,7 +289,6 @@ fn a_claim_behind_a_stale_for_share_tx_times_out_unlocks_and_reclaims() {
         )
         .expect("the stale transaction holds FOR SHARE");
 
-    let contender = child_store(&schema);
     let started = Instant::now();
     let result = contender.loop_lead(&scope);
     let elapsed = started.elapsed();

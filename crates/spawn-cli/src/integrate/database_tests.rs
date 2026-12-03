@@ -9784,8 +9784,14 @@ const ACCEPTING_GATE: &str = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_G
 /// Hold `source` for `bound` seconds as `spawn mission hold` does: the
 /// hold's event id.
 fn hold(db: &Db, source: &str, bound: i32) -> i64 {
-    crate::missions::hold_source(&db.store, source, bound, Some("owner gate test"))
-        .expect("the hold")["hold"]
+    crate::missions::hold_source(
+        &db.store,
+        source,
+        bound,
+        Some("owner gate test"),
+        crate::missions::HoldCas::default(),
+    )
+    .expect("the hold")["hold"]
         .as_i64()
         .expect("the hold's event id")
 }
@@ -9928,8 +9934,15 @@ fn a_hold_taken_while_a_landing_holds_the_lock_waits_for_its_record() {
         .expect("the landing lock")
         .expect("still landing");
     let held_source = source.clone();
-    let holder =
-        std::thread::spawn(move || crate::missions::hold_source(&owner, &held_source, 600, None));
+    let holder = std::thread::spawn(move || {
+        crate::missions::hold_source(
+            &owner,
+            &held_source,
+            600,
+            None,
+            crate::missions::HoldCas::default(),
+        )
+    });
     std::thread::sleep(std::time::Duration::from_millis(700));
     assert!(
         !holder.is_finished(),

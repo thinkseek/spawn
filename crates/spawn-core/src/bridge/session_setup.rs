@@ -31,6 +31,27 @@ pub(super) fn launch_settings(
     (relay.cloned(), config_dir, summary)
 }
 
+/// The canonical reason an unlabelled cheap-profile start cannot launch
+/// behind `relay`: the relay's origin when one is configured (and its probe
+/// failed), or the missing-relay guidance. This is a pure formatting helper
+/// with NO network probe, so a caller that has already sampled reachability
+/// exactly once ([`Bridge::engine_settings`]) reports the verdict from that
+/// sample instead of probing a second time — a relay that recovers between
+/// the two probes could otherwise make the shared helper return `None` and
+/// turn the cheap arm into a panic.
+pub(super) fn cheap_relay_blocked_message(relay: Option<&ModelRelay>) -> String {
+    match relay {
+        Some(relay) => format!(
+            "the cheap profile needs the model relay, and {} is unreachable",
+            LaunchSummary::relay_origin(&relay.url)
+                .unwrap_or_else(|| "(address withheld)".to_string())
+        ),
+        None => "the cheap profile needs the model relay, and none is configured \
+                 (SPAWN_MODEL_RELAY)"
+            .to_string(),
+    }
+}
+
 /// Why an unlabelled cheap-profile start cannot launch behind the Bridge's
 /// current relay, or `None` when it can. The fresh-start path
 /// ([`Bridge::engine_settings`]) and the two resume rechecks of a prepared
@@ -39,6 +60,9 @@ pub(super) fn launch_settings(
 /// fresh cheap start gets. A start told its model at launch (`label` is
 /// `Some`) runs on the engine's own named model and is never blocked; the
 /// default profile falls back to Claude Code's own settings instead.
+///
+/// This performs the single reachability probe itself; callers that already
+/// hold a sampled verdict use [`cheap_relay_blocked_message`] directly.
 pub(super) fn cheap_relay_blocked(
     relay: Option<&ModelRelay>,
     model: ModelProfile,
@@ -47,19 +71,8 @@ pub(super) fn cheap_relay_blocked(
     if label.is_some() || model != ModelProfile::Cheap {
         return None;
     }
-    match relay {
-        Some(relay) if relay.reachable() => None,
-        Some(relay) => Some(format!(
-            "the cheap profile needs the model relay, and {} is unreachable",
-            LaunchSummary::relay_origin(&relay.url)
-                .unwrap_or_else(|| "(address withheld)".to_string())
-        )),
-        None => Some(
-            "the cheap profile needs the model relay, and none is configured \
-             (SPAWN_MODEL_RELAY)"
-                .to_string(),
-        ),
-    }
+    let reachable = relay.is_some_and(ModelRelay::reachable);
+    (!reachable).then(|| cheap_relay_blocked_message(relay))
 }
 
 impl Bridge {
@@ -95,11 +108,12 @@ impl Bridge {
                 Ok(settings(None))
             }
             (ModelProfile::Default, None, None) => Ok(settings(None)),
-            // The two cheap arms (relay unreachable, or no relay at all)
-            // own their canonical messages in [`cheap_relay_blocked`],
-            // shared with the prepared-start resume rechecks.
-            (ModelProfile::Cheap, ..) => Err(cheap_relay_blocked(relay, ModelProfile::Cheap, None)
-                .expect("the cheap arms are reached only with no reachable relay")),
+            // The cheap profile has no fallback. This arm is reached only
+            // with `reachable == None` (the first arm catches every sampled
+            // reachable relay), so report the canonical message straight
+            // from the single sample: no second probe and no `.expect()`
+            // that could panic if the relay recovered between probes.
+            (ModelProfile::Cheap, ..) => Err(cheap_relay_blocked_message(relay)),
         }
     }
 
