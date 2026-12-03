@@ -2186,7 +2186,9 @@ impl Artifacts {
     ///
     /// Uses `pax` rather than `ustar` so deep paths exceeding ustar's 100/155
     /// byte limits (such as long crate/vendor paths) pack cleanly while keeping
-    /// `exthdr.name` and stripped timestamps deterministic.
+    /// `exthdr.name` and stripped timestamps deterministic. Requires GNU `tar`
+    /// on `PATH` (for `--pax-option`, `--sort=name`, `--mtime`, and
+    /// `--owner`/`--group`).
     fn pack(
         &self,
         dir: &Path,
@@ -7853,7 +7855,7 @@ pub(super) mod tests {
         let unpacked = dir.0.join("unpacked");
         std::fs::create_dir_all(&unpacked).unwrap();
         let status = Command::new("tar")
-            .args(["-xf"])
+            .args(["-xpf"])
             .arg(&tar_path)
             .arg("-C")
             .arg(&unpacked)
