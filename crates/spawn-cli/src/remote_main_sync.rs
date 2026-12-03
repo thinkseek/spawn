@@ -37,9 +37,15 @@
 
 use std::fmt::Write;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
 
 use crate::push;
 use crate::sources;
@@ -74,6 +80,22 @@ pub(crate) const REMOTE_BASE_REF_PREFIX: &str = "refs/spawn-remote-base/";
 /// carries unresolved conflict markers committed by the controller. The
 /// collector's marker guard matches this exact line.
 pub(crate) const CONFLICT_TRAILER: &str = "Spawn-Remote-Merge: conflicted";
+
+/// Trailer recording every path unmerged in the failed fold. Its value is a
+/// compact JSON string array, which preserves spaces, quotes and Unicode
+/// without inventing a delimiter that valid paths could contain. Delete/
+/// modify conflicts are included even when their working-tree file has no
+/// ordinary conflict markers.
+pub(crate) const UNMERGED_PATHS_TRAILER: &str = "Spawn-Remote-Unmerged-Paths:";
+
+/// Wall-clock bound for one controller git merge/read in an ephemeral clone.
+pub(crate) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long to wait for EOF on git's stdout/stderr after the child has been
+/// killed/reaped. A descendant that detached from its group and inherited a
+/// pipe causes a fail-closed incomplete-output error instead of silently
+/// returning truncated output.
+const GIT_PIPE_DRAIN: Duration = Duration::from_millis(250);
 
 /// The identity the controller's merge commits are authored with (the
 /// ephemeral clone has no configured identity of its own).
@@ -400,43 +422,7 @@ fn merge_diverged(
     let work_dir = work.path();
     git_in(work_dir, &["checkout", "--detach", tip])?;
     let merged = run_git(work_dir, &["merge", "--no-ff", "--no-commit", main]);
-    let (merge_commit, sync) = if merged.success {
-        let files = name_lines(&git_in(work_dir, &["diff", "--name-only", tip])?);
-        commit_merge(work_dir, &clean_message(main))?;
-        let merge_commit = git_in(work_dir, &["rev-parse", "HEAD"])?;
-        (
-            merge_commit.clone(),
-            MainSync::MergedClean {
-                main: main.to_string(),
-                files,
-            },
-        )
-    } else {
-        let files = name_lines(&git_in(
-            work_dir,
-            &["diff", "--name-only", "--diff-filter=U"],
-        )?);
-        if files.is_empty() {
-            return Err(format!(
-                "spawn: merge main ({}) into {agent}'s revision tip failed without unmerged \
-                 paths: {}",
-                short_sha(main),
-                merged.stderr
-            ));
-        }
-        // Stage the conflicted tree exactly as it is (markers and all) and
-        // commit it so the node agent starts on the marked state.
-        git_in(work_dir, &["add", "-A"])?;
-        commit_merge(work_dir, &conflicted_message(main))?;
-        let merge_commit = git_in(work_dir, &["rev-parse", "HEAD"])?;
-        (
-            merge_commit.clone(),
-            MainSync::Conflicted {
-                main: main.to_string(),
-                files,
-            },
-        )
-    };
+    let (merge_commit, sync) = finish_diverged_merge(work_dir, agent, tip, main, merged)?;
 
     let mirror_path = mirror.to_string_lossy().to_string();
     let base_ref = remote_base_ref_for(&merge_commit);
@@ -488,12 +474,72 @@ fn clean_message(main: &str) -> String {
     )
 }
 
-/// The conflicted-merge commit message, carrying the guard trailer.
-fn conflicted_message(main: &str) -> String {
+/// The conflicted-merge commit message, carrying the guard trailer and the
+/// structured unmerged-path metadata (UTF-8 strings verbatim, non-UTF-8 paths
+/// lossless base64 objects).
+fn conflicted_message(main: &str, files: &[Vec<u8>]) -> String {
+    let paths = encode_unmerged_paths(files);
     format!(
-        "spawn: merge main ({}) with conflicts to resolve\n\n{CONFLICT_TRAILER}",
+        "spawn: merge main ({}) with conflicts to resolve\n\n{CONFLICT_TRAILER}\n\
+         {UNMERGED_PATHS_TRAILER} {paths}",
         short_sha(main)
     )
+}
+
+fn encode_unmerged_paths(files: &[Vec<u8>]) -> String {
+    let values = files
+        .iter()
+        .map(|bytes| match std::str::from_utf8(bytes) {
+            Ok(utf8) => serde_json::Value::String(utf8.to_string()),
+            Err(_) => serde_json::json!({
+                "b64": base64::engine::general_purpose::STANDARD.encode(bytes)
+            }),
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Lossless raw byte paths persisted by [`conflicted_message`]. UTF-8 paths
+/// are encoded as JSON strings; non-UTF-8 paths use `{"b64": "..."}`.
+#[allow(dead_code)] // Phase 3A's resolution guard consumes the lossless raw path bytes.
+pub(crate) fn conflict_unmerged_path_bytes(message: &str) -> Vec<Vec<u8>> {
+    let Some(raw) = message
+        .lines()
+        .find_map(|line| line.strip_prefix(UNMERGED_PATHS_TRAILER))
+    else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            serde_json::Value::String(text) => paths.push(text.into_bytes()),
+            serde_json::Value::Object(map) if map.len() == 1 => {
+                let Some(encoded) = map.get("b64").and_then(serde_json::Value::as_str) else {
+                    return Vec::new();
+                };
+                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+                    return Vec::new();
+                };
+                paths.push(decoded);
+            }
+            _ => return Vec::new(),
+        }
+    }
+    paths
+}
+
+/// Read the structured unmerged paths persisted by [`conflicted_message`].
+/// Valid UTF-8 paths are returned verbatim; non-UTF-8 bytes stay distinct via
+/// `\xHH` escapes.
+#[allow(dead_code)] // Phase 3A's resolution guard consumes this parser.
+pub(crate) fn conflict_unmerged_paths(message: &str) -> Vec<String> {
+    conflict_unmerged_path_bytes(message)
+        .into_iter()
+        .map(|bytes| display_git_path(&bytes))
+        .collect()
 }
 
 /// Commit the staged merge in `work` with the controller identity and no
@@ -520,55 +566,345 @@ fn commit_merge(work: &Path, message: &str) -> Result<(), String> {
 }
 
 /// Run a controller git read in `work` and return its trimmed stdout, or
-/// the failure as a string.
-fn git_in(work: &Path, arguments: &[&str]) -> Result<String, String> {
-    let output = sources::controller_git()
-        .current_dir(work)
-        .args(arguments)
-        .output()
-        .map_err(|error| {
-            format!(
-                "run git {}: {error}",
-                arguments.first().copied().unwrap_or("")
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} in {} failed: {}",
-            arguments.first().copied().unwrap_or(""),
-            work.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+/// the failure as a string. The call shares [`run_command_within`]'s wall
+/// clock bound so a stuck merge helper cannot freeze the controller tick.
+/// Classify a completed (or fail-closed) diverged `git merge` result before
+/// any conflict staging or commit runs. Runner errors (timeouts, signal kills,
+/// fatal exits, or incomplete pipe drains) propagate before touching the index.
+fn finish_diverged_merge(
+    work_dir: &Path,
+    agent: &str,
+    tip: &str,
+    main: &str,
+    merged: Result<GitResult, String>,
+) -> Result<(String, MainSync), String> {
+    let merged = merged?;
+    if merged.success {
+        let files = name_lines(&git_in(work_dir, &["diff", "--name-only", tip])?);
+        commit_merge(work_dir, &clean_message(main))?;
+        let merge_commit = git_in(work_dir, &["rev-parse", "HEAD"])?;
+        return Ok((
+            merge_commit,
+            MainSync::MergedClean {
+                main: main.to_string(),
+                files,
+            },
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    if merged.exit_code != Some(1) {
+        return Err(git_result_error(
+            work_dir,
+            &["merge", "--no-ff", "--no-commit", main],
+            &merged,
+        ));
+    }
+    let unmerged = run_git(work_dir, &["ls-files", "-u", "-z"])?;
+    if !unmerged.success {
+        return Err(git_result_error(
+            work_dir,
+            &["ls-files", "-u", "-z"],
+            &unmerged,
+        ));
+    }
+    let raw_files = unmerged_index_paths(&unmerged.stdout);
+    if raw_files.is_empty() {
+        return Err(format!(
+            "spawn: merge main ({}) into {agent}'s revision tip failed without unmerged paths: \
+             {}",
+            short_sha(main),
+            merged.stderr
+        ));
+    }
+    let files = raw_files
+        .iter()
+        .map(|bytes| display_git_path(bytes))
+        .collect::<Vec<_>>();
+    // Stage the conflicted tree exactly as it is (markers and all) and commit
+    // it so the node agent starts on the marked state. `git add -A` also
+    // resolves a modify/delete working tree in favor of the modified file, so
+    // the trailer is the durable record that this path was unmerged before
+    // that resolution.
+    git_in(work_dir, &["add", "-A"])?;
+    commit_merge(work_dir, &conflicted_message(main, &raw_files))?;
+    let merge_commit = git_in(work_dir, &["rev-parse", "HEAD"])?;
+    Ok((
+        merge_commit,
+        MainSync::Conflicted {
+            main: main.to_string(),
+            files,
+        },
+    ))
 }
 
-/// A git run whose exit status the caller branches on (the merge).
+fn git_in(work: &Path, arguments: &[&str]) -> Result<String, String> {
+    let result = run_git(work, arguments)?;
+    if !result.success {
+        return Err(git_result_error(work, arguments, &result));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
+}
+
+/// Format a non-zero or failed [`GitResult`] in the same shape as the old
+/// unbounded [`git_in`] path.
+fn git_result_error(work: &Path, arguments: &[&str], result: &GitResult) -> String {
+    format!(
+        "git {} in {} failed: {}",
+        arguments.first().copied().unwrap_or(""),
+        work.display(),
+        result.stderr.trim()
+    )
+}
+
+/// A git run whose exit status the caller branches on (the merge), preserving
+/// raw stdout bytes for NUL-delimited unmerged index entries.
 struct GitResult {
     success: bool,
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
     stderr: String,
 }
 
-/// Run a controller git command in `work`, capturing rather than raising
-/// on a non-zero exit.
-fn run_git(work: &Path, arguments: &[&str]) -> GitResult {
-    match sources::controller_git()
-        .current_dir(work)
-        .args(arguments)
-        .output()
-    {
-        Ok(output) => GitResult {
-            success: output.status.success(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        },
-        Err(error) => GitResult {
-            success: false,
-            stderr: format!(
-                "run git {}: {error}",
-                arguments.first().copied().unwrap_or("")
-            ),
-        },
+/// Run a controller git command in `work`, propagating runner failures (timeout,
+/// spawn/wait failure, incomplete pipe drain) cleanly under
+/// [`GIT_COMMAND_TIMEOUT`].
+fn run_git(work: &Path, arguments: &[&str]) -> Result<GitResult, String> {
+    run_git_within(work, arguments, GIT_COMMAND_TIMEOUT)
+}
+
+/// [`run_git`] with an explicit timeout (also used by the timeout test).
+fn run_git_within(work: &Path, arguments: &[&str], timeout: Duration) -> Result<GitResult, String> {
+    let mut command = sources::controller_git();
+    command.current_dir(work).args(arguments);
+    let verb = arguments.first().copied().unwrap_or("");
+    let output =
+        run_command_within(command, timeout).map_err(|error| format!("run git {verb}: {error}"))?;
+    Ok(GitResult {
+        success: output.status.success(),
+        exit_code: output.status.code(),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
+}
+
+/// Which pipe a reader sent.
+#[derive(Clone, Copy)]
+enum PipeStream {
+    Stdout,
+    Stderr,
+}
+
+type PipeOutcome = (PipeStream, Result<Vec<u8>, String>);
+
+/// Run `command` in its own process group with stdout/stderr drained on
+/// dedicated reader threads until `timeout`. Every process in the group is
+/// killed and the child is reaped before returning; an incomplete pipe drain
+/// after normal exit fails closed instead of returning truncated output.
+#[cfg(unix)]
+fn run_command_within(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+    use std::os::unix::process::CommandExt as _;
+
+    if timeout.is_zero() {
+        return Err("timed out after 0 ms".to_string());
     }
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().map_err(|error| format!("spawn: {error}"))?;
+    let group = Pid::from_child(&child);
+    let pipes = spawn_pipe_readers(&mut child);
+    let deadline = Instant::now() + timeout;
+    let watch = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let wait_error = loop {
+        match waitid(WaitId::Pid(group), watch) {
+            Ok(Some(_)) => break None,
+            Ok(None) if Instant::now() >= deadline => {
+                break Some(format!("timed out after {} ms", timeout.as_millis()));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => break Some(format!("wait: {error}")),
+        }
+    };
+    let _ = kill_process_group(group, Signal::KILL);
+    let _ = child.kill();
+    let status = child.wait();
+    if let Some(error) = wait_error {
+        let _ = drain_pipes(&pipes, GIT_PIPE_DRAIN);
+        return Err(error);
+    }
+    let status = status.map_err(|error| format!("wait: {error}"))?;
+    let (stdout, stderr) = drain_pipes(&pipes, GIT_PIPE_DRAIN)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Non-Unix fallback keeping bounded wait and fail-closed pipe draining.
+#[cfg(not(unix))]
+fn run_command_within(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    if timeout.is_zero() {
+        return Err("timed out after 0 ms".to_string());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!("spawn: {error}"))?;
+    let pipes = spawn_pipe_readers(&mut child);
+    let deadline = Instant::now() + timeout;
+    let status = match wait_for_child(&mut child, deadline, timeout) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = drain_pipes(&pipes, GIT_PIPE_DRAIN);
+            return Err(error);
+        }
+    };
+    let (stdout, stderr) = drain_pipes(&pipes, GIT_PIPE_DRAIN)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(not(unix))]
+fn wait_for_child(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => return Err(format!("wait: {error}")),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out after {} ms", timeout.as_millis()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+/// Start one reader thread per child pipe and return their completion channel.
+fn spawn_pipe_readers(child: &mut std::process::Child) -> Receiver<PipeOutcome> {
+    let (sender, receiver) = mpsc::channel();
+    read_pipe(child.stdout.take(), PipeStream::Stdout, sender.clone());
+    read_pipe(child.stderr.take(), PipeStream::Stderr, sender);
+    receiver
+}
+
+/// Read one pipe to EOF off the controller thread so a full pipe cannot
+/// deadlock the child, reporting any read error fail-closed.
+fn read_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    stream: PipeStream,
+    sender: mpsc::Sender<PipeOutcome>,
+) {
+    thread::spawn(move || {
+        let outcome = match pipe {
+            Some(mut pipe) => {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| error.to_string())
+            }
+            None => Ok(Vec::new()),
+        };
+        let _ = sender.send((stream, outcome));
+    });
+}
+
+/// Collect both pipe results, failing closed if either stream errors or fails
+/// to reach EOF within `drain`.
+fn drain_pipes(
+    pipes: &Receiver<PipeOutcome>,
+    drain: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let deadline = Instant::now() + drain;
+    let (mut stdout, mut stderr) = (None, None);
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pipes.recv_timeout(left) {
+            Ok((PipeStream::Stdout, Ok(bytes))) => stdout = Some(bytes),
+            Ok((PipeStream::Stderr, Ok(bytes))) => stderr = Some(bytes),
+            Ok((PipeStream::Stdout, Err(error))) => {
+                return Err(format!("incomplete command output: read stdout: {error}"));
+            }
+            Ok((PipeStream::Stderr, Err(error))) => {
+                return Err(format!("incomplete command output: read stderr: {error}"));
+            }
+            Err(_) => {
+                return Err(
+                    "incomplete command output: child pipe did not reach EOF before drain timeout"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    match (stdout, stderr) {
+        (Some(stdout), Some(stderr)) => Ok((stdout, stderr)),
+        _ => Err("incomplete command output: missing stream result".to_string()),
+    }
+}
+
+/// Parse unmerged stage 1/2/3 entries directly from `git ls-files -u -z`
+/// without losing non-UTF-8 bytes or confusing rename records with conflicts.
+fn unmerged_index_paths(stdout: &[u8]) -> Vec<Vec<u8>> {
+    let mut paths = Vec::new();
+    for record in stdout.split(|&byte| byte == b'\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let header = &record[..tab];
+        let path = &record[tab + 1..];
+        if path.is_empty() {
+            continue;
+        }
+        let stage = header.rsplit(|&byte| byte == b' ').next();
+        if matches!(stage, Some(b"1" | b"2" | b"3")) {
+            paths.push(path.to_vec());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Render raw git path bytes injectively for prompt/human display. Valid
+/// UTF-8 paths not starting with `"` render verbatim; all other paths are
+/// quoted with `\\`, `\"`, and `\xHH` escapes so no raw-byte path can collide
+/// with a literal UTF-8 filename.
+fn display_git_path(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes)
+        && !utf8.starts_with('"')
+    {
+        return utf8.to_string();
+    }
+    let mut rendered = String::with_capacity(bytes.len() + 2);
+    rendered.push('"');
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\\' => rendered.push_str("\\\\"),
+                '"' => rendered.push_str("\\\""),
+                other => rendered.push(other),
+            }
+        }
+        for &byte in chunk.invalid() {
+            let _ = write!(rendered, "\\x{byte:02x}");
+        }
+    }
+    rendered.push('"');
+    rendered
 }
 
 /// Split a `git diff --name-only` stdout into trimmed non-empty paths.
@@ -590,9 +926,13 @@ struct EphemeralMerge {
 
 impl EphemeralMerge {
     /// Create `<root>/.remote-agent/merge-work/merge-<pid>-<nanos>-<seq>`
-    /// and `git clone --no-checkout --shared <mirror> <dir>` with
+    /// and bounded `git clone --no-checkout --shared <mirror> <dir>` with
     /// terminal prompts disabled.
     fn create(root: &Path, mirror: &Path) -> Result<Self, String> {
+        Self::create_within(root, mirror, GIT_COMMAND_TIMEOUT)
+    }
+
+    fn create_within(root: &Path, mirror: &Path, timeout: Duration) -> Result<Self, String> {
         let parent = root.join(".remote-agent").join("merge-work");
         fs::create_dir_all(&parent)
             .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -607,7 +947,8 @@ impl EphemeralMerge {
         let dir_path = dir
             .to_str()
             .ok_or_else(|| "the ephemeral merge path is not UTF-8".to_string())?;
-        let output = sources::controller_git()
+        let mut command = sources::controller_git();
+        command
             .args([
                 "clone",
                 "--no-checkout",
@@ -616,9 +957,14 @@ impl EphemeralMerge {
                 mirror_path,
                 dir_path,
             ])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(|error| format!("run git clone: {error}"))?;
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let output = match run_command_within(command, timeout) {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("run git clone: {error}"));
+            }
+        };
         if !output.status.success() {
             let _ = fs::remove_dir_all(&dir);
             return Err(format!(
@@ -822,6 +1168,120 @@ mod tests {
         assert!(cut.is_char_boundary(cut.len()));
         assert_eq!(cut, "é".repeat(50));
         assert_eq!(cut_to_bytes("abc", 10), "abc");
+    }
+
+    #[test]
+    fn unmerged_index_paths_parses_stages_and_preserves_raw_bytes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"100644 1111111111111111111111111111111111111111 1\tboth.txt\0");
+        raw.extend_from_slice(b"100644 2222222222222222222222222222222222222222 2\tboth.txt\0");
+        raw.extend_from_slice(
+            b"100644 3333333333333333333333333333333333333333 3\tdir/line\nbreak.txt\0",
+        );
+        raw.extend_from_slice(b"100644 4444444444444444444444444444444444444444 2\tbad-\x80.txt\0");
+        raw.extend_from_slice(b"100644 5555555555555555555555555555555555555555 3\tbad-\x81.txt\0");
+        raw.extend_from_slice(
+            b"100644 6666666666666666666666666666666666666666 0\tstaged-clean.txt\0",
+        );
+
+        let paths = unmerged_index_paths(&raw);
+        assert_eq!(
+            paths,
+            vec![
+                b"bad-\x80.txt".to_vec(),
+                b"bad-\x81.txt".to_vec(),
+                b"both.txt".to_vec(),
+                b"dir/line\nbreak.txt".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflict_message_round_trips_structured_paths() {
+        let files = vec![
+            b"same.txt".to_vec(),
+            b"dir/delete me.txt".to_vec(),
+            b"dir/line\n\"quoted\".txt".to_vec(),
+            b"bad-\x80.txt".to_vec(),
+            b"bad-\x81.txt".to_vec(),
+        ];
+        let message = conflicted_message("0123456789abcdef", &files);
+        assert!(message.contains(CONFLICT_TRAILER), "{message}");
+        assert!(message.contains(UNMERGED_PATHS_TRAILER), "{message}");
+        assert_eq!(conflict_unmerged_path_bytes(&message), files);
+        let displayed = conflict_unmerged_paths(&message);
+        assert_eq!(
+            displayed,
+            vec![
+                "same.txt",
+                "dir/delete me.txt",
+                "dir/line\n\"quoted\".txt",
+                "\"bad-\\x80.txt\"",
+                "\"bad-\\x81.txt\"",
+            ]
+        );
+        assert!(conflict_unmerged_path_bytes("older conflict message").is_empty());
+        assert!(conflict_unmerged_paths("older conflict message").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_drains_output_and_kills_a_slow_child() {
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "printf stdout-text; printf stderr-text >&2"]);
+        let output = run_command_within(quick, Duration::from_secs(2)).expect("successful command");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "stdout-text");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "stderr-text");
+
+        let mut slow = Command::new("sleep");
+        slow.arg("30");
+        let started = Instant::now();
+        let error = run_command_within(slow, Duration::from_millis(30))
+            .expect_err("sleep exceeds the inner timeout");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_kills_process_group_descendants_on_timeout() {
+        let scratch = Scratch::new("pgroup-kill");
+        let marker = scratch.path().join("descendant-ran");
+        let script = format!("(sleep 0.15 && : > \"{}\") & wait", marker.display());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let err = run_command_within(cmd, Duration::from_millis(30)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            !marker.exists(),
+            "descendant survived timeout and created marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_errors_when_detached_helper_holds_pipe_open() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "(setsid sleep 1 </dev/null 2>/dev/null) & sleep 0.05; printf partial",
+        ]);
+        let err = run_command_within(cmd, Duration::from_secs(2))
+            .expect_err("detached writer keeping stdout open past drain must fail closed");
+        assert!(err.contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    fn ephemeral_clone_is_bounded_and_cleans_up_on_timeout() {
+        let scratch = Scratch::new("clone-timeout");
+        let (_, mirror, _) = seed_and_mirror(&scratch);
+        let err = EphemeralMerge::create_within(scratch.path(), &mirror, Duration::ZERO)
+            .err()
+            .expect("zero timeout must fail bounded clone");
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(merge_work_leftovers(&scratch), 0);
     }
 
     #[test]
@@ -1062,5 +1522,292 @@ mod tests {
             &seed,
             &["rev-parse", "--verify", "--quiet", "refs/heads/nope"]
         ));
+    }
+
+    #[test]
+    fn delete_modify_conflict_persists_the_path_without_markers() {
+        let scratch = Scratch::new("case-c-delete-modify");
+        let (seed, mirror, _main) = seed_and_mirror(&scratch);
+        let agent = "agent-dm";
+        let path = "deleted-by-main.txt";
+        // The file must exist at the merge base: main can only delete a path
+        // that both sides inherited. Adding it only on the agent branch would
+        // be add/add or an agent-only change, not delete/modify.
+        commit_file(&seed, path, "common base\n", "common file");
+
+        tgit(&seed, &["checkout", "-b", &format!("spawn/{agent}")]);
+        let tip = commit_file(&seed, path, "agent modified this file\n", "agent modifies");
+        tgit(&seed, &["checkout", "main"]);
+        tgit(&seed, &["rm", "-q", "--", path]);
+        tgit(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "main deletes the file",
+            ],
+        );
+        let new_main = tgit(&seed, &["rev-parse", "HEAD"]);
+        fetch_divergence(&mirror, &seed, agent);
+
+        let source = seed.to_string_lossy().to_string();
+        let (base, sync) =
+            prepare_revision_base(scratch.path(), &mirror, &source, agent, &tip, &new_main)
+                .expect("delete/modify conflict is a recorded outcome");
+        match sync {
+            MainSync::Conflicted { files, .. } => {
+                assert_eq!(files, vec![path.to_string()], "{files:?}");
+            }
+            other => panic!("expected Conflicted, got {other:?}"),
+        }
+
+        let message = tgit(&mirror, &["log", "-1", "--format=%B", &base]);
+        assert!(message.contains(CONFLICT_TRAILER), "{message}");
+        assert!(message.contains(UNMERGED_PATHS_TRAILER), "{message}");
+        assert_eq!(
+            conflict_unmerged_paths(&message),
+            vec![path.to_string()],
+            "the durable trailer must survive `git add -A`: {message}"
+        );
+        assert!(unresolved_conflict_return(&mirror.to_string_lossy(), &base, &base).unwrap());
+        assert_eq!(merge_work_leftovers(&scratch), 0);
+    }
+
+    #[test]
+    fn clean_rename_from_uu_prefixed_path_is_not_persisted_as_conflict() {
+        let scratch = Scratch::new("clean-rename-uu");
+        let (seed, mirror, _main) = seed_and_mirror(&scratch);
+        let agent = "agent-uu";
+        commit_file(
+            &seed,
+            "UU phantom.txt",
+            "rename source\n",
+            "add uu-named file",
+        );
+        commit_file(&seed, "same.txt", "base line\n", "add same");
+
+        tgit(&seed, &["checkout", "-b", &format!("spawn/{agent}")]);
+        let tip = commit_file(&seed, "same.txt", "agent side\n", "agent edits same");
+
+        tgit(&seed, &["checkout", "main"]);
+        tgit(&seed, &["mv", "UU phantom.txt", "renamed.txt"]);
+        let _ = commit_file(
+            &seed,
+            "same.txt",
+            "main side\n",
+            "main edits same and renames",
+        );
+        let new_main = tgit(&seed, &["rev-parse", "HEAD"]);
+        fetch_divergence(&mirror, &seed, agent);
+
+        let source = seed.to_string_lossy().to_string();
+        let (base, sync) =
+            prepare_revision_base(scratch.path(), &mirror, &source, agent, &tip, &new_main)
+                .expect("conflict recorded");
+        match sync {
+            MainSync::Conflicted { files, .. } => {
+                assert_eq!(files, vec!["same.txt".to_string()], "{files:?}");
+            }
+            other => panic!("expected Conflicted, got {other:?}"),
+        }
+        let message = tgit(&mirror, &["log", "-1", "--format=%B", &base]);
+        assert_eq!(
+            conflict_unmerged_path_bytes(&message),
+            vec![b"same.txt".to_vec()]
+        );
+        assert_eq!(merge_work_leftovers(&scratch), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_conflicting_paths_remain_distinct_through_trailer() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let scratch = Scratch::new("non-utf8-conflict");
+        let (seed, mirror, _main) = seed_and_mirror(&scratch);
+        let agent = "agent-raw";
+        let path_a = b"bad-\x80.txt";
+        let path_b = b"bad-\x81.txt";
+        let os_a = OsStr::from_bytes(path_a);
+        let os_b = OsStr::from_bytes(path_b);
+        let run_raw = |args: &[&OsStr]| {
+            let out = crate::sources::controller_git();
+            let mut cmd = std::process::Command::new(out.get_program());
+            for (k, v) in out.get_envs() {
+                if let Some(v) = v {
+                    cmd.env(k, v);
+                } else {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.current_dir(&seed).args(args);
+            let status = cmd.status().unwrap();
+            assert!(status.success(), "git failed: {args:?}");
+        };
+        let commit_raw = |msg: &str| {
+            tgit(
+                &seed,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "--no-gpg-sign",
+                    "-qm",
+                    msg,
+                ],
+            )
+        };
+
+        fs::write(seed.join(Path::new(os_a)), b"base a\n").unwrap();
+        fs::write(seed.join(Path::new(os_b)), b"base b\n").unwrap();
+        run_raw(&[OsStr::new("add"), OsStr::new("--"), os_a, os_b]);
+        commit_raw("common non-utf8 files");
+
+        tgit(&seed, &["checkout", "-b", &format!("spawn/{agent}")]);
+        fs::write(seed.join(Path::new(os_a)), b"agent a\n").unwrap();
+        fs::write(seed.join(Path::new(os_b)), b"agent b\n").unwrap();
+        run_raw(&[OsStr::new("add"), OsStr::new("--"), os_a, os_b]);
+        commit_raw("agent non-utf8 changes");
+        let tip = tgit(&seed, &["rev-parse", "HEAD"]);
+
+        tgit(&seed, &["checkout", "main"]);
+        fs::write(seed.join(Path::new(os_a)), b"main a\n").unwrap();
+        fs::write(seed.join(Path::new(os_b)), b"main b\n").unwrap();
+        run_raw(&[OsStr::new("add"), OsStr::new("--"), os_a, os_b]);
+        commit_raw("main non-utf8 changes");
+        let new_main = tgit(&seed, &["rev-parse", "HEAD"]);
+        fetch_divergence(&mirror, &seed, agent);
+
+        let source = seed.to_string_lossy().to_string();
+        let (base, sync) =
+            prepare_revision_base(scratch.path(), &mirror, &source, agent, &tip, &new_main)
+                .expect("non-utf8 conflict recorded");
+        match sync {
+            MainSync::Conflicted { files, .. } => {
+                assert_eq!(
+                    files,
+                    vec![
+                        "\"bad-\\x80.txt\"".to_string(),
+                        "\"bad-\\x81.txt\"".to_string(),
+                    ],
+                    "{files:?}"
+                );
+            }
+            other => panic!("expected Conflicted, got {other:?}"),
+        }
+        let message = tgit(&mirror, &["log", "-1", "--format=%B", &base]);
+        assert_eq!(
+            conflict_unmerged_path_bytes(&message),
+            vec![path_a.to_vec(), path_b.to_vec()]
+        );
+        assert_eq!(merge_work_leftovers(&scratch), 0);
+    }
+
+    #[test]
+    fn display_git_path_is_injective_for_literal_escapes_and_raw_bytes() {
+        let variants = [
+            b"bad-\x80.txt".as_slice(),
+            b"bad-\\x80.txt".as_slice(),
+            b"\"bad-\\x80.txt\"".as_slice(),
+            b"bad-\x81.txt".as_slice(),
+        ];
+        let rendered = variants
+            .iter()
+            .map(|raw| display_git_path(raw))
+            .collect::<Vec<_>>();
+        let mut unique = rendered.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), variants.len(), "{rendered:?}");
+        assert_eq!(display_git_path(b"same.txt"), "same.txt");
+        assert_eq!(
+            display_git_path(b"dir/line\n\"quoted\".txt"),
+            "dir/line\n\"quoted\".txt"
+        );
+    }
+
+    #[test]
+    fn runner_error_on_merge_never_stages_or_commits_populated_unmerged_index() {
+        let scratch = Scratch::new("runner-err-no-commit");
+        let (seed, mirror, _main) = seed_and_mirror(&scratch);
+        let agent = "agent-err";
+        tgit(&seed, &["checkout", "-b", &format!("spawn/{agent}")]);
+        commit_file(&seed, "same.txt", "base\n", "common");
+        let tip = commit_file(&seed, "same.txt", "agent\n", "agent edits");
+        tgit(&seed, &["checkout", "main"]);
+        commit_file(&seed, "same.txt", "base\n", "common main");
+        tgit(
+            &seed,
+            &["reset", "--hard", &tgit(&seed, &["rev-parse", "HEAD~1"])],
+        );
+        commit_file(&seed, "same.txt", "main base\n", "main same");
+        let new_main = commit_file(&seed, "same.txt", "main side\n", "main side");
+        fetch_divergence(&mirror, &seed, agent);
+
+        let work = EphemeralMerge::create(scratch.path(), &mirror).unwrap();
+        let work_dir = work.path();
+        git_in(work_dir, &["checkout", "--detach", &tip]).unwrap();
+        let real_conflict = run_git(work_dir, &["merge", "--no-ff", "--no-commit", &new_main])
+            .expect("conflict exits cleanly with status 1");
+        assert!(!real_conflict.success);
+        assert_eq!(real_conflict.exit_code, Some(1));
+        assert!(
+            !unmerged_index_paths(&run_git(work_dir, &["ls-files", "-u", "-z"]).unwrap().stdout)
+                .is_empty()
+        );
+
+        let runner_err = finish_diverged_merge(
+            work_dir,
+            agent,
+            &tip,
+            &new_main,
+            Err("run git merge: incomplete command output: pipe timeout".to_string()),
+        )
+        .unwrap_err();
+        assert!(runner_err.contains("incomplete"), "{runner_err}");
+
+        let signal_err = finish_diverged_merge(
+            work_dir,
+            agent,
+            &tip,
+            &new_main,
+            Ok(GitResult {
+                success: false,
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: "killed by signal".to_string(),
+            }),
+        )
+        .unwrap_err();
+        assert!(signal_err.contains("killed by signal"), "{signal_err}");
+
+        let fatal_err = finish_diverged_merge(
+            work_dir,
+            agent,
+            &tip,
+            &new_main,
+            Ok(GitResult {
+                success: false,
+                exit_code: Some(128),
+                stdout: Vec::new(),
+                stderr: "fatal merge failure".to_string(),
+            }),
+        )
+        .unwrap_err();
+        assert!(fatal_err.contains("fatal merge failure"), "{fatal_err}");
+
+        // HEAD stayed at `tip` and the unmerged index was never staged or committed.
+        assert_eq!(git_in(work_dir, &["rev-parse", "HEAD"]).unwrap(), tip);
+        let still_unmerged =
+            unmerged_index_paths(&run_git(work_dir, &["ls-files", "-u", "-z"]).unwrap().stdout);
+        assert_eq!(still_unmerged, vec![b"same.txt".to_vec()]);
     }
 }

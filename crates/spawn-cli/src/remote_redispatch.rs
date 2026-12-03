@@ -27,12 +27,29 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use spawn_postgres::{PostgresStore, RemoteAgentRevision};
+use serde::Deserialize;
+use spawn_core::node_proto::grant::AgentInputs;
+use spawn_postgres::{DeliveryFence, PostgresStore, RemoteAgentRevision, RemoteJobSpec};
 
 use crate::agent_jobs::{self, Remote};
 use crate::integrate::AgentResults;
+
+#[path = "integrate/effect_pool.rs"]
+#[allow(dead_code)] // Phase 3A's controller pass consumes the full effect API.
+pub(crate) mod effect_pool;
+#[path = "integrate/judge_t1.rs"]
+#[allow(dead_code)] // Phase 3A will call the bounded T1 batch seam from judging.
+pub(crate) mod judge_t1;
+#[path = "integrate/watchdog.rs"]
+#[allow(dead_code)] // Phase 3A adds lease/task recovery beyond the idle alert seam.
+pub(crate) mod watchdog;
+
+use effect_pool::{EffectKey, EffectOutcome, EffectPool, SubmitError};
+
+const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget ...]\n";
 
 /// Default cap on a task's revision rounds the automatic re-dispatch
 /// drives (the initial delivery is not a revision). Past it the task waits
@@ -45,6 +62,366 @@ const KILL_SWITCH_ENV: &str = "SPAWN_REMOTE_AGENT_AUTO_REDISPATCH";
 
 /// Cap environment variable for [`MAX_AUTO_REMOTE_REVISIONS`].
 const MAX_REVISIONS_ENV: &str = "SPAWN_REMOTE_AGENT_MAX_REVISIONS";
+
+/// Reporting deadline for one background remote dispatch. The underlying
+/// source and merge operations have their own shorter bounds.
+const DISPATCH_EFFECT_DEADLINE: Duration = Duration::from_mins(3);
+
+/// Deadline for one background mirror refresh.
+const MIRROR_EFFECT_DEADLINE: Duration = Duration::from_mins(1);
+
+/// Default background effect workers and queue slots for the controller.
+const BRIDGE_WORKERS: usize = 2;
+const BRIDGE_QUEUE_CAPACITY: usize = 64;
+
+/// Non-blocking Phase-3A seam for remote dispatches and mirror refreshes.
+///
+/// The integrator can submit work and continue its pass, then call
+/// [`Self::drain_completed`] at a tick boundary. Duplicate `(task, revision)`
+/// dispatches and duplicate mirror refreshes are rejected while in flight.
+#[allow(dead_code)] // The five-line integrate.rs hookup lands with Phase 3A.
+pub(crate) struct AsyncDispatchBridge {
+    effects: EffectPool,
+}
+
+#[allow(dead_code)] // See the struct's Phase-3A hookup note.
+impl AsyncDispatchBridge {
+    /// Create a bridge with the controller's default bounded pool.
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(BRIDGE_WORKERS, BRIDGE_QUEUE_CAPACITY)
+    }
+
+    /// Create a bridge with explicit worker and queue bounds.
+    pub(crate) fn with_capacity(workers: usize, queue_capacity: usize) -> Self {
+        Self {
+            effects: EffectPool::new(workers, queue_capacity),
+        }
+    }
+
+    /// Submit one preserved remote revision dispatch without waiting. The
+    /// store and root are owned by the worker; the caller keeps its `Arc`.
+    pub(crate) fn try_submit_dispatch(
+        &self,
+        store: &Arc<PostgresStore>,
+        root: &Path,
+        row: &RemoteAgentRevision,
+    ) -> Result<EffectKey, SubmitError> {
+        let key = EffectKey::redispatch(row.task_id, row.revisions);
+        let store = Arc::clone(store);
+        let root = root.to_path_buf();
+        let row = row.clone();
+        self.effects
+            .try_submit(key.clone(), DISPATCH_EFFECT_DEADLINE, move || {
+                dispatch_remote_row(&store, &root, &row)
+            })?;
+        Ok(key)
+    }
+
+    /// Submit a bounded `main` mirror refresh without waiting.
+    pub(crate) fn try_submit_mirror(
+        &self,
+        mirror: &Path,
+        source: &str,
+    ) -> Result<EffectKey, SubmitError> {
+        self.try_submit_mirror_within(mirror, source, MIRROR_EFFECT_DEADLINE)
+    }
+
+    /// Submit a `main` mirror refresh with an explicit bounded timeout.
+    pub(crate) fn try_submit_mirror_within(
+        &self,
+        mirror: &Path,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<EffectKey, SubmitError> {
+        let key = EffectKey::mirror(mirror);
+        let mirror = mirror.to_path_buf();
+        let source = source.to_string();
+        self.effects.try_submit(key.clone(), timeout, move || {
+            refresh_mirror_bounded(&mirror, &source, timeout)
+        })?;
+        Ok(key)
+    }
+
+    /// Drain all currently finished dispatch/mirror outcomes without waiting.
+    pub(crate) fn drain_completed(&self) -> Vec<EffectOutcome> {
+        self.effects.drain_completed()
+    }
+
+    /// Whether `key` is queued or running.
+    pub(crate) fn is_in_flight(&self, key: &EffectKey) -> bool {
+        self.effects.is_in_flight(key)
+    }
+}
+
+impl Default for AsyncDispatchBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Refresh a source mirror with both the shared mirror lock wait and the git
+/// fetch bounded inside `timeout`.
+#[allow(dead_code)] // Called by the Phase-3A bridge and useful to the tick directly.
+pub(crate) fn refresh_mirror_bounded(
+    mirror: &Path,
+    source: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let path = mirror.to_string_lossy();
+    crate::sources::MissionSource::parse(source)
+        .map_err(|error| format!("not refreshing {path}: {error}"))?;
+    if timeout.is_zero() {
+        return Err(format!("not refreshing {path}: timeout elapsed"));
+    }
+    let deadline = Instant::now() + timeout;
+    let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
+        .map_err(|error| format!("not refreshing {path}: {error}"))?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "not refreshing {path}: mirror lock wait consumed the timeout"
+        ));
+    }
+    crate::push::git_bounded(
+        &[
+            "--git-dir",
+            &path,
+            "fetch",
+            "--quiet",
+            "--",
+            source,
+            "+refs/heads/main:refs/heads/main",
+        ],
+        remaining,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("could not refresh {path} from {source}: {error}"))
+}
+
+/// Task facts read at re-dispatch time for revision validation and prompting.
+#[derive(Debug, Clone, Deserialize)]
+struct RedispatchTaskFacts {
+    mission_id: i64,
+    state: String,
+    #[serde(default)]
+    revisions: i32,
+    #[serde(default)]
+    review_note: Option<String>,
+    #[serde(default)]
+    brief: String,
+    agent_id: String,
+    session_id: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    contracted: bool,
+}
+
+fn validate_revision_facts<'a>(
+    row: &RemoteAgentRevision,
+    facts: &'a RedispatchTaskFacts,
+) -> Result<&'a str, String> {
+    if facts.state != "revise" {
+        return Err(format!(
+            "task {} is {}: only a sent-back task may be automatically re-dispatched",
+            row.task_id, facts.state
+        ));
+    }
+    if facts.revisions != row.revisions {
+        return Err(format!(
+            "task {} moved from revision {} to {}; refusing stale queued re-dispatch",
+            row.task_id, row.revisions, facts.revisions
+        ));
+    }
+    if facts.mission_id != row.mission_id {
+        return Err(format!(
+            "task {} mission {} changed from submitted mission {}",
+            row.task_id, facts.mission_id, row.mission_id
+        ));
+    }
+    if facts.contracted {
+        return Err(format!(
+            "task {} has a contract: its report is a handoff sealed under it, which a remote \
+             agent does not seal; deliver it to a session on this host",
+            row.task_id
+        ));
+    }
+    facts.source.as_deref().ok_or_else(|| {
+        format!(
+            "task {}'s mission has no source: a remote agent works on a repository",
+            row.task_id
+        )
+    })
+}
+
+fn check_agent_bound(
+    store: &PostgresStore,
+    task: i64,
+    agent: &str,
+    source: &str,
+) -> Result<(), String> {
+    let bound = store
+        .agent_source(agent)
+        .map_err(|error| format!("task {task}: {error}"))?;
+    match bound {
+        Some(Some(bound)) if bound == source => Ok(()),
+        other => {
+            let works_on = match &other {
+                Some(Some(other)) => other.as_str(),
+                Some(None) => "a scratch workspace",
+                None => "the default repository",
+            };
+            Err(format!(
+                "task {task}'s agent {agent} works on {works_on}, not on its mission's source \
+                 {source}: deliver it to a session on this host"
+            ))
+        }
+    }
+}
+
+fn revise_task_prompt(
+    task: i64,
+    facts: &RedispatchTaskFacts,
+    sync: Option<&crate::remote_main_sync::MainSync>,
+) -> Result<String, String> {
+    let note = facts
+        .review_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .unwrap_or("see the review");
+    let compose = |note: &str, sync_block: &str| {
+        let mut text = format!(
+            "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
+             work is on your branch, where this session starts.",
+            facts.brief.trim_end()
+        );
+        if !sync_block.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(sync_block);
+        }
+        text
+    };
+    let skeleton_base = agent_jobs::prompt(&compose("", ""))?;
+    let slack = agent_jobs::MAX_PROMPT_BYTES.saturating_sub(skeleton_base.len());
+    let sync_budget = slack
+        .saturating_sub(2)
+        .min(crate::remote_main_sync::SYNC_BLOCK_MAX_BYTES);
+    let sync_block = crate::remote_main_sync::prompt_block_budgeted(sync, sync_budget);
+    let skeleton = agent_jobs::prompt(&compose("", &sync_block))?;
+    let room = agent_jobs::MAX_PROMPT_BYTES.saturating_sub(skeleton.len());
+    agent_jobs::prompt(&compose(&bounded_note(note, room), &sync_block))
+}
+
+fn bounded_note(note: &str, room: usize) -> String {
+    if note.len() <= room {
+        return note.to_string();
+    }
+    let Some(kept) = room.checked_sub(NOTE_CUT.len()) else {
+        return String::new();
+    };
+    let mut head = kept * 3 / 5;
+    while !note.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = note.len() - (kept - head);
+    while !note.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{NOTE_CUT}{}", &note[..head], &note[tail..])
+}
+
+fn check_remote_inputs(spec: &RemoteJobSpec) -> Result<(), String> {
+    let inputs: AgentInputs = serde_json::from_value(spec.spec["inputs"].clone())
+        .map_err(|error| format!("the agent's inputs: {error}"))?;
+    inputs
+        .validate()
+        .map_err(|error| format!("the agent's inputs: {error:?}"))
+}
+
+/// Dispatch one waiting remote revision while preserving its prior engine,
+/// model and timeout and fencing delivery strictly on `row.revisions`.
+fn dispatch_remote_row(
+    store: &PostgresStore,
+    root: &Path,
+    row: &RemoteAgentRevision,
+) -> Result<(), String> {
+    let task = row.task_id;
+    let value = store
+        .task_remote_facts(task)
+        .map_err(|error| format!("task {task}: {error}"))?
+        .ok_or_else(|| format!("no task {task}"))?;
+    let facts: RedispatchTaskFacts =
+        serde_json::from_value(value).map_err(|error| format!("task {task}: {error}"))?;
+    let source = validate_revision_facts(row, &facts)?;
+    check_agent_bound(store, task, &facts.agent_id, source)?;
+    revise_task_prompt(task, &facts, None)?;
+    let returned = store
+        .agent_remote_return_head(&facts.agent_id)
+        .map_err(|error| format!("task {task}: {error}"))?;
+    let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
+    let base = crate::integrate::publish_agent_base(
+        root,
+        source,
+        &facts.agent_id,
+        true,
+        returned.as_ref().map(|(_, commit)| commit.as_str()),
+        &crate::config::env_value,
+    )?;
+    let prompt = revise_task_prompt(task, &facts, Some(&base.main_sync))?;
+    let job_id = crate::integrate::agent_job_id(&base.base);
+    let remote = Remote {
+        task,
+        engine: row
+            .engine
+            .clone()
+            .unwrap_or_else(|| agent_jobs::DEFAULT_ENGINE.to_string()),
+        model: row.model.clone(),
+        attended_on: None,
+        timeout_s: row
+            .timeout_s
+            .unwrap_or(agent_jobs::DEFAULT_TIMEOUT.as_secs()),
+    };
+    let spec = agent_jobs::job_spec(&agent_jobs::Job {
+        id: &job_id,
+        task,
+        mission: facts.mission_id,
+        repo: &base.repo,
+        base: &base.base,
+        prompt: &prompt,
+        remote: &remote,
+        artifacts: std::slice::from_ref(&base.baseline),
+    });
+    check_remote_inputs(&spec)?;
+    let mode = agent_jobs::DispatchMode::Auto;
+    if mode == agent_jobs::DispatchMode::Auto
+        && !store
+            .mission_remote_dispatch_open(facts.mission_id)
+            .map_err(|error| format!("task {task}: {error}"))?
+    {
+        return Err(format!(
+            "task {task}: mission {} is paused or halted (or no longer open/active); automatic \
+             re-dispatch is skipped before delivery",
+            facts.mission_id
+        ));
+    }
+    let fence = DeliveryFence {
+        revisions: row.revisions,
+        agent_id: &facts.agent_id,
+        session_id: &facts.session_id,
+    };
+    let delivered = store
+        .task_delivered_remote_fenced(task, &fence, &spec, Some(expected_gen))
+        .map_err(|error| format!("task {task}: {error}"))?;
+    if !delivered {
+        return Err(format!(
+            "task {task} was not delivered at revision {}: its state or revision changed before \
+             delivery",
+            row.revisions
+        ));
+    }
+    Ok(())
+}
 
 /// The state key: a task and the revision round it is waiting in.
 type RedispatchKey = (i64, i32);
@@ -226,30 +603,7 @@ pub(crate) fn redispatch_revisions_from_env(
     let cap = max_revisions(&crate::config::env_value);
     let now = Instant::now();
     let lines = redispatch_revisions(&rows, enabled, cap, now, state, |row| {
-        // Preserve the prior job's engine/model/timeout; the query already
-        // read them from the completed job's spec. The re-dispatch is
-        // unattended (`attended_on: None`), as the waiting query selects
-        // only unattended jobs.
-        let remote = Remote {
-            task: row.task_id,
-            engine: row
-                .engine
-                .clone()
-                .unwrap_or_else(|| agent_jobs::DEFAULT_ENGINE.to_string()),
-            model: row.model.clone(),
-            attended_on: None,
-            timeout_s: row
-                .timeout_s
-                .unwrap_or(agent_jobs::DEFAULT_TIMEOUT.as_secs()),
-        };
-        agent_jobs::dispatch(
-            store,
-            root,
-            &remote,
-            &crate::config::env_value,
-            agent_jobs::DispatchMode::Auto,
-        )
-        .map(|_| ())
+        dispatch_remote_row(store, root, row)
     });
     for line in lines {
         eprintln!("{line}");
@@ -456,5 +810,143 @@ mod tests {
         assert!(lines.is_empty());
         assert!(!called.get());
         assert!(state.is_due((10, 1), Instant::now()));
+    }
+
+    #[test]
+    fn revision_fence_rejects_advanced_or_non_revise_facts() {
+        let base_row = row(10, 2);
+        let matching = RedispatchTaskFacts {
+            mission_id: 3,
+            state: "revise".to_string(),
+            revisions: 2,
+            review_note: None,
+            brief: "fix it".to_string(),
+            agent_id: "a1".to_string(),
+            session_id: "s1".to_string(),
+            source: Some("https://example.invalid/repo.git".to_string()),
+            contracted: false,
+        };
+        assert_eq!(
+            validate_revision_facts(&base_row, &matching).unwrap(),
+            "https://example.invalid/repo.git"
+        );
+
+        let advanced = RedispatchTaskFacts {
+            revisions: 3,
+            ..matching.clone()
+        };
+        let err = validate_revision_facts(&base_row, &advanced).unwrap_err();
+        assert!(err.contains("moved from revision 2 to 3"), "{err}");
+
+        let wrong_state = RedispatchTaskFacts {
+            state: "delivered".to_string(),
+            ..matching.clone()
+        };
+        assert!(validate_revision_facts(&base_row, &wrong_state).is_err());
+
+        let wrong_mission = RedispatchTaskFacts {
+            mission_id: 99,
+            ..matching.clone()
+        };
+        assert!(validate_revision_facts(&base_row, &wrong_mission).is_err());
+
+        let contracted = RedispatchTaskFacts {
+            contracted: true,
+            ..matching
+        };
+        assert!(validate_revision_facts(&base_row, &contracted).is_err());
+    }
+
+    #[test]
+    fn stalled_mirror_lock_times_out_without_exhausting_bridge() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "spawn-redispatch-mirror-lock-{}-{seq}",
+            std::process::id()
+        ));
+        let sources_dir = root.join(".sources");
+        let seed = root.join("seed");
+        let mirror_a = sources_dir.join("mirror-a.git");
+        let mirror_b = sources_dir.join("mirror-b.git");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        let tgit = |args: &[&str]| crate::sources::test_git(args).unwrap();
+        tgit(&["-C", seed.to_str().unwrap(), "init", "-b", "main"]);
+        std::fs::write(seed.join("f.txt"), "hi\n").unwrap();
+        tgit(&["-C", seed.to_str().unwrap(), "add", "f.txt"]);
+        tgit(&[
+            "-C",
+            seed.to_str().unwrap(),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "init",
+        ]);
+        for mirror in [&mirror_a, &mirror_b] {
+            tgit(&[
+                "clone",
+                "--bare",
+                "--",
+                seed.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ]);
+        }
+
+        let lock_a_path = crate::sources::mirror_lock_for(&mirror_a).unwrap();
+        let lock_b_path = crate::sources::mirror_lock_for(&mirror_b).unwrap();
+        let lock_a = spawn_host::open_lock_nofollow(&lock_a_path).unwrap();
+        let lock_b = spawn_host::open_lock_nofollow(&lock_b_path).unwrap();
+        lock_a.lock().unwrap();
+        lock_b.lock().unwrap();
+
+        let bridge = AsyncDispatchBridge::with_capacity(2, 4);
+        let source = seed.to_string_lossy().to_string();
+        let key_a = bridge
+            .try_submit_mirror_within(&mirror_a, &source, Duration::from_millis(40))
+            .unwrap();
+        let key_b = bridge
+            .try_submit_mirror_within(&mirror_b, &source, Duration::from_millis(40))
+            .unwrap();
+
+        let started = Instant::now();
+        let mut outcomes = Vec::new();
+        while outcomes.len() < 2 && started.elapsed() < Duration::from_secs(2) {
+            outcomes.extend(bridge.drain_completed());
+            if outcomes.len() < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(outcomes.len(), 2, "missing outcomes: {outcomes:?}");
+        assert!(outcomes.iter().all(|outcome| !outcome.succeeded()));
+        assert!(!bridge.is_in_flight(&key_a));
+        assert!(!bridge.is_in_flight(&key_b));
+
+        drop(lock_a);
+        drop(lock_b);
+        bridge
+            .try_submit_mirror_within(&mirror_a, &source, Duration::from_secs(2))
+            .unwrap();
+        let mut recovered = Vec::new();
+        let wait_recover = Instant::now();
+        while recovered.is_empty() && wait_recover.elapsed() < Duration::from_secs(3) {
+            recovered.extend(bridge.drain_completed());
+            if recovered.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(recovered.len(), 1);
+        assert!(
+            recovered[0].succeeded(),
+            "unexpected failure: {recovered:?}"
+        );
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
