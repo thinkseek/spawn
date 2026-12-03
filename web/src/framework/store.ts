@@ -385,6 +385,32 @@ export class ResourceStore {
     return this.sseConnected;
   }
 
+  /** Adjust one registered resource's polling cadence at runtime (e.g. a
+   * view switches between a fast active tab and a slow settled view).
+   * Omitted fields keep their current values. When the resource is held by
+   * at least one consumer and a poll timer is armed, the timer is re-armed
+   * immediately so the new delay takes effect from now rather than after the
+   * old interval elapses. An unregistered URL is a no-op (registration is
+   * owned by the resource hook). */
+  configureCadence(
+    url: string,
+    cadence: {
+      intervalMs?: number;
+      liveIntervalMs?: number;
+      hiddenIntervalMs?: number;
+    },
+  ): void {
+    const entry = this.entries.get(url);
+    if (!entry || this.disposed) return;
+    if (cadence.intervalMs !== undefined) entry.intervalMs = cadence.intervalMs;
+    if (cadence.liveIntervalMs !== undefined) entry.liveIntervalMs = cadence.liveIntervalMs;
+    if (cadence.hiddenIntervalMs !== undefined) entry.hiddenIntervalMs = cadence.hiddenIntervalMs;
+    if (entry.refcount > 0 && entry.pollTimer !== undefined) {
+      this.clearPollTimer(entry);
+      this.schedulePoll(entry);
+    }
+  }
+
   /** Apply an optimistic overlay to a resource's effective data. The mutator
    * receives the current effective data (server plus earlier overlays).
    * Returns the mutation id for [`commitMutation`] /

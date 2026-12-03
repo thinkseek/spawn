@@ -167,6 +167,45 @@ test("decodeShape validates fields with nested paths and ignores unknown fields"
   );
 });
 
+test("decodeShape installs a literal __proto__ spec key as an own data property (W5 #472)", () => {
+  // A spec whose OWN key is literally "__proto__" (built via fromEntries /
+  // parsed JSON, not an object literal — a literal `{ __proto__: d }` sets
+  // the spec's prototype instead). The output must keep Object.prototype as
+  // its prototype and carry the decoded value as a normal own field. Plain
+  // assignment `out[key] = value` would invoke the inherited __proto__
+  // setter and hand the decoded object to the result's prototype.
+  const protoField = decodeShape({ evil: decodeBoolean });
+  const spec = Object.fromEntries([
+    ["__proto__", protoField],
+    ["name", decodeString],
+  ]) as Record<string, Decoder<unknown>>;
+  assert.deepEqual(Object.keys(spec).sort(), ["__proto__", "name"]);
+
+  const raw = JSON.parse('{"__proto__":{"evil":true},"name":"gate"}') as unknown;
+  const decoded = decode(decodeShape(spec), raw) as Record<string, unknown>;
+
+  assert.equal(Object.getPrototypeOf(decoded), Object.prototype);
+  assert.ok(
+    Object.prototype.hasOwnProperty.call(decoded, "__proto__"),
+    '"__proto__" must be an own data property, not a prototype mutation',
+  );
+  assert.deepEqual(decoded["__proto__"], { evil: true });
+  assert.equal(decoded.name, "gate");
+  assert.deepEqual(Object.keys(decoded).sort(), ["__proto__", "name"]);
+  // The decoded attacker object became a field value, never a prototype of
+  // any ordinary object.
+  assert.equal(({} as Record<string, unknown>).evil, undefined);
+
+  // A string-valued __proto__ field is likewise an own field.
+  const stringSpec = Object.fromEntries([["__proto__", decodeString]]) as Record<
+    string,
+    Decoder<unknown>
+  >;
+  const stringDecoded = decode(decodeShape(stringSpec), JSON.parse('{"__proto__":"x"}'));
+  assert.equal(Object.getPrototypeOf(stringDecoded), Object.prototype);
+  assert.equal(stringDecoded["__proto__"], "x");
+});
+
 test("decodeTaggedUnion selects variants fail-closed", () => {
   const union = decodeTaggedUnion("kind", [
     {
