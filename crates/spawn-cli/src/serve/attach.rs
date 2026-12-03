@@ -7735,21 +7735,24 @@ mod tests {
 
     // ───────────── R16-1: orderly TCP teardown after fatal abort ─────────────
 
-    /// R16-1 deterministic burst driver. The thread owns the browser read
-    /// side and a cloned write handle. Until `trigger` appears in the
+    /// R16-1/R17-2 deterministic burst driver. The thread owns the browser
+    /// read side and a cloned write handle. Until `trigger` appears in the
     /// accumulated server wire it only reads; the first match makes it write
     /// `burst` in two write boundaries (the fatal frame first, the trailing
-    /// bulk second) and, when `fin_after_burst`, half-close the browser write
-    /// side so the server's post-abort drain reaches `Ok(0)`. Collection
-    /// continues until a STRICT orderly EOF; any read error (including a
+    /// bulk second). The peer write side is deliberately NOT half-closed:
+    /// the returned `writer` stays open after the collector observes the
+    /// server's strict orderly `Ok(0)` EOF, so the caller can prove the
+    /// session already flushed Data + `Close` and issued its own Write FIN
+    /// while the browser→server FIN is still held back; the caller then
+    /// releases that FIN and watches `run_session` exit. Collection continues
+    /// until a STRICT orderly EOF; any read error (including a
     /// `ConnectionReset` from an RST teardown) is returned as `Err` instead
     /// of being swallowed.
     fn r16_spawn_burst_reader(
         mut browser: std::net::TcpStream,
         trigger: Vec<u8>,
         burst: Vec<u8>,
-        fin_after_burst: bool,
-    ) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
+    ) -> std::thread::JoinHandle<io::Result<(Vec<u8>, std::net::TcpStream)>> {
         let mut writer = browser
             .try_clone()
             .expect("clone browser writer for the R16 burst");
@@ -7762,7 +7765,7 @@ mod tests {
             let mut fired = false;
             loop {
                 match browser.read(&mut chunk) {
-                    Ok(0) => return Ok(seen),
+                    Ok(0) => return Ok((seen, writer)),
                     Ok(read) => {
                         seen.extend_from_slice(&chunk[..read]);
                         if !fired && r6_contains(&seen, &trigger) {
@@ -7771,9 +7774,10 @@ mod tests {
                             writer.write_all(&burst[..frame_len])?;
                             writer.write_all(&burst[frame_len..])?;
                             writer.flush()?;
-                            if fin_after_burst {
-                                writer.shutdown(std::net::Shutdown::Write)?;
-                            }
+                            // R17-2: the peer FIN is intentionally held back.
+                            // The caller receives `writer` and shuts its write
+                            // side only after asserting `run_session` is still
+                            // alive awaiting the drain EOF.
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -7787,13 +7791,18 @@ mod tests {
         })
     }
 
-    /// R16-1 tooth (a): a queued herdr Data frame reaches the browser BEFORE
-    /// the fatal 1002. The peer then bursts an unmasked malformed frame plus
-    /// 64 KiB of trailing garbage spanning multiple 16 KiB reads and sends
-    /// FIN. The session must flush Data then `Close(1002, "websocket
-    /// protocol error")`, drain the still-queued trailing bytes to the peer
-    /// EOF, and return under 500 ms; the browser collector must observe a
-    /// strict `Ok(0)` EOF with no RST.
+    /// R16-1 tooth (a), R17-2 hardened: a queued herdr Data frame reaches the
+    /// browser BEFORE the fatal 1002. The peer then bursts an unmasked
+    /// malformed frame plus 64 KiB of trailing garbage spanning multiple
+    /// 16 KiB reads, but HOLDS its write-side FIN. The session must flush
+    /// Data then `Close(1002, "websocket protocol error")`, issue its own
+    /// orderly Write FIN and drain the queued trailing bytes to the peer EOF
+    /// only after the test releases the held FIN. The collector must observe
+    /// a strict `Ok(0)` EOF with no RST while the peer write side is still
+    /// open; an 80 ms probe must then prove `run_session` is still alive
+    /// awaiting the peer FIN, and releasing that FIN must make it exit within
+    /// 500 ms. The whole handshake completes under 1 s.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn r16_run_session_split_burst_drains_orderly_eof_with_1002() {
         use std::net::TcpListener;
@@ -7829,29 +7838,71 @@ mod tests {
         let trailing = vec![0x5A_u8; 64 * 1024];
         burst.extend_from_slice(&trailing);
 
-        let reader = r16_spawn_burst_reader(browser, MARKER.to_vec(), burst, true);
+        // R17-2 (Codex High CR R15): the reader keeps the peer write side
+        // open and returns it with the collected wire. Run `run_session` on a
+        // worker so the test can prove the ordering — the browser sees the
+        // full Data + terminal Close + strict server EOF BEFORE the peer FIN
+        // is released, while the session is still alive awaiting that FIN.
+        let reader = r16_spawn_burst_reader(browser, MARKER.to_vec(), burst);
+        let (session_done_tx, session_done_rx) = std::sync::mpsc::channel::<()>();
+        let orchestration_started = Instant::now();
+        let session_handle = std::thread::spawn(move || {
+            run_session(
+                client,
+                &mut herdr,
+                Vec::new(),
+                "r16-a",
+                StreamDeadline::Unbounded,
+            );
+            let _ = session_done_tx.send(());
+            herdr
+        });
 
-        let started = Instant::now();
-        run_session(
-            client,
-            &mut herdr,
-            Vec::new(),
-            "r16-a",
-            StreamDeadline::Unbounded,
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "R16-a abort+drain must exit under 500 ms; elapsed={elapsed:?}"
-        );
-
-        let seen = reader
+        // Join the collector FIRST: it can only reach strict Ok(0) after the
+        // session flushed the queued Data + the 1002 Close and issued its own
+        // Write FIN behind them. The returned `writer` is the still-open
+        // browser→server half (peer FIN held back).
+        let (seen, writer) = reader
             .join()
             .expect("R16-a burst reader thread joined")
             .expect(
                 "R16-a browser wire must end with a strict orderly Ok(0) EOF \
-                     (no ConnectionReset/timeout)",
+                     while the peer FIN is held back (no ConnectionReset/timeout)",
             );
+
+        // The session must still be running: it has discarded the queued
+        // burst but cannot observe the held-back peer FIN, so it must not have
+        // returned or dropped the socket prematurely.
+        assert!(
+            matches!(
+                session_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "R16-a run_session must stay alive awaiting the held-back peer FIN \
+             after the browser observed strict EOF"
+        );
+
+        // Release the peer FIN; the post-abort drain reaches EOF and the
+        // session exits promptly (level-triggered poll wakes immediately).
+        writer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("R16-a send the held-back peer FIN");
+        assert!(
+            session_done_rx
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok(),
+            "R16-a run_session must exit within 500 ms of the peer FIN"
+        );
+
+        let herdr = session_handle
+            .join()
+            .expect("R16-a run_session worker thread joined");
+        let elapsed = orchestration_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "R16-a held-FIN handshake plus drain must complete under 1 s; elapsed={elapsed:?}"
+        );
+
         let messages = r7_parse_ws_messages(&seen);
 
         let data_pos = messages.iter().position(|message| {
@@ -7907,13 +7958,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R16-1 tooth (b): ≥128 KiB of queued Data frames and the empty-reason
-    /// `Close(1000)` (PreserveQueued) are already on the wire when the peer
-    /// observes the 1000 trigger and answers with a 64 KiB split malformed
-    /// burst plus FIN. The abort must keep the ORIGINAL single 1000 (no
-    /// duplicate 1002), the browser must reassemble all 128 KiB of Data, and
-    /// the drain must reach strict EOF with no RST; `run_session` returns
-    /// under 1 s.
+    /// R16-1 tooth (b), R17-2 hardened: ≥128 KiB of queued Data frames and
+    /// the empty-reason `Close(1000)` (PreserveQueued) are already on the
+    /// wire when the peer observes the 1000 trigger and answers with a
+    /// 64 KiB split malformed burst, but HOLDS its write-side FIN. The
+    /// abort must keep the ORIGINAL single 1000 (no duplicate 1002), the
+    /// browser must reassemble all 128 KiB of Data and reach strict EOF with
+    /// no RST while the peer write side is still open; an 80 ms probe proves
+    /// `run_session` is still awaiting the peer FIN, releasing it makes the
+    /// session exit within 500 ms, and the whole handshake stays under 1 s.
     #[allow(clippy::too_many_lines)]
     #[test]
     fn r16_run_session_128k_data_preserved_1000_then_64k_malformed_strict_eof() {
@@ -7955,30 +8008,62 @@ mod tests {
         let trailing = vec![0xA5_u8; 64 * 1024];
         burst.extend_from_slice(&trailing);
 
-        let reader =
-            r16_spawn_burst_reader(browser, [0x88, 0x02, 0x03, 0xE8].to_vec(), burst, true);
+        // R17-2 (Codex High CR R15): same held-FIN ordering proof as T1.
+        let reader = r16_spawn_burst_reader(browser, [0x88, 0x02, 0x03, 0xE8].to_vec(), burst);
+        let (session_done_tx, session_done_rx) = std::sync::mpsc::channel::<()>();
+        let orchestration_started = Instant::now();
+        let session_handle = std::thread::spawn(move || {
+            run_session(
+                client,
+                &mut herdr,
+                Vec::new(),
+                "r16-b",
+                StreamDeadline::Unbounded,
+            );
+            let _ = session_done_tx.send(());
+            herdr
+        });
 
-        let started = Instant::now();
-        run_session(
-            client,
-            &mut herdr,
-            Vec::new(),
-            "r16-b",
-            StreamDeadline::Unbounded,
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "R16-b preserved-1000 drain must exit under 1 s; elapsed={elapsed:?}"
-        );
-
-        let seen = reader
+        // Collector first: strict Ok(0) after the preserved 1000 + all Data
+        // while the peer write half (`writer`) remains open.
+        let (seen, writer) = reader
             .join()
             .expect("R16-b burst reader thread joined")
             .expect(
                 "R16-b browser wire must end with a strict orderly Ok(0) EOF \
-                     (no ConnectionReset/timeout)",
+                     while the peer FIN is held back (no ConnectionReset/timeout)",
             );
+
+        // Session still alive awaiting the held-back peer FIN.
+        assert!(
+            matches!(
+                session_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "R16-b run_session must stay alive awaiting the held-back peer FIN \
+             after the browser observed strict EOF"
+        );
+
+        // Release FIN → drain EOF → prompt session exit.
+        writer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("R16-b send the held-back peer FIN");
+        assert!(
+            session_done_rx
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok(),
+            "R16-b run_session must exit within 500 ms of the peer FIN"
+        );
+
+        let herdr = session_handle
+            .join()
+            .expect("R16-b run_session worker thread joined");
+        let elapsed = orchestration_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "R16-b held-FIN handshake plus drain must complete under 1 s; elapsed={elapsed:?}"
+        );
+
         let messages = r7_parse_ws_messages(&seen);
 
         let binary: Vec<&Vec<u8>> = messages
@@ -8039,10 +8124,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R16-1 tooth (c): the direct drain helper discards into the scratch,
-    /// returns `Capped` at EXACTLY [`MAX_ABORT_DRAIN_BYTES`] cumulative bytes
-    /// (no overshoot), short-circuits once the counter is at the cap, and a
-    /// fresh counter drains the leftover bytes plus the peer FIN to `Eof`.
+    /// R16-1 tooth (c), R17-3 hardened: the direct drain helper discards into
+    /// the scratch, returns `Capped` at EXACTLY [`MAX_ABORT_DRAIN_BYTES`]
+    /// cumulative bytes (no overshoot — exercised with a 3000-byte scratch
+    /// that does NOT divide 1 MiB, so the final read is clamped by
+    /// `min(cap_left)` to 1576), short-circuits once the counter is at the
+    /// cap, and a fresh counter drains exactly the 64 leftover bytes plus the
+    /// peer FIN to `Eof`. A companion fresh-pair check starts the counter
+    /// 17 bytes below the cap (`cap_left = 17 < scratch.len()`) and proves
+    /// the helper reads exactly those 17 prefix bytes, latches at the cap,
+    /// and leaves the 64 trailing bytes intact up to the FIN.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn r16_drain_aborted_client_caps_at_exactly_one_mib() {
         use std::net::{Shutdown, TcpListener};
@@ -8065,7 +8157,11 @@ mod tests {
                 .expect("writer sends FIN after the burst");
         });
 
-        let mut scratch = [0_u8; 4096];
+        // R17-3: a scratch size that does NOT divide the cap
+        // (1_048_576 % 3000 == 1576 != 0). The final cap-reaching read must
+        // be clamped via `scratch.len().min(cap_left)` to exactly 1576 bytes
+        // instead of a full 3000-byte read that would overshoot the counter.
+        let mut scratch = [0_u8; 3000];
         let mut drained = 0_usize;
         let cap_deadline = Instant::now() + Duration::from_secs(10);
         let mut capped = false;
@@ -8109,6 +8205,79 @@ mod tests {
             }
         }
         assert!(saw_eof, "the leftover bytes plus FIN must drain to EOF");
+        assert_eq!(
+            rest, 64,
+            "exactly 64 leftover bytes must remain unread after the 1 MiB cap"
+        );
         writer.join().expect("cap-test writer thread joined");
+
+        // R17-3 sub-scratch boundary check on a FRESH loopback pair: feed
+        // 17 bytes of 0x11 followed by 64 bytes of 0x22 and FIN. Start the
+        // counter 17 below the cap so cap_left == 17 < scratch.len() (3000);
+        // the helper's clamped read must consume exactly the 17 prefix bytes
+        // and latch Capped at exactly MAX, leaving all 64 trailing bytes
+        // intact in the receive queue up to the FIN.
+        let boundary_listener =
+            TcpListener::bind("127.0.0.1:0").expect("bind boundary cap listener");
+        let boundary_addr = boundary_listener.local_addr().expect("boundary local addr");
+        let mut boundary_peer =
+            std::net::TcpStream::connect(boundary_addr).expect("connect boundary peer");
+        let (mut boundary_client, _boundary_accepted) = boundary_listener
+            .accept()
+            .expect("accept boundary cap client");
+        boundary_client
+            .set_nonblocking(true)
+            .expect("boundary cap client nonblocking");
+        boundary_peer
+            .write_all(&[0x11_u8; 17])
+            .expect("boundary feed the 17-byte cap-left prefix");
+        boundary_peer
+            .write_all(&[0x22_u8; 64])
+            .expect("boundary feed the 64-byte intact tail");
+        boundary_peer
+            .shutdown(Shutdown::Write)
+            .expect("boundary peer sends FIN after the 81 bytes");
+
+        let mut near_cap = MAX_ABORT_DRAIN_BYTES - 17;
+        let mut boundary_capped = false;
+        let boundary_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < boundary_deadline {
+            match drain_aborted_client(&mut boundary_client, &mut scratch, &mut near_cap) {
+                AbortDrain::Capped => {
+                    boundary_capped = true;
+                    break;
+                }
+                AbortDrain::Eof => {
+                    panic!("boundary drain reached EOF before the cap (near_cap={near_cap})")
+                }
+                AbortDrain::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert!(
+            boundary_capped,
+            "the sub-scratch clamped read must reach Capped within the deadline"
+        );
+        assert_eq!(
+            near_cap, MAX_ABORT_DRAIN_BYTES,
+            "the clamped read must land the counter at exactly MAX after reading 17"
+        );
+
+        // Return the client to blocking with a short timeout and read the
+        // untouched tail through the FIN: exactly the 64 0x22 bytes.
+        boundary_client
+            .set_nonblocking(false)
+            .expect("boundary client back to blocking for tail read");
+        boundary_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("boundary tail read timeout");
+        let mut actual_tail = Vec::new();
+        boundary_client
+            .read_to_end(&mut actual_tail)
+            .expect("read the intact 64-byte tail to the peer FIN");
+        assert_eq!(
+            actual_tail,
+            vec![0x22_u8; 64],
+            "the 64 trailing bytes must survive the exact cap-left clamp"
+        );
     }
 }

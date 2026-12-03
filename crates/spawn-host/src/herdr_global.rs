@@ -4274,14 +4274,18 @@ time.sleep(30)
         // close_queued (the standalone CLOSE is skipped on a dead socket).
         // R7 P2-7: the old `write_outbound_tail_blocking` method is replaced
         // by the deadline-bounded free helper the Drop impl now uses.
-        // R16-2 (QA R14 parallel-fork flake): a sibling `fork()..exec()`
-        // test can transiently inherit a dup of `peer` before O_CLOEXEC
-        // closes it on exec, keeping the UDS peer-open across `drop(peer)`
-        // and making the tail `write_all_until` unexpectedly succeed.
-        // `Shutdown::Both` tears the socket down regardless of transient fd
-        // duplication, so the BrokenPipe arm is deterministic.
-        peer.shutdown(std::net::Shutdown::Both)
-            .expect("shutdown peer unix socket");
+        // R17-1 (Codex High CR R15, Darwin/XNU teardown determinism): a
+        // sibling `fork()..exec()` test can transiently retain a duplicate of
+        // `peer` before O_CLOEXEC closes it on exec. On Darwin/XNU,
+        // `peer.shutdown(Shutdown::Both)` then leaves `att.stream` writable:
+        // XNU discards bytes sent to a shut-down receive buffer while
+        // reporting `Ok`, so the tail `write_all_until` could still succeed
+        // and the BrokenPipe arm would flake on macOS. Shutting down
+        // `att.stream`'s OWN write side forces a deterministic EPIPE on both
+        // Linux and macOS regardless of transient `peer` dups.
+        att.stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown attach stream write side");
         drop(peer);
         let tail_deadline = Instant::now() + DROP_CLOSE_TIMEOUT;
         assert!(
