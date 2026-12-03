@@ -41,6 +41,8 @@ harness() {
 tree=$(pwd)
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql git jq od sed; do
@@ -66,11 +68,7 @@ export HOME
 # The runtime directory too (backlog S20): what Spawn keeps there (a
 # launch's environment file, its terminals' leaders) stays in WORK, never
 # in the real one. systemd's user manager stays reachable by its bus.
-real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
-fi
+bb_scenario_runtime_bus
 # Not $$ alone: the gate's PID namespace makes it the same small number.
 run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 SPAWN_DB_NAME="bb_008_git_$run"
@@ -79,19 +77,14 @@ herdr_setup "$WORK" "008"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 database_made=""
 cleanup() {
     herdr_cleanup
-    if [ -n "$database_made" ]; then
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
+    # The database and the logins init-db made for it.
+    bb_scenario_database_drop
     chmod -R u+rwX "$WORK" 2>/dev/null || true
     rm -rf "$WORK"
 }
@@ -99,46 +92,24 @@ finish() {
     rc=$?
     trap - EXIT
     set +e
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "008: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "008"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
 # Logins of this scenario's databases that a run killed before its cleanup
 # left behind (scripts/blackbox/scenario-db.sh): this prefix only.
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
-database_made=1
+bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
 fail() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
+    bb_scenario_fail "$@"
 }
 
 # --- the world ----------------------------------------------------------------
 
-cat >"$WORK/gitconfig" <<'EOF'
-[user]
-	name = bb
-	email = bb@localhost
-[init]
-	defaultBranch = main
-[commit]
-	gpgsign = false
-EOF
-GIT_CONFIG_GLOBAL=$WORK/gitconfig
-export GIT_CONFIG_GLOBAL
+bb_scenario_git_config
 
 # git_answering <directory> <version>: a git in <directory> that answers
 # `--version` with <version> and passes everything else to the real git.
@@ -241,14 +212,7 @@ mkdir -p "$host" "$integrator"
 
 # The test server is shared: another run's init-db can collide on cluster-wide
 # objects ("tuple concurrently updated"). init-db is idempotent.
-tries=0
-while :; do
-    capture "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
-done
+bb_scenario_init_db
 
 # --- helpers ----------------------------------------------------------------
 

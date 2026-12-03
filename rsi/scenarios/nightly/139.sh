@@ -48,6 +48,8 @@ for tool in cargo psql od; do
     command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
 done
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/pg-url.sh" ] && [ -f "$controller/scripts/blackbox/scenario-db.sh" ] ||
     harness "no scripts/pg-url.sh or scripts/blackbox/scenario-db.sh in $controller"
 # The tree under test is the working directory (as in 107.sh): the gate runs
@@ -71,26 +73,16 @@ finish() {
     rc=$?
     trap - EXIT
     set +e
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "139: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "139"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 SPAWN_PSQL=psql
 export SPAWN_PSQL
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
-database_made=1
+bb_scenario_database_create
 
 # --- the scratch crate: one test that fails on purpose ----------------------------------
 crate=$WORK/crate

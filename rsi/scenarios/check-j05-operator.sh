@@ -78,6 +78,8 @@ fi
     harness "spawn-hc is not installed (set SPAWN_HERDR_CORE_PROGRAM or build sibling spawn-hc beside SPAWN_BIN)"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql git jq od curl sed grep cmp diff timeout; do
@@ -97,11 +99,7 @@ export HOME
 # The runtime directory too (backlog S20): what Spawn keeps there (a
 # launch's environment file, herdr-core sockets/state) stays in J, never
 # in the real one. systemd's user manager stays reachable by its bus.
-real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
-fi
+bb_scenario_runtime_bus
 XDG_RUNTIME_DIR=$J/r
 XDG_STATE_HOME=$J/state
 XDG_CONFIG_HOME=$J/config
@@ -114,11 +112,8 @@ SPAWN_HERDR_SESSION="bb-j05-$hc_id"
 SPAWN_PSQL=psql
 export SPAWN_HERDR_SESSION SPAWN_PSQL
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 databases=""
 serve_pid=""
