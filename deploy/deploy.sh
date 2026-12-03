@@ -2534,14 +2534,44 @@ PY
 hold_landings() {
   hold_landings_ran=1
   local now_arg="${1-}" now_ms need_secs configured_hold_secs hold_ttl need_basis units_effective_stop_secs
+  local fresh_drain="" fresh_drain_found=0
   # R4-3: every hold mutation needs a CAS-capable binary (live or the fresh
   # staged build). Resolve once; the exact refusal phrase is the contract.
   hold_cas_or_die
+  # R9-1 (Codex CR R8 P1): re-check the spawn.env SYNTAX at the pre-hold
+  # gate too. The backup/build/stage window can rewrite $live/spawn.env into
+  # a form the shell source at startup tolerated differently from
+  # systemd's EnvironmentFile parser — a CRLF line, an `export ` prefix, an
+  # unclosed quote, a metacharacter, or a `#` comment whose trailing
+  # backslash continues the line onto the next assignment (so a poisoned
+  # SPAWN_INTEGRATE_DRAIN_SECS=0 hides behind it). check_env_file is the
+  # same classifier the startup gate uses; dying here happens BEFORE the
+  # persisted validator, the stop-mode decision, any MainPID read, any hold
+  # mutation or integrator touch, and the EXIT trap only restarts a stopped
+  # integrator (stopped is still 0 here).
+  check_env_file "$live/spawn.env"
   # R8-1: re-validate the persisted drain NOW. The backup/build/stage window
   # may have rewritten $live/spawn.env; this runs before the stop-mode
   # decision, any MainPID read, hold mutation or systemctl stop, so a poisoned
   # file (e.g. a mid-build rewrite to 0000) dies with the integrator untouched.
   validate_persisted_integrate_drain_secs
+  # R9-2 (Codex CR R8 P2-2): a mid-build edit that stays syntactically valid
+  # and passes the validator (e.g. 7200 -> 86000) must still size THIS hold
+  # from the fresh file value when the caller did not pass an invocation
+  # override. The startup capture restored the caller env over the sourced
+  # file value, so without this refresh the hold window would use the stale
+  # startup value and under-size the units/drain window. An explicit caller
+  # override (integrate_drain_env=set) keeps precedence and skips the
+  # refresh; a key removed mid-build unsets the variable so downstream
+  # defaults apply exactly as at a fresh start.
+  if [ -z "${integrate_drain_env-}" ]; then
+    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS fresh_drain fresh_drain_found
+    if [ "$fresh_drain_found" -eq 1 ]; then
+      export SPAWN_INTEGRATE_DRAIN_SECS="$fresh_drain"
+    else
+      unset SPAWN_INTEGRATE_DRAIN_SECS
+    fi
+  fi
   now_ms=$(date +%s%3N)
   # --- the single stop-mode decision (P1-5) ---
   deploy_stop_units_pid=""
@@ -2701,7 +2731,35 @@ stop_unit_now() {
 #     without --drain gets the plain stop with the cost said.
 # Landings are held first (hold_landings). Its status is the stop's.
 stop_integrator() {
-  local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short="" current_pid
+  local code=0 own="" own_trimmed="" short="" current_pid
+  # R9-3 (Codex CR R8 P2-1): the short-bound diagnostic must compare against
+  # the bound the RUNNING integrator actually started with — the persisted
+  # startup capture globals — not this deploy process's invocation
+  # environment. A caller override on the deploy command line (e.g.
+  # SPAWN_INTEGRATE_DRAIN_SECS=86000 while $live/spawn.env persists 1) must
+  # not make the warning disappear and must not produce the false
+  # "drained: every gate that was running recorded its verdict" claim: the
+  # running integrator read the persisted 1s bound and cuts gates at 1s.
+  if [ "${persisted_integrate_drain_set-}" = set ]; then
+    trim_ends "${persisted_integrate_drain_val-}" own_trimmed
+    if [[ "$own_trimmed" =~ ^[0-9]+$ ]]; then
+      # Octal-safe leading-zero normalization (persisted 070000 -> 70000);
+      # an all-zero value normalizes to 0 so the arithmetic comparisons stay
+      # well-defined (the pre-hold validator already rejects 0 upstream).
+      own=${own_trimmed#"${own_trimmed%%[!0]*}"}
+      [ -n "$own" ] || own=0
+    else
+      own=$own_trimmed
+    fi
+  else
+    # No persisted key at startup: preserve the historical caller/default
+    # resolution (the test-deploy caller-60 warning case drives this path).
+    own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200}
+  fi
+  # The drain comparison below keeps the original regex/arithmetic on $own;
+  # a non-numeric persisted value (rejected by the pre-hold validator in
+  # every live path) lands in the "not a bound the running integrator started
+  # with" warning arm.
   # R5-4c: a recorded `units` decision is re-verified HERE, before any stop
   # action. The strict read (one MainPID query + exact marker + is-active,
   # inside units_mode_pid) must still return the recorded pid; if the unit

@@ -206,6 +206,50 @@ The stop action differs by mode:
   the same `max(...)` inputs and the parsed `TimeoutStopUSec` span (including
   the empty→7260 default and the sub-second ceiling), so the derived need is
   auditable in the deploy log without waiting for a cap or hold refusal.
+
+  **Round 9: the second `check_env_file` gate, mid-build refresh and
+  startup-truth drain warning.** The same `check_env_file "$live/spawn.env"`
+  classifier the deploy runs at startup (before the backup/build window)
+  runs a second time inside `hold_landings`, immediately after the CAS hold
+  binary resolves and BEFORE the persisted drain validator, the stop-mode
+  decision, any MainPID read, any hold mutation and any service stop. The
+  file must be LF-only shell/systemd parity syntax: a CRLF line ending, a
+  backslash-continued `#` comment (a comment line whose final byte is `\` is
+  continued onto the next line by systemd's `EnvironmentFile=` parser, so a
+  poisoned assignment such as `SPAWN_INTEGRATE_DRAIN_SECS=0` can hide behind
+  the continued comment from the shell-side classifier), an `export ` prefix,
+  an unclosed quote, a metacharacter, or a deleted/garbled line dies
+  fail-closed at this pre-hold gate with zero holds taken and zero stops
+  issued — the deploy's EXIT trap only restarts a stopped integrator, and
+  `stopped` is still 0 here. The `trim_ends` helper used on
+  `TimeoutStopUSec` and on persisted drain values strips only leading and
+  trailing POSIX `[[:space:]]`; an interior CR or other control byte is
+  preserved and the strict full-string span/numeric checks reject it instead
+  of silently rewriting it. That end-trim is defense-in-depth for values
+  read after the syntax gate: because `check_env_file` already rejects CRLF
+  `spawn.env`, the reader's line-end CR removal must not be read as CRLF
+  tolerance for `spawn.env` itself — CRLF is rejected at both gates. After
+  the validator passes, a syntactically valid mid-build edit of
+  `SPAWN_INTEGRATE_DRAIN_SECS` is refreshed into the hold/units sizing inside
+  `hold_landings` when the invocation passed no override: the pre-hold
+  reader re-reads the file through `read_env_var_from_file` with its 4th
+  found-flag out-param, exports the fresh value when the key is present, and
+  unsets the variable when the key was removed. Thus a mid-build valid edit
+  `7200` → `86000` refreshes the units sizing to eff 86060 / need 86660 and
+  hits the same `need > 86400` cap refusal above instead of sizing with the
+  stale startup value. An explicit caller override
+  (`SPAWN_INTEGRATE_DRAIN_SECS=... deploy/deploy.sh`) is captured before
+  sourcing and restored afterwards, so caller precedence wins and the
+  refresh block is skipped whenever `integrate_drain_env` is set. Finally,
+  the `stop_integrator` short-bound diagnostic uses the startup-captured
+  persisted value (`persisted_integrate_drain_set/val`, octal-safe
+  leading-zero normalized) as the bound the running integrator actually
+  started with, compared against `SPAWN_DEPLOY_DRAIN_SECS`; it is immune to
+  the invocation override. A persisted `1` alongside a caller `86000` in
+  drain mode therefore still warns that the integrator's own bound
+  (`SPAWN_INTEGRATE_DRAIN_SECS, 1 s`) is below the deploy's, and the rc-0
+  ending reports the bounded-drain outcome rather than the false
+  `drained: every gate that was running recorded its verdict` claim.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus

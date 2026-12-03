@@ -2398,6 +2398,213 @@ check "R8 behavioral: trim_ends + read_env found-flag + persisted validator self
   bash "$r5_tmpd/r8-selftest.sh" "$r5_tmpd/r8-helpers.fn" "$r5_tmpd/r8-work"
 echo "== R8 static pins done =="
 
+# ===========================================================================
+# R9 static + behavioral contract (Codex CR R8: blocking P1 + 3 P2)
+#   R9-1 check_env_file runs at the pre-hold gate inside hold_landings,
+#        ordered after hold_cas_or_die and BEFORE the persisted validator;
+#   R9-2 a no-caller-override mid-build valid edit refreshes
+#        SPAWN_INTEGRATE_DRAIN_SECS via the 4th-found-flag reader;
+#   R9-3 stop_integrator's short-bound warning compares the startup
+#        persisted capture (octal-safe normalized), never the invocation
+#        override; the caller/default fallback is preserved;
+#   R9-4 systemd/README.md documents the dual gates and the new truth.
+# ===========================================================================
+echo "== R9 static pins: pre-hold env gate, mid-build refresh, startup-truth drain =="
+r9_deploy="$R7_DEPLOY"
+r9_readme="$R7_README"
+r5_func_body hold_landings "$r5_tmpd/r9-hold.fn"
+r5_func_body stop_integrator "$r5_tmpd/r9-stop.fn"
+cat "$r5_tmpd/r8-trim.fn" "$r5_tmpd/r9-stop.fn" >"$r5_tmpd/r9-stop-helpers.fn"
+
+# --- R9-1: dual check_env_file gates and exact call ordering ---------------
+r9_env_calls=$(grep -cF 'check_env_file "$live/spawn.env"' "$r9_deploy" || true)
+check "R9-1 pin: deploy.sh has exactly two check_env_file spawn.env call sites (startup + hold_landings), got $r9_env_calls" \
+  [ "$r9_env_calls" -eq 2 ]
+check "R9-1 pin: hold_landings body calls check_env_file on \$live/spawn.env" \
+  grep -qF 'check_env_file "$live/spawn.env"' "$r5_tmpd/r9-hold.fn"
+r9_h_cas=$(grep -nF 'hold_cas_or_die' "$r5_tmpd/r9-hold.fn" | head -1 | cut -d: -f1 || true)
+r9_h_env=$(grep -nF 'check_env_file "$live/spawn.env"' "$r5_tmpd/r9-hold.fn" | head -1 | cut -d: -f1 || true)
+r9_h_val=$(grep -nE '^[[:space:]]*validate_persisted_integrate_drain_secs$' "$r5_tmpd/r9-hold.fn" | head -1 | cut -d: -f1 || true)
+r9_h_guard=$(grep -nF '[ -z "${integrate_drain_env-}" ]' "$r5_tmpd/r9-hold.fn" | head -1 | cut -d: -f1 || true)
+r9_h_reader=$(grep -nF 'read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS fresh_drain fresh_drain_found' "$r5_tmpd/r9-hold.fn" | head -1 | cut -d: -f1 || true)
+check "R9-1/R9-2 pin: ordering hold_cas_or_die < check_env_file < validator < refresh guard < reader (lines $r9_h_cas/$r9_h_env/$r9_h_val/$r9_h_guard/$r9_h_reader)" \
+  bash -c 'a=$1; b=$2; c=$3; d=$4; e=$5; [ -n "$a$b$c$d$e" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && [ "$d" -lt "$e" ]' _ \
+  "$r9_h_cas" "$r9_h_env" "$r9_h_val" "$r9_h_guard" "$r9_h_reader"
+check "R9-1 pin: the pre-hold gate refusal names the fail-closed hold contract via check_env_file" \
+  grep -qF 'Nothing was done, and an owner' "$r9_deploy"
+
+# --- R9-2: mid-build refresh guarded by the absent caller override ---------
+check "R9-2 pin: hold_landings declares the fresh value + found flag locals" \
+  grep -qF 'local fresh_drain="" fresh_drain_found=0' "$r5_tmpd/r9-hold.fn"
+check "R9-2 pin: refresh is guarded by an empty integrate_drain_env (caller override wins)" \
+  grep -qF 'if [ -z "${integrate_drain_env-}" ]; then' "$r5_tmpd/r9-hold.fn"
+check "R9-2 pin: refresh uses the 4th found-flag reader on the live env file" \
+  grep -qF 'read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS fresh_drain fresh_drain_found' "$r5_tmpd/r9-hold.fn"
+check "R9-2 pin: found key exports the fresh value" \
+  grep -qF 'if [ "$fresh_drain_found" -eq 1 ]; then' "$r5_tmpd/r9-hold.fn"
+check "R9-2 pin: found key exports SPAWN_INTEGRATE_DRAIN_SECS from the fresh_drain out-param" \
+  grep -qF 'export SPAWN_INTEGRATE_DRAIN_SECS="$fresh_drain"' "$r5_tmpd/r9-hold.fn"
+check "R9-2 pin: removed mid-build key unsets the variable (default path)" \
+  bash -c 'awk "/if \[ -z \"\\\${integrate_drain_env-}\" \]; then/{f=1} f&&/unset SPAWN_INTEGRATE_DRAIN_SECS/{print; exit}" "$1" | grep -qF "unset SPAWN_INTEGRATE_DRAIN_SECS"' _ "$r5_tmpd/r9-hold.fn"
+
+# --- R9-3: stop_integrator prefers the startup persisted capture -----------
+check "R9-3 pin: stop_integrator local line no longer initializes own from the invocation env" \
+  grep -qF 'local code=0 own="" own_trimmed="" short="" current_pid' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: the old inline own initializer is gone from stop_integrator" \
+  bash -c '! grep -qF "local code=0 own=\${SPAWN_INTEGRATE_DRAIN_SECS:-7200}" "$1"' _ "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: persisted capture is preferred when the startup globals are set" \
+  grep -qF 'if [ "${persisted_integrate_drain_set-}" = set ]; then' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: persisted value is end-trimmed via trim_ends into own_trimmed" \
+  grep -qF 'trim_ends "${persisted_integrate_drain_val-}" own_trimmed' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: trimmed persisted value must be base-10 digits" \
+  grep -qF 'if [[ "$own_trimmed" =~ ^[0-9]+$ ]]; then' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: leading zeros are stripped octal-safely" \
+  grep -qF 'own=${own_trimmed#"${own_trimmed%%[!0]*}"}' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: all-zero normalized value becomes 0" \
+  grep -qF '[ -n "$own" ] || own=0' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: non-numeric persisted value keeps the raw trimmed text for the warning arm" \
+  grep -qF 'own=$own_trimmed' "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: caller/default resolution survives only in the persisted-unset else branch" \
+  bash -c '[ "$(grep -cF "own=\${SPAWN_INTEGRATE_DRAIN_SECS:-7200}" "$1")" -eq 1 ]' _ "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: below-deploy warning still names the derived own bound and deploy bound" \
+  grep -qF "is below the deploy's (\$drain_secs s)" "$r5_tmpd/r9-stop.fn"
+check "R9-3 pin: false all-verdicts phrase stays gated on an empty short" \
+  bash -c 'grep -qF "drained: every gate that was running recorded its verdict" "$1" && grep -qF "if [ -z \"\$short\" ]; then" "$1"' _ "$r5_tmpd/r9-stop.fn"
+
+# --- R9-4: README contract wording -----------------------------------------
+check "R9-4 pin: README has the Round 9 dual-gate section" \
+  grep -qF 'Round 9: the second `check_env_file` gate, mid-build refresh and' "$r9_readme"
+check "R9-4 pin: README states the second gate runs inside hold_landings" \
+  grep -qF 'runs a second time inside `hold_landings`' "$r9_readme"
+check "R9-4 pin: README states LF-only parity requirement" \
+  grep -qF 'file must be LF-only shell/systemd parity syntax' "$r9_readme"
+check "R9-4 pin: README names the backslash-continued comment poison" \
+  grep -qF 'backslash-continued `#` comment' "$r9_readme"
+check "R9-4 pin: README promises zero holds/zero stops on refusal" \
+  grep -qF 'zero holds taken and zero stops' "$r9_readme"
+check "R9-4 pin: README documents POSIX [[:space:]] end-trim" \
+  grep -qF 'trailing POSIX `[[:space:]]`' "$r9_readme"
+check "R9-4 pin: README explicitly denies CRLF tolerance for spawn.env" \
+  grep -qF "the reader's line-end CR removal must not be read as CRLF" "$r9_readme"
+check "R9-4 pin: README documents the no-override mid-build refresh" \
+  grep -qF 'is refreshed into the hold/units sizing inside' "$r9_readme"
+check "R9-4 pin: README keeps the 7200->86000 refresh to the 86660 cap tooth" \
+  grep -qF 'refreshes the units sizing to eff 86060 / need 86660' "$r9_readme"
+check "R9-4 pin: README states the refresh is skipped with a caller override" \
+  grep -qF 'refresh block is skipped whenever' "$r9_readme"
+check "R9-4 pin: README names the startup persisted globals as the diagnostic truth" \
+  grep -qF 'persisted_integrate_drain_set/val' "$r9_readme"
+check "R9-4 pin: README states the diagnostic is immune to the invocation override" \
+  grep -qF 'it is immune to' "$r9_readme"
+check "R9-4 pin: README documents the persisted-1/caller-86000 warning scenario" \
+  grep -qF 'A persisted `1` alongside a caller `86000`' "$r9_readme"
+
+# --- R9-3 behavioral teeth: run the REAL extracted stop_integrator body ---
+cat > "$r5_tmpd/r9-selftest.sh" <<'R9SELF'
+#!/bin/bash
+# R9-3 derivation teeth against the extracted deploy.sh function (trim_ends
+# + stop_integrator). All side effects are stubbed; only the R9-3 bound
+# derivation and the warning/verdict branching are under test.
+set -u
+work=${1:?usage: r9-selftest.sh <workdir> <helpers.fn>}
+helpers=${2:?}
+mkdir -p "$work/live/bin"
+cat >"$work/live/bin/spawn" <<'SPAWN'
+#!/bin/bash
+exit 0
+SPAWN
+chmod +x "$work/live/bin/spawn"
+# shellcheck disable=SC1090
+. "$helpers"
+
+r9f_fail=0
+r9f_ok() { printf 'r9-selftest ok: %s\n' "$1"; }
+r9f_bad() { printf 'r9-selftest FAIL: %s\n' "$1"; r9f_fail=$((r9f_fail + 1)); }
+
+say() { printf 'SAY|%s\n' "$*"; }
+die() { printf 'DIE|%s\n' "$*" >&2; exit 42; }
+stop_unit_now() { printf 'STOP_UNIT_NOW\n'; }
+drain_supported() { return 0; }
+units_mode_pid() { return 1; }
+systemctl() { return 0; }
+# Neutral drain runner: strip timeout options/seconds and exec the real
+# (fake) spawn so the pipeline ends rc0.
+timeout() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kill-after=*) shift ;;
+      -*) shift ;;
+      [0-9]*) shift ;;
+      *) break ;;
+    esac
+  done
+  exec "$@"
+}
+
+run_case() { # <name> <pset:set|unset> <pval> <caller|-> <want-fixed> <unwant-fixed|->
+  local name=$1 pset=$2 pval=$3 caller=$4 want=$5 unwant=$6 out rc=0
+  live="$work/live" drain_secs=3600 deploy_stop_mode=drain deploy_stop_units_pid=""
+  if [ "$pset" = set ]; then
+    persisted_integrate_drain_set=set
+    persisted_integrate_drain_val="$pval"
+  else
+    unset persisted_integrate_drain_set persisted_integrate_drain_val
+  fi
+  if [ "$caller" = - ]; then unset SPAWN_INTEGRATE_DRAIN_SECS; else export SPAWN_INTEGRATE_DRAIN_SECS="$caller"; fi
+  out=$(stop_integrator 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    r9f_bad "$name: stop_integrator rc=$rc out=$(printf '%s' "$out" | tr '\n' '|' | head -c 500)"
+    return
+  fi
+  if ! printf '%s' "$out" | grep -qF "$want"; then
+    r9f_bad "$name: missing want [$want] out=$(printf '%s' "$out" | tr '\n' '|' | head -c 700)"
+    return
+  fi
+  if [ "$unwant" != - ] && printf '%s' "$out" | grep -qF "$unwant"; then
+    r9f_bad "$name: found forbidden [$unwant] out=$(printf '%s' "$out" | tr '\n' '|' | head -c 700)"
+    return
+  fi
+  r9f_ok "$name"
+}
+
+# The Codex R8 P1 scenario: persisted 1s, caller override 86000. The running
+# integrator started with 1s, so the below-deploy warning must name 1s and
+# the false all-verdicts success line must NOT appear.
+run_case "R9-3 persisted=1 + caller=86000 warns with the persisted 1s bound" \
+  set 1 86000 \
+  "SPAWN_INTEGRATE_DRAIN_SECS, 1 s) is below the deploy's (3600 s)" \
+  "drained: every gate that was running recorded its verdict"
+# Regression A: no persisted key + caller 60 keeps the historical caller
+# resolution and the below-deploy warning (the test-deploy caller-60 case).
+run_case "R9-3 regression: persisted unset + caller=60 warns with 60s" \
+  unset "" 60 \
+  "SPAWN_INTEGRATE_DRAIN_SECS, 60 s) is below the deploy's (3600 s)" \
+  "drained: every gate that was running recorded its verdict"
+# Regression B derivation: persisted zero-padded 070000 normalizes to 70000
+# (octal-safe), which is above the 3600s deploy bound -> no warning and the
+# truthful all-verdicts phrase.
+run_case "R9-3 persisted=070000 normalizes to 70000 and claims the verdict drain" \
+  set 070000 - \
+  "drained: every gate that was running recorded its verdict" \
+  "is below the deploy's"
+# Non-numeric persisted text reaches the dedicated "not a bound the running
+# integrator started with" warning arm instead of arithmetic failure.
+run_case "R9-3 non-numeric persisted value hits the own-bound warning arm" \
+  set bogus - \
+  "is 'bogus', not a bound the running integrator started with" \
+  "drained: every gate that was running recorded its verdict"
+
+if [ "$r9f_fail" -ne 0 ]; then
+  echo "r9-selftest: FAILURES above ($r9f_fail)"
+  exit 1
+fi
+echo "r9-selftest: all 4 R9 stop_integrator derivation cases passed"
+R9SELF
+check "R9 behavioral: extracted stop_integrator R9-3 derivation teeth (4 cases)" \
+  bash "$r5_tmpd/r9-selftest.sh" "$r5_tmpd/r9-work" "$r5_tmpd/r9-stop-helpers.fn"
+
+echo "== R9 static pins done =="
+
 rm -rf "$r5_tmpd"
 
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL
