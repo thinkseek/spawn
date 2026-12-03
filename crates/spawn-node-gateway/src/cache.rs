@@ -23,6 +23,8 @@ pub struct CachedKey {
     pub key: PublicKey,
     /// Boot identifier associated with the verified key.
     pub boot_id: String,
+    /// Canonical node name learned from `spawn_node_gw_beat`, if available.
+    pub node_name: Option<String>,
 }
 
 #[derive(Debug)]
@@ -77,7 +79,24 @@ impl KeyCache {
     /// Remember a key verified now; when full, expired entries go first,
     /// then the oldest.
     pub fn insert(&self, node_id: &str, key: PublicKey, boot_id: &str) {
+        self.insert_with_name(node_id, key, boot_id, None);
+    }
+
+    /// Remember a key verified now together with its canonical ledger `name`.
+    pub fn insert_with_name(
+        &self,
+        node_id: &str,
+        key: PublicKey,
+        boot_id: &str,
+        node_name: Option<String>,
+    ) {
         let mut entries = self.lock();
+        let preserved_name = node_name.or_else(|| {
+            entries
+                .get(node_id)
+                .filter(|entry| entry.cached.boot_id == boot_id)
+                .and_then(|entry| entry.cached.node_name.clone())
+        });
         if !entries.contains_key(node_id) && entries.len() >= self.cap {
             let ttl = self.ttl;
             entries.retain(|_, entry| entry.at.elapsed() < ttl);
@@ -97,6 +116,7 @@ impl KeyCache {
                 cached: CachedKey {
                     key,
                     boot_id: boot_id.to_string(),
+                    node_name: preserved_name,
                 },
                 at: Instant::now(),
             },

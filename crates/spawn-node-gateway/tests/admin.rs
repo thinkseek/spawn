@@ -1188,3 +1188,389 @@ fn the_stored_results_are_listed_a_page_at_a_time() {
         405
     );
 }
+
+fn mask_ws_client(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x80 | opcode);
+    if payload.len() <= 125 {
+        out.push(0x80 | u8::try_from(payload.len()).unwrap());
+    } else {
+        out.push(0x80 | 0x7e);
+        out.extend_from_slice(&(u16::try_from(payload.len()).unwrap()).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+fn read_ws_text_or_binary(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+    use std::io::Read as _;
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).unwrap();
+    let op = hdr[0] & 0x0F;
+    let len = match hdr[1] & 0x7F {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        }
+        n => usize::from(n),
+    };
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).unwrap();
+    (op, buf)
+}
+
+fn sample_bridge_inventory_frame() -> spawn_node_proto::terminal_bridge::BridgeFrame {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+    use spawn_node_proto::terminal_bridge::{
+        BridgeFrame, NodeTerminalSummary, TerminalInventoryPush,
+    };
+    use std::collections::BTreeMap;
+
+    let mut labels = BTreeMap::new();
+    labels.insert("spawn_owner".to_string(), "supervisor".to_string());
+    labels.insert("spawn_terminal".to_string(), "t1".to_string());
+    BridgeFrame::Inventory(TerminalInventoryPush {
+        seq: 1,
+        terminals: vec![NodeTerminalSummary {
+            local: "t1".to_string(),
+            name: Some("t1".to_string()),
+            origin: TerminalOrigin::SpawnManaged {
+                owner_session: "supervisor".to_string(),
+                terminal_name: "t1".to_string(),
+                workspace: None,
+            },
+            state: TerminalLiveState::Live { pid: Some(123) },
+            cwd: "/ws".to_string(),
+            title: "Claude".to_string(),
+            argv: vec!["claude".to_string()],
+            labels,
+            cols: 80,
+            rows: 24,
+            agent: Some("claude".to_string()),
+            agent_status: AgentStatus::Idle,
+            session: None,
+            telemetry: None,
+            turn: 1,
+            keep: true,
+        }],
+    })
+}
+
+fn connect_signed_node_ws(h: &Harness) -> std::net::TcpStream {
+    use std::fmt::Write as _;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use spawn_node_proto::terminal_bridge::{BRIDGE_WS_SUBPROTOCOL, verify_upgrade_response};
+
+    let ws_key = BASE64.encode(b"0123456789abcdef");
+    let envelope = signer()
+        .sign(Method::Get, "/node/v1/terminal-bridge", 1, now_ms(), b"")
+        .unwrap();
+    let mut node_tcp = TcpStream::connect(h.addr).unwrap();
+    node_tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    node_tcp
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut req = format!(
+        "GET /node/v1/terminal-bridge HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Protocol: {BRIDGE_WS_SUBPROTOCOL}\r\n",
+        h.addr
+    );
+    for (k, v) in envelope.to_headers() {
+        let _ = write!(req, "{k}: {v}\r\n");
+    }
+    req.push_str("\r\n");
+    node_tcp.write_all(req.as_bytes()).unwrap();
+    node_tcp.flush().unwrap();
+
+    let mut head_buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let sep = loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = node_tcp.read(&mut tmp).unwrap();
+        assert!(n > 0);
+        head_buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = std::str::from_utf8(&head_buf[..sep]).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Sec-WebSocket-Protocol: spawn-node-bridge.v1"));
+    let header_value = |name: &str| {
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    };
+    let primary_key = header_value("Spawn-Primary-Key").expect("Spawn-Primary-Key");
+    let primary_sig = header_value("Spawn-Primary-Sig").expect("Spawn-Primary-Sig");
+    let server_time = header_value("Spawn-Server-Time-Ms").expect("Spawn-Server-Time-Ms");
+    let req_id = spawn_node_proto::response::RequestId {
+        node_id: &envelope.node_id,
+        boot_id: &envelope.boot_id,
+        seq: envelope.seq,
+    };
+    verify_upgrade_response(
+        &h.gateway.primary_key(),
+        req_id,
+        primary_key,
+        primary_sig,
+        server_time,
+    )
+    .expect("101 response signature verifies over Spawn-Server-Time-Ms");
+
+    // Replaying the same (boot_id, seq) on GET /node/v1/terminal-bridge must fail with 409 replay.
+    let mut dup_tcp = TcpStream::connect(h.addr).unwrap();
+    dup_tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    dup_tcp.write_all(req.as_bytes()).unwrap();
+    let mut dup_buf = [0u8; 1024];
+    let n = dup_tcp.read(&mut dup_buf).unwrap();
+    let dup_head = String::from_utf8_lossy(&dup_buf[..n]);
+    assert!(
+        dup_head.starts_with("HTTP/1.1 409 "),
+        "replayed seq must fail closed: {dup_head}"
+    );
+    assert!(
+        dup_head.contains("\"replay\""),
+        "replayed seq must report replay: {dup_head}"
+    );
+    node_tcp
+}
+
+fn spawn_mock_node_tcp_responder(mut node_tcp: std::net::TcpStream) -> std::thread::JoinHandle<()> {
+    use std::io::Write as _;
+
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+    use spawn_node_proto::terminal_bridge::{
+        BridgeAttachReady, BridgeFrame, BridgeRpcResponse, BridgeRpcResult, BridgeSnapshotResponse,
+        RemoteRawSnapshot, WIRE_DATA, encode_binary_frame, encode_bridge_frame, parse_bridge_frame,
+    };
+
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (op, bytes) = read_ws_text_or_binary(&mut node_tcp);
+            assert_eq!(op, 0x1);
+            match parse_bridge_frame(&bytes).unwrap() {
+                BridgeFrame::SnapshotReq(req) => {
+                    let resp = BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
+                        id: req.id,
+                        snapshot: Some(RemoteRawSnapshot {
+                            local: req.local,
+                            origin: TerminalOrigin::SpawnManaged {
+                                owner_session: "supervisor".to_string(),
+                                terminal_name: "t1".to_string(),
+                                workspace: None,
+                            },
+                            state: TerminalLiveState::Live { pid: Some(123) },
+                            cols: 80,
+                            rows: 24,
+                            title: None,
+                            raw_vt: Some("screen line\x1b[?9001l".to_string()),
+                            raw_text: None,
+                            how: None,
+                            complete: true,
+                            why: None,
+                            osc_status: None,
+                            agent: Some("claude".to_string()),
+                            agent_status: AgentStatus::Idle,
+                            turn: 1,
+                        }),
+                        error: None,
+                    }));
+                    node_tcp
+                        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&resp).unwrap()))
+                        .unwrap();
+                }
+                BridgeFrame::RpcReq(req) => {
+                    let resp = BridgeFrame::RpcResp(BridgeRpcResponse {
+                        id: req.id,
+                        result: Some(BridgeRpcResult::Keys {
+                            status: Some("idle".to_string()),
+                            turn: 2,
+                        }),
+                        error: None,
+                    });
+                    node_tcp
+                        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&resp).unwrap()))
+                        .unwrap();
+                }
+                BridgeFrame::AttachOpen(open) => {
+                    let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+                        stream_id: open.stream_id.clone(),
+                        resize_notifications: true,
+                        error: None,
+                    });
+                    node_tcp
+                        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&ready).unwrap()))
+                        .unwrap();
+                    let bin = encode_binary_frame(&open.stream_id, WIRE_DATA, b"live!").unwrap();
+                    node_tcp.write_all(&mask_ws_client(0x2, &bin)).unwrap();
+                    let (op2, credit_bytes) = read_ws_text_or_binary(&mut node_tcp);
+                    assert_eq!(op2, 0x1);
+                    match parse_bridge_frame(&credit_bytes).unwrap() {
+                        BridgeFrame::AttachCredit(c) => assert_eq!(c.bytes, 5),
+                        other => panic!("expected AttachCredit, got {other:?}"),
+                    }
+                }
+                other => panic!("unexpected WS request: {other:?}"),
+            }
+        }
+    })
+}
+
+fn verify_admin_attach_relay_over_tcp(admin_addr: SocketAddr) {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    use spawn_node_proto::terminal_bridge::{ADMIN_RELAY_SUBPROTOCOL, WIRE_CREDIT, WIRE_DATA};
+
+    let mut relay = TcpStream::connect(admin_addr).unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let upgrade_req = format!(
+        "GET /internal/v1/terminals/orb/t1/attach?scope=spawn_managed_only&cols=80&rows=24 HTTP/1.1\r\nHost: {admin_addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\n\r\n"
+    );
+    relay.write_all(upgrade_req.as_bytes()).unwrap();
+    let mut admin_head = Vec::new();
+    let mut rbuf = [0u8; 1024];
+    let rsep = loop {
+        if let Some(p) = admin_head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        let n = relay.read(&mut rbuf).unwrap();
+        assert!(n > 0);
+        admin_head.extend_from_slice(&rbuf[..n]);
+    };
+    let rhead_text = std::str::from_utf8(&admin_head[..rsep]).unwrap();
+    assert!(
+        rhead_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{rhead_text}"
+    );
+    assert!(rhead_text.contains("X-Herdr-Resize-Notifications: 1"));
+    let mut wire_bytes = admin_head[rsep + 4..].to_vec();
+    while wire_bytes.len() < 14 {
+        let n = relay.read(&mut rbuf).unwrap();
+        assert!(n > 0);
+        wire_bytes.extend_from_slice(&rbuf[..n]);
+    }
+    assert_eq!(u32::from_le_bytes(wire_bytes[0..4].try_into().unwrap()), 1);
+    assert_eq!(wire_bytes[4], WIRE_DATA);
+    assert_eq!(u32::from_le_bytes(wire_bytes[5..9].try_into().unwrap()), 5);
+    assert_eq!(&wire_bytes[9..14], b"live!");
+
+    let mut credit_wire = Vec::new();
+    credit_wire.extend_from_slice(&1u32.to_le_bytes());
+    credit_wire.push(WIRE_CREDIT);
+    credit_wire.extend_from_slice(&4u32.to_le_bytes());
+    credit_wire.extend_from_slice(&5u32.to_le_bytes());
+    relay.write_all(&credit_wire).unwrap();
+}
+
+#[test]
+fn terminal_bridge_end_to_end_over_tcp_http101() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    use spawn_node_gateway::admin::{Admin, AdminToken, spawn as spawn_admin};
+    use spawn_node_proto::terminal_bridge::{
+        AdminRpcBody, BridgeRpcCommand, BridgeScope, encode_bridge_frame,
+    };
+
+    let h = Harness::start("terminal_bridge_tcp", no_database());
+    h.gateway.keys().insert_with_name(
+        &node_id(),
+        common::node_key().public_key(),
+        &boot_id(),
+        Some("orb".to_string()),
+    );
+    let admin_bridge = Arc::new(Admin::with_bridge(
+        h.artifacts.clone(),
+        h.results.clone(),
+        AdminToken::new(TOKEN).unwrap(),
+        h.gateway.in_flight(),
+        h.gateway.terminal_bridge(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_server = spawn_admin(listener, &admin_bridge).unwrap();
+    let admin_addr = admin_server.addr();
+
+    let mut node_tcp = connect_signed_node_ws(&h);
+    let inv = sample_bridge_inventory_frame();
+    node_tcp
+        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&inv).unwrap()))
+        .unwrap();
+    node_tcp.flush().unwrap();
+
+    let mut list_reply = None;
+    for _ in 0..30 {
+        let r = admin(
+            admin_addr,
+            "GET",
+            "/internal/v1/terminals?scope=spawn_managed_only",
+            None,
+        );
+        if r.status == 200
+            && r.json()["terminals"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            list_reply = Some(r.json());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        list_reply.expect("inventory indexed via WS")["terminals"][0]["address"],
+        "orb/t1"
+    );
+
+    let node_thread = spawn_mock_node_tcp_responder(node_tcp);
+
+    let snap = admin(
+        admin_addr,
+        "GET",
+        "/internal/v1/terminals/orb/t1/snapshot?scope=spawn_managed_only",
+        None,
+    );
+    assert_eq!(snap.status, 200);
+    assert_eq!(snap.json()["local"], "t1");
+
+    let rpc_body = serde_json::to_vec(&AdminRpcBody {
+        scope: BridgeScope::All,
+        command: BridgeRpcCommand::Keys {
+            keys: vec!["Enter".to_string()],
+        },
+    })
+    .unwrap();
+    let rpc = admin(
+        admin_addr,
+        "POST",
+        "/internal/v1/terminals/orb/t1/rpc",
+        Some(&rpc_body),
+    );
+    assert_eq!(rpc.status, 200);
+    assert_eq!(rpc.json()["turn"], 2);
+
+    verify_admin_attach_relay_over_tcp(admin_addr);
+
+    node_thread.join().unwrap();
+    h.gateway.terminal_bridge().drain(Duration::from_secs(2));
+    assert!(admin_server.drain(Duration::from_secs(2)));
+}

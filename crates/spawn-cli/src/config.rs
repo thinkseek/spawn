@@ -166,6 +166,102 @@ pub(crate) fn herdr_discovery_env() -> spawn_host::HerdrDiscoveryEnv {
     }
 }
 
+/// Loopback-only connection details for reading remote node terminal state and
+/// proxying passive observe streams via `spawn-node-gateway`'s admin bridge.
+pub(crate) struct GatewayAdminBridgeConfig {
+    pub(crate) url: String,
+    pub(crate) token: SecretString,
+}
+
+const GATEWAY_ADMIN_URL_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_URL";
+const GATEWAY_ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE";
+const GATEWAY_ADMIN_MIN_TOKEN: usize = 16;
+const GATEWAY_ADMIN_MAX_TOKEN_FILE: u64 = 4096;
+
+/// Reads and validates `SPAWN_NODE_GATEWAY_ADMIN_URL` and
+/// `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` at the configuration boundary.
+///
+/// Both must be set together or neither; the URL must use `http://` targeting a
+/// loopback IP:port (parsed at the attach transport boundary) and the token
+/// file must be an absolute path to a non-symlink regular file with mode 0400
+/// or 0600 containing a single visible-ASCII bearer token.
+pub(crate) fn gateway_admin_bridge_config() -> Result<Option<GatewayAdminBridgeConfig>, String> {
+    let url = env_value(GATEWAY_ADMIN_URL_ENV).filter(|v| !v.trim().is_empty());
+    let token_file = env_value(GATEWAY_ADMIN_TOKEN_FILE_ENV).filter(|v| !v.trim().is_empty());
+    match (url, token_file) {
+        (None, None) => Ok(None),
+        (Some(url), Some(token_path)) => {
+            let trimmed_url = url.trim().to_string();
+            if !trimmed_url.starts_with("http://") {
+                return Err(format!(
+                    "{GATEWAY_ADMIN_URL_ENV} must be http://<loopback ip>:<port>"
+                ));
+            }
+            let path = PathBuf::from(token_path.trim());
+            if !path.is_absolute() {
+                return Err(format!(
+                    "{GATEWAY_ADMIN_TOKEN_FILE_ENV} must be an absolute path"
+                ));
+            }
+            let token = read_gateway_admin_token_file(&path)?;
+            Ok(Some(GatewayAdminBridgeConfig {
+                url: trimmed_url,
+                token,
+            }))
+        }
+        _ => Err(format!(
+            "{GATEWAY_ADMIN_URL_ENV} and {GATEWAY_ADMIN_TOKEN_FILE_ENV} go together: set both or neither"
+        )),
+    }
+}
+
+fn read_gateway_admin_token_file(path: &Path) -> Result<SecretString, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let shown = path.display();
+    let fail = |error: std::io::Error| format!("{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown}: {error}");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} must be a regular file"
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o400 && mode != 0o600 {
+        return Err(format!(
+            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} has mode {mode:o}: must be 0400 or 0600"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(GATEWAY_ADMIN_MAX_TOKEN_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(fail)?;
+    if bytes.len() as u64 > GATEWAY_ADMIN_MAX_TOKEN_FILE {
+        return Err(format!(
+            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} is over {GATEWAY_ADMIN_MAX_TOKEN_FILE} bytes"
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} is not UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.len() < GATEWAY_ADMIN_MIN_TOKEN || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} must hold one token of at least {GATEWAY_ADMIN_MIN_TOKEN} visible ASCII bytes"
+        ));
+    }
+    Ok(SecretString::new(trimmed))
+}
+
 pub(crate) fn terminal_host_env() -> spawn_host::TerminalHostEnv {
     spawn_host::TerminalHostEnv {
         home: home_dir(),

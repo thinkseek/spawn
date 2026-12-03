@@ -24,6 +24,7 @@ serde_json.workspace = true
 ring.workspace = true
 # A result's log hashed while it streams to disk.
 sha2.workspace = true
+sha1.workspace = true
 # The ledger hands a node's key back in standard base64.
 base64.workspace = true
 # The key file's bytes and the seed are wiped once the key is built.

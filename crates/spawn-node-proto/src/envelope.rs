@@ -79,6 +79,8 @@ pub enum Verb {
     Spec,
     /// `POST /node/v1/agent-events`.
     AgentEvents,
+    /// `GET /node/v1/terminal-bridge` (upgraded to WebSocket `spawn-node-bridge.v1`).
+    TerminalBridge,
     /// `GET /node/v1/artifacts/<algo:hex>`.
     Artifact(Digest),
     /// `GET /node/v1/registry-manifest`.
@@ -126,6 +128,12 @@ impl Verb {
             "heartbeat" => Self::Heartbeat,
             "spec" => Self::Spec,
             "agent-events" => Self::AgentEvents,
+            "terminal-bridge" => {
+                if raw_query.is_some() {
+                    return Err(Error::Target);
+                }
+                Self::TerminalBridge
+            }
             "registry-manifest" => Self::RegistryManifest,
             "cas/have" => Self::CasHave,
             _ => {
@@ -178,7 +186,10 @@ impl Verb {
     /// Returns the HTTP method required by this verb.
     pub fn method(&self) -> Method {
         match self {
-            Self::Artifact(_) | Self::RegistryManifest | Self::CasObjectGet { .. } => Method::Get,
+            Self::Artifact(_)
+            | Self::RegistryManifest
+            | Self::TerminalBridge
+            | Self::CasObjectGet { .. } => Method::Get,
             Self::CasObjectPut { .. } => Method::Put,
             _ => Method::Post,
         }
@@ -191,7 +202,10 @@ impl Verb {
             Self::Heartbeat => Limit::Beat.bytes(),
             Self::Spec => Limit::Spec.bytes(),
             Self::AgentEvents => Limit::AgentEvents.bytes(),
-            Self::Artifact(_) | Self::RegistryManifest | Self::CasObjectGet { .. } => 0,
+            Self::Artifact(_)
+            | Self::RegistryManifest
+            | Self::TerminalBridge
+            | Self::CasObjectGet { .. } => 0,
             // The metadata line, its newline, the log and an agent's bundle.
             Self::Result { .. } => {
                 Limit::ResultMeta.bytes()
