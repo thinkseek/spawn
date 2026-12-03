@@ -4057,3 +4057,164 @@ fn r7_upgrading_handshake_timeout_fails_missing_before_grant() {
     );
     assert!(!clean, "the timeout fail resets with SO_LINGER=0");
 }
+
+/// R8 P2-1 shared setup for the scripted-clock handshake tests: install a
+/// real `BeginUpgrade` handoff through the `relayed`/`relay_of` harness,
+/// write the complete grant block into the bridge peer, and run ONE
+/// `upgrading_turn_with_clock` with a clock that stays `started + 500 ms`
+/// (inside the 10 s budget) for the first `stale_from_call - 1` readings
+/// and reads `started + UPGRADE_HANDSHAKE_TIMEOUT + 1 ms` (expired) from
+/// the `stale_from_call`-th reading on. Clock call order on the full
+/// bridge-read path is: 1 entry handshake, 2 entry deadline, 3 pre-send
+/// deadline, 4 pre-send handshake, 5 post-read handshake, 6 pre-grant
+/// deadline, 7 pre-grant handshake.
+fn r8_scripted_handshake_turn(
+    stale_from_call: usize,
+) -> (mpsc::Receiver<UpgradeOutcome>, Arc<Gate>, TcpStream) {
+    let (open, page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(()),
+        "the BeginUpgrade ask must be acked"
+    );
+
+    let Connection::Upgrading(up) = relay
+        .connections
+        .remove(&0)
+        .expect("the begin ack must install Connection::Upgrading")
+    else {
+        panic!("the begin ack must install Connection::Upgrading");
+    };
+    let started = up.started;
+
+    // The real 101 block (grant line last, immediately before the empty
+    // line) is waiting on the bridge so the turn takes the genuine
+    // bridge-read -> filter -> verdict -> send path.
+    let block = upgrade_wire_block(UPGRADE_GRANT_NONCE, UPGRADE_ACCEPT, false);
+    backend
+        .write_all(&block)
+        .expect("write the 101 block into the bridge peer");
+    let _ = backend.flush();
+
+    let fresh = started + Duration::from_millis(500);
+    let stale = started + super::UPGRADE_HANDSHAKE_TIMEOUT + Duration::from_millis(1);
+    let mut calls = 0usize;
+    let mut clock = move || {
+        calls += 1;
+        let monotonic = if calls >= stale_from_call {
+            stale
+        } else {
+            fresh
+        };
+        Clocks {
+            monotonic,
+            wall_ms: None,
+        }
+    };
+
+    let next = relay.upgrading_turn_with_clock(up, false, true, &mut clock);
+    assert!(
+        next.is_none(),
+        "an expired-handshake refusal terminates the handoff (no reinserted connection)"
+    );
+    (done_rx, gate, page)
+}
+
+/// R8 P2-1 (a): the scripted clock is fresh at the entry/deadline and
+/// pre-send-deadline readings but expires at the PRE-SEND handshake verdict
+/// (clock call 4). The turn must refuse `Missing` before writing any filtered
+/// 101 byte to the client, sever the gate, and deliver no grant lease.
+#[test]
+fn r8_upgrading_scripted_clock_expiry_at_pre_send_refuses_missing_zero_bytes() {
+    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(4);
+    assert!(gate.severed(), "the fail path severs the client gate");
+    match done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the done outcome is delivered")
+    {
+        UpgradeOutcome::Refused(reason) => {
+            assert_eq!(
+                reason,
+                UpgradeRefused::Missing,
+                "the pre-send handshake budget verdict is Missing"
+            );
+        }
+        UpgradeOutcome::Granted(_) => panic!("a pre-send expiry must never grant the lease"),
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "exactly one terminal outcome is sent"
+    );
+
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "zero client bytes may be written before the pre-send verdict: {seen:?}"
+    );
+    assert!(!clean, "the timeout fail resets with SO_LINGER=0");
+}
+
+/// R8 P2-1 (b): the clock stays inside the budget through the pre-send
+/// verdict (so the filtered 101 block is written to the client) and expires
+/// only at the PRE-GRANT handshake verdict (clock call 7). The turn must
+/// still refuse `Missing` and must never deliver the grant lease.
+#[test]
+fn r8_upgrading_scripted_clock_expiry_at_pre_grant_refuses_missing_no_lease() {
+    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(7);
+    assert!(gate.severed(), "the fail path severs the client gate");
+    match done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the done outcome is delivered")
+    {
+        UpgradeOutcome::Refused(reason) => {
+            assert_eq!(
+                reason,
+                UpgradeRefused::Missing,
+                "the pre-grant handshake budget verdict is Missing"
+            );
+        }
+        UpgradeOutcome::Granted(_) => panic!("a pre-grant expiry must never grant the lease"),
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "exactly one terminal outcome is sent"
+    );
+
+    // The pre-send verdict was fresh, so the grant-filtered 101 block
+    // (grant line stripped) reached the client before the pre-grant reset.
+    // The RST may surface after the buffered bytes; `read_to_end` still
+    // returns the queued prefix in `seen`.
+    let mut buf = vec![0u8; 4096];
+    page.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set the page read timeout");
+    let mut wire = Vec::new();
+    loop {
+        match page.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => wire.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert!(
+        wire.starts_with(b"HTTP/1.1 101 Switching Protocols"),
+        "the filtered 101 block must have been sent before the pre-grant \
+         verdict; wire={wire:?}"
+    );
+    assert!(
+        !contains_bytes(&wire, b"X-Spawn-Upgrade-Grant"),
+        "the grant line is stripped before the client write; wire={wire:?}"
+    );
+}
