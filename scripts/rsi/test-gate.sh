@@ -45,12 +45,11 @@ test_gate_root=$(cd "$(dirname "$0")/../.." && pwd)
 # scripts/rsi/gate-bin.sh (Codex R2 finding 4). Resolve the spawn-gate binary
 # once here and export it: an injected SPAWN_GATE_BIN is strict-validated
 # (absolute, regular, non-symlink, executable), an immutable controller tree
-# uses its packaged bin, and a dev checkout gets the build-first provenance
-# resolution. A bad injection fails the suite at once with exit 2 instead of
-# every case aborting inside the gate. There is deliberately NO
-# `command -v spawn-gate` fallback: the suite must exercise this checkout's
-# crate (the Seed Verifier F2 gap: an ambient PATH binary could shadow the
-# built one).
+# uses its packaged bin, and a dev checkout resolves the exact pinned release
+# through gate-fetch.sh. A bad injection fails the suite at once with exit 2
+# instead of every case aborting inside the gate. There is deliberately NO
+# `command -v spawn-gate` fallback: an ambient PATH binary must never shadow
+# the verified standalone release.
 # shellcheck source=scripts/rsi/gate-bin.sh
 . "$(dirname "$0")/gate-bin.sh"
 # shellcheck disable=SC2034 # gate_root is read by gate_rust_bin in gate-bin.sh
@@ -62,7 +61,7 @@ fi
 export SPAWN_GATE_BIN
 # Fast self-contained regression suite for the resolver trust chain: strict
 # predicate truth table, symlink rejection, immutable-controller precedence
-# and stale shared-target provenance (fake cargo). Runs in about a second.
+# and stale shared-target rejection (fake gate-fetch). Runs in about a second.
 sh "$(dirname "$gate")/test-gate-bin.sh"
 work=$(mktemp -d)
 # The cases do not depend on this host's free disk; one case below raises

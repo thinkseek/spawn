@@ -9,7 +9,7 @@
 # `[ -x ]` follow symlinks, so the non-symlink test is mandatory and first.
 #
 #   1. SPAWN_GATE_BIN — an explicit injection (the gate's own test suite and
-#      check-test-gate.sh copy the built binary to a regular file and pass
+#      check-test-gate.sh copy the fetched binary to a regular file and pass
 #      it). A relative, missing, symlinked or non-executable value is a hard
 #      error; there is deliberately no PATH lookup fallback.
 #   2. An immutable controller tree — a regular, non-symlink `.controller`
@@ -22,14 +22,11 @@
 #   3. A checkout-local `$gate_root/bin/spawn-gate` that passes the strict
 #      predicate (e.g. an unpacked controller tree without its marker).
 #   4. A dev checkout (a tree containing Cargo.toml with none of the above
-#      strict sources): cargo is MANDATORY and the target output is trusted
-#      ONLY AFTER an offline locked build of THIS manifest into a
-#      CHECKOUT-ISOLATED target directory
-#      (`<CARGO_TARGET_DIR-or-$gate_root/target>/spawn-gate-checkout-<hash of
-#      canonical $gate_root>`). Two concurrent checkouts that share
-#      CARGO_TARGET_DIR therefore never clobber each other's debug/spawn-gate.
-#      If cargo is missing or the build fails, resolution FAILS CLOSED — it
-#      never scans a shared target that may hold another checkout's binary.
+#      strict sources): scripts/rsi/gate-fetch.sh resolves the owner-pinned
+#      standalone release for this host. The fetcher accepts only an exact
+#      size-plus-SHA-256 cache hit or downloads the pinned static musl asset
+#      into private temporary storage before an atomic 0755 installation.
+#      There is no Cargo build or shared target-directory fallback.
 #   5. A manifest-less scratch copy (no Cargo.toml): scan the conventional
 #      target outputs with the same strict predicate.
 #
@@ -60,10 +57,9 @@ gate_controller_is_immutable() {
     [ -f "$gate_root/.controller" ] && [ ! -L "$gate_root/.controller" ]
 }
 
-# gate_target_dir: the absolute cargo target directory the resolver may use.
-# CARGO_TARGET_DIR, when set, must be absolute (cargo itself accepts relative
-# paths against cwd, but the gate invokes builds from $gate_root while other
-# callers may run from elsewhere; an absolute path removes the ambiguity).
+# gate_target_dir: the absolute conventional target directory used only by
+# manifest-less compatibility fixtures. CARGO_TARGET_DIR, when set, must be
+# absolute so resolution is independent of the caller's working directory.
 gate_target_dir() {
     if [ -z "${CARGO_TARGET_DIR:-}" ]; then
         printf '%s/target\n' "$gate_root"
@@ -76,23 +72,6 @@ gate_target_dir() {
         return 1
         ;;
     esac
-}
-
-# gate_checkout_target_dir <gate_root> <base_target_dir>: the checkout-isolated
-# cargo target directory for one canonical gate root. The 12-hex hash of the
-# canonical root path scopes the build artifact so two checkouts sharing a
-# CARGO_TARGET_DIR (or the default $gate_root/target base) never write the
-# same debug/spawn-gate. The hash is of the canonical (symlink-resolved) path,
-# so two path spellings of one checkout reuse the same generation.
-gate_checkout_target_dir() {
-    checkout_root=$1
-    base_target=$2
-    canonical_root=$(cd "$checkout_root" 2>/dev/null && pwd -P) || {
-        echo "gate: cannot canonicalize gate root: $checkout_root" >&2
-        return 1
-    }
-    root_hash=$(printf '%s' "$canonical_root" | sha256sum | awk '{ print substr($1, 1, 12) }')
-    printf '%s/spawn-gate-checkout-%s\n' "$base_target" "$root_hash"
 }
 
 # gate_binary_sha256 <path>: SHA-256 hex of a regular file.
@@ -125,6 +104,23 @@ gate_pin_binary() {
     rm -f -- "$pin_dest" || return 1
     cp -- "$pin_src" "$pin_dest" || return 1
     chmod 0500 -- "$pin_dest" || return 1
+    # A fetched cache pathname is only a source hint: verify the bytes of the
+    # private copy after cp, so an ancestor swap during resolution cannot make
+    # the invocation execute different bytes. Explicit SPAWN_GATE_BIN remains
+    # the gate suite's trusted test-double boundary and keeps its prior
+    # semantics; release-resolution sources have no such exemption.
+    if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -n "${gate_root:-}" ] &&
+        [ -f "$gate_root/deploy/gate/pin-manifest.json" ]; then
+        pin_fetcher=$gate_root/scripts/rsi/gate-fetch.sh
+        if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
+            echo "gate: cannot verify the pinned copy without the regular executable release fetcher: $pin_fetcher" >&2
+            return 1
+        fi
+        "$pin_fetcher" --verify-file spawn-gate "$pin_dest" || {
+            echo "gate: copied spawn-gate bytes do not match the protected release pin" >&2
+            return 1
+        }
+    fi
     printf '%s\n' "$pin_dest"
 }
 
@@ -166,30 +162,19 @@ gate_rust_bin() {
     trusted_target=$(gate_target_dir) || return 1
 
     if [ -f "$gate_root/Cargo.toml" ]; then
-        # Manifest-bearing checkout: the dev build is the only trusted source
-        # (Codex R3 P1 #4). Cargo is mandatory — with it missing we fail
-        # closed with status 3 instead of scanning a shared target that may
-        # contain another checkout's spawn-gate.
-        if ! command -v cargo >/dev/null 2>&1; then
-            echo "gate: $gate_root/Cargo.toml requires an offline locked cargo build to prove the spawn-gate binary, but cargo was not found on PATH; refusing to scan shared target directories" >&2
+        # A manifest-bearing checkout never trusts a pre-existing target
+        # artifact. The standalone fetcher proves the release asset's exact
+        # size and SHA-256 against the protected manifest before returning it.
+        fetcher=$gate_root/scripts/rsi/gate-fetch.sh
+        if [ ! -f "$fetcher" ] || [ -L "$fetcher" ] || [ ! -x "$fetcher" ]; then
+            echo "gate: $gate_root requires the executable, regular, non-symlink pinned fetcher at $fetcher; refusing to scan target directories" >&2
             return 3
         fi
-        # Build into the checkout-isolated target dir so a concurrent checkout
-        # sharing CARGO_TARGET_DIR can never overwrite this debug/spawn-gate
-        # between the build, the static stages and the cache-key hash.
-        checkout_target=$(gate_checkout_target_dir "$gate_root" "$trusted_target") || return 1
-        # Build first, then validate the output. The build's own output goes
-        # to stderr (the function's stdout is reserved for the resolved path).
-        if (
-            cd "$gate_root" &&
-            CARGO_TARGET_DIR="$checkout_target" \
-                cargo build --offline --locked --quiet \
-                --manifest-path "$gate_root/Cargo.toml" -p spawn-gate
-        ) >&2 && gate_bin_strict "$checkout_target/debug/spawn-gate"; then
-            printf '%s\n' "$checkout_target/debug/spawn-gate"
+        if fetched_gate=$("$fetcher" spawn-gate) && gate_bin_strict "$fetched_gate"; then
+            printf '%s\n' "$fetched_gate"
             return 0
         fi
-        echo "gate: cannot prove the spawn-gate binary in $checkout_target is built from $gate_root (offline locked build failed or its output is not a regular non-symlink executable); set SPAWN_GATE_BIN to a trusted binary" >&2
+        echo "gate: pinned spawn-gate fetch failed or did not return a strict executable; set SPAWN_GATE_BIN to a trusted binary" >&2
         return 1
     fi
 
@@ -206,6 +191,6 @@ gate_rust_bin() {
         fi
     done
 
-    echo "gate: no trusted spawn-gate binary under $gate_root (set SPAWN_GATE_BIN to an absolute regular executable or run: cargo build --offline --locked -p spawn-gate)" >&2
+    echo "gate: no trusted spawn-gate binary under $gate_root (set SPAWN_GATE_BIN to an absolute regular executable or run: scripts/rsi/gate-fetch.sh spawn-gate)" >&2
     return 1
 }

@@ -97,9 +97,11 @@
 #      directory): proc-macros and the UI's build tools run the candidate's
 #      code, not the owner's. The binaries and UI are staged in $live
 #      (spawn.staged, spawn-hc.staged, spawn-node-gateway.staged, web.staged),
-#      not installed. Only after the release build has produced
-#      $target/release/spawn-gate (checked to be a regular executable) is
-#      the controller for HEAD built beside the current one
+#      not installed. The host then resolves the standalone spawn-gate
+#      through scripts/rsi/gate-fetch.sh, outside the network-disabled build
+#      sandbox, with exact release size and SHA-256 verification. Only after
+#      that strict executable check is the controller for HEAD built beside
+#      the current one
 #      ($live/controllers/spawn-<head>, its web/node_modules a reflink copy
 #      of the checkout's, which must be installed from HEAD's lockfile),
 #      passing that gate binary as controller.sh's optional fifth argument
@@ -2127,8 +2129,8 @@ node_modules=$(readlink -f "$repo/web/node_modules") ||
 [ -d "$node_modules" ] || die "no web/node_modules in $repo: install the UI's dependencies"
 ln -s "$node_modules" "$export_dir/web/node_modules"
 # The controller for HEAD (deploy/controller.sh) is built only after the
-# release build below has produced spawn-gate: its build takes the gate
-# binary as the optional fifth argument and installs bin/spawn-gate. It is
+# standalone spawn-gate has been fetched and verified: its build takes the
+# gate binary as the optional fifth argument and installs bin/spawn-gate. It is
 # made current with the switch after install. The build refuses a
 # node_modules installed from another lockfile than HEAD's.
 sandbox_rw "$export_dir" "$target"
@@ -2171,13 +2173,19 @@ sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
 cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
-# The workspace release build also produces spawn-gate (a default workspace
-# binary). Verify it before assembling the controller revision: the
-# controller's bin/spawn-gate is what gate.sh resolves first on this host
-# and what the remote controller tarball packs.
-gate_bin="$target/release/spawn-gate"
-[ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
-  die "the release build did not produce an executable spawn-gate at $gate_bin"
+# Resolve the owner-pinned standalone gate on the host, outside the build
+# sandbox's network namespace. Install it through a private sibling temporary
+# directory into this private export, then verify the actual staged destination
+# bytes against the release manifest. The controller consumes only this stable
+# staged copy, never a shared-cache pathname that could be swapped mid-build.
+gate_stage_dir=$export_dir/.gate-stage
+mkdir -m 0700 "$gate_stage_dir" || die "cannot create the private gate staging directory"
+gate_staged=$gate_stage_dir/spawn-gate
+gate_bin=$("$repo/scripts/rsi/gate-fetch.sh" --install-to spawn-gate "$gate_staged") ||
+  die "could not fetch, stage, and reverify the pinned standalone spawn-gate"
+[ "$gate_bin" = "$gate_staged" ] || die "gate-fetch staged an unexpected path: $gate_bin"
+"$repo/scripts/rsi/gate-fetch.sh" --verify-file spawn-gate "$gate_staged" ||
+  die "the staged spawn-gate does not match the protected release size and SHA-256"
 # Publish the controller generation BEFORE stopping the integrator. build
 # only writes a fresh read-only generation directory (the primary
 # spawn-<head>, or a content-addressed spawn-<head>-<gate8> generation for

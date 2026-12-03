@@ -13,11 +13,13 @@ own scratch). Needs git, rustfmt and python3.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "move-check.py")
 SOURCE = "src/big.rs"
@@ -277,8 +279,8 @@ case("the module stub left out", 1,
 # P1-7 one file compiled under two distinct mod routes, and P1-9
 # source-relative include macros hidden inside opaque macro arguments.
 # These drive the real move-check.py launcher + compiled spawn-check binary
-# through scratch git repositories, mirroring the r5_* integration tests in
-# crates/spawn-check/tests/static_checks.rs with the harness's src/big.rs
+# through scratch git repositories, mirroring the standalone spawn-gate
+# repository's r5_* integration tests with the harness's src/big.rs
 # layout (a pathless `mod r5cfg;` in src/big.rs resolves to src/big/r5cfg.rs,
 # while `#[path = "..."]` joins against src/).
 # ---------------------------------------------------------------------------
@@ -325,7 +327,7 @@ case("r5_p1_9: nested include whose parent directory does not shift passes", 0,
 # The harness source anchor is src/big.rs: a pathless `mod x;` resolves via
 # the stem rule to src/big/x.rs, while an explicit `#[path = "..."]` joins
 # against the declaring file's parent (src/). These mirror the r6_*
-# integration tests in crates/spawn-check/tests/static_checks.rs.
+# integration tests in the standalone thinkseek/spawn-gate repository.
 # ---------------------------------------------------------------------------
 
 R6_P13_ITEM = 'fn r6_p1_3_moved() -> u32 {\n    13\n}\n'
@@ -464,7 +466,7 @@ case("r6_p1_7: raw-identifier r#include_str! across parent dirs is caught", 1,
 # Codex High R7 regression cases (R8 round), driven through the real
 # move-check.py launcher + compiled spawn-check binary in scratch git repos.
 # These mirror the r7_* integration tests in
-# crates/spawn-check/tests/static_checks.rs and the r7 unit tests.
+# standalone thinkseek/spawn-gate repository and the r7 unit tests.
 # ---------------------------------------------------------------------------
 
 # R7 P1-2: a repository-root package declares `[lib] path = "misc/lib.rs"`.
@@ -819,6 +821,207 @@ def run_r15_raw_mod_symlink_probe(scratch: str, env: dict[str, str]) -> tuple[bo
     return ok, output
 
 
+def run_resolver_trust_boundary_tests(scratch: str, base_env: dict[str, str]) -> int:
+    """Focused Codex R1 P1-3/P1-4 launcher regressions."""
+    failed = 0
+
+    def record(name: str, ok: bool, detail: str = "") -> None:
+        nonlocal failed
+        failed += not ok
+        print(f"{'ok' if ok else 'FAILED'}: resolver-boundary: {name}")
+        if not ok and detail:
+            print("    " + detail.strip().replace("\n", "\n    "))
+
+    candidate = os.path.join(scratch, "resolver-candidate")
+    decoys = os.path.join(candidate, "bin")
+    trusted = os.path.join(scratch, "resolver-trusted")
+    fake_root = Path(scratch) / "resolver-fetch-root"
+    os.makedirs(decoys)
+    os.makedirs(trusted)
+    fetcher_dir = fake_root / "scripts" / "rsi"
+    fetcher_dir.mkdir(parents=True)
+
+    decoy_marker = os.path.join(scratch, "candidate-decoy-ran")
+    for helper in ("python3", "sha256sum", "curl", "gh", "sh"):
+        helper_path = os.path.join(decoys, helper)
+        with open(helper_path, "w") as out:
+            out.write(f"#!/bin/sh\nprintf '%s\\n' '{helper}' >'{decoy_marker}'\nexit 99\n")
+        os.chmod(helper_path, 0o755)
+
+    analyzer = os.path.join(trusted, "spawn-check")
+    path_log = os.path.join(scratch, "fetcher-path")
+    with open(analyzer, "w") as out:
+        out.write("#!/bin/sh\nexit 0\n")
+    os.chmod(analyzer, 0o755)
+    fetcher = fetcher_dir / "gate-fetch.sh"
+    with open(fetcher, "w") as out:
+        out.write(
+            "#!/bin/sh\n"
+            "printf '%s' \"$PATH\" >\"$FETCH_PATH_LOG\"\n"
+            "printf '%s\\n' \"$FETCH_ANALYZER\"\n"
+        )
+    os.chmod(fetcher, 0o755)
+
+    spec = importlib.util.spec_from_file_location("move_check_launcher", CHECK)
+    assert spec is not None and spec.loader is not None
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    saved_environ = os.environ.copy()
+    saved_root = launcher.script_repo_root
+    try:
+        os.environ["PATH"] = os.pathsep.join((decoys, "/usr/bin", "/bin"))
+        os.environ.pop("SPAWN_CHECK_BIN", None)
+        os.environ.pop("SPAWN_MOVE_CHECK_BIN", None)
+        os.environ["FETCH_PATH_LOG"] = path_log
+        os.environ["FETCH_ANALYZER"] = analyzer
+        launcher.script_repo_root = lambda: fake_root
+        resolved = launcher.fetch_analyzer(candidate)
+        child_path = Path(path_log).read_text()
+        record(
+            "candidate helper decoys are excluded from the fetcher PATH",
+            resolved == [analyzer]
+            and decoys not in child_path.split(os.pathsep)
+            and "/usr/bin" in child_path.split(os.pathsep)
+            and not os.path.exists(decoy_marker),
+            f"resolved={resolved!r}, child PATH={child_path!r}",
+        )
+    except Exception as exc:
+        record("candidate helper decoys are excluded from the fetcher PATH", False, repr(exc))
+    finally:
+        launcher.script_repo_root = saved_root
+        os.environ.clear()
+        os.environ.update(saved_environ)
+
+    # Both names exist. Only the path carrying the literal trailing space may
+    # run; the previous stdout.strip() silently selected the other executable.
+    trailing_analyzer = os.path.join(trusted, "analyzer ")
+    plain_analyzer = os.path.join(trusted, "analyzer")
+    for path, label in ((trailing_analyzer, "trailing"), (plain_analyzer, "plain")):
+        with open(path, "w") as out:
+            out.write(f"#!/bin/sh\nprintf '%s\\n' '{label}' >\"$MOVE_ANALYZER_LOG\"\nexit 0\n")
+        os.chmod(path, 0o755)
+    analyzer_log = os.path.join(scratch, "selected-analyzer")
+    env = base_env.copy()
+    env.pop("SPAWN_MOVE_CHECK_BIN", None)
+    env["SPAWN_CHECK_BIN"] = trailing_analyzer
+    env["MOVE_ANALYZER_LOG"] = analyzer_log
+    done = run(
+        [sys.executable, "-I", CHECK, "-C", candidate, "base", "head", "src/lib.rs"],
+        scratch,
+        env,
+    )
+    selected = Path(analyzer_log).read_text().splitlines() if os.path.exists(analyzer_log) else []
+    record(
+        "SPAWN_CHECK_BIN trailing space is preserved verbatim",
+        done.returncode == 0 and selected == ["trailing"],
+        f"exit={done.returncode}, selected={selected!r}\n{done.stdout}{done.stderr}",
+    )
+
+    # Raw stdout parsing must not apply universal-newline conversion: the real
+    # fetcher prints the literal override followed by LF, yielding <CR><LF>.
+    # Both names exist, so stripping CR would observably run the wrong file.
+    carriage_analyzer = os.path.join(trusted, "analyzer\r")
+    with open(carriage_analyzer, "w") as out:
+        out.write("#!/bin/sh\nprintf '%s\\n' carriage >\"$MOVE_ANALYZER_LOG\"\nexit 0\n")
+    os.chmod(carriage_analyzer, 0o755)
+    carriage_log = os.path.join(scratch, "selected-analyzer-carriage")
+    env = base_env.copy()
+    env.pop("SPAWN_MOVE_CHECK_BIN", None)
+    env["SPAWN_CHECK_BIN"] = carriage_analyzer
+    env["MOVE_ANALYZER_LOG"] = carriage_log
+    done = run(
+        [sys.executable, "-I", CHECK, "-C", candidate, "base", "head", "src/lib.rs"],
+        scratch,
+        env,
+    )
+    selected = Path(carriage_log).read_text().splitlines() if os.path.exists(carriage_log) else []
+    record(
+        "SPAWN_CHECK_BIN trailing carriage return is preserved as raw bytes",
+        done.returncode == 0 and selected == ["carriage"],
+        f"exit={done.returncode}, selected={selected!r}\n{done.stdout}{done.stderr}",
+    )
+
+    directory_override = os.path.join(trusted, "analyzer-directory")
+    nonexec_override = os.path.join(trusted, "analyzer-nonexec")
+    os.mkdir(directory_override)
+    with open(nonexec_override, "w") as out:
+        out.write("not executable\n")
+    os.chmod(nonexec_override, 0o644)
+    for name, override in (
+        ("missing", os.path.join(trusted, "missing-analyzer")),
+        ("directory", directory_override),
+        ("non-executable", nonexec_override),
+    ):
+        env = base_env.copy()
+        env.pop("SPAWN_MOVE_CHECK_BIN", None)
+        env["SPAWN_CHECK_BIN"] = override
+        env["MOVE_ANALYZER_LOG"] = analyzer_log + "." + name
+        done = run(
+            [sys.executable, "-I", CHECK, "-C", candidate, "base", "head", "src/lib.rs"],
+            scratch,
+            env,
+        )
+        record(
+            f"{name} SPAWN_CHECK_BIN fails closed",
+            done.returncode == 2 and not os.path.exists(env["MOVE_ANALYZER_LOG"]),
+            f"exit={done.returncode}\n{done.stdout}{done.stderr}",
+        )
+    # Exercise main()'s managed lifetime, not just resolve_runner(). The fake
+    # fetcher implements the production --install-to contract and the analyzer
+    # records its actual argv[0] and parent mode while the private copy exists.
+    private_shared = os.path.join(trusted, "private-shared-spawn-check")
+    private_path_log = os.path.join(scratch, "private-analyzer-path")
+    private_mode_log = os.path.join(scratch, "private-analyzer-mode")
+    with open(private_shared, "w") as out:
+        out.write(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$0\" >\"$PRIVATE_PATH_LOG\"\n"
+            "stat -c %a \"$(dirname \"$0\")\" >\"$PRIVATE_MODE_LOG\"\n"
+            "exit 0\n"
+        )
+    os.chmod(private_shared, 0o755)
+    with open(fetcher, "w") as out:
+        out.write(
+            "#!/bin/sh\n"
+            "[ \"$#\" -eq 3 ] && [ \"$1\" = --install-to ] && [ \"$2\" = spawn-check ] || exit 90\n"
+            "cp -- \"$FETCH_ANALYZER\" \"$3\" || exit 91\n"
+            "chmod 0700 \"$3\" || exit 92\n"
+            "printf '%s\\n' \"$3\"\n"
+        )
+    os.chmod(fetcher, 0o755)
+    saved_environ = os.environ.copy()
+    saved_root = launcher.script_repo_root
+    try:
+        os.environ["PATH"] = os.pathsep.join(("/usr/bin", "/bin"))
+        os.environ["TMPDIR"] = scratch
+        os.environ.pop("SPAWN_CHECK_BIN", None)
+        os.environ.pop("SPAWN_MOVE_CHECK_BIN", None)
+        os.environ["FETCH_ANALYZER"] = private_shared
+        os.environ["PRIVATE_PATH_LOG"] = private_path_log
+        os.environ["PRIVATE_MODE_LOG"] = private_mode_log
+        launcher.script_repo_root = lambda: fake_root
+        private_status = launcher.main(["-C", candidate, "base", "head", "src/lib.rs"])
+        private_path = Path(private_path_log).read_text().splitlines()[0]
+        private_mode = Path(private_mode_log).read_text().strip()
+        record(
+            "release fetch executes a private 0700 copy and cleans it after main",
+            private_status == 0
+            and private_path != private_shared
+            and os.path.basename(private_path) == "spawn-check"
+            and private_mode == "700"
+            and not os.path.exists(private_path)
+            and not os.path.exists(os.path.dirname(private_path)),
+            f"exit={private_status}, shared={private_shared!r}, executed={private_path!r}, mode={private_mode!r}",
+        )
+    except Exception as exc:
+        record("release fetch executes a private 0700 copy and cleans it after main", False, repr(exc))
+    finally:
+        launcher.script_repo_root = saved_root
+        os.environ.clear()
+        os.environ.update(saved_environ)
+    return failed
+
+
 def main() -> int:
     parent = os.environ.get("TMPDIR") or tempfile.gettempdir()
     scratch = tempfile.mkdtemp(prefix="move-check-test-", dir=parent)
@@ -837,6 +1040,7 @@ def main() -> int:
     repo = os.path.join(scratch, "repo")
     failed = 0
     r15_failed = 0
+    resolver_failed = 0
     try:
         os.mkdir(repo)
         run(["git", "init", "-q", "-b", "main"], repo, env)
@@ -887,6 +1091,7 @@ def main() -> int:
             r15_failed += 1
             print("FAILED: r15_f5 raw module symlink probe (expected exit 1 naming src/type.rs and 120000)")
             print("    " + r15_output.strip().replace("\n", "\n    "))
+        resolver_failed = run_resolver_trust_boundary_tests(scratch, env)
     finally:
         if scratch.startswith(os.path.realpath(parent) + os.sep) or scratch.startswith(parent + os.sep):
             shutil.rmtree(scratch)
@@ -895,7 +1100,11 @@ def main() -> int:
         "move-check-test: r15_f5 raw-mod symlink probe "
         f"{'pass' if r15_failed == 0 else 'FAIL'}"
     )
-    return 1 if (failed or r15_failed) else 0
+    print(
+        "move-check-test: resolver trust boundary "
+        f"{'pass' if resolver_failed == 0 else f'FAIL ({resolver_failed})'}"
+    )
+    return 1 if (failed or r15_failed or resolver_failed) else 0
 
 
 if __name__ == "__main__":
