@@ -2811,8 +2811,8 @@ check "R14-P1-7 pin: the two deploy.sh DB sites now call deploy_with_db WITHOUT 
   bash -c 'grep -qF "rows=\$(deploy_with_db env PGOPTIONS='"'"'-c default_transaction_read_only=on'"'"' \\" "$1" && grep -qF "deploy_with_db pg_dump -Fc -f \"\$dump\"" "$1" && ! grep -qF "with_db \"\$SPAWN_DATABASE_URL\"" "$1"' _ "$r10_deploy"
 check "R14-P1-7/R15-P1-3 pin: mode_db_exec takes the URL only from SPAWN_DATABASE_URL and forces -w -d with a raw-bytes PGPASSWORD via os.environb" \
   bash -c 'grep -qF "url = os.environ.get(\"SPAWN_DATABASE_URL\", \"\")" "$1" && grep -qF "envb = dict(os.environb)" "$1" && grep -qF "envb[b\"PGCONNECT_TIMEOUT\"] = b\"10\"" "$1" && grep -qF "envb[b\"PGPASSWORD\"] = pg_pass" "$1" && grep -qF "envb.pop(b\"PGPASSWORD\", None)" "$1" && grep -qF "os.execvpe(cmd[0], cmd + [\"-w\", \"-d\", clean_url], envb)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
-check "R14-P1-7/R15-P1-3 pin: URI parser cuts authority only on / and ? (no # fragment split), byte-decodes components with unquote_to_bytes and never calls unquote_plus" \
-  bash -c 'grep -qF "def parse_db_uri(url):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(raw)" "$1" && ! grep -qF "urllib.parse.unquote(raw)" "$1" && ! grep -qF "urllib.parse.unquote_plus" "$1" && grep -qF "if ch == \"/\" or ch == \"?\":" "$1" && grep -qF "def parse_db_conninfo(text):" "$1" && grep -qF "os.fsencode(pg_pass)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R14-P1-7/R15-P1-3/R16-P1-2 pin: URI parser cuts authority only on / and ? (no # fragment split), recovers POSIX bytes via os.fsencode before unquote_to_bytes and never calls unquote_plus" \
+  bash -c 'grep -qF "def parse_db_uri(url):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(os.fsencode(raw))" "$1" && grep -qF "urllib.parse.unquote_to_bytes(os.fsencode(k_raw))" "$1" && ! grep -qF "urllib.parse.unquote(raw)" "$1" && ! grep -qF "urllib.parse.unquote_plus" "$1" && grep -qF "if ch == \"/\" or ch == \"?\":" "$1" && grep -qF "def parse_db_conninfo(text):" "$1" && grep -qF "os.fsencode(pg_pass)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
 
 # --- R10-1: every post-startup site funnels through the helper -------------
 check "R10-1 pin: mission_holds_json calls run_with_spawn_env mission list" \
@@ -4814,16 +4814,20 @@ r15_trace_has leg3 "systemctl --user restart spawn-jev-relay.service" "R15-2 leg
 r15_trace_absent leg3 "restart-if-installed spawn-node-gateway.path" "R15-2 leg3 stops before the path-unit restarts"
 r15_trace_has legok "restart-if-installed spawn-jev-relay.path" "R15-2 legok happy path reaches the final path restarts"
 r15_err_has go1 "deploy: precheck failed: cannot read SPAWN_SERVE_ADDRESS from $R2/unread-edge.env (reader exit 1)" \
-  "R15-2 go1 fails at the spawn-node-edge read"
+  "R15-2/R16-P1-1 go1 fails at the spawn-node-edge read (now the pre-stop pre-resolve)"
 r15_trace_has go1 "sync-node-edge" "R15-2 go1 ran sync_node_edge_env first"
-r15_trace_has go1 "systemctl --user restart spawn-core.service" "R15-2 go1 restarted spawn-core"
-r15_trace_has go1 "stop-together spawn-serve.socket spawn-serve.service" "R15-2 go1 stopped the legacy serve pair"
-r15_trace_has go1 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
-  "R15-2 go1 restarted the three Go fronts before the reads"
+# R16 P1-1: the edge/gw addresses are resolved BEFORE spawn-core start, the
+# marker and every legacy/Go stop/restart, so the bad edge file must leave
+# the whole cutover side-effect-free. These three assertions were `has` under
+# R15's late-read ordering and are flipped to `absent` in place (same count).
+r15_trace_absent go1 "systemctl --user restart spawn-core.service" "R16-P1-1 go1 never starts spawn-core after the bad edge read"
+r15_trace_absent go1 "stop-together spawn-serve.socket spawn-serve.service" "R16-P1-1 go1 never stops the legacy serve pair after the bad edge read"
+r15_trace_absent go1 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
+  "R16-P1-1 go1 never restarts the three Go fronts after the bad edge read"
 r15_err_has go2 "deploy: precheck failed: cannot read SPAWN_NODE_GATEWAY_LISTEN from $R2/unread-gw2.env (reader exit 1)" \
-  "R15-2 go2 fails at the spawn-node-gw read (second go read site)"
-r15_trace_has go2 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
-  "R15-2 go2 reached the Go-front restart block"
+  "R15-2/R16-P1-1 go2 fails at the spawn-node-gw read (now the second pre-resolve)"
+r15_trace_absent go2 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
+  "R16-P1-1 go2 never reaches the Go-front restart block after the bad gw read"
 r15_trace_has gook "wait-http spawn-node-edge.service 127.0.0.1:8787 / 1" "R15-2 gook happy path probes the edge at the unit-derived address"
 r15_trace_has gook "wait-http spawn-node-gw.service 127.0.0.1:18096 / 1" "R15-2 gook happy path probes the gw at the unit-derived address"
 for f in "$R2"/unread-*.env; do chmod 600 "$f" 2>/dev/null || true; done
@@ -5074,8 +5078,12 @@ check "R15-P1-1 pin: the old [ ! -f ]/[ ! -r ] pre-skip is deleted from read_uni
   bash -c '! grep -qF "if [ ! -f \"\$rues_file\" ] || [ ! -r \"\$rues_file\" ]; then continue; fi" "$1"' _ "$r10_deploy"
 check "R15-P1-1 pin: read_unit_env_setting emits the exact fail-closed diagnostic format on reader rc!=3" \
   grep -qF 'deploy: precheck failed: cannot read %s from %s (reader exit %s)' "$r10_deploy"
-check "R15-P1-1 pin: restart_legacy_rollback_units initializes serve/gw/jev address out-vars plus rc" \
-  grep -qF 'local serve_addr="" gw_addr="" jev_addr="" rc' "$r10_deploy"
+check "R15-P1-1/R16-P1-1 pin: restart_legacy_rollback_units takes the three pre-resolved addresses positionally with empty defaults plus rc" \
+  grep -qF 'local serve_addr=${1-} gw_addr=${2-} jev_addr=${3-} rc' "$r10_deploy"
+check "R16-P1-1 pin: restart_legacy pre-resolves via the shared phase2_rollback_needed predicate before stopping fronts" \
+  bash -c 'grep -qF "phase2_rollback_needed()" "$1" && grep -qF "if phase2_rollback_needed; then" "$1" && grep -qF "gw_state=\$(unit_state spawn-node-gateway.service) || return" "$1" && grep -qF "jev_state=\$(unit_state spawn-jev-relay.service) || return" "$1" && grep -qF "\"\$gw_state\" != \"not-found inactive\"" "$1" && grep -qF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\"" "$1"' _ "$r10_deploy"
+check "R16-P1-1 pin: stop_phase2_units_if_active reuses phase2_rollback_needed instead of its own marker/loop preamble" \
+  bash -c 'n=$(grep -cF "if phase2_rollback_needed; then" "$1"); [ "$n" -ge 2 ] && ! grep -qF "[ ! -f \"\$(phase2_rollback_marker)\" ] || phase2_stopped=1" "$1"' _ "$r10_deploy"
 check "R15-P1-1 pin: restart_go_uds initializes runtime/core/out vars and the edge/gw address out-vars" \
   grep -qF 'local runtime_dir core_sock out_sock edge_addr="" gw_addr=""' "$r10_deploy"
 check "R15-P1-1 pin: legacy spawn-serve read propagates failure with || return" \
@@ -5084,8 +5092,37 @@ check "R15-P1-1 pin: legacy spawn-jev-relay read propagates failure with || retu
   grep -qF 'JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return' "$r10_deploy"
 check "R15-P1-1 pin: go spawn-node-edge read propagates failure with || return" \
   grep -qF 'SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return' "$r10_deploy"
-check "R15-P1-1 pin: both gateway reads (legacy spawn-node-gateway + go spawn-node-gw) carry the gw_addr || return suffix" \
-  bash -c 'n=$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$1"); [ "$n" -eq 2 ]' _ "$r10_deploy"
+check "R15-P1-1/R16-P1-1 pin: all THREE gateway listen read sites (legacy pre-resolve, rollback fallback, go cutover pre-resolve) carry the gw_addr || return suffix" \
+  bash -c 'n=$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$1"); [ "$n" -eq 3 ]' _ "$r10_deploy"
+r5_func_body restart_go_uds "$r5_tmpd/r16-go-uds.fn"
+check "R16-P1-1 pin: restart_go_uds resolves edge/gw addresses BEFORE spawn-core restart, the marker and the legacy stops; the late duplicate reads are gone" \
+  bash -c '
+    f="$1"
+    pre=$(grep -nF "read_unit_env_setting spawn-node-edge.service \"\$(node_edge_env_path)\" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return" "$f" | head -1 | cut -d: -f1)
+    gwpre=$(grep -nF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f" | head -1 | cut -d: -f1)
+    core=$(grep -nF "systemctl --user restart spawn-core.service || return" "$f" | head -1 | cut -d: -f1)
+    marker=$(grep -nF "write_phase2_rollback_marker || return" "$f" | head -1 | cut -d: -f1)
+    stopserve=$(grep -nF "stop_together spawn-serve.socket spawn-serve.service || return" "$f" | head -1 | cut -d: -f1)
+    [ -n "$pre" ] && [ -n "$gwpre" ] && [ -n "$core" ] && [ -n "$marker" ] && [ -n "$stopserve" ]
+    [ "$pre" -lt "$core" ] && [ "$gwpre" -lt "$core" ] && [ "$pre" -lt "$marker" ] && [ "$gwpre" -lt "$marker" ]
+    [ "$pre" -lt "$stopserve" ] && [ "$gwpre" -lt "$stopserve" ]
+    [ "$(grep -cF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return" "$f")" -eq 1 ]
+    [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f")" -eq 1 ]
+  ' _ "$r5_tmpd/r16-go-uds.fn"
+r5_func_body restart_legacy "$r5_tmpd/r16-legacy.fn"
+check "R16-P1-1 pin: restart_legacy pre-resolves serve/gw/jev before stop_phase2 and passes the three addrs to rollback units" \
+  bash -c '
+    f="$1"
+    pre_serve=$(grep -nF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f" | head -1 | cut -d: -f1)
+    gwpre=$(grep -nF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f" | head -1 | cut -d: -f1)
+    jevpre=$(grep -nF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$f" | head -1 | cut -d: -f1)
+    stop=$(grep -nF "stop_phase2_units_if_active || return" "$f" | head -1 | cut -d: -f1)
+    loop=$(grep -nF "systemctl --user restart spawn-loop spawn-integrate spawn-serve || return" "$f" | head -1 | cut -d: -f1)
+    rb=$(grep -nF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\" || return" "$f" | head -1 | cut -d: -f1)
+    [ -n "$pre_serve" ] && [ -n "$gwpre" ] && [ -n "$jevpre" ] && [ -n "$stop" ] && [ -n "$loop" ] && [ -n "$rb" ]
+    [ "$pre_serve" -lt "$stop" ] && [ "$gwpre" -lt "$stop" ] && [ "$jevpre" -lt "$stop" ]
+    [ "$stop" -lt "$loop" ] && [ "$loop" -lt "$rb" ]
+  ' _ "$r5_tmpd/r16-legacy.fn"
 check "R15-P1-1 pin: the rues caller captures rues_rc, maps rc3 to continue and returns 1 otherwise" \
   bash -c 'grep -qF "local rues_rc=\$?" "$1" && grep -qF "if [ \"\$rues_rc\" -eq 3 ]; then continue; fi" "$1" && grep -qF "return 1" "$1"' _ "$r10_deploy"
 
@@ -5098,10 +5135,10 @@ check "R15-P1-2 pin: credential load status err still returns None before any so
   bash -c 'grep -qF "cred_status, secret = load_credential_secret(cred_dir)" "$1" && grep -qF "if cred_status == \"err\":" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
 
 # --- R15 static pins: P1-3 byte-exact DB password path ---------------------
-check "R15-P1-3 pin: _pg_unquote_bytes uses unquote_to_bytes and rejects decoded NUL" \
-  bash -c 'grep -qF "def _pg_unquote_bytes(raw):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(raw)" "$1" && grep -qF "if b\"\x00\" in dec:" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
-check "R15-P1-3 pin: URI query keys are byte-decoded; exact password captured; case variants fail closed" \
-  bash -c 'grep -qF "k_bytes = urllib.parse.unquote_to_bytes(k_raw)" "$1" && grep -qF "if k_bytes == b\"password\":" "$1" && grep -qF "if k_bytes.lower() == b\"password\":" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3/R16-P1-2 pin: _pg_unquote_bytes recovers POSIX bytes via os.fsencode then unquote_to_bytes and rejects decoded NUL" \
+  bash -c 'grep -qF "def _pg_unquote_bytes(raw):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(os.fsencode(raw))" "$1" && grep -qF "if b\"\x00\" in dec:" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3/R16-P1-2 pin: URI query keys are fsencode-recovered then byte-decoded; exact password captured; case variants fail closed" \
+  bash -c 'grep -qF "k_bytes = urllib.parse.unquote_to_bytes(os.fsencode(k_raw))" "$1" && grep -qF "if k_bytes == b\"password\":" "$1" && grep -qF "if k_bytes.lower() == b\"password\":" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
 check "R15-P1-3 pin: conninfo password crosses to bytes via os.fsencode" \
   grep -qF 'pg_pass_bytes = os.fsencode(pg_pass) if pg_pass is not None else None' "$r5_tmpd/r12-check-env-python.fn"
 check "R15-P1-3 pin: mode_db_exec builds the bytes env, 10s timeout, set/pop PGPASSWORD and execvpe with -w -d" \
@@ -5132,6 +5169,442 @@ check "R15-P2-2 README pin: P2-1 tight-FD ulimit tooth and the exact shell diagn
   bash -c 'grep -qF "ulimit -n 10" "$1" && grep -qF "redirection error: cannot duplicate fd" "$1"' _ "$r10_readme"
 check "R15-P2-2 README pin: stricter single-FD O_NOFOLLOW/fstat guards are contrasted with the Rust parity contract" \
   bash -c 'grep -qF "O_RDONLY|O_NONBLOCK|O_NOFOLLOW" "$1" && grep -qF "S_ISREG" "$1" && grep -qF "strictly stricter" "$1"' _ "$r10_readme"
+
+# === R16: Mac24 Codex High CR R15 closure (P1-1 ordering x2, P1-2 bytes, P2-1 README) ===
+# The R16 suite is embedded verbatim in the quoted R16SELF heredoc and runs
+# against the SAME extracted real function bodies as the R15 pins plus whole
+# deploy/deploy.sh sourcing children for the restart ordering chain.
+cat > "$r5_tmpd/r16-selftest.sh" <<'R16SELF'
+#!/bin/bash
+# R16 teeth — permanent closure of Mac24 Codex High CR R15 on parent 56c70dfd.
+#   R16-1 P1-1 restart_legacy / restart_go_uds resolve every readiness
+#         address BEFORE stopping serving fronts, starting spawn-core,
+#         writing the rollback marker or restarting the legacy trio. Bad
+#         EnvironmentFiles abort side-effect-free; the exact not-found
+#         gateway/jev states skip their reads and stay unblocked; the
+#         all-good arms use the pre-resolved DISTINCT addresses in waits.
+#   R16-2 P1-2 literal UTF-8 "cafe" with e-acute (63 61 66 c3 a9) plus
+#         %ff%80 and a literal '+' reaches os.environb[b"PGPASSWORD"] as
+#         636166c3a9ff802b31 (never the double-encoded c383c2a9) for both
+#         userinfo and ?password= under ambient UTF-8 and under
+#         LC_ALL=C PYTHONCOERCECLOCALE=0, plus a genuine
+#         LC_ALL=en_US.iso885915 extracted-engine tooth on the real
+#         _pg_unquote_bytes / parse_db_uri.
+#   R16-3 P2-1 README reconciliation is asserted by the outer R16 pins.
+set -u
+set +e
+work=${1:?usage: r16-selftest.sh <work> <repo> <py.fn> <dbexec.fn>}
+repo=${2:?}
+pyfn=${3:?}
+dbexecfn=${4:?}
+W=$work
+mkdir -p "$W"
+r16_fail=0
+r16_n=0
+r16_ok() { r16_n=$((r16_n + 1)); printf 'r16-selftest ok %03d: %s\n' "$r16_n" "$1"; }
+r16_bad() { r16_fail=$((r16_fail + 1)); printf 'r16-selftest FAIL: %s\n' "$1"; }
+r16_eq() {
+  if [ "$1" = "$2" ]; then r16_ok "$3"; else r16_bad "$3 (expected [$1] got [$2])"; fi
+}
+r16_py_assert() {
+  local label=$1 py=$2
+  shift 2
+  local out rc=0
+  out=$(python3 -I "$py" "$@" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then r16_ok "$label"; else r16_bad "$label: $out"; fi
+}
+echo "r16-selftest: start uid=$(id -u) ambient LC_ALL=${LC_ALL-<unset>} LANG=${LANG-<unset>} bash=$BASH_VERSION"
+# shellcheck disable=SC1090
+. "$pyfn"
+# shellcheck disable=SC1090
+. "$dbexecfn"
+unset PGPASSWORD PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSFILE PGOPTIONS PGSERVICE \
+  SPAWN_DATABASE_URL DATABASE_URL CREDENTIALS_DIRECTORY LC_ALL PYTHONCOERCECLOCALE 2>/dev/null || true
+
+# === R16-1: pre-stop address resolution ordering children ==================
+R=$W/r16-order
+mkdir -p "$R/live"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:8801\n' > "$R/good-serve.env"; chmod 600 "$R/good-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:8812\n' > "$R/good-gw.env"; chmod 600 "$R/good-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:8813\n' > "$R/good-jev.env"; chmod 600 "$R/good-jev.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:8811\n' > "$R/good-edge.env"; chmod 600 "$R/good-edge.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:9901\n' > "$R/unread-serve.env"; chmod 000 "$R/unread-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:9902\n' > "$R/unread-gw.env"; chmod 000 "$R/unread-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:9903\n' > "$R/unread-jev.env"; chmod 000 "$R/unread-jev.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:9904\n' > "$R/unread-edge.env"; chmod 000 "$R/unread-edge.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:9905\n' > "$R/unread-gw2.env"; chmod 000 "$R/unread-gw2.env"
+r16_mkunit() { # <scen> <unit-name> <env-file>
+  mkdir -p "$R/units-$1"
+  printf '[Service]\nEnvironmentFile=%s\n' "$3" > "$R/units-$1/$2"
+}
+# leg-serve-bad: marker present; the FIRST legacy pre-resolve (serve) fails.
+r16_mkunit leg-serve-bad spawn-serve.service "$R/unread-serve.env"
+r16_mkunit leg-serve-bad spawn-node-gateway.service "$R/good-gw.env"
+r16_mkunit leg-serve-bad spawn-jev-relay.service "$R/good-jev.env"
+# leg-gw-bad: serve good; gateway state loaded/active; its env file unreadable.
+r16_mkunit leg-gw-bad spawn-serve.service "$R/good-serve.env"
+r16_mkunit leg-gw-bad spawn-node-gateway.service "$R/unread-gw.env"
+r16_mkunit leg-gw-bad spawn-jev-relay.service "$R/good-jev.env"
+mkdir -p "$R/state-leg-gw-bad"
+printf 'loaded' > "$R/state-leg-gw-bad/spawn-node-gateway.service.load"
+printf 'active' > "$R/state-leg-gw-bad/spawn-node-gateway.service.active"
+# leg-jev-bad: gateway state is not-found (no state files) even though a BAD
+# gateway unit/env exists — the not-found skip must avoid reading it; jev fails.
+r16_mkunit leg-jev-bad spawn-serve.service "$R/good-serve.env"
+r16_mkunit leg-jev-bad spawn-node-gateway.service "$R/unread-gw.env"
+r16_mkunit leg-jev-bad spawn-jev-relay.service "$R/unread-jev.env"
+mkdir -p "$R/state-leg-jev-bad"
+printf 'loaded' > "$R/state-leg-jev-bad/spawn-jev-relay.service.load"
+printf 'active' > "$R/state-leg-jev-bad/spawn-jev-relay.service.active"
+# leg-absent-ok: marker + good serve only; gw/jev uninstalled -> rc5 skip, rc0.
+r16_mkunit leg-absent-ok spawn-serve.service "$R/good-serve.env"
+# go-edge-bad: no marker; the FIRST go pre-resolve (edge) fails.
+r16_mkunit go-edge-bad spawn-node-edge.service "$R/unread-edge.env"
+r16_mkunit go-edge-bad spawn-node-gw.service "$R/good-gw.env"
+# go-gw-bad: edge good (distinct 8811); the second go pre-resolve (gw) fails.
+r16_mkunit go-gw-bad spawn-node-edge.service "$R/good-edge.env"
+r16_mkunit go-gw-bad spawn-node-gw.service "$R/unread-gw2.env"
+# gook: all reads good at distinct ports; core is installed so its single
+# restart mock returns 0; every wait must use the pre-resolved addresses.
+r16_mkunit gook spawn-node-edge.service "$R/good-edge.env"
+r16_mkunit gook spawn-node-gw.service "$R/good-gw.env"
+mkdir -p "$R/state-gook"
+printf 'loaded' > "$R/state-gook/spawn-core.service.load"
+printf 'active' > "$R/state-gook/spawn-core.service.active"
+cat > "$W/r16-order-child.sh" <<'R16ORDERCHILD'
+#!/bin/bash
+# One R16-1 ordering scenario. Sources the REAL deploy/deploy.sh and calls
+# restart_legacy / restart_go_uds with a state-aware mock systemctl. Every
+# systemctl call is traced; `show` answers from <R>/state-<scen>/<unit>.{load,active}
+# (absent -> not-found/inactive); a single-unit restart with no state file
+# returns 5 like a real "Unit not found".
+set -u
+REPO=$1; R=$2; SCEN=$3
+cd "$REPO" || exit 98
+export SPAWN_UNIT_DIR="$R/units-$SCEN"
+export HOME="$R/home" XDG_CONFIG_HOME="$R/home/.config"
+export SPAWN_LIVE="$R/live"
+export SPAWN_NODE_EDGE_ENV="$R/node-edge.env"
+mkdir -p "$SPAWN_UNIT_DIR" "$HOME" "$SPAWN_LIVE"
+TRACE="$R/trace-$SCEN"
+: > "$TRACE"
+# shellcheck disable=SC1090
+. "$REPO/deploy/deploy.sh" >/dev/null 2>&1 || { echo "R16_ORDER_SOURCE_FAIL"; exit 99; }
+set +e -u
+core_sock_timeout_secs=1
+R16_STATE="$R/state-$SCEN"
+systemctl() {
+  printf 'systemctl %s\n' "$*" >> "$TRACE"
+  local sub="" prop="" unit="" a
+  for a in "$@"; do
+    case "$a" in
+      --user) ;;
+      show|restart|stop) [ -z "$sub" ] && sub=$a ;;
+      --property=*) prop=${a#--property=} ;;
+      --value) ;;
+      *) unit=$a ;;
+    esac
+  done
+  case "$sub" in
+    show)
+      if [ "$prop" = LoadState ]; then
+        if [ -f "$R16_STATE/$unit.load" ]; then cat "$R16_STATE/$unit.load"; else printf 'not-found\n'; fi
+      else
+        if [ -f "$R16_STATE/$unit.active" ]; then cat "$R16_STATE/$unit.active"; else printf 'inactive\n'; fi
+      fi
+      return 0 ;;
+    restart)
+      if [ "$#" -eq 3 ] && [ ! -f "$R16_STATE/$unit.load" ]; then return 5; fi
+      return 0 ;;
+    stop) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+wait_for_unit_http_ready() { printf 'wait-http %s\n' "$*" >> "$TRACE"; return 0; }
+wait_for_unit_uds_ready() { printf 'wait-uds %s\n' "$*" >> "$TRACE"; return 0; }
+restart_if_installed() { printf 'restart-if-installed %s\n' "$*" >> "$TRACE"; return 0; }
+sync_node_edge_env() { printf 'sync-node-edge\n' >> "$TRACE"; return 0; }
+say() { :; }
+die() { printf 'DIE %s\n' "$*" >&2; return 1; }
+rc=0
+case "$SCEN" in
+  leg-*) restart_legacy || rc=$? ;;
+  go-*|gook) restart_go_uds || rc=$? ;;
+  *) echo "R16_ORDER_BAD_SCEN $SCEN"; exit 97 ;;
+esac
+printf 'R16_ORDER_RC=%s\n' "$rc"
+exit "$rc"
+R16ORDERCHILD
+chmod +x "$W/r16-order-child.sh"
+r16_trace_has() {
+  if grep -qF "$2" "$R/trace-$1" 2>/dev/null; then r16_ok "$3"; else r16_bad "$3: trace=$(cat "$R/trace-$1" 2>/dev/null)"; fi
+}
+r16_trace_absent() {
+  if ! grep -qF "$2" "$R/trace-$1" 2>/dev/null; then r16_ok "$3"; else r16_bad "$3: unexpected trace line matching [$2]: $(grep -F "$2" "$R/trace-$1" 2>/dev/null)"; fi
+}
+r16_err_has() {
+  if grep -qF "$2" "$R/$1.err" 2>/dev/null; then r16_ok "$3"; else r16_bad "$3: stderr=$(cat "$R/$1.err" 2>/dev/null)"; fi
+}
+r16_err_absent() {
+  if ! grep -qF "$2" "$R/$1.err" 2>/dev/null; then r16_ok "$3"; else r16_bad "$3: unexpected stderr matching [$2]: $(grep -F "$2" "$R/$1.err" 2>/dev/null)"; fi
+}
+for scen in leg-serve-bad leg-gw-bad leg-jev-bad leg-absent-ok go-edge-bad go-gw-bad gook; do
+  case "$scen" in
+    leg-*) printf 'PREEXISTING\n' > "$R/live/phase2-rollback.pending" ;;
+    go-*) rm -f "$R/live/phase2-rollback.pending" ;;
+  esac
+  want_rc=1
+  case "$scen" in leg-absent-ok|gook) want_rc=0 ;; esac
+  timeout 30 bash "$W/r16-order-child.sh" "$repo" "$R" "$scen" \
+    > "$R/$scen.out" 2> "$R/$scen.err"
+  r16_src=$?
+  r16_eq "$want_rc" "$r16_src" "R16-1 $scen child exit code $want_rc"
+  r16_eq "R16_ORDER_RC=$want_rc" "$(grep '^R16_ORDER_RC=' "$R/$scen.out" | head -1)" "R16-1 $scen reports R16_ORDER_RC=$want_rc"
+  if grep -q 'unbound variable' "$R/$scen.err"; then
+    r16_bad "R16-1 $scen nounset abort under set +e -u: $(cat "$R/$scen.err")"
+  else
+    r16_ok "R16-1 $scen no nounset abort under set +e -u"
+  fi
+  # The marker path is one shared file on disk, so assert its state HERE,
+  # immediately after this child exits: the next scenario rewrites/removes it
+  # before the post-loop trace/err assertions run.
+  r16_m="$R/live/phase2-rollback.pending"
+  case "$scen" in
+    leg-serve-bad|leg-gw-bad|leg-jev-bad)
+      r16_eq PREEXISTING "$(cat "$r16_m" 2>/dev/null)" \
+        "R16-1 $scen pre-existing marker content untouched (no rewrite/truncate/remove)"
+      ;;
+    *)
+      if [ ! -e "$r16_m" ]; then
+        r16_ok "R16-1 $scen rollback marker absent after the child"
+      else
+        r16_bad "R16-1 $scen marker unexpectedly exists with content [$(cat "$r16_m" 2>/dev/null)]"
+      fi
+      ;;
+  esac
+done
+r16_err_has leg-serve-bad "deploy: precheck failed: cannot read SPAWN_SERVE_ADDRESS from $R/unread-serve.env (reader exit 1)" \
+  "R16-1 leg-serve-bad exact serve diagnostic"
+r16_trace_absent leg-serve-bad "systemctl --user stop" "R16-1 leg-serve-bad zero Phase 2 stops before the bad read"
+r16_trace_absent leg-serve-bad "systemctl --user restart spawn-loop" "R16-1 leg-serve-bad spawn-loop/integrate/serve never restarted"
+r16_err_has leg-gw-bad "deploy: precheck failed: cannot read SPAWN_NODE_GATEWAY_LISTEN from $R/unread-gw.env (reader exit 1)" \
+  "R16-1 leg-gw-bad exact gateway diagnostic"
+r16_trace_has leg-gw-bad "systemctl --user show --property=LoadState --value spawn-node-gateway.service" \
+  "R16-1 leg-gw-bad gateway unit state sampled before its address read"
+r16_trace_absent leg-gw-bad "systemctl --user stop" "R16-1 leg-gw-bad zero Phase 2 stops"
+r16_trace_absent leg-gw-bad "systemctl --user restart spawn-loop" "R16-1 leg-gw-bad legacy trio never restarted"
+r16_err_has leg-jev-bad "deploy: precheck failed: cannot read JEV_RELAY_ADDRESS from $R/unread-jev.env (reader exit 1)" \
+  "R16-1 leg-jev-bad exact jev diagnostic"
+r16_trace_has leg-jev-bad "systemctl --user show --property=LoadState --value spawn-jev-relay.service" \
+  "R16-1 leg-jev-bad jev unit state sampled before its address read"
+r16_trace_has leg-jev-bad "systemctl --user show --property=LoadState --value spawn-node-gateway.service" \
+  "R16-1 leg-jev-bad not-found gateway state is still sampled"
+r16_err_absent leg-jev-bad "unread-gw.env" "R16-1 leg-jev-bad the not-found gateway's bad EnvironmentFile is never read"
+r16_trace_absent leg-jev-bad "systemctl --user stop" "R16-1 leg-jev-bad zero Phase 2 stops"
+r16_trace_absent leg-jev-bad "systemctl --user restart spawn-loop" "R16-1 leg-jev-bad legacy trio never restarted"
+r16_trace_has leg-absent-ok "systemctl --user restart spawn-loop spawn-integrate spawn-serve" \
+  "R16-1 leg-absent-ok legacy trio restarted after clean pre-resolve"
+r16_trace_has leg-absent-ok "systemctl --user restart spawn-node-gateway.service" \
+  "R16-1 leg-absent-ok rollback restarts the uninstalled gateway (mock rc5 skip)"
+r16_trace_has leg-absent-ok "systemctl --user restart spawn-jev-relay.service" \
+  "R16-1 leg-absent-ok rollback restarts the uninstalled jev (mock rc5 skip)"
+r16_trace_has leg-absent-ok "restart-if-installed spawn-node-gateway.path" \
+  "R16-1 leg-absent-ok gateway path watcher step reached"
+r16_trace_has leg-absent-ok "restart-if-installed spawn-jev-relay.path" \
+  "R16-1 leg-absent-ok jev path watcher step reached"
+r16_trace_absent leg-absent-ok "systemctl --user stop" "R16-1 leg-absent-ok no Phase 2 stop (nothing running/installed)"
+r16_err_has go-edge-bad "deploy: precheck failed: cannot read SPAWN_SERVE_ADDRESS from $R/unread-edge.env (reader exit 1)" \
+  "R16-1 go-edge-bad exact edge diagnostic at the relocated pre-resolve"
+r16_trace_has go-edge-bad "sync-node-edge" "R16-1 go-edge-bad sync_node_edge_env ran first"
+r16_trace_absent go-edge-bad "systemctl --user restart spawn-core.service" "R16-1 go-edge-bad spawn-core never started"
+r16_trace_absent go-edge-bad "systemctl --user stop" "R16-1 go-edge-bad no legacy/Phase2 front stopped"
+r16_err_has go-gw-bad "deploy: precheck failed: cannot read SPAWN_NODE_GATEWAY_LISTEN from $R/unread-gw2.env (reader exit 1)" \
+  "R16-1 go-gw-bad exact gw diagnostic at the relocated second pre-resolve"
+r16_trace_absent go-gw-bad "systemctl --user restart spawn-core.service" "R16-1 go-gw-bad spawn-core never started"
+r16_trace_absent go-gw-bad "systemctl --user stop" "R16-1 go-gw-bad no front stopped"
+r16_trace_has gook "wait-http spawn-node-edge.service 127.0.0.1:8811 / 1" \
+  "R16-1 gook edge wait uses the PRE-RESOLVED distinct address 8811"
+r16_trace_has gook "wait-http spawn-node-gw.service 127.0.0.1:8812 / 1" \
+  "R16-1 gook gw wait uses the PRE-RESOLVED distinct address 8812"
+r16_trace_has gook "systemctl --user restart spawn-core.service" "R16-1 gook cutover starts spawn-core after clean reads"
+r16_trace_has gook "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
+  "R16-1 gook cutover restarts the three Go fronts"
+for f in "$R"/unread-*.env; do chmod 600 "$f" 2>/dev/null || true; done
+
+# === R16-2: literal non-UTF-8 byte fidelity through the real --db-exec ====
+cat > "$W/r16-byterec.py" <<'R16REC'
+import os
+import sys
+
+out = sys.argv[1]
+pw = os.environb.get(b"PGPASSWORD", b"")
+with open(out, "wb") as f:
+    f.write(b"PWD\0" + pw + b"\0")
+R16REC
+cat > "$W/r16-bytecheck.py" <<'R16CHK'
+import sys
+
+envf, want_hex = sys.argv[1], sys.argv[2]
+raw = open(envf, "rb").read()
+parts = raw.split(b"\0")
+assert parts[0] == b"PWD", parts[:1]
+got = parts[1]
+want = bytes.fromhex(want_hex)
+assert got == want, "pw=%s want=%s" % (got.hex(), want_hex)
+assert b"\xc3\x83\xc2\xa9" not in got, "double-encoded c383c2a9 in password"
+assert b"\xef\xbf\xbd" not in raw, "U+FFFD replacement bytes in env"
+print("R16-BYTE ok pw=%s" % got.hex())
+R16CHK
+r16_byte_case() { # <label> <url> <want-hex>
+  local label=$1 url=$2 wanthex=$3 loc tag bin rc
+  for loc in ambient c; do
+    tag="$label/$loc"
+    bin="$W/r16-2-$label-$loc.bin"
+    rm -f "$bin"
+    export SPAWN_DATABASE_URL="$url"
+    if [ "$loc" = c ]; then
+      export LC_ALL=C PYTHONCOERCECLOCALE=0
+    else
+      unset LC_ALL PYTHONCOERCECLOCALE
+    fi
+    rc=0
+    deploy_with_db /usr/bin/python3 "$W/r16-byterec.py" "$bin" \
+      > "$W/r16-2-$label-$loc.out" 2> "$W/r16-2-$label-$loc.err" || rc=$?
+    unset LC_ALL PYTHONCOERCECLOCALE SPAWN_DATABASE_URL
+    r16_eq 0 "$rc" "R16-2 $tag deploy_with_db rc0"
+    if [ ! -s "$bin" ]; then
+      r16_bad "R16-2 $tag recorder output missing; stderr=$(cat "$W/r16-2-$label-$loc.err" 2>/dev/null)"
+    else
+      r16_py_assert "$tag child os.environb PGPASSWORD exact $wanthex (literal c3a9 + %ff%80 + literal +)" \
+        "$W/r16-bytecheck.py" "$bin" "$wanthex"
+    fi
+  done
+}
+r16_e=$'\xc3\xa9'
+r16_want=636166c3a9ff802b31
+r16_byte_case U1-userinfo \
+  "postgres://r16u:caf${r16_e}%ff%80+1@127.0.0.1:56460/r16db" "$r16_want"
+r16_byte_case U2-query \
+  "postgres://r16u@127.0.0.1:56460/r16db?password=caf${r16_e}%ff%80+1" "$r16_want"
+
+# Explicit Latin-1/ISO-8859 filesystem-encoding tooth on the EXTRACTED REAL
+# engine functions, run under a genuine ISO-8859 locale so os.fsencode uses
+# the 1:1 byte codec and reverses the locale decode of literal c3 a9.
+awk '/<<.PY.$/{on=1;next} on && $0=="PY"{exit} on{print}' "$repo/deploy/deploy.sh" > "$W/r16-engine.py"
+if grep -qF 'urllib.parse.unquote_to_bytes(os.fsencode(raw))' "$W/r16-engine.py" \
+   && grep -qF 'urllib.parse.unquote_to_bytes(os.fsencode(k_raw))' "$W/r16-engine.py"; then
+  r16_ok "R16-2 extracted real Python engine contains both R16 os.fsencode fixes"
+else
+  r16_bad "R16-2 extracted engine missing the os.fsencode fixes"
+fi
+cat > "$W/r16-latin1-check.py" <<'R16L1'
+#!/usr/bin/env python3
+# R16 P1-2 extracted-function tooth (ASCII-only source; bytes via hex).
+# Loads the REAL checked_env_python engine body extracted from deploy.sh and
+# exercises _pg_unquote_bytes / parse_db_uri with the exact POSIX byte
+# scenario: literal UTF-8 "cafe" with e-acute = c3 a9, then %ff%80 + literal
+# '+' (2b) and '1'. Run under LC_ALL=en_US.iso885915 so the filesystem
+# encoding is iso8859-15 (1:1 byte map); the fixed engine recovers the exact
+# bytes via os.fsencode BEFORE percent-decoding.
+import sys
+
+engine_path = sys.argv[1]
+src = open(engine_path, "rb").read().decode("utf-8")
+ns = {"__name__": "r16_engine_under_test"}
+_old_argv = sys.argv
+sys.argv = [engine_path]
+try:
+    exec(compile(src, engine_path, "exec"), ns)
+except SystemExit:
+    pass
+finally:
+    sys.argv = _old_argv
+
+pg = ns["_pg_unquote_bytes"]
+pdu = ns["parse_db_uri"]
+
+WANT = bytes.fromhex("636166c3a9ff802b31")
+BUGGY = bytes.fromhex("636166c383c2a9ff802b31")
+assert WANT == b"caf\xc3\xa9\xff\x80+1"
+
+uri_userinfo = b"postgres://r16u:caf\xc3\xa9%ff%80+1@127.0.0.1:56460/r16db"
+uri_query = b"postgres://r16u@127.0.0.1:56460/r16db?password=caf\xc3\xa9%ff%80+1"
+
+for label, uri_bytes in (("userinfo", uri_userinfo), ("query", uri_query)):
+    raw_str = uri_bytes.decode("iso8859-15")
+    parsed = pdu(raw_str)
+    assert parsed is not None, label + " parse returned None"
+    clean, pw = parsed
+    assert pw == WANT, "%s pw=%s want=%s (buggy=%s)" % (
+        label, pw.hex(), WANT.hex(), BUGGY.hex())
+    assert pw != BUGGY, label + " produced the double-encoded bytes"
+    assert b"\xc3\x83\xc2\xa9" not in pw, label + " contains c383c2a9"
+    print("R16-LATIN1 ok %s pw=%s clean=%s" % (label, pw.hex(), clean))
+
+comp = b"caf\xc3\xa9%ff%80+1".decode("iso8859-15")
+direct = pg(comp)
+assert direct == WANT, "direct pg=%s" % (direct is not None and direct.hex())
+assert pg("%ff%80") == b"\xff\x80"
+assert pg("a+b") == b"a+b"
+assert pg("a\x00b") is None
+print("R16-LATIN1 ok direct _pg_unquote_bytes + escape/+ /NUL contracts")
+print("R16-LATIN1 ALL PASS fsenc=%s" % sys.getfilesystemencoding())
+R16L1
+r16_loc=""
+for l in en_US.iso885915 en_US.iso88591 de_DE.iso88591 fr_FR.iso88591; do
+  if locale -a 2>/dev/null | grep -Fqi "$l"; then r16_loc=$l; break; fi
+done
+if [ -n "$r16_loc" ]; then
+  l1rc=0
+  LC_ALL="$r16_loc" LANG="$r16_loc" python3 -I "$W/r16-latin1-check.py" "$W/r16-engine.py" \
+    > "$W/r16-latin1.out" 2> "$W/r16-latin1.err" || l1rc=$?
+  r16_eq 0 "$l1rc" "R16-2 Latin-1/ISO-8859 tooth under $r16_loc exits 0"
+  if grep -q 'R16-LATIN1 ALL PASS' "$W/r16-latin1.out"; then
+    r16_ok "R16-2 Latin-1 extracted engine ALL PASS ($(grep -o 'fsenc=[^ ]*' "$W/r16-latin1.out" | head -1))"
+  else
+    r16_bad "R16-2 Latin-1 tooth did not pass: out=$(cat "$W/r16-latin1.out" 2>/dev/null) err=$(cat "$W/r16-latin1.err" 2>/dev/null)"
+  fi
+else
+  r16_bad "R16-2 no ISO-8859-1/15 locale available for the filesystem-encoding tooth"
+fi
+
+if [ "$r16_fail" -ne 0 ]; then
+  echo "r16-selftest: FAILURES above ($r16_fail), assertions run=$r16_n"
+  exit 1
+fi
+echo "r16-selftest: all $r16_n R16 teeth passed (R16-1 pre-stop address resolution ordering x7 children + trace/marker teeth; R16-2 literal UTF-8 byte matrix x2 forms x2 locales + ISO-8859 extracted engine)"
+R16SELF
+chmod +x "$r5_tmpd/r16-selftest.sh"
+check "R16 behavioral: R16-1..R16-3 Mac24 Codex High CR R15 closure teeth (pre-stop address resolution in restart_legacy + restart_go_uds with state-aware mock systemctl and marker/trace assertions; literal c3a9 byte matrix x userinfo/query x ambient/C locales; genuine ISO-8859-15 extracted-engine tooth)" \
+  bash "$r5_tmpd/r16-selftest.sh" "$r5_tmpd/r16-work" "$repo" "$r5_tmpd/r12-check-env-python.fn" "$r5_tmpd/r14-dbexec.fn"
+
+# --- R16 outer static pins: P2-1 README reconciliation + Round 16 docs ------
+check "R16-P2-1 README pin: the old 'mirror the Rust CLI strictness' and 'neither layer can be redirected' overclaims are gone" \
+  bash -c 't=$(tr "\n" " " < "$1"); ! printf "%s" "$t" | grep -qF "mirror the Rust CLI strictness" && ! printf "%s" "$t" | grep -qF "neither layer can be redirected at a FIFO, symlink or oversized file"' _ "$r10_readme"
+check "R16-P2-1 README pin: reconciled paragraph distinguishes shared grammar/owner modes from deploy-only single-FD/cap/.strip guards and the Rust two-step no-cap path" \
+  bash -c '
+    t=$(tr "\n" " " < "$1")
+    for p in "SAME credential grammar" "os.O_RDONLY | os.O_NONBLOCK" "os.O_NOFOLLOW" "os.fstat(fd).st_mode" "1 MiB" "64 KiB" ".strip()" "symlink_metadata" "fs::read" "size cap of its own"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R16-P2-1 missing README token: $p" >&2; exit 1; }
+    done
+    n=$(grep -cF "crates/spawn-cli/src/config.rs:26-85" "$1"); [ "$n" -ge 4 ]
+  ' _ "$r10_readme"
+check "R16-P1-1 README pin: Round 16 note documents the shared predicate, positional addresses, relocated go reads and the not-found skip" \
+  bash -c '
+    t=$(tr "\n" " " < "$1")
+    for p in "Round 16 (Mac24 Codex High CR R15 closure)" "phase2_rollback_needed()" "not-found inactive" "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\"" "R16-1..R16-3" "BEFORE"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R16-P1-1 missing README token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R16-P1-2 README pin: Round 16 note documents os.fsencode recovery, the exact byte target and the locale matrix" \
+  bash -c '
+    t=$(tr "\n" " " < "$1")
+    for p in "unquote_to_bytes(os.fsencode(raw))" "unquote_to_bytes(os.fsencode(k_raw))" "636166c3a9ff802b31" "LC_ALL=C PYTHONCOERCECLOCALE=0" "en_US.iso885915"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R16-P1-2 missing README token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R16 test pin: the R16 embedded suite is generated and invoked from test-deploy.sh" \
+  bash -c 'grep -qF "cat > \"\$r5_tmpd/r16-selftest.sh\" <<'"'"'R16SELF'"'"'" "$1" && grep -qF "bash \"\$r5_tmpd/r16-selftest.sh\"" "$1"' _ "${BASH_SOURCE[0]}"
 
 echo "== R10 static pins done =="
 

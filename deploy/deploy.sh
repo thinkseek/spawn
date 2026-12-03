@@ -873,18 +873,28 @@ def mode_exec(path, rest):
 
 
 def _pg_unquote_bytes(raw):
-    """Percent-decode one URI component to its EXACT raw bytes (R15 P1-3).
+    """Percent-decode one URI component to its EXACT raw bytes (R15 P1-3, R16 P1-2).
 
-    ``urllib.parse.unquote_to_bytes`` maps every ``%xx`` escape straight to
-    the byte ``0xx`` without a UTF-8 decode/re-encode round trip, so a
-    non-UTF-8 password such as ``%ff%80`` survives as ``b"\\xff\\x80"``
-    instead of becoming the U+FFFD replacement character (which a later
-    ``.encode()`` would turn into the three bytes ``ef bf bd``). Valid
-    UTF-8 escapes (e.g. ``%c3%a9``) decode to the same UTF-8 bytes. ``+``
-    is deliberately NOT form-decoded: libpq keeps it a literal ``+`` in
-    userinfo/query. A decoded NUL byte rejects the component (None).
+    The URI arrives here as a ``str`` decoded from the POSIX environment by
+    Python's locale codec. Under a non-UTF-8 locale (e.g. ``LC_ALL=C`` or
+    ISO-8859-1) a literal UTF-8 byte sequence such as ``c3 a9`` (lowercase
+    e-acute, U+00E9) is decoded one byte-at-a-time into two Latin-1 code
+    points (``U+00C3 U+00A9``); feeding that ``str`` straight to
+    ``unquote_to_bytes`` would UTF-8 re-encode it into the double-encoded
+    ``c3 83 c2 a9``.
+    ``os.fsencode(raw)`` reverses the locale decoding with
+    ``surrogateescape`` and recovers the exact POSIX env bytes BEFORE
+    percent-decoding. ``urllib.parse.unquote_to_bytes`` then maps every
+    ``%xx`` escape straight to the byte ``0xx`` without a UTF-8
+    decode/re-encode round trip, so a non-UTF-8 password such as ``%ff%80``
+    survives as ``b"\\xff\\x80"`` instead of becoming the U+FFFD
+    replacement character (which a later ``.encode()`` would turn into the
+    three bytes ``ef bf bd``). Valid UTF-8 escapes (e.g. ``%c3%a9``) decode
+    to the same UTF-8 bytes. ``+`` is deliberately NOT form-decoded: libpq
+    keeps it a literal ``+`` in userinfo/query. A decoded NUL byte rejects
+    the component (None).
     """
-    dec = urllib.parse.unquote_to_bytes(raw)
+    dec = urllib.parse.unquote_to_bytes(os.fsencode(raw))
     if b"\x00" in dec:
         return None
     return dec
@@ -954,7 +964,10 @@ def parse_db_uri(url):
         for segment in query.split("&"):
             if "=" in segment:
                 k_raw, v_raw = segment.split("=", 1)
-                k_bytes = urllib.parse.unquote_to_bytes(k_raw)
+                # R16 P1-2: recover the exact POSIX key bytes via fsencode
+                # before percent-decoding, mirroring _pg_unquote_bytes so a
+                # non-UTF-8 locale cannot double-encode a literal key byte.
+                k_bytes = urllib.parse.unquote_to_bytes(os.fsencode(k_raw))
                 if b"\x00" in k_bytes:
                     return None
                 if k_bytes == b"password":
@@ -2419,17 +2432,33 @@ write_phase2_rollback_marker() {
   say "phase2 rollback pending until the legacy fronts serve again ($marker)"
 }
 
+# R16 P1-1: the single Phase-2-active predicate shared by restart_legacy's
+# pre-stop address resolution and stop_phase2_units_if_active, so the
+# decision to pre-resolve rollback addresses and the decision to stop Phase 2
+# can never diverge. True when the rollback marker is present OR any of the
+# seven Phase 2 units is running (unit_running fails open when systemd cannot
+# be asked, matching the stop path).
+phase2_rollback_needed() {
+  local u
+  if [ -f "$(phase2_rollback_marker)" ]; then
+    return 0
+  fi
+  for u in spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service \
+    spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do
+    if unit_running "$u"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 phase2_stopped=0
 stop_phase2_units_if_active() {
   local u
   phase2_stopped=0
-  [ ! -f "$(phase2_rollback_marker)" ] || phase2_stopped=1
-  for u in spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service \
-    spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do
-    if unit_running "$u"; then
-      phase2_stopped=1
-    fi
-  done
+  if phase2_rollback_needed; then
+    phase2_stopped=1
+  fi
   # A host that never ran Phase 2 (nothing running, no marker) leaves its
   # legacy units as they are, an intentionally stopped one too.
   # Each step returns its failure itself: no unit is stopped unless the
@@ -2458,21 +2487,31 @@ stop_phase2_units_if_active() {
 # each optional credential watcher is restarted where it is in use
 # (restart_if_installed).
 restart_legacy_rollback_units() {
-  # R15 P1-1: the address out-vars start empty and EVERY read_unit_env_setting
-  # call appends `|| return`, so a fail-closed rc1 from a unit EnvironmentFile
-  # (unreadable/FIFO/corrupt) propagates out of this restart step under
-  # `set +e -u` as well as errexit; the caller's on_exit trap still runs
-  # release_hold + record_finished.
-  local serve_addr="" gw_addr="" jev_addr="" rc
-  read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
+  # R15 P1-1: every read_unit_env_setting call appends `|| return`, so a
+  # fail-closed rc1 from a unit EnvironmentFile (unreadable/FIFO/corrupt)
+  # propagates out of this restart step under `set +e -u` as well as
+  # errexit; the caller's on_exit trap still runs release_hold +
+  # record_finished.
+  # R16 P1-1: restart_legacy resolves all three readiness addresses BEFORE
+  # stopping the serving fronts and passes them positionally; the values are
+  # used directly with no TOCTOU re-read. Direct 0-arg callers (the R15-2
+  # teeth and any external call) keep the in-function reads as a fallback,
+  # and the gw/jev fallback reads stay inside the rc=0 branch exactly as
+  # before so an uninstalled (rc=5) unit never triggers a read.
+  local serve_addr=${1-} gw_addr=${2-} jev_addr=${3-} rc
+  if [ -z "$serve_addr" ]; then
+    read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
+  fi
   wait_for_unit_http_ready spawn-serve.service "$serve_addr" / "$core_sock_timeout_secs" || return
   rc=0
   systemctl --user restart spawn-node-gateway.service || rc=$?
   case $rc in
   0)
     say "restarted legacy unit spawn-node-gateway.service"
-    read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
-      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
+    if [ -z "$gw_addr" ]; then
+      read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
+        SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
+    fi
     wait_for_unit_http_ready spawn-node-gateway.service "$gw_addr" / "$core_sock_timeout_secs" || return
     ;;
   5) say "legacy unit spawn-node-gateway.service is not installed (skipped on rollback)" ;;
@@ -2483,7 +2522,9 @@ restart_legacy_rollback_units() {
   case $rc in
   0)
     say "restarted legacy unit spawn-jev-relay.service"
-    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
+    if [ -z "$jev_addr" ]; then
+      read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
+    fi
     wait_for_unit_http_ready spawn-jev-relay.service "$jev_addr" /healthz "$core_sock_timeout_secs" 200 || return
     ;;
   5) say "legacy unit spawn-jev-relay.service is not installed (skipped on rollback)" ;;
@@ -2494,10 +2535,30 @@ restart_legacy_rollback_units() {
 }
 
 restart_legacy() {
+  # R16 P1-1: resolve every rollback readiness address BEFORE stopping any
+  # serving front. If any EnvironmentFile is unreadable/FIFO/corrupt (or
+  # systemd cannot report a unit state), this returns 1 with ZERO Phase 2
+  # units stopped, the rollback marker not written and spawn-loop/
+  # spawn-integrate/spawn-serve untouched. The two not-found states for the
+  # optional gateway/jev units skip their reads: their rollback restart is a
+  # no-op (rc=5) and there is no address to resolve.
+  local serve_addr="" gw_addr="" jev_addr="" gw_state="" jev_state=""
+  if phase2_rollback_needed; then
+    read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
+    gw_state=$(unit_state spawn-node-gateway.service) || return
+    if [ "$gw_state" != "not-found inactive" ] && [ "$gw_state" != "not-found failed" ]; then
+      read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
+        SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
+    fi
+    jev_state=$(unit_state spawn-jev-relay.service) || return
+    if [ "$jev_state" != "not-found inactive" ] && [ "$jev_state" != "not-found failed" ]; then
+      read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
+    fi
+  fi
   stop_phase2_units_if_active || return
   systemctl --user restart spawn-loop spawn-integrate spawn-serve || return
   if [ "$phase2_stopped" = 1 ]; then
-    restart_legacy_rollback_units || return
+    restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr" || return
     rm -f "$(phase2_rollback_marker)" || return
   fi
 }
@@ -2517,6 +2578,14 @@ restart_go_uds() {
   core_sock=${SPAWN_CORE_SOCK:-$runtime_dir/spawn/core.sock}
   # The unit's own --out-sock (%t/spawn/out.sock).
   out_sock=$runtime_dir/spawn/out.sock
+  # R16 P1-1: resolve both Go-front readiness addresses BEFORE starting
+  # spawn-core, writing the rollback marker or stopping any legacy front.
+  # An unreadable/FIFO/corrupt EnvironmentFile therefore aborts the cutover
+  # with zero serving fronts touched; the R15 reads sat after the Go-front
+  # restart and the legacy stops, so a bad file only surfaced mid-cutover.
+  read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return
+  read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" \
+    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
   say "phase2 cutover: starting spawn-core.service and waiting for it to answer on $core_sock (timeout ${core_sock_timeout_secs}s)"
   systemctl --user restart spawn-core.service || return
   if ! wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs"; then
@@ -2541,10 +2610,9 @@ restart_go_uds() {
   # rollback stopped it).
   restart_if_installed spawn-node-edge.path || return
   systemctl --user restart spawn-loop spawn-integrate || return
-  # Each Phase 2 front serving, not merely started.
-  read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return
-  read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" \
-    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
+  # Each Phase 2 front serving, not merely started. The edge/gw addresses
+  # were resolved before any side effect (R16 P1-1), so the waits below use
+  # the same pre-cutover values the unit EnvironmentFiles declared.
   wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-edge.service "$edge_addr" / "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-gw.service "$gw_addr" / "$core_sock_timeout_secs" || return

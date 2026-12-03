@@ -567,18 +567,32 @@ The stop action differs by mode:
   `_lce_read_ok` latch plus the producer `wait`/rc gate and the
   corrected redirection-only FD close that keeps the shell stderr alive
   for every later `die`.
-  The engine's file guards mirror the Rust CLI strictness in
-  `crates/spawn-cli/src/config.rs`: the env-file reader opens one FD
-  with `os.O_RDONLY | os.O_NONBLOCK` and requires
-  `stat.S_ISREG(os.fstat(fd).st_mode)` (so a `mkfifo`, directory or
-  device fails closed), caps reads at 1 MiB, and rejects NUL bytes,
-  invalid UTF-8 and the Unicode/split boundary characters; the
-  credential reader goes further with `os.O_NOFOLLOW` (a symlink fails
-  with ELOOP), the `(cst.st_mode & 0o077) == 0` owner-only mode check
-  and the 64 KiB cap — the Python analogue of the Rust
-  `symlink_metadata` + `fs::read` path — so neither layer can be
-  redirected at a FIFO, symlink or oversized file before a line is
-  parsed.
+  The engine and the Rust CLI share the SAME credential grammar and
+  owner-only mode contract in `crates/spawn-cli/src/config.rs:26-85`
+  (non-empty valid UTF-8, nested LF plus the optional one-trailing-CR
+  strip with a bare CR rejected, embedded `\n`/`\r`/`\0` control bytes
+  rejected, the `CREDENTIALS_DIRECTORY` lookup and the
+  `(cst.st_mode & 0o077) == 0` owner-only mode check), but the deploy
+  Python engine adds boundary guards the Rust loader does not impose:
+  the env-file reader opens one FD with
+  `os.O_RDONLY | os.O_NONBLOCK` and requires
+  `stat.S_ISREG(os.fstat(fd).st_mode)` (so a `mkfifo`, directory,
+  socket or device fails closed before a line is parsed), caps an env
+  file at 1 MiB and a credential at 64 KiB, opens credentials with
+  `os.O_NOFOLLOW` (a symlink fails with ELOOP), and applies the
+  `.strip()` non-blank gate to the resolved DB source. The Rust
+  `crates/spawn-cli/src/config.rs:26-85` loader instead takes the
+  two-step `symlink_metadata` then `fs::read` path (a metadata check
+  followed by a plain read) and imposes no `1 MiB`/`64 KiB` size cap of
+  its own; its mode rule is the same owner-only check. The two layers
+  therefore accept the same credential grammar, while the deploy layer
+  is strictly stricter at the file boundary: a FIFO, symlink or
+  oversized file is rejected by the deploy engine's single-FD
+  `os.fstat`/`S_ISREG`, `O_NOFOLLOW` and cap checks before any line is
+  parsed, even though the Rust two-step path would open and read such a
+  file after its metadata step. This is a deliberate deploy-side
+  hardening, not a claim that the two implementations share one
+  opening/capping mechanism.
 
   **Round 15 (Mac24 Codex High CR R14 closure):** all three P1s and both
   P2s from the R14 High CR on `a3b3aab` are closed and exercised by a
@@ -670,6 +684,69 @@ The stop action differs by mode:
   strictly stricter at the boundary while preserving the same accepted
   secret grammar, and the R15 `db_source.strip()` whitespace gate is the
   one intentional behavioral tightening on top.
+  **Round 16 (Mac24 Codex High CR R15 closure):** the two P1 ordering
+  defects and the one P2 documentation contradiction from the R15 High CR
+  on `56c70dfd` are closed by one surgical commit touching only
+  `deploy/deploy.sh`, this README and `deploy/test-deploy.sh`, with a
+  dedicated R16 behavioral block (R16-1..R16-3) in the offline suite.
+  P1-1 resolves every readiness address BEFORE stopping the serving
+  fronts in BOTH switch paths. `restart_legacy` shares one
+  `phase2_rollback_needed()` predicate (the rollback marker is present
+  OR any of the seven Phase 2 units
+  `spawn-node-edge.path/.socket/.service`, `spawn-node-gw.service`,
+  `spawn-node-out.service`, `spawn-core.socket/.service` is running)
+  with `stop_phase2_units_if_active`, so the pre-resolve and stop
+  decisions cannot diverge; when a rollback is needed it pre-resolves
+  `spawn-serve.service` (`SPAWN_SERVE_ADDRESS`, default
+  `127.0.0.1:8787`, from `$live/spawn.env`), then samples
+  `unit_state` for `spawn-node-gateway.service` and
+  `spawn-jev-relay.service` and skips the address read only for the
+  exact `not-found inactive` / `not-found failed` states (an
+  uninstalled optional front whose rollback restart is rc 5); every
+  read appends `|| return`, so an unreadable/FIFO/corrupt
+  `EnvironmentFile=-...` aborts BEFORE any Phase 2 `stop`, before the
+  marker is written and before `systemctl --user restart spawn-loop
+  spawn-integrate spawn-serve`. The three addresses are passed positionally to `restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr"`; non-empty values are used directly with no
+  TOCTOU re-read, while empty positional arguments keep the old
+  in-function reads (gw/jev still inside the rc-0 branch) so direct
+  0-arg callers and the R15-2 teeth stay valid. In `restart_go_uds`
+  the `spawn-node-edge.service` read (`"$(node_edge_env_path)"`,
+  `SPAWN_SERVE_ADDRESS`, `127.0.0.1:8787`) and the
+  `spawn-node-gw.service` read (`$HOME/.config/spawn/node-gw.env`,
+  `SPAWN_NODE_GATEWAY_LISTEN`, `127.0.0.1:18096`) now run immediately
+  after `sync_node_edge_env` and BEFORE `restart spawn-core.service`,
+  `write_phase2_rollback_marker` and the `stop_together` legacy-front
+  stops; the duplicate late reads after the Go-front restart are
+  deleted, and the readiness waits use the pre-cutover addresses. The
+  R16-1 children use a state-aware mock `systemctl` and assert zero
+  stop/restart side effects and no marker on every bad-file arm, plus
+  the uninstalled-gateway arm that stays unblocked and the all-good
+  happy paths. P1-2 preserves literal URI password bytes under
+  non-UTF-8 locales: `_pg_unquote_bytes` now evaluates
+  `urllib.parse.unquote_to_bytes(os.fsencode(raw))` and the query-key
+  decode uses `urllib.parse.unquote_to_bytes(os.fsencode(k_raw))`, so
+  the locale codec's one-byte-at-a-time decode of literal UTF-8
+  `café` (`63 61 66 c3 a9`) under `LC_ALL=C` / ISO-8859-1 is reversed
+  by `os.fsencode` before percent-decoding and reaches
+  `os.environb[b"PGPASSWORD"]` as the exact
+  `636166c3a9ff802b31` (literal `c3 a9`, then `%ff%80` → `ff 80`,
+  literal `+` → `2b`, trailing `1`) — never the double-encoded
+  `636166c383c2a9...`; the R16-2 matrix records the child env under
+  ambient UTF-8 and under `LC_ALL=C PYTHONCOERCECLOCALE=0`, and runs
+  an explicit `LC_ALL=en_US.iso885915` extracted-engine tooth on the
+  real `_pg_unquote_bytes`/`parse_db_uri`. P2-1 is the reconciled
+  guard-parity paragraph immediately above: the shared credential
+  grammar and owner-only mode rules with
+  `crates/spawn-cli/src/config.rs:26-85` are stated consistently, and
+  the R15 paragraph's two contradictory overclaims (a strictness-parity
+  assertion about the Rust loader, and a blanket redirect claim for
+  FIFO/symlink/oversized files) are removed rather than repeated. The
+  deploy-only single-FD
+  `O_RDONLY | O_NONBLOCK` + `O_NOFOLLOW` + `os.fstat(fd).st_mode`/
+  `S_ISREG` guards, the `1 MiB` env / `64 KiB` credential caps and the
+  `.strip()` non-blank gate are contrasted with the Rust two-step
+  `symlink_metadata` + `fs::read` loader that imposes no
+  `1 MiB`/`64 KiB` size cap of its own.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus
