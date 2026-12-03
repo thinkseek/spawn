@@ -8,8 +8,11 @@
 //! - `names` emits the first five test names space-joined with **no trailing
 //!   newline** (the shell `printf` framing);
 //! - `shared` writes verbatim first-run `FAILED` lines to the destination and
-//!   exits `0` iff that file is non-empty (shell `[ -s "$3" ]`);
-//! - usage errors exit `2`, unreadable inputs exit `1`.
+//!   exits `0` iff that file is non-empty (shell `[ -s "$3" ]`); an empty
+//!   but valid intersection exits `1` and still creates the empty dest.
+//! - usage errors exit `2`; infrastructure I/O errors (unreadable inputs,
+//!   unwritable destination) exit `3` and logs are decoded lossily so
+//!   non-UTF-8 bytes never cause an I/O failure.
 
 use std::fs;
 use std::path::PathBuf;
@@ -36,6 +39,18 @@ impl TempDir {
     fn write(&self, name: &str, content: &str) -> PathBuf {
         let p = self.path.join(name);
         fs::write(&p, content.as_bytes()).expect("write fixture");
+        p
+    }
+
+    fn write_bytes(&self, name: &str, content: &[u8]) -> PathBuf {
+        let p = self.path.join(name);
+        fs::write(&p, content).expect("write byte fixture");
+        p
+    }
+
+    fn mkdir(&self, name: &str) -> PathBuf {
+        let p = self.path.join(name);
+        fs::create_dir_all(&p).expect("create fixture dir");
         p
     }
 
@@ -123,7 +138,7 @@ fn new_classifier_empty_stream_when_all_failures_are_main_own() {
 }
 
 #[test]
-fn new_classifier_missing_files_exit_1() {
+fn new_classifier_missing_files_exit_3() {
     let tmp = TempDir::new("new-io");
     let missing_red = tmp.path("no-red.txt");
     let cand = tmp.write("cand.log", "FAILED a: b\n");
@@ -134,7 +149,7 @@ fn new_classifier_missing_files_exit_1() {
         missing_red,
         cand.clone(),
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
 
     let red = tmp.write("red.txt", "FAILED a: b\n");
@@ -145,7 +160,8 @@ fn new_classifier_missing_files_exit_1() {
         red,
         missing_out,
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
 }
 
 #[test]
@@ -233,13 +249,14 @@ fn names_argument_contract() {
     ]);
     assert_eq!(out.status.code(), Some(2));
 
-    // Unreadable file -> 1.
+    // Unreadable file -> infrastructure exit 3 (fail closed).
     let out = run_paths(&[
         PathBuf::from("classify-failures"),
         PathBuf::from("names"),
         tmp.path("missing.log"),
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
 }
 
 #[test]
@@ -316,7 +333,8 @@ fn shared_argument_and_io_contracts() {
     ]);
     assert_eq!(out.status.code(), Some(2));
 
-    // Unreadable second input -> 1.
+    // Unreadable second input -> infrastructure exit 3 (never a silent empty
+    // intersection that the shell could mistake for a disjoint flake).
     let out = run_paths(&[
         PathBuf::from("classify-failures"),
         PathBuf::from("shared"),
@@ -324,9 +342,10 @@ fn shared_argument_and_io_contracts() {
         tmp.path("missing-second.log"),
         tmp.path("d2"),
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
 
-    // Dest directory missing -> create failure is usage-class exit 2.
+    // Destination parent missing -> create failure is infrastructure exit 3.
     let out = run_paths(&[
         PathBuf::from("classify-failures"),
         PathBuf::from("shared"),
@@ -334,7 +353,98 @@ fn shared_argument_and_io_contracts() {
         tmp.write("s2.log", "FAILED a: y\n"),
         tmp.path("no-such-dir").join("dest"),
     ]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot create"));
+
+    // Destination is an existing directory -> File::create fails EISDIR -> 3.
+    let dir_dest = tmp.mkdir("dest-is-dir");
+    let out = run_paths(&[
+        PathBuf::from("classify-failures"),
+        PathBuf::from("shared"),
+        tmp.write("f3.log", "FAILED a: x\n"),
+        tmp.write("s3.log", "FAILED a: y\n"),
+        dir_dest,
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot create"));
+}
+
+#[test]
+fn crashed_classifier_missing_input_exits_3() {
+    let tmp = TempDir::new("crashed-io");
+    let out = run_paths(&[
+        PathBuf::from("classify-failures"),
+        PathBuf::from("crashed"),
+        tmp.path("missing-run.log"),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
+}
+
+#[test]
+fn classifiers_decode_non_utf8_logs_lossily_instead_of_failing() {
+    let tmp = TempDir::new("non-utf8");
+    // Invalid UTF-8 bytes ride along inside message text; the ASCII marker
+    // and test token are intact and must still classify.
+    let cand = tmp.write_bytes("cand.log", b"FAILED a: \xff\xfe bad bytes\n");
+
+    // `names` extracts the token `a` with rc 0 and no trailing newline.
+    let out = run_paths(&[
+        PathBuf::from("classify-failures"),
+        PathBuf::from("names"),
+        cand.clone(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"a");
+
+    // `new` against a red baseline that does not name `a` prints `a`.
+    let red = tmp.write("red.txt", "FAILED other: baseline\n");
+    let out = run_paths(&[
+        PathBuf::from("classify-failures"),
+        PathBuf::from("new"),
+        red,
+        cand.clone(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"a\n");
+
+    // `shared` intersects on `a` and writes the lossy first-run line verbatim
+    // in framing (invalid bytes replaced by U+FFFD, not dropped or errored).
+    let second = tmp.write_bytes("second.log", b"FAILED a: base \xc3\x28\n");
+    let dest = tmp.path("shared-dest");
+    let out = run_paths(&[
+        PathBuf::from("classify-failures"),
+        PathBuf::from("shared"),
+        cand,
+        second,
+        dest.clone(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = fs::read(&dest).expect("dest written");
+    let text = String::from_utf8_lossy(&written);
+    assert!(
+        text.starts_with("FAILED a: "),
+        "unexpected dest bytes: {written:?}"
+    );
+    assert!(
+        text.contains('\u{FFFD}'),
+        "expected replacement char in {text:?}"
+    );
 }
 
 #[test]

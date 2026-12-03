@@ -23,8 +23,10 @@
 //!
 //! The command prints every `GateOutcome::log_lines` line (the final line is
 //! the v1 JSON fact), optionally writes that exact fact line atomically to
-//! `--verdict-out`, and exits with `GateOutcome::exit_code` (`0`, `4`, `5`
-//! or `6`). Spec parse/IO errors exit `2`.
+//! `--verdict-out`, and exits with `GateOutcome::exit_code` (`0`, `4` or
+//! `6`; bare scenario exit 5 is normalized to a schema-valid cannot-judge
+//! exit 6 inside the engine). Spec parse/JSON errors and invalid scenario
+//! basenames exit `2`; a failed verdict-file write exits `3`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -194,6 +196,29 @@ pub fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    // Validate every scenario basename UP FRONT (P1-4): an invalid/empty
+    // name must be a clean usage error (rc 2) before any executor/sandbox
+    // work, rather than surfacing as an invalid host-fault fact or a raw
+    // executor error deep in the state machine.
+    let mut invalid_name = None;
+    if let Some(task) = &spec.request.task_scenario
+        && let Err(err) = crate::runner::validate_scenario_basename(&task.name)
+    {
+        invalid_name = Some(err);
+    }
+    if invalid_name.is_none() {
+        for scenario in &spec.request.regression_scenarios {
+            if let Err(err) = crate::runner::validate_scenario_basename(&scenario.name) {
+                invalid_name = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = invalid_name {
+        eprintln!("run: invalid scenario name: {err}");
+        return ExitCode::from(2);
+    }
+
     let mut executor = spec.executor.build_executor();
     let outcome = run_gate(&spec.request, &mut executor);
 
@@ -207,9 +232,13 @@ pub fn cmd_run(args: &[String]) -> ExitCode {
         if let Some(fact) = &outcome.fact {
             let line = fact.to_json_line();
             if let Err(err) = write_verdict_atomic(out, &line) {
-                // Non-fatal, matching emit-verdict and the shell's verdict
-                // write: stdout already carries the exact line.
+                // P1-2: a failed verdict write is an infrastructure failure.
+                // The fact line is already on stdout, but the destination is
+                // missing/stale, so exiting 0 would let spawn-cli read an
+                // old accepted verdict. Exit 3 (distinct from usage 2 and
+                // the gate's own 4/6 terminals).
                 eprintln!("run: cannot write verdict to {}: {err}", out.display());
+                return ExitCode::from(3);
             }
         } else {
             // EXIT_BASE_DISAGREES (4) deliberately carries no fact, exactly

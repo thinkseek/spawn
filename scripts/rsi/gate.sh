@@ -857,7 +857,11 @@ gate_ensure_bin() {
 # The v1 JSON line (key order, escaping, the verdict file atomic write and the
 # exit code) is produced byte-for-byte by `spawn-gate emit-verdict`; this
 # wrapper keeps the stage bookkeeping and the sandbox-never-started preamble.
-# Callers that need the gate to stop follow with `exit 0`, as before.
+# The helper exits with the emitter's status itself (like host_fault /
+# main_red / cannot_judge): 0 for a written verdict, 3 if the verdict file
+# could not be written (P1-2 — never continue as if the verdict landed, or
+# the integrator would read a stale file). Call sites' trailing `exit 0` is
+# then only the ordinary success path.
 verdict() {
     # A step whose sandbox never started is evidence the gate does not
     # have: no verdict, accepted or rejected, stands on it.
@@ -881,6 +885,7 @@ verdict() {
         --quarantined-file "$work/list-quarantined" \
         --main-red-file "$work/list-red-scenarios" \
         --base-check "${base_check_passed-}"
+    exit $?
 }
 
 # host_fault <scenario> <on> <runs> <reason> [<evidence> [<tree>]]: no verdict on the candidate,
@@ -4013,16 +4018,30 @@ if [ -n "${SPAWN_GATE_BASE_CHECK-}" ]; then
                 bar '| ' "$job/log.2" | tail -n 20
                 if [ -s "$job/never-started" ]; then sandbox_fault "$job/never-started" "$base_check_name"; fi
                 if [ ! -e "$job/slot-waited" ] && [ "$base_check_first" -eq 1 ] &&
-                    [ "$base_check_again" -eq 1 ] &&
-                    shared_failed "$job/out.1" "$job/out.2" "$job/main-red"; then
-                    if [ "${SPAWN_GATE_RED_UNSOLVED-}" = "1" ]; then
-                        # Issue #373 defense: both flags present. The base red
-                        # is the RED_UNSOLVED diff baseline; do not exit 6
-                        # here — fall through to the candidate build and let
-                        # the candidate-phase new_failures rule judge it.
-                        echo "| base check: $base_check_name fails twice alike on the base, but SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK: the base red is the diff baseline, not a stop; the candidate is judged under red-unsolved semantics"
+                    [ "$base_check_again" -eq 1 ]; then
+                    # P1-1: classify-failures shared has three meanings:
+                    # rc0 = shared failures written (main red); rc1 = a valid
+                    # empty intersection (the two runs are disjoint flakes);
+                    # rc>=2 = classifier/IO failure — fail closed with rc3,
+                    # never fall into the "neither red nor green" continue.
+                    base_check_shared_rc=0
+                    shared_failed "$job/out.1" "$job/out.2" "$job/main-red" ||
+                        base_check_shared_rc=$?
+                    if [ "$base_check_shared_rc" -eq 0 ]; then
+                        if [ "${SPAWN_GATE_RED_UNSOLVED-}" = "1" ]; then
+                            # Issue #373 defense: both flags present. The base red
+                            # is the RED_UNSOLVED diff baseline; do not exit 6
+                            # here — fall through to the candidate build and let
+                            # the candidate-phase new_failures rule judge it.
+                            echo "| base check: $base_check_name fails twice alike on the base, but SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK: the base red is the diff baseline, not a stop; the candidate is judged under red-unsolved semantics"
+                        else
+                            main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                        fi
+                    elif [ "$base_check_shared_rc" -eq 1 ]; then
+                        echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base with disjoint failures: neither red nor green"
                     else
-                        main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                        echo "gate: classify-failures shared failed for the base check $base_check_name (rc=$base_check_shared_rc); failing closed" >&2
+                        exit 3
                     fi
                 else
                     echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base: neither red nor green"
@@ -4237,14 +4256,47 @@ candidate_job() {
             # <target>:`, an abort or a kill: it names no test, so the two
             # runs cannot be compared; rev-g's F1 on 208 R1).
             apart=""
+            # P1-1: the shared classifier's rc decides the test-by-test flake
+            # rule explicitly. rc1 is a valid empty intersection (the two runs
+            # name disjoint failing tests -> apart flake); rc0 means shared
+            # failures exist (not apart -> the base matrix below); rc>=2 is a
+            # classifier/IO failure: this job subshell exits 3 without a result,
+            # the watchdog marks the job `error`, and candidate_printed exits 3
+            # — never a silent flake that lets the candidate pass.
+            apart_preconditions=0
             if [ "$run_status" -eq 1 ] && [ "$again" -eq 1 ] &&
                 grep -q '^FAILED ' "$job/out.1" 2>/dev/null && grep -q '^FAILED ' "$job/out.2" 2>/dev/null &&
-                ! grep -q '^CRASHED ' "$job/out.1" 2>/dev/null && ! grep -q '^CRASHED ' "$job/out.2" 2>/dev/null &&
-                ! shared_failed "$job/out.1" "$job/out.2" "$job/shared"; then
-                apart=1
+                ! grep -q '^CRASHED ' "$job/out.1" 2>/dev/null && ! grep -q '^CRASHED ' "$job/out.2" 2>/dev/null; then
+                apart_preconditions=1
+            fi
+            if [ "$apart_preconditions" -eq 1 ]; then
+                apart_shared_rc=0
+                shared_failed "$job/out.1" "$job/out.2" "$job/shared" ||
+                    apart_shared_rc=$?
+                if [ "$apart_shared_rc" -eq 1 ]; then
+                    apart=1
+                elif [ "$apart_shared_rc" -ge 2 ]; then
+                    echo "gate: classify-failures shared failed for $(basename "$job_scenario") candidate runs (rc=$apart_shared_rc); failing closed" >&2
+                    exit 3
+                fi
+                # rc0: shared failing tests exist -> not apart; fall through to
+                # the like-for-like base matrix.
             fi
             if [ -n "$apart" ]; then
-                job_say "| $(basename "$job_scenario") failed twice on the candidate (1, then 1) but no test failed in both runs ($(failed_names "$job/out.1"); then $(failed_names "$job/out.2")): each failing test passed in the other run, a flake, not a regression"
+                # The names are only the message's evidence, but the classifier
+                # must still be checked: a read/IO failure is a gate error, not
+                # an empty name list.
+                names1=""
+                names2=""
+                names1=$(failed_names "$job/out.1") || {
+                    echo "gate: classify-failures names failed for $job/out.1 (rc=$?); failing closed" >&2
+                    exit 3
+                }
+                names2=$(failed_names "$job/out.2") || {
+                    echo "gate: classify-failures names failed for $job/out.2 (rc=$?); failing closed" >&2
+                    exit 3
+                }
+                job_say "| $(basename "$job_scenario") failed twice on the candidate (1, then 1) but no test failed in both runs ($names1; then $names2): each failing test passed in the other run, a flake, not a regression"
                 basename "$job_scenario" >"$job/flake"
                 run_status=0
             else
@@ -4298,8 +4350,14 @@ candidate_job() {
                         # main fails on every run, judged against itself, is its
                         # red): reword them there too.
                         printf '%s\n' "$run_status, then $again on the candidate; $on_base, then $on_base2 on the base" >"$job/runs"
-                        if [ "$on_base" -eq 1 ] && [ "$on_base2" -eq 1 ] &&
-                            shared_failed "$job/out.3" "$job/out.4" "$job/main-red"; then
+                        base_red_shared_rc=0
+                        base_red_preconditions=0
+                        if [ "$on_base" -eq 1 ] && [ "$on_base2" -eq 1 ]; then
+                            base_red_preconditions=1
+                            shared_failed "$job/out.3" "$job/out.4" "$job/main-red" ||
+                                base_red_shared_rc=$?
+                        fi
+                        if [ "$base_red_preconditions" -eq 1 ] && [ "$base_red_shared_rc" -eq 0 ]; then
                             job_say "| $(basename "$job_scenario") fails on the base twice with the same failing tests: main is red on it, no verdict on the candidate"
                             run_status=main_red
                             # An owner's push: unsolved on the base only for the
@@ -4308,17 +4366,31 @@ candidate_job() {
                             # crashed (CRASHED names no test) is never covered by
                             # that FAILED-test baseline: reject it outright.
                             if [ "${SPAWN_GATE_RED_UNSOLVED-}" = 1 ]; then
-                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2")
+                                red_crashed=""
+                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2") || {
+                                    echo "gate: classify-failures crashed failed for $(basename "$job_scenario") candidate runs (rc=$?); failing closed" >&2
+                                    exit 3
+                                }
                                 if [ -n "$red_crashed" ]; then
                                     job_say "| $(basename "$job_scenario"): a candidate test binary crashed ($(printf '%s' "$red_crashed" | tr '\n' ' ' | sed 's/ $//')): CRASHED names no failed test and main's red baseline tracks FAILED tests only under SPAWN_GATE_RED_UNSOLVED: a regression"
                                     run_status=$again
                                 fi
-                                red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2")
+                                red_new=""
+                                red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2") || {
+                                    echo "gate: classify-failures new failed for $(basename "$job_scenario") (rc=$?); failing closed" >&2
+                                    exit 3
+                                }
                                 if [ -n "$red_new" ]; then
                                     job_say "| $(basename "$job_scenario"): the candidate fails what main's red runs do not ($(printf '%s' "$red_new" | tr '\n' ' ' | sed 's/ $//')): a regression"
                                     run_status=$again
                                 fi
                             fi
+                        elif [ "$base_red_preconditions" -eq 1 ] && [ "$base_red_shared_rc" -ge 2 ]; then
+                            # Classifier/IO failure on the base-red comparison:
+                            # fail closed (job error -> candidate_printed rc3),
+                            # never classify as abort-and-continue or main-red.
+                            echo "gate: classify-failures shared failed for the base re-runs of $(basename "$job_scenario") (rc=$base_red_shared_rc); failing closed" >&2
+                            exit 3
                         else
                             rm -f "$job/main-red"
                             job_say "| $(basename "$job_scenario") fails on the base too ($on_base, then $on_base2): a host or harness fault, no verdict on the candidate"

@@ -1,9 +1,10 @@
 //! End-to-end CLI tests for `spawn-gate run --spec <file|-> [--verdict-out]`.
 //!
-//! Fast tests (always run): argument/IO/JSON errors exit `2`; a spec fed on
-//! stdin (`--spec -`) drives the real `run_gate` state machine and the
-//! static-check rejection path end-to-end with no sandbox execution,
-//! including atomic `--verdict-out` writing.
+//! Fast tests (always run): argument/IO/JSON errors and invalid scenario
+//! basenames exit `2`; a spec fed on stdin (`--spec -`) drives the real
+//! `run_gate` state machine and the static-check rejection path end-to-end
+//! with no sandbox execution, including atomic `--verdict-out` writing and
+//! the P1-2 contract that a verdict-write failure exits `3` (not `0`).
 //!
 //! Live tests (self-skip with a loud `RUN_SPEC_CLI_LIVE_SKIP` marker on hosts
 //! whose FHS audit blocks bwrap planning — the N252 host's
@@ -335,6 +336,135 @@ fn run_stdin_spec_drives_static_rejection_and_writes_verdict() {
         .find(|line| !line.is_empty())
         .unwrap();
     assert_eq!(file_bytes, [fact_line, b"\n"].concat());
+}
+
+/// Build the static-protection rejection spec (no sandbox execution): a
+/// changed path under `scripts/` yields a clean rejected verdict fact.
+fn static_rejection_spec() -> Value {
+    json!({
+        "request": {
+            "base_commit": BASE,
+            "candidate_commit": CAND,
+            "protected_rules_text": PROTECTED,
+            "changed_paths": ["scripts/rsi/gate.sh"],
+            "cargo_manifests": [],
+            "rust_sources": [],
+            "task_scenario": null,
+            "regression_scenarios": [],
+            "base_cache": {},
+            "cache_fingerprints": empty_fingerprints(),
+            "base_check": null
+        },
+        "executor": {
+            "base_dir": "/nonexistent/w3g/base",
+            "candidate_dir": "/nonexistent/w3g/cand",
+            "scenarios_dir": "/nonexistent/w3g/scenarios",
+            "host_home": "/nonexistent/w3g/home",
+            "bwrap_program": "/usr/bin/bwrap",
+            "systemd_scope": false
+        }
+    })
+}
+
+#[test]
+fn run_spec_verdict_out_write_failure_exits_3_but_prints_fact() {
+    // P1-2: a failed `--verdict-out` write must be an infrastructure exit 3,
+    // never the gate's own exit 0 (which would let spawn-cli read a stale
+    // verdict file). The fact line is still printed to stdout first.
+    let tmp = TempDir::new("runspec-out-io");
+    let spec_bytes = serde_json::to_vec(&static_rejection_spec()).unwrap();
+
+    // Destination parent does not exist -> atomic create fails ENOENT.
+    let bad_out = tmp.join("no-such-parent").join("verdict.json");
+    let out = run_stdin(
+        &[
+            "run",
+            "--spec",
+            "-",
+            "--verdict-out",
+            bad_out.to_str().unwrap(),
+        ],
+        &spec_bytes,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "write failure must exit 3; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot write verdict"), "{stderr}");
+    assert!(!bad_out.exists());
+    // The terminal fact was still emitted on stdout and is a valid verdict.
+    let fact = last_json_line(&out);
+    assert_eq!(fact["verdict"], "rejected");
+
+    // Destination is an existing directory -> File::create fails EISDIR.
+    let dir_out = tmp.mkdir("verdict-dir");
+    let out = run_stdin(
+        &[
+            "run",
+            "--spec",
+            "-",
+            "--verdict-out",
+            dir_out.to_str().unwrap(),
+        ],
+        &spec_bytes,
+    );
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+}
+
+#[test]
+fn run_spec_invalid_scenario_basename_exits_2_before_execution() {
+    // P1-4: an invalid/empty scenario basename in the spec is a usage error
+    // (rc 2) validated up front, before any executor build/run; dummy
+    // executor paths therefore never matter.
+    let tmp = TempDir::new("runspec-bad-name");
+
+    for (label, mut spec) in [
+        ("task traversal", static_rejection_spec()),
+        ("regression separator", static_rejection_spec()),
+        ("empty task name", static_rejection_spec()),
+    ] {
+        if label == "task traversal" {
+            spec["request"]["task_scenario"] = json!({
+                "name": "../escape.sh",
+                "kind": "task",
+                "header": {"ratchet": false, "task_only": false},
+                "quarantined": false
+            });
+        } else if label == "regression separator" {
+            spec["request"]["regression_scenarios"] = json!([{
+                "name": "subdir/001.sh",
+                "kind": "objective",
+                "header": {"ratchet": false, "task_only": false},
+                "quarantined": false
+            }]);
+        } else {
+            spec["request"]["task_scenario"] = json!({
+                "name": "",
+                "kind": "task",
+                "header": {"ratchet": false, "task_only": false},
+                "quarantined": false
+            });
+        }
+        let file_name = format!("spec-{label}.json").replace(' ', "-");
+        let spec_path = tmp.write(&file_name, &serde_json::to_vec(&spec).unwrap());
+        let out = run(&["run", "--spec", spec_path.to_str().unwrap()]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}: invalid name must exit 2; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid scenario name"),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
