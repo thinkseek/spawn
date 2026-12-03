@@ -21,12 +21,12 @@ pub mod trust;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use dag::{
     AttemptRecord, PipelineOverall, PipelinePlan, PipelineRunOutcome, PlanPlugin, PlanStage,
     StageCounts, StageMetric, StageRecord, StageStatus, build_plan, compute_waves, glob_match,
-    load_changed_nul, run_pipeline,
+    load_changed_lines, load_changed_nul, parse_changed_lines_bytes, parse_changed_nul_bytes,
+    protected_rule_matches, run_pipeline,
 };
 pub use ir::{
     Concurrency, GatePipelineIr, IrError, MetricOp, PluginDefIr, PluginKind, PolicyCombinatorIr,
@@ -44,7 +44,8 @@ pub use policy::{
 };
 pub use trust::{
     EffectivePipeline, EffectiveTrustFloor, PlatformTrustFloor, TrustViolation,
-    merge_trust_overlay, path_covers,
+    is_required_static_audit_stage, merge_trust_overlay, path_covers,
+    qualifying_static_audit_stages, validate_floor_contract, verification_stage_ids,
 };
 
 use crate::emit::write_verdict_atomic;
@@ -55,7 +56,9 @@ struct PipelineCliOpts {
     ir: Option<PathBuf>,
     trust_floor: Option<PathBuf>,
     plugin_dir: Option<PathBuf>,
+    workspace: Option<PathBuf>,
     changed_nul: Option<PathBuf>,
+    changed: Option<PathBuf>,
     baseline_metrics: Option<PathBuf>,
     verdict_out: Option<PathBuf>,
 }
@@ -67,7 +70,9 @@ fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
         "--ir",
         "--trust-floor",
         "--plugin-dir",
+        "--workspace",
         "--changed-nul",
+        "--changed",
         "--baseline-metrics",
         "--verdict-out",
     ];
@@ -102,7 +107,9 @@ fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
             "--ir" => opts.ir = Some(PathBuf::from(value)),
             "--trust-floor" => opts.trust_floor = Some(PathBuf::from(value)),
             "--plugin-dir" => opts.plugin_dir = Some(PathBuf::from(value)),
+            "--workspace" => opts.workspace = Some(PathBuf::from(value)),
             "--changed-nul" => opts.changed_nul = Some(PathBuf::from(value)),
+            "--changed" => opts.changed = Some(PathBuf::from(value)),
             "--baseline-metrics" => opts.baseline_metrics = Some(PathBuf::from(value)),
             "--verdict-out" => opts.verdict_out = Some(PathBuf::from(value)),
             _ => unreachable!("VALUE_FLAGS gate above"),
@@ -113,8 +120,16 @@ fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
 }
 
 const PIPELINE_HELP: &str = "Usage:
-  spawn-gate pipeline-plan --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--changed-nul <changed.nul>]
-  spawn-gate pipeline-run --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--plugin-dir <dir>] [--changed-nul <changed.nul>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
+  spawn-gate pipeline-plan --ir <pipeline.json> [--trust-floor <platform-floor.json>] \
+[--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>]
+  spawn-gate pipeline-run --ir <pipeline.json> [--trust-floor <platform-floor.json>] \
+[--plugin-dir <dir>] [--workspace <dir>] [--changed-nul <changed.nul>] \
+[--changed <changed.txt>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
+
+  --workspace <dir>  canonical repo root for scenario/cache paths and stage cwd
+                     (default: current working directory, NOT the IR directory)
+  --changed-nul      strict NUL-delimited changed paths (git -z; exact bytes)
+  --changed          line-delimited changed paths (CRLF tolerated)
 
 Exit codes: 0 passed; 1 trust/policy rejection; 2 usage/parse/setup error;
 3 verdict write failure; 6 cannot-judge/host fault.";
@@ -148,6 +163,44 @@ fn load_ir(opts: &PipelineCliOpts) -> Result<(GatePipelineIr, PathBuf), String> 
     Ok((ir, absolute))
 }
 
+/// Resolve the canonical workspace root.
+///
+/// Defaults to the process current working directory (never the IR file's
+/// parent). An explicit `--workspace` must exist and be a directory; it is
+/// canonicalized so confinement checks and sandbox binds use one spelling.
+fn resolve_workspace(opts: &PipelineCliOpts) -> Result<PathBuf, String> {
+    let raw = match &opts.workspace {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()
+            .map_err(|err| format!("resolve current working directory: {err}"))?,
+    };
+    let canonical = std::fs::canonicalize(&raw)
+        .map_err(|err| format!("canonicalize workspace {}: {err}", raw.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "workspace {} is not a directory",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Load changed paths from exactly one of `--changed-nul` (strict NUL) or
+/// `--changed` (line mode). Returns the paths plus whether any changed-input
+/// flag was explicitly supplied (an empty file still counts as supplied).
+fn load_changed_inputs(opts: &PipelineCliOpts) -> Result<(Vec<String>, bool), String> {
+    match (opts.changed_nul.as_deref(), opts.changed.as_deref()) {
+        (Some(nul), Some(line)) => Err(format!(
+            "only one of --changed-nul ({}) and --changed ({}) may be supplied",
+            nul.display(),
+            line.display()
+        )),
+        (Some(path), None) => Ok((load_changed_nul(Some(path))?, true)),
+        (None, Some(path)) => Ok((load_changed_lines(Some(path))?, true)),
+        (None, None) => Ok((Vec::new(), false)),
+    }
+}
+
 /// Resolve the bwrap program for sandboxed stages: `SPAWN_GATE_BWRAP`
 /// override, then the known probe locations, then bare `bwrap`.
 #[allow(clippy::disallowed_methods)]
@@ -177,18 +230,6 @@ fn resolve_host_home() -> PathBuf {
     std::env::var("HOME").map_or_else(|_| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-/// Create a unique per-run scratch root under the system temp directory.
-fn create_run_root() -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let root =
-        std::env::temp_dir().join(format!("spawn-w4-pipeline-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&root)
-        .map_err(|err| format!("create run root {}: {err}", root.display()))?;
-    Ok(root)
-}
-
 /// `spawn-gate pipeline-plan`: validate the IR, merge the trust overlay, and
 /// emit the deterministic execution plan as pretty JSON.
 pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
@@ -213,6 +254,15 @@ pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
         }
     };
 
+    let workspace = match resolve_workspace(&opts) {
+        Ok(workspace) => workspace,
+        Err(message) => {
+            eprintln!("pipeline-plan: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let _ = workspace; // plan output is path-independent; the flag is validated identically to run
+
     let platform = match load_platform_floor(opts.trust_floor.as_deref()) {
         Ok(floor) => floor,
         Err(message) => {
@@ -231,8 +281,8 @@ pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
         }
     };
 
-    let changed = match load_changed_nul(opts.changed_nul.as_deref()) {
-        Ok(changed) => changed,
+    let (changed, _changed_provided) = match load_changed_inputs(&opts) {
+        Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("pipeline-plan: {message}");
             return ExitCode::from(2);
@@ -243,7 +293,7 @@ pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
         Ok(plan) => plan,
         Err(violation) => {
             eprintln!(
-                "pipeline-plan: trust floor rejected stage [{}]: {violation}",
+                "pipeline-plan: trust floor rejected pipeline [{}]: {violation}",
                 violation.code()
             );
             return ExitCode::from(1);
@@ -273,7 +323,8 @@ fn registry_exit_code(error: &PluginError) -> u8 {
         | PluginError::ShaMismatch { .. }
         | PluginError::HttpEndpoint { .. }
         | PluginError::NotFound { .. }
-        | PluginError::Reload { .. } => 1,
+        | PluginError::Reload { .. }
+        | PluginError::SnapshotWrite { .. } => 1,
     }
 }
 
@@ -294,16 +345,21 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let (ir, ir_absolute) = match load_ir(&opts) {
+    let (ir, _ir_absolute) = match load_ir(&opts) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("pipeline-run: {message}");
             return ExitCode::from(2);
         }
     };
-    let ir_dir = ir_absolute
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    let workspace = match resolve_workspace(&opts) {
+        Ok(workspace) => workspace,
+        Err(message) => {
+            eprintln!("pipeline-run: {message}");
+            return ExitCode::from(2);
+        }
+    };
 
     let platform = match load_platform_floor(opts.trust_floor.as_deref()) {
         Ok(floor) => floor,
@@ -323,8 +379,18 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let changed = match load_changed_nul(opts.changed_nul.as_deref()) {
-        Ok(changed) => changed,
+    // Identical structural floor contract to pipeline-plan; change triggers
+    // cannot bypass the mandatory audit/verification anchors.
+    if let Err(violation) = validate_floor_contract(&ir, &effective.floor) {
+        eprintln!(
+            "pipeline-run: trust floor rejected pipeline [{}]: {violation}",
+            violation.code()
+        );
+        return ExitCode::from(1);
+    }
+
+    let (changed, changed_provided) = match load_changed_inputs(&opts) {
+        Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("pipeline-run: {message}");
             return ExitCode::from(2);
@@ -354,14 +420,6 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let run_root = match create_run_root() {
-        Ok(root) => root,
-        Err(message) => {
-            eprintln!("pipeline-run: {message}");
-            return ExitCode::from(2);
-        }
-    };
-
     let executor = SubprocessStageExecutor::new(resolve_bwrap_program(), resolve_host_home());
     let outcome = run_pipeline(
         &ir,
@@ -369,16 +427,19 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         &registry,
         &executor,
         &changed,
+        changed_provided,
         &baseline,
-        &ir_dir,
-        &run_root,
+        &workspace,
     );
+
+    for finding in &outcome.floor_enforcement {
+        eprintln!("pipeline-run: floor enforcement: {finding}");
+    }
 
     let json = match serde_json::to_string_pretty(&outcome) {
         Ok(json) => json,
         Err(err) => {
             eprintln!("pipeline-run: failed to serialize outcome: {err}");
-            let _ = std::fs::remove_dir_all(&run_root);
             return ExitCode::from(2);
         }
     };
@@ -391,11 +452,8 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
             "pipeline-run: failed to write verdict-out {}: {err}",
             verdict_path.display()
         );
-        let _ = std::fs::remove_dir_all(&run_root);
         return ExitCode::from(3);
     }
-
-    let _ = std::fs::remove_dir_all(&run_root);
 
     let code = match outcome.overall {
         PipelineOverall::Passed => 0,

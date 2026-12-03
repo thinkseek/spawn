@@ -428,14 +428,14 @@ fn plan_emits_contract_json_and_rejects_strict_documents() {
     assert_eq!(plan_b["would_run"], true);
     assert_eq!(plan_b["policy_kinds"], json!(["metric_guard"]));
 
-    // Supplying changed paths matching `src/**` flips would_run and records
-    // the matched paths deterministically.
+    // Supplying line-mode changed paths matching `src/**` flips would_run
+    // and records the matched paths deterministically.
     let changed = tmp.write_str("changed-src.txt", "src/main.rs\n");
     let triggered = plan_pipeline(
         &ir_path,
         &[
             flag("--trust-floor", &platform),
-            flag("--changed-nul", &changed),
+            flag("--changed", &changed),
         ],
     );
     assert_eq!(triggered.code, 0, "stderr={}", triggered.stderr);
@@ -527,7 +527,24 @@ fn trust_monotonic_enforcement_exact_violations() {
     let tmp = TempDir::new("trust-monotonic");
 
     // CLI (a): no platform file -> secure default strict vs loose project.
-    let weak_ir = base_ir("trust-weak", loose_floor(), vec![], vec![], &[]);
+    // The IR carries one unconditional pass stage so it passes the v1
+    // non-empty-stages parse gate; the overlay merge fails first.
+    let weak_ir = base_ir(
+        "trust-weak",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "x",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["x"],
+    );
     let weak_path = write_ir(&tmp, "weak.json", &weak_ir);
     let weak_out = plan_pipeline(&weak_path, &[]);
     assert_eq!(weak_out.code, 1);
@@ -547,8 +564,17 @@ fn trust_monotonic_enforcement_exact_violations() {
         "trust-audit",
         floor_json("none", false, false, 3600, &[]),
         vec![],
-        vec![],
-        &[],
+        vec![stage(
+            "x",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["x"],
     );
     let no_audit_path = write_ir(&tmp, "no-audit.json", &no_audit_ir);
     let audit_out = plan_pipeline(&no_audit_path, &[flag("--trust-floor", &audit_platform)]);
@@ -569,8 +595,17 @@ fn trust_monotonic_enforcement_exact_violations() {
         "trust-timeout",
         floor_json("none", false, false, 3600, &[]),
         vec![],
-        vec![],
-        &[],
+        vec![stage(
+            "x",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["x"],
     );
     let timeout_path = write_ir(&tmp, "timeout.json", &timeout_ir);
     let timeout_out = plan_pipeline(&timeout_path, &[flag("--trust-floor", &timeout_platform)]);
@@ -670,13 +705,14 @@ fn dag_glob_skip_and_trigger() {
     );
     let ir_path = write_ir(&tmp, "glob.json", &ir);
 
-    // No glob match -> neutral skip, pipeline still passes.
+    // No glob match -> neutral skip, pipeline still passes. Line-mode file
+    // with LF delimiters exercises the `--changed` protocol.
     let docs_changed = tmp.write_str("changed-docs.txt", "docs/readme.md\n");
     let skip_out = run_pipeline(
         &ir_path,
         &[
             flag("--trust-floor", &platform),
-            flag("--changed-nul", &docs_changed),
+            flag("--changed", &docs_changed),
         ],
     );
     assert_eq!(skip_out.code, 0, "stderr={}", skip_out.stderr);
@@ -693,7 +729,7 @@ fn dag_glob_skip_and_trigger() {
         &ir_path,
         &[
             flag("--trust-floor", &platform),
-            flag("--changed-nul", &src_changed),
+            flag("--changed", &src_changed),
         ],
     );
     assert_eq!(run_out.code, 0, "stderr={}", run_out.stderr);
@@ -822,7 +858,7 @@ fn dag_skipped_unchanged_does_not_block_dependent() {
         &ir_path,
         &[
             flag("--trust-floor", &platform),
-            flag("--changed-nul", &changed),
+            flag("--changed", &changed),
         ],
     );
     assert_eq!(out.code, 0, "stderr={}", out.stderr);
@@ -1298,8 +1334,10 @@ fn policy_quorum_post_pass() {
         r["combinator"] == "quorum" && r["message"].as_str().unwrap_or("").contains("quorum 3/3")
     }));
 
-    // w2 fails but quorum requires only 2/3: `q` stays accepted with an
-    // accepted quorum reason; the pipeline is still rejected because w2 is.
+    // w2 fails but quorum requires only 2/3: the inline quorum settles the
+    // dissent — `q` is Accepted with an accepted quorum reason and the whole
+    // pipeline is Accepted (exit 0), while w2's true `rejected` outcome is
+    // preserved in its stage record and counts.
     let mut partial_stages = workers(Some("w2"));
     partial_stages.push(stage(
         "q",
@@ -1320,9 +1358,20 @@ fn policy_quorum_post_pass() {
     );
     let partial_path = write_ir(&tmp, "quorum-partial.json", &partial_ir);
     let partial_out = run_pipeline(&partial_path, &[flag("--trust-floor", &platform)]);
-    assert_eq!(partial_out.code, 1);
+    assert_eq!(
+        partial_out.code, 0,
+        "settled 2/3 quorum must pass the pipeline; stderr={}",
+        partial_out.stderr
+    );
     let partial_plan = parse_json_output(&partial_out);
+    assert_eq!(partial_plan["overall"], "passed");
     assert_eq!(stage_json(&partial_plan, "w2")["status"], "rejected");
+    assert_eq!(partial_plan["counts"]["rejected"], 1);
+    assert_eq!(
+        partial_plan["floor_enforcement"],
+        json!([]),
+        "loose floor has no enforcement findings"
+    );
     let q_partial = stage_json(&partial_plan, "q");
     assert_eq!(q_partial["status"], "accepted");
     assert!(q_partial["reasons"].as_array().unwrap().iter().any(|r| {
@@ -1853,7 +1902,7 @@ fn static_audit_builtin_enforces_effective_protected_paths() {
     );
     let ir_path = write_ir(&tmp, "audit.json", &ir);
 
-    let protected_changed = tmp.write_str("changed-protected.txt", "scripts/rsi/gate.sh\n");
+    let protected_changed = tmp.write_bytes("changed-protected.nul", b"scripts/rsi/gate.sh\0");
     let violation_out = run_pipeline(
         &ir_path,
         &[
@@ -1868,7 +1917,7 @@ fn static_audit_builtin_enforces_effective_protected_paths() {
     assert!(text(audit, "stdout_preview").contains("static_audit"));
     assert!(text(audit, "stdout_preview").contains("scripts/rsi/gate.sh"));
 
-    let clean_changed = tmp.write_str("changed-clean.txt", "src/main.rs\n");
+    let clean_changed = tmp.write_bytes("changed-clean.nul", b"src/main.rs\0");
     let clean_out = run_pipeline(
         &ir_path,
         &[
@@ -1948,29 +1997,54 @@ fn strict_sandbox_stage_runs_under_bwrap_or_self_skips() {
 
     let tmp = TempDir::new("bwrap-live");
     // The IR floor matches the built-in secure platform default (strict +
-    // audits on + 3600s), so no --trust-floor override is needed.
+    // audits on + 3600s), so no --trust-floor override is needed. The v1
+    // floor contract requires an unconditional kernel static_audit anchor
+    // and a verification stage; an explicitly empty changed file supplies
+    // the change set (zero paths) so the audit fails closed only when no
+    // changed flag is present.
     let floor = floor_json("strict", true, true, 3600, &[]);
+    let empty_changed = tmp.write_bytes("changed-empty.nul", b"");
     let ir = base_ir(
         "bwrap-live",
         floor,
         vec![],
-        vec![stage(
-            "strict-one",
-            "build",
-            &[],
-            &[],
-            "strict",
-            60,
-            command_action(&["sh", "-c", "echo BWRAP_DYNAMIC_OK; uname -s"]),
-            vec![],
-        )],
-        &["strict-one"],
+        vec![
+            stage(
+                "kernel-audit",
+                "static_audit",
+                &[],
+                &[],
+                "strict",
+                60,
+                builtin_action("static_audit"),
+                vec![],
+            ),
+            stage(
+                "strict-one",
+                "scenario",
+                &["kernel-audit"],
+                &[],
+                "strict",
+                60,
+                command_action(&["sh", "-c", "echo BWRAP_DYNAMIC_OK; uname -s"]),
+                vec![],
+            ),
+        ],
+        &["kernel-audit", "strict-one"],
     );
     let ir_path = write_ir(&tmp, "bwrap.json", &ir);
 
-    let out = run_pipeline(&ir_path, &[]);
+    let out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--workspace", tmp.path()),
+            flag("--changed-nul", &empty_changed),
+        ],
+    );
     assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
     let plan = parse_json_output(&out);
+    let audit_record = stage_json(&plan, "kernel-audit");
+    assert_eq!(audit_record["status"], "accepted");
     let stage_record = stage_json(&plan, "strict-one");
     assert_eq!(stage_record["status"], "accepted");
     assert!(
@@ -1978,4 +2052,1415 @@ fn strict_sandbox_stage_runs_under_bwrap_or_self_skips() {
         "preview={}",
         stage_record["stdout_preview"]
     );
+}
+
+// ===========================================================================
+// Round 2 (R2): Codex High P1 / Seed QA P1-P2 regression coverage
+// ===========================================================================
+
+/// Strict floor JSON with the audit + empty-test anchors turned on.
+fn strict_anchor_floor(paths: &[&str]) -> Value {
+    floor_json("none", true, true, 3600, paths)
+}
+
+#[test]
+fn r2_cli_strict_dto_and_bounds_rejections() {
+    let tmp = TempDir::new("r2-strict-dto");
+    let platform = write_loose_platform(&tmp);
+
+    // version != 1 -> parse error rc2.
+    let mut bad_version = base_ir("r2-ver", loose_floor(), vec![], vec![], &[]);
+    bad_version["version"] = json!(2);
+    // Give it a stage so the version check (which runs before empty-stages)
+    // is the first semantic failure.
+    bad_version["stages"] = json!([stage(
+        "s",
+        "build",
+        &[],
+        &[],
+        "none",
+        5,
+        builtin_action("pass"),
+        vec![]
+    )]);
+    bad_version["topo_order"] = json!(["s"]);
+    let p = write_ir(&tmp, "version2.json", &bad_version);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("version must be 1"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // Cross-variant field swallowing: builtin with argv -> rc2.
+    let cross = base_ir(
+        "r2-cross",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "s",
+            "build",
+            &[],
+            &[],
+            "none",
+            5,
+            json!({"kind": "builtin", "name": "ok", "argv": ["sh"]}),
+            vec![],
+        )],
+        &["s"],
+    );
+    let p = write_ir(&tmp, "cross.json", &cross);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("invalid builtin action"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // red_before_green carrying k -> rc2 (strict per-variant DTO).
+    let rbg_extra = base_ir(
+        "r2-rbg-extra",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "s",
+            "build",
+            &[],
+            &[],
+            "none",
+            5,
+            builtin_action("pass"),
+            vec![json!({"kind": "red_before_green", "k": 1})],
+        )],
+        &["s"],
+    );
+    let p = write_ir(&tmp, "rbg-extra.json", &rbg_extra);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("invalid red_before_green policy"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // plugin action without args -> rc2 (args required, present).
+    let no_args = base_ir(
+        "r2-no-args",
+        loose_floor(),
+        vec![plugin_def("p", "executable", "p.sh", None)],
+        vec![stage(
+            "s",
+            "benchmark",
+            &[],
+            &[],
+            "none",
+            5,
+            json!({"kind": "plugin", "plugin": "p"}),
+            vec![],
+        )],
+        &["s"],
+    );
+    let p = write_ir(&tmp, "no-args.json", &no_args);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("invalid plugin action"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // Multi-driver chain (the R1 cross-crate mismatch shape) -> rc2.
+    let multi_driver = base_ir(
+        "r2-multi-driver",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "s",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            5,
+            command_action(&["sh", "-c", "true"]),
+            vec![
+                json!({"kind": "pass_k_of_n", "k": 3, "n": 3}),
+                json!({"kind": "retry_on_flake", "max_retries": 1}),
+            ],
+        )],
+        &["s"],
+    );
+    let p = write_ir(&tmp, "multi-driver.json", &multi_driver);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("at most one attempt-driving"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // `!` negation in project protected_paths -> rc2 at IR validation.
+    let neg = base_ir(
+        "r2-neg",
+        floor_json("none", false, false, 3600, &["!scripts/rsi/"]),
+        vec![],
+        vec![stage(
+            "s",
+            "build",
+            &[],
+            &[],
+            "none",
+            5,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["s"],
+    );
+    let p = write_ir(&tmp, "neg.json", &neg);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("`!`-prefixed negation"),
+        "stderr={}",
+        out.stderr
+    );
+
+    // Quorum topology: member not a dependency -> rc2.
+    let q_bad_topo = base_ir(
+        "r2-q-topo",
+        loose_floor(),
+        vec![],
+        vec![
+            stage(
+                "w",
+                "build",
+                &[],
+                &[],
+                "none",
+                5,
+                builtin_action("pass"),
+                vec![],
+            ),
+            stage(
+                "q",
+                "judge",
+                &[],
+                &[],
+                "none",
+                5,
+                builtin_action("pass"),
+                vec![json!({"kind": "quorum", "required": 1, "stages": ["w"]})],
+            ),
+        ],
+        &["w", "q"],
+    );
+    let p = write_ir(&tmp, "q-topo.json", &q_bad_topo);
+    let out = plan_pipeline(&p, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 2);
+    assert!(
+        out.stderr.contains("not a direct or transitive depends_on"),
+        "stderr={}",
+        out.stderr
+    );
+}
+
+#[test]
+fn r2_floor_contract_missing_anchors_exit_1_in_plan_and_run() {
+    let tmp = TempDir::new("r2-floor-anchors");
+    // Strict effective floor supplied by the operator platform; the project
+    // floor is also strict but the IR has only a build stage.
+    let platform = write_json_file(&tmp, "strict-platform.json", &strict_anchor_floor(&[]));
+    let ir = base_ir(
+        "missing-anchors",
+        strict_anchor_floor(&[]),
+        vec![],
+        vec![stage(
+            "build-only",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["build-only"],
+    );
+    let ir_path = write_ir(&tmp, "missing.json", &ir);
+
+    let plan_out = plan_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(plan_out.code, 1, "stderr={}", plan_out.stderr);
+    assert!(
+        plan_out.stderr.contains("[required_static_audit_missing]"),
+        "stderr={}",
+        plan_out.stderr
+    );
+
+    let run_out = run_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(run_out.code, 1, "stderr={}", run_out.stderr);
+    assert!(
+        run_out.stderr.contains("[required_static_audit_missing]"),
+        "stderr={}",
+        run_out.stderr
+    );
+
+    // A floor requiring empty-test prohibition but with no verification kind
+    // reports the verification variant (audit anchor present).
+    let audit_only_floor = floor_json("none", true, true, 3600, &[]);
+    let ir2 = base_ir(
+        "missing-verify",
+        audit_only_floor.clone(),
+        vec![],
+        vec![stage(
+            "kernel-audit",
+            "static_audit",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("static_audit"),
+            vec![],
+        )],
+        &["kernel-audit"],
+    );
+    let ir2_path = write_ir(&tmp, "missing-verify.json", &ir2);
+    let out2 = plan_pipeline(&ir2_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out2.code, 1);
+    assert!(
+        out2.stderr.contains("[required_verification_missing]"),
+        "stderr={}",
+        out2.stderr
+    );
+}
+
+#[test]
+fn r2_static_audit_requires_explicit_changed_input() {
+    let tmp = TempDir::new("r2-audit-changed");
+    let platform = write_json_file(&tmp, "strict-platform.json", &strict_anchor_floor(&[]));
+    let ir = base_ir(
+        "audit-changed",
+        strict_anchor_floor(&[]),
+        vec![],
+        vec![
+            stage(
+                "kernel-audit",
+                "static_audit",
+                &[],
+                &[],
+                "none",
+                30,
+                builtin_action("static_audit"),
+                vec![],
+            ),
+            stage(
+                "verify-tests",
+                "scenario",
+                &["kernel-audit"],
+                &[],
+                "none",
+                30,
+                command_action(&["sh", "-c", "echo R2_VERIFY_RAN; exit 0"]),
+                vec![],
+            ),
+        ],
+        &["kernel-audit", "verify-tests"],
+    );
+    let ir_path = write_ir(&tmp, "audit-changed.json", &ir);
+
+    // No --changed/--changed-nul at all -> fail closed CannotJudge exit 6.
+    let no_changed = run_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(no_changed.code, 6, "stderr={}", no_changed.stderr);
+    let plan = parse_json_output(&no_changed);
+    assert_eq!(plan["overall"], "cannot_judge");
+    let audit = stage_json(&plan, "kernel-audit");
+    assert_eq!(audit["status"], "cannot_judge");
+    assert!(
+        text(audit, "stderr_preview").contains("change list"),
+        "stderr_preview={}",
+        audit["stderr_preview"]
+    );
+    let enforcement = plan["floor_enforcement"]
+        .as_array()
+        .expect("enforcement array");
+    assert!(
+        enforcement.iter().any(|f| f
+            .as_str()
+            .unwrap_or("")
+            .contains("static_audit_not_accepted")),
+        "floor_enforcement={enforcement:?}"
+    );
+
+    // An explicitly supplied EMPTY changed file is allowed (zero paths).
+    let empty = tmp.write_bytes("changed-empty.nul", b"");
+    let with_empty = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &empty),
+        ],
+    );
+    assert_eq!(
+        with_empty.code, 0,
+        "stderr={}\nstdout={}",
+        with_empty.stderr, with_empty.stdout
+    );
+    let ok_plan = parse_json_output(&with_empty);
+    assert_eq!(ok_plan["overall"], "passed");
+    assert_eq!(stage_json(&ok_plan, "kernel-audit")["status"], "accepted");
+    assert_eq!(stage_json(&ok_plan, "verify-tests")["status"], "accepted");
+    assert_eq!(ok_plan["floor_enforcement"], json!([]));
+}
+
+#[test]
+fn r2_empty_tests_forbidden_after_execution() {
+    let tmp = TempDir::new("r2-empty-tests");
+    let platform = write_json_file(&tmp, "strict-platform.json", &strict_anchor_floor(&[]));
+
+    // The verification stage exists structurally but its when_changed glob
+    // never matches the supplied change set, so it is SkippedUnchanged and
+    // zero verification stages execute -> Rejected `empty_tests_forbidden`.
+    let mut stages = vec![stage(
+        "kernel-audit",
+        "static_audit",
+        &[],
+        &[],
+        "none",
+        30,
+        builtin_action("static_audit"),
+        vec![],
+    )];
+    stages.push(stage(
+        "verify-tests",
+        "scenario",
+        &["kernel-audit"],
+        &["never-matches/**"],
+        "none",
+        30,
+        command_action(&["sh", "-c", "echo SHOULD_NOT_RUN"]),
+        vec![],
+    ));
+    let ir = base_ir(
+        "empty-tests-runtime",
+        strict_anchor_floor(&[]),
+        vec![],
+        stages,
+        &["kernel-audit", "verify-tests"],
+    );
+    let ir_path = write_ir(&tmp, "empty-tests.json", &ir);
+    let changed = tmp.write_bytes("changed.nul", b"docs/readme.md\0");
+
+    // Plan only enforces the structural anchor (the verify stage exists), so
+    // plan succeeds and reports would_run=false for the verify stage.
+    let plan_out = plan_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &changed),
+        ],
+    );
+    assert_eq!(plan_out.code, 0, "stderr={}", plan_out.stderr);
+    let plan_json = parse_json_output(&plan_out);
+    assert_eq!(stage_json(&plan_json, "verify-tests")["would_run"], false);
+
+    // Run: the audit executes/accepts but the verification stage skips.
+    let run_out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &changed),
+        ],
+    );
+    assert_eq!(run_out.code, 1, "stderr={}", run_out.stderr);
+    let run_plan = parse_json_output(&run_out);
+    assert_eq!(run_plan["overall"], "rejected");
+    assert_eq!(
+        stage_json(&run_plan, "verify-tests")["status"],
+        "skipped_unchanged"
+    );
+    let enforcement = run_plan["floor_enforcement"].as_array().expect("array");
+    assert!(
+        enforcement
+            .iter()
+            .any(|f| f.as_str().unwrap_or("").contains("empty_tests_forbidden")),
+        "floor_enforcement={enforcement:?}"
+    );
+    assert!(
+        run_out.stderr.contains("empty_tests_forbidden"),
+        "stderr={}",
+        run_out.stderr
+    );
+}
+
+#[test]
+fn r2_protected_matcher_component_boundaries_and_traversal() {
+    let tmp = TempDir::new("r2-protected-match");
+    let platform = write_loose_platform(&tmp);
+
+    // Rule `crates/spawn-gate` (no trailing slash) uses component-boundary
+    // prefix semantics: the real crate tree is protected, a sibling
+    // `crates/spawn-gate-evil` is not.
+    let floor = floor_json("none", false, false, 3600, &["crates/spawn-gate"]);
+    let ir = base_ir(
+        "protected-boundary",
+        floor,
+        vec![],
+        vec![stage(
+            "audit",
+            "static_audit",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("static_audit"),
+            vec![],
+        )],
+        &["audit"],
+    );
+    let ir_path = write_ir(&tmp, "boundary.json", &ir);
+
+    let hit = tmp.write_bytes("hit.nul", b"crates/spawn-gate/src/lib.rs\0");
+    let hit_out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &hit),
+        ],
+    );
+    assert_eq!(hit_out.code, 1, "stderr={}", hit_out.stderr);
+    let hit_plan = parse_json_output(&hit_out);
+    assert_eq!(stage_json(&hit_plan, "audit")["status"], "rejected");
+    assert!(
+        text(stage_json(&hit_plan, "audit"), "stdout_preview")
+            .contains("crates/spawn-gate/src/lib.rs")
+    );
+
+    let sibling = tmp.write_bytes("sibling.nul", b"crates/spawn-gate-evil/src/lib.rs\0");
+    let sibling_out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &sibling),
+        ],
+    );
+    assert_eq!(sibling_out.code, 0, "stderr={}", sibling_out.stderr);
+
+    // Segment-glob rule `crates/**/Cargo.toml` matches nested manifests.
+    let glob_floor = floor_json("none", false, false, 3600, &["crates/**/Cargo.toml"]);
+    let glob_ir = base_ir(
+        "protected-glob",
+        glob_floor,
+        vec![],
+        vec![stage(
+            "audit",
+            "static_audit",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("static_audit"),
+            vec![],
+        )],
+        &["audit"],
+    );
+    let glob_path = write_ir(&tmp, "glob.json", &glob_ir);
+    let glob_hit = tmp.write_bytes("glob-hit.nul", b"crates/spawn-gate/Cargo.toml\0");
+    let glob_out = run_pipeline(
+        &glob_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &glob_hit),
+        ],
+    );
+    assert_eq!(glob_out.code, 1, "stderr={}", glob_out.stderr);
+
+    // Traversal candidate reaches the direct matcher and fails closed as a
+    // stage rejection (exit 1), not a host fault.
+    let trav = tmp.write_bytes("trav.nul", b"../etc/passwd\0");
+    let trav_out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--changed-nul", &trav),
+        ],
+    );
+    assert_eq!(trav_out.code, 1, "stderr={}", trav_out.stderr);
+    let trav_plan = parse_json_output(&trav_out);
+    let audit = stage_json(&trav_plan, "audit");
+    assert_eq!(audit["status"], "rejected");
+    assert!(
+        text(audit, "stdout_preview").contains("unsafe changed path"),
+        "preview={}",
+        audit["stdout_preview"]
+    );
+
+    // A CR byte inside a NUL record is rejected by the strict loader (rc2).
+    let cr = tmp.write_bytes("cr.nul", b"src/a\r.rs\0");
+    let cr_out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--changed-nul", &cr)],
+    );
+    assert_eq!(cr_out.code, 2);
+    assert!(
+        cr_out.stderr.contains("forbidden ASCII control byte"),
+        "stderr={}",
+        cr_out.stderr
+    );
+}
+
+#[test]
+fn r2_plugin_executes_from_immutable_snapshot_and_gate_spec_runs() {
+    let tmp = TempDir::new("r2-snapshot-e2e");
+    let plugins = tmp.mkdir("plugins");
+    let platform = write_loose_platform(&tmp);
+
+    // Executable plugin prints its own argv[0]: it must be the sealed
+    // snapshot path under the registry's private snapshot root.
+    let self_path = tmp.write_bytes("plugins/self.sh", b"#!/bin/sh\necho \"SELF_ARGV0=$0\"\n");
+    set_executable(&self_path);
+
+    // GateSpec plugin (no execute bit required; interpreted by `sh`) with a
+    // `.gate` entrypoint, sealed mode 0400 and executed via `sh <snapshot>`.
+    let gate_path = tmp.write_bytes(
+        "plugins/queue.gate",
+        b"#!/bin/sh\necho GATE_SPEC_SNAPSHOT_RAN args:$*\n",
+    );
+    fs::set_permissions(&gate_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ir = plugin_pipeline_ir(
+        "r2-snap",
+        &[
+            plugin_def("self", "executable", "self.sh", None),
+            plugin_def("qgate", "gate_spec", "queue.gate", None),
+        ],
+        &[
+            plugin_stage("pself", "self", &["x"], vec![]),
+            plugin_stage("pqgate", "qgate", &["--queue", "core"], vec![]),
+        ],
+        &["pself", "pqgate"],
+    );
+    let ir_path = write_ir(&tmp, "snap.json", &ir);
+    let out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--plugin-dir", &plugins),
+        ],
+    );
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let self_stage = stage_json(&plan, "pself");
+    let preview = text(self_stage, "stdout_preview");
+    assert!(
+        preview.contains("SELF_ARGV0=") && preview.contains("spawn-w4-plugin-snap"),
+        "expected execution from sealed snapshot path, preview={preview}"
+    );
+    // The mutable source path under `plugins/` must NOT appear as argv0.
+    assert!(!preview.contains("plugins/self.sh"), "preview={preview}");
+
+    let gate_stage = stage_json(&plan, "pqgate");
+    assert_eq!(gate_stage["status"], "accepted");
+    let gate_preview = text(gate_stage, "stdout_preview");
+    assert!(
+        gate_preview.contains("GATE_SPEC_SNAPSHOT_RAN"),
+        "preview={gate_preview}"
+    );
+    assert!(gate_preview.contains("--queue core") || gate_preview.contains("args:--queue core"));
+}
+
+#[test]
+fn r2_ssrf_obfuscated_endpoints_rejected_at_cli() {
+    let tmp = TempDir::new("r2-ssrf-cli");
+    let platform = write_loose_platform(&tmp);
+    let plugin_dir = tmp.mkdir("plugins");
+    let bad_endpoints = [
+        "http://2130706433/j",
+        "http://0177.0.0.1/j",
+        "http://0x7f000001/j",
+        "http://[::ffff:127.0.0.1]/j",
+        "http://[::ffff:7f00:1]/j",
+        "http://[::127.0.0.1]/j",
+        "http://[fe80::1]/j",
+        "http://[fc00::1]/j",
+        "http://user:pw@127.0.0.1/j",
+    ];
+    for (idx, endpoint) in bad_endpoints.iter().enumerate() {
+        let ir = plugin_pipeline_ir(
+            &format!("ssrf-bad-{idx}"),
+            &[json!({
+                "name": "judge",
+                "kind": "http_judge",
+                "entrypoint": endpoint,
+                "capabilities": [],
+                "sha256": null,
+            })],
+            &[plugin_stage("j", "judge", &[], vec![])],
+            &["j"],
+        );
+        let ir_path = write_ir(&tmp, &format!("ssrf-{idx}.json"), &ir);
+        let out = run_pipeline(
+            &ir_path,
+            &[
+                flag("--trust-floor", &platform),
+                flag("--plugin-dir", &plugin_dir),
+            ],
+        );
+        assert_eq!(out.code, 1, "endpoint {endpoint}: stderr={}", out.stderr);
+        assert!(
+            out.stderr.contains("http_judge plugin") && out.stderr.contains("rejected"),
+            "endpoint {endpoint}: stderr={}",
+            out.stderr
+        );
+    }
+
+    // A public IPv6 literal and private LAN IPv4 still load (then the local
+    // runtime records the http_judge CannotJudge, exit 6).
+    let ok_ir = plugin_pipeline_ir(
+        "ssrf-ok",
+        &[json!({
+            "name": "judge",
+            "kind": "http_judge",
+            "entrypoint": "http://10.20.30.40:8080/judge",
+            "capabilities": [],
+            "sha256": null,
+        })],
+        &[plugin_stage("j", "judge", &[], vec![])],
+        &["j"],
+    );
+    let ok_path = write_ir(&tmp, "ssrf-ok.json", &ok_ir);
+    let ok_out = run_pipeline(
+        &ok_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--plugin-dir", &plugin_dir),
+        ],
+    );
+    assert_eq!(
+        ok_out.code, 6,
+        "private LAN endpoint should load: {}",
+        ok_out.stderr
+    );
+}
+
+#[test]
+fn r2_timeout_kills_process_group_and_bounds_wall() {
+    let tmp = TempDir::new("r2-timeout-pg");
+    let platform = write_loose_platform(&tmp);
+    // The script backgrounds a `sleep 5` grandchild that inherits the pipe
+    // and the process group; timeout_s=1 must kill the whole group and the
+    // capture must return well under the 2.5s bound.
+    let ir = base_ir(
+        "timeout-pg",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "slow",
+            "build",
+            &[],
+            &[],
+            "none",
+            1,
+            command_action(&["sh", "-c", "sleep 5 & echo GRANDCHILD_MARKER; wait"]),
+            vec![],
+        )],
+        &["slow"],
+    );
+    let ir_path = write_ir(&tmp, "timeout-pg.json", &ir);
+
+    let started = std::time::Instant::now();
+    let out = run_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    let elapsed = started.elapsed();
+    assert_eq!(out.code, 6, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    assert!(
+        elapsed.as_secs_f64() < 2.5,
+        "capture took {elapsed:?}, process-group/drain bound violated"
+    );
+    let plan = parse_json_output(&out);
+    let slow = stage_json(&plan, "slow");
+    assert_eq!(slow["status"], "cannot_judge");
+    assert_eq!(slow["timed_out"], true);
+    assert_eq!(slow["exit_code"], 137);
+    let attempt = &slow["attempts"][0];
+    assert_eq!(attempt["timed_out"], true);
+    assert_eq!(attempt["exit_code"], 137);
+    assert!(
+        text(slow, "stdout_preview").contains("GRANDCHILD_MARKER"),
+        "preview={}",
+        slow["stdout_preview"]
+    );
+}
+
+#[test]
+fn r2_exit_code_six_and_red_green_host_fault_classification() {
+    let tmp = TempDir::new("r2-host-fault");
+    let platform = write_loose_platform(&tmp);
+
+    // No driver: explicit exit 6 -> CannotJudge exit 6 (not Rejected exit 1).
+    let exit6 = base_ir(
+        "exit6",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "j",
+            "judge",
+            &[],
+            &[],
+            "none",
+            10,
+            command_action(&["sh", "-c", "echo cannot-judge-detail; exit 6"]),
+            vec![],
+        )],
+        &["j"],
+    );
+    let exit6_path = write_ir(&tmp, "exit6.json", &exit6);
+    let out6 = run_pipeline(&exit6_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out6.code, 6, "stderr={}", out6.stderr);
+    let plan6 = parse_json_output(&out6);
+    assert_eq!(stage_json(&plan6, "j")["status"], "cannot_judge");
+
+    // red_before_green with attempt 1 timing out (host fault) and attempt 2
+    // green must be CannotJudge, never an Accepted red-then-green.
+    let rbg_script = r#"if [ "$SPAWN_GATE_ATTEMPT" = "1" ]; then sleep 5; fi; echo green-$SPAWN_GATE_ATTEMPT; exit 0"#;
+    let rbg = base_ir(
+        "rbg-fault",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "s",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            1,
+            command_action(&["sh", "-c", rbg_script]),
+            vec![json!({"kind": "red_before_green"})],
+        )],
+        &["s"],
+    );
+    let rbg_path = write_ir(&tmp, "rbg-fault.json", &rbg);
+    let started = std::time::Instant::now();
+    let out_rbg = run_pipeline(&rbg_path, &[flag("--trust-floor", &platform)]);
+    assert!(started.elapsed().as_secs_f64() < 4.0);
+    assert_eq!(
+        out_rbg.code, 6,
+        "stderr={}\nstdout={}",
+        out_rbg.stderr, out_rbg.stdout
+    );
+    let rbg_plan = parse_json_output(&out_rbg);
+    let s = stage_json(&rbg_plan, "s");
+    assert_eq!(s["status"], "cannot_judge");
+    assert!(
+        s["reasons"].as_array().unwrap().iter().any(|r| {
+            r["combinator"] == "red_before_green"
+                && r["verdict"] == "cannot_judge"
+                && r["message"].as_str().unwrap_or("").contains("host fault")
+        }),
+        "reasons={}",
+        s["reasons"]
+    );
+}
+
+#[test]
+fn r2_truncated_metric_evidence_fails_closed() {
+    let tmp = TempDir::new("r2-trunc-metric");
+    let platform = write_loose_platform(&tmp);
+    // Emit the metric line FIRST (so extraction finds it) then >256 KiB of
+    // output; the capture cap marks the result truncated and the metric guard
+    // must refuse acceptance -> CannotJudge exit 6.
+    let script = "echo 'METRIC trunc_m 1'; head -c 300000 /dev/zero | tr '\\0' 'x'";
+    let ir = base_ir(
+        "trunc-metric",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "m",
+            "benchmark",
+            &[],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", script]),
+            vec![guard("trunc_m", "le", 10.0)],
+        )],
+        &["m"],
+    );
+    let ir_path = write_ir(&tmp, "trunc.json", &ir);
+    let out = run_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 6, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let m = stage_json(&plan, "m");
+    assert_eq!(m["status"], "cannot_judge");
+    assert!(
+        m["reasons"].as_array().unwrap().iter().any(|r| {
+            r["combinator"] == "metric_guard"
+                && r["verdict"] == "cannot_judge"
+                && r["message"].as_str().unwrap_or("").contains("truncated")
+        }),
+        "reasons={}",
+        m["reasons"]
+    );
+}
+
+#[test]
+fn r2_workspace_root_scenario_cwd_cache_glob_and_confinement() {
+    let tmp = TempDir::new("r2-workspace");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+    // Repo-relative scenario script inside the canonical workspace.
+    let scenario = ws.join("scripts/run-scenario.sh");
+    fs::create_dir_all(scenario.parent().unwrap()).unwrap();
+    fs::write(&scenario, b"#!/bin/sh\necho SCENARIO_WS_OK; pwd\n").unwrap();
+    set_executable(&scenario);
+    // A cache-input manifest matched by a glob.
+    let manifest = ws.join("crates/spawn-gate/Cargo.toml");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(&manifest, b"[package]\nname = \"v1\"\n").unwrap();
+
+    // The IR lives OUTSIDE the workspace (in tmp root); scenario paths must
+    // resolve against --workspace, not the IR directory.
+    let ir = base_ir(
+        "ws-pipeline",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "sc",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            30,
+            json!({"kind": "scenario", "path": "scripts/run-scenario.sh"}),
+            vec![],
+        )],
+        &["sc"],
+    );
+    let ir_path = write_ir(&tmp, "ws-ir.json", &ir);
+
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let sc = stage_json(&plan, "sc");
+    assert_eq!(sc["status"], "accepted");
+    let preview = text(sc, "stdout_preview");
+    assert!(preview.contains("SCENARIO_WS_OK"), "preview={preview}");
+    // Direct execution cwd is the canonical workspace.
+    assert!(
+        preview.contains(&ws.display().to_string()),
+        "scenario pwd should be workspace {}, preview={preview}",
+        ws.display()
+    );
+    let key_v1 = text(sc, "cache_key");
+    assert_eq!(key_v1.len(), 64);
+
+    // Modifying a file matched by the cache glob changes the cache key.
+    let mut cache_ir = ir.clone();
+    cache_ir["stages"][0]["cache_inputs"] = json!(["crates/**/Cargo.toml"]);
+    let cache_path = write_ir(&tmp, "ws-cache.json", &cache_ir);
+    let cache_out1 = run_pipeline(
+        &cache_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(cache_out1.code, 0, "stderr={}", cache_out1.stderr);
+    let cache_plan1 = parse_json_output(&cache_out1);
+    let key_before = text(stage_json(&cache_plan1, "sc"), "cache_key");
+    fs::write(&manifest, b"[package]\nname = \"v2-changed\"\n").unwrap();
+    let cache_out2 = run_pipeline(
+        &cache_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(cache_out2.code, 0, "stderr={}", cache_out2.stderr);
+    let cache_plan2 = parse_json_output(&cache_out2);
+    let key_after = text(stage_json(&cache_plan2, "sc"), "cache_key");
+    assert_ne!(
+        key_before, key_after,
+        "glob-matched file bytes must feed the cache key"
+    );
+
+    // An explicit missing workspace is a setup error rc2.
+    let missing_ws = tmp.path().join("no-such-workspace");
+    let bad_ws_out = run_pipeline(
+        &ir_path,
+        &[
+            flag("--trust-floor", &platform),
+            flag("--workspace", &missing_ws),
+        ],
+    );
+    assert_eq!(bad_ws_out.code, 2);
+    assert!(
+        bad_ws_out.stderr.contains("canonicalize workspace"),
+        "stderr={}",
+        bad_ws_out.stderr
+    );
+
+    // A scenario symlink escaping the workspace is confined/rejected at
+    // resolution -> stage CannotJudge exit 6.
+    let link = ws.join("escape.sh");
+    std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+    let escape_ir = base_ir(
+        "ws-escape",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "sc",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            30,
+            json!({"kind": "scenario", "path": "escape.sh"}),
+            vec![],
+        )],
+        &["sc"],
+    );
+    let escape_path = write_ir(&tmp, "ws-escape.json", &escape_ir);
+    let escape_out = run_pipeline(
+        &escape_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(escape_out.code, 6, "stderr={}", escape_out.stderr);
+    let escape_plan = parse_json_output(&escape_out);
+    let esc_stage = stage_json(&escape_plan, "sc");
+    assert_eq!(esc_stage["status"], "cannot_judge");
+    assert!(
+        text(esc_stage, "reason").contains("escapes canonical workspace")
+            || esc_stage["reasons"].as_array().unwrap().iter().any(|r| {
+                r["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("escapes canonical workspace")
+            }),
+        "reason={}",
+        esc_stage["reason"]
+    );
+}
+
+#[test]
+fn r2_quorum_inline_downstream_nested_and_failure_threshold() {
+    let tmp = TempDir::new("r2-quorum-inline");
+    let platform = write_loose_platform(&tmp);
+
+    // Case A: 2/3 pass with required=2 settles the failing w2; a downstream
+    // stage `d` depending on q runs and observes q's accepted verdict.
+    let mut stages = vec![
+        stage(
+            "w1",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        ),
+        stage(
+            "w2",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", "echo worker-failed; exit 1"]),
+            vec![],
+        ),
+        stage(
+            "w3",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        ),
+        stage(
+            "q",
+            "judge",
+            &["w1", "w2", "w3"],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![json!({"kind": "quorum", "required": 2, "stages": ["w1", "w2", "w3"]})],
+        ),
+        stage(
+            "d",
+            "judge",
+            &["q"],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", "echo DOWNSTREAM_SETTLED_MARKER"]),
+            vec![],
+        ),
+    ];
+    let ir = base_ir(
+        "quorum-inline-downstream",
+        loose_floor(),
+        vec![],
+        stages.clone(),
+        &["w1", "w2", "w3", "q", "d"],
+    );
+    let ir_path = write_ir(&tmp, "q-down.json", &ir);
+    let out = run_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    assert_eq!(plan["overall"], "passed");
+    assert_eq!(stage_json(&plan, "w2")["status"], "rejected");
+    assert_eq!(stage_json(&plan, "q")["status"], "accepted");
+    let d = stage_json(&plan, "d");
+    assert_eq!(d["status"], "accepted");
+    assert!(text(d, "stdout_preview").contains("DOWNSTREAM_SETTLED_MARKER"));
+
+    // Case B: only 1/3 pass with required=2 -> quorum rejects q -> exit 1.
+    stages = vec![
+        stage(
+            "w1",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        ),
+        stage(
+            "w2",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", "exit 1"]),
+            vec![],
+        ),
+        stage(
+            "w3",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", "exit 1"]),
+            vec![],
+        ),
+        stage(
+            "q",
+            "judge",
+            &["w1", "w2", "w3"],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![json!({"kind": "quorum", "required": 2, "stages": ["w1", "w2", "w3"]})],
+        ),
+    ];
+    let ir_b = base_ir(
+        "quorum-inline-fail",
+        loose_floor(),
+        vec![],
+        stages,
+        &["w1", "w2", "w3", "q"],
+    );
+    let path_b = write_ir(&tmp, "q-fail.json", &ir_b);
+    let out_b = run_pipeline(&path_b, &[flag("--trust-floor", &platform)]);
+    assert_eq!(out_b.code, 1);
+    let plan_b = parse_json_output(&out_b);
+    assert_eq!(plan_b["overall"], "rejected");
+    assert_eq!(stage_json(&plan_b, "q")["status"], "rejected");
+
+    // Case C: nested quorum. q1 settles a 1/2 split (required 1) and is
+    // Accepted; q2's quorum names q1 and b1 (both pass) and its inline
+    // message observes `q1=accepted`.
+    let nested = vec![
+        stage(
+            "a1",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        ),
+        stage(
+            "a2",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            command_action(&["sh", "-c", "exit 1"]),
+            vec![],
+        ),
+        stage(
+            "q1",
+            "judge",
+            &["a1", "a2"],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![json!({"kind": "quorum", "required": 1, "stages": ["a1", "a2"]})],
+        ),
+        stage(
+            "b1",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        ),
+        stage(
+            "q2",
+            "judge",
+            &["q1", "b1"],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![json!({"kind": "quorum", "required": 2, "stages": ["q1", "b1"]})],
+        ),
+    ];
+    let ir_c = base_ir(
+        "quorum-nested",
+        loose_floor(),
+        vec![],
+        nested,
+        &["a1", "a2", "q1", "b1", "q2"],
+    );
+    let path_c = write_ir(&tmp, "q-nested.json", &ir_c);
+    let out_c = run_pipeline(&path_c, &[flag("--trust-floor", &platform)]);
+    assert_eq!(
+        out_c.code, 0,
+        "stderr={}\nstdout={}",
+        out_c.stderr, out_c.stdout
+    );
+    let plan_c = parse_json_output(&out_c);
+    assert_eq!(stage_json(&plan_c, "q1")["status"], "accepted");
+    let q2 = stage_json(&plan_c, "q2");
+    assert_eq!(q2["status"], "accepted");
+    assert!(
+        q2["reasons"].as_array().unwrap().iter().any(|r| {
+            r["combinator"] == "quorum"
+                && r["message"].as_str().unwrap_or("").contains("q1=accepted")
+                && r["message"].as_str().unwrap_or("").contains("quorum 2/2")
+        }),
+        "q2 reasons={}",
+        q2["reasons"]
+    );
+}
+
+/// The three Track 4A goldens, reconciled to the locked single-driver v1
+/// contract (one attempt-driving combinator per chain; metric guards and
+/// quorum remain non-driving). Wire field shapes are exactly those emitted by
+/// `spawn-dsl pipeline compile`; the kernel must parse and plan them.
+const LOCKED_SPAWN_RUST: &str = r#"{
+  "schema_version": 1, "name": "spawn-rust-workspace-locked", "version": 1,
+  "trust_floor": {
+    "protected_paths": ["crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/"],
+    "min_sandbox": "strict", "require_static_audit": true, "forbid_empty_tests": true,
+    "max_timeout_s": 3600
+  },
+  "plugins": [
+    {"name": "rust-clippy-runner", "kind": "executable", "entrypoint": "rsi/scenarios/check-clippy.sh",
+     "capabilities": ["clippy", "rustfmt", "cargo"], "sha256": null},
+    {"name": "rust-queue-gate-spec", "kind": "gate_spec", "entrypoint": "specs/gates/040-queue-core.gate",
+     "capabilities": ["scenario", "queue-core", "blackbox"], "sha256": null}
+  ],
+  "policies": {},
+  "stages": [
+    {"id": "kernel-static-audit", "kind": "static_audit", "depends_on": [], "when_changed": [],
+     "sandbox": "strict", "timeout_s": 900, "concurrency": "serial",
+     "cache_inputs": ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml"],
+     "env": {"CARGO_TARGET_DIR": "target", "RUSTUP_TOOLCHAIN": "1.95.0"},
+     "action": {"kind": "builtin", "name": "static_audit"}, "policy": []},
+    {"id": "rust-static-audit", "kind": "static_audit", "depends_on": ["kernel-static-audit"],
+     "when_changed": ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml"],
+     "sandbox": "strict", "timeout_s": 900, "concurrency": "serial",
+     "cache_inputs": ["Cargo.toml", "crates/**/Cargo.toml"],
+     "env": {"RUSTUP_TOOLCHAIN": "1.95.0"},
+     "action": {"kind": "plugin", "plugin": "rust-clippy-runner", "args": ["--workspace", "--all-targets"]},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "rust-build", "kind": "build", "depends_on": ["rust-static-audit"],
+     "when_changed": ["crates/**/*.rs", "Cargo.toml", "Cargo.lock"],
+     "sandbox": "strict", "timeout_s": 1200, "concurrency": "serial",
+     "cache_inputs": ["Cargo.toml", "Cargo.lock"], "env": {},
+     "action": {"kind": "command", "argv": ["cargo", "build", "--workspace", "--offline", "--locked"]},
+     "policy": []},
+    {"id": "rust-cargo-tests", "kind": "scenario", "depends_on": ["rust-build"],
+     "when_changed": ["crates/**/*.rs", "Cargo.lock"],
+     "sandbox": "strict", "timeout_s": 1800, "concurrency": "serial",
+     "cache_inputs": ["Cargo.lock", "crates/**/Cargo.toml"], "env": {},
+     "action": {"kind": "command", "argv": ["cargo", "test", "--workspace", "--offline", "--locked", "--", "--test-threads=1"]},
+     "policy": [
+       {"kind": "pass_k_of_n", "k": 3, "n": 3},
+       {"kind": "metric_guard", "metric": "rust_test_count", "op": "ge_baseline_ratio", "value": 0.98}
+     ]},
+    {"id": "rust-red-green", "kind": "scenario", "depends_on": ["rust-cargo-tests"],
+     "when_changed": ["crates/**/*.rs", "scripts/rsi/failed-tests.awk"],
+     "sandbox": "strict", "timeout_s": 900, "concurrency": "serial", "cache_inputs": [], "env": {},
+     "action": {"kind": "scenario", "path": "rsi/scenarios/check-tests.sh"},
+     "policy": [{"kind": "red_before_green"}]},
+    {"id": "rust-latency-bench", "kind": "benchmark", "depends_on": ["rust-cargo-tests"],
+     "when_changed": ["crates/spawn-core/**/*.rs"],
+     "sandbox": "strict", "timeout_s": 1200, "concurrency": "serial", "cache_inputs": ["Cargo.lock"], "env": {},
+     "action": {"kind": "builtin", "name": "rust-workspace-bench"},
+     "policy": [{"kind": "metric_guard", "metric": "p99_ms", "op": "le_baseline_ratio", "value": 1.1}]}
+  ],
+  "topo_order": ["kernel-static-audit", "rust-static-audit", "rust-build", "rust-cargo-tests", "rust-red-green", "rust-latency-bench"]
+}"#;
+
+const LOCKED_WEB_FRONTEND: &str = r#"{
+  "schema_version": 1, "name": "web-frontend-locked", "version": 1,
+  "trust_floor": {"protected_paths": ["web/"], "min_sandbox": "none",
+    "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 3600},
+  "plugins": [
+    {"name": "web-toolchain-gate", "kind": "executable", "entrypoint": "web-toolchain.sh",
+     "capabilities": ["tsc", "vite"], "sha256": null}
+  ],
+  "policies": {},
+  "stages": [
+    {"id": "web-typecheck", "kind": "static_audit", "depends_on": [], "when_changed": ["web/**/*.ts", "web/**/*.tsx"],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "serial", "cache_inputs": ["web/package.json"], "env": {},
+     "action": {"kind": "command", "argv": ["pnpm", "tsc", "--noEmit"]},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "web-unit-tests", "kind": "scenario", "depends_on": ["web-typecheck"],
+     "when_changed": ["web/**/*.ts", "web/**/*.tsx"],
+     "sandbox": "none", "timeout_s": 600, "concurrency": "serial", "cache_inputs": ["web/package.json", "web/pnpm-lock.yaml"], "env": {},
+     "action": {"kind": "command", "argv": ["pnpm", "test", "--", "--run"]},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "web-build-bundle", "kind": "build", "depends_on": ["web-unit-tests"], "when_changed": ["web/**"],
+     "sandbox": "none", "timeout_s": 600, "concurrency": "serial", "cache_inputs": ["web/vite.config.ts"], "env": {},
+     "action": {"kind": "command", "argv": ["pnpm", "build"]},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "web-toolchain-gate", "kind": "scenario", "depends_on": ["web-build-bundle"], "when_changed": ["web/**"],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "serial", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "web-toolchain-gate", "args": ["--check"]},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "web-bundle-size-judge", "kind": "judge", "depends_on": ["web-build-bundle"], "when_changed": ["web/dist/**"],
+     "sandbox": "none", "timeout_s": 120, "concurrency": "serial", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "web-toolchain-gate", "args": ["--bundle-size"]},
+     "policy": [{"kind": "metric_guard", "metric": "bundle_kb", "op": "le", "value": 512.0}]}
+  ],
+  "topo_order": ["web-typecheck", "web-unit-tests", "web-build-bundle", "web-toolchain-gate", "web-bundle-size-judge"]
+}"#;
+
+const LOCKED_POLYGLOT_SERVICE: &str = r#"{
+  "schema_version": 1, "name": "polyglot-service-locked", "version": 1,
+  "trust_floor": {"protected_paths": ["crates/", "services/"], "min_sandbox": "none",
+    "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 3600},
+  "plugins": [
+    {"name": "py-hot-reload", "kind": "executable", "entrypoint": "py-reload.sh", "capabilities": ["python"], "sha256": null},
+    {"name": "go-hot-reload", "kind": "executable", "entrypoint": "go-reload.sh", "capabilities": ["go"], "sha256": null},
+    {"name": "rust-hot-reload", "kind": "executable", "entrypoint": "rust-reload.sh", "capabilities": ["cargo"], "sha256": null},
+    {"name": "quorum-judge", "kind": "executable", "entrypoint": "quorum-judge.sh", "capabilities": ["judge"], "sha256": null}
+  ],
+  "policies": {},
+  "stages": [
+    {"id": "py-hot-reload", "kind": "scenario", "depends_on": [], "when_changed": ["services/py/**"],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "parallel", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "py-hot-reload", "args": []},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "go-hot-reload", "kind": "scenario", "depends_on": [], "when_changed": ["services/go/**"],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "parallel", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "go-hot-reload", "args": []},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "rust-hot-reload", "kind": "scenario", "depends_on": [], "when_changed": ["crates/**"],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "parallel", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "rust-hot-reload", "args": []},
+     "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]},
+    {"id": "quorum-judge", "kind": "judge",
+     "depends_on": ["py-hot-reload", "go-hot-reload", "rust-hot-reload"], "when_changed": [],
+     "sandbox": "none", "timeout_s": 300, "concurrency": "serial", "cache_inputs": [], "env": {},
+     "action": {"kind": "plugin", "plugin": "quorum-judge", "args": []},
+     "policy": [
+       {"kind": "quorum", "required": 2, "stages": ["py-hot-reload", "go-hot-reload", "rust-hot-reload"]},
+       {"kind": "metric_guard", "metric": "judge_latency_ms", "op": "le", "value": 5000.0},
+       {"kind": "metric_guard", "metric": "judge_coverage", "op": "ge", "value": 0.9}
+     ]}
+  ],
+  "topo_order": ["py-hot-reload", "go-hot-reload", "rust-hot-reload", "quorum-judge"]
+}"#;
+
+#[test]
+fn r2_cross_crate_locked_v1_fixtures_parse_and_plan() {
+    // Library parse: all three locked fixtures satisfy the strict v1 contract.
+    for (label, doc) in [
+        ("spawn-rust", LOCKED_SPAWN_RUST),
+        ("web-frontend", LOCKED_WEB_FRONTEND),
+        ("polyglot-service", LOCKED_POLYGLOT_SERVICE),
+    ] {
+        let ir = parse_pipeline_ir(doc)
+            .unwrap_or_else(|err| panic!("{label} locked fixture must parse: {err}"));
+        assert_eq!(ir.schema_version, 1);
+        assert_eq!(ir.version, 1);
+        // Every stage chain has at most one attempt driver.
+        for stage in &ir.stages {
+            let drivers = stage.policy.iter().filter(|p| p.drives_attempts()).count();
+            assert!(
+                drivers <= 1,
+                "{label}/{stage_id} has {drivers} drivers",
+                stage_id = stage.id
+            );
+        }
+    }
+
+    // The exact R1 offending multi-driver shapes emitted by the 4A goldens
+    // are now rejected by the locked kernel contract.
+    let r1_rust_tests = r#"{"kind":"pass_k_of_n","k":3,"n":3}"#;
+    let r1_retry = r#"{"kind":"retry_on_flake","max_retries":1}"#;
+    let bad = format!(
+        r#"{{"schema_version":1,"name":"bad","version":1,
+          "trust_floor":{{"protected_paths":[],"min_sandbox":"none","require_static_audit":false,"forbid_empty_tests":false,"max_timeout_s":100}},
+          "plugins":[],"policies":{{}},
+          "stages":[{{"id":"s","kind":"scenario","depends_on":[],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],"env":{{}},
+            "action":{{"kind":"command","argv":["true"]}},
+            "policy":[{r1_rust_tests},{r1_retry}]}}],
+          "topo_order":["s"]}}"#
+    );
+    assert!(
+        parse_pipeline_ir(&bad).is_err(),
+        "R1 multi-driver shape must stay rejected"
+    );
+
+    // CLI plan on the three fixtures with a permissive operator floor
+    // (the fixtures' own floors are preserved in the IR; the loose platform
+    // only relaxes the operator baseline for this shape-parity run).
+    let tmp = TempDir::new("r2-parity-fixtures");
+    let platform = write_loose_platform(&tmp);
+    for (label, doc) in [
+        ("spawn-rust", LOCKED_SPAWN_RUST),
+        ("web-frontend", LOCKED_WEB_FRONTEND),
+        ("polyglot-service", LOCKED_POLYGLOT_SERVICE),
+    ] {
+        let path = write_str_fixture(&tmp, &format!("{label}.json"), doc);
+        let out = plan_pipeline(&path, &[flag("--trust-floor", &platform)]);
+        assert_eq!(out.code, 0, "{label} plan failed: stderr={}", out.stderr);
+        let plan = parse_json_output(&out);
+        assert_eq!(plan["kind"], "spawn_gate_pipeline_plan");
+        assert_eq!(plan["schema_version"], 1);
+    }
+
+    // The polyglot quorum topology is valid (members are direct deps and
+    // precede the judge); its plan lists the quorum policy kind.
+    let poly_path = write_str_fixture(&tmp, "poly.json", LOCKED_POLYGLOT_SERVICE);
+    let poly_out = plan_pipeline(&poly_path, &[flag("--trust-floor", &platform)]);
+    let poly_plan = parse_json_output(&poly_out);
+    let judge = stage_json(&poly_plan, "quorum-judge");
+    assert_eq!(
+        judge["policy_kinds"],
+        json!(["quorum", "metric_guard", "metric_guard"])
+    );
+}
+
+/// Write a raw JSON fixture string into a TempDir (the harness helper takes
+/// `serde_json::Value`; this keeps the const fixtures verbatim).
+fn write_str_fixture(tmp: &TempDir, rel: &str, content: &str) -> PathBuf {
+    tmp.write_bytes(rel, content.as_bytes())
 }

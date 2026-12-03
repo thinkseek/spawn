@@ -17,6 +17,7 @@
 //! referenced stages settle (see [`crate::framework::dag`]).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -66,19 +67,55 @@ impl StageVerdict {
     }
 
     /// Severity rank used when combining several combinator verdicts.
-    /// Higher is more severe; the combined verdict takes the worst class
-    /// with explicit failure classes outranking `cannot_judge` when a hard
-    /// action failure is already present.
+    /// Higher is more severe; the ordering MUST match the precedence in
+    /// [`combine_verdicts`]: metric regression outranks main-red, which
+    /// outranks a plain rejection, which outranks cannot-judge (a host
+    /// fault is classified before combinators but a hard failure already
+    /// observed on evidence stays the stage verdict), then flaked, then
+    /// accepted.
     #[must_use]
     pub fn severity(self) -> u8 {
         match self {
             Self::Accepted => 0,
             Self::Flaked => 1,
-            Self::MetricRegression => 2,
-            Self::Rejected | Self::MainRed => 3,
-            Self::CannotJudge => 4,
+            Self::CannotJudge => 2,
+            Self::Rejected => 3,
+            Self::MainRed => 4,
+            Self::MetricRegression => 5,
         }
     }
+}
+
+/// Whether an attempt is a host/execution fault that must be classified as
+/// [`StageVerdict::CannotJudge`] before any attempt-driving combinator
+/// interprets its exit color: a timeout kill or the kernel's cannot-judge
+/// exit code `6` (sandbox/wrapper setup faults arrive as `Err` from the
+/// executor and are handled by the DAG directly).
+#[must_use]
+pub fn attempt_is_host_fault(attempt: &StageExecResult) -> bool {
+    attempt.timed_out || attempt.exit_code == 6
+}
+
+/// Human-readable description of the first host fault in an attempt list.
+#[must_use]
+pub fn first_host_fault(attempts: &[StageExecResult]) -> Option<String> {
+    attempts.iter().enumerate().find_map(|(idx, attempt)| {
+        if attempt.timed_out {
+            Some(format!(
+                "attempt {} timed out after {}ms (exit_code={})",
+                idx + 1,
+                attempt.duration_ms,
+                attempt.exit_code
+            ))
+        } else if attempt.exit_code == 6 {
+            Some(format!(
+                "attempt {} exited with cannot-judge code 6",
+                idx + 1
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 /// One human/audit-readable policy evaluation line.
@@ -371,16 +408,17 @@ pub fn load_baseline_metrics(path: Option<&Path>) -> Result<BTreeMap<String, f64
     Ok(baselines)
 }
 
-/// Pick the stdout that best represents a stage's evidence: the last
+/// Pick the attempt that best represents a stage's evidence: the last
 /// successful attempt, falling back to the final attempt.
-fn representative_stdout(attempts: &[StageExecResult]) -> &str {
+fn representative_attempt(attempts: &[StageExecResult]) -> Option<&StageExecResult> {
     if let Some(ok) = attempts.iter().rev().find(|a| attempt_succeeded(a)) {
-        return &ok.stdout;
+        return Some(ok);
     }
-    attempts.last().map_or("", |a| a.stdout.as_str())
+    attempts.last()
 }
 
 /// Evaluate a single `metric_guard` combinator.
+#[allow(clippy::too_many_lines)] // one arm per operator plus overflow/truncation fail-closed paths
 fn evaluate_metric_guard(
     metric: &str,
     op: super::ir::MetricOp,
@@ -388,7 +426,34 @@ fn evaluate_metric_guard(
     attempts: &[StageExecResult],
     baseline: &BTreeMap<String, f64>,
 ) -> (StageVerdict, PolicyReason, Option<MetricObservation>) {
-    let stdout = representative_stdout(attempts);
+    let Some(representative) = representative_attempt(attempts) else {
+        return (
+            StageVerdict::CannotJudge,
+            PolicyReason {
+                combinator: "metric_guard".to_string(),
+                verdict: StageVerdict::CannotJudge,
+                message: format!("metric `{metric}` has no recorded attempts"),
+            },
+            None,
+        );
+    };
+    // Truncated evidence (output cap or bounded-drain timeout) is incomplete:
+    // a metric guard must never accept on a partial stream.
+    if representative.truncated {
+        return (
+            StageVerdict::CannotJudge,
+            PolicyReason {
+                combinator: "metric_guard".to_string(),
+                verdict: StageVerdict::CannotJudge,
+                message: format!(
+                    "metric `{metric}` evidence was truncated (output cap or drain timeout); \
+                     refusing to judge a metric guard on incomplete output"
+                ),
+            },
+            None,
+        );
+    }
+    let stdout = &representative.stdout;
     let observation = match extract_metric(metric, stdout) {
         MetricExtract::Found(obs) => obs,
         MetricExtract::Missing => {
@@ -419,7 +484,30 @@ fn evaluate_metric_guard(
         super::ir::MetricOp::Le | super::ir::MetricOp::Ge => threshold_value,
         super::ir::MetricOp::LeBaselineRatio | super::ir::MetricOp::GeBaselineRatio => {
             match baseline.get(metric) {
-                Some(base) if base.is_finite() && *base != 0.0 => threshold_value * base,
+                Some(base) if base.is_finite() && *base != 0.0 => {
+                    let bound = threshold_value * base;
+                    // Multiplication of two finite operands can still overflow
+                    // to infinity (or produce NaN); fail closed as cannot-judge
+                    // instead of comparing against an infinite bound.
+                    if !bound.is_finite() {
+                        return (
+                            StageVerdict::CannotJudge,
+                            PolicyReason {
+                                combinator: "metric_guard".to_string(),
+                                verdict: StageVerdict::CannotJudge,
+                                message: format!(
+                                    "metric_guard `{}` bound overflow: {} * baseline {} is not \
+                                     finite",
+                                    op.as_wire(),
+                                    threshold_value,
+                                    base
+                                ),
+                            },
+                            Some(observation),
+                        );
+                    }
+                    bound
+                }
                 Some(_) => {
                     return (
                         StageVerdict::CannotJudge,
@@ -491,8 +579,9 @@ fn evaluate_metric_guard(
 }
 
 /// Combine per-combinator verdicts into the stage verdict using the explicit
-/// failure-class precedence described in [`StageVerdict`].
-fn combine_verdicts(verdicts: &[StageVerdict]) -> StageVerdict {
+/// failure-class precedence described in [`StageVerdict::severity`].
+#[must_use]
+pub fn combine_verdicts(verdicts: &[StageVerdict]) -> StageVerdict {
     if verdicts
         .iter()
         .any(|v| matches!(v, StageVerdict::MetricRegression))
@@ -518,9 +607,10 @@ fn combine_verdicts(verdicts: &[StageVerdict]) -> StageVerdict {
 /// attempts.
 ///
 /// The attempt-driving combinator owns the attempt budget; metric guards are
-/// evaluated over the captured output; `quorum` combinators are intentionally
-/// skipped here and applied by the DAG scheduler after the referenced stages
-/// settle.
+/// evaluated over the captured output. `quorum` combinators are evaluated
+/// inline by the DAG scheduler at the moment the quorum stage executes (its
+/// member records are already settled in earlier waves) and merged into the
+/// returned decision by the caller.
 #[must_use]
 #[allow(clippy::too_many_lines)] // one ordered arm per combinator keeps the verdict table explicit
 #[allow(clippy::cast_possible_truncation)] // k/n are validated vote bounds on the 64-bit host
@@ -549,45 +639,69 @@ pub fn evaluate_stage_policies(
                     codes.push(attempt.exit_code.to_string());
                 }
             }
-            let verdict = if passed >= *k {
-                StageVerdict::Accepted
+            let tally = format!(
+                "passed {passed}/{n} attempts (require k={k}); exit codes [{}]",
+                codes.join(", ")
+            );
+            // Host faults are classified BEFORE vote counting: a timeout or
+            // exit-6 attempt is a kernel/host fault, never an ordinary vote.
+            if let Some(fault) = first_host_fault(attempts) {
+                let verdict = StageVerdict::CannotJudge;
+                reasons.push(PolicyReason {
+                    combinator: "pass_k_of_n".to_string(),
+                    verdict,
+                    message: format!("host fault before k-of-n classification: {fault}; {tally}"),
+                });
+                verdicts.push(verdict);
             } else {
-                StageVerdict::Rejected
-            };
-            reasons.push(PolicyReason {
-                combinator: "pass_k_of_n".to_string(),
-                verdict,
-                message: format!(
-                    "passed {passed}/{n} attempts (require k={k}); exit codes [{}]",
-                    codes.join(", ")
-                ),
-            });
-            verdicts.push(verdict);
+                let verdict = if passed >= *k {
+                    StageVerdict::Accepted
+                } else {
+                    StageVerdict::Rejected
+                };
+                reasons.push(PolicyReason {
+                    combinator: "pass_k_of_n".to_string(),
+                    verdict,
+                    message: tally,
+                });
+                verdicts.push(verdict);
+            }
         }
         Some(PolicyCombinatorIr::RedBeforeGreen) => {
             let first = attempts.first();
             let second = attempts.get(1);
+            let fault = first_host_fault(attempts);
             let verdict = match (first, second) {
                 (Some(a), Some(b)) => {
-                    let first_red = !attempt_succeeded(a);
-                    let second_green = attempt_succeeded(b);
-                    if !first_red {
-                        StageVerdict::MainRed
-                    } else if !second_green {
-                        StageVerdict::Rejected
+                    // A host fault on either color attempt must never satisfy
+                    // the red/green contract: `red_seen` requires a real gate
+                    // or test failure verdict.
+                    if attempt_is_host_fault(a) || attempt_is_host_fault(b) {
+                        StageVerdict::CannotJudge
                     } else {
-                        StageVerdict::Accepted
+                        let first_red = !attempt_succeeded(a);
+                        let second_green = attempt_succeeded(b);
+                        if !first_red {
+                            StageVerdict::MainRed
+                        } else if !second_green {
+                            StageVerdict::Rejected
+                        } else {
+                            StageVerdict::Accepted
+                        }
                     }
                 }
                 _ => StageVerdict::CannotJudge,
             };
-            let detail = match (first, second) {
+            let mut detail = match (first, second) {
                 (Some(a), Some(b)) => format!(
                     "attempt1 exit={} timed_out={}; attempt2 exit={} timed_out={}",
                     a.exit_code, a.timed_out, b.exit_code, b.timed_out
                 ),
                 _ => "red_before_green requires two recorded attempts".to_string(),
             };
+            if let Some(fault) = &fault {
+                let _ = write!(detail, "; host fault: {fault}");
+            }
             reasons.push(PolicyReason {
                 combinator: "red_before_green".to_string(),
                 verdict,
@@ -596,53 +710,67 @@ pub fn evaluate_stage_policies(
             verdicts.push(verdict);
         }
         Some(PolicyCombinatorIr::RetryOnFlake { max_retries }) => {
-            let first_ok = attempts.first().is_some_and(attempt_succeeded);
-            if first_ok {
+            // Host faults precede retry semantics: a timeout/exit-6 is not a
+            // flaky gate failure that a retry may paper over into success.
+            if let Some(fault) = first_host_fault(attempts) {
+                let verdict = StageVerdict::CannotJudge;
                 reasons.push(PolicyReason {
                     combinator: "retry_on_flake".to_string(),
-                    verdict: StageVerdict::Accepted,
-                    message: "first attempt succeeded; no retry needed".to_string(),
+                    verdict,
+                    message: format!(
+                        "host fault before retry classification (max_retries={max_retries}): {fault}"
+                    ),
                 });
-                verdicts.push(StageVerdict::Accepted);
+                verdicts.push(verdict);
             } else {
-                let recovered_at = attempts
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find(|(_, a)| attempt_succeeded(a))
-                    .map(|(idx, _)| idx + 1);
-                if let Some(attempt_no) = recovered_at {
+                let first_ok = attempts.first().is_some_and(attempt_succeeded);
+                if first_ok {
                     reasons.push(PolicyReason {
                         combinator: "retry_on_flake".to_string(),
-                        verdict: StageVerdict::Flaked,
-                        message: format!(
-                            "first attempt failed; recovered on attempt {attempt_no} \
-                             (max_retries={max_retries})"
-                        ),
+                        verdict: StageVerdict::Accepted,
+                        message: "first attempt succeeded; no retry needed".to_string(),
                     });
-                    verdicts.push(StageVerdict::Flaked);
+                    verdicts.push(StageVerdict::Accepted);
                 } else {
-                    let codes: Vec<String> = attempts
+                    let recovered_at = attempts
                         .iter()
-                        .map(|a| {
-                            if a.timed_out {
-                                "timeout".to_string()
-                            } else {
-                                a.exit_code.to_string()
-                            }
-                        })
-                        .collect();
-                    reasons.push(PolicyReason {
-                        combinator: "retry_on_flake".to_string(),
-                        verdict: StageVerdict::Rejected,
-                        message: format!(
-                            "all {} attempts failed after max_retries={max_retries}; \
-                             exit codes [{}]",
-                            attempts.len(),
-                            codes.join(", ")
-                        ),
-                    });
-                    verdicts.push(StageVerdict::Rejected);
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, a)| attempt_succeeded(a))
+                        .map(|(idx, _)| idx + 1);
+                    if let Some(attempt_no) = recovered_at {
+                        reasons.push(PolicyReason {
+                            combinator: "retry_on_flake".to_string(),
+                            verdict: StageVerdict::Flaked,
+                            message: format!(
+                                "first attempt failed; recovered on attempt {attempt_no} \
+                                 (max_retries={max_retries})"
+                            ),
+                        });
+                        verdicts.push(StageVerdict::Flaked);
+                    } else {
+                        let codes: Vec<String> = attempts
+                            .iter()
+                            .map(|a| {
+                                if a.timed_out {
+                                    "timeout".to_string()
+                                } else {
+                                    a.exit_code.to_string()
+                                }
+                            })
+                            .collect();
+                        reasons.push(PolicyReason {
+                            combinator: "retry_on_flake".to_string(),
+                            verdict: StageVerdict::Rejected,
+                            message: format!(
+                                "all {} attempts failed after max_retries={max_retries}; \
+                                 exit codes [{}]",
+                                attempts.len(),
+                                codes.join(", ")
+                            ),
+                        });
+                        verdicts.push(StageVerdict::Rejected);
+                    }
                 }
             }
         }
@@ -650,6 +778,7 @@ pub fn evaluate_stage_policies(
             // `drives_attempts()` is false for these; unreachable as `driver`.
             let verdict = match attempts.first() {
                 Some(a) if attempt_succeeded(a) => StageVerdict::Accepted,
+                Some(a) if attempt_is_host_fault(a) => StageVerdict::CannotJudge,
                 Some(_) => StageVerdict::Rejected,
                 None => StageVerdict::CannotJudge,
             };
@@ -658,7 +787,9 @@ pub fn evaluate_stage_policies(
         None => {
             let verdict = match attempts.first() {
                 Some(a) if attempt_succeeded(a) => StageVerdict::Accepted,
-                Some(a) if a.timed_out => StageVerdict::CannotJudge,
+                // Timeout AND the cannot-judge exit code 6 both classify as
+                // CannotJudge (CLI exit 6), never as a plain Rejected (exit 1).
+                Some(a) if attempt_is_host_fault(a) => StageVerdict::CannotJudge,
                 Some(_) => StageVerdict::Rejected,
                 None => StageVerdict::CannotJudge,
             };
@@ -668,6 +799,9 @@ pub fn evaluate_stage_policies(
                 }
                 Some(a) if a.timed_out => {
                     format!("single attempt timed out after {}ms", a.duration_ms)
+                }
+                Some(a) if a.exit_code == 6 => {
+                    "single attempt exited with cannot-judge code 6".to_string()
                 }
                 Some(a) => format!("single attempt exited with code {}", a.exit_code),
                 None => "no attempts were recorded".to_string(),
@@ -693,11 +827,32 @@ pub fn evaluate_stage_policies(
         }
     }
 
-    PolicyDecision {
+    let mut decision = PolicyDecision {
         verdict: combine_verdicts(&verdicts),
         reasons,
         metrics,
+    };
+
+    // Final fail-closed gate: a host fault in any recorded attempt can never
+    // be absorbed into an Accepted/Flaked stage verdict by another combinator.
+    if let Some(fault) = first_host_fault(attempts)
+        && matches!(
+            decision.verdict,
+            StageVerdict::Accepted | StageVerdict::Flaked
+        )
+    {
+        decision.verdict = StageVerdict::CannotJudge;
+        decision.reasons.push(PolicyReason {
+            combinator: "host_fault".to_string(),
+            verdict: StageVerdict::CannotJudge,
+            message: format!(
+                "stage evidence contains a host fault; overriding passing combinator \
+                 verdict: {fault}"
+            ),
+        });
     }
+
+    decision
 }
 
 #[cfg(test)]
@@ -870,5 +1025,148 @@ mod tests {
         assert_close(loaded["p99_ms"], 100.0);
         assert_close(loaded["qps"], 50.0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn severity_order_matches_combine_precedence() {
+        // Rank order must be strictly increasing along the combine precedence.
+        let order = [
+            StageVerdict::Accepted,
+            StageVerdict::Flaked,
+            StageVerdict::CannotJudge,
+            StageVerdict::Rejected,
+            StageVerdict::MainRed,
+            StageVerdict::MetricRegression,
+        ];
+        for window in order.windows(2) {
+            assert!(
+                window[0].severity() < window[1].severity(),
+                "{:?} should rank below {:?}",
+                window[0],
+                window[1]
+            );
+        }
+        assert_eq!(
+            combine_verdicts(&[StageVerdict::CannotJudge, StageVerdict::Rejected]),
+            StageVerdict::Rejected
+        );
+        assert_eq!(
+            combine_verdicts(&[StageVerdict::Rejected, StageVerdict::MainRed]),
+            StageVerdict::MainRed
+        );
+        assert_eq!(
+            combine_verdicts(&[StageVerdict::MainRed, StageVerdict::MetricRegression]),
+            StageVerdict::MetricRegression
+        );
+        assert_eq!(
+            combine_verdicts(&[StageVerdict::Flaked, StageVerdict::CannotJudge]),
+            StageVerdict::CannotJudge
+        );
+    }
+
+    #[test]
+    fn exit_code_six_and_timeout_are_host_faults() {
+        assert!(attempt_is_host_fault(&result(6, "")));
+        let mut timed = result(137, "");
+        timed.timed_out = true;
+        assert!(attempt_is_host_fault(&timed));
+        assert!(!attempt_is_host_fault(&result(1, "")));
+        assert!(!attempt_is_host_fault(&result(0, "")));
+    }
+
+    #[test]
+    fn no_driver_exit_six_is_cannot_judge_not_rejected() {
+        let decision = evaluate_stage_policies(&[], &[result(6, "judge fault")], &BTreeMap::new());
+        assert_eq!(decision.verdict, StageVerdict::CannotJudge);
+        assert!(decision.reasons[0].message.contains("code 6"));
+    }
+
+    #[test]
+    fn red_before_green_host_fault_never_counts_as_red() {
+        let policies = vec![PolicyCombinatorIr::RedBeforeGreen];
+        // Attempt 1 times out (host fault), attempt 2 is green: the timeout
+        // must NOT satisfy the required red -> CannotJudge.
+        let mut first_timeout = result(137, "");
+        first_timeout.timed_out = true;
+        let decision = evaluate_stage_policies(
+            &policies,
+            &[first_timeout, result(0, "green")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(decision.verdict, StageVerdict::CannotJudge);
+        assert!(decision.reasons[0].message.contains("host fault"));
+
+        // Genuine red on attempt 1 but exit-6 host fault on attempt 2.
+        let decision2 = evaluate_stage_policies(
+            &policies,
+            &[result(1, "red"), result(6, "")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(decision2.verdict, StageVerdict::CannotJudge);
+    }
+
+    #[test]
+    fn pass_k_of_n_host_fault_forces_cannot_judge() {
+        let policies = vec![PolicyCombinatorIr::PassKOfN { k: 2, n: 3 }];
+        let mut fault = result(137, "");
+        fault.timed_out = true;
+        // Two successful votes plus one timeout: host fault dominates.
+        let attempts = vec![result(0, ""), fault, result(0, "")];
+        let decision = evaluate_stage_policies(&policies, &attempts, &BTreeMap::new());
+        assert_eq!(decision.verdict, StageVerdict::CannotJudge);
+    }
+
+    #[test]
+    fn retry_host_fault_is_cannot_judge_even_if_later_attempt_passes() {
+        let policies = vec![PolicyCombinatorIr::RetryOnFlake { max_retries: 2 }];
+        let mut fault = result(137, "");
+        fault.timed_out = true;
+        let decision = evaluate_stage_policies(
+            &policies,
+            &[fault, result(0, "recovered")],
+            &BTreeMap::new(),
+        );
+        assert_eq!(decision.verdict, StageVerdict::CannotJudge);
+    }
+
+    #[test]
+    fn metric_ratio_overflow_and_truncation_fail_closed() {
+        let guard = vec![PolicyCombinatorIr::MetricGuard {
+            metric: "m".to_string(),
+            op: MetricOp::LeBaselineRatio,
+            value: 1e308,
+        }];
+        let mut baseline = BTreeMap::new();
+        baseline.insert("m".to_string(), 1e308);
+        let decision = evaluate_stage_policies(&guard, &[result(0, "METRIC m 1\n")], &baseline);
+        assert_eq!(decision.verdict, StageVerdict::CannotJudge);
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|r| r.message.contains("overflow"))
+        );
+
+        let truncated = StageExecResult {
+            exit_code: 0,
+            stdout: "METRIC m 1\n".to_string(),
+            stderr: String::new(),
+            duration_ms: 1,
+            timed_out: false,
+            truncated: true,
+        };
+        let absolute = vec![PolicyCombinatorIr::MetricGuard {
+            metric: "m".to_string(),
+            op: MetricOp::Le,
+            value: 10.0,
+        }];
+        let decision2 = evaluate_stage_policies(&absolute, &[truncated], &BTreeMap::new());
+        assert_eq!(decision2.verdict, StageVerdict::CannotJudge);
+        assert!(
+            decision2
+                .reasons
+                .iter()
+                .any(|r| r.message.contains("truncated"))
+        );
     }
 }

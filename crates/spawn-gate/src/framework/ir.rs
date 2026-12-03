@@ -23,6 +23,25 @@ use thiserror::Error;
 /// The only accepted pipeline schema version.
 pub const PIPELINE_SCHEMA_VERSION: u64 = 1;
 
+/// The only accepted pipeline document `version` (the IR contract is v1).
+pub const PIPELINE_DOC_VERSION: u64 = 1;
+
+/// Maximum `n` (and `k`) accepted by `pass_k_of_n` (deterministic DoS bound).
+pub const MAX_PASS_N: u64 = 16;
+
+/// Maximum `max_retries` accepted by `retry_on_flake` (total attempts <= 17).
+pub const MAX_RETRY_ATTEMPTS: u64 = 16;
+
+/// Maximum combinators attached to a single stage/policy chain.
+pub const MAX_STAGE_COMBINATORS: usize = 32;
+
+/// Maximum total combinator entries across every stage chain and named policy
+/// bundle in one IR document (expanded policy surface bound).
+pub const MAX_TOTAL_EXPANDED_COMBINATORS: usize = 256;
+
+/// Maximum identifier length in **bytes** (the contract counts wire bytes).
+pub const MAX_IDENTIFIER_BYTES: usize = 64;
+
 /// Errors produced while parsing or validating a [`GatePipelineIr`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum IrError {
@@ -360,16 +379,19 @@ impl PolicyCombinatorIr {
     }
 
     /// Validate the combinator's internal bounds and references.
+    ///
+    /// Quorum topology (ordering/dependency edges) is validated separately
+    /// with the owning stage context via [`validate_quorum_topology`].
     pub fn validate(&self, stage_ids: &BTreeSet<String>) -> Result<(), IrError> {
         match self {
             Self::PassKOfN { k, n } => {
-                if *n == 0 {
+                if *n < 1 || *n > MAX_PASS_N {
                     return Err(IrError::Bound {
                         context: "pass_k_of_n".to_string(),
-                        detail: "n must be >= 1".to_string(),
+                        detail: format!("n must satisfy 1 <= n <= {MAX_PASS_N} (got {n})"),
                     });
                 }
-                if *k == 0 || *k > *n {
+                if *k < 1 || *k > *n {
                     return Err(IrError::Bound {
                         context: "pass_k_of_n".to_string(),
                         detail: format!("require 1 <= k <= n, got k={k} n={n}"),
@@ -377,11 +399,12 @@ impl PolicyCombinatorIr {
                 }
             }
             Self::RetryOnFlake { max_retries } => {
-                if *max_retries > MAX_RETRY_ATTEMPTS {
+                if *max_retries < 1 || *max_retries > MAX_RETRY_ATTEMPTS {
                     return Err(IrError::Bound {
                         context: "retry_on_flake".to_string(),
                         detail: format!(
-                            "max_retries must be <= {MAX_RETRY_ATTEMPTS} (got {max_retries})"
+                            "max_retries must satisfy 1 <= max_retries <= {MAX_RETRY_ATTEMPTS} \
+                             (got {max_retries})"
                         ),
                     });
                 }
@@ -414,6 +437,30 @@ impl PolicyCombinatorIr {
                         detail: "quorum must name at least one stage".to_string(),
                     });
                 }
+                if stages.len() as u64 > MAX_PASS_N {
+                    return Err(IrError::Bound {
+                        context: "quorum".to_string(),
+                        detail: format!(
+                            "quorum may reference at most {MAX_PASS_N} stages (got {})",
+                            stages.len()
+                        ),
+                    });
+                }
+                let mut distinct: BTreeSet<&str> = BTreeSet::new();
+                for id in stages {
+                    if !distinct.insert(id.as_str()) {
+                        return Err(IrError::Field {
+                            field: "quorum.stages".to_string(),
+                            detail: format!("quorum stages must be distinct; duplicate `{id}`"),
+                        });
+                    }
+                    if !stage_ids.contains(id) {
+                        return Err(IrError::Field {
+                            field: "quorum.stages".to_string(),
+                            detail: format!("quorum references unknown stage `{id}`"),
+                        });
+                    }
+                }
                 if *required > stages.len() as u64 {
                     return Err(IrError::Bound {
                         context: "quorum".to_string(),
@@ -423,23 +470,12 @@ impl PolicyCombinatorIr {
                         ),
                     });
                 }
-                for id in stages {
-                    if !stage_ids.contains(id) {
-                        return Err(IrError::Field {
-                            field: "quorum.stages".to_string(),
-                            detail: format!("quorum references unknown stage `{id}`"),
-                        });
-                    }
-                }
             }
             Self::RedBeforeGreen => {}
         }
         Ok(())
     }
 }
-
-/// Maximum retry budget accepted by the kernel (deterministic DoS bound).
-pub const MAX_RETRY_ATTEMPTS: u64 = 16;
 
 /// One pipeline stage definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -495,20 +531,65 @@ pub struct GatePipelineIr {
 // Strict deserialization of the flat tagged enums via raw DTOs
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Strict deserialization of the flat tagged enums via per-variant DTOs.
+//
+// Each wire variant is parsed into its own `#[serde(deny_unknown_fields)]`
+// DTO, so a field belonging to a *different* variant (e.g. `argv` on a
+// `builtin` action or `k` on `red_before_green`) is rejected instead of
+// being silently swallowed. `args` on a `plugin` action is required and
+// must be a JSON array (never null/missing).
+// ---------------------------------------------------------------------------
+
+/// Extract the `kind` tag from a JSON object without consuming the value.
+fn extract_kind(value: &serde_json::Value, what: &str) -> Result<String, IrError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| IrError::Json(format!("{what} must be a JSON object")))?;
+    match obj.get("kind") {
+        Some(serde_json::Value::String(kind)) if !kind.is_empty() => Ok(kind.clone()),
+        Some(_) => Err(IrError::Field {
+            field: format!("{what}.kind"),
+            detail: "`kind` must be a non-empty string".to_string(),
+        }),
+        None => Err(IrError::Field {
+            field: format!("{what}.kind"),
+            detail: "missing required `kind` tag".to_string(),
+        }),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAction {
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct BuiltinActionDto {
     kind: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    argv: Option<Vec<String>>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    plugin: Option<String>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct CommandActionDto {
+    kind: String,
+    argv: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct ScenarioActionDto {
+    kind: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct PluginActionDto {
+    kind: String,
+    plugin: String,
+    args: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for StageActionIr {
@@ -516,36 +597,37 @@ impl<'de> Deserialize<'de> for StageActionIr {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawAction::deserialize(deserializer)?;
-        Self::from_raw(raw).map_err(serde::de::Error::custom)
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
 impl StageActionIr {
-    fn from_raw(raw: RawAction) -> Result<Self, IrError> {
-        match raw.kind.as_str() {
+    /// Parse a raw JSON action value with strict per-variant field sets.
+    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, IrError> {
+        let kind = extract_kind(value, "action")?;
+        match kind.as_str() {
             "builtin" => {
-                let name = raw
-                    .name
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| IrError::Field {
+                let dto: BuiltinActionDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid builtin action: {err}")))?;
+                if dto.name.is_empty() {
+                    return Err(IrError::Field {
                         field: "action.name".to_string(),
                         detail: "builtin action requires a non-empty `name`".to_string(),
-                    })?;
-                Ok(Self::Builtin { name })
+                    });
+                }
+                Ok(Self::Builtin { name: dto.name })
             }
             "command" => {
-                let argv = raw.argv.ok_or_else(|| IrError::Field {
-                    field: "action.argv".to_string(),
-                    detail: "command action requires `argv`".to_string(),
-                })?;
-                if argv.is_empty() {
+                let dto: CommandActionDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid command action: {err}")))?;
+                if dto.argv.is_empty() {
                     return Err(IrError::Field {
                         field: "action.argv".to_string(),
                         detail: "command argv must be non-empty".to_string(),
                     });
                 }
-                for arg in &argv {
+                for arg in &dto.argv {
                     if arg.contains('\0') {
                         return Err(IrError::Field {
                             field: "action.argv".to_string(),
@@ -553,29 +635,30 @@ impl StageActionIr {
                         });
                     }
                 }
-                Ok(Self::Command { argv })
+                Ok(Self::Command { argv: dto.argv })
             }
             "scenario" => {
-                let path = raw
-                    .path
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| IrError::Field {
+                let dto: ScenarioActionDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid scenario action: {err}")))?;
+                if dto.path.is_empty() {
+                    return Err(IrError::Field {
                         field: "action.path".to_string(),
                         detail: "scenario action requires a non-empty `path`".to_string(),
-                    })?;
-                validate_relative_safe_path(&path)?;
-                Ok(Self::Scenario { path })
+                    });
+                }
+                validate_relative_safe_path(&dto.path)?;
+                Ok(Self::Scenario { path: dto.path })
             }
             "plugin" => {
-                let plugin =
-                    raw.plugin
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| IrError::Field {
-                            field: "action.plugin".to_string(),
-                            detail: "plugin action requires a non-empty `plugin` name".to_string(),
-                        })?;
-                let args = raw.args.unwrap_or_default();
-                for arg in &args {
+                let dto: PluginActionDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid plugin action: {err}")))?;
+                if dto.plugin.is_empty() {
+                    return Err(IrError::Field {
+                        field: "action.plugin".to_string(),
+                        detail: "plugin action requires a non-empty `plugin` name".to_string(),
+                    });
+                }
+                for arg in &dto.args {
                     if arg.contains('\0') {
                         return Err(IrError::Field {
                             field: "action.args".to_string(),
@@ -583,7 +666,10 @@ impl StageActionIr {
                         });
                     }
                 }
-                Ok(Self::Plugin { plugin, args })
+                Ok(Self::Plugin {
+                    plugin: dto.plugin,
+                    args: dto.args,
+                })
             }
             other => Err(IrError::Field {
                 field: "action.kind".to_string(),
@@ -626,24 +712,45 @@ impl Serialize for StageActionIr {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawPolicy {
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct PassKOfNDto {
     kind: String,
-    #[serde(default)]
-    k: Option<u64>,
-    #[serde(default)]
-    n: Option<u64>,
-    #[serde(default)]
-    max_retries: Option<u64>,
-    #[serde(default)]
-    metric: Option<String>,
-    #[serde(default)]
-    op: Option<String>,
-    #[serde(default)]
-    value: Option<f64>,
-    #[serde(default)]
-    required: Option<u64>,
-    #[serde(default)]
-    stages: Option<Vec<String>>,
+    k: u64,
+    n: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct RedBeforeGreenDto {
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct RetryOnFlakeDto {
+    kind: String,
+    max_retries: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct MetricGuardDto {
+    kind: String,
+    metric: String,
+    op: String,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // `kind` is part of the strict per-variant wire shape; the tag is matched before DTO parse
+struct QuorumDto {
+    kind: String,
+    required: u64,
+    stages: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for PolicyCombinatorIr {
@@ -651,46 +758,47 @@ impl<'de> Deserialize<'de> for PolicyCombinatorIr {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawPolicy::deserialize(deserializer)?;
-        Self::from_raw(raw).map_err(serde::de::Error::custom)
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
 impl PolicyCombinatorIr {
-    fn from_raw(raw: RawPolicy) -> Result<Self, IrError> {
-        match raw.kind.as_str() {
+    /// Parse a raw JSON combinator value with strict per-variant field sets.
+    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, IrError> {
+        let kind = extract_kind(value, "policy")?;
+        match kind.as_str() {
             "pass_k_of_n" => {
-                let k = raw.k.ok_or_else(|| IrError::Field {
-                    field: "policy.k".to_string(),
-                    detail: "pass_k_of_n requires `k`".to_string(),
-                })?;
-                let n = raw.n.ok_or_else(|| IrError::Field {
-                    field: "policy.n".to_string(),
-                    detail: "pass_k_of_n requires `n`".to_string(),
-                })?;
-                Ok(Self::PassKOfN { k, n })
+                let dto: PassKOfNDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid pass_k_of_n policy: {err}")))?;
+                Ok(Self::PassKOfN { k: dto.k, n: dto.n })
             }
-            "red_before_green" => Ok(Self::RedBeforeGreen),
+            "red_before_green" => {
+                let _dto: RedBeforeGreenDto =
+                    serde_json::from_value(value.clone()).map_err(|err| {
+                        IrError::Json(format!("invalid red_before_green policy: {err}"))
+                    })?;
+                Ok(Self::RedBeforeGreen)
+            }
             "retry_on_flake" => {
-                let max_retries = raw.max_retries.ok_or_else(|| IrError::Field {
-                    field: "policy.max_retries".to_string(),
-                    detail: "retry_on_flake requires `max_retries`".to_string(),
-                })?;
-                Ok(Self::RetryOnFlake { max_retries })
+                let dto: RetryOnFlakeDto =
+                    serde_json::from_value(value.clone()).map_err(|err| {
+                        IrError::Json(format!("invalid retry_on_flake policy: {err}"))
+                    })?;
+                Ok(Self::RetryOnFlake {
+                    max_retries: dto.max_retries,
+                })
             }
             "metric_guard" => {
-                let metric =
-                    raw.metric
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| IrError::Field {
-                            field: "policy.metric".to_string(),
-                            detail: "metric_guard requires a non-empty `metric`".to_string(),
-                        })?;
-                let op_wire = raw.op.ok_or_else(|| IrError::Field {
-                    field: "policy.op".to_string(),
-                    detail: "metric_guard requires `op`".to_string(),
-                })?;
-                let op = match op_wire.as_str() {
+                let dto: MetricGuardDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid metric_guard policy: {err}")))?;
+                if dto.metric.is_empty() {
+                    return Err(IrError::Field {
+                        field: "policy.metric".to_string(),
+                        detail: "metric_guard requires a non-empty `metric`".to_string(),
+                    });
+                }
+                let op = match dto.op.as_str() {
                     "le_baseline_ratio" => MetricOp::LeBaselineRatio,
                     "ge_baseline_ratio" => MetricOp::GeBaselineRatio,
                     "le" => MetricOp::Le,
@@ -699,26 +807,27 @@ impl PolicyCombinatorIr {
                         return Err(IrError::Field {
                             field: "policy.op".to_string(),
                             detail: format!(
-                                "expected `le_baseline_ratio`, `ge_baseline_ratio`, `le`, or `ge`, got `{other}`"
+                                "expected `le_baseline_ratio`, `ge_baseline_ratio`, `le`, or \
+                                 `ge`, got `{other}`"
                             ),
                         });
                     }
                 };
-                // `value` is required by the contract; serde_json rejects
+                // `value` is required by the strict DTO; serde_json rejects
                 // non-finite tokens such as NaN/Infinity at parse time.
-                let value = raw.value.ok_or_else(|| IrError::Field {
-                    field: "policy.value".to_string(),
-                    detail: "metric_guard requires finite numeric `value`".to_string(),
-                })?;
-                Ok(Self::MetricGuard { metric, op, value })
+                Ok(Self::MetricGuard {
+                    metric: dto.metric,
+                    op,
+                    value: dto.value,
+                })
             }
             "quorum" => {
-                let required = raw.required.ok_or_else(|| IrError::Field {
-                    field: "policy.required".to_string(),
-                    detail: "quorum requires `required`".to_string(),
-                })?;
-                let stages = raw.stages.unwrap_or_default();
-                Ok(Self::Quorum { required, stages })
+                let dto: QuorumDto = serde_json::from_value(value.clone())
+                    .map_err(|err| IrError::Json(format!("invalid quorum policy: {err}")))?;
+                Ok(Self::Quorum {
+                    required: dto.required,
+                    stages: dto.stages,
+                })
             }
             other => Err(IrError::Field {
                 field: "policy.kind".to_string(),
@@ -765,8 +874,8 @@ impl Serialize for PolicyCombinatorIr {
 // Shared validators
 // ---------------------------------------------------------------------------
 
-/// Conservative identifier grammar: starts alphanumeric, then up to 127 of
-/// alphanumerics/`_`/`.`/`:`/`-`.
+/// Conservative identifier grammar: starts with an ASCII alphanumeric, then
+/// up to [`MAX_IDENTIFIER_BYTES`] bytes of ASCII alphanumerics/`_`/`.`/`:`/`-`.
 pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
@@ -781,7 +890,7 @@ pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
             reason: format!("{what} must start with an ASCII alphanumeric character"),
         });
     }
-    if value.chars().count() > 128
+    if value.len() > MAX_IDENTIFIER_BYTES
         || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
@@ -790,7 +899,7 @@ pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
             value: value.to_string(),
             reason: format!(
                 "{what} may contain only ASCII letters, digits, `_`, `.`, `:`, `-` \
-                 and must be at most 128 characters"
+                 and must be at most {MAX_IDENTIFIER_BYTES} bytes"
             ),
         });
     }
@@ -848,16 +957,19 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
     if ir.schema_version != PIPELINE_SCHEMA_VERSION {
         return Err(IrError::SchemaVersion(ir.schema_version));
     }
+    if ir.version != PIPELINE_DOC_VERSION {
+        return Err(IrError::Field {
+            field: "version".to_string(),
+            detail: format!(
+                "pipeline document version must be {PIPELINE_DOC_VERSION} (got {})",
+                ir.version
+            ),
+        });
+    }
     if ir.name.trim().is_empty() || ir.name.chars().any(|c| (c as u32) < 0x20) {
         return Err(IrError::Field {
             field: "name".to_string(),
             detail: "pipeline name must be non-empty and free of control bytes".to_string(),
-        });
-    }
-    if ir.version == 0 {
-        return Err(IrError::Field {
-            field: "version".to_string(),
-            detail: "pipeline version must be >= 1".to_string(),
         });
     }
     if ir.trust_floor.max_timeout_s == 0 {
@@ -867,7 +979,24 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
         });
     }
     for path in &ir.trust_floor.protected_paths {
+        // Negation exceptions are forbidden in the unified v1 contract: the
+        // merged protected set is monotonic and every rule only adds
+        // restrictions. The trust layer independently rejects `!` too.
+        if path.starts_with('!') {
+            return Err(IrError::UnsafePath {
+                value: path.clone(),
+                reason: "`!`-prefixed negation rules are not allowed in protected_paths; \
+                         project rules may only add restrictions"
+                    .to_string(),
+            });
+        }
         validate_relative_safe_path(path)?;
+    }
+    if ir.stages.is_empty() {
+        return Err(IrError::Field {
+            field: "stages".to_string(),
+            detail: "pipeline must declare at least one stage".to_string(),
+        });
     }
 
     // Plugins: unique ids, valid sha pins, safe file entrypoints.
@@ -975,24 +1104,48 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
         }
     }
     // Second pass: policy combinators with the complete stage id set.
+    let mut total_combinators = 0usize;
     for (policy_name, combinators) in &ir.policies {
         validate_identifier(policy_name, "policy name")?;
         validate_policy_list(combinators, &stage_ids)?;
+        total_combinators += combinators.len();
     }
     for stage in &ir.stages {
         validate_policy_list(&stage.policy, &stage_ids)?;
+        total_combinators += stage.policy.len();
+    }
+    if total_combinators > MAX_TOTAL_EXPANDED_COMBINATORS {
+        return Err(IrError::Bound {
+            context: "policies".to_string(),
+            detail: format!(
+                "total combinator count {total_combinators} exceeds the per-IR cap \
+                 {MAX_TOTAL_EXPANDED_COMBINATORS}"
+            ),
+        });
     }
 
     validate_topo_order(ir, &stage_ids)?;
+    validate_quorum_topology(ir)?;
     Ok(())
 }
 
-/// Validate a combinator list: bounds/references plus the at-most-one
-/// attempt-driving rule that keeps multi-combinator semantics deterministic.
+/// Validate a combinator list: chain size, bounds/references plus the
+/// at-most-one attempt-driving rule that keeps multi-combinator semantics
+/// deterministic under the locked single-driver v1 contract.
 fn validate_policy_list(
     combinators: &[PolicyCombinatorIr],
     stage_ids: &BTreeSet<String>,
 ) -> Result<(), IrError> {
+    if combinators.len() > MAX_STAGE_COMBINATORS {
+        return Err(IrError::Bound {
+            context: "policy".to_string(),
+            detail: format!(
+                "a stage/policy chain may contain at most {MAX_STAGE_COMBINATORS} combinators \
+                 (got {})",
+                combinators.len()
+            ),
+        });
+    }
     let mut drivers = 0usize;
     for combinator in combinators {
         combinator.validate(stage_ids)?;
@@ -1004,9 +1157,72 @@ fn validate_policy_list(
         return Err(IrError::Field {
             field: "policy".to_string(),
             detail: "a stage/policy list may contain at most one attempt-driving \
-                     combinator (pass_k_of_n, red_before_green, retry_on_flake)"
+                     combinator (pass_k_of_n, red_before_green, retry_on_flake) \
+                     under the locked IR v1 single-driver contract"
                 .to_string(),
         });
+    }
+    Ok(())
+}
+
+/// Validate every stage-owned `quorum` combinator's topology: members must
+/// be distinct (already checked in [`PolicyCombinatorIr::validate`]), must
+/// not be the quorum stage itself, must precede it in `topo_order`, and
+/// must be direct or transitive `depends_on` prerequisites of it. This makes
+/// inline quorum settlement deterministic and prevents forward references.
+fn validate_quorum_topology(ir: &GatePipelineIr) -> Result<(), IrError> {
+    let position: BTreeMap<&str, usize> = ir
+        .topo_order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    for stage in &ir.stages {
+        // Collect the transitive dependency closure of the owning stage.
+        let mut transitive: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = stage.depends_on.iter().map(String::as_str).collect();
+        while let Some(dep_id) = stack.pop() {
+            if !transitive.insert(dep_id) {
+                continue;
+            }
+            if let Some(dep_stage) = ir.stages.iter().find(|s| s.id == dep_id) {
+                for parent in &dep_stage.depends_on {
+                    stack.push(parent.as_str());
+                }
+            }
+        }
+        let owner_pos = position[stage.id.as_str()];
+        for combinator in &stage.policy {
+            let PolicyCombinatorIr::Quorum {
+                stages: members, ..
+            } = combinator
+            else {
+                continue;
+            };
+            for member in members {
+                if member == &stage.id {
+                    return Err(IrError::Dag(format!(
+                        "quorum on stage `{}` references itself as a member",
+                        stage.id
+                    )));
+                }
+                let member_pos = position[member.as_str()];
+                if member_pos >= owner_pos {
+                    return Err(IrError::Dag(format!(
+                        "quorum member `{member}` must precede quorum stage `{}` in topo_order \
+                         (member at {member_pos}, owner at {owner_pos})",
+                        stage.id
+                    )));
+                }
+                if !transitive.contains(member.as_str()) {
+                    return Err(IrError::Dag(format!(
+                        "quorum member `{member}` is not a direct or transitive depends_on \
+                         prerequisite of quorum stage `{}`",
+                        stage.id
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1162,5 +1378,245 @@ mod tests {
             "\"name\": \"canonical\", \"bogus\": 1",
         );
         assert!(parse_pipeline_ir(&unknown_field).is_err());
+    }
+
+    // -- R2 strict v1 contract -------------------------------------------------
+
+    fn minimal_doc(stage_json: &str, topo: &str) -> String {
+        format!(
+            r#"{{
+              "schema_version": 1, "name": "t", "version": 1,
+              "trust_floor": {{"protected_paths": [], "min_sandbox": "none",
+                "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 100}},
+              "plugins": [], "policies": {{}},
+              "stages": [{stage_json}],
+              "topo_order": [{topo}]
+            }}"#
+        )
+    }
+
+    fn one_stage(action: &str, policy: &str) -> String {
+        format!(
+            r#"{{"id":"s","kind":"build","depends_on":[],"when_changed":[],
+               "sandbox":"none","timeout_s":5,"concurrency":"serial",
+               "cache_inputs":[],"env":{{}},"action":{action},"policy":{policy}}}"#
+        )
+    }
+
+    #[test]
+    fn version_one_and_nonempty_stages_required() {
+        let mut bad_version = CANONICAL.to_string();
+        bad_version = bad_version.replace("\"version\": 1", "\"version\": 2");
+        assert!(matches!(
+            parse_pipeline_ir(&bad_version),
+            Err(IrError::Field { .. })
+        ));
+
+        let empty = minimal_doc("", "");
+        assert!(parse_pipeline_ir(&empty).is_err());
+    }
+
+    #[test]
+    fn identifier_capped_at_64_bytes_and_alnum_start() {
+        let long_id = "a".repeat(65);
+        let doc = minimal_doc(
+            &one_stage(r#"{"kind":"builtin","name":"ok"}"#, "[]")
+                .replace("\"id\":\"s\"", &format!("\"id\":\"{long_id}\"")),
+            &format!("\"{long_id}\""),
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        let bad_start = one_stage(r#"{"kind":"builtin","name":"ok"}"#, "[]")
+            .replace("\"id\":\"s\"", "\"id\":\"-bad\"");
+        let doc = minimal_doc(&bad_start, "\"-bad\"");
+        assert!(parse_pipeline_ir(&doc).is_err());
+    }
+
+    #[test]
+    fn shared_bounds_are_locked() {
+        // n > 16 rejected.
+        let doc = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"pass_k_of_n","k":1,"n":17}]"#,
+            ),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+        // k=0 rejected.
+        let doc = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"pass_k_of_n","k":0,"n":3}]"#,
+            ),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+        // max_retries must be 1..=16.
+        for retries in [0u64, 17] {
+            let doc = minimal_doc(
+                &one_stage(
+                    r#"{"kind":"builtin","name":"ok"}"#,
+                    &format!(r#"[{{"kind":"retry_on_flake","max_retries":{retries}}}]"#),
+                ),
+                "\"s\"",
+            );
+            assert!(parse_pipeline_ir(&doc).is_err(), "retries={retries}");
+        }
+        // Chain longer than 32 rejected.
+        let chain: String = (0..33)
+            .map(|_| r#"{"kind":"metric_guard","metric":"m","op":"le","value":1}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let doc = minimal_doc(
+            &one_stage(r#"{"kind":"builtin","name":"ok"}"#, &format!("[{chain}]")),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+    }
+
+    #[test]
+    fn single_attempt_driver_per_chain_is_enforced() {
+        let doc = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"pass_k_of_n","k":1,"n":1},
+                   {"kind":"retry_on_flake","max_retries":1}]"#,
+            ),
+            "\"s\"",
+        );
+        let err = parse_pipeline_ir(&doc).unwrap_err();
+        assert!(err.to_string().contains("at most one attempt-driving"));
+
+        // One driver plus non-driver metric guards is the locked shape.
+        let ok = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"pass_k_of_n","k":3,"n":3},
+                   {"kind":"metric_guard","metric":"t","op":"ge","value":0.9}]"#,
+            ),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&ok).is_ok());
+    }
+
+    #[test]
+    fn strict_per_variant_dtos_reject_cross_variant_fields() {
+        // builtin carrying argv (a command-only field).
+        let doc = minimal_doc(
+            &one_stage(r#"{"kind":"builtin","name":"ok","argv":["sh"]}"#, "[]"),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        // red_before_green carrying k.
+        let doc = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"red_before_green","k":1}]"#,
+            ),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        // pass_k_of_n carrying max_retries.
+        let doc = minimal_doc(
+            &one_stage(
+                r#"{"kind":"builtin","name":"ok"}"#,
+                r#"[{"kind":"pass_k_of_n","k":1,"n":1,"max_retries":2}]"#,
+            ),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        // plugin action requires present, non-null args.
+        let missing_args = minimal_doc(
+            &one_stage(r#"{"kind":"plugin","plugin":"p"}"#, "[]"),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&missing_args).is_err());
+        let null_args = minimal_doc(
+            &one_stage(r#"{"kind":"plugin","plugin":"p","args":null}"#, "[]"),
+            "\"s\"",
+        );
+        assert!(parse_pipeline_ir(&null_args).is_err());
+        // Empty args array is valid (present).
+        let empty_args = minimal_doc(
+            &one_stage(r#"{"kind":"plugin","plugin":"p","args":[]}"#, "[]"),
+            "\"s\"",
+        );
+        // Plugin `p` is undeclared -> semantic error, but NOT a DTO error.
+        let err = parse_pipeline_ir(&empty_args).unwrap_err();
+        assert!(err.to_string().contains("undeclared plugin"));
+    }
+
+    #[test]
+    fn negation_protected_paths_rejected_at_ir_layer() {
+        let doc = CANONICAL.replace(
+            "\"protected_paths\": [\"scripts/rsi/gate.sh\"]",
+            "\"protected_paths\": [\"!scripts/rsi/\"]",
+        );
+        let err = parse_pipeline_ir(&doc).unwrap_err();
+        assert!(matches!(err, IrError::UnsafePath { .. }), "got {err:?}");
+    }
+
+    fn quorum_doc(stages: &str, topo: &str) -> String {
+        format!(
+            r#"{{
+              "schema_version": 1, "name": "q", "version": 1,
+              "trust_floor": {{"protected_paths": [], "min_sandbox": "none",
+                "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 100}},
+              "plugins": [], "policies": {{}},
+              "stages": [{stages}],
+              "topo_order": [{topo}]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn quorum_topology_requires_order_and_dependency_edge() {
+        let worker = r#"{"id":"w","kind":"build","depends_on":[],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],
+            "env":{},"action":{"kind":"builtin","name":"pass"},"policy":[]}"#;
+        // q names w but does not depend on w -> rejected.
+        let q_missing_edge = r#"{"id":"q","kind":"judge","depends_on":[],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],
+            "env":{},"action":{"kind":"builtin","name":"pass"},
+            "policy":[{"kind":"quorum","required":1,"stages":["w"]}]}"#;
+        let doc = quorum_doc(&format!("{worker},{q_missing_edge}"), "\"w\",\"q\"");
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        // q depends on w and w precedes q -> accepted.
+        let q_direct_edge = q_missing_edge.replace("\"depends_on\":[]", "\"depends_on\":[\"w\"]");
+        let doc = quorum_doc(&format!("{worker},{q_direct_edge}"), "\"w\",\"q\"");
+        assert!(parse_pipeline_ir(&doc).is_ok());
+
+        // Transitive prerequisite (q -> mid -> w) is accepted.
+        let mid = r#"{"id":"mid","kind":"build","depends_on":["w"],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],
+            "env":{},"action":{"kind":"builtin","name":"pass"},"policy":[]}"#;
+        let q_transitive_edge =
+            q_missing_edge.replace("\"depends_on\":[]", "\"depends_on\":[\"mid\"]");
+        let doc = quorum_doc(
+            &format!("{worker},{mid},{q_transitive_edge}"),
+            "\"w\",\"mid\",\"q\"",
+        );
+        assert!(parse_pipeline_ir(&doc).is_ok());
+
+        // Self-reference rejected.
+        let q_self = r#"{"id":"q","kind":"judge","depends_on":["q"],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],
+            "env":{},"action":{"kind":"builtin","name":"pass"},
+            "policy":[{"kind":"quorum","required":1,"stages":["q"]}]}"#;
+        let doc = quorum_doc(q_self, "\"q\"");
+        assert!(parse_pipeline_ir(&doc).is_err());
+
+        // Duplicate quorum members rejected.
+        let q_dup = r#"{"id":"q","kind":"judge","depends_on":["w"],"when_changed":[],
+            "sandbox":"none","timeout_s":5,"concurrency":"serial","cache_inputs":[],
+            "env":{},"action":{"kind":"builtin","name":"pass"},
+            "policy":[{"kind":"quorum","required":1,"stages":["w","w"]}]}"#;
+        let doc = quorum_doc(&format!("{worker},{q_dup}"), "\"w\",\"q\"");
+        assert!(parse_pipeline_ir(&doc).is_err());
     }
 }
