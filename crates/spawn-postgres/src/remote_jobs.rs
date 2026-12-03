@@ -2178,11 +2178,28 @@ impl PostgresStore {
         job: &RemoteJobSpec,
         expected_remote_gen: Option<i64>,
     ) -> Result<bool, StoreError> {
+        self.task_delivered_remote_fenced_contract(task, fence, job, expected_remote_gen, None)
+    }
+
+    /// [`Self::task_delivered_remote_fenced`], fenced on the task's
+    /// contract too (Phase 2A): false, with nothing queued, unless the
+    /// task's latest contract is still `expected_contract_digest` (the one
+    /// its context pack was built from; `Some("")` when the delivery read
+    /// no contract), so a contract revised or attached while the job was
+    /// built never goes with a stale pack. `None` asks nothing of it.
+    pub fn task_delivered_remote_fenced_contract(
+        &self,
+        task: i64,
+        fence: &DeliveryFence<'_>,
+        job: &RemoteJobSpec,
+        expected_remote_gen: Option<i64>,
+        expected_contract_digest: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let job =
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
             .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6)",
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7)",
                 &[
                     &task,
                     &fence.revisions,
@@ -2190,6 +2207,7 @@ impl PostgresStore {
                     &fence.session_id,
                     &job,
                     &expected_remote_gen,
+                    &expected_contract_digest,
                 ],
             )?
             .get(0))

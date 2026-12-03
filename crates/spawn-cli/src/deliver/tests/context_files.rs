@@ -9,10 +9,11 @@
 //! `start_hook.rs`). The records of a closed task are unpinned once their
 //! pin has aged.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use spawn_core::command::CommandAction;
-use spawn_core::coord::{Canonical, Invariant, Sha256};
+use spawn_core::coord::{Canonical, ContextBundle, Invariant, Sha256};
 use spawn_core::mission::TaskState;
 use spawn_postgres::HeldContract;
 
@@ -48,12 +49,26 @@ pub(super) fn store(scratch: &Scratch) -> ContextCas {
     ContextCas::new(spawn_cas::Store::open(scratch.0.join("cas")).expect("a store"))
 }
 
+/// A bundle of the mission `mission` naming nothing (`tag`, its goal, makes
+/// each its own).
+pub(super) fn bundle(mission: i64, tag: &str) -> ContextBundle {
+    ContextBundle {
+        mission,
+        through_event: 0,
+        goal: Sha256::of(tag.as_bytes()),
+        invariants: BTreeSet::new(),
+        facts: BTreeSet::new(),
+        decisions: BTreeSet::new(),
+        siblings: BTreeSet::new(),
+    }
+}
+
 /// The golden contract for `task`, its bundle and protected list (`tag`
 /// makes each task's its own) put in `cas`.
 pub(super) fn stored(cas: &ContextCas, task: i64, tag: &str) -> HeldContract {
     let mut held = held(task, None);
     held.contract.context.bundle = cas
-        .put_bytes(format!("spawn-context-v1\n{{\"bundle\":\"{tag}\"}}").as_bytes())
+        .put(&bundle(held.contract.mission, tag))
         .expect("put the bundle");
     let list = cas
         .put_bytes(format!("# {tag}\nweb/public/\n").as_bytes())

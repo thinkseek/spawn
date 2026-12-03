@@ -25,11 +25,19 @@ use spawn_core::coord::{
 };
 use spawn_core::id::CommitId;
 
+/// The most bytes a blob a handoff cites may hold, read and hashed: the
+/// most one object of the store holds (`spawn-cas`'s cap). A larger file
+/// is refused as cited ([`SealRefusal::TooLarge`]), never read whole.
+pub(crate) const MAX_SEAL_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
 /// The entry a commit's tree holds at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {
     /// A regular file (executable or not), by its blob digest.
     Blob(Sha256),
+    /// A regular file over [`MAX_SEAL_BLOB_BYTES`], by its size: never
+    /// read, so it has no digest here.
+    Oversized(u64),
     /// A symlink, exactly at the path.
     Symlink,
     /// A gitlink (a submodule's commit), exactly at the path.
@@ -46,6 +54,7 @@ impl Entry {
     pub(crate) const fn kind(self) -> &'static str {
         match self {
             Self::Blob(_) => "a regular file",
+            Self::Oversized(_) => "a regular file too large to cite",
             Self::Symlink => "a symlink",
             Self::Gitlink => "a gitlink",
             Self::Directory => "a directory",
@@ -57,7 +66,10 @@ impl Entry {
     /// symlink, a gitlink): a directory, or a path below a symlink, is no
     /// leaf there.
     pub(crate) const fn is_leaf(self) -> bool {
-        matches!(self, Self::Blob(_) | Self::Symlink | Self::Gitlink)
+        matches!(
+            self,
+            Self::Blob(_) | Self::Oversized(_) | Self::Symlink | Self::Gitlink
+        )
     }
 }
 
@@ -65,6 +77,12 @@ impl Entry {
 pub(crate) trait CommitView {
     /// The entry at `path`; none when the tree has none there.
     fn entry(&self, path: &RepoPath) -> Result<Option<Entry>, String>;
+
+    /// Whether the tree holds a leaf exactly at `path` ([`Entry::is_leaf`]).
+    /// A view that can tell without reading a file's bytes says so here.
+    fn is_leaf(&self, path: &RepoPath) -> Result<bool, String> {
+        Ok(self.entry(path)?.is_some_and(Entry::is_leaf))
+    }
 
     /// Whether the store holds the blob `digest` whole and it hashes to
     /// that address.
@@ -101,6 +119,8 @@ pub(crate) enum SealRefusal {
     NotBlob { path: RepoPath, kind: &'static str },
     /// The store does not hold the blob the tree names, whole and intact.
     Forged { path: RepoPath, blob: Sha256 },
+    /// A path it cites is a file over [`MAX_SEAL_BLOB_BYTES`].
+    TooLarge { path: RepoPath, size: u64 },
     /// The packet has no canonical bytes (over its cap).
     Packet(String),
 }
@@ -122,6 +142,9 @@ impl SealRefusal {
             Self::Forged { path, blob } => {
                 format!("`{path}` names blob {blob}, which the store does not hold intact")
             }
+            Self::TooLarge { path, size } => format!(
+                "`{path}` is {size} bytes, over the {MAX_SEAL_BLOB_BYTES} a handoff may cite"
+            ),
             Self::Packet(error) => format!("the sealed handoff is refused ({error})"),
         }
     }
@@ -159,6 +182,10 @@ fn blob(view: &impl CommitView, path: &RepoPath) -> Result<Sha256, SealRefusal> 
                 })
             }
         }
+        Some(Entry::Oversized(size)) => Err(SealRefusal::TooLarge {
+            path: path.clone(),
+            size,
+        }),
         Some(other) => Err(SealRefusal::NotBlob {
             path: path.clone(),
             kind: other.kind(),

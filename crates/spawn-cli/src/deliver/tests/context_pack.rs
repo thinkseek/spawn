@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::coord::{
-    Canonical, FileLockLease, HandoffPacket, LeaseMode, LeasePath, RepoPath, Sha256,
+    Canonical, ContextBundle, FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath,
+    RepoPath, Sha256,
 };
 
 use super::super::context_files::referenced;
@@ -20,7 +21,7 @@ use super::super::context_pack::{
     BUNDLE, CONTRACT, ContextPack, FEATURE_SLICE, MANIFEST, MEMORY, MEMORY_PACKET_BYTES,
     MEMORY_RECORD_CAP, PACK_VERSION, ResidentMemory, feature_slice, record_entry, unpack, ustar,
 };
-use super::context_files::{Scratch, store, stored};
+use super::context_files::{Scratch, bundle, store, stored};
 
 const PACKET: &[u8] =
     include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-packet.ctx");
@@ -93,6 +94,68 @@ fn a_contracted_pack_names_its_contract_bundle_and_records_and_a_manifest_of_the
     assert!(refused.contains("does not hold"), "{refused}");
     // Another task's contract is not this task's.
     assert!(ContextPack::contracted(702, &held, &cas).is_err());
+}
+
+/// Every record a contract's bundle names goes with it: its facts, its
+/// decisions in force and its invariants' protected lists, each under
+/// `records/` and in the archive (never its goal, which is no record). One
+/// the store lacks, or a bundle that is none, refuses the pack.
+#[test]
+fn a_pack_carries_every_record_its_bundle_names_or_is_refused() {
+    let scratch = Scratch::new("pack-bundle-records");
+    let cas = store(&scratch);
+    let fact = cas
+        .put_bytes(b"spawn-context-v1\n{\"fact\":1}")
+        .expect("a fact");
+    let decision = cas
+        .put_bytes(b"spawn-context-v1\n{\"decision\":1}")
+        .expect("a decision");
+    let list = cas.put_bytes(b"# bundled\nweb/\n").expect("a list");
+    let packed = |named: &ContextBundle| {
+        let mut held = stored(&cas, 704, "bundled");
+        held.contract.context.bundle = cas.put(named).expect("put the bundle");
+        held.digest = held.contract.digest().expect("a digest");
+        ContextPack::contracted(704, &held, &cas)
+    };
+    let mut full = bundle(1, "bundled");
+    full.facts = [fact].into();
+    full.decisions = [decision].into();
+    full.invariants = [Invariant::ProtectedPathsUntouched { list }].into();
+    let pack = packed(&full).expect("a pack");
+    let entries = pack.entries();
+    let archived = unpack(&pack.archive().expect("an archive")).expect("read back");
+    for digest in [fact, decision, list] {
+        let held = cas.get(&digest).expect("read").expect("held");
+        assert_eq!(entries[&record_entry(&digest)], held, "{digest}");
+        assert_eq!(archived[&record_entry(&digest)], held, "{digest}");
+    }
+    assert!(
+        !pack.records().contains_key(&full.goal),
+        "the goal is no record"
+    );
+    let absent = Sha256::of(b"never stored");
+    for lacks in 0..3 {
+        let mut lacking = full.clone();
+        match lacks {
+            0 => lacking.facts.insert(absent),
+            1 => lacking.decisions.insert(absent),
+            _ => lacking
+                .invariants
+                .insert(Invariant::ProtectedPathsUntouched { list: absent }),
+        };
+        let refused = packed(&lacking).expect_err("a record missing");
+        assert!(
+            refused.contains("does not hold") && refused.contains("its bundle names"),
+            "{refused}"
+        );
+    }
+    let mut corrupt = stored(&cas, 704, "corrupt");
+    corrupt.contract.context.bundle = cas
+        .put_bytes(b"spawn-context-v1\n{\"not\":\"a bundle\"}")
+        .expect("put");
+    corrupt.digest = corrupt.contract.digest().expect("a digest");
+    let refused = ContextPack::contracted(704, &corrupt, &cas).expect_err("no bundle");
+    assert!(refused.contains("is no bundle"), "{refused}");
 }
 
 #[test]

@@ -642,17 +642,20 @@ pub(crate) fn dispatch(
             facts.mission_id
         ));
     }
+    // The contract its pack was built from, or none: a contract revised or
+    // attached meanwhile leaves the job unqueued.
+    let packed = held.map(|held| held.digest.to_string()).unwrap_or_default();
     let delivered = store
-        .task_delivered_remote_fenced(task, &facts.fence(), &spec, Some(expected_gen))
+        .task_delivered_remote_fenced_contract(
+            task,
+            &facts.fence(),
+            &spec,
+            Some(expected_gen),
+            Some(packed.as_str()),
+        )
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
-        return Err(format!(
-            "task {task} was not delivered: it is no longer assigned or sent back as it was read \
-             (a review or a reassign came meanwhile), or a delivery to its session on this host is \
-             under way, or a command of that session here is still outstanding, or another task \
-             of that session is delivered, or work of its agent returned from a node is being \
-             published or was recorded after its base was read"
-        ));
+        return Err(undelivered(task));
     }
     Ok(json!({
         "task": task,
@@ -666,6 +669,17 @@ pub(crate) fn dispatch(
         "prompt_mode": spec.spec["inputs"]["prompt_mode"],
         "context_digest": spec.spec["inputs"]["context_digest"],
     }))
+}
+
+/// Why task `task`'s fenced remote delivery queued nothing.
+fn undelivered(task: i64) -> String {
+    format!(
+        "task {task} was not delivered: it is no longer assigned or sent back as it was read \
+         (a review, a reassign or a contract came meanwhile), or a delivery to its session on \
+         this host is under way, or a command of that session here is still outstanding, or \
+         another task of that session is delivered, or work of its agent returned from a node \
+         is being published or was recorded after its base was read"
+    )
 }
 
 /// Publish `context` as a job's `context_pack` artifact, with the
@@ -1172,7 +1186,18 @@ fn settle_reserved(
         Ok(true) => {
             let lost = "(the remote agent's report was lost with its result; its work is on the \
                         agent's branch)";
-            match record(store, root, &mirror, job, &facts, &held.head, lost) {
+            // The base its job was delivered on: a contracted task's
+            // handoff is told from that base's; unread, a later pass.
+            let base = match store.remote_job(&job.job_id) {
+                Ok(row) => row.and_then(|row| row.base_commit),
+                Err(error) => return Some(Collected::Later(error.to_string())),
+            };
+            let at = Collecting {
+                store,
+                root,
+                mirror: &mirror,
+            };
+            match record(at, job, &facts, base.as_deref(), &held.head, lost) {
                 Ok(Some(reported)) => Some(report(store, results, job, task, held.head, reported)),
                 Ok(None) => None,
                 Err(stop) => Some(stopped(stop)),
@@ -1518,11 +1543,7 @@ fn publish(
     returned: &AgentReturn,
     scratch: Option<&str>,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
-    let Collecting {
-        store,
-        root,
-        mirror,
-    } = at;
+    let Collecting { store, mirror, .. } = at;
     let agent = facts.agent_id.as_str();
     let (task, job_id, epoch) = (facts.id, job.job_id.as_str(), job.lease_epoch);
     let writer = return_writer();
@@ -1546,11 +1567,10 @@ fn publish(
     let (why, dead) = match push_head(mirror, source, job_id, agent, &returned.head, scratch) {
         Pushing::Landed => {
             return record(
-                store,
-                root,
-                mirror,
+                at,
                 job,
                 facts,
+                Some(returned.base.as_str()),
                 &returned.head,
                 &returned.report,
             );
@@ -1573,11 +1593,10 @@ fn publish(
     let holds = branch_holds(mirror, source, agent, job_id, &returned.head);
     match afterwards(!had_prior_push && dead, &holds) {
         Afterwards::Record => record(
-            store,
-            root,
-            mirror,
+            at,
             job,
             facts,
+            Some(returned.base.as_str()),
             &returned.head,
             &returned.report,
         ),
@@ -1670,19 +1689,25 @@ fn return_writer() -> &'static ReturnWriter {
 /// reported by the handoff its agent committed, sealed from `head` in
 /// `mirror` ([`crate::deliver::remote_report`], the context store under
 /// `root`); one none seals from is refused for good, why said, so a person
-/// is told (its prose is never taken), its work on the agent's branch. The
-/// seal not read (the ledger, the mirror) is a later pass.
+/// is told (its prose is never taken), its work on the agent's branch.
+/// Its handoff is one written for this delivery, on `base` (its job's base
+/// commit; unknown, a contracted task's seal waits). The seal not read
+/// (the ledger, the mirror) is a later pass.
 fn record(
-    store: &PostgresStore,
-    root: &Path,
-    mirror: &Path,
+    at: Collecting<'_>,
     job: &RemoteAgentCompleted,
     facts: &TaskFacts,
+    base: Option<&str>,
     head: &str,
     report: &str,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
+    let Collecting {
+        store,
+        root,
+        mirror,
+    } = at;
     let reported_as =
-        crate::deliver::remote_report(store, root, mirror, facts.id, head, probe_deadline())
+        crate::deliver::remote_report(store, root, mirror, facts.id, base, head, probe_deadline())
             .map_err(|error| Stop::Later(format!("seal task {}'s handoff: {error}", facts.id)))?;
     let (handoff, unsealed) = match &reported_as {
         RemoteReport::Prose => (None, None),
