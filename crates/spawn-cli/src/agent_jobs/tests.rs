@@ -67,6 +67,29 @@ fn grant_of(spec: &RemoteJobSpec) -> Grant {
     serde_json::from_value(grant).expect("a grant")
 }
 
+/// The grant the gateway builds of a queued unattended agent `job`.
+fn queued_grant(job: &spawn_postgres::RemoteJob) -> Grant {
+    grant_of(&RemoteJobSpec {
+        job_id: job.job_id.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: job.spec.clone(),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            (TMPFS_MB.to_string(), UNATTENDED_TMPFS_MB),
+        ]),
+        base_commit: job.base_commit.clone(),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+    })
+}
+
 /// An agent's return of `bundle` on `base` at `head`.
 fn agent_return(base: &str, head: &str, bundle: &[u8], report: &str) -> AgentReturn {
     AgentReturn {
@@ -1633,7 +1656,7 @@ fn a_contracted_task_missing_its_records_is_refused_with_nothing_published_or_qu
 #[test]
 fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff() {
     let world = World::new("contracted_pack", "Fix the parser.");
-    let held = world.contract(&[dir_lease("src")], true);
+    let contract = world.contract(&[dir_lease("src")], true);
     let said = world.dispatch().expect("delivered with its context");
     let digest = said["context_digest"]
         .as_str()
@@ -1660,7 +1683,7 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
     let members = crate::deliver::unpack(&archive).expect("a plain ustar");
     assert_eq!(
         members["contract.json"],
-        held.contract.encode().expect("canonical")
+        contract.contract.encode().expect("canonical")
     );
     for name in ["bundle.json", "manifest.json"] {
         assert!(members.contains_key(name), "{name}: {:?}", members.keys());
@@ -1671,32 +1694,16 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
         .expect("a prompt");
     assert!(prompt.starts_with("Fix the parser."), "{prompt}");
     assert!(prompt.ends_with(HANDOFF_FOOTER), "{prompt}");
-    assert!(!prompt.contains(held.contract.goal.as_str()), "{prompt}");
+    assert!(
+        !prompt.contains(contract.contract.goal.as_str()),
+        "{prompt}"
+    );
     // A node takes the grant made of it.
-    let spec = RemoteJobSpec {
-        job_id: job.job_id.clone(),
-        kind: RemoteJobKind::Agent,
-        cell_id: None,
-        priority: None,
-        judging_id: None,
-        mission_id: Some(world.facts().mission_id),
-        task_id: Some(world.task),
-        spec: job.spec.clone(),
-        requires: BTreeMap::new(),
-        cost: BTreeMap::from([
-            ("agent_claude".to_string(), 1),
-            (TMPFS_MB.to_string(), UNATTENDED_TMPFS_MB),
-        ]),
-        base_commit: job.base_commit.clone(),
-        max_attempts: None,
-        queue_wait_ms: None,
-        attended_on: None,
-    };
-    grant_of(&spec).validate().expect("a grant a node takes");
+    queued_grant(job).validate().expect("a grant a node takes");
     // The node's work: the fix, and the handoff its agent committed.
     let (job_id, epoch, _) = world.lease();
     let draft = json!({
-        "contract": held.digest.to_string(),
+        "contract": contract.digest.to_string(),
         "outcome": {"type": "done"},
         "summary": "Fixed the parser.",
         "facts": [{"claim": "The fix is in.",
@@ -1730,7 +1737,7 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
     assert_eq!(record["report"], "Fixed the parser.");
     assert_eq!(record["commit"], head.as_str());
     let handoff = &record["handoff"];
-    assert_eq!(handoff["contract"], held.digest.to_string());
+    assert_eq!(handoff["contract"], contract.digest.to_string());
     assert_eq!(handoff["commit"], head.as_str());
     assert_eq!(handoff["touched"], json!(["src/fix.rs"]), "never .spawn/");
     assert_eq!(
@@ -3642,16 +3649,14 @@ fn a_publication_whose_push_landed_before_a_crash_is_recorded_on_the_next_pass()
     let empty = world.dir.0.join("empty.git");
     let empty_dir = empty.to_string_lossy().to_string();
     git(&["init", "-q", "--bare", &empty_dir]);
+    let root = world.root();
     let publish_now = || {
-        publish(
-            &world.store,
-            &empty,
-            &world.source,
-            &completed,
-            &facts,
-            &returned,
-            None,
-        )
+        let at = Collecting {
+            store: &world.store,
+            root: &root,
+            mirror: &empty,
+        };
+        publish(at, &world.source, &completed, &facts, &returned, None)
     };
     let waiting = publish_now();
     assert!(

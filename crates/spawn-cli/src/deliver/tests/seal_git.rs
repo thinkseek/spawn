@@ -146,7 +146,7 @@ fn a_draft_seals_against_a_git_tree_as_against_a_d6_one() {
         let other = Scratch::new("seal-git-seal-missing");
         let (bare, head) = mirror(&other, &[("README.md", b"r\n")]);
         let kept = scratch.0.join("missing.git");
-        std::fs::rename(&bare, &kept).expect("kept");
+        std::fs::rename(bare, &kept).expect("kept");
         (kept, head)
     };
     let lacking = GitTree::new(&bare_two, &head_two, None);

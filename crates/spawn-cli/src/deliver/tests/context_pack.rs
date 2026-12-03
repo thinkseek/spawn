@@ -146,7 +146,7 @@ fn tar_unpacks_the_archive_as_it_is() {
     ]);
     let archive = ustar(&entries).expect("an archive");
     let file = scratch.0.join("pack.tar");
-    std::fs::write(&file, &archive).expect("the archive");
+    std::fs::write(&file, archive).expect("the archive");
     let out = scratch.0.join("out");
     std::fs::create_dir_all(&out).expect("a directory");
     let status = std::process::Command::new("tar")
@@ -184,7 +184,7 @@ fn a_member_name_is_a_short_relative_path_of_plain_components() {
         let entries = BTreeMap::from([(bad.to_string(), b"x".to_vec())]);
         assert!(ustar(&entries).is_err(), "{bad:?}");
     }
-    let longest = format!("{}/{}.json", "records", "a".repeat(87));
+    let longest = format!("records/{}.json", "a".repeat(87));
     assert_eq!(longest.len(), 100);
     let entries = BTreeMap::from([(longest, b"x".to_vec())]);
     ustar(&entries).expect("100 bytes fit a ustar name");
