@@ -4,6 +4,8 @@
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
+use crate::remote_redispatch::watchdog::WatchdogSnapshot;
+
 use super::state::{Dispatch, Event, Mission, Monitor};
 use super::tasks::{HELD, PART_DONE, ephemeral, restart_command};
 
@@ -40,6 +42,24 @@ fn stuck_context(observation: &Value, evidence: &mut Value, text: String) -> Str
         (None, Some(secs)) => format!("{text} (last progress {secs} s before)"),
         (None, None) => text,
     }
+}
+
+fn supervisor_idle_is_healthy(dispatch: Option<&[String]>) -> bool {
+    let Some(work) = dispatch else {
+        // An unread plan is unknown, not evidence that the supervisor has no
+        // runnable work. It keeps the old judgement-driven behavior.
+        return false;
+    };
+    // For the supervisor's own queue, the pending dispatch items are the
+    // runnable work and it has no active task slot of its own. An empty plan
+    // therefore takes the watchdog's zero-work precedence path and can
+    // never be classified as stuck merely because an Observer said so.
+    let snapshot = WatchdogSnapshot::new(work.len(), 0);
+    snapshot.is_zero_work()
+        && matches!(
+            snapshot.verdict(),
+            crate::remote_redispatch::watchdog::WatchdogVerdict::HealthyIdle
+        )
 }
 
 impl Monitor {
@@ -163,7 +183,7 @@ impl Monitor {
             // stuck on: its alert names a task in work only.
             let held = held.filter(|(_, state)| done || !PART_DONE.contains(&state.as_str()));
             let dispatch = is_supervisor.then(|| self.supervisor_work()).flatten();
-            let idle_supervisor = dispatch.as_ref().is_some_and(Vec::is_empty);
+            let idle_supervisor = supervisor_idle_is_healthy(dispatch.as_deref());
             if let Some(ended) = ended {
                 Self::push_clears(
                     open,
@@ -352,5 +372,19 @@ impl Monitor {
                 lines.push(format!("alerts: the supervisor's dispatch: {error}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_compatibility_tests {
+    use super::supervisor_idle_is_healthy;
+
+    #[test]
+    fn empty_supervisor_plan_clears_stuck_but_unread_or_nonempty_does_not() {
+        assert!(!supervisor_idle_is_healthy(None));
+        assert!(supervisor_idle_is_healthy(Some(&[])));
+        assert!(!supervisor_idle_is_healthy(Some(&[
+            "mission #7 waits for its first task".to_string()
+        ])));
     }
 }
