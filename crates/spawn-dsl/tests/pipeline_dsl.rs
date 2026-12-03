@@ -1978,6 +1978,367 @@ fn r3_cli_http_judge_obfuscated_literals_exit_1() {
 }
 
 #[test]
+fn r4_http_judge_trailing_dot_and_exact_numeric_label_rule() {
+    // Round 4 Codex R4 P1 (fix 1): a single trailing root dot on a numeric
+    // IPv4 spelling is a non-canonical literal and must be rejected; the old
+    // unconditional `trim_end_matches('.')` normalized `192.0.2.10.` into the
+    // accepted canonical TEST-NET literal.
+    let trailing_dot_v4 = [
+        "https://192.0.2.10./judge",
+        "https://127.0.0.1./judge",
+        "https://0300.0000.0002.0012./judge",
+        "https://3221225994.",
+        "https://0xc000020a.",
+    ];
+    for url in trailing_dot_v4 {
+        let src = http_judge_pipeline(url, "");
+        let err = expect_compile_err(&src);
+        assert!(
+            err.message
+                .contains("non-canonical/obfuscated IPv4 literal"),
+            "trailing-dot numeric host `{url}` must be rejected as non-canonical, got: {}",
+            err.message
+        );
+    }
+
+    // Malformed dot structure (multiple/leading trailing dots, empty labels,
+    // bare root) fails closed as an invalid DNS host.
+    for url in [
+        "https://192.0.2.10../judge",
+        "https://foo..bar/judge",
+        "https://.leading.internal/judge",
+        "https://./judge",
+    ] {
+        let src = http_judge_pipeline(url, "");
+        assert_rejected(&src, "invalid DNS host");
+    }
+
+    // A single trailing root dot on a genuine FQDN is legal DNS syntax.
+    for url in [
+        "https://judge.spawn.internal./v1/judge",
+        "https://judge.spawn.internal./",
+    ] {
+        let src = http_judge_pipeline(url, "");
+        compile_pipeline(&src)
+            .unwrap_or_else(|err| panic!("FQDN root-dot host `{url}` must compile: {err}"));
+    }
+
+    // Round 4 Codex R4 P1 (fix 2): the exact inet_aton/WHATWG numeric-label
+    // rule classifies every listed spelling as an attempted numeric IPv4
+    // literal (every label numeric, or the TLD-position label numeric).
+    let numeric_attempts = [
+        "http://3221225994",
+        "http://0300.0000.0002.0012",
+        "http://0xc000020a",
+        "http://0xc0.0x00.0x02.0x0a",
+        "http://192.0.522",
+        "http://127.1",
+        "http://foo.123",
+        "http://foo.0x1",
+    ];
+    for url in numeric_attempts {
+        let src = http_judge_pipeline(url, "");
+        let err = expect_compile_err(&src);
+        assert!(
+            err.message
+                .contains("non-canonical/obfuscated IPv4 literal"),
+            "numeric-label host `{url}` must be rejected as non-canonical, got: {}",
+            err.message
+        );
+    }
+
+    // The R4 false-positive regression: ordinary DNS names containing hex
+    // letters/digits but no `0x` prefix on any label are valid hosts.
+    for url in [
+        "https://abc1.cafe/judge",
+        "https://dead1.beef/judge",
+        "https://v2.judge.spawn.internal/v1/ok",
+    ] {
+        let src = http_judge_pipeline(url, "");
+        compile_pipeline(&src)
+            .unwrap_or_else(|err| panic!("DNS hex-label host `{url}` must compile: {err}"));
+    }
+}
+
+#[test]
+fn r4_cli_trailing_dot_ip_exit_1_and_hex_dns_exit_0() {
+    // End-to-end CLI teeth for the headline R4 cases: the trailing-dot IP
+    // spellings exit 1 with the non-canonical diagnostic, while the hex-letter
+    // DNS names compile (exit 0).
+    let sandbox = CliSandbox::new();
+    let out = sandbox.path("out");
+    let out_s = out.display().to_string();
+
+    for (i, url) in [
+        "https://192.0.2.10./judge",
+        "https://127.0.0.1./judge",
+        "https://0300.0000.0002.0012./judge",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let spec = sandbox.write(
+            &format!("r4-trail-{i}.pipeline"),
+            &http_judge_pipeline(url, ""),
+        );
+        let spec_s = spec.display().to_string();
+        let run = run_cli(&[
+            "pipeline",
+            "compile",
+            spec_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "trailing-dot `{url}` must exit 1; stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("non-canonical/obfuscated IPv4 literal"),
+            "trailing-dot `{url}` diagnostic must name the non-canonical literal"
+        );
+    }
+
+    for (i, url) in ["https://abc1.cafe/judge", "https://dead1.beef/judge"]
+        .iter()
+        .enumerate()
+    {
+        let spec = sandbox.write(
+            &format!("r4-hex-{i}.pipeline"),
+            &http_judge_pipeline(url, ""),
+        );
+        let spec_s = spec.display().to_string();
+        let run = run_cli(&[
+            "pipeline",
+            "compile",
+            spec_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert!(
+            run.status.success(),
+            "hex-letter DNS host `{url}` must compile exit 0; stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r4_cli_fold_gate_check_keep_drift_exit_1_while_pipeline_splits_io_exit_2() {
+    // Round 4 Codex R4 P1 (fix 3): the NotFound(drift,1)-vs-hard-I/O(exit 2)
+    // golden-read split is scoped strictly to `pipeline check`. `fold check`
+    // and `gate check` preserve their exact pre-PR behavior: a golden path
+    // that is a directory (IsADirectory) is still a drift-class exit 1.
+    let root = repo_root();
+    let sandbox = CliSandbox::new();
+
+    // fold check: the first artifact is `<stem>.sql`; place a directory at it.
+    let fold_spec = root.join("specs/folds/r1_wire_edge.fold");
+    let fold_out = sandbox.path("fold-out");
+    fs::create_dir_all(fold_out.join("r1_wire_edge.sql")).expect("directory at fold golden path");
+    let fold = run_cli(&[
+        "fold",
+        "check",
+        fold_spec.to_str().expect("fold spec path utf8"),
+        "--out-dir",
+        fold_out.to_str().expect("fold out path utf8"),
+    ]);
+    assert_eq!(
+        fold.status.code(),
+        Some(1),
+        "fold check with directory golden must keep pre-PR drift exit 1; stderr: {}",
+        String::from_utf8_lossy(&fold.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&fold.stderr).contains("drift"),
+        "fold directory-golden failure must be reported as drift: {}",
+        String::from_utf8_lossy(&fold.stderr)
+    );
+
+    // gate check: the first artifact is `<stem>.ir.json`; directory at it.
+    let gate_spec = root.join("specs/gates/check-json-metric.gate");
+    let gate_out = sandbox.path("gate-out");
+    fs::create_dir_all(gate_out.join("check-json-metric.ir.json"))
+        .expect("directory at gate golden path");
+    let gate = run_cli(&[
+        "gate",
+        "check",
+        gate_spec.to_str().expect("gate spec path utf8"),
+        "--out-dir",
+        gate_out.to_str().expect("gate out path utf8"),
+    ]);
+    assert_eq!(
+        gate.status.code(),
+        Some(1),
+        "gate check with directory golden must keep pre-PR drift exit 1; stderr: {}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&gate.stderr).contains("drift"),
+        "gate directory-golden failure must be reported as drift: {}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+
+    // pipeline check: the full exit-code matrix.
+    let mini = r#"
+pipeline "r4-exit" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = false;
+        max_timeout_s = 600;
+    }
+    stage "only" { kind = "build"; timeout_s = 30; action = builtin("ok"); }
+}
+"#;
+    let pipe_spec = sandbox.write("r4-mini.pipeline", mini);
+    let pipe_out = sandbox.path("pipe-out");
+    let pipe_out_s = pipe_out.display().to_string();
+    let pipe_spec_s = pipe_spec.display().to_string();
+
+    let compile = run_cli(&[
+        "pipeline",
+        "compile",
+        pipe_spec_s.as_str(),
+        "--out-dir",
+        pipe_out_s.as_str(),
+    ]);
+    assert!(
+        compile.status.success(),
+        "setup compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let artifact = pipe_out.join("r4-mini.ir.json");
+
+    // Missing golden -> drift exit 1.
+    fs::remove_file(&artifact).expect("remove golden");
+    let missing_golden = run_cli(&[
+        "pipeline",
+        "check",
+        pipe_spec_s.as_str(),
+        "--out-dir",
+        pipe_out_s.as_str(),
+    ]);
+    assert_eq!(missing_golden.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_golden.stderr).contains("drift: missing"),
+        "missing pipeline golden must be drift exit 1: {}",
+        String::from_utf8_lossy(&missing_golden.stderr)
+    );
+
+    // Mismatched golden -> drift exit 1.
+    fs::write(&artifact, "{}\n").expect("corrupt golden");
+    let mismatch = run_cli(&[
+        "pipeline",
+        "check",
+        pipe_spec_s.as_str(),
+        "--out-dir",
+        pipe_out_s.as_str(),
+    ]);
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("differs"),
+        "mismatched pipeline golden must be drift exit 1: {}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+
+    // Directory at the golden path -> hard I/O exit 2 (pipeline-only split).
+    fs::remove_file(&artifact).expect("remove corrupted golden");
+    fs::create_dir_all(&artifact).expect("directory at pipeline golden path");
+    let dir_golden = run_cli(&[
+        "pipeline",
+        "check",
+        pipe_spec_s.as_str(),
+        "--out-dir",
+        pipe_out_s.as_str(),
+    ]);
+    assert_eq!(
+        dir_golden.status.code(),
+        Some(2),
+        "pipeline check with directory golden must be hard-I/O exit 2; stderr: {}",
+        String::from_utf8_lossy(&dir_golden.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dir_golden.stderr).contains("failed to read golden artifact"),
+        "directory golden must use the Io diagnostic: {}",
+        String::from_utf8_lossy(&dir_golden.stderr)
+    );
+
+    // Unreadable golden (mode 000) -> hard I/O exit 2 for a non-root user.
+    fs::remove_dir(&artifact).expect("remove golden directory");
+    fs::write(&artifact, b"not-json").expect("write unreadable golden");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 golden");
+        if fs::read_to_string(&artifact).is_err() {
+            let unreadable = run_cli(&[
+                "pipeline",
+                "check",
+                pipe_spec_s.as_str(),
+                "--out-dir",
+                pipe_out_s.as_str(),
+            ]);
+            assert_eq!(
+                unreadable.status.code(),
+                Some(2),
+                "unreadable pipeline golden must be hard-I/O exit 2; stderr: {}",
+                String::from_utf8_lossy(&unreadable.stderr)
+            );
+        }
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o644))
+            .expect("restore golden permissions");
+    }
+
+    // Missing input spec -> usage/I/O exit 2 for both check and compile.
+    let missing_input = sandbox.path("no-such-spec.pipeline");
+    let missing_input_s = missing_input.display().to_string();
+    for sub in ["check", "compile"] {
+        let run = run_cli(&[
+            "pipeline",
+            sub,
+            missing_input_s.as_str(),
+            "--out-dir",
+            pipe_out_s.as_str(),
+        ]);
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "pipeline {sub} with missing input spec must exit 2; stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("failed to read"),
+            "missing input spec must use the read-error diagnostic: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // Directory as the input spec -> usage/I/O exit 2.
+    let dir_input = sandbox.path("input-is-a-dir");
+    fs::create_dir_all(&dir_input).expect("directory input spec");
+    let dir_input_s = dir_input.display().to_string();
+    let dir_input_run = run_cli(&[
+        "pipeline",
+        "check",
+        dir_input_s.as_str(),
+        "--out-dir",
+        pipe_out_s.as_str(),
+    ]);
+    assert_eq!(
+        dir_input_run.status.code(),
+        Some(2),
+        "pipeline check with directory input spec must exit 2; stderr: {}",
+        String::from_utf8_lossy(&dir_input_run.stderr)
+    );
+}
+
+#[test]
 fn r2_http_judge_url_syntax_rejects_bad_scheme_userinfo_port_and_space() {
     let bad_scheme = http_judge_pipeline("ftp://judge.internal/x", "");
     assert_rejected(&bad_scheme, "uses scheme `ftp`");

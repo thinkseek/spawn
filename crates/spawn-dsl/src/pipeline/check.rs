@@ -1134,11 +1134,17 @@ fn check_floor_stage_requirements(ast: &PipelineAst) -> Result<(), DslError> {
             ));
         }
         // Find one fully conforming audit stage; report the first defect if none.
+        // Round 4 Codex P2: stop scanning as soon as one conforming audit is
+        // found — the floor only requires AT LEAST ONE, and the subsequent
+        // `forbid_empty_tests` check must still run independently below.
         let mut first_defect: Option<DslError> = None;
         let mut has_conforming_audit = false;
         for audit in &audits {
             match check_static_audit_stage(audit, ast) {
-                Ok(()) => has_conforming_audit = true,
+                Ok(()) => {
+                    has_conforming_audit = true;
+                    break;
+                }
                 Err(err) => {
                     if first_defect.is_none() {
                         first_defect = Some(err);
@@ -1337,19 +1343,50 @@ fn check_http_judge_endpoint(name: &str, endpoint: &str, span: Span) -> Result<(
     Ok(())
 }
 
-/// Classify a parsed URL host; return a diagnostic when it is an SSRF target
-/// or otherwise invalid.
-fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Result<(), DslError> {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+/// Lowercase a judge host and validate its dot structure. Returns the
+/// root-dot-stripped spelling and `true` when the original host carried
+/// exactly one terminal `.` (the DNS root label). Exactly one trailing dot
+/// is legal only as the root label of an FQDN (`judge.spawn.internal.`);
+/// two or more terminal dots (`192.0.2.10..`), a bare root (`.`), a leading
+/// dot (`.internal`), or any empty interior label (`foo..bar`) are rejected.
+fn normalize_judge_host_dot(
+    name: &str,
+    endpoint: &str,
+    host: &str,
+    span: Span,
+) -> Result<(String, bool), DslError> {
+    let lower = host.to_ascii_lowercase();
     if lower.is_empty() {
         return Err(DslError::new(
             span,
             format!("http_judge plugin `{name}` entrypoint `{endpoint}` has an empty host"),
         ));
     }
+    if let Some(trimmed) = lower.strip_suffix('.') {
+        if trimmed.is_empty() || trimmed.ends_with('.') || trimmed.split('.').any(str::is_empty) {
+            return Err(invalid_dns_host_err(name, endpoint, host, span));
+        }
+        return Ok((trimmed.to_string(), true));
+    }
+    if lower.split('.').any(str::is_empty) {
+        return Err(invalid_dns_host_err(name, endpoint, host, span));
+    }
+    Ok((lower, false))
+}
 
-    // DNS localhost names (including `*.localhost`).
-    if lower == "localhost" || lower.ends_with(".localhost") {
+/// Classify a parsed URL host; return a diagnostic when it is an SSRF target
+/// or otherwise invalid.
+fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Result<(), DslError> {
+    // Round 4 Codex R4 P1: validate the trailing-dot/label structure and get
+    // the root-dot-stripped lowercase spelling plus the root-dot flag. The
+    // trailing dot must NOT be unconditionally stripped before IP-literal
+    // classification (that normalization turned `192.0.2.10.` into the
+    // accepted canonical `192.0.2.10`).
+    let (dns, had_root_dot) = normalize_judge_host_dot(name, endpoint, host, span)?;
+
+    // DNS localhost names (including `*.localhost`), with or without the
+    // root trailing dot (`localhost.`).
+    if dns == "localhost" || dns.ends_with(".localhost") {
         return Err(ssrf_err(
             name,
             endpoint,
@@ -1359,8 +1396,8 @@ fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Re
     }
 
     // IPv6 literals (bracketed content or bare).
-    if lower.contains(':') {
-        match lower.parse::<Ipv6Addr>() {
+    if dns.contains(':') {
+        match dns.parse::<Ipv6Addr>() {
             Ok(addr) => {
                 let o = addr.octets();
                 // IPv4-mapped (`::ffff:a.b.c.d` / `::ffff:c000:020a`,
@@ -1429,6 +1466,15 @@ fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Re
         }
     }
 
+    // Round 4 Codex R4 P1: a single root trailing dot on a numeric IPv4
+    // spelling (`192.0.2.10.`, `127.0.0.1.`, `0300.0000.0002.0012.`) is a
+    // non-canonical IP literal, never an FQDN. Reject it with the
+    // non-canonical diagnostic before canonical normalization so the root dot
+    // cannot turn an obfuscated/blocked literal into an accepted DNS name.
+    if had_root_dot && (parse_canonical_ipv4(&dns).is_some() || looks_numeric_ip_literal(&dns)) {
+        return Err(non_canonical_ipv4_err(name, endpoint, host, span));
+    }
+
     // IPv4 literals: ONLY the strict canonical dotted-quad decimal spelling
     // (four decimal octets, no leading zeros) is normalized and range-checked.
     // Round 3 Codex R2 P1: every other inet_aton spelling — a single decimal
@@ -1437,27 +1483,35 @@ fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Re
     // (`192.0.522`) — is rejected unconditionally regardless of the embedded
     // address, because non-canonical spellings are interpreted differently by
     // resolvers and runtimes and must not be silently normalized here.
-    if let Some(octets) = parse_canonical_ipv4(&lower) {
+    if let Some(octets) = parse_canonical_ipv4(&dns) {
         return classify_ipv4_octets(name, endpoint, span, octets);
     }
     // Any other numeric-looking host is an obfuscated/malformed IPv4 literal.
-    if looks_numeric_ip_literal(&lower) {
+    if looks_numeric_ip_literal(&dns) {
         return Err(non_canonical_ipv4_err(name, endpoint, host, span));
     }
 
     // Ordinary DNS name: conservative charset (letters, digits, `.`, `-`, `_`).
-    if !lower
+    // The single permitted root trailing dot was stripped into `dns` above.
+    if !dns
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
-        return Err(DslError::new(
-            span,
-            format!(
-                "http_judge plugin `{name}` entrypoint `{endpoint}` has an invalid DNS host `{host}`"
-            ),
-        ));
+        return Err(invalid_dns_host_err(name, endpoint, host, span));
     }
     Ok(())
+}
+
+/// Diagnostic for a host that fails the DNS dot-structure/charset contract.
+fn invalid_dns_host_err(name: &str, endpoint: &str, host: &str, span: Span) -> DslError {
+    DslError::new(
+        span,
+        format!(
+            "http_judge plugin `{name}` entrypoint `{endpoint}` has an invalid DNS host `{host}` \
+             (empty dot-label, multiple/leading trailing dots, or a character outside \
+             [A-Za-z0-9._-])"
+        ),
+    )
 }
 
 fn ssrf_err(name: &str, endpoint: &str, span: Span, reason: &str) -> DslError {
@@ -1565,29 +1619,48 @@ fn classify_ipv4_octets(
     Ok(())
 }
 
-/// Heuristic for a host that is clearly an attempted numeric IPv4 literal in
-/// some non-canonical inet_aton spelling: a single decimal integer
-/// (`3221225994`), a `0x` hex integer (`0xc000020a`), dotted decimal with
-/// leading-zero octal octets (`0300.0000.0002.0012`), dotted hex components
-/// (`0xc0.0x00.0x02.0x0a`), shortened forms (`192.0.522`), or malformed
-/// numeric punctuation (`1..2`). The character net covers digits, dots, and
-/// hex/`x` characters; an IP-literal signal (a dot, a `0x` prefix, or an
-/// all-digit single component) keeps ordinary DNS names — including labels
-/// that happen to be hex words — on the DNS validation path.
+/// Whether a single dot-separated label is an `inet_aton` numeric component:
+/// a non-empty run of ASCII decimal digits (the decimal/leading-zero octal
+/// spelling), or a `0x`/`0X`-prefixed component (the hex spelling; any
+/// suffix is itself an invalid IPv4 hex syntax and therefore still marks an
+/// attempted numeric IP literal that must be rejected).
+fn is_numeric_ip_component(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    label.starts_with("0x") || label.starts_with("0X")
+}
+
+/// Exact `inet_aton` / WHATWG numeric-label classification for a host. The
+/// host is an attempted numeric IPv4 literal ONLY when EVERY dot-separated
+/// label is a numeric component (a single decimal/hex integer
+/// (`3221225994`, `0xc000020a`), dotted decimal/octal/hex forms
+/// (`0300.0000.0002.0012`, `0xc0.0x00.0x02.0x0a`), or shortened 2/3-part
+/// forms (`192.0.522`, `127.1`)), OR when the LAST non-empty label (the
+/// TLD position) is a numeric component — the final component carries the
+/// high-order bits in shortened forms such as `foo.123` / `foo.0x1`.
+///
+/// Round 4 Codex R4 P1: the previous whole-string hex-charset heuristic
+/// (`[0-9a-fA-F.xX]+` plus a dot) false-positived on ordinary DNS names
+/// whose labels merely contain hex letters without a `0x` prefix —
+/// `abc1.cafe` and `dead1.beef` were rejected as obfuscated IP literals.
+/// Those names have no numeric component in the TLD position and stay on the
+/// DNS validation path.
 fn looks_numeric_ip_literal(s: &str) -> bool {
-    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_digit()) {
+    if s.is_empty() {
         return false;
     }
-    let numeric_charset = s
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'x' | 'X' | 'a'..='f' | 'A'..='F'));
-    if !numeric_charset {
-        return false;
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.iter().copied().all(is_numeric_ip_component) {
+        return true;
     }
-    s.contains('.')
-        || s.starts_with("0x")
-        || s.starts_with("0X")
-        || s.bytes().all(|b| b.is_ascii_digit())
+    // The final non-empty label (TLD position) carrying a numeric component
+    // makes the host a shortened inet_aton form (`foo.123`, `foo.0x1`).
+    let last_non_empty = labels.iter().copied().rev().find(|label| !label.is_empty());
+    last_non_empty.is_some_and(is_numeric_ip_component)
 }
 
 /// Parse a STRICT canonical IPv4 dotted-quad: exactly four dot-separated
