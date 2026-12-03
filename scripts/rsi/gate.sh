@@ -1688,6 +1688,12 @@ sandbox_once() {
     count=$#
     sandbox_tmp=$(mktemp -d "$work/sandbox-tmp.XXXXXX")
     sandbox_masked=""
+    # The host has already resolved, hashed, and privately pinned this exact
+    # release binary. Its path under $work is masked below, so bind just the
+    # verified file back read-only and restore only this one gate variable after
+    # clearenv. In particular check-test-gate.sh never needs a cache or network
+    # access inside the offline sandbox.
+    sandbox_gate_bin=${SPAWN_GATE_BIN-}
     set -- "$@" bwrap --ro-bind / / --dev /dev --proc /proc --bind "$sandbox_tmp" /tmp --tmpfs /run \
         --unshare-pid --unshare-net --die-with-parent --new-session
     if [ -d /var/run ] && [ ! -L /var/run ]; then set -- "$@" --tmpfs /var/run; fi
@@ -1702,6 +1708,21 @@ sandbox_once() {
     *) [ -d "$TMPDIR" ] && set -- "$@" --tmpfs "$TMPDIR" ;;
     esac
     set -- "$@" --tmpfs "$work" --tmpfs "$base_cache"
+    if [ -n "$sandbox_gate_bin" ]; then
+        case "$sandbox_gate_bin" in
+        /*) ;;
+        *)
+            echo "gate: refusing a relative host gate pin in the sandbox: $sandbox_gate_bin" >&2
+            return 3
+            ;;
+        esac
+        [ ! -L "$sandbox_gate_bin" ] && [ -f "$sandbox_gate_bin" ] && [ -x "$sandbox_gate_bin" ] || {
+            echo "gate: host gate pin is not a regular non-symlink executable: $sandbox_gate_bin" >&2
+            return 3
+        }
+        set -- "$@" --dir "$(dirname "$sandbox_gate_bin")" \
+            --ro-bind "$sandbox_gate_bin" "$sandbox_gate_bin"
+    fi
     [ ! -d "${solved_base-}" ] || set -- "$@" --tmpfs "$solved_base"
     if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
         verdict_dir=$(dirname "$SPAWN_GATE_VERDICT")
@@ -1791,6 +1812,7 @@ sandbox_once() {
         eval "value=\${$name-}"
         [ -n "$value" ] && set -- "$@" --setenv "$name" "$value"
     done
+    [ -z "$sandbox_gate_bin" ] || set -- "$@" --setenv SPAWN_GATE_BIN "$sandbox_gate_bin"
     [ -n "$sandbox_db_url" ] && set -- "$@" --args 9
     set -- "$@" --chdir "$tree" --
     # Inside, before the command: one byte on fd 4 says it started (bwrap's

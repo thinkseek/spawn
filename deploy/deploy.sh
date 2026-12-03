@@ -2174,18 +2174,18 @@ cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
 # Resolve the owner-pinned standalone gate on the host, outside the build
-# sandbox's network namespace. The fetcher verifies exact size and SHA-256;
-# repeat the strict path predicate before assembling the controller revision.
-# The controller's bin/spawn-gate is what gate.sh resolves first on this host
-# and what the remote controller tarball packs.
-gate_bin=$("$repo/scripts/rsi/gate-fetch.sh" spawn-gate) ||
-  die "could not fetch and verify the pinned standalone spawn-gate"
-case "$gate_bin" in
-  /*) ;;
-  *) die "gate-fetch returned a relative spawn-gate path: $gate_bin" ;;
-esac
-[ ! -L "$gate_bin" ] && [ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
-  die "the fetched spawn-gate is not a regular non-symlink executable at $gate_bin"
+# sandbox's network namespace. Install it through a private sibling temporary
+# directory into this private export, then verify the actual staged destination
+# bytes against the release manifest. The controller consumes only this stable
+# staged copy, never a shared-cache pathname that could be swapped mid-build.
+gate_stage_dir=$export_dir/.gate-stage
+mkdir -m 0700 "$gate_stage_dir" || die "cannot create the private gate staging directory"
+gate_staged=$gate_stage_dir/spawn-gate
+gate_bin=$("$repo/scripts/rsi/gate-fetch.sh" --install-to spawn-gate "$gate_staged") ||
+  die "could not fetch, stage, and reverify the pinned standalone spawn-gate"
+[ "$gate_bin" = "$gate_staged" ] || die "gate-fetch staged an unexpected path: $gate_bin"
+"$repo/scripts/rsi/gate-fetch.sh" --verify-file spawn-gate "$gate_staged" ||
+  die "the staged spawn-gate does not match the protected release size and SHA-256"
 # Publish the controller generation BEFORE stopping the integrator. build
 # only writes a fresh read-only generation directory (the primary
 # spawn-<head>, or a content-addressed spawn-<head>-<gate8> generation for

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Resolve a trusted standalone spawn-gate release binary.
+# Resolve, verify, or install a trusted standalone spawn-gate release binary.
 #
 # Explicit operator overrides are accepted only as absolute, regular,
 # non-symlink executable files. Otherwise this script selects the host asset,
@@ -9,8 +9,17 @@
 # Downloaded content is never sourced or passed to a shell interpreter.
 set -eu
 
+# Core verification tools must not come from a candidate checkout's PATH. The
+# release is Linux-only, so the standard system locations are sufficient for
+# the parser, hashes, downloader, and atomic rename. Callers such as
+# move-check.py additionally remove candidate-owned entries before invoking us.
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+
 usage() {
     echo "usage: gate-fetch.sh [--check-manifest] | <spawn-gate|spawn-check>" >&2
+    echo "       gate-fetch.sh --verify-file <spawn-gate|spawn-check> <absolute-path>" >&2
+    echo "       gate-fetch.sh --install-to <spawn-gate|spawn-check> <absolute-destination>" >&2
     exit 2
 }
 
@@ -30,34 +39,51 @@ strict_executable() {
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 manifest=$script_dir/../../deploy/gate/pin-manifest.json
 
+mode=fetch
 tool=
 platform=
+verify_path=
+install_dest=
 if [ "$#" -eq 1 ] && [ "$1" = "--check-manifest" ]; then
-    :
+    mode=manifest
+elif [ "$#" -eq 3 ] && [ "$1" = "--verify-file" ]; then
+    mode=verify
+    tool=$2
+    verify_path=$3
+elif [ "$#" -eq 3 ] && [ "$1" = "--install-to" ]; then
+    mode=install
+    tool=$2
+    install_dest=$3
 elif [ "$#" -eq 1 ]; then
     tool=$1
-    case "$tool" in
-    spawn-gate | spawn-check) ;;
-    *) usage ;;
-    esac
 else
     usage
 fi
+case "$mode:$tool" in
+manifest:) ;;
+fetch:spawn-gate | fetch:spawn-check | verify:spawn-gate | verify:spawn-check | install:spawn-gate | install:spawn-check) ;;
+*) usage ;;
+esac
 
-# Explicit injection is part of the trust contract, not a PATH lookup. Check
-# it before host detection so a validated binary also works in test sandboxes.
-if [ -n "$tool" ]; then
+# Explicit injection is part of the ordinary fetch trust contract, not a PATH
+# lookup. Install mode is stronger: even an override must match the release
+# before its bytes are copied into a controller or invocation-private staging
+# directory. Verify mode never consults an override or the cache.
+override=
+if [ "$mode" = fetch ] || [ "$mode" = install ]; then
     case "$tool" in
     spawn-gate) override=${SPAWN_GATE_BIN:-} ;;
     spawn-check) override=${SPAWN_CHECK_BIN:-} ;;
     esac
-    if [ -n "$override" ]; then
+    if [ "$mode" = fetch ] && [ -n "$override" ]; then
         strict_executable "$override" ||
             fail "$tool override must be an absolute, regular, non-symlink executable file: $override"
         printf '%s\n' "$override"
         exit 0
     fi
+fi
 
+if [ "$mode" != manifest ]; then
     host_os=$(uname -s) || fail "cannot detect the host operating system"
     host_arch=$(uname -m) || fail "cannot detect the host architecture"
     [ "$host_os" = Linux ] || fail "unsupported operating system: $host_os (only Linux is pinned)"
@@ -80,7 +106,7 @@ from pathlib import Path
 
 manifest_path, tool, platform = sys.argv[1:]
 try:
-    document = json.loads(manifest_path and Path(manifest_path).read_text(encoding="utf-8"))
+    document = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
 except (OSError, UnicodeError, json.JSONDecodeError) as exc:
     raise SystemExit(f"gate-fetch: cannot read pin manifest {manifest_path}: {exc}")
 
@@ -139,7 +165,7 @@ else:
 PY
 ) || exit 1
 
-if [ -z "$tool" ]; then
+if [ "$mode" = manifest ]; then
     printf '%s\n' "$metadata"
     exit 0
 fi
@@ -158,23 +184,15 @@ asset=$3
 expected_sha=$4
 expected_size=$5
 
-cache_base=${SPAWN_GATE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/spawn-gate}
-case "$cache_base" in
-/*) ;;
-*) fail "SPAWN_GATE_CACHE (or XDG_CACHE_HOME) must be absolute: $cache_base" ;;
-esac
-cache_dir=$cache_base/$version
-umask 077
-mkdir -p -- "$cache_dir" || fail "cannot create cache directory: $cache_dir"
-cache_dir=$(CDPATH= cd -- "$cache_dir" && pwd -P) || fail "cannot canonicalize cache directory"
-chmod 0700 -- "$cache_dir" || fail "cannot make cache directory private: $cache_dir"
-cached=$cache_dir/$asset
-
-# Silent probe used for cache hits and the final installed file. Size is
-# checked independently of content so truncated or appended data is rejected
-# before hashing; the hash remains mandatory even when the size is right.
+# Silent probe used for cache hits, explicit verification, temporary copies,
+# and final installed files. Size is checked independently of content so
+# truncated or appended data is rejected before hashing.
 file_matches() {
     match_path=$1
+    case "$match_path" in
+    /*) ;;
+    *) return 1 ;;
+    esac
     [ ! -L "$match_path" ] && [ -f "$match_path" ] || return 1
     match_size=$(wc -c <"$match_path") || return 1
     [ "$match_size" -eq "$expected_size" ] || return 1
@@ -183,27 +201,153 @@ file_matches() {
     [ "$match_sum" = "$expected_sha" ]
 }
 
+if [ "$mode" = verify ]; then
+    file_matches "$verify_path" ||
+        fail "$tool file does not match the pinned size and SHA-256: $verify_path"
+    exit 0
+fi
+
+# Install destinations are explicit files, never directories to descend into.
+# mv -T below provides the same non-directory guarantee if the name changes
+# after this check: an existing real directory fails and a symlink itself is
+# replaced rather than followed. An initial symlink or directory is refused.
+validate_install_destination() {
+    case "$install_dest" in
+    /*) ;;
+    *) fail "install destination must be an absolute path: $install_dest" ;;
+    esac
+    [ ! -L "$install_dest" ] && [ ! -d "$install_dest" ] ||
+        fail "install destination must not be a directory or symlink: $install_dest"
+    install_parent=$(dirname -- "$install_dest")
+    [ -d "$install_parent" ] && [ ! -L "$install_parent" ] ||
+        fail "install destination parent must be a real non-symlink directory: $install_parent"
+}
+
+temporary_dir=
+temporary_file=
+cleanup_temporary() {
+    if [ -n "$temporary_file" ]; then
+        rm -f -- "$temporary_file" 2>/dev/null || :
+    fi
+    if [ -n "$temporary_dir" ]; then
+        rmdir -- "$temporary_dir" 2>/dev/null || :
+    fi
+}
+trap cleanup_temporary EXIT
+trap 'cleanup_temporary; exit 1' HUP INT TERM
+
+install_verified() {
+    install_source=$1
+    validate_install_destination
+    temporary_dir=$(mktemp -d "$install_parent/.gate-install.XXXXXX") ||
+        fail "cannot create a private install directory beside $install_dest"
+    temporary_file=$temporary_dir/$asset
+    cp -- "$install_source" "$temporary_file" || fail "cannot copy verified $tool into private staging"
+    chmod 0755 -- "$temporary_file" || fail "cannot mark staged $tool executable"
+    file_matches "$temporary_file" || fail "staged $tool copy changed during installation"
+
+    # Revalidate the pathname immediately before the atomic non-directory
+    # replacement, then verify the actual destination bytes, not just source.
+    validate_install_destination
+    mv -f -T -- "$temporary_file" "$install_dest" ||
+        fail "cannot atomically install verified $tool at $install_dest"
+    temporary_file=
+    rmdir -- "$temporary_dir" || fail "cannot remove private install staging directory"
+    temporary_dir=
+    file_matches "$install_dest" || fail "installed $tool failed exact size/SHA-256 verification"
+    strict_executable "$install_dest" || fail "installed $tool is not a strict executable"
+    printf '%s\n' "$install_dest"
+}
+
+if [ "$mode" = install ]; then
+    validate_install_destination
+    if [ -n "$override" ]; then
+        strict_executable "$override" ||
+            fail "$tool override must be an absolute, regular, non-symlink executable file: $override"
+        file_matches "$override" || fail "$tool override does not match the pinned release: $override"
+        install_verified "$override"
+        exit 0
+    fi
+fi
+
+cache_base=${SPAWN_GATE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/spawn-gate}
+case "$cache_base" in
+/*) ;;
+*) fail "SPAWN_GATE_CACHE (or XDG_CACHE_HOME) must be absolute: $cache_base" ;;
+esac
+cache_dir=$cache_base/$version
+umask 077
+
+# Create and validate one component at a time. No existing component may be a
+# symlink. Every ancestor must be owned by root or this UID and must not be
+# group/other-writable unless protected by the sticky bit. The version cache
+# itself must belong to this UID and end as mode 0700. These rules prevent an
+# unsafe writable parent from swapping a validated cache tree between checking
+# and copying it.
+python3 -I - "$cache_dir" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+if not os.path.isabs(path):
+    raise SystemExit("gate-fetch: cache path is not absolute")
+uid = os.getuid()
+current = os.path.sep
+parts = [part for part in path.split(os.path.sep) if part]
+for index, part in enumerate(parts):
+    current = os.path.join(current, part)
+    final = index == len(parts) - 1
+    try:
+        info = os.lstat(current)
+    except FileNotFoundError:
+        try:
+            os.mkdir(current, 0o700)
+        except FileExistsError:
+            pass
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise SystemExit(f"gate-fetch: cannot create cache component {current}: {exc}")
+    except OSError as exc:
+        raise SystemExit(f"gate-fetch: cannot inspect cache component {current}: {exc}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise SystemExit(f"gate-fetch: cache component is not a real directory: {current}")
+    if final:
+        if info.st_uid != uid:
+            raise SystemExit(f"gate-fetch: cache directory is not owned by this UID: {current}")
+    elif info.st_uid not in (0, uid):
+        raise SystemExit(f"gate-fetch: cache ancestor has an untrusted owner: {current}")
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise SystemExit(f"gate-fetch: cache component is group/other-writable and non-sticky: {current}")
+try:
+    os.chmod(path, 0o700)
+except OSError as exc:
+    raise SystemExit(f"gate-fetch: cannot make cache directory private: {path}: {exc}")
+PY
+cached=$cache_dir/$asset
+[ ! -L "$cached" ] && [ ! -d "$cached" ] ||
+    fail "cache destination must not be a directory or symlink: $cached"
+
 if file_matches "$cached"; then
     chmod 0755 -- "$cached" || fail "cannot make cached binary executable: $cached"
     strict_executable "$cached" || fail "cached binary failed the strict executable check: $cached"
-    printf '%s\n' "$cached"
+    if [ "$mode" = install ]; then
+        install_verified "$cached"
+    else
+        printf '%s\n' "$cached"
+    fi
     exit 0
 fi
 
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required for fail-closed verification"
-download_dir=$(mktemp -d "$cache_dir/.fetch.XXXXXX") || fail "cannot create a private download directory"
-tmp=$download_dir/$asset
-cleanup_download() {
-    rm -f -- "$tmp" 2>/dev/null || :
-    rmdir -- "$download_dir" 2>/dev/null || :
-}
-trap cleanup_download EXIT
-trap 'cleanup_download; exit 1' HUP INT TERM
+temporary_dir=$(mktemp -d "$cache_dir/.fetch.XXXXXX") || fail "cannot create a private download directory"
+temporary_file=$temporary_dir/$asset
 
 url=https://github.com/$repo/releases/download/$version/$asset
 downloaded=
 if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL "$url" -o "$tmp"; then
+    if curl -fsSL "$url" -o "$temporary_file"; then
         downloaded=1
     else
         echo "gate-fetch: curl download failed for $url" >&2
@@ -212,25 +356,24 @@ fi
 if [ -z "$downloaded" ] && command -v gh >/dev/null 2>&1; then
     # curl may have left a partial asset. gh must see an empty private
     # directory rather than refusing to overwrite that unverified residue.
-    rm -f -- "$tmp" || fail "cannot remove partial curl download: $tmp"
+    rm -f -- "$temporary_file" || fail "cannot remove partial curl download: $temporary_file"
     echo "gate-fetch: trying gh release download for $repo $version $asset" >&2
-    if gh release download "$version" --repo "$repo" --pattern "$asset" --dir "$download_dir" >&2; then
+    if gh release download "$version" --repo "$repo" --pattern "$asset" --dir "$temporary_dir" >&2; then
         downloaded=1
     fi
 fi
 [ -n "$downloaded" ] || fail "cannot download $asset (install curl or gh, or seed the verified cache)"
-[ ! -L "$tmp" ] && [ -f "$tmp" ] || fail "downloaded asset is not a regular non-symlink file: $asset"
+file_matches "$temporary_file" || fail "downloaded $asset does not match the pinned size and SHA-256"
 
-actual_size=$(wc -c <"$tmp") || fail "cannot measure downloaded asset: $asset"
-[ "$actual_size" -eq "$expected_size" ] ||
-    fail "size mismatch for $asset: expected $expected_size bytes, got $actual_size"
-actual_sum=$(sha256sum -- "$tmp") || fail "cannot hash downloaded asset: $asset"
-actual_sum=${actual_sum%% *}
-[ "$actual_sum" = "$expected_sha" ] ||
-    fail "SHA-256 mismatch for $asset: expected $expected_sha, got $actual_sum"
-
-chmod 0755 -- "$tmp" || fail "cannot mark verified asset executable: $asset"
-mv -f -- "$tmp" "$cached" || fail "cannot atomically install verified asset: $cached"
+chmod 0755 -- "$temporary_file" || fail "cannot mark verified asset executable: $asset"
+mv -f -T -- "$temporary_file" "$cached" || fail "cannot atomically install verified asset: $cached"
+temporary_file=
+rmdir -- "$temporary_dir" || fail "cannot remove private download directory"
+temporary_dir=
 file_matches "$cached" || fail "installed asset failed final size/SHA-256 verification: $cached"
 strict_executable "$cached" || fail "installed asset is not a strict executable: $cached"
-printf '%s\n' "$cached"
+if [ "$mode" = install ]; then
+    install_verified "$cached"
+else
+    printf '%s\n' "$cached"
+fi

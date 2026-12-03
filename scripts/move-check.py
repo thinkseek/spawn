@@ -60,7 +60,8 @@ def resolve_env_override(
 ) -> list[str] | None:
     """Resolve the explicit ``SPAWN_MOVE_CHECK_BIN`` override.
 
-    Returns ``None`` when the variable is unset/blank. The candidate repository
+    Returns ``None`` only when the variable is unset/empty. Whitespace is part
+    of an operator-supplied path and is never stripped. The candidate repository
     realpath is always computed (default: the invoking cwd) so an override that
     points at an executable INSIDE the audited candidate tree is rejected
     fail-closed (Codex High R4 P1-1): the candidate may plant a fake
@@ -74,8 +75,8 @@ def resolve_env_override(
     trust-boundary-safe :func:`trusted_path_lookup` (absolute ``PATH`` entries
     outside the candidate), never through the unrestricted :func:`shutil.which`.
     """
-    value = env_value.strip()
-    if not value:
+    value = env_value
+    if value == "":
         return None
     candidate_real = os.path.realpath(os.fspath(candidate_repo)) if candidate_repo is not None else os.path.realpath(os.getcwd())
     if "/" in value or os.sep in value:
@@ -265,6 +266,26 @@ def candidate_realpath(candidate_repo: str | os.PathLike[str] | None) -> str:
     return os.path.realpath(os.fspath(candidate_repo))
 
 
+def candidate_excluding_helper_path(
+    candidate_repo: str | os.PathLike[str] | None,
+) -> str:
+    """Return only existing absolute PATH directories outside the candidate.
+
+    The pinned fetcher also selects its own fixed system PATH. Keeping the same
+    candidate-excluding boundary at this subprocess edge protects its shebang
+    and test doubles, and makes the launcher safe if the fetcher is relocated.
+    """
+    candidate_real = candidate_realpath(candidate_repo)
+    trusted_entries: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry) or not os.path.isdir(entry):
+            continue
+        if path_is_inside(os.path.realpath(entry), candidate_real):
+            continue
+        trusted_entries.append(entry)
+    return os.pathsep.join(trusted_entries)
+
+
 def fetch_analyzer(
     candidate_repo: str | os.PathLike[str] | None = None,
 ) -> list[str]:
@@ -285,8 +306,9 @@ def fetch_analyzer(
 
     child_env = os.environ.copy()
     child_env.pop("SPAWN_MOVE_CHECK_BIN", None)
-    if not child_env.get("SPAWN_CHECK_BIN", "").strip():
+    if child_env.get("SPAWN_CHECK_BIN", "") == "":
         child_env.pop("SPAWN_CHECK_BIN", None)
+    child_env["PATH"] = candidate_excluding_helper_path(candidate_repo)
     try:
         completed = subprocess.run(
             [str(fetcher), "spawn-check"],
@@ -303,7 +325,11 @@ def fetch_analyzer(
             f"pinned spawn-check fetch failed with exit {completed.returncode}"
         )
 
-    resolved = completed.stdout.strip()
+    resolved = completed.stdout
+    if resolved.endswith("\r\n"):
+        resolved = resolved[:-2]
+    elif resolved.endswith("\n"):
+        resolved = resolved[:-1]
     if not resolved or "\n" in resolved or not os.path.isabs(resolved):
         raise RunnerStartupError(
             f"pinned fetcher returned a malformed spawn-check path: {resolved!r}"
@@ -333,7 +359,7 @@ def resolve_runner(
     target binaries, and candidate-excluding PATH entries retain their existing
     precedence. ``CARGO_TARGET_DIR`` is never consulted for resolution.
     """
-    if os.environ.get("SPAWN_CHECK_BIN", "").strip():
+    if os.environ.get("SPAWN_CHECK_BIN", ""):
         return fetch_analyzer(candidate_repo)
 
     override = resolve_env_override(os.environ.get("SPAWN_MOVE_CHECK_BIN", ""), candidate_repo)
