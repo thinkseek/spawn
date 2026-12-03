@@ -1,8 +1,11 @@
 import { Ban, CalendarClock, Check, ChevronRight, CircleHelp, FoldHorizontal, Lock, OctagonAlert, RotateCcw } from "lucide-react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 
+import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
+import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
+import type { VirtualRange } from "../../framework/virtualList.ts";
 import { clockTime, formatDuration } from "../../format";
 import {
   PHASE_LABEL,
@@ -51,6 +54,7 @@ import {
   useBreaks,
   useTicks,
 } from "../timeaxis/TimeAxis";
+import type { BreakMark, Tick } from "../timeaxis/TimeAxis";
 import {
   useDragPan,
   useNowEvery,
@@ -323,6 +327,28 @@ export function MissionTimeline({
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const width = useWidth(scrollRef);
+  // Variable-height geometry: every row carries its own h (lane 40, section
+  // 24, task 34, nested attempt / earlier 28), and the rows builder
+  // accumulates y in that same order, so the prefix-sum offsets equal row.y.
+  const layout = useMemo(
+    () => VirtualLayout.fromHeights(rows.list.length, (index) => rows.list[index].h),
+    [rows],
+  );
+  const rowIndexByKey = useMemo(
+    () => new Map(rows.list.map((row, index) => [row.key, index])),
+    [rows],
+  );
+  const revealRow = useCallback(
+    (row: Row) => {
+      const element = scrollRef.current;
+      if (!element) return;
+      const index = rowIndexByKey.get(row.key);
+      if (index === undefined) return;
+      const target = scrollTopForIndex(layout, index, element.scrollTop, element.clientHeight);
+      if (target !== null) element.scrollTop = target;
+    },
+    [layout, rowIndexByKey],
+  );
   // Rows carry a title beside the id, so the label column grows on wide screens.
   const labelW = width < 640 ? 132 : width >= 1200 ? 330 : 236;
   const plotW = Math.max(0, width - labelW - 20);
@@ -419,7 +445,10 @@ export function MissionTimeline({
     const rect = rowsRef.current!.getBoundingClientRect();
     const y = event.clientY - rect.top;
     const x = event.clientX - rect.left - labelW;
-    const row = rows.list.find((entry) => y >= entry.y && y < entry.y + entry.h) ?? null;
+    // The layout's prefix sums mirror the rows' accumulated y/h; guard the
+    // exact half-open range so a pointer outside the stack yields no row.
+    const row =
+      y >= 0 && y < layout.totalHeight ? (rows.list[layout.indexAtY(y)] ?? null) : null;
     let verdict: VerdictMark | null = null;
     if (row?.kind === "task" && x >= 0) {
       let best = 7;
@@ -479,7 +508,7 @@ export function MissionTimeline({
         const next = taskRows[Math.min(taskRows.length - 1, Math.max(0, index + step))];
         if (next) {
           choose(next);
-          scrollIntoView(scrollRef.current, next.y, next.h);
+          revealRow(next);
         }
         break;
       }
@@ -625,116 +654,97 @@ export function MissionTimeline({
                 plotW={plotW}
                 caption={tr(locale, "任务 · 子任务", "Mission · task")}
               />
-              <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6">
-                {rows.list.length === 0 ? (
+              <VirtualViewport
+                layout={layout}
+                scrollRef={scrollRef}
+                contentRef={rowsRef}
+                scrollClassName="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6"
+                emptyContent={
                   <p className="px-5 py-10 text-center text-caption text-faint-foreground">
                     {tr(locale, "没有符合筛选条件的任务", "No task matches these filters")}
                   </p>
-                ) : (
-                  <div
-                    ref={rowsRef}
-                    role="tree"
-                    aria-label={tr(locale, "任务时间线", "Missions timeline")}
-                    tabIndex={0}
-                    onKeyDown={onKeyDown}
-                    onPointerDown={onPointerDown}
-                    onPointerMove={onPointerMove}
-                    onPointerUp={onPointerUp}
-                    onPointerCancel={() => pan.cancel()}
-                    onPointerLeave={() => setHover(null)}
-                    onDoubleClick={(event) => {
-                      const { row, x } = locate(event);
-                      if (row?.kind === "task" && x >= 0) zoomToBar(row.bar);
-                    }}
-                    className={cx(
-                      "relative select-none",
-                      FOCUS_RING_INSET,
-                      pan.dragging ? "cursor-grabbing" : "cursor-default",
-                    )}
-                    style={{ height: rows.height }}
-                  >
-                    {rows.list.map((row) =>
-                      row.kind === "lane" ? null : row.kind === "earlier" ? (
-                        <EarlierRowLabel
-                          key={row.key}
-                          row={row}
-                          labelW={labelW}
-                          short={labelW < 200}
-                          onToggle={() => toggleEarlier(row.key)}
-                        />
-                      ) : row.kind === "section" ? (
-                        <SectionRowLabel
-                          key={row.key}
-                          row={row}
-                          short={labelW < 200}
-                          folded={row.folded}
-                          onToggle={() => toggleFold(row.key, row.folded)}
-                        />
-                      ) : (
-                        <TaskLabel
-                          key={row.key}
-                          row={row}
-                          labelW={labelW}
-                          titled={labelW >= 200}
-                          hovered={hover?.key === row.key}
-                          selected={selected?.key === row.key}
-                          onSelect={() => choose(row)}
-                        />
-                      ),
-                    )}
-
-                    <svg
-                      aria-hidden="true"
-                      width={plotW}
-                      height={rows.height}
-                      className="pointer-events-none absolute top-0 overflow-hidden"
-                      style={{ left: labelW }}
-                    >
-                      <defs>
-                        {(Object.keys(PHASE_COLOR) as Array<keyof typeof PHASE_COLOR>).map((phase) => (
-                          <TailGradient key={phase} id={`${ids}-tail-${phase}`} color={PHASE_COLOR[phase]} />
-                        ))}
-                        <pattern
-                          id={`${ids}-hatch`}
-                          width={5}
-                          height={5}
-                          patternUnits="userSpaceOnUse"
-                          patternTransform="rotate(45)"
-                        >
-                          <rect width={5} height={5} fill="var(--warning)" opacity={0.14} />
-                          <line x1={0} y1={0} x2={0} y2={5} stroke="var(--warning)" strokeWidth={2} opacity={0.75} />
-                        </pattern>
-                        <clipPath id={`${ids}-plot`}>
-                          <rect x={0} y={0} width={plotW} height={rows.height} />
-                        </clipPath>
-                      </defs>
-                      <g clipPath={`url(#${ids}-plot)`}>
-                        <BreakBands breaks={breaks} height={rows.height} />
-                        <Gridlines ticks={ticks} height={rows.height} />
-                        <NowLine x={nowX} height={rows.height} plotW={plotW} />
-                        {rows.list.map((row) =>
-                          row.kind === "lane" ? (
-                            <LaneBand key={row.key} row={row} px={px} now={now} />
-                          ) : row.kind === "section" || row.kind === "earlier" ? null : (
-                            <g key={row.key} opacity={row.dim ? 0.45 : undefined}>
-                              <Bar
-                                bar={row.bar}
-                                cy={row.y + row.h / 2 + (row.depth === 0 ? 3 : 1)}
-                                px={px}
-                                plotW={plotW}
-                                now={now}
-                                ids={ids}
-                                hovered={hover?.key === row.key ? hover.verdict : null}
-                              />
-                            </g>
-                          ),
-                        )}
-                      </g>
-                    </svg>
-                    {/* Lane headers sit above the plot, on the canvas colour, so
-                        their text never runs over a gridline. */}
-                    {rows.list.map((row) =>
-                      row.kind === "lane" ? (
+                }
+                contentClassName={cx(
+                  "relative select-none",
+                  FOCUS_RING_INSET,
+                  pan.dragging ? "cursor-grabbing" : "cursor-default",
+                )}
+                contentProps={{
+                  role: "tree",
+                  "aria-label": tr(locale, "任务时间线", "Missions timeline"),
+                  tabIndex: 0,
+                  onKeyDown,
+                  onPointerDown,
+                  onPointerMove,
+                  onPointerUp,
+                  onPointerCancel: () => pan.cancel(),
+                  onPointerLeave: () => setHover(null),
+                  onDoubleClick: (event) => {
+                    const { row, x } = locate(event);
+                    if (row?.kind === "task" && x >= 0) zoomToBar(row.bar);
+                  },
+                }}
+                renderRow={(index) => {
+                  const row = rows.list[index];
+                  if (!row || row.kind === "lane") return null;
+                  if (row.kind === "earlier") {
+                    return (
+                      <EarlierRowLabel
+                        key={row.key}
+                        row={row}
+                        labelW={labelW}
+                        short={labelW < 200}
+                        onToggle={() => toggleEarlier(row.key)}
+                      />
+                    );
+                  }
+                  if (row.kind === "section") {
+                    return (
+                      <SectionRowLabel
+                        key={row.key}
+                        row={row}
+                        short={labelW < 200}
+                        folded={row.folded}
+                        onToggle={() => toggleFold(row.key, row.folded)}
+                      />
+                    );
+                  }
+                  return (
+                    <TaskLabel
+                      key={row.key}
+                      row={row}
+                      labelW={labelW}
+                      titled={labelW >= 200}
+                      hovered={hover?.key === row.key}
+                      selected={selected?.key === row.key}
+                      onSelect={() => choose(row)}
+                    />
+                  );
+                }}
+                renderOverlay={(range) => (
+                  <MissionPlot
+                    range={range}
+                    rows={rows.list}
+                    ids={ids}
+                    plotW={plotW}
+                    height={rows.height}
+                    labelW={labelW}
+                    breaks={breaks}
+                    ticks={ticks}
+                    nowX={nowX}
+                    px={px}
+                    now={now}
+                    hover={hover}
+                  />
+                )}
+                renderTop={(range) =>
+                  Array.from({ length: range.end - range.start }, (_, offset) => range.start + offset).map(
+                    (index) => {
+                      const row = rows.list[index];
+                      if (!row || row.kind !== "lane") return null;
+                      // Lane headers sit above the plot, on the canvas colour,
+                      // so their text never runs over a gridline.
+                      return (
                         <LaneLabel
                           key={row.key}
                           row={row}
@@ -744,11 +754,11 @@ export function MissionTimeline({
                           collapsed={row.folded}
                           onToggle={() => toggleFold(row.key, row.folded)}
                         />
-                      ) : null,
-                    )}
-                  </div>
-                )}
-              </div>
+                      );
+                    },
+                  )
+                }
+              />
             </div>
 
             <AnimatePresence>
@@ -788,13 +798,115 @@ export function MissionTimeline({
   );
 }
 
-function scrollIntoView(element: HTMLElement | null, top: number, height: number) {
-  if (!element) return;
-  if (top < element.scrollTop) element.scrollTop = top;
-  else if (top + height > element.scrollTop + element.clientHeight) {
-    element.scrollTop = top + height - element.clientHeight;
-  }
+/**
+ * The mission plot SVG keeps the full coordinate space (every row's y/h),
+ * but lane bands and task bars mount only for the virtual window. The
+ * band/grid/now layer is memoized so scroll frames do not rebuild it.
+ */
+function MissionPlot({
+  range,
+  rows,
+  ids,
+  plotW,
+  height,
+  labelW,
+  breaks,
+  ticks,
+  nowX,
+  px,
+  now,
+  hover,
+}: {
+  range: VirtualRange;
+  rows: Row[];
+  ids: string;
+  plotW: number;
+  height: number;
+  labelW: number;
+  breaks: BreakMark[];
+  ticks: Tick[];
+  nowX: number | null;
+  px: (time: number) => number;
+  now: number;
+  hover: Hover | null;
+}) {
+  const indices: number[] = [];
+  for (let index = range.start; index < range.end; index += 1) indices.push(index);
+  return (
+    <svg
+      aria-hidden="true"
+      width={plotW}
+      height={height}
+      className="pointer-events-none absolute top-0 overflow-hidden"
+      style={{ left: labelW }}
+    >
+      <defs>
+        {(Object.keys(PHASE_COLOR) as Array<keyof typeof PHASE_COLOR>).map((phase) => (
+          <TailGradient key={phase} id={`${ids}-tail-${phase}`} color={PHASE_COLOR[phase]} />
+        ))}
+        <pattern
+          id={`${ids}-hatch`}
+          width={5}
+          height={5}
+          patternUnits="userSpaceOnUse"
+          patternTransform="rotate(45)"
+        >
+          <rect width={5} height={5} fill="var(--warning)" opacity={0.14} />
+          <line x1={0} y1={0} x2={0} y2={5} stroke="var(--warning)" strokeWidth={2} opacity={0.75} />
+        </pattern>
+        <clipPath id={`${ids}-plot`}>
+          <rect x={0} y={0} width={plotW} height={height} />
+        </clipPath>
+      </defs>
+      <g clipPath={`url(#${ids}-plot)`}>
+        <MissionPlotStatic breaks={breaks} ticks={ticks} nowX={nowX} height={height} plotW={plotW} />
+        {indices.map((index) => {
+          const row = rows[index];
+          if (!row) return null;
+          if (row.kind === "lane") {
+            return <LaneBand key={row.key} row={row} px={px} now={now} />;
+          }
+          if (row.kind === "section" || row.kind === "earlier") return null;
+          return (
+            <g key={row.key} opacity={row.dim ? 0.45 : undefined}>
+              <Bar
+                bar={row.bar}
+                cy={row.y + row.h / 2 + (row.depth === 0 ? 3 : 1)}
+                px={px}
+                plotW={plotW}
+                now={now}
+                ids={ids}
+                hovered={hover?.key === row.key ? hover.verdict : null}
+              />
+            </g>
+          );
+        })}
+      </g>
+    </svg>
+  );
 }
+
+const MissionPlotStatic = memo(function MissionPlotStatic({
+  breaks,
+  ticks,
+  nowX,
+  height,
+  plotW,
+}: {
+  breaks: BreakMark[];
+  ticks: Tick[];
+  nowX: number | null;
+  height: number;
+  plotW: number;
+}) {
+  return (
+    <>
+      <BreakBands breaks={breaks} height={height} />
+      <Gridlines ticks={ticks} height={height} />
+      <NowLine x={nowX} height={height} plotW={plotW} />
+    </>
+  );
+});
 
 function Legend() {
   const { locale } = useLocale();

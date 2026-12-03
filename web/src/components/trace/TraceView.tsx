@@ -1,8 +1,11 @@
 import { AlertTriangle, ChevronRight, Crosshair, FoldHorizontal } from "lucide-react";
 import { AnimatePresence, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 
+import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
+import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
+import type { VirtualRange } from "../../framework/virtualList.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
@@ -28,6 +31,7 @@ import {
   useBreaks,
   useTicks,
 } from "../timeaxis/TimeAxis";
+import type { BreakMark, Tick } from "../timeaxis/TimeAxis";
 import {
   useDragPan,
   useNowWhile,
@@ -148,6 +152,18 @@ export function TraceView({
   const rowIndex = useMemo(
     () => new Map(rows.map((row, index) => [row.key, index])),
     [rows],
+  );
+  // All rows are a fixed ROW_H tall; the framework layout owns the prefix
+  // sums, O(log N) hit testing and the scroll-into-view geometry.
+  const layout = useMemo(() => VirtualLayout.fixed(rows.length, ROW_H), [rows.length]);
+  const revealRow = useCallback(
+    (index: number) => {
+      const element = scrollRef.current;
+      if (!element) return;
+      const target = scrollTopForIndex(layout, index, element.scrollTop, element.clientHeight);
+      if (target !== null) element.scrollTop = target;
+    },
+    [layout],
   );
 
   const view = useTimeWindow(extent, plotW, reduceMotion);
@@ -284,7 +300,7 @@ export function TraceView({
         const next = rows[Math.min(rows.length - 1, Math.max(0, index + step))];
         if (next) {
           select(next.key);
-          scrollRowIntoView(scrollRef.current, rowIndex.get(next.key) ?? 0);
+          revealRow(rowIndex.get(next.key) ?? 0);
         }
         break;
       }
@@ -408,8 +424,15 @@ export function TraceView({
         <div className="flex min-w-0 flex-1 flex-col">
           <AxisRow ticks={ticks} breaks={breaks} labelW={labelW} plotW={plotW} caption={tr(locale, "跨度", "Span")} />
 
-          <div
-            ref={scrollRef}
+          <VirtualViewport
+            layout={layout}
+            scrollRef={scrollRef}
+            contentRef={rowsRef}
+            scrollClassName="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-6"
+            contentClassName={cx(
+              "relative select-none outline-none",
+              pan.dragging ? "cursor-grabbing" : "cursor-default",
+            )}
             onScroll={() => {
               const element = scrollRef.current;
               if (!element) return;
@@ -419,31 +442,25 @@ export function TraceView({
               stickToBottom.current = atBottom;
               if (atBottom !== following) setFollowing(atBottom);
             }}
-            className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-6"
-          >
-            <div
-              ref={rowsRef}
-              role="tree"
-              aria-label={tr(locale, "会话 Trace", "Session trace")}
-              tabIndex={0}
-              onKeyDown={onKeyDown}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={() => pan.cancel()}
-              onPointerLeave={() => setHover(null)}
-              onDoubleClick={(event) => {
+            contentProps={{
+              role: "tree",
+              "aria-label": tr(locale, "会话 Trace", "Session trace"),
+              tabIndex: 0,
+              onKeyDown,
+              onPointerDown,
+              onPointerMove,
+              onPointerUp,
+              onPointerCancel: () => pan.cancel(),
+              onPointerLeave: () => setHover(null),
+              onDoubleClick: (event) => {
                 const { row, x } = locate(event);
                 if (row?.span && x >= 0) zoomToSpan(row.span);
-              }}
-              className={cx(
-                "relative select-none outline-none",
-                pan.dragging ? "cursor-grabbing" : "cursor-default",
-              )}
-              style={{ height }}
-            >
-              {/* Row backgrounds and labels */}
-              {rows.map((row, index) => (
+              },
+            }}
+            renderRow={(index) => {
+              const row = rows[index];
+              if (!row) return null;
+              return (
                 <RowLabel
                   key={row.key}
                   row={row}
@@ -458,68 +475,28 @@ export function TraceView({
                   onToggleRun={toggleRun}
                   onSelect={select}
                 />
-              ))}
-
-              <svg
-                aria-hidden="true"
-                width={plotW}
+              );
+            }}
+            renderOverlay={(range) => (
+              <TracePlot
+                range={range}
+                rows={rows}
+                rowIndex={rowIndex}
+                trace={trace}
+                plotW={plotW}
                 height={height}
-                className="pointer-events-none absolute top-0 overflow-hidden"
-                style={{ left: labelW }}
-              >
-                <defs>
-                  {KIND_ORDER.map((kind) => (
-                    <TailGradient key={kind} id={`${gradientId}-${kind}`} color={KIND_COLOR[kind]} />
-                  ))}
-                  <clipPath id={`${gradientId}-plot`}>
-                    <rect x={0} y={0} width={plotW} height={height} />
-                  </clipPath>
-                </defs>
-                <g clipPath={`url(#${gradientId}-plot)`}>
-                  <BreakBands breaks={breaks} height={height} />
-                  <Gridlines ticks={ticks} height={height} />
-                  <NowLine x={nowX} height={height} plotW={plotW} />
-                  <Connectors
-                    rows={rows}
-                    rowIndex={rowIndex}
-                    trace={trace}
-                    px={px}
-                    plotW={plotW}
-                    now={now}
-                    chain={chain}
-                  />
-                  {rows.flatMap((row, index) =>
-                    (row.unfolded ? row.run.slice(0, 1) : row.run).map((span) => (
-                      <SpanBar
-                        key={span.id}
-                        span={span}
-                        labelled={row.unfolded || row.run.length === 1}
-                        cy={index * ROW_H + ROW_H / 2}
-                        px={px}
-                        plotW={plotW}
-                        now={now}
-                        gradientId={gradientId}
-                        dimmed={chain !== null && !chain.has(row.key)}
-                      />
-                    )),
-                  )}
-                  {rows.map((row, index) => (
-                    <Markers
-                      key={row.key}
-                      markers={row.markers}
-                      cy={index * ROW_H + ROW_H / 2}
-                      px={px}
-                      plotW={plotW}
-                      hovered={hover?.rowKey === row.key ? hover.marker : null}
-                      dimmed={
-                        chain !== null && !(row.span && chain.has(row.span.id))
-                      }
-                    />
-                  ))}
-                </g>
-              </svg>
-            </div>
-          </div>
+                labelW={labelW}
+                gradientId={gradientId}
+                breaks={breaks}
+                ticks={ticks}
+                nowX={nowX}
+                px={px}
+                now={now}
+                chain={chain}
+                hover={hover}
+              />
+            )}
+          />
         </div>
 
         <AnimatePresence>
@@ -535,7 +512,7 @@ export function TraceView({
               onSelect={(id) => {
                 select(id);
                 const index = rowIndex.get(id);
-                if (index !== undefined) scrollRowIntoView(scrollRef.current, index);
+                if (index !== undefined) revealRow(index);
               }}
               onZoom={zoomToSpan}
             />
@@ -575,14 +552,160 @@ export function TraceView({
   );
 }
 
-function scrollRowIntoView(element: HTMLElement | null, index: number) {
-  if (!element) return;
-  const top = index * ROW_H;
-  if (top < element.scrollTop) element.scrollTop = top;
-  else if (top + ROW_H > element.scrollTop + element.clientHeight) {
-    element.scrollTop = top + ROW_H - element.clientHeight;
-  }
+/**
+ * The full-coordinate trace plot. The SVG keeps the original coordinate
+ * space (width = plotW, height = every row), but the per-row bars and markers
+ * are mounted only for the virtual window. The axis/connector layer is split
+ * into a memoized component so a scroll frame — which only changes `range` —
+ * does not rebuild the O(rows) connector paths.
+ */
+function TracePlot({
+  range,
+  rows,
+  rowIndex,
+  trace,
+  plotW,
+  height,
+  labelW,
+  gradientId,
+  breaks,
+  ticks,
+  nowX,
+  px,
+  now,
+  chain,
+  hover,
+}: {
+  range: VirtualRange;
+  rows: Row[];
+  rowIndex: Map<string, number>;
+  trace: Trace;
+  plotW: number;
+  height: number;
+  labelW: number;
+  gradientId: string;
+  breaks: BreakMark[];
+  ticks: Tick[];
+  nowX: number | null;
+  px: (time: number) => number;
+  now: number;
+  chain: Set<string> | null;
+  hover: Hover | null;
+}) {
+  const indices: number[] = [];
+  for (let index = range.start; index < range.end; index += 1) indices.push(index);
+  return (
+    <svg
+      aria-hidden="true"
+      width={plotW}
+      height={height}
+      className="pointer-events-none absolute top-0 overflow-hidden"
+      style={{ left: labelW }}
+    >
+      <defs>
+        {KIND_ORDER.map((kind) => (
+          <TailGradient key={kind} id={`${gradientId}-${kind}`} color={KIND_COLOR[kind]} />
+        ))}
+        <clipPath id={`${gradientId}-plot`}>
+          <rect x={0} y={0} width={plotW} height={height} />
+        </clipPath>
+      </defs>
+      <g clipPath={`url(#${gradientId}-plot)`}>
+        <TracePlotStatic
+          plotW={plotW}
+          height={height}
+          breaks={breaks}
+          ticks={ticks}
+          nowX={nowX}
+          rows={rows}
+          rowIndex={rowIndex}
+          trace={trace}
+          px={px}
+          now={now}
+          chain={chain}
+        />
+        {indices.flatMap((index) => {
+          const row = rows[index];
+          if (!row) return [];
+          return (row.unfolded ? row.run.slice(0, 1) : row.run).map((span) => (
+            <SpanBar
+              key={span.id}
+              span={span}
+              labelled={row.unfolded || row.run.length === 1}
+              cy={index * ROW_H + ROW_H / 2}
+              px={px}
+              plotW={plotW}
+              now={now}
+              gradientId={gradientId}
+              dimmed={chain !== null && !chain.has(row.key)}
+            />
+          ));
+        })}
+        {indices.map((index) => {
+          const row = rows[index];
+          if (!row) return null;
+          return (
+            <Markers
+              key={row.key}
+              markers={row.markers}
+              cy={index * ROW_H + ROW_H / 2}
+              px={px}
+              plotW={plotW}
+              hovered={hover?.rowKey === row.key ? hover.marker : null}
+              dimmed={chain !== null && !(row.span && chain.has(row.span.id))}
+            />
+          );
+        })}
+      </g>
+    </svg>
+  );
 }
+
+/** Static-ish full-coordinate layers: bands, grid, now line and the
+ * connector paths. Memoized on every geometry/model prop; scrolling alone
+ * does not change any of them. */
+const TracePlotStatic = memo(function TracePlotStatic({
+  plotW,
+  height,
+  breaks,
+  ticks,
+  nowX,
+  rows,
+  rowIndex,
+  trace,
+  px,
+  now,
+  chain,
+}: {
+  plotW: number;
+  height: number;
+  breaks: BreakMark[];
+  ticks: Tick[];
+  nowX: number | null;
+  rows: Row[];
+  rowIndex: Map<string, number>;
+  trace: Trace;
+  px: (time: number) => number;
+  now: number;
+  chain: Set<string> | null;
+}) {
+  return (
+    <>
+      <BreakBands breaks={breaks} height={height} />
+      <Gridlines ticks={ticks} height={height} />
+      <NowLine x={nowX} height={height} plotW={plotW} />
+      <Connectors
+        rows={rows}
+        rowIndex={rowIndex}
+        trace={trace}
+        px={px}
+        plotW={plotW}
+        now={now}
+        chain={chain}
+      />
+    </>
+  );
+});
 
 function Legend() {
   const { locale } = useLocale();
