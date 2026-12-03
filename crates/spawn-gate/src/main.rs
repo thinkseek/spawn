@@ -30,6 +30,8 @@ const USAGE: &str = "Usage:
   spawn-gate load-sensitive-record --scenario <n> --runs <s> --base <s> --solo-ms <n> --base-ms <comma-list>
   spawn-gate run --spec <file|-> [--verdict-out <path>]
   spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]
+  spawn-gate pipeline-plan --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--changed-nul <changed.nul>]
+  spawn-gate pipeline-run --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--plugin-dir <dir>] [--changed-nul <changed.nul>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
 
 Run `spawn-gate --help` for this text. Unknown subcommands exit 2.";
 
@@ -47,6 +49,8 @@ fn main() -> ExitCode {
         Some("load-sensitive-record") => spawn_gate::emit::cmd_load_sensitive_record(&args[1..]),
         Some("run") => spawn_gate::run_spec::cmd_run(&args[1..]),
         Some("plan-sandbox") => cmd_plan_sandbox(&args[1..]),
+        Some("pipeline-plan") => spawn_gate::framework::cmd_pipeline_plan(&args[1..]),
+        Some("pipeline-run") => spawn_gate::framework::cmd_pipeline_run(&args[1..]),
         Some("--version" | "-V") => {
             println!("spawn-gate {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
