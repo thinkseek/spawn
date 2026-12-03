@@ -8353,3 +8353,166 @@ fn r4_4_lost_node_rejected_pinned_and_unpinned_attended_zero_mutation() {
         .get(0);
     assert_eq!(rejected_events, 0);
 }
+
+/// R5-1 (PR#400) SQL pin for the never-fence-a-renewed-lease guard.
+///
+/// `require_lease_expired: true` against a job whose lease is still live on
+/// the ledger clock and matches the latest checkpoint's node/epoch returns
+/// `lease_still_live` with the exact identity triple and performs ZERO
+/// mutation (the old row's lease columns are unchanged, no successor, no
+/// recovery event, and the control flag never reaches a spec). A non-boolean
+/// flag is `bad_request` before the job row is locked and writes nothing.
+/// Once the lease is expired the same opt-in call proceeds and fences
+/// (epoch advances to 2, successor inserted with the flag stripped).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r5_1_require_lease_expired_guard() {
+    let (owner, schema) = store("rj_r51_lease_guard");
+    let mut client = admin(&schema);
+    let sha = "d".repeat(64);
+    let node = enroll_agent_sandbox_node_cell(&owner, "r51_origin", 121, "c0", &sha);
+
+    // An attended c0 job granted epoch 1 on the origin, with a checkpoint at
+    // turn 3 carrying the same node/epoch.
+    let job = "agent-r51-j1-0001";
+    owner
+        .remote_job_enqueue(&agent_job(job, Some("r51_origin")))
+        .expect("enqueue attended j1");
+    let granted = grants(&beat_once(
+        &owner,
+        &node,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(granted, vec![(job.to_string(), 1)]);
+    r2_checkpoint(&owner, &node, job, 1, 3, "r51-j1");
+
+    let before = r2_job_json(&mut client, job);
+    assert_eq!(before["state"], "leased");
+    assert_eq!(before["lease_epoch"], 1);
+    assert_eq!(before["node_id"], node);
+    let lease_expires_before = before["lease_expires_ms"].clone();
+    assert!(
+        lease_expires_before.as_i64().is_some_and(|ms| ms > 0),
+        "the grant set a live lease expiry: {before}"
+    );
+
+    let successor_count = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select count(*) from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+                &[&job],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let recovery_events = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+
+    // (a) Live matching lease + opt-in -> lease_still_live with the exact
+    // node/epoch/turn echo.
+    let live = owner
+        .remote_job_recover(
+            job,
+            "agent-r51-j2-0002",
+            Some(&node),
+            &json!({"require_lease_expired": true}),
+        )
+        .unwrap();
+    assert_eq!(live["ok"], false, "{live}");
+    assert_eq!(live["error"], "lease_still_live");
+    assert_eq!(live["node_id"], node);
+    assert_eq!(live["lease_epoch"], 1);
+    assert_eq!(live["turn_seq"], 3);
+
+    // Zero mutation/fencing/successors/events; the flag is not persisted.
+    let after_live = r2_job_json(&mut client, job);
+    assert_eq!(after_live["state"], "leased");
+    assert_eq!(after_live["lease_epoch"], 1);
+    assert_eq!(after_live["node_id"], node);
+    assert_eq!(after_live["lease_expires_ms"], lease_expires_before);
+    assert!(after_live["spec"].get("require_lease_expired").is_none());
+    assert!(owner.remote_job("agent-r51-j2-0002").unwrap().is_none());
+    assert_eq!(successor_count(&mut client), 0);
+    assert_eq!(recovery_events(&mut client), 0);
+
+    // (b) A string flag is bad_request before any mutation.
+    let bad_flag = owner
+        .remote_job_recover(
+            job,
+            "agent-r51-j3-0003",
+            Some(&node),
+            &json!({"require_lease_expired": "yes"}),
+        )
+        .unwrap();
+    assert_eq!(bad_flag, json!({"ok": false, "error": "bad_request"}));
+    let after_bad = r2_job_json(&mut client, job);
+    assert_eq!(after_bad["state"], "leased");
+    assert_eq!(after_bad["lease_epoch"], 1);
+    assert_eq!(after_bad["lease_expires_ms"], lease_expires_before);
+    assert!(owner.remote_job("agent-r51-j3-0003").unwrap().is_none());
+    assert_eq!(successor_count(&mut client), 0);
+
+    // A numeric flag is likewise rejected (the accepted types are null and
+    // boolean only).
+    let bad_number = owner
+        .remote_job_recover(
+            job,
+            "agent-r51-j3b-003b",
+            Some(&node),
+            &json!({"require_lease_expired": 1}),
+        )
+        .unwrap();
+    assert_eq!(bad_number, json!({"ok": false, "error": "bad_request"}));
+    assert!(owner.remote_job("agent-r51-j3b-003b").unwrap().is_none());
+    assert_eq!(successor_count(&mut client), 0);
+
+    // (c) Once the lease is expired on the ledger clock, the SAME opt-in
+    // call proceeds: the fence advances the epoch to 2 and the successor is
+    // inserted with the control flag stripped from its spec.
+    assert_eq!(
+        client
+            .execute(
+                "update spawn_remote_jobs \
+                    set lease_expires_ms = spawn_now_ms() - 60000 \
+                  where job_id = $1",
+                &[&job],
+            )
+            .unwrap(),
+        1
+    );
+    let fenced = owner
+        .remote_job_recover(
+            job,
+            "agent-r51-j4-0004",
+            Some(&node),
+            &json!({"require_lease_expired": true}),
+        )
+        .unwrap();
+    assert_eq!(fenced["ok"], true, "{fenced}");
+    assert_eq!(fenced["dedup"], false);
+    assert_eq!(fenced["fenced_epoch"], 2);
+    assert_eq!(fenced["new_job_id"], "agent-r51-j4-0004");
+
+    let old_after = r2_job_json(&mut client, job);
+    assert_eq!(old_after["state"], "cancelled");
+    assert_eq!(old_after["lease_epoch"], 2);
+    assert!(old_after["node_id"].is_null());
+    assert!(old_after["lease_expires_ms"].is_null());
+
+    let succ = r2_job_json(&mut client, "agent-r51-j4-0004");
+    assert_eq!(succ["spec"]["recovered_from_job_id"], job);
+    assert!(succ["spec"].get("require_lease_expired").is_none());
+    assert_eq!(successor_count(&mut client), 1);
+    assert_eq!(recovery_events(&mut client), 1);
+}

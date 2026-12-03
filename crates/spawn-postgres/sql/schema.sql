@@ -12777,6 +12777,11 @@ declare
     v_spec jsonb;
     v_problem text;
     v_effective_target text;
+    -- R5-1 (PR#400): the caller's opt-in to refuse fencing a lease that is
+    -- still live under the FOR UPDATE lock. Defaults false so every direct
+    -- SQL caller that omits `require_lease_expired` keeps the exact R4
+    -- fence behaviour.
+    v_require_lease_expired boolean := false;
     -- R4-3: the resolved destination node id for the exclusion/append logic:
     -- the explicit pin when present, otherwise the unpinned attended job's
     -- operator node (read by `attended_on` name). NULL for unpinned
@@ -12802,6 +12807,18 @@ begin
     if p_target_node_id is not null and p_target_node_id = '' then
         return jsonb_build_object('ok', false, 'error', 'bad_request');
     end if;
+    -- R5-1: `require_lease_expired` is a caller opt-in, not part of the
+    -- persisted successor spec. A present value must be JSON null or a
+    -- boolean; anything else is a bad request before the job row is locked
+    -- or any write happens. Extraction happens here; the key is stripped
+    -- from the merged spec below so it never reaches `spawn_remote_jobs.spec`.
+    if p_recovery_spec ? 'require_lease_expired'
+       and jsonb_typeof(p_recovery_spec -> 'require_lease_expired') not in ('null', 'boolean') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+    v_require_lease_expired := coalesce(
+        (p_recovery_spec ->> 'require_lease_expired')::boolean, false
+    );
 
     select j.* into v_old from spawn_remote_jobs j where j.job_id = p_job_id for update;
     if not found then
@@ -12859,6 +12876,30 @@ begin
         return jsonb_build_object('ok', false, 'error', 'no_checkpoint');
     end if;
 
+    -- R5-1 (P1): never fence a lease a heartbeat has just renewed. The CLI
+    -- samples its clock BEFORE reading the job, so a stale "expired" read can
+    -- race a renewal that commits while this call waits on the row lock. Under
+    -- the FOR UPDATE lock READ COMMITTED re-reads the committed renewed row
+    -- (EvalPlanQual); when the caller opted in and the row is still leased to
+    -- the exact checkpoint's node/epoch with a future expiry, refuse with
+    -- `lease_still_live` and perform ZERO mutation: no fence, no successor,
+    -- no event. The CLI converts this into a SameHostHotAdopt report. The
+    -- conjunction on node_id + lease_epoch means a checkpoint from an older
+    -- epoch (or another node) never blocks a legitimate failover.
+    if v_require_lease_expired
+       and v_old.state = 'leased'
+       and v_old.lease_expires_ms > v_now
+       and v_old.node_id = v_ckpt.node_id
+       and v_old.lease_epoch = v_ckpt.lease_epoch then
+        return jsonb_build_object(
+            'ok', false,
+            'error', 'lease_still_live',
+            'node_id', v_old.node_id,
+            'lease_epoch', v_old.lease_epoch,
+            'turn_seq', v_ckpt.turn_seq
+        );
+    end if;
+
     -- R3-1: build the merged successor spec and rewrite `inputs.terminal` to
     -- the NEW job id BEFORE any fencing or other write, then validate the
     -- complete successor against the same runtime-2 contract the enqueue
@@ -12871,6 +12912,9 @@ begin
                   'recovered_from_job_id', p_job_id,
                   'checkpoint', to_jsonb(v_ckpt)
               );
+    -- R5-1: the guard flag is control-plane only; remove it from the spec
+    -- that becomes the successor row (and from any re-merged old spec).
+    v_spec := v_spec - 'require_lease_expired';
     if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
     end if;
