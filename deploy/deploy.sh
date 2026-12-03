@@ -1823,76 +1823,246 @@ check_env_file() {
 }
 check_env_file "$live/spawn.env"
 
-# R11-1 (Mac24 Codex CR R10 P1, closed permanently): spawn.env is loaded by
-# load_checked_env_file, a strict line parser that NEVER dot-sources (`.`) and
-# NEVER evals the file. The file is opened once on a single FD (`8<`) and
-# every line is classified with the same NAME=value grammar as check_env_file;
-# parsed pairs are accumulated and applied only after the whole file validates,
-# via individual `export -- NAME=value` calls. A missing file, a non-regular
-# file (a directory), an unreadable file, a syntax/grammar rejection or an
-# export failure returns 1 before ANY variable is exported, so a poisoned or
-# swapped file can neither execute payload bytes nor partially populate the
-# environment. `_lce_`-prefixed locals cannot collide with a key in spawn.env.
+# R12-1 (Mac24 Codex CR R11: all four blocking P1s + the P2 comment
+# accuracy, closed permanently): spawn.env is validated by a small ASCII-only
+# Python helper, checked_env_python. It opens the file ONCE on a single FD
+# with os.O_RDONLY | os.O_NONBLOCK and verifies stat.S_ISREG on that exact
+# fd before reading, so a swapped-in FIFO never blocks the open and
+# directories, FIFOs, sockets and devices fail closed with exit 1. It applies
+# the same strict NAME=value grammar as check_env_file (column-0 key, the same
+# quote arms and the same unquoted whitespace/metacharacter ban), rejects
+# every `_lce_*` key and the deploy's protected shell globals, and either
+# emits a NUL-delimited pair stream for the bash loader (--dump) or replaces
+# the process environment after scrubbing inherited DB/credential keys and
+# proving the validated file itself established a DB source (--exec).
+#
+# load_checked_env_file reads that NUL stream through FD 8 from a process
+# substitution, verifies the count and the terminal END marker (a truncated
+# stream cannot look complete), and only AFTER every pair passed a bash
+# pre-flight (the `_lce_*` prefix, the protected names and any existing
+# readonly/array/nameref declaration via `declare -p`) exports the pairs one
+# by one. Validation, pre-flight and export are separate phases, so a bad
+# file yields ZERO partial exports, the `_lce_*` loop locals cannot be
+# hijacked by a file key, and a file cannot corrupt the spawn_env_loaded
+# latch or override a readonly variable such as UID. Nothing is dot-sourced
+# or eval'd and no temp file is created.
 #
 # The startup block below is the ONE authoritative load of $live/spawn.env
-# for this process. spawn_env_loaded starts 0 (it is initialized before the
-# EXIT trap is registered); the startup validation + load block sets it to 1
-# immediately after load_checked_env_file returns 0. Every post-startup spawn
-# CLI call must go through run_with_spawn_env: with the latch at 1 it execs
-# the command directly in this shell, which already carries the
-# startup-validated, exported environment — so the EXIT cleanup paths
-# (mission_holds_json, release_owned_hold, record_finished) and the
-# hold/landing calls NEVER re-read or re-load a file the build window may
-# have rewritten. A mid-build poison rewrite that the second check_env_file
-# gate rejects inside hold_landings therefore can never be parsed as shell
-# during the trap: its metacharacters (e.g. a `POISON=$(touch ...)` payload)
-# are rejected by the grammar and never execute, while release/record still
-# use the startup-validated database URL. On an early exit before the startup
-# load completed (latch still 0), the helper runs the same validated loader
-# inside a subshell and exits 1 (never running "$@") when the file cannot be
-# loaded — including under on_exit's `set +e`, and even when the caller
-# environment already carries a DATABASE_URL.
+# for this process: spawn_env_loaded starts 0 before the EXIT trap is
+# registered and is set to 1 only after the loader returns 0. Every
+# post-startup spawn CLI call goes through run_with_spawn_env; with the
+# latch at 1 it execs the command directly in this shell carrying the
+# startup-validated environment. On an early exit before that load (latch
+# still 0), the helper runs checked_env_python --exec, which scrubs
+# inherited DB/credential variables and refuses to run the command unless
+# the validated file supplies SPAWN_DATABASE_URL or a regular non-empty
+# CREDENTIALS_DIRECTORY/spawn.database-url -- so a caller URL can never be
+# used by a cleanup CLI when spawn.env itself does not establish the DB.
+checked_env_python() {
+  python3 -I - "$@" <<'PY'
+import os
+import re
+import stat
+import sys
+
+MAX_ENV_BYTES = 1024 * 1024
+
+# Deploy shell globals that spawn.env must never be able to set; the same
+# names are re-checked in bash by load_checked_env_file before export.
+PROTECTED_KEYS = frozenset((
+    "spawn_env_loaded", "locked", "stopped", "hold_landings_ran",
+    "controller_activated", "deploy_hold_id", "completing_at_start",
+    "on_main", "landed", "live", "missions", "repo", "target", "pending",
+    "export_dir", "cutover_dir", "controller_dir", "mirror", "mirror_env",
+    "edge_mode", "edge_mode_env", "integrate_drain_env",
+    "integrate_drain_env_val", "persisted_integrate_drain_set",
+    "persisted_integrate_drain_val", "drain_secs", "mirror_secs",
+    "min_free_gb", "last_error", "PROG", "HOLD_BIN", "deploy_stop_mode",
+    "deploy_stop_units_pid", "release_owner_gate_hold", "IFS", "BASH_ENV",
+    "ENV",
+))
+
+# Inherited DB/credential variables are dropped for --exec so the validated
+# file is the sole source of the database configuration (parity with
+# crates/spawn-cli/src/config.rs database_url_secret).
+SCRUB_KEYS = (
+    "SPAWN_DATABASE_URL", "DATABASE_URL", "CREDENTIALS_DIRECTORY",
+    "PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD", "PGPASSFILE",
+)
+
+FORBIDDEN_UNQUOTED_CHARS = "$`;&|()<>\"'\\~"
+# `while IFS= read -r` splits lines on LF only; str.splitlines() also honors
+# CR, VT, FF and the Unicode separators below, which would otherwise split one
+# physical line into two accepted assignments. Reject all of them up front.
+SPLIT_BOUNDARY_CHARS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def load_validated(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    data = b""
+    try:
+        # Verify the exact opened fd is a regular file BEFORE reading: an
+        # O_NONBLOCK open of a FIFO returns at once, and fstat on this fd
+        # rejects FIFOs/directories/sockets/devices without blocking.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_ENV_BYTES:
+                return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if b"\x00" in data:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ch in text for ch in SPLIT_BOUNDARY_CHARS):
+        return None
+    pairs = []
+    for line in text.splitlines():
+        if line.endswith("\r"):
+            return None
+        lead = line.lstrip(" \t\f\v")
+        if lead == "":
+            continue
+        if lead.startswith("#"):
+            # A trailing backslash continues a systemd EnvironmentFile
+            # comment onto the next line; the shell reader does not.
+            if line.endswith("\\"):
+                return None
+            continue
+        if re.match(r"^[ \t\f\v]*export[ \t\f\v]", line):
+            return None
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not match:
+            return None
+        key, value = match.group(1), match.group(2)
+        if key.startswith("_lce_") or key in PROTECTED_KEYS:
+            return None
+        if value == "":
+            decoded = ""
+        else:
+            single = re.fullmatch(r"'([^']*)'", value)
+            double = re.fullmatch(r'"([^"$`\\]*)"', value)
+            if single is not None:
+                decoded = single.group(1)
+            elif double is not None:
+                decoded = double.group(1)
+            else:
+                if re.search(r"[ \t\n\r\f\v]", value):
+                    return None
+                if any(ch in FORBIDDEN_UNQUOTED_CHARS for ch in value):
+                    return None
+                decoded = value
+        pairs.append((key, decoded))
+    return pairs
+
+
+def emit_dump(pairs):
+    out = sys.stdout.buffer
+    out.write(str(len(pairs)).encode("ascii") + b"\0")
+    for key, value in pairs:
+        out.write(key.encode("utf-8") + b"\0")
+        out.write(value.encode("utf-8") + b"\0")
+    out.write(b"END\0")
+    out.flush()
+
+
+def db_source_established(env):
+    if env.get("SPAWN_DATABASE_URL", "").strip():
+        return True
+    creds = env.get("CREDENTIALS_DIRECTORY", "").strip()
+    if not creds:
+        return False
+    credential_path = os.path.join(creds, "spawn.database-url")
+    try:
+        cfd = os.open(credential_path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        cst = os.fstat(cfd)
+        return bool(stat.S_ISREG(cst.st_mode)) and cst.st_size > 0
+    except OSError:
+        return False
+    finally:
+        os.close(cfd)
+
+
+def main(argv):
+    if len(argv) >= 1 and argv[0] == "--dump":
+        if len(argv) != 2:
+            return 2
+        pairs = load_validated(argv[1])
+        if pairs is None:
+            return 1
+        emit_dump(pairs)
+        return 0
+    if len(argv) >= 1 and argv[0] == "--exec":
+        if len(argv) < 4 or argv[2] != "--":
+            return 2
+        pairs = load_validated(argv[1])
+        if pairs is None:
+            return 1
+        env = dict(os.environ)
+        for key in SCRUB_KEYS:
+            env.pop(key, None)
+        for key, value in pairs:
+            env[key] = value
+        if not db_source_established(env):
+            return 1
+        cmd = argv[3:]
+        if not cmd:
+            return 127
+        try:
+            os.execvpe(cmd[0], cmd, env)
+        except OSError:
+            return 127
+        return 127
+    return 2
+
+
+try:
+    sys.exit(main(sys.argv[1:]))
+except Exception:
+    sys.exit(1)
+PY
+}
+
 load_checked_env_file() {
-  local _lce_file=$1 _lce_line _lce_name _lce_value
+  local _lce_file=$1
+  local _lce_count _lce_end _lce_k _lce_value _lce_i _lce_j
   local -a _lce_names=() _lce_values=()
   {
-    [ -f /dev/fd/8 ] || return 1
-    while IFS= read -r _lce_line <&8 || [ -n "$_lce_line" ]; do
-      if [[ $_lce_line == *$'\r' ]]; then
-        return 1
-      elif [[ $_lce_line =~ ^[[:space:]]*$ ]]; then
-        continue
-      elif [[ $_lce_line =~ ^[[:space:]]*# ]]; then
-        [[ $_lce_line == *\\ ]] || continue
-        return 1
-      elif [[ $_lce_line =~ ^[[:space:]]*export[[:space:]] ]]; then
-        return 1
-      elif [[ $_lce_line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
-        _lce_name=${_lce_line%%=*}
-        _lce_value=${_lce_line#"$_lce_name="}
-        if [[ -z $_lce_value ]]; then
-          _lce_names+=("$_lce_name")
-          _lce_values+=("")
-        elif [[ $_lce_value == \'* ]]; then
-          [[ $_lce_value =~ ^\'([^\']*)\'$ ]] || return 1
-          _lce_names+=("$_lce_name")
-          _lce_values+=("${BASH_REMATCH[1]}")
-        elif [[ $_lce_value == \"* ]]; then
-          [[ $_lce_value =~ ^\"([^\"\$\`\\]*)\"$ ]] || return 1
-          _lce_names+=("$_lce_name")
-          _lce_values+=("${BASH_REMATCH[1]}")
-        elif [[ $_lce_value == *[[:space:]\$\`\;\&\|\(\)\<\>\"\'\\~]* ]]; then
-          return 1
-        else
-          _lce_names+=("$_lce_name")
-          _lce_values+=("$_lce_value")
-        fi
-      else
-        return 1
-      fi
+    IFS= read -r -d '' _lce_count <&8 || return 1
+    [[ $_lce_count =~ ^[0-9]+$ ]] || return 1
+    for ((_lce_j = 0; _lce_j < _lce_count; _lce_j++)); do
+      IFS= read -r -d '' _lce_k <&8 || return 1
+      _lce_names[_lce_j]=$_lce_k
+      IFS= read -r -d '' _lce_value <&8 || return 1
+      _lce_values[_lce_j]=$_lce_value
     done
-  } 2>/dev/null 8<"$_lce_file" || return 1
-  local _lce_i
+    IFS= read -r -d '' _lce_end <&8 || return 1
+    [ "$_lce_end" = "END" ] || return 1
+  } 8< <(checked_env_python --dump "$_lce_file" 2>/dev/null) || return 1
+  # Pre-flight BEFORE any export: every file key must avoid the loader's own
+  # `_lce_*` locals, the deploy's protected globals and any existing
+  # readonly/array/nameref variable (declare -p flags r/a/A/n). A refusal
+  # returns before the export loop, so no pair is partially applied.
+  for _lce_k in "${_lce_names[@]}"; do
+    case $_lce_k in _lce_*) return 1 ;; esac
+    case $_lce_k in spawn_env_loaded|locked|stopped|hold_landings_ran|controller_activated|deploy_hold_id|completing_at_start|on_main|landed|live|missions|repo|target|pending|export_dir|cutover_dir|controller_dir|mirror|mirror_env|edge_mode|edge_mode_env|integrate_drain_env|integrate_drain_env_val|persisted_integrate_drain_set|persisted_integrate_drain_val|drain_secs|mirror_secs|min_free_gb|last_error|PROG|HOLD_BIN|deploy_stop_mode|deploy_stop_units_pid|release_owner_gate_hold|IFS|BASH_ENV|ENV) return 1 ;; esac
+    case $(declare -p "$_lce_k" 2>/dev/null || true) in 'declare -'*[raAn]*' '*) return 1 ;; esac
+  done
   for ((_lce_i = 0; _lce_i < ${#_lce_names[@]}; _lce_i++)); do
     export -- "${_lce_names[_lce_i]}=${_lce_values[_lce_i]}" 2>/dev/null || return 1
   done
@@ -1903,10 +2073,7 @@ run_with_spawn_env() {
   if [ "${spawn_env_loaded-0}" = 1 ]; then
     "$@"
   else
-    (
-      load_checked_env_file "$live/spawn.env" || exit 1
-      "$@"
-    )
+    checked_env_python --exec "$live/spawn.env" -- "$@"
   fi
 }
 
@@ -2218,11 +2385,12 @@ record_finished() {
   fi
   return 0
 }
-# R10-1/R11-1: the spawn.env latch MUST exist before the EXIT trap is
+# R10-1/R12-1: the spawn.env latch MUST exist before the EXIT trap is
 # registered: an exit between here and the startup load block below runs
 # on_exit with the latch still 0, and run_with_spawn_env takes the
-# fail-closed load_checked_env_file subshell path (zero dot-source/eval)
-# instead of assuming a loaded environment.
+# fail-closed checked_env_python --exec path (one nonblocking validated
+# open, protected-key/declare pre-flight, DB-source gate; zero
+# dot-source/eval) instead of assuming a loaded environment.
 spawn_env_loaded=0
 trap on_exit EXIT
 
@@ -2263,17 +2431,27 @@ mirror_env=${SPAWN_DEPLOY_MIRROR+set} mirror=${SPAWN_DEPLOY_MIRROR-}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
-unset SPAWN_INTEGRATE_DRAIN_SECS
-# R11-1: the single authoritative startup load goes through the strict
-# single-FD parser (zero dot-source / eval / temp file). The L1824
-# check_env_file gate above already emitted the precise file:line:why
-# diagnostics for the same bytes; the loader is the fail-closed applier that
-# guarantees only validated NAME=value pairs are exported.
+unset SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL
+# R12-1 (closes CR R11 P2-1 comment accuracy): the earlier check_env_file
+# invocation near the top of this file is a DIAGNOSTIC gate on its OWN
+# separate open of $live/spawn.env: it reads line by line and dies with a
+# precise file:line:why before any deploy work. The authoritative startup
+# load here is load_checked_env_file, which independently opens
+# $live/spawn.env through checked_env_python: a single
+# O_RDONLY|O_NONBLOCK fd, S_ISREG on that exact fd (a swapped FIFO cannot
+# block), full line/key grammar validation, a bash pre-flight rejecting
+# protected/readonly/array/nameref names, and then the export of the exact
+# bytes the validator read over the NUL stream (count + END marker). The
+# two opens are independent; the loader does not rely on the diagnostic
+# gate having passed. Inherited caller database URLs are unset first so the
+# startup shell's DB source is exactly what spawn.env establishes; the
+# latch=0 --exec path additionally scrubs the full DB/credential key set
+# and enforces the same SPAWN_DATABASE_URL / credential-file source.
 load_checked_env_file "$live/spawn.env" || die "could not load validated $live/spawn.env"
-# R10-1/R11-1: the startup load is complete and the file passed check_env_file
-# at the lock gate (and is the same bytes just loaded). From here on
-# run_with_spawn_env reuses this exported environment and never re-reads or
-# re-loads spawn.env, even from the EXIT trap after a mid-build poison die.
+# R10-1/R12-1: the startup load is complete and the validated pairs are
+# exported in this shell. From here on run_with_spawn_env takes the latch=1
+# fast path and never re-reads or re-loads spawn.env, even from the EXIT
+# trap after a mid-build poison die.
 spawn_env_loaded=1
 persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}

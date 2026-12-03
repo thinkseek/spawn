@@ -2665,6 +2665,7 @@ r10_readme="$R7_README"
 r10_test_self=${BASH_SOURCE[0]}
 r5_func_body run_with_spawn_env "$r5_tmpd/r10-run-env.fn"
 r5_func_body load_checked_env_file "$r5_tmpd/r11-load-env.fn"
+r5_func_body checked_env_python "$r5_tmpd/r12-check-env-python.fn"
 r5_func_body check_env_file "$r5_tmpd/r10-check-env.fn"
 r5_func_body mission_holds_json "$r5_tmpd/r10-holds-json.fn"
 r5_func_body release_owned_hold "$r5_tmpd/r10-release-own.fn"
@@ -2694,10 +2695,40 @@ check "R11-1 pin: zero legacy one-line source blocks remain, got $r10_legacy_blo
   [ "$r10_legacy_blocks" -eq 0 ]
 check "R11-1 pin: load_checked_env_file is defined" \
   grep -qF 'load_checked_env_file() {' "$r10_deploy"
-check "R11-1 pin: loader opens one snapshot FD via 8<\"\$_lce_file\"" \
-  grep -qF '8<"$_lce_file"' "$r10_deploy"
-check "R11-1 pin: loader rejects a non-regular /dev/fd/8 snapshot" \
-  grep -qF '[ -f /dev/fd/8 ] || return 1' "$r10_deploy"
+# R12 pattern variables: the declare-glob idiom and the PY heredoc line both
+# contain single quotes, so build the fixed strings in double-quoted vars.
+r12_py_heredoc_pat="python3 -I - \"\$@\" <<'PY'"
+r12_declare_glob_pat="'declare -'*[raAn]*' '*)"
+check "R12-1 pin: checked_env_python helper is defined" \
+  grep -qF 'checked_env_python() {' "$r10_deploy"
+check "R12-1 pin: helper runs python3 in isolated mode with a quoted PY heredoc" \
+  grep -qF "$r12_py_heredoc_pat" "$r10_deploy"
+check "R12-1 pin: helper opens the env file once O_RDONLY|O_NONBLOCK" \
+  grep -qF 'os.open(path, os.O_RDONLY | os.O_NONBLOCK)' "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: helper verifies S_ISREG on the exact opened fd (P1-4 FIFO)" \
+  grep -qF 'stat.S_ISREG(os.fstat(fd).st_mode)' "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: helper rejects >1MiB, NUL bytes and invalid UTF-8" \
+  bash -c 'grep -qF "MAX_ENV_BYTES = 1024 * 1024" "$1" && grep -qF "b\"\x00\" in data" "$1" && grep -qF "UnicodeDecodeError" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: helper rejects every _lce_* key and the protected global set (P1-2/P1-3)" \
+  bash -c 'grep -qF "key.startswith(\"_lce_\") or key in PROTECTED_KEYS" "$1" && grep -qF "\"spawn_env_loaded\", \"locked\", \"stopped\"" "$1" && grep -qF "\"release_owner_gate_hold\", \"IFS\", \"BASH_ENV\"," "$1" && grep -qxF "    \"ENV\"," "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: --dump writes the NUL count/pairs/END stream" \
+  bash -c 'grep -qF "def emit_dump" "$1" && grep -qF "END\\0" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: loader reads the NUL count and validates it is digits" \
+  grep -qF "IFS= read -r -d '' _lce_count <&8 || return 1" "$r10_deploy"
+check "R12-1 pin: loader verifies the count regex" \
+  grep -qF '[[ $_lce_count =~ ^[0-9]+$ ]] || return 1' "$r10_deploy"
+check "R12-1 pin: loader reads each NUL-delimited key into _lce_names" \
+  grep -qF "IFS= read -r -d '' _lce_k <&8 || return 1" "$r10_deploy"
+check "R12-1 pin: loader reads each NUL-delimited value into _lce_values" \
+  grep -qF "IFS= read -r -d '' _lce_value <&8 || return 1" "$r10_deploy"
+check "R12-1 pin: loader requires the terminal END marker (zero-truncation)" \
+  grep -qF '[ "$_lce_end" = "END" ] || return 1' "$r10_deploy"
+check "R12-1 pin: loader sources the dump via FD 8 process substitution" \
+  grep -qF '} 8< <(checked_env_python --dump "$_lce_file" 2>/dev/null) || return 1' "$r10_deploy"
+check "R12-1 pin: bash pre-flight rejects _lce_* and protected names before export" \
+  bash -c 'grep -qF "case \$_lce_k in _lce_*) return 1 ;; esac" "$1" && grep -qF "spawn_env_loaded|locked|stopped|hold_landings_ran" "$1" && grep -qF "release_owner_gate_hold|IFS|BASH_ENV|ENV) return 1" "$1"' _ "$r5_tmpd/r11-load-env.fn"
+check "R12-1 pin: bash pre-flight rejects readonly/array/nameref via declare -p flags (P1-2)" \
+  bash -c 'grep -qF "declare -p \"\$_lce_k\" 2>/dev/null || true" "$1" && grep -qF "$2" "$1"' _ "$r5_tmpd/r11-load-env.fn" "$r12_declare_glob_pat"
 check "R11-1 pin: loader applies parsed pairs only via export --" \
   grep -qF 'export -- "${_lce_names[_lce_i]}=${_lce_values[_lce_i]}"' "$r10_deploy"
 check "R11-1 pin: extracted loader body contains no dot-source or eval" \
@@ -2706,10 +2737,20 @@ check "R11-1 pin: run_with_spawn_env is defined with the mandated body" \
   grep -qF 'run_with_spawn_env() {' "$r10_deploy"
 check "R11-1 pin: helper fast path keys on the spawn_env_loaded latch" \
   grep -qF 'if [ "${spawn_env_loaded-0}" = 1 ]; then' "$r5_tmpd/r10-run-env.fn"
-check "R11-1 pin: helper early path loads via load_checked_env_file and exits 1 on failure" \
-  grep -qF 'load_checked_env_file "$live/spawn.env" || exit 1' "$r5_tmpd/r10-run-env.fn"
+check "R12-1 pin: helper latch-0 path execs checked_env_python --exec with the file and --" \
+  grep -qF 'checked_env_python --exec "$live/spawn.env" -- "$@"' "$r5_tmpd/r10-run-env.fn"
+check "R12-1 pin: extracted run helper no longer calls the bash loader/subshell" \
+  bash -c '! grep -qF "load_checked_env_file" "$1"' _ "$r5_tmpd/r10-run-env.fn"
 check "R11-1 pin: helper early path no longer calls check_env_file or dot-sources" \
   bash -c '! grep -qF "check_env_file" "$1" && ! grep -qF ". \"$env_file\"" "$1"' _ "$r5_tmpd/r10-run-env.fn"
+check "R12-1 pin: --exec scrubs all inherited DB/credential keys (P1-1)" \
+  bash -c 'grep -qF "\"SPAWN_DATABASE_URL\", \"DATABASE_URL\", \"CREDENTIALS_DIRECTORY\"" "$1" && grep -qF "\"PGHOST\", \"PGPORT\", \"PGUSER\", \"PGDATABASE\", \"PGPASSWORD\", \"PGPASSFILE\"" "$1" && grep -qF "env.pop(key, None)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: --exec requires the file-established DB source (URL or regular cred file)" \
+  bash -c 'grep -qF "env.get(\"SPAWN_DATABASE_URL\", \"\").strip()" "$1" && grep -qF "os.path.join(creds, \"spawn.database-url\")" "$1" && grep -qF "stat.S_ISREG(cst.st_mode)) and cst.st_size > 0" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: --exec replaces the process image via os.execvpe, OSError -> 127" \
+  grep -qF 'os.execvpe(cmd[0], cmd, env)' "$r5_tmpd/r12-check-env-python.fn"
+check "R12-1 pin: startup unsets inherited DB URLs before the authoritative load" \
+  grep -qF 'unset SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL' "$r10_deploy"
 
 # --- R10-1: every post-startup site funnels through the helper -------------
 check "R10-1 pin: mission_holds_json calls run_with_spawn_env mission list" \
@@ -2758,8 +2799,22 @@ check "R10-3 pin: README documents the truthful 7200-vs-8000 warning" \
 # --- R11-2: README documents the zero-dot-source loader and narrowed funnel
 check "R11-2 pin: README names load_checked_env_file as the startup loader" \
   grep -qF 'loads it exactly once at startup through' "$r10_readme"
-check "R11-2 pin: README documents the single-FD snapshot marker" \
-  grep -qF 'single file descriptor (`8<"$file"`)' "$r10_readme"
+check "R12-2 pin: README documents the single O_NONBLOCK open + S_ISREG FIFO fail-closed" \
+  bash -c 'grep -qF "os.O_RDONLY | os.O_NONBLOCK" "$1" && grep -qF "stat.S_ISREG(os.fstat(fd).st_mode)" "$1" && grep -qF "mkfifo" "$1"' _ "$r10_readme"
+check "R12-2 pin: README documents the splitlines grammar + CR/boundary rejection" \
+  bash -c 'grep -qF "text.splitlines()" "$1" && grep -qF "CRLF, a trailing lone CR or an interior CR" "$1"' _ "$r10_readme"
+check "R12-2 pin: README documents the NUL-delimited count/pairs/END stream" \
+  grep -qF 'NUL-delimited stream of' "$r10_readme"
+check "R12-2 pin: README documents the exact NUL reads (IFS= read -r -d '')" \
+  grep -qF "IFS= read -r -d ''" "$r10_readme"
+check "R12-2 pin: README requires the terminal END marker (wrapped line)" \
+  bash -c 'grep -qF "and requires the terminal \`END\`" "$1" && grep -qF "marker, so a truncated or failed Python run" "$1"' _ "$r10_readme"
+check "R12-2 pin: README documents the declare -p readonly/array/nameref preflight idiom" \
+  grep -qF "case \$(declare -p \"\$k\" 2>/dev/null || true) in 'declare -'*[raAn]*' '*)" "$r10_readme"
+check "R12-2 pin: README documents zero partial exports / _lce_i hijack / latch+UID protection" \
+  bash -c 'grep -qF "ZERO partial" "$1" && grep -qF "_lce_i=999" "$1" && grep -qF "spawn_env_loaded=1" "$1" && grep -qF "readonly variable such as `UID`" "$1"' _ "$r10_readme"
+check "R12-2 pin: README documents the --exec DB-source gate and inherited DB-key scrub" \
+  bash -c 'grep -qF "PGPASSFILE" "$1" && grep -qF "CREDENTIALS_DIRECTORY/spawn.database-url" "$1" && grep -qF "exits 1 WITHOUT exec" "$1" && grep -qF "crates/spawn-cli/src/config.rs" "$1"' _ "$r10_readme"
 check "R11-2 pin: README states the loader has no dot-source / eval / temp file" \
   grep -qF 'with no `.` dot-source, no `eval` and no temp file' "$r10_readme"
 check "R11-2 pin: README narrows the funnel list to hold/landing/cleanup calls" \
@@ -2791,32 +2846,47 @@ check "R10-4 pin: the R9 selftest summary reports 5 cases" \
 # and run_with_spawn_env bodies, and proves the complete fail-closed matrix.
 cat > "$r5_tmpd/r10-selftest.sh" <<'R10SELF'
 #!/bin/bash
-# R11-1 teeth for load_checked_env_file + run_with_spawn_env against the
-# extracted REAL function bodies from deploy/deploy.sh. The loader never
-# dot-sources or evals: one snapshot FD, line classification, deferred
-# `export --` application. Matrix:
+# R12-1 teeth for checked_env_python + load_checked_env_file +
+# run_with_spawn_env against the extracted REAL function bodies from
+# deploy/deploy.sh. The loader never dot-sources or evals: one
+# O_NONBLOCK + S_ISREG-checked Python open, strict grammar, a NUL stream,
+# a bash pre-flight and deferred `export --` application; the latch-0
+# helper runs checked_env_python --exec with DB-source enforcement and
+# inherited-DB scrubbing. Matrix:
 #   A. latch=1 + poisoned/deleted file -> child gets the startup env; the
 #      poison payload is inert and the child runs (the R10 P1 regression).
-#   B. latch=0 + empty / single-quoted / double-quoted / plain -> exact vals.
+#   B. latch=0 + empty / single-quoted / double-quoted / plain -> exact vals;
+#      every B fixture carries a file-established SPAWN_DATABASE_URL so the
+#      R12 --exec DB gate passes.
 #   C. latch=0 + POISON=$(touch ...) -> rc!=0; poison + child sentinels absent.
 #   D. latch=0 + missing file with inherited caller DATABASE_URL -> rc!=0 and
 #      the child never runs (fail-closed even under set +e with caller env).
 #   E. latch=0 + directory / chmod 000 unreadable -> rc!=0 child never runs.
 #   F. grammar rejection matrix (CR / export prefix / bad quotes / metachars /
 #      backslash-continued comment / garbage line).
+#   G. R12 P1-1: valid file WITHOUT a DB source + inherited caller
+#      SPAWN_DATABASE_URL -> run helper rc!=0, child never runs (scrub+gate).
+#   H. R12 P1-3: _lce_i=999 + DB URL -> loader rc!=0 with zero exports.
+#   I. R12 P1-2: R12_PARTIAL + spawn_env_loaded=1 + UID=0 (and the
+#      R12_PARTIAL + UID=0 variant) -> loader rc!=0, latch stays 0, no leak.
+#   J. R12 P1-4: mkfifo spawn.env -> both loader and run helper fail closed
+#      under `timeout 3` without blocking.
 set -u
 set +e
-work=${1:?usage: r10-selftest.sh <workdir> <run-env.fn> <load-env.fn>}
+work=${1:?usage: r12-selftest.sh <workdir> <run-env.fn> <load-env.fn> <check-env-python.fn>}
 runfn=${2:?}
 loadfn=${3:?}
+pyfn=${4:?}
+# shellcheck disable=SC1090
+. "$pyfn"
 # shellcheck disable=SC1090
 . "$loadfn"
 # shellcheck disable=SC1090
 . "$runfn"
 r11f_fail=0
 r11f_n=0
-r11f_ok() { r11f_n=$((r11f_n + 1)); printf 'r11-selftest ok %02d: %s\n' "$r11f_n" "$1"; }
-r11f_bad() { r11f_fail=$((r11f_fail + 1)); printf 'r11-selftest FAIL: %s\n' "$1"; }
+r11f_ok() { r11f_n=$((r11f_n + 1)); printf 'r12-selftest ok %02d: %s\n' "$r11f_n" "$1"; }
+r11f_bad() { r11f_fail=$((r11f_fail + 1)); printf 'r12-selftest FAIL: %s\n' "$1"; }
 
 write_env() { # <file> <literal-content>
   printf '%s\n' "$2" >"$1"
@@ -2866,7 +2936,11 @@ fi
 b_case() { # <name> <content> <expected>
   local name=$1 content=$2 expected=$3
   local d="$work/b-$name"; mkdir -p "$d/live"
-  write_env "$d/live/spawn.env" "$content"
+  # R12: the latch-0 helper runs checked_env_python --exec, which scrubs
+  # inherited DB vars and requires the validated FILE to establish the DB
+  # source; every B fixture therefore appends a valid SPAWN_DATABASE_URL.
+  { printf '%s\n' "$content"; printf '%s\n' "SPAWN_DATABASE_URL='postgres://test/db'"; } >"$d/live/spawn.env"
+  chmod 600 "$d/live/spawn.env"
   live="$d/live"; spawn_env_loaded=0
   unset R11_V
   local rc=0 out
@@ -2986,14 +3060,116 @@ for f_line in "${f_lines[@]}"; do
   rm -rf "$f"
 done
 
+# --- G (R12 P1-1): valid file with NO DB source + inherited caller URL ------
+# checked_env_python --exec must scrub the caller SPAWN_DATABASE_URL and
+# refuse to run the child when the validated file does not establish a DB
+# source itself (the R11 gap: a grammar-valid file without a DB key let the
+# cleanup CLI inherit the caller's database URL).
+g="$work/g-no-db-source"; mkdir -p "$g/live"
+g_csent="$g/child-ran"
+printf '%s\n' "R12_G_MARK=from-file" >"$g/live/spawn.env"
+chmod 600 "$g/live/spawn.env"
+live="$g/live"; spawn_env_loaded=0
+unset SPAWN_DATABASE_URL
+export SPAWN_DATABASE_URL='postgres://caller/never'
+export R12_G_CHILD_SENTINEL="$g_csent"
+g_rc=0
+run_with_spawn_env sh -c 'touch "$R12_G_CHILD_SENTINEL"' >/dev/null 2>&1 || g_rc=$?
+if [ "$g_rc" -eq 0 ]; then
+  r11f_bad "G P1-1 valid no-DB file + caller SPAWN_DATABASE_URL: helper rc=0 (DB gate open)"
+elif [ -e "$g_csent" ]; then
+  r11f_bad "G P1-1 child ran despite no file-established DB source"
+else
+  r11f_ok "G P1-1 valid no-DB file + inherited caller URL: rc=$g_rc fail-closed, child absent, caller URL scrubbed"
+fi
+unset SPAWN_DATABASE_URL R12_G_CHILD_SENTINEL
+
+# --- H (R12 P1-3): a _lce_i file key hijacks the loader loop index ----------
+h="$work/h-lce-hijack"; mkdir -p "$h/live"
+printf '%s\n' '_lce_i=999' "SPAWN_DATABASE_URL='postgres://real/db'" >"$h/live/spawn.env"
+chmod 600 "$h/live/spawn.env"
+unset _lce_i SPAWN_DATABASE_URL
+h_rc=0
+load_checked_env_file "$h/live/spawn.env" 2>/dev/null || h_rc=$?
+if [ "$h_rc" -eq 0 ]; then
+  r11f_bad "H P1-3 _lce_i=999 file accepted by the R12 loader (loop hijack open)"
+elif [ -n "${_lce_i-}" ]; then
+  r11f_bad "H P1-3 loader leaked _lce_i=${_lce_i} into the caller shell"
+elif [ -n "${SPAWN_DATABASE_URL-}" ]; then
+  r11f_bad "H P1-3 failed load exported SPAWN_DATABASE_URL (partial export)"
+else
+  r11f_ok "H P1-3 _lce_i=999 + DB URL: loader rc=$h_rc refused, zero exports, loop index untouched"
+fi
+
+# --- I1 (R12 P1-2): protected latch key + readonly UID in one file ----------
+i1="$work/i1-latch-uid"; mkdir -p "$i1/live"
+printf '%s\n' 'R12_PARTIAL=leaked' 'spawn_env_loaded=1' 'UID=0' >"$i1/live/spawn.env"
+chmod 600 "$i1/live/spawn.env"
+unset R12_PARTIAL
+spawn_env_loaded=0
+i1_rc=0
+load_checked_env_file "$i1/live/spawn.env" 2>/dev/null || i1_rc=$?
+if [ "$i1_rc" -eq 0 ]; then
+  r11f_bad "I1 P1-2 R12_PARTIAL+spawn_env_loaded=1+UID=0 file accepted"
+elif [ "${spawn_env_loaded-}" != "0" ]; then
+  r11f_bad "I1 P1-2 spawn_env_loaded corrupted to [${spawn_env_loaded-}]"
+elif [ -n "${R12_PARTIAL-}" ]; then
+  r11f_bad "I1 P1-2 R12_PARTIAL partially exported as [$R12_PARTIAL]"
+else
+  r11f_ok "I1 P1-2 R12_PARTIAL+spawn_env_loaded=1+UID=0: rc=$i1_rc, latch stays 0, zero partial exports"
+fi
+
+# --- I2 (R12 P1-2): readonly UID alone must be refused by declare -p -------
+i2="$work/i2-uid-readonly"; mkdir -p "$i2/live"
+printf '%s\n' 'R12_PARTIAL=leaked' 'UID=0' >"$i2/live/spawn.env"
+chmod 600 "$i2/live/spawn.env"
+unset R12_PARTIAL
+spawn_env_loaded=0
+i2_rc=0
+load_checked_env_file "$i2/live/spawn.env" 2>/dev/null || i2_rc=$?
+if [ "$i2_rc" -eq 0 ]; then
+  r11f_bad "I2 P1-2 R12_PARTIAL+UID=0 accepted despite the readonly UID pre-flight"
+elif [ "${spawn_env_loaded-}" != "0" ]; then
+  r11f_bad "I2 P1-2 spawn_env_loaded changed to [${spawn_env_loaded-}]"
+elif [ -n "${R12_PARTIAL-}" ]; then
+  r11f_bad "I2 P1-2 R12_PARTIAL partially exported as [$R12_PARTIAL]"
+else
+  r11f_ok "I2 P1-2 R12_PARTIAL+UID=0: declare -p readonly guard rc=$i2_rc, latch 0, zero exports"
+fi
+
+# --- J (R12 P1-4): a FIFO spawn.env must fail closed within timeout 3 -----
+j="$work/j-fifo"; mkdir -p "$j/live"
+mkfifo "$j/live/spawn.env"
+j_l0=$SECONDS
+j_load_rc=0
+timeout 3 bash -c 'set +e; . "$1"; . "$2"; load_checked_env_file "$3"' _ "$pyfn" "$loadfn" "$j/live/spawn.env" >/dev/null 2>&1 || j_load_rc=$?
+j_load_dt=$((SECONDS - j_l0))
+j_csent="$j/child-ran"
+j_r0=$SECONDS
+j_run_rc=0
+timeout 3 bash -c 'set +e; . "$1"; . "$2"; . "$3"; live="$4"; spawn_env_loaded=0; R12_J_SENTINEL="$5"; export R12_J_SENTINEL; run_with_spawn_env sh -c "touch \"\$R12_J_SENTINEL\""' _ "$pyfn" "$loadfn" "$runfn" "$j/live" "$j_csent" >/dev/null 2>&1 || j_run_rc=$?
+j_run_dt=$((SECONDS - j_r0))
+if [ "$j_load_rc" -eq 0 ] || [ "$j_load_rc" -eq 124 ]; then
+  r11f_bad "J P1-4 FIFO load did not fail closed (rc=$j_load_rc, ${j_load_dt}s)"
+elif [ "$j_run_rc" -eq 0 ] || [ "$j_run_rc" -eq 124 ]; then
+  r11f_bad "J P1-4 FIFO run helper did not fail closed (rc=$j_run_rc, ${j_run_dt}s)"
+elif [ -e "$j_csent" ]; then
+  r11f_bad "J P1-4 child ran against a FIFO env"
+elif [ "$j_load_dt" -ge 3 ] || [ "$j_run_dt" -ge 3 ]; then
+  r11f_bad "J P1-4 FIFO teeth approached the timeout (load ${j_load_dt}s run ${j_run_dt}s)"
+else
+  r11f_ok "J P1-4 mkfifo: load rc=$j_load_rc (${j_load_dt}s) + run rc=$j_run_rc (${j_run_dt}s) both fail closed, child absent"
+fi
+rm -f "$j/live/spawn.env"
+
 if [ "$r11f_fail" -ne 0 ]; then
-  echo "r11-selftest: FAILURES above ($r11f_fail), assertions run=$r11f_n"
+  echo "r12-selftest: FAILURES above ($r11f_fail), assertions run=$r11f_n"
   exit 1
 fi
-echo "r11-selftest: all $r11f_n R11 loader/helper teeth passed"
+echo "r12-selftest: all $r11f_n R12 loader/helper teeth passed"
 R10SELF
-check "R11 behavioral: load_checked_env_file + run_with_spawn_env matrix under set +e (A latch poison/deleted, B four quote arms, C cmd-sub poison, D missing+caller DATABASE_URL, E dir/chmod000, F grammar)" \
-  bash "$r5_tmpd/r10-selftest.sh" "$r5_tmpd/r10-work" "$r5_tmpd/r10-run-env.fn" "$r5_tmpd/r11-load-env.fn"
+check "R12 behavioral: extracted checked_env_python + load_checked_env_file + run_with_spawn_env matrix under set +e (A latch poison/deleted, B four quote arms with file DB URL, C cmd-sub poison, D missing+caller DATABASE_URL, E dir/chmod000, F grammar, G P1-1 no-DB+caller URL scrub, H P1-3 _lce_i hijack, I P1-2 latch/UID preflight, J P1-4 FIFO timeout)" \
+  bash "$r5_tmpd/r10-selftest.sh" "$r5_tmpd/r10-work" "$r5_tmpd/r10-run-env.fn" "$r5_tmpd/r11-load-env.fn" "$r5_tmpd/r12-check-env-python.fn"
 
 echo "== R10 static pins done =="
 

@@ -291,22 +291,74 @@ The stop action differs by mode:
   owned hold is still released by its exact CAS id, and
   `deploy.finished ok=false` is still written with the startup database
   URL. On an early exit before the startup load completed (latch still
-  `0`), the helper calls `load_checked_env_file` inside a subshell. That
-  loader opens the file once on a single file descriptor (`8<"$file"`),
-  so every line is parsed from one open snapshot with no TOCTOU window;
-  it classifies each line with the same strict NAME=value grammar as
-  `check_env_file` (a trailing CR, a backslash-continued `#` comment, an
-  `export ` prefix, an unclosed quote or a shell metacharacter is
-  rejected), accumulates the parsed pairs, and applies them only after
-  the whole file validates, via individual `export -- NAME=value` calls
-  — with no `.` dot-source, no `eval` and no temp file. Any open
-  failure, a non-regular file such as a directory, an unreadable file
-  (`chmod 000`), a syntax rejection or an `export` failure makes the
-  loader return 1 before any variable is exported; the helper's subshell
-  then exits 1 and the requested CLI never runs, even under the EXIT
-  trap's `set +e` and even when the caller already exports a
-  `DATABASE_URL`. The `SPAWN_SOURCE_HOLD_SECS` TTL lookup in
-  `hold_landings` uses the pure
+  `0`), the helper takes the R12 path: `run_with_spawn_env` calls
+  `checked_env_python --exec "$live/spawn.env" -- "$@"` instead of
+  loading inside a subshell. The same validated helper backs the startup
+  `load_checked_env_file` dump, so the startup and early-exit paths share
+  one parser. The helper opens `$live/spawn.env` exactly once with
+  `os.open(path, os.O_RDONLY | os.O_NONBLOCK)` and immediately verifies
+  `stat.S_ISREG(os.fstat(fd).st_mode)` on that same fd before reading: a
+  swapped-in FIFO (a `mkfifo` attack) returns from the nonblocking open
+  at once and is rejected by the fstat without ever blocking, while
+  directories, FIFOs, sockets and devices fail closed with exit 1. The
+  bytes are read from that fd inside a `finally: os.close(fd)` block and
+  rejected above 1 MiB, on a NUL byte or on invalid UTF-8. Parsing uses
+  `text.splitlines()` over the decoded bytes with an explicit rejection of
+  CR and the other non-LF split boundaries, so every line is classified
+  with the same strict NAME=value grammar as `check_env_file`: a line
+  ending in CR (CRLF, a trailing lone CR or an interior CR that
+  `splitlines()` would otherwise consume), a backslash-continued `#`
+  comment, an `export ` prefix, a key that must start at column 0 with
+  `[A-Za-z_][A-Za-z0-9_]*`, and only an empty, `'...'`, `"..."` or
+  unquoted value (the unquoted arm bans whitespace and the shell
+  metacharacters dollar, backtick, semicolon, ampersand, pipe,
+  parentheses, angle brackets, quotes, backslash and tilde) is accepted.
+  Any key beginning with `_lce_` or naming a deploy shell global
+  (`spawn_env_loaded`, `locked`, `stopped`, `hold_landings_ran`,
+  `controller_activated`, `deploy_hold_id`, `completing_at_start`,
+  `on_main`, `landed`, `live`, `missions`, `repo`, `target`, `pending`,
+  `export_dir`, `cutover_dir`, `controller_dir`, `mirror`,
+  `mirror_env`, `edge_mode`, `edge_mode_env`, `integrate_drain_env`,
+  `integrate_drain_env_val`, `persisted_integrate_drain_set`,
+  `persisted_integrate_drain_val`, `drain_secs`, `mirror_secs`,
+  `min_free_gb`, `last_error`, `PROG`, `HOLD_BIN`, `deploy_stop_mode`,
+  `deploy_stop_units_pid`, `release_owner_gate_hold`, `IFS`,
+  `BASH_ENV`, `ENV`) is refused.
+  In `--dump` mode the pairs are emitted only after every line validates,
+  as a NUL-delimited stream of `count`, then each `key`/`value`, then
+  `END`; `load_checked_env_file` reads the count, reads exactly that many
+  pairs with `IFS= read -r -d ''`, and requires the terminal `END`
+  marker, so a truncated or failed Python run cannot yield a partial
+  stream. Before any export it runs a pre-flight over every key: the
+  `_lce_*` prefix, the protected-name case, and the exact
+  readonly/array/nameref idiom
+  `case $(declare -p "$k" 2>/dev/null || true) in 'declare -'*[raAn]*' '*)`.
+  Only after the whole pre-flight passes does the export loop run
+  `export -- NAME=value` per pair. Validation, pre-flight and export are
+  separate phases, so a poisoned or swapped file produces ZERO partial
+  exports, a file key such as `_lce_i=999` cannot hijack the loader's
+  loop index, and a file cannot set `spawn_env_loaded=1` to corrupt the
+  latch or override a readonly variable such as `UID`. The implementation
+  works with no `.` dot-source, no `eval` and no temp file. Any open,
+  fstat, read, size, encoding, grammar, key, pre-flight or export failure
+  makes the loader return 1 before any variable is exported.
+  The `--exec` path (the latch-0 early-exit / cleanup route) goes further:
+  it copies `os.environ`, pops every inherited DB/credential key
+  (`SPAWN_DATABASE_URL`, `DATABASE_URL`, `CREDENTIALS_DIRECTORY`,
+  `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`,
+  `PGPASSFILE`), applies the validated file pairs, and only then execs
+  the requested command when the validated `spawn.env` itself established
+  the DB source, matching `crates/spawn-cli/src/config.rs`: a non-empty
+  `SPAWN_DATABASE_URL`, or a `CREDENTIALS_DIRECTORY/spawn.database-url`
+  that is a non-empty regular file opened `O_RDONLY | O_NONBLOCK` and
+  checked with `S_ISREG(fstat)`. If neither is established by the file,
+  the helper exits 1 WITHOUT exec, so the requested CLI never runs even
+  under the EXIT trap's `set +e`; an inherited caller database URL can
+  never be substituted for the file's source, and this holds even when
+  the caller already exports a `DATABASE_URL` (or `SPAWN_DATABASE_URL`),
+  because those keys are scrubbed before the file pairs are applied and
+  the file must re-establish the source. The `SPAWN_SOURCE_HOLD_SECS` TTL
+  lookup in `hold_landings` uses the pure
   `read_env_var_from_file` byte reader instead of a sourcing subshell.
   Separately, the `stop_integrator` short-bound diagnostic no longer reads
   the live `SPAWN_INTEGRATE_DRAIN_SECS` shell variable in the
