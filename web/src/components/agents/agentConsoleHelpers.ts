@@ -17,6 +17,14 @@ import type { BadgeTone } from "../ui/badge";
 
 export const DISCOVERY_POLL_MS = 3_000;
 export const SNAPSHOT_POLL_MS = 2_000;
+/** While the @xterm/xterm live observe stream is mounted and healthy the
+ * snapshot underlay only needs a slow refresh (the WS carries output); the
+ * faster 2s cadence remains for Snapshot mode and fallback. */
+export const SNAPSHOT_POLL_LIVE_MS = 5_000;
+/** Monospace stack shared by the snapshot `<pre>` measurement and the xterm
+ * viewport (Issue #452 PR 2B). */
+export const MONO_FONT_STACK =
+  'ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
 /** How long a Direct Keyboard notice stays before it fades by itself. */
 export const DIRECT_KEY_NOTICE_MS = 8_000;
 export const EVENTS_POLL_MS = 2_000;

@@ -56,6 +56,9 @@ export default defineConfig({
             { name: "vendor-icons", test: /node_modules[\\/]lucide-react[\\/]/ },
             { name: "vendor-motion", test: /node_modules[\\/](?:motion|framer-motion)[\\/]/ },
             { name: "vendor-d3", test: /node_modules[\\/]d3-/ },
+            // @xterm/xterm is dynamically imported by xtermLoader.ts only, so
+            // this group is an async chunk never loaded by the entry.
+            { name: "vendor-xterm", test: /node_modules[\\/]@xterm[\\/]/ },
           ],
         },
       },

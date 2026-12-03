@@ -25,7 +25,14 @@
 
 import { readFileSync } from "node:fs";
 
-export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator"];
+export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator", "observe-452", "observe-ext-403"];
+
+/** J-UI-09 Track 2B addresses: the Spawn-managed observe terminal whose
+ * scripted RFC6455 stream lives in fixture-server.mjs, and an external
+ * terminal whose attach ticket is refused 403. */
+export const OBSERVE_ADDRESS = "observe-452";
+export const OBSERVE_EXT_ADDRESS = "observe-ext-403";
+export const OBSERVE_UNDERLAY_MARKER = "SNAPSHOT-UNDERLAY-452";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -814,24 +821,34 @@ export function answer(scenario, url, state) {
   const now = Date.now();
   const path = url.pathname;
   const query = url.searchParams;
+  // J-UI-09 scenarios own only the agent observe reads (observeAnswer below
+  // and the attach simulator in fixture-server.mjs). Every shell/fleet/home
+  // builder is keyed by the four classic scenarios, so serve the known-good
+  // remote-operator shell for the surrounding chrome instead of indexing
+  // HOME.answers/HOME.nodes by an unknown scenario (which would throw inside
+  // the request listener).
+  const shellScenario =
+    scenario === OBSERVE_ADDRESS || scenario === OBSERVE_EXT_ADDRESS
+      ? "remote-operator"
+      : scenario;
   let match;
   switch (path) {
     case "/api/auth/session":
-      return authSession(scenario);
+      return authSession(shellScenario);
     case "/api/auth/devices":
       return devices(now);
     case "/api/overview":
-      return overview(now, scenario);
+      return overview(now, shellScenario);
     case "/api/home":
-      return home(now, scenario, state);
+      return home(now, shellScenario, state);
     case "/api/fleet":
-      return fleet(now, scenario, state);
+      return fleet(now, shellScenario, state);
     case "/api/attention":
-      return attention(now, scenario);
+      return attention(now, shellScenario);
     case "/api/alerts":
       return [];
     case "/api/approvals":
-      return approvals(now, scenario);
+      return approvals(now, shellScenario);
     case "/api/missions":
       return missions(now, query.get("summary") === "1");
     case "/api/hardware":
@@ -854,7 +871,112 @@ export function answer(scenario, url, state) {
     const after = Math.min(Number(query.get("after") ?? 0), 1e9);
     return session(now, scenario, decodeURIComponent(match[1]), after, Number(query.get("limit") ?? 300));
   }
+  const observe = observeAnswer(scenario, url, now);
+  if (observe !== undefined) return observe;
   return extraAnswer(scenario, url, now);
+}
+
+/**
+ * J-UI-09 Track 2B answers for the deep-linked Agents Console addresses.
+ * The attach-ticket POST and the RFC6455 upgrade are handled directly by
+ * fixture-server.mjs; here we answer the console's snapshot/events/queue
+ * reads with shapes web/src/agentRuntime.ts strictly parses. The snapshot
+ * carries the SNAPSHOT-UNDERLAY-452 marker so the Snapshot mode (and the
+ * live underlay) is asserted from the DOM.
+ */
+function observeAnswer(scenario, url, now) {
+  const path = url.pathname;
+  if (scenario !== "observe-452" && scenario !== "observe-ext-403") return undefined;
+  const address = scenario === "observe-452" ? OBSERVE_ADDRESS : OBSERVE_EXT_ADDRESS;
+
+  if (path === "/api/agents") {
+    // The deep-linked address is selected from the hash; the discovery list
+    // stays empty so the roster never auto-selects another terminal.
+    return { agents: [], count: 0 };
+  }
+  let match;
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/snapshot$`).exec(path))) {
+    return observeSnapshot(address);
+  }
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/events$`).exec(path))) {
+    return observeEventsReport(address, now);
+  }
+  if ((match = new RegExp(`^/api/agents/${encodeURIComponent(address)}/queue$`).exec(path))) {
+    return { address, count: 0, queued_count: 0, items: [] };
+  }
+  return undefined;
+}
+
+/** A styled_vt snapshot whose lines name the Track 2B underlay marker. */
+function observeSnapshot(address) {
+  const underlayLine = `${OBSERVE_UNDERLAY_MARKER} 快照底图 · snapshot underlay`;
+  return {
+    address,
+    cols: 80,
+    rows: 24,
+    live_state: { state: "live", pid: 4614 },
+    title: "observe-shell-452",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 2, col: 0 },
+      alt_screen: false,
+      styled_lines: [
+        "spawn observe fixture (Track 2B / #452)",
+        underlayLine,
+        "ready: the Live xterm layer overlays this snapshot",
+      ],
+    },
+    plain_lines: [
+      "spawn observe fixture (Track 2B / #452)",
+      underlayLine,
+      "ready: the Live xterm layer overlays this snapshot",
+    ],
+    agent: "claude",
+    agent_status: "idle",
+    rule: null,
+    blocker_visible: false,
+    choices: [],
+    guard: "0x4520000000000001",
+  };
+}
+
+/** An empty but fully-valid FusedEventsReport (every required summary
+ * sub-field present, as parseFusedEventsReport demands). */
+function observeEventsReport(address, now) {
+  return {
+    address,
+    engine: null,
+    session: null,
+    fidelity: "screen_only",
+    summary: {
+      health: { health: "healthy" },
+      discovery_status: { status: "no_live_pid" },
+      sources_observed: [],
+      in_flight_tools: [],
+      turn_count: 0,
+      tool_call_count: 0,
+      tool_error_count: 0,
+      error_count: 0,
+      blocked_count: 0,
+      usage_totals: {
+        last_model: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+      },
+      first_event_at_ms: now - 60_000,
+      last_event_at_ms: now,
+      last_tool_name: null,
+      last_error: null,
+    },
+    process_tree: null,
+    latest_key: null,
+    cursor_reset: false,
+    count: 0,
+    truncated: false,
+    events: [],
+  };
 }
 
 function costEntry(usd, input) {
