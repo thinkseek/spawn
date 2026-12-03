@@ -11,7 +11,7 @@ use spawn_core::coord::{
     FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath, Sha256, TaskContract,
 };
 
-use super::super::invariants::{REGISTRY, Sources, Violation, added, check};
+use super::super::invariants::{REGISTRY, RegistryFile, Sources, Violation, added, check};
 use super::seal::FakeTree;
 use super::stub::held;
 
@@ -30,8 +30,11 @@ impl Sources for FakeSources {
         Ok(self.objects.get(digest).cloned())
     }
 
-    fn registry(&self) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.registry.clone())
+    fn registry(&self) -> Result<RegistryFile, String> {
+        Ok(match &self.registry {
+            Some(bytes) => RegistryFile::Bytes(bytes.clone()),
+            None => RegistryFile::Unreadable("it holds none".to_string()),
+        })
     }
 }
 
@@ -44,7 +47,7 @@ impl Sources for FailingSources {
         Err(format!("the context store holds {digest} damaged"))
     }
 
-    fn registry(&self) -> Result<Option<Vec<u8>>, String> {
+    fn registry(&self) -> Result<RegistryFile, String> {
         Err("the mirror is not held".to_string())
     }
 }

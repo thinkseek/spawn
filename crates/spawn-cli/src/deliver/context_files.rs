@@ -27,7 +27,7 @@
 //! the log.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use spawn_core::coord::{Invariant, RECORD_CAP, Sha256};
@@ -45,9 +45,16 @@ use crate::coord_cli::cas::ContextCas;
 /// How old a pin with no open task must be before it goes.
 pub(crate) const PIN_GRACE: Duration = Duration::from_mins(10);
 
+/// Where the context store of the host whose workspaces are under `root`
+/// is: the D6 store the host's settings name (`SPAWN_D6_CAS_DIR`, else
+/// `<root>/.d6/cas`). The path alone, whether or not a store is there.
+pub(crate) fn context_dir(root: &Path) -> Result<PathBuf, String> {
+    Ok(crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root))
+}
+
 /// The context store of the host whose workspaces are under `root`.
 pub(crate) fn context_store(root: &Path) -> Result<ContextCas, String> {
-    let dir = crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root);
+    let dir = context_dir(root)?;
     ContextCas::open(&dir).map_err(|error| format!("the context store: {error}"))
 }
 

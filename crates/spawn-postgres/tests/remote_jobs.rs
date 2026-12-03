@@ -8301,6 +8301,102 @@ fn r3_recover_validates_merged_spec_and_pins_before_fence() {
     assert_eq!(recovery_events, 0);
 }
 
+/// Phase 2A (SQL half): a successor carries its predecessor's context
+/// pack. A recovery spec that strips `inputs.context_digest` (with the
+/// pack among its artifacts, so the runtime-2 predicate itself is happy),
+/// or names another pack, is refused `bad_request`/`context_digest`
+/// before anything is fenced and with zero mutation: a recovered turn
+/// without its task's contract would start blind. The same recovery
+/// keeping the pack commits its successor, carrying that very digest.
+#[test]
+fn a_recovery_that_drops_its_predecessors_context_pack_is_refused() {
+    let (owner, schema) = store("rj_pack_recover");
+    let mut client = admin(&schema);
+    let sha = "7".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "rjp_a", 110, "c0", &sha);
+    let job = "agent-rjp-packed-001";
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let other = format!("sha256:{}", "d".repeat(64));
+    let artifacts = |digest: &str| {
+        json!([{"role": "context_pack", "digest": digest, "size": 2048,
+                "url": format!("/node/v1/artifacts/{digest}")}])
+    };
+    let mut bearing = agent_job(job, None);
+    bearing.spec["inputs"]["context_digest"] = json!(pack);
+    bearing.spec["artifact_urls"] = artifacts(&pack);
+    owner
+        .remote_job_enqueue(&bearing)
+        .expect("a job carrying a pack");
+    assert_r2_grant(&owner, &node_a, &sha, 2, job, 1);
+    r2_checkpoint(&owner, &node_a, job, 1, 1, "rjp-packed");
+    // A complete runtime-2 inputs object for the successor, with or
+    // without a pack of its own.
+    let inputs = |terminal: &str, digest: Option<&str>| {
+        let mut inputs = json!({"engine": "claude", "terminal": terminal,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "oneshot"});
+        if let Some(digest) = digest {
+            inputs["context_digest"] = json!(digest);
+        }
+        inputs
+    };
+    for (label, successor, payload) in [
+        (
+            "no pack at all",
+            "agent-rjp-nopack-001",
+            json!({"inputs": inputs("agent-rjp-nopack-001", None), "artifact_urls": []}),
+        ),
+        (
+            "another pack",
+            "agent-rjp-other-0001",
+            json!({"inputs": inputs("agent-rjp-other-0001", Some(other.as_str())),
+                   "artifact_urls": artifacts(&other)}),
+        ),
+    ] {
+        let answer = owner
+            .remote_job_recover(job, successor, None, &payload)
+            .expect("the recovery answers");
+        assert_eq!(answer["ok"], false, "{label}: {answer}");
+        assert_eq!(answer["error"], "bad_request", "{label}: {answer}");
+        assert_eq!(answer["problem"], "context_digest", "{label}: {answer}");
+    }
+    // Zero mutation: the predecessor is still leased at epoch 1 on A, it
+    // is the only job row, and no recovery was recorded.
+    let unfenced = state(&owner, job);
+    assert_eq!(unfenced.state(), RemoteJobState::Leased);
+    assert_eq!(unfenced.lease_epoch, 1);
+    assert_eq!(unfenced.progress.node_id(), Some(node_a.as_str()));
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_remote_jobs",
+            &[]
+        ),
+        1,
+        "both refusals wrote no successor"
+    );
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+            &[]
+        ),
+        0
+    );
+    // Not vacuous: keeping the pack, the very same recovery commits.
+    let kept = "agent-rjp-kept-00001";
+    let answer = owner
+        .remote_job_recover(job, kept, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let successor = state(&owner, kept);
+    assert_eq!(successor.spec["inputs"]["context_digest"], json!(pack));
+    assert_eq!(successor.spec["artifact_urls"], artifacts(&pack));
+}
+
 /// R3-3 + R3-2 (SQL half): a 1-strike host fault dead-letters the pinned
 /// job JP with the faulting node F in `excluded_nodes` and one strike on F;
 /// recovering JP onto the excluded F is refused `ineligible_target` with

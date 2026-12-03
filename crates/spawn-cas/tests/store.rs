@@ -226,6 +226,39 @@ fn a_foreign_directory_is_never_a_store() {
     assert!(scratch.join("missing/deeper").join(CAS_MARKER).is_file());
 }
 
+/// An unpin waits on the pin lock, as an addition does: while a hold of
+/// that lock is kept here, an unpin on a thread of its own gets no
+/// further, and the pin goes the moment the hold ends. So an unpin never
+/// lands inside `pin_add`'s read-union-replace, where the replacement
+/// would bring the pin back, and no GC pass sees one half-removed.
+#[test]
+fn unpin_waits_for_the_pin_lock() {
+    let scratch = Scratch::new("unpin-lock");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open"));
+    let digest = store.put_bytes(NS_ARTIFACTS, b"pinned").expect("put");
+    store
+        .pin("context", "task-613", std::slice::from_ref(&digest))
+        .expect("pinned");
+    let pin = scratch.join("cas/pins/context/task-613");
+    assert!(pin.is_file(), "the pin is written");
+    let held = store.lock_gc().expect("the pin lock");
+    let (tell, told) = std::sync::mpsc::channel();
+    let unpinning = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            tell.send(()).expect("the unpin begins");
+            store.unpin("context", "task-613").expect("unpinned");
+        })
+    };
+    told.recv().expect("the thread runs");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(pin.is_file(), "the pin stays while the lock is held");
+    drop(held);
+    unpinning.join().expect("the unpin ends");
+    assert!(!pin.exists(), "and goes once the lock is free");
+    assert!(store.pinned().expect("pinned").is_empty());
+}
+
 /// `pin_add` keeps every writer's addition: the pin is read, unioned and
 /// replaced under one hold of the pin lock, so eight threads adding a
 /// digest each to one pin leave all eight named, and a pin that is not
