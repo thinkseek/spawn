@@ -903,7 +903,12 @@ p2_reset_state
 for u in spawn-core.socket spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-loop spawn-integrate; do
   : >"$p2_state/$u.active"
 done
-for u in spawn-node-gateway.path spawn-jev-relay.path; do
+# R17 fixture fidelity: the legacy gateway/relay SERVICES are installed on a
+# real host (their drop-ins carry the sandbox addresses), so the fake
+# systemctl reports them loaded/inactive and restart rc0; the single preflight
+# therefore resolves and carries their addresses (R17 fail-closed only bites a
+# genuinely empty pre-resolved value, proven by the R17-2 extracted teeth).
+for u in spawn-node-gateway.service spawn-jev-relay.service spawn-node-gateway.path spawn-jev-relay.path; do
   : >"$p2_state/$u.installed"
 done
 set +e
@@ -992,6 +997,11 @@ for u in spawn-core.socket spawn-loop spawn-integrate; do
   : >"$p2_state/$u.active"
 done
 : >"$p2_state/spawn-core.service.activating"
+# R17 fixture fidelity: installed legacy gateway/relay services so the single
+# preflight resolves their addresses and the rollback reaches rc0.
+for u in spawn-node-gateway.service spawn-jev-relay.service; do
+  : >"$p2_state/$u.installed"
+done
 set +e
 (
   cd "$repo"
@@ -1059,6 +1069,12 @@ for u in spawn-node-edge.path spawn-node-edge.service spawn-node-gw.service spaw
   : >"$p2_state/$u.active"
 done
 : >"$p2_state/spawn-node-gateway.path.installed"
+# R17 fixture fidelity: the legacy gateway/relay services are installed too,
+# so the carried pre-resolved addresses are non-empty and the rollback reaches
+# the gateway path-watcher restart asserted below.
+for u in spawn-node-gateway.service spawn-jev-relay.service; do
+  : >"$p2_state/$u.installed"
+done
 set +e
 (
   cd "$repo"
@@ -1242,7 +1258,11 @@ p2_reset_state
 for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.path spawn-node-gateway.service spawn-jev-relay.path spawn-jev-relay.service; do
   : >"$p2_state/$u.active"
 done
-for u in spawn-node-gateway.path spawn-jev-relay.path; do
+# R17 fixture fidelity: all four legacy units (two services + two watchers)
+# are installed; the failed cutover stops the services (clearing .active) but
+# the .installed markers remain, so the next legacy deploy's single preflight
+# resolves and carries the gateway/relay addresses through the R17 carry.
+for u in spawn-node-gateway.service spawn-jev-relay.service spawn-node-gateway.path spawn-jev-relay.path; do
   : >"$p2_state/$u.installed"
 done
 p2_go "$p2/cutover-gw-deaf.out" P2_NO_BIND_UNITS=spawn-node-gw.service SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=2
@@ -5078,12 +5098,64 @@ check "R15-P1-1 pin: the old [ ! -f ]/[ ! -r ] pre-skip is deleted from read_uni
   bash -c '! grep -qF "if [ ! -f \"\$rues_file\" ] || [ ! -r \"\$rues_file\" ]; then continue; fi" "$1"' _ "$r10_deploy"
 check "R15-P1-1 pin: read_unit_env_setting emits the exact fail-closed diagnostic format on reader rc!=3" \
   grep -qF 'deploy: precheck failed: cannot read %s from %s (reader exit %s)' "$r10_deploy"
-check "R15-P1-1/R16-P1-1 pin: restart_legacy_rollback_units takes the three pre-resolved addresses positionally with empty defaults plus rc" \
-  grep -qF 'local serve_addr=${1-} gw_addr=${2-} jev_addr=${3-} rc' "$r10_deploy"
+check "R17-P1 pin: restart_legacy_rollback_units declares the pre_resolved latch with empty address out-vars plus rc" \
+  grep -qF 'local pre_resolved=0 serve_addr="" gw_addr="" jev_addr="" rc' "$r10_deploy"
+check "R17-P1 pin: a positional pre-resolved call sets pre_resolved=1 and adopts the three args via ${1-}/${2-}/${3-}" \
+  bash -c 'grep -qF "if [ \"\$#\" -gt 0 ]; then" "$1" && grep -qF "pre_resolved=1" "$1" && grep -qF "serve_addr=\${1-}" "$1" && grep -qF "gw_addr=\${2-}" "$1" && grep -qF "jev_addr=\${3-}" "$1"' _ "$r10_deploy"
+check "R17-P1 pin: the old unconditional empty-serve pre-read signature is gone (the read is now gated on pre_resolved=0)" \
+  bash -c '! grep -qF "local serve_addr=\${1-} gw_addr=\${2-} jev_addr=\${3-} rc" "$1" && grep -qF "if [ \"\$pre_resolved\" -eq 0 ]; then" "$1"' _ "$r10_deploy"
+r5_func_body restart_legacy_rollback_units "$r5_tmpd/r17-rbu-static.fn"
+check "R17-P1 pin: within restart_legacy_rollback_units the three late reads are pre_resolved-gated and the three empty addrs fail closed" \
+  bash -c '
+    f="$1"
+    grep -qF "elif [ -z \"\$serve_addr\" ]; then" "$f" || exit 1
+    grep -qF "elif [ -z \"\$gw_addr\" ]; then" "$f" || exit 1
+    grep -qF "elif [ -z \"\$jev_addr\" ]; then" "$f" || exit 1
+    [ "$(grep -cF "read_unit_env_setting spawn-serve.service \"\$live/spawn.env\" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f")" -eq 1 ]
+    [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f")" -eq 1 ]
+    [ "$(grep -cF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$f")" -eq 1 ]
+    # Every read site is textually after the pre_resolved gate and the
+    # positional branch never reaches a read when an addr is empty.
+    gate=$(grep -nF "if [ \"\$pre_resolved\" -eq 0 ]; then" "$f" | head -1 | cut -d: -f1)
+    sread=$(grep -nF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f" | head -1 | cut -d: -f1)
+    gwread=$(grep -nF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f" | head -1 | cut -d: -f1)
+    jevread=$(grep -nF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$f" | head -1 | cut -d: -f1)
+    [ -n "$gate" ] && [ -n "$sread" ] && [ -n "$gwread" ] && [ -n "$jevread" ]
+    [ "$gate" -lt "$sread" ] && [ "$gate" -lt "$gwread" ] && [ "$gate" -lt "$jevread" ]
+  ' _ "$r5_tmpd/r17-rbu-static.fn"
+check "R17-P1 pin: whole-deploy read-site counts stay at three gateway reads and two jev reads (legacy pre-resolve + rollback fallback)" \
+  bash -c '
+    [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$1")" -eq 3 ]
+    [ "$(grep -cF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$1")" -eq 2 ]
+  ' _ "$r10_deploy"
 check "R16-P1-1 pin: restart_legacy pre-resolves via the shared phase2_rollback_needed predicate before stopping fronts" \
   bash -c 'grep -qF "phase2_rollback_needed()" "$1" && grep -qF "if phase2_rollback_needed; then" "$1" && grep -qF "gw_state=\$(unit_state spawn-node-gateway.service) || return" "$1" && grep -qF "jev_state=\$(unit_state spawn-jev-relay.service) || return" "$1" && grep -qF "\"\$gw_state\" != \"not-found inactive\"" "$1" && grep -qF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\"" "$1"' _ "$r10_deploy"
-check "R16-P1-1 pin: stop_phase2_units_if_active reuses phase2_rollback_needed instead of its own marker/loop preamble" \
+check "R16-P1-1 pin: stop_phase2_units_if_active shares phase2_rollback_needed (0-arg fallback) and the old marker/loop preamble is gone" \
   bash -c 'n=$(grep -cF "if phase2_rollback_needed; then" "$1"); [ "$n" -ge 2 ] && ! grep -qF "[ ! -f \"\$(phase2_rollback_marker)\" ] || phase2_stopped=1" "$1"' _ "$r10_deploy"
+r5_func_body stop_phase2_units_if_active "$r5_tmpd/r17-stop-static.fn"
+check "R17-P1 pin: stop_phase2_units_if_active accepts the optional preflight arg and derives phase2_stopped from \$1 without re-sampling" \
+  bash -c '
+    f="$1"
+    grep -qF "if [ \"\$#\" -ge 1 ]; then" "$f" || exit 1
+    grep -qF "[ \"\$1\" != 1 ] || phase2_stopped=1" "$f" || exit 1
+    grep -qF "elif phase2_rollback_needed; then" "$f" || exit 1
+    # The carried decision 0 must early-return BEFORE the marker write and
+    # every stop chain step.
+    early=$(grep -nF "if [ \"\$phase2_stopped\" != 1 ]; then" "$f" | head -1 | cut -d: -f1)
+    ret0=$(awk -v s="$early" "NR>s && \$0==\"    return 0\" { print NR; exit }" "$f")
+    marker=$(grep -nF "write_phase2_rollback_marker || return" "$f" | head -1 | cut -d: -f1)
+    edge=$(grep -nF "stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return" "$f" | head -1 | cut -d: -f1)
+    core=$(grep -nF "stop_together spawn-core.socket spawn-core.service || return" "$f" | head -1 | cut -d: -f1)
+    [ -n "$early" ] && [ -n "$ret0" ] && [ -n "$marker" ] && [ -n "$edge" ] && [ -n "$core" ]
+    [ "$early" -lt "$ret0" ] && [ "$ret0" -lt "$marker" ] && [ "$marker" -lt "$edge" ] && [ "$edge" -lt "$core" ]
+  ' _ "$r5_tmpd/r17-stop-static.fn"
+check "R17-P1 pin: restart_legacy carries the single sampled decision as stop_phase2_units_if_active \"\$rollback_needed\" (old bare call gone)" \
+  bash -c '
+    grep -qF "stop_phase2_units_if_active \"\$rollback_needed\" || return" "$1" || exit 1
+    ! grep -qF "stop_phase2_units_if_active || return" "$1" || exit 1
+    grep -qF "local rollback_needed=0 serve_addr=\"\" gw_addr=\"\" jev_addr=\"\" gw_state=\"\" jev_state=\"\"" "$1" || exit 1
+    grep -qF "    rollback_needed=1" "$1" || exit 1
+  ' _ "$r10_deploy"
 check "R15-P1-1 pin: restart_go_uds initializes runtime/core/out vars and the edge/gw address out-vars" \
   grep -qF 'local runtime_dir core_sock out_sock edge_addr="" gw_addr=""' "$r10_deploy"
 check "R15-P1-1 pin: legacy spawn-serve read propagates failure with || return" \
@@ -5110,18 +5182,27 @@ check "R16-P1-1 pin: restart_go_uds resolves edge/gw addresses BEFORE spawn-core
     [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f")" -eq 1 ]
   ' _ "$r5_tmpd/r16-go-uds.fn"
 r5_func_body restart_legacy "$r5_tmpd/r16-legacy.fn"
-check "R16-P1-1 pin: restart_legacy pre-resolves serve/gw/jev before stop_phase2 and passes the three addrs to rollback units" \
+check "R16-P1-1/R17-P1 pin: restart_legacy pre-resolves serve/gw/jev before stop_phase2, carries rollback_needed, and passes the three addrs to rollback units" \
   bash -c '
     f="$1"
     pre_serve=$(grep -nF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f" | head -1 | cut -d: -f1)
     gwpre=$(grep -nF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f" | head -1 | cut -d: -f1)
     jevpre=$(grep -nF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$f" | head -1 | cut -d: -f1)
-    stop=$(grep -nF "stop_phase2_units_if_active || return" "$f" | head -1 | cut -d: -f1)
+    prn=$(grep -nF "if phase2_rollback_needed; then" "$f" | head -1 | cut -d: -f1)
+    rollset=$(grep -nF "    rollback_needed=1" "$f" | head -1 | cut -d: -f1)
+    stop=$(grep -nF "stop_phase2_units_if_active \"\$rollback_needed\" || return" "$f" | head -1 | cut -d: -f1)
     loop=$(grep -nF "systemctl --user restart spawn-loop spawn-integrate spawn-serve || return" "$f" | head -1 | cut -d: -f1)
     rb=$(grep -nF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\" || return" "$f" | head -1 | cut -d: -f1)
-    [ -n "$pre_serve" ] && [ -n "$gwpre" ] && [ -n "$jevpre" ] && [ -n "$stop" ] && [ -n "$loop" ] && [ -n "$rb" ]
+    [ -n "$pre_serve" ] && [ -n "$gwpre" ] && [ -n "$jevpre" ] && [ -n "$prn" ] && [ -n "$rollset" ] && [ -n "$stop" ] && [ -n "$loop" ] && [ -n "$rb" ]
+    # R17 race tooth static half: the predicate call appears exactly once in
+    # restart_legacy and its decision is stored before the stop call.
+    [ "$(grep -cF "if phase2_rollback_needed; then" "$f")" -eq 1 ]
+    [ "$prn" -lt "$rollset" ] && [ "$rollset" -lt "$pre_serve" ]
     [ "$pre_serve" -lt "$stop" ] && [ "$gwpre" -lt "$stop" ] && [ "$jevpre" -lt "$stop" ]
+    [ "$prn" -lt "$stop" ]
     [ "$stop" -lt "$loop" ] && [ "$loop" -lt "$rb" ]
+    # The old bare re-sampling stop call must not survive in this body.
+    ! grep -qF "stop_phase2_units_if_active || return" "$f"
   ' _ "$r5_tmpd/r16-legacy.fn"
 check "R15-P1-1 pin: the rues caller captures rues_rc, maps rc3 to continue and returns 1 otherwise" \
   bash -c 'grep -qF "local rues_rc=\$?" "$1" && grep -qF "if [ \"\$rues_rc\" -eq 3 ]; then continue; fi" "$1" && grep -qF "return 1" "$1"' _ "$r10_deploy"
@@ -5605,6 +5686,252 @@ check "R16-P1-2 README pin: Round 16 note documents os.fsencode recovery, the ex
   ' _ "$r10_readme"
 check "R16 test pin: the R16 embedded suite is generated and invoked from test-deploy.sh" \
   bash -c 'grep -qF "cat > \"\$r5_tmpd/r16-selftest.sh\" <<'"'"'R16SELF'"'"'" "$1" && grep -qF "bash \"\$r5_tmpd/r16-selftest.sh\"" "$1"' _ "${BASH_SOURCE[0]}"
+
+# === R17: Mac24 Codex High CR R16 closure (P1 single-decision carry + P2 doc) ===
+# The R17 suite runs the THREE REAL extracted function bodies (same extractor
+# as the static pins) with every collaborator mocked, so the race/fail-closed
+# teeth are hermetic and offline. The P2 wording is pinned by outer greps.
+r5_func_body stop_phase2_units_if_active "$r5_tmpd/r17-stop.fn"
+r5_func_body restart_legacy_rollback_units "$r5_tmpd/r17-rbu.fn"
+r5_func_body restart_legacy "$r5_tmpd/r17-legacy.fn"
+cat > "$r5_tmpd/r17-selftest.sh" <<'R17SELF'
+#!/bin/bash
+# R17 teeth — permanent closure of Mac24 Codex High CR R16 on e39194d51.
+#   R17-1 P1 carry the single preflight decision into the stop path:
+#     (a) the REAL extracted stop_phase2_units_if_active honors an optional
+#         [preflight_needed] arg: `0` -> phase2_stopped=0 with ZERO predicate
+#         samples / marker writes / stop chain (immediate return); `1` ->
+#         phase2_stopped=1 and the marker+stop chain runs; the 0-arg form
+#         still self-samples phase2_rollback_needed (R16 fallback preserved).
+#     (b) the REAL extracted restart_legacy with a predicate mock returning
+#         FALSE on call 1 (preflight) and TRUE on a hypothetical call 2
+#         (activation racing the preflight) samples the predicate EXACTLY
+#         ONCE, carries the `0` decision into the real stop (proven by
+#         phase2_stopped=0 + no marker/stop + no second sample), still
+#         restarts the legacy trio, and never reaches
+#         restart_legacy_rollback_units or its late address reads.
+#   R17-2 P1 pre-resolved-empty fail-closed on the REAL extracted
+#         restart_legacy_rollback_units: `"" "" ""` returns 1 before any
+#         read/systemctl; `"127.0.0.1:8787" "" ""` with the gateway restart
+#         rc 0 returns 1 at the empty gw WITHOUT calling read_unit_env_setting;
+#         the 0-arg call still performs the three in-function reads and
+#         reaches the readiness waits + path restarts (R15-2 path stays).
+set -u
+set +e
+W=$1
+STOPFN=$2
+RBUFN=$3
+LEGACYFN=$4
+mkdir -p "$W"
+r17_fail=0
+r17_n=0
+r17_ok() { r17_n=$((r17_n + 1)); printf 'r17-selftest ok %03d: %s\n' "$r17_n" "$1"; }
+r17_bad() { r17_fail=$((r17_fail + 1)); printf 'r17-selftest FAIL: %s\n' "$1"; }
+r17_eq() {
+  if [ "$1" = "$2" ]; then r17_ok "$3"; else r17_bad "$3 (expected [$1] got [$2])"; fi
+}
+r17_trace_has() {
+  if grep -qF "$1" "$R17_TRACE" 2>/dev/null; then r17_ok "$2"; else
+    r17_bad "$2: trace=$(cat "$R17_TRACE" 2>/dev/null)"; fi
+}
+r17_trace_absent() {
+  if ! grep -qF "$1" "$R17_TRACE" 2>/dev/null; then r17_ok "$2"; else
+    r17_bad "$2: unexpected [$1] in trace: $(grep -F "$1" "$R17_TRACE" 2>/dev/null)"; fi
+}
+r17_trace_empty() {
+  if [ ! -s "$R17_TRACE" ]; then r17_ok "$1"; else r17_bad "$1: trace=$(cat "$R17_TRACE" 2>/dev/null)"; fi
+}
+echo "r17-selftest: start bash=$BASH_VERSION"
+# Load the THREE REAL extracted function bodies under test.
+# shellcheck disable=SC1090
+. "$STOPFN"
+# shellcheck disable=SC1090
+. "$RBUFN"
+# shellcheck disable=SC1090
+. "$LEGACYFN"
+
+R17_TRACE=$W/trace
+R17_MARKER=$W/live/phase2-rollback.pending
+mkdir -p "$W/live"
+live=$W/live
+core_sock_timeout_secs=1
+phase2_stopped=0
+
+# ---- collaborator mocks -----------------------------------------------------
+r17_prn_calls=0
+r17_prn_mode=flip   # flip: call1 false then true; always-true; always-false
+phase2_rollback_needed() {
+  r17_prn_calls=$((r17_prn_calls + 1))
+  printf 'PRN_CALL %s\n' "$r17_prn_calls" >> "$R17_TRACE"
+  case "$r17_prn_mode" in
+    always-true) return 0 ;;
+    always-false) return 1 ;;
+    flip) [ "$r17_prn_calls" -eq 1 ] && return 1 || return 0 ;;
+    *) return 1 ;;
+  esac
+}
+phase2_rollback_marker() { printf '%s\n' "$R17_MARKER"; }
+write_phase2_rollback_marker() {
+  printf 'WRITE_MARKER\n' >> "$R17_TRACE"
+  mkdir -p "$(dirname "$R17_MARKER")"
+  : > "$R17_MARKER"
+  return 0
+}
+stop_together() { printf 'STOP_TOGETHER %s\n' "$*" >> "$R17_TRACE"; return 0; }
+unit_running() { printf 'UNIT_RUNNING %s\n' "$1" >> "$R17_TRACE"; return 0; }
+say() { :; }
+systemctl() { printf 'SYSTEMCTL %s\n' "$*" >> "$R17_TRACE"; return 0; }
+wait_for_unit_http_ready() { printf 'WAIT_HTTP %s\n' "$*" >> "$R17_TRACE"; return 0; }
+restart_if_installed() { printf 'RESTART_PATH %s\n' "$*" >> "$R17_TRACE"; return 0; }
+r17_read_calls=0
+read_unit_env_setting() {
+  r17_read_calls=$((r17_read_calls + 1))
+  printf 'READ_ENV %s\n' "$*" >> "$R17_TRACE"
+  local out=${5-}
+  case "$3" in
+    SPAWN_SERVE_ADDRESS) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:8787' ;;
+    SPAWN_NODE_GATEWAY_LISTEN) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:18096' ;;
+    JEV_RELAY_ADDRESS) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:8790' ;;
+  esac
+  return 0
+}
+
+# === R17-1a: the real stop function's optional-arg contract =================
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
+r17_rc=0
+stop_phase2_units_if_active 0 || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1a stop 0 returns 0"
+r17_eq 0 "$phase2_stopped" "R17-1a stop 0 leaves phase2_stopped=0"
+r17_eq 0 "$r17_prn_calls" "R17-1a stop 0 never re-samples phase2_rollback_needed"
+r17_trace_empty "R17-1a stop 0 writes no trace (no marker/stop/reader side effect)"
+r17_eq 1 "$( [ ! -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1a stop 0 writes zero rollback marker file"
+
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
+r17_rc=0
+stop_phase2_units_if_active 1 || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1a stop 1 returns 0"
+r17_eq 1 "$phase2_stopped" "R17-1a stop 1 sets phase2_stopped=1 from the arg"
+r17_eq 0 "$r17_prn_calls" "R17-1a stop 1 also honors the arg and never samples the predicate"
+r17_trace_has "WRITE_MARKER" "R17-1a stop 1 writes the rollback marker"
+r17_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "R17-1a stop 1 stops the edge path/socket/service trio together"
+r17_trace_has "SYSTEMCTL --user stop spawn-node-gw.service" "R17-1a stop 1 stops the running gw unit"
+r17_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" "R17-1a stop 1 stops the core socket/service pair"
+
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
+r17_prn_mode=always-true
+r17_rc=0
+stop_phase2_units_if_active || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1a 0-arg stop still returns 0"
+r17_eq 1 "$r17_prn_calls" "R17-1a 0-arg stop self-samples the predicate exactly once (R16 fallback)"
+r17_eq 1 "$phase2_stopped" "R17-1a 0-arg stop with predicate true sets phase2_stopped=1"
+r17_trace_has "WRITE_MARKER" "R17-1a 0-arg stop runs the marker chain when the predicate says needed"
+r17_prn_mode=flip
+
+# === R17-1b: restart_legacy race carry (the SOLE P1 tooth) ==================
+: > "$R17_TRACE"; r17_prn_calls=0; r17_read_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
+r17_rc=0
+restart_legacy || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1b restart_legacy with preflight FALSE completes rc0 (legacy trio restarted)"
+r17_eq 1 "$r17_prn_calls" "R17-1b phase2_rollback_needed is sampled EXACTLY ONCE (race closed)"
+r17_trace_has "PRN_CALL 1" "R17-1b the single sample is the preflight call"
+r17_trace_absent "PRN_CALL 2" "R17-1b no second predicate sample even though the mock would return TRUE"
+r17_eq 0 "$phase2_stopped" "R17-1b the carried 0 decision leaves phase2_stopped=0 in the real stop"
+r17_eq 1 "$( [ ! -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1b zero rollback marker on the carried-no-rollback path"
+r17_trace_absent "WRITE_MARKER" "R17-1b the marker write is never reached"
+r17_trace_absent "STOP_TOGETHER" "R17-1b no stop_together chain runs"
+r17_trace_absent "SYSTEMCTL --user stop" "R17-1b ZERO systemctl --user stop calls"
+r17_trace_has "SYSTEMCTL --user restart spawn-loop spawn-integrate spawn-serve" \
+  "R17-1b the legacy loop/integrate/serve trio is still restarted"
+r17_eq 0 "$r17_read_calls" "R17-1b no address read (preflight skipped AND rollback units never called)"
+r17_trace_absent "WAIT_HTTP" "R17-1b restart_legacy_rollback_units is never reached (no readiness waits)"
+r17_trace_absent "READ_ENV" "R17-1b no late read_unit_env_setting after the skipped preflight"
+
+# === R17-2: pre-resolved-empty fail-closed + 0-arg read preservation ========
+: > "$R17_TRACE"; r17_read_calls=0
+r17_rc=0
+restart_legacy_rollback_units "" "" "" || r17_rc=$?
+r17_eq 1 "$r17_rc" "R17-2 empty-all pre-resolved call returns 1 fail-closed"
+r17_eq 0 "$r17_read_calls" "R17-2 empty-all calls read_unit_env_setting ZERO times"
+r17_trace_absent "SYSTEMCTL" "R17-2 empty-all returns before any systemctl restart"
+r17_trace_absent "WAIT_HTTP" "R17-2 empty-all returns before any readiness wait"
+
+: > "$R17_TRACE"; r17_read_calls=0
+r17_rc=0
+restart_legacy_rollback_units "127.0.0.1:8787" "" "" || r17_rc=$?
+r17_eq 1 "$r17_rc" "R17-2 serve-only with empty gw/jev returns 1 when gw restart is rc0"
+r17_eq 0 "$r17_read_calls" "R17-2 pre-resolved empty gw never triggers a late read_unit_env_setting"
+r17_trace_has "WAIT_HTTP spawn-serve.service 127.0.0.1:8787 / 1" \
+  "R17-2 the pre-resolved serve address is used for its readiness wait"
+r17_trace_has "SYSTEMCTL --user restart spawn-node-gateway.service" \
+  "R17-2 the gateway is restarted and its rc=0 branch is entered"
+r17_trace_absent "WAIT_HTTP spawn-node-gateway.service" \
+  "R17-2 the empty pre-resolved gw fails before the gateway readiness wait"
+r17_trace_absent "SYSTEMCTL --user restart spawn-jev-relay.service" \
+  "R17-2 the empty gw aborts before the jev restart"
+
+: > "$R17_TRACE"; r17_read_calls=0
+r17_rc=0
+restart_legacy_rollback_units || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-2 zero-arg call (R15-2 path) still completes rc0"
+r17_eq 3 "$r17_read_calls" "R17-2 zero-arg call performs the three in-function reads (serve/gw/jev)"
+r17_eq 3 "$(grep -c '^READ_ENV' "$R17_TRACE")" "R17-2 trace records exactly three READ_ENV calls"
+r17_trace_has "WAIT_HTTP spawn-node-gateway.service 127.0.0.1:18096 / 1" \
+  "R17-2 zero-arg gw wait uses the in-function-resolved address"
+r17_trace_has "WAIT_HTTP spawn-jev-relay.service 127.0.0.1:8790 /healthz 1 200" \
+  "R17-2 zero-arg jev wait uses the in-function-resolved address and /healthz 200"
+r17_trace_has "RESTART_PATH spawn-node-gateway.path" "R17-2 zero-arg reaches the gateway path watcher restart"
+r17_trace_has "RESTART_PATH spawn-jev-relay.path" "R17-2 zero-arg reaches the jev path watcher restart"
+
+if [ "$r17_fail" -ne 0 ]; then
+  echo "r17-selftest: FAILURES above ($r17_fail), assertions run=$r17_n"
+  exit 1
+fi
+echo "r17-selftest: all $r17_n R17 teeth passed (R17-1 single-decision carry race + stop arg contract; R17-2 pre-resolved-empty fail-closed + 0-arg in-function reads)"
+R17SELF
+chmod +x "$r5_tmpd/r17-selftest.sh"
+check "R17 behavioral: R17-1..R17-2 Mac24 Codex High CR R16 closure teeth against the REAL extracted stop/restart_legacy/rbu bodies (predicate flip race proves one sample + carried 0 + zero marker/stop/late-read; stop 0/1/0-arg contract; pre-resolved empty-all and serve-only fail closed with zero reads; 0-arg keeps three reads)" \
+  bash "$r5_tmpd/r17-selftest.sh" "$r5_tmpd/r17-work" "$r5_tmpd/r17-stop.fn" "$r5_tmpd/r17-rbu.fn" "$r5_tmpd/r17-legacy.fn"
+
+# --- R17 outer static pins: P2-1 Rust parity accuracy + P2-2 locale accuracy
+check "R17-P2-1 README pin: the inaccurate 'Rust would open/read a FIFO after metadata' claim is removed" \
+  bash -c '! grep -qF "even though the Rust two-step path would open and read such a file after its metadata step" "$1"' _ "$r10_readme"
+check "R17-P2-1 README pin: accurate Rust symlink_metadata rejection of symlink/non-regular FIFO + replacement window + cap differences" \
+  bash -c '
+    t=$(tr "\n" " " < "$1" | tr -s " ")
+    for p in "ALSO rejects a symlink or non-regular file (including a FIFO)" "fs::symlink_metadata" "must be a regular file" "replacement window" "os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW" "os.fstat(fd)" "64 KiB cap" "1 MiB cap" ".strip()"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R17-P2-1 missing README token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R17-P2-2 deploy.sh pin: _pg_unquote_bytes docstring separates Latin-1 double-encode from LC_ALL=C UTF-8-mode/ASCII-surrogateescape" \
+  bash -c '
+    f="$1"
+    grep -qF "Latin-1 / ISO-8859-1 / ISO-8859-15 filesystem encoding" "$f" || exit 1
+    grep -qF "U+00C3 U+00A9" "$f" || exit 1
+    grep -qF "c3 83 c2 a9" "$f" || exit 1
+    grep -qF "UTF-8 mode" "$f" || exit 1
+    grep -qF "surrogateescape" "$f" || exit 1
+    grep -qF "os.fsencode" "$f" || exit 1
+    ! grep -qF "Under a non-UTF-8 locale (e.g." "$f" || exit 1
+  ' _ "$r10_deploy"
+check "R17-P2-2 README pin: the C-locale vs Latin-1 conflation is replaced by the three-case fsencode recovery explanation" \
+  bash -c '
+    f="$1"
+    ! grep -qF "ISO-8859-1 is reversed" "$f" || exit 1
+    t=$(tr "\n" " " < "$f" | tr -s " ")
+    for p in "Latin-1 / ISO-8859-1 / ISO-8859-15" "U+00C3 U+00A9" "c3 83 c2 a9" "UTF-8 mode" "ASCII codec with" "surrogateescape" "recovers the exact original POSIX bytes"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R17-P2-2 missing README token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R17 README pin: Round 17 banner maps the R17-1 race-carry and R17-2 empty-pre-resolved teeth and names pre_resolved" \
+  bash -c '
+    t=$(tr "\n" " " < "$1" | tr -s " ")
+    for p in "Round 17 (Mac24 Codex High CR R16 closure)" "R17-1..R17-2" "R17-1 tooth" "R17-2 tooth" "pre_resolved" "rollback_needed"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R17 README missing token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R17 test pin: the R17 embedded suite is generated and invoked from test-deploy.sh" \
+  bash -c 'grep -qF "cat > \"\$r5_tmpd/r17-selftest.sh\" <<'"'"'R17SELF'"'"'" "$1" && grep -qF "bash \"\$r5_tmpd/r17-selftest.sh\"" "$1"' _ "${BASH_SOURCE[0]}"
 
 echo "== R10 static pins done =="
 

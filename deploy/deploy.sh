@@ -873,26 +873,36 @@ def mode_exec(path, rest):
 
 
 def _pg_unquote_bytes(raw):
-    """Percent-decode one URI component to its EXACT raw bytes (R15 P1-3, R16 P1-2).
+    """Percent-decode one URI component to its EXACT raw bytes (R15 P1-3, R16 P1-2, R17 P2-2).
 
     The URI arrives here as a ``str`` decoded from the POSIX environment by
-    Python's locale codec. Under a non-UTF-8 locale (e.g. ``LC_ALL=C`` or
-    ISO-8859-1) a literal UTF-8 byte sequence such as ``c3 a9`` (lowercase
-    e-acute, U+00E9) is decoded one byte-at-a-time into two Latin-1 code
-    points (``U+00C3 U+00A9``); feeding that ``str`` straight to
-    ``unquote_to_bytes`` would UTF-8 re-encode it into the double-encoded
-    ``c3 83 c2 a9``.
-    ``os.fsencode(raw)`` reverses the locale decoding with
-    ``surrogateescape`` and recovers the exact POSIX env bytes BEFORE
-    percent-decoding. ``urllib.parse.unquote_to_bytes`` then maps every
-    ``%xx`` escape straight to the byte ``0xx`` without a UTF-8
-    decode/re-encode round trip, so a non-UTF-8 password such as ``%ff%80``
-    survives as ``b"\\xff\\x80"`` instead of becoming the U+FFFD
-    replacement character (which a later ``.encode()`` would turn into the
-    three bytes ``ef bf bd``). Valid UTF-8 escapes (e.g. ``%c3%a9``) decode
-    to the same UTF-8 bytes. ``+`` is deliberately NOT form-decoded: libpq
-    keeps it a literal ``+`` in userinfo/query. A decoded NUL byte rejects
-    the component (None).
+    Python's filesystem encoding, and that decoding differs by locale:
+
+    * Under a Latin-1 / ISO-8859-1 / ISO-8859-15 filesystem encoding the raw
+      UTF-8 bytes ``c3 a9`` (lowercase e-acute, U+00E9) are decoded one
+      byte-at-a-time into two Latin-1 code points (``U+00C3 U+00A9``);
+      feeding that ``str`` straight to ``unquote_to_bytes`` would UTF-8
+      re-encode it into the double-encoded ``c3 83 c2 a9``.
+    * Under ``LC_ALL=C`` Python can instead run in UTF-8 mode (this can
+      happen even with ``PYTHONCOERCECLOCALE=0``), in which case ``c3 a9``
+      decodes as UTF-8 directly; with UTF-8 mode disabled the codec is ASCII
+      with ``surrogateescape``, so each non-ASCII byte is preserved as a
+      lone surrogate (``c3`` -> ``U+DCC3``, ``a9`` -> ``U+DCA9``) rather
+      than decoded as a Latin-1 code point.
+    * Under a UTF-8 locale the bytes decode as UTF-8 normally.
+
+    Calling ``os.fsencode(...)`` BEFORE
+    ``urllib.parse.unquote_to_bytes(...)`` reverses the filesystem decoding
+    uniformly in all three cases -- UTF-8, ASCII/``surrogateescape`` and
+    Latin-1/ISO-8859-1 -- and recovers the exact original POSIX env bytes.
+    ``unquote_to_bytes`` then maps every ``%xx`` escape straight to the byte
+    ``0xx`` without a UTF-8 decode/re-encode round trip, so a non-UTF-8
+    password such as ``%ff%80`` survives as ``b"\\xff\\x80"`` instead of
+    becoming the U+FFFD replacement character (which a later ``.encode()``
+    would turn into the three bytes ``ef bf bd``). Valid UTF-8 escapes (e.g.
+    ``%c3%a9``) decode to the same UTF-8 bytes. ``+`` is deliberately NOT
+    form-decoded: libpq keeps it a literal ``+`` in userinfo/query. A decoded
+    NUL byte rejects the component (None).
     """
     dec = urllib.parse.unquote_to_bytes(os.fsencode(raw))
     if b"\x00" in dec:
@@ -2456,16 +2466,29 @@ phase2_stopped=0
 stop_phase2_units_if_active() {
   local u
   phase2_stopped=0
-  if phase2_rollback_needed; then
+  # R17 P1: restart_legacy samples phase2_rollback_needed ONCE during
+  # preflight and carries that single decision here as $1 ("0" or "1"). When
+  # an argument is supplied we honor it and never re-sample the predicate, so
+  # a Phase 2 activation racing the preflight cannot flip the stop decision
+  # after address preflight was skipped. The zero-argument form keeps the
+  # R16 behavior for any direct/external caller and re-samples the shared
+  # predicate itself.
+  if [ "$#" -ge 1 ]; then
+    [ "$1" != 1 ] || phase2_stopped=1
+  elif phase2_rollback_needed; then
     phase2_stopped=1
   fi
-  # A host that never ran Phase 2 (nothing running, no marker) leaves its
-  # legacy units as they are, an intentionally stopped one too.
+  # R17 P1: honor the single preflight decision. When phase2_stopped is 0
+  # (no rollback needed), return immediately without writing the marker or
+  # stopping any Phase 2 unit; restart_legacy therefore never re-samples
+  # phase2_rollback_needed and cannot stop Phase 2 after skipping address
+  # preflight.
+  if [ "$phase2_stopped" != 1 ]; then
+    return 0
+  fi
   # Each step returns its failure itself: no unit is stopped unless the
   # marker is written, whether or not errexit holds where this is called.
-  if [ "$phase2_stopped" = 1 ]; then
-    write_phase2_rollback_marker || return
-  fi
+  write_phase2_rollback_marker || return
   # The Go edge with its credential watcher: an installed
   # spawn-node-edge.path would start it again when Keep writes the token.
   stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return
@@ -2494,13 +2517,26 @@ restart_legacy_rollback_units() {
   # record_finished.
   # R16 P1-1: restart_legacy resolves all three readiness addresses BEFORE
   # stopping the serving fronts and passes them positionally; the values are
-  # used directly with no TOCTOU re-read. Direct 0-arg callers (the R15-2
-  # teeth and any external call) keep the in-function reads as a fallback,
-  # and the gw/jev fallback reads stay inside the rc=0 branch exactly as
-  # before so an uninstalled (rc=5) unit never triggers a read.
-  local serve_addr=${1-} gw_addr=${2-} jev_addr=${3-} rc
-  if [ -z "$serve_addr" ]; then
+  # used directly with no TOCTOU re-read.
+  # R17 P1: the late in-function reads are confined STRICTLY to the zero-arg
+  # caller (the R15-2 teeth and any direct external call). A pre-resolved
+  # call ($# -gt 0, from restart_legacy after the single preflight decision)
+  # NEVER performs a late file read after Phase 2 is stopped; if any
+  # expected address is empty it fails closed with return 1 instead of
+  # re-sampling a file that may now be mid-switch. The gw/jev empty checks
+  # stay inside the rc=0 branch exactly as before so an uninstalled unit
+  # (rc=5) never triggers either a read or the empty-address failure.
+  local pre_resolved=0 serve_addr="" gw_addr="" jev_addr="" rc
+  if [ "$#" -gt 0 ]; then
+    pre_resolved=1
+    serve_addr=${1-}
+    gw_addr=${2-}
+    jev_addr=${3-}
+  fi
+  if [ "$pre_resolved" -eq 0 ]; then
     read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
+  elif [ -z "$serve_addr" ]; then
+    return 1
   fi
   wait_for_unit_http_ready spawn-serve.service "$serve_addr" / "$core_sock_timeout_secs" || return
   rc=0
@@ -2508,9 +2544,11 @@ restart_legacy_rollback_units() {
   case $rc in
   0)
     say "restarted legacy unit spawn-node-gateway.service"
-    if [ -z "$gw_addr" ]; then
+    if [ "$pre_resolved" -eq 0 ]; then
       read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
         SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
+    elif [ -z "$gw_addr" ]; then
+      return 1
     fi
     wait_for_unit_http_ready spawn-node-gateway.service "$gw_addr" / "$core_sock_timeout_secs" || return
     ;;
@@ -2522,8 +2560,10 @@ restart_legacy_rollback_units() {
   case $rc in
   0)
     say "restarted legacy unit spawn-jev-relay.service"
-    if [ -z "$jev_addr" ]; then
+    if [ "$pre_resolved" -eq 0 ]; then
       read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
+    elif [ -z "$jev_addr" ]; then
+      return 1
     fi
     wait_for_unit_http_ready spawn-jev-relay.service "$jev_addr" /healthz "$core_sock_timeout_secs" 200 || return
     ;;
@@ -2542,8 +2582,17 @@ restart_legacy() {
   # spawn-integrate/spawn-serve untouched. The two not-found states for the
   # optional gateway/jev units skip their reads: their rollback restart is a
   # no-op (rc=5) and there is no address to resolve.
-  local serve_addr="" gw_addr="" jev_addr="" gw_state="" jev_state=""
+  # R17 P1: the preflight predicate is sampled EXACTLY ONCE into
+  # rollback_needed and that single decision is passed positionally to
+  # stop_phase2_units_if_active. The stop path no longer re-samples the
+  # predicate, so a Phase 2 activation between this preflight and the stop
+  # cannot make the stop write the marker/stop units after address
+  # preflight was skipped; with rollback_needed=0 phase2_stopped stays 0 and
+  # restart_legacy never calls restart_legacy_rollback_units (hence no late
+  # address reads after Phase 2 is stopped).
+  local rollback_needed=0 serve_addr="" gw_addr="" jev_addr="" gw_state="" jev_state=""
   if phase2_rollback_needed; then
+    rollback_needed=1
     read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
     gw_state=$(unit_state spawn-node-gateway.service) || return
     if [ "$gw_state" != "not-found inactive" ] && [ "$gw_state" != "not-found failed" ]; then
@@ -2555,7 +2604,7 @@ restart_legacy() {
       read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
     fi
   fi
-  stop_phase2_units_if_active || return
+  stop_phase2_units_if_active "$rollback_needed" || return
   systemctl --user restart spawn-loop spawn-integrate spawn-serve || return
   if [ "$phase2_stopped" = 1 ]; then
     restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr" || return

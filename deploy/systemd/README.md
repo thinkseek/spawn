@@ -581,18 +581,32 @@ The stop action differs by mode:
   file at 1 MiB and a credential at 64 KiB, opens credentials with
   `os.O_NOFOLLOW` (a symlink fails with ELOOP), and applies the
   `.strip()` non-blank gate to the resolved DB source. The Rust
-  `crates/spawn-cli/src/config.rs:26-85` loader instead takes the
-  two-step `symlink_metadata` then `fs::read` path (a metadata check
-  followed by a plain read) and imposes no `1 MiB`/`64 KiB` size cap of
-  its own; its mode rule is the same owner-only check. The two layers
-  therefore accept the same credential grammar, while the deploy layer
-  is strictly stricter at the file boundary: a FIFO, symlink or
-  oversized file is rejected by the deploy engine's single-FD
-  `os.fstat`/`S_ISREG`, `O_NOFOLLOW` and cap checks before any line is
-  parsed, even though the Rust two-step path would open and read such a
-  file after its metadata step. This is a deliberate deploy-side
-  hardening, not a claim that the two implementations share one
-  opening/capping mechanism.
+  `crates/spawn-cli/src/config.rs:26-85` loader is NOT looser about file
+  type: its `fs::symlink_metadata` check already rejects a symlink or a
+  non-regular file (including a FIFO, directory, socket or device) when
+  present at the credential path (`meta.file_type().is_symlink() ||
+  !meta.is_file()` -> "must be a regular file"), and its mode rule is the
+  same owner-only check. The two concrete boundary differences are
+  narrower than the old wording implied. (1) Rust uses the two-step
+  `symlink_metadata` followed by `fs::read`, so a replacement window
+  opens between the metadata check and the read: an actor who can swap the
+  path or its inode in that gap can make the later `fs::read` open a
+  different file than the one metadata validated. The deploy engine instead
+  opens ONE descriptor with `os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW`
+  and requires `stat.S_ISREG(os.fstat(fd).st_mode)` on that exact
+  descriptor before reading, so the inode checked by `os.fstat(fd)` is the
+  one the read consumes and `O_NOFOLLOW` refuses a symlink at open time;
+  there is no metadata-then-read replacement window. (2) Rust imposes no
+  byte-size cap of its own on the credential file (it rejects only a
+  zero-length file), whereas the deploy Python engine enforces a 64 KiB cap
+  on `spawn.database-url` and a 1 MiB cap on `spawn.env`, on top of the
+  deploy-side `.strip()` non-blank gate. The two layers therefore accept
+  the same credential grammar and BOTH reject a symlink/FIFO/non-regular
+  file at the boundary; the deploy layer is strictly stricter in
+  descriptor binding (the single-FD `os.fstat`/`S_ISREG` check closes the
+  replacement window) and in the explicit size and blank-content caps.
+  This is a deliberate deploy-side hardening, not a claim that the two
+  implementations share one opening/capping mechanism.
 
   **Round 15 (Mac24 Codex High CR R14 closure):** all three P1s and both
   P2s from the R14 High CR on `a3b3aab` are closed and exercised by a
@@ -724,10 +738,19 @@ The stop action differs by mode:
   happy paths. P1-2 preserves literal URI password bytes under
   non-UTF-8 locales: `_pg_unquote_bytes` now evaluates
   `urllib.parse.unquote_to_bytes(os.fsencode(raw))` and the query-key
-  decode uses `urllib.parse.unquote_to_bytes(os.fsencode(k_raw))`, so
-  the locale codec's one-byte-at-a-time decode of literal UTF-8
-  `café` (`63 61 66 c3 a9`) under `LC_ALL=C` / ISO-8859-1 is reversed
-  by `os.fsencode` before percent-decoding and reaches
+  decode uses `urllib.parse.unquote_to_bytes(os.fsencode(k_raw))`. The
+  locale mechanism is stated precisely rather than conflating `LC_ALL=C`
+  with Latin-1: under a Latin-1 / ISO-8859-1 / ISO-8859-15 filesystem
+  encoding the raw UTF-8 bytes of `café` (`63 61 66 c3 a9`) are decoded
+  one byte-at-a-time into two Latin-1 code points (`U+00C3 U+00A9`), and
+  feeding that `str` straight to `unquote_to_bytes` would double-encode it
+  to `c3 83 c2 a9`; under `LC_ALL=C` Python may instead use UTF-8 mode
+  (even with `PYTHONCOERCECLOCALE=0`), or with UTF-8 mode disabled use
+  the ASCII codec with `surrogateescape`, preserving each non-ASCII byte
+  as a lone surrogate. Calling `os.fsencode(...)` BEFORE
+  `urllib.parse.unquote_to_bytes(...)` recovers the exact original POSIX
+  bytes uniformly across the UTF-8, ASCII/`surrogateescape` and
+  Latin-1/ISO-8859-1 cases, so the password reaches
   `os.environb[b"PGPASSWORD"]` as the exact
   `636166c3a9ff802b31` (literal `c3 a9`, then `%ff%80` → `ff 80`,
   literal `+` → `2b`, trailing `1`) — never the double-encoded
@@ -747,6 +770,58 @@ The stop action differs by mode:
   `.strip()` non-blank gate are contrasted with the Rust two-step
   `symlink_metadata` + `fs::read` loader that imposes no
   `1 MiB`/`64 KiB` size cap of its own.
+  **Round 17 (Mac24 Codex High CR R16 closure):** the SOLE remaining P1
+  and both P2s from the R16 High CR on `e39194d51` are closed by one
+  surgical commit touching only `deploy/deploy.sh`, this README and
+  `deploy/test-deploy.sh`, with a dedicated R17 behavioral block
+  (R17-1..R17-2) in the offline suite. P1 closes the single-decision race
+  in the legacy rollback path: `restart_legacy` now samples
+  `phase2_rollback_needed` EXACTLY ONCE into `rollback_needed=0/1` (the
+  same preflight that decides whether the three readiness addresses are
+  resolved) and passes that decision positionally to
+  `stop_phase2_units_if_active "$rollback_needed"`. The stop function
+  accepts an optional `[preflight_needed]` argument: with `$# -ge 1` it
+  derives `phase2_stopped` solely from `$1` (`[ "$1" != 1 ] ||
+  phase2_stopped=1`) and never re-samples the predicate; when the carried
+  decision is `0` it returns immediately, writing ZERO rollback marker and
+  stopping ZERO Phase 2 units. The zero-argument form keeps the R16
+  self-sampling behavior for direct/external callers and the R15-2 teeth.
+  A Phase 2 activation between the preflight sample and the stop therefore
+  cannot flip the decision, and with `phase2_stopped=0` `restart_legacy`
+  never calls `restart_legacy_rollback_units`, so no late address read
+  can happen after Phase 2 is stopped. Inside
+  `restart_legacy_rollback_units` the late `read_unit_env_setting` calls
+  are confined STRICTLY to the zero-argument caller via a `pre_resolved`
+  latch: a positional (pre-resolved) call never reads a file after the
+  stop and fails closed with `return 1` if any expected address is empty
+  (the gateway/jev empty checks stay inside the rc=0 branch, so an rc=5
+  uninstalled unit is unaffected); the 0-arg path keeps the in-function
+  reads and the R15-2 propagation teeth. The R17-1 tooth mocks the
+  predicate FALSE on its first (preflight) call and TRUE on a
+  hypothetical second call and proves the predicate is sampled once, the
+  `0` decision is carried, the marker/stop side effects are zero and the
+  rollback-units late reads are never reached; the R17-2 tooth proves
+  `restart_legacy_rollback_units "" "" ""` and
+  `restart_legacy_rollback_units "127.0.0.1:8787" "" ""` (gateway
+  restart rc 0) return 1 without calling `read_unit_env_setting`, while
+  the 0-arg call still performs the three in-function reads. P2-1 corrects
+  the Rust parity paragraph: `crates/spawn-cli/src/config.rs:26-85` ALSO
+  rejects a symlink or non-regular file (including a FIFO) at its
+  `fs::symlink_metadata` check; the only two real differences are the
+  metadata-then-`fs::read` replacement window (closed by the deploy
+  single-FD `os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW` plus
+  `os.fstat(fd)` descriptor binding on the exact descriptor) and the
+  absence of a Rust byte-size cap versus the deploy `64 KiB` credential /
+  `1 MiB` env caps plus the `.strip()` non-blank gate. P2-2 corrects the
+  locale explanation in both `_pg_unquote_bytes` and this README: under
+  Latin-1 / ISO-8859-1 / ISO-8859-15 the raw UTF-8 bytes `c3 a9` decode
+  into the two code points `U+00C3 U+00A9` and `unquote_to_bytes(str)`
+  double-encodes them to `c3 83 c2 a9`; under `LC_ALL=C` Python either
+  uses UTF-8 mode (even with `PYTHONCOERCECLOCALE=0`) or the ASCII codec
+  with `surrogateescape`; calling `os.fsencode(...)` before
+  `urllib.parse.unquote_to_bytes(...)` recovers the exact original POSIX
+  bytes uniformly across the UTF-8, ASCII/`surrogateescape` and
+  Latin-1/ISO-8859-1 cases.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus
