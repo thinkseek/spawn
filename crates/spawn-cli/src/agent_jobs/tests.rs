@@ -502,7 +502,24 @@ impl World {
     }
 
     fn dispatch(&self) -> Result<Value, String> {
-        dispatch(&self.store, &self.root(), &self.remote(), &self.lookup())
+        dispatch(
+            &self.store,
+            &self.root(),
+            &self.remote(),
+            &self.lookup(),
+            DispatchMode::Manual,
+        )
+    }
+
+    /// The automatic re-dispatch path (the `remote_redispatch` caller).
+    fn dispatch_auto(&self) -> Result<Value, String> {
+        dispatch(
+            &self.store,
+            &self.root(),
+            &self.remote(),
+            &self.lookup(),
+            DispatchMode::Auto,
+        )
     }
 
     fn facts(&self) -> TaskFacts {
@@ -868,9 +885,60 @@ fn a_delivery_refuses_a_long_brief_and_an_unknown_task_and_publishes_nothing() {
         task: world.task + 1000,
         ..world.remote()
     };
-    let refused = dispatch(&world.store, &world.root(), &unknown, &world.lookup());
+    let refused = dispatch(
+        &world.store,
+        &world.root(),
+        &unknown,
+        &world.lookup(),
+        DispatchMode::Manual,
+    );
     let refused = refused.expect_err("no such task");
     assert!(refused.contains("no task"), "{refused}");
+}
+
+/// R2 P1-3 CLI half: the automatic re-dispatch path repeats the
+/// mission-liveness predicate immediately before the fenced delivery. A
+/// mission paused after the waiting query's read (here: paused before the
+/// Auto dispatch) is refused after the base publication but before any
+/// `task.delivered` record or queued agent job; clearing the pause lets the
+/// same Auto path deliver.
+#[test]
+fn an_auto_dispatch_skips_a_paused_mission_without_delivery_or_job() {
+    let world = World::new("auto_pause", "Fix the parser.");
+    let mission = world.facts().mission_id;
+    world
+        .admin()
+        .execute(
+            "update mission_missions set pause_event = spawn_now_ms() where id = $1",
+            &[&mission],
+        )
+        .expect("pause the mission");
+    let error = world
+        .dispatch_auto()
+        .expect_err("a paused mission is skipped by Auto dispatch");
+    assert!(
+        error.contains("paused") || error.contains("halted"),
+        "the error names the pause/halt: {error}"
+    );
+    assert_eq!(world.facts().state, "assigned", "the task is not delivered");
+    assert!(
+        world.records("task.delivered").is_empty(),
+        "no delivery record is written"
+    );
+    assert!(world.queued_agents().is_empty(), "no agent job is queued");
+
+    // With the pause cleared the Auto path runs the full delivery.
+    world
+        .admin()
+        .execute(
+            "update mission_missions set pause_event = null where id = $1",
+            &[&mission],
+        )
+        .expect("unpause the mission");
+    let said = world.dispatch_auto().expect("Auto dispatch delivers live");
+    assert_eq!(said["delivered"], true);
+    assert_eq!(world.records("task.delivered").len(), 1);
+    assert_eq!(world.queued_agents().len(), 1);
 }
 
 /// A resident whose workspace is bound to another source than the task's
@@ -903,8 +971,14 @@ fn a_remote_delivery_refuses_an_agent_bound_to_another_source() {
         task,
         ..world.remote()
     };
-    let refused = dispatch(&world.store, &world.root(), &remote, &world.lookup())
-        .expect_err("bound to a scratch workspace");
+    let refused = dispatch(
+        &world.store,
+        &world.root(),
+        &remote,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect_err("bound to a scratch workspace");
     assert!(refused.contains("not on its mission's source"), "{refused}");
     assert!(world.queued_agents().is_empty());
     let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
@@ -964,8 +1038,14 @@ fn a_remote_delivery_refuses_a_resident_on_the_default_repository() {
         task,
         ..world.remote()
     };
-    let refused = dispatch(&world.store, &world.root(), &remote, &world.lookup())
-        .expect_err("bound to the default repository");
+    let refused = dispatch(
+        &world.store,
+        &world.root(),
+        &remote,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect_err("bound to the default repository");
     assert!(refused.contains("the default repository"), "{refused}");
     assert!(world.queued_agents().is_empty());
     let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
@@ -1399,17 +1479,17 @@ fn push_competing_main_commit(world: &World) {
 
 /// Assert the marker-guard outcome after an unchanged conflicted return:
 /// `refs/heads/spawn/<agent>` stays at the safe tip `tip` (`M^1`), the
-/// dedicated base ref holds the marker merge `merge` in mirror and source,
-/// the latest `task.reported` names `tip` and carries the guard note with
-/// `merge`'s short SHA, no alert fired, and the return lock is deleted.
+/// immutable SHA-named base ref `refs/spawn-remote-base/<M>` holds the
+/// marker merge `merge` in mirror and source, the latest `task.reported`
+/// names `tip` and carries the guard note with `merge`'s short SHA, no
+/// alert fired, and the return lock is deleted.
 fn assert_marker_guard_settled(world: &World, merge: &str, tip: &str) {
-    let agent = world.facts().agent_id;
     assert_eq!(
         world.agent_branch().as_deref(),
         Some(tip),
         "refs/heads/spawn/<agent> stays at the revision tip"
     );
-    let base_ref = format!("{}{agent}", crate::remote_main_sync::REMOTE_BASE_REF_PREFIX);
+    let base_ref = crate::remote_main_sync::remote_base_ref_for(merge);
     assert_eq!(
         world.mirror_ref(&base_ref).as_deref(),
         Some(merge),
@@ -1767,7 +1847,14 @@ fn an_attended_job_that_would_be_queued_again_is_dead_lettered() {
         attended_on: Some("n252".to_string()),
         ..world.remote()
     };
-    dispatch(&world.store, &world.root(), &attended, &world.lookup()).expect("delivered");
+    dispatch(
+        &world.store,
+        &world.root(),
+        &attended,
+        &world.lookup(),
+        DispatchMode::Manual,
+    )
+    .expect("delivered");
     let (job, epoch, _) = world.lease();
     let (mut meta, log) = meta(&job, epoch, None);
     change(AGENT_DRAINED, &mut meta, &mut Vec::new());
@@ -2698,6 +2785,83 @@ fn a_revisions_prompt_with_a_sync_block_stays_within_the_bound() {
     let with_none = task_prompt(7, &facts("Fix the parser.", "tabs"), None).unwrap();
     let with_up = task_prompt(7, &facts("Fix the parser.", "tabs"), Some(&up_to_date)).unwrap();
     assert_eq!(with_none, with_up);
+}
+
+/// R2 P1-5: when the brief already sits near the 6 KiB inline cap and the
+/// sync outcome names thousands of files, the `Some(sync)` prompt must
+/// still be Ok and within [`MAX_PROMPT_BYTES`] whenever the `None`
+/// validation prompt is Ok. The merge/resolution core and the file count
+/// survive; only the filename enumeration is reduced; the review note is
+/// cut to the remaining room.
+#[test]
+fn a_near_cap_brief_with_a_huge_sync_block_still_fits_the_bound() {
+    let sync = crate::remote_main_sync::MainSync::Conflicted {
+        main: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        files: (0..5_000).map(|i| format!("src/module_{i}.rs")).collect(),
+    };
+    let facts = |brief: &str, note: &str| TaskFacts {
+        id: 7,
+        mission_id: 3,
+        state: "revise".to_string(),
+        revisions: 2,
+        review_note: Some(note.to_string()),
+        brief: brief.to_string(),
+        agent_id: "agent_worker_w_7".to_string(),
+        session_id: "session_worker_w_7".to_string(),
+        source: None,
+        remote_job: None,
+        contracted: false,
+    };
+
+    // Brief 5300: the empty-note/no-sync skeleton is 5625 bytes, leaving
+    // ~519 bytes of slack; the conflict core alone is ~425 bytes, so the
+    // list gets a tight greedy suffix and the note nearly no room.
+    let brief = "b".repeat(5_300);
+    let long_note = "a long gate traceback ".repeat(100);
+    let bare = task_prompt(7, &facts(&brief, &long_note), None)
+        .expect("the bare revise prompt fits at brief 5300");
+    assert!(bare.len() <= MAX_PROMPT_BYTES, "{}", bare.len());
+    let crowded_note = format!("review: {}", "z".repeat(2_000));
+    let crowded = task_prompt(7, &facts(&brief, &crowded_note), Some(&sync))
+        .expect("the crowded sync prompt still fits");
+    assert!(
+        crowded.len() <= MAX_PROMPT_BYTES,
+        "crowded prompt is {} bytes",
+        crowded.len()
+    );
+    assert!(crowded.is_char_boundary(crowded.len()));
+    assert!(crowded.ends_with(PROMPT_FOOTER), "{crowded}");
+    assert!(
+        crowded.contains("Resolve every marked region"),
+        "the resolution core is kept: {crowded}"
+    );
+    assert!(
+        crowded.contains("5000 file(s)"),
+        "the count is kept: {crowded}"
+    );
+    assert!(
+        crowded.contains("<<<<<<<"),
+        "the marker wording is kept: {crowded}"
+    );
+    assert!(
+        crowded.contains("… (+") || crowded.contains(": 5000 files"),
+        "the filename list is reduced, not silently dropped: {crowded}"
+    );
+
+    // Extreme edge: a brief whose empty skeleton is exactly the cap leaves
+    // zero room for the block; both calls must still be Ok at the cap.
+    let edge_brief = "b".repeat(5_819);
+    let edge_none = task_prompt(7, &facts(&edge_brief, "see the review"), None)
+        .expect("the edge bare prompt fits exactly");
+    assert!(edge_none.len() <= MAX_PROMPT_BYTES, "{}", edge_none.len());
+    let edge_some = task_prompt(7, &facts(&edge_brief, "see the review"), Some(&sync))
+        .expect("the edge sync prompt fits with the block omitted");
+    assert!(
+        edge_some.len() <= MAX_PROMPT_BYTES,
+        "edge sync prompt is {} bytes",
+        edge_some.len()
+    );
+    assert!(edge_some.ends_with(PROMPT_FOOTER));
 }
 
 /// A shared results spool that cannot be read (its mount gone) holds up

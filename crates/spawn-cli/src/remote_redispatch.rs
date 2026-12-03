@@ -242,7 +242,14 @@ pub(crate) fn redispatch_revisions_from_env(
                 .timeout_s
                 .unwrap_or(agent_jobs::DEFAULT_TIMEOUT.as_secs()),
         };
-        agent_jobs::dispatch(store, root, &remote, &crate::config::env_value).map(|_| ())
+        agent_jobs::dispatch(
+            store,
+            root,
+            &remote,
+            &crate::config::env_value,
+            agent_jobs::DispatchMode::Auto,
+        )
+        .map(|_| ())
     });
     for line in lines {
         eprintln!("{line}");

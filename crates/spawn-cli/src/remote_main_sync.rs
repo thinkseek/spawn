@@ -21,12 +21,16 @@
 //!   [`CONFLICT_TRAILER`] trailer so the node's agent starts on exactly the
 //!   marked tree and is told to resolve it.
 //!
-//! The merge commit `M` is fetched into the source's mirror at
-//! [`REMOTE_BASE_REF_PREFIX`]`<agent>` and bounded force-pushed to the
-//! source's same ref. The agent's own branch `refs/heads/spawn/<agent>` is
-//! never touched by this module: only the agent's returned work moves it,
-//! through [`crate::agent_jobs::publish`]. When an agent returns the
-//! untouched conflicted merge (`head == base == M`),
+//! The resulting base commit `B` (the tip in Case A, `main` in Case B, the
+//! merge commit `M` in Case C) is pinned under the immutable per-base ref
+//! [`REMOTE_BASE_REF_PREFIX`]`<B>` in the mirror and published to the
+//! source's same ref with a non-force bounded push. The ref name is the
+//! base SHA itself, so a later dispatch with a different base writes a
+//! different ref and can never overwrite an already-admitted job's base
+//! ref. The agent's own branch `refs/heads/spawn/<agent>` is never touched
+//! by this module: only the agent's returned work moves it, through
+//! [`crate::agent_jobs::publish`]. When an agent returns the untouched
+//! conflicted merge (`head == base == M`),
 //! [`unresolved_conflict_return`] detects the trailer and the collector
 //! records the report against `M^1` (the revision tip) instead, keeping the
 //! marker-bearing merge off the agent's branch.
@@ -58,10 +62,12 @@ pub(crate) enum MainSync {
     Conflicted { main: String, files: Vec<String> },
 }
 
-/// The mirror/source ref holding the merge base a remote revision starts
-/// from (the merge commit `M`), force-updated on every revise dispatch.
-/// Distinct from `refs/heads/spawn/<agent>`, which only the agent's
-/// returned work advances.
+/// The mirror/source ref prefix holding a published revision base. The full
+/// ref is `refs/spawn-remote-base/<base_sha>`: the name is the base commit
+/// itself, so each admitted base gets an immutable, content-addressed ref
+/// that racing dispatches can never overwrite (the source push is
+/// non-force). Distinct from `refs/heads/spawn/<agent>`, which only the
+/// agent's returned work advances.
 pub(crate) const REMOTE_BASE_REF_PREFIX: &str = "refs/spawn-remote-base/";
 
 /// Trailer in a conflicted merge commit's message marking that it still
@@ -77,20 +83,22 @@ const MERGE_EMAIL: &str = "spawn@local";
 /// File names listed in a sync prompt block before the remainder is counted.
 const SYNC_FILES_LISTED: usize = 20;
 
-/// Hard byte cap for the rendered sync paragraph; the review-note budget
-/// arithmetic in `task_prompt` reserves its room around this block.
-const SYNC_BLOCK_MAX_BYTES: usize = 1_400;
+/// Maximum rendered size of the sync block embedded in the revise prompt
+/// (the historical fixed cap). The live `task_prompt` budget may shrink
+/// this further to fit the whole prompt inside
+/// [`crate::agent_jobs::MAX_PROMPT_BYTES`].
+pub(crate) const SYNC_BLOCK_MAX_BYTES: usize = 1_400;
 
 /// Process-wide sequence suffix making ephemeral merge work directories
 /// unique even when two revise dispatches run in the same millisecond.
 static MERGE_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Marker appended when a sync block had to be cut to its cap.
-const SYNC_BLOCK_CUT: &str = " […main-sync note truncated…]";
-
-/// The dedicated base ref for `agent`.
-pub(crate) fn remote_base_ref(agent: &str) -> String {
-    format!("{REMOTE_BASE_REF_PREFIX}{agent}")
+/// The immutable ref pinning the base commit `base`
+/// (`refs/spawn-remote-base/<base>`). `base` is a full SHA: the revision
+/// tip (Case A), the source's main (Case B), or the controller merge `M`
+/// (Case C).
+pub(crate) fn remote_base_ref_for(base: &str) -> String {
+    format!("{REMOTE_BASE_REF_PREFIX}{base}")
 }
 
 /// A commit's first 12 characters, as the integrator's messages name them.
@@ -107,39 +115,56 @@ pub(crate) fn sync_kind(sync: &MainSync) -> &'static str {
     }
 }
 
-/// Render the bounded main-sync paragraph for a revise prompt. Empty for
-/// `None` (the pre-publish validation call) and [`MainSync::UpToDate`].
-pub(crate) fn prompt_block(sync: Option<&MainSync>) -> String {
-    let block = match sync {
-        None | Some(MainSync::UpToDate) => return String::new(),
-        Some(MainSync::MergedClean { main, files }) => {
-            let list = file_list(files);
-            format!(
-                "Main sync: the source's current main ({short}) was merged cleanly into your \
-                 starting revision base; the merge changed {count} file(s){list}. Your session \
-                 starts on that merge commit. Run the project's build and tests, and confirm \
-                 the merged result still holds before you report.",
-                short = short_sha(main),
-                count = files.len(),
-                list = list_suffix(&list),
-            )
-        }
-        Some(MainSync::Conflicted { main, files }) => {
-            let list = file_list(files);
-            format!(
-                "Main sync: the source's current main ({short}) is already merged into your \
-                 starting HEAD, but the merge left conflict markers (<<<<<<< / ======= / \
-                 >>>>>>>) in {count} file(s){list}. Resolve every marked region keeping both \
-                 sides' intent, remove every marker, run the build and tests, and commit the \
-                 resolution as a new commit; never commit files that still contain markers. \
-                 Your earlier revision work is the merge's first parent.",
-                short = short_sha(main),
-                count = files.len(),
-                list = list_suffix(&list),
-            )
-        }
+/// Render the main-sync paragraph within `budget` bytes. The core
+/// merge/resolution instruction (kind, the source main's short SHA, the
+/// marker wording and count, and the build/test/commit guidance) is the
+/// fixed first part; the optional filename enumeration is then sized to the
+/// bytes left after that core: the canonical capped list when it fits,
+/// otherwise whole filenames with a clean `, … (+N more)` tail, then the
+/// count-only `: N files` collapse. The result is always at most `budget`
+/// bytes (a character-boundary cut is the last-resort guard for a budget
+/// smaller than the irreducible core).
+pub(crate) fn prompt_block_budgeted(sync: Option<&MainSync>, budget: usize) -> String {
+    let Some(sync) = sync else {
+        return String::new();
     };
-    cap_bytes(&block, SYNC_BLOCK_MAX_BYTES)
+    let (short, count, files, conflicted) = match sync {
+        MainSync::UpToDate => return String::new(),
+        MainSync::MergedClean { main, files } => (short_sha(main), files.len(), files, false),
+        MainSync::Conflicted { main, files } => (short_sha(main), files.len(), files, true),
+    };
+    if budget == 0 {
+        return String::new();
+    }
+    // The sentence with an empty list suffix is the irreducible core; the
+    // list slot adds exactly the suffix's bytes.
+    let core = render_sync_block(conflicted, &short, count, "");
+    let list_budget = budget.saturating_sub(core.len());
+    let list = budgeted_file_suffix(files, list_budget);
+    let block = render_sync_block(conflicted, &short, count, &list);
+    cut_to_bytes(&block, budget)
+}
+
+/// The exact agent-facing sentence for one sync outcome, with `list`
+/// inserted at the `{list}` slot (the `: …` filename suffix, or empty).
+fn render_sync_block(conflicted: bool, short: &str, count: usize, list: &str) -> String {
+    if conflicted {
+        format!(
+            "Main sync: the source's current main ({short}) is already merged into your \
+             starting HEAD, but the merge left conflict markers (<<<<<<< / ======= / \
+             >>>>>>>) in {count} file(s){list}. Resolve every marked region keeping both \
+             sides' intent, remove every marker, run the build and tests, and commit the \
+             resolution as a new commit; never commit files that still contain markers. \
+             Your earlier revision work is the merge's first parent."
+        )
+    } else {
+        format!(
+            "Main sync: the source's current main ({short}) was merged cleanly into your \
+             starting revision base; the merge changed {count} file(s){list}. Your session \
+             starts on that merge commit. Run the project's build and tests, and confirm the \
+             merged result still holds before you report."
+        )
+    }
 }
 
 /// The file list as `a.rs, b.rs, and N more`, capped at
@@ -166,18 +191,62 @@ fn list_suffix(list: &str) -> String {
     }
 }
 
-/// Cut `text` to at most `max` bytes on a character boundary, appending
-/// [`SYNC_BLOCK_CUT`] when it did not fit.
-fn cap_bytes(text: &str, max: usize) -> String {
+/// A `: …` file-list suffix guaranteed to fit `budget` bytes (including the
+/// leading `": "`): the canonical capped enumeration first; then as many
+/// whole filenames as fit with a `, … (+N more)` tail; then the count-only
+/// `: N files` collapse; empty when even the collapse does not fit (the
+/// core sentence already carries the file count).
+fn budgeted_file_suffix(files: &[String], budget: usize) -> String {
+    if files.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let canonical = list_suffix(&file_list(files));
+    if canonical.len() <= budget {
+        return canonical;
+    }
+    // Greedy whole-name enumeration with a remaining-count tail. Once a
+    // candidate overflows, adding another whole name (", " plus the name)
+    // grows the enumerated part by more than the tail's count can shrink,
+    // so the last fitting prefix is the fullest one.
+    let mut names = String::new();
+    let mut best = String::new();
+    for (index, name) in files.iter().enumerate() {
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(name);
+        let remaining = files.len() - index - 1;
+        let candidate = if remaining > 0 {
+            format!(": {names}, … (+{remaining} more)")
+        } else {
+            format!(": {names}")
+        };
+        if candidate.len() <= budget {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    if !best.is_empty() {
+        return best;
+    }
+    let collapsed = format!(": {} files", files.len());
+    if collapsed.len() <= budget {
+        return collapsed;
+    }
+    String::new()
+}
+
+/// Cut `text` to at most `max` bytes on a character boundary.
+fn cut_to_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    let room = max.saturating_sub(SYNC_BLOCK_CUT.len());
-    let mut end = room;
+    let mut end = max;
     while !text.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    format!("{}{SYNC_BLOCK_CUT}", &text[..end])
+    text[..end].to_string()
 }
 
 /// The names differing between `from` and `to` in the bare `mirror`
@@ -232,7 +301,7 @@ pub(crate) fn guarded_return_report(
          sent back with the conflicting files and marker blocks to resolve.",
         base_short = short_sha(conflict_base),
         tip_short = short_sha(safe_head),
-        base_ref = remote_base_ref(agent),
+        base_ref = remote_base_ref_for(conflict_base),
     );
     if original.trim().is_empty() {
         note
@@ -256,12 +325,14 @@ pub(crate) fn prepare_revision_base(
     let mirror_path = mirror.to_string_lossy().to_string();
     // Case A: the tip already contains main — the tip is the base as today.
     if crate::agent_jobs::is_ancestor(&mirror_path, main, tip)? {
+        pin_immutable_base_ref(&mirror_path, source, tip)?;
         return Ok((tip.to_string(), MainSync::UpToDate));
     }
     // Case B: the tip is an ancestor of main — main is the new base and the
     // tip's work is already contained in it.
     if crate::agent_jobs::is_ancestor(&mirror_path, tip, main)? {
         let files = diff_name_only(&mirror_path, tip, main)?;
+        pin_immutable_base_ref(&mirror_path, source, main)?;
         return Ok((
             main.to_string(),
             MainSync::MergedClean {
@@ -272,6 +343,47 @@ pub(crate) fn prepare_revision_base(
     }
     // Case C: diverged — build the merge in an RAII ephemeral clone.
     merge_diverged(root, mirror, source, agent, tip, main)
+}
+
+/// Pin an already-present base commit `base` under the immutable
+/// [`REMOTE_BASE_REF_PREFIX`]`<base>` ref in the mirror (a local
+/// `update-ref`) and publish that exact ref to `source` without force,
+/// bounded by the push timeout. The ref name is content-addressed, so a
+/// racing dispatch with another base writes another ref; a repeat pin of
+/// the same base is an up-to-date push. `refs/heads/spawn/<agent>` is
+/// never touched.
+fn pin_immutable_base_ref(mirror_path: &str, source: &str, base: &str) -> Result<(), String> {
+    let base_ref = remote_base_ref_for(base);
+    sources::git(&["--git-dir", mirror_path, "update-ref", &base_ref, base])
+        .map_err(|error| format!("pin the immutable base ref {base_ref} in the mirror: {error}"))?;
+    push_base_ref(mirror_path, source, base, &base_ref)?;
+    Ok(())
+}
+
+/// Bounded, non-force push of `base` to the source's `base_ref` (which
+/// must be the SHA-named immutable ref).
+fn push_base_ref(
+    mirror_path: &str,
+    source: &str,
+    base: &str,
+    base_ref: &str,
+) -> Result<(), String> {
+    push::git_bounded(
+        &[
+            "--git-dir",
+            mirror_path,
+            "push",
+            "--quiet",
+            "--",
+            source,
+            &format!("{base}:{base_ref}"),
+        ],
+        push::REMOTE_RETURN_PUSH_TIMEOUT,
+    )
+    .map_err(|error| {
+        format!("push the immutable base ref {base_ref} ({base}) to {source}: {error}")
+    })?;
+    Ok(())
 }
 
 /// Case C: the diverged merge in the ephemeral clone, then publish `M` at
@@ -327,44 +439,44 @@ fn merge_diverged(
     };
 
     let mirror_path = mirror.to_string_lossy().to_string();
-    let base_ref = remote_base_ref(agent);
+    let base_ref = remote_base_ref_for(&merge_commit);
     let work_path = work_dir
         .to_str()
         .ok_or_else(|| "the ephemeral merge path is not UTF-8".to_string())?;
-    // Fetch M and its objects into the mirror at the dedicated ref (force:
-    // a later revision replaces the previous merge base).
-    sources::git(&[
-        "--git-dir",
-        &mirror_path,
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        work_path,
-        &format!("+HEAD:{base_ref}"),
-    ])
-    .map_err(|error| format!("fetch the revision merge {merge_commit} into the mirror: {error}"))?;
-    // The merge must have both sides as ancestors (it was built that way;
-    // this verifies the fetched object graph before anything is published).
-    crate::agent_jobs::is_ancestor(&mirror_path, tip, &merge_commit)?;
-    crate::agent_jobs::is_ancestor(&mirror_path, main, &merge_commit)?;
-    // Bounded force-push M to the source's dedicated ref. Never
-    // refs/heads/spawn/<agent>: the agent's branch moves only with returns.
-    let refspec = format!("+{merge_commit}:{base_ref}");
+    // Fetch M and its objects into the mirror at the immutable SHA-named
+    // ref. The source here is the local ephemeral clone, but the call is
+    // bounded like every source read so a stuck git cannot freeze the pass.
     push::git_bounded(
         &[
             "--git-dir",
             &mirror_path,
-            "push",
+            "fetch",
             "--quiet",
-            "--",
-            source,
-            &refspec,
+            "--no-tags",
+            work_path,
+            &format!("+HEAD:{base_ref}"),
         ],
-        push::REMOTE_RETURN_PUSH_TIMEOUT,
+        push::REMOTE_RETURN_PROBE_TIMEOUT,
     )
-    .map_err(|error| {
-        format!("push the remote revision base {base_ref} ({merge_commit}) to {source}: {error}")
-    })?;
+    .map_err(|error| format!("fetch the revision merge {merge_commit} into the mirror: {error}"))?;
+    // The merge must have both sides as ancestors (it was built that way;
+    // this verifies the fetched object graph before anything is published).
+    // A discarded boolean would publish a base the graph does not support,
+    // so each check is an explicit error.
+    if !crate::agent_jobs::is_ancestor(&mirror_path, tip, &merge_commit)? {
+        return Err(format!(
+            "the published merge {merge_commit} does not descend from the revision tip {tip}"
+        ));
+    }
+    if !crate::agent_jobs::is_ancestor(&mirror_path, main, &merge_commit)? {
+        return Err(format!(
+            "the published merge {merge_commit} does not descend from main {main}"
+        ));
+    }
+    // Non-force publish of the immutable per-base ref to the source. The
+    // ref name is M itself, so it can only ever name this merge; never
+    // refs/heads/spawn/<agent>, which the agent's returns move.
+    push_base_ref(&mirror_path, source, &merge_commit, &base_ref)?;
     Ok((merge_commit, sync))
 }
 
@@ -385,7 +497,9 @@ fn conflicted_message(main: &str) -> String {
 }
 
 /// Commit the staged merge in `work` with the controller identity and no
-/// hooks (`--no-verify`).
+/// hooks (`--no-verify`). GPG signing is disabled on the command line so a
+/// host with `commit.gpgsign=true` (or a signing helper that prompts or
+/// hangs) cannot block the controller's merge commit.
 fn commit_merge(work: &Path, message: &str) -> Result<(), String> {
     git_in(
         work,
@@ -394,6 +508,8 @@ fn commit_merge(work: &Path, message: &str) -> Result<(), String> {
             &format!("user.name={MERGE_NAME}"),
             "-c",
             &format!("user.email={MERGE_EMAIL}"),
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "--no-verify",
             "-m",
@@ -664,8 +780,11 @@ mod tests {
 
     #[test]
     fn prompt_block_is_empty_without_a_sync_or_when_up_to_date() {
-        assert_eq!(prompt_block(None), "");
-        assert_eq!(prompt_block(Some(&MainSync::UpToDate)), "");
+        assert_eq!(prompt_block_budgeted(None, SYNC_BLOCK_MAX_BYTES), "");
+        assert_eq!(
+            prompt_block_budgeted(Some(&MainSync::UpToDate), SYNC_BLOCK_MAX_BYTES),
+            ""
+        );
     }
 
     #[test]
@@ -674,7 +793,7 @@ mod tests {
             main: "0123456789abcdef0123456789abcdef01234567".to_string(),
             files: (0..100).map(|i| format!("src/module_{i}.rs")).collect(),
         };
-        let block = prompt_block(Some(&clean));
+        let block = prompt_block_budgeted(Some(&clean), SYNC_BLOCK_MAX_BYTES);
         assert!(block.contains("main (0123456789ab)"), "{block}");
         assert!(block.contains("and 80 more"), "{block}");
         assert!(
@@ -687,7 +806,7 @@ mod tests {
             main: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
             files: vec!["a.rs".to_string()],
         };
-        let block = prompt_block(Some(&conflicted));
+        let block = prompt_block_budgeted(Some(&conflicted), SYNC_BLOCK_MAX_BYTES);
         assert!(block.contains("conflict markers"), "{block}");
         assert!(block.contains("a.rs"), "{block}");
         // The internal guard trailer is not part of the agent-facing text.
@@ -696,12 +815,64 @@ mod tests {
     }
 
     #[test]
-    fn cap_bytes_cuts_on_a_char_boundary() {
+    fn cut_to_bytes_cuts_on_a_char_boundary() {
         let text = "é".repeat(10_000);
-        let capped = cap_bytes(&text, 100);
-        assert!(capped.len() <= 100);
-        assert!(capped.ends_with(SYNC_BLOCK_CUT));
-        assert!(capped.is_char_boundary(capped.len() - SYNC_BLOCK_CUT.len()));
+        let cut = cut_to_bytes(&text, 100);
+        assert!(cut.len() <= 100);
+        assert!(cut.is_char_boundary(cut.len()));
+        assert_eq!(cut, "é".repeat(50));
+        assert_eq!(cut_to_bytes("abc", 10), "abc");
+    }
+
+    #[test]
+    fn budgeted_block_keeps_the_core_and_never_exceeds_its_budget() {
+        let huge = MainSync::Conflicted {
+            main: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            files: (0..5_000).map(|i| format!("src/module_{i}.rs")).collect(),
+        };
+        // At the fixed cap the historical rendering is unchanged in shape:
+        // the canonical 20-name list with the remainder counted.
+        let full = prompt_block_budgeted(Some(&huge), SYNC_BLOCK_MAX_BYTES);
+        assert!(full.len() <= SYNC_BLOCK_MAX_BYTES, "{}", full.len());
+        assert!(full.contains("Resolve every marked region"), "{full}");
+        assert!(full.contains("and 4980 more"), "{full}");
+
+        // A tight budget still carries the whole core instruction and a
+        // bounded, char-clean list tail.
+        for budget in [0usize, 1, 40, 120, 300, 460, 617, 1_400] {
+            let block = prompt_block_budgeted(Some(&huge), budget);
+            assert!(
+                block.len() <= budget,
+                "budget {budget}: {} bytes",
+                block.len()
+            );
+            assert!(block.is_char_boundary(block.len()), "budget {budget}");
+            if budget >= 424 {
+                assert!(
+                    block.contains("Resolve every marked region keeping both sides' intent"),
+                    "budget {budget} lost the core: {block}"
+                );
+                assert!(block.contains("5000 file(s)"), "budget {budget}: {block}");
+            }
+        }
+        // At a budget just above the conflict core the list collapses to the
+        // count form or a clean `… (+N more)` tail, never a mid-name cut.
+        let tight = prompt_block_budgeted(Some(&huge), 460);
+        assert!(tight.contains("Resolve every marked region"), "{tight}");
+        assert!(
+            tight.contains("… (+") || tight.contains(": 5000 files"),
+            "expected a clean list reduction: {tight}"
+        );
+
+        let clean_huge = MainSync::MergedClean {
+            main: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            files: (0..10_000).map(|i| format!("f{i}.rs")).collect(),
+        };
+        let block = prompt_block_budgeted(Some(&clean_huge), 320);
+        assert!(block.len() <= 320, "{}", block.len());
+        assert!(block.contains("merged cleanly"), "{block}");
+        assert!(block.contains("10000 file(s)"), "{block}");
+        assert!(block.is_char_boundary(block.len()));
     }
 
     #[test]
@@ -721,6 +892,11 @@ mod tests {
         assert_eq!(sync, MainSync::UpToDate);
         // Case A returns before creating the ephemeral workspace.
         assert!(!scratch.path().join(".remote-agent").exists());
+        // The tip (== main here) is pinned under its immutable SHA ref in
+        // both mirror and source.
+        let base_ref = remote_base_ref_for(&main);
+        assert_eq!(tgit(&mirror, &["rev-parse", &base_ref]), main);
+        assert_eq!(tgit(&seed, &["rev-parse", &base_ref]), main);
     }
 
     #[test]
@@ -763,6 +939,11 @@ mod tests {
         }
         // Case B creates no ephemeral merge.
         assert!(!scratch.path().join(".remote-agent").exists());
+        // The folded main commit B is pinned under its immutable SHA ref
+        // in both mirror and source.
+        let base_ref = remote_base_ref_for(&new_main);
+        assert_eq!(tgit(&mirror, &["rev-parse", &base_ref]), new_main);
+        assert_eq!(tgit(&seed, &["rev-parse", &base_ref]), new_main);
     }
 
     #[test]
@@ -792,15 +973,17 @@ mod tests {
             }
             other => panic!("expected MergedClean, got {other:?}"),
         }
-        // The mirror holds the dedicated ref at M with both parents.
-        let ref_sha = tgit(&mirror, &["rev-parse", "refs/spawn-remote-base/agent-c"]);
+        // The mirror holds the immutable SHA-named base ref at M with
+        // both parents.
+        let base_ref = remote_base_ref_for(&base);
+        let ref_sha = tgit(&mirror, &["rev-parse", &base_ref]);
         assert_eq!(ref_sha, base);
         assert!(crate::agent_jobs::is_ancestor(&mirror.to_string_lossy(), &tip, &base).unwrap());
         assert!(
             crate::agent_jobs::is_ancestor(&mirror.to_string_lossy(), &new_main, &base).unwrap()
         );
-        // The source received the force-pushed dedicated ref.
-        let source_ref = tgit(&seed, &["rev-parse", "refs/spawn-remote-base/agent-c"]);
+        // The source received the non-force-pushed immutable base ref.
+        let source_ref = tgit(&seed, &["rev-parse", &base_ref]);
         assert_eq!(source_ref, base);
         // The agent's branch on the source stays at the tip: the sync never
         // moves refs/heads/spawn/<agent>.
@@ -850,24 +1033,11 @@ mod tests {
             other => panic!("expected Conflicted, got {other:?}"),
         }
         // The merge message carries the trailer and the committed tree has
-        // markers.
-        let message = sources::git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "log",
-            "-1",
-            "--format=%B",
-            &base,
-        ])
-        .expect("log");
+        // markers. Reads go through the scrubbed test git like the rest of
+        // the harness (the controller git is only for production paths).
+        let message = tgit(&mirror, &["log", "-1", "--format=%B", &base]);
         assert!(message.contains(CONFLICT_TRAILER), "{message}");
-        let blob = sources::git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "show",
-            &format!("{base}:same.txt"),
-        ])
-        .expect("show conflicted file");
+        let blob = tgit(&mirror, &["show", &format!("{base}:same.txt")]);
         assert!(blob.contains("<<<<<<<"), "markers committed: {blob}");
         // The guard recognises the untouched return and resolves to M^1 = tip.
         assert!(unresolved_conflict_return(&mirror.to_string_lossy(), &base, &base).unwrap());
@@ -880,7 +1050,11 @@ mod tests {
         // The source's agent branch stays at the tip, never at M.
         let agent_branch = tgit(&seed, &["rev-parse", &format!("refs/heads/spawn/{agent}")]);
         assert_eq!(agent_branch, tip);
-        let source_base = tgit(&seed, &["rev-parse", &remote_base_ref(agent)]);
+        // The conflict merge M is pinned under its immutable SHA ref in
+        // both mirror and source.
+        let base_ref = remote_base_ref_for(&base);
+        assert_eq!(tgit(&mirror, &["rev-parse", &base_ref]), base);
+        let source_base = tgit(&seed, &["rev-parse", &base_ref]);
         assert_eq!(source_base, base);
         assert_eq!(merge_work_leftovers(&scratch), 0);
         // A missing ref check is a failed git, not a panic.

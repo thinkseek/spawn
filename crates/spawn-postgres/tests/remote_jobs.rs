@@ -9367,3 +9367,64 @@ fn remote_agent_revisions_waiting_maps_shape_and_orders_oldest_first() {
     assert_eq!(rows[2].timeout_s, None, "a missing timeout maps to None");
     assert_eq!(rows[2].engine.as_deref(), Some("claude"));
 }
+
+/// R2 P1-3 CLI-half recheck predicate: `mission_remote_dispatch_open`
+/// tracks exactly the live-mission condition the Auto dispatch tests
+/// immediately before its fenced delivery — state `open`/`active` with
+/// `pause_event` and `halted` null — over existing tables only.
+#[test]
+fn mission_remote_dispatch_open_tracks_live_mission_state() {
+    let (store, schema) = store("rj_mission_dispatch_open");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Dispatch open", &json!([]), "human")
+        .expect("a mission");
+    assert!(
+        store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a fresh open mission with no pause or halt is dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set pause_event = spawn_now_ms() where id = $1",
+            &[&mission],
+        )
+        .expect("pause the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a paused mission is not dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set pause_event = null, halted = 'halted by test' where id = $1",
+            &[&mission],
+        )
+        .expect("halt the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a halted mission is not dispatch-open"
+    );
+    client
+        .execute(
+            "update mission_missions set halted = null, state = 'done' where id = $1",
+            &[&mission],
+        )
+        .expect("close the mission");
+    assert!(
+        !store
+            .mission_remote_dispatch_open(mission)
+            .expect("the predicate reads"),
+        "a terminal mission is not dispatch-open"
+    );
+    assert!(
+        !store
+            .mission_remote_dispatch_open(9_999_999)
+            .expect("the predicate reads"),
+        "a missing mission is not dispatch-open"
+    );
+}

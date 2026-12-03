@@ -311,6 +311,29 @@ pub(crate) fn git(arguments: &[&str]) -> Result<String, WorkspaceError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Run a source-facing git command (an `ls-remote` or `fetch` that reaches
+/// the configured source) through the bounded process runner with
+/// `timeout`, mapping a timeout or failure to the same [`WorkspaceError`]
+/// shape as [`git`]. Local mirror commands (`update-ref`, `rev-parse`,
+/// `log`) stay on the unbounded [`git`].
+fn source_git_bounded(arguments: &[&str], timeout: Duration) -> Result<String, WorkspaceError> {
+    crate::push::git_bounded(arguments, timeout).map_err(|error| {
+        unavailable(format!(
+            "git {}: {error}",
+            arguments.first().copied().unwrap_or_default()
+        ))
+    })
+}
+
+/// Run a source-facing git command, bounded when `bound` is `Some` and
+/// unbounded otherwise (the historical call path).
+fn source_git(arguments: &[&str], bound: Option<Duration>) -> Result<String, WorkspaceError> {
+    match bound {
+        Some(timeout) => source_git_bounded(arguments, timeout),
+        None => git(arguments),
+    }
+}
+
 /// [`git`] as a test runs its own (a seed's `init`, `add` and `commit`, a
 /// look at a ref): [`spawn_host::test_git_command`], which no setting of
 /// the host's git configuration reaches, so a host that signs every commit
@@ -2084,8 +2107,11 @@ impl From<MainUnread> for String {
 /// so `refs/heads/main` also lists `refs/heads/archive/refs/heads/main`:
 /// only a line whose ref column is exactly `refs/heads/main` is main
 /// (P2-4).
-fn lists_main(source: &str) -> Result<bool, WorkspaceError> {
-    let listed = git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])?;
+fn lists_main(source: &str, bound: Option<Duration>) -> Result<bool, WorkspaceError> {
+    let listed = source_git(
+        &["ls-remote", "--heads", "--", source, "refs/heads/main"],
+        bound,
+    )?;
     Ok(listed.lines().any(|line| {
         line.split_once('\t')
             .is_some_and(|(_, name)| name == "refs/heads/main")
@@ -2196,7 +2222,18 @@ pub(crate) fn push_recorded(
 /// lock ([`MirrorHold`]), so no publication swaps it between them; a lock
 /// that cannot be taken fails the refresh before git runs.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
-    refresh_and(mirror, source, |_| Ok(()))
+    refresh_and(mirror, source, |_| Ok(()), None)
+}
+
+/// [`refresh`] with every source-facing git call bounded by `timeout`
+/// (the controller's dispatch path): a hung or unreachable source must not
+/// freeze `Integrator::pass` or starve the redispatch backoff.
+pub(crate) fn refresh_bounded(
+    mirror: &Path,
+    source: &str,
+    timeout: Duration,
+) -> Result<(), MainUnread> {
+    refresh_and(mirror, source, |_| Ok(()), Some(timeout))
 }
 
 /// [`refresh`], then the commit `git_ref` names in the mirror, read under
@@ -2209,17 +2246,23 @@ pub(crate) fn refresh_ref(
     source: &str,
     git_ref: &str,
 ) -> Result<String, WorkspaceError> {
-    refresh_and(mirror, source, |path| {
-        git(&["--git-dir", path, "rev-parse", git_ref]).map_err(MainUnread::Failed)
-    })
+    refresh_and(
+        mirror,
+        source,
+        |path| git(&["--git-dir", path, "rev-parse", git_ref]).map_err(MainUnread::Failed),
+        None,
+    )
     .map_err(WorkspaceError::from)
 }
 
 /// [`refresh`], then `read` (given the mirror's path) under the same hold.
+/// `bound` bounds the source fetch and the no-main probe; local reads in
+/// `read` stay unbounded.
 fn refresh_and<T>(
     mirror: &Path,
     source: &str,
     read: impl FnOnce(&str) -> Result<T, MainUnread>,
+    bound: Option<Duration>,
 ) -> Result<T, MainUnread> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| {
@@ -2236,19 +2279,22 @@ fn refresh_and<T>(
              objects or refs of its own)"
         ))));
     }
-    if let Err(error) = git(&[
-        "--git-dir",
-        &path,
-        "fetch",
-        "--quiet",
-        "--",
-        source,
-        "+refs/heads/main:refs/heads/main",
-    ]) {
+    if let Err(error) = source_git(
+        &[
+            "--git-dir",
+            &path,
+            "fetch",
+            "--quiet",
+            "--",
+            source,
+            "+refs/heads/main:refs/heads/main",
+        ],
+        bound,
+    ) {
         // A source that has no `refs/heads/main` is refused by name, as at
         // the clone; anything else (an unreachable source, a broken mirror)
         // keeps git's own words.
-        if matches!(lists_main(source), Ok(false)) {
+        if matches!(lists_main(source, bound), Ok(false)) {
             return Err(MainUnread::NoMain(source.to_string()));
         }
         return Err(MainUnread::Failed(unavailable(format!(
@@ -2619,6 +2665,29 @@ pub(crate) fn fetch_pushed_into(
     agent: &str,
     tracking: &str,
 ) -> Result<Option<String>, WorkspaceError> {
+    fetch_pushed_into_with(mirror, source, agent, tracking, None)
+}
+
+/// [`fetch_pushed_into`] with the source `ls-remote` and fetch bounded by
+/// `timeout` (the controller dispatch path), so a hung source cannot freeze
+/// the dispatch pass.
+pub(crate) fn fetch_pushed_into_bounded(
+    mirror: &Path,
+    source: &str,
+    agent: &str,
+    tracking: &str,
+    timeout: Duration,
+) -> Result<Option<String>, WorkspaceError> {
+    fetch_pushed_into_with(mirror, source, agent, tracking, Some(timeout))
+}
+
+fn fetch_pushed_into_with(
+    mirror: &Path,
+    source: &str,
+    agent: &str,
+    tracking: &str,
+    bound: Option<Duration>,
+) -> Result<Option<String>, WorkspaceError> {
     let source = MissionSource::parse(source).map_err(unavailable)?;
     let source = source.as_str();
     let remote = pushed_ref(agent);
@@ -2631,15 +2700,18 @@ pub(crate) fn fetch_pushed_into(
             mirror.display()
         )));
     };
-    let listed = git(&[
-        "--git-dir",
-        &path,
-        "ls-remote",
-        "--refs",
-        "--",
-        source,
-        &remote,
-    ])?;
+    let listed = source_git(
+        &[
+            "--git-dir",
+            &path,
+            "ls-remote",
+            "--refs",
+            "--",
+            source,
+            &remote,
+        ],
+        bound,
+    )?;
     if !listed
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(remote.as_str()))
@@ -2652,15 +2724,18 @@ pub(crate) fn fetch_pushed_into(
         }
         return Ok(None);
     }
-    git(&[
-        "--git-dir",
-        &path,
-        "fetch",
-        "--quiet",
-        "--",
-        source,
-        &format!("+{remote}:{tracking}"),
-    ])?;
+    source_git(
+        &[
+            "--git-dir",
+            &path,
+            "fetch",
+            "--quiet",
+            "--",
+            source,
+            &format!("+{remote}:{tracking}"),
+        ],
+        bound,
+    )?;
     Ok(ref_commit(mirror, tracking))
 }
 

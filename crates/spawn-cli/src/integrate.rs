@@ -2094,10 +2094,20 @@ pub(crate) fn publish_agent_base(
 ) -> Result<AgentBase, String> {
     let spool = remote::spool_from(lookup)?;
     let mirror = sources::ensure_mirror(root, Some(source)).map_err(|error| error.to_string())?;
-    sources::refresh(&mirror, source).map_err(String::from)?;
+    // Every source-facing read in the dispatch path is bounded: a hung
+    // source must fail the dispatch quickly (and let the redispatch backoff
+    // retry) instead of freezing `Integrator::pass`.
+    let probe_timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
+    sources::refresh_bounded(&mirror, source, probe_timeout).map_err(String::from)?;
     let path = mirror.to_string_lossy().to_string();
-    let tip = sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
-        .map_err(|error| error.to_string())?;
+    let tip = sources::fetch_pushed_into_bounded(
+        &mirror,
+        source,
+        agent,
+        &integrator_ref(agent),
+        probe_timeout,
+    )
+    .map_err(|error| error.to_string())?;
     // The base is read, merged and checked under one hold of the mirror
     // while it is a mirror of its own ([`sources::hold_safe_mirror`]),
     // taken once the fetches above (which hold it themselves) are done: no
