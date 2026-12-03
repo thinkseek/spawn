@@ -12777,6 +12777,12 @@ declare
     v_spec jsonb;
     v_problem text;
     v_effective_target text;
+    -- R4-3: the resolved destination node id for the exclusion/append logic:
+    -- the explicit pin when present, otherwise the unpinned attended job's
+    -- operator node (read by `attended_on` name). NULL for unpinned
+    -- unattended recoveries (cross-host planning always passes a pin from
+    -- the CLI, but direct SQL callers may omit it).
+    v_dest_node text;
     v_excluded text[];
     v_cand spawn_remote_jobs;
     v_facts jsonb := '[]'::jsonb;
@@ -12923,17 +12929,37 @@ begin
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
     end if;
 
-    -- R3-3: the exclusion set is fixed BEFORE the fence. A recovery onto a
-    -- node the old job already excludes (a prior host fault) is refused
-    -- pre-write; otherwise the origin node is appended when the destination
-    -- differs from it and it is not already excluded.
+    -- R3-3/R4-3: the exclusion set is fixed BEFORE the fence. R4-3 first
+    -- resolves an UNPINNED attended recovery's destination by the operator's
+    -- `attended_on` node name with a plain read, BEFORE the exclusion set is
+    -- computed, so the origin-append comparison below uses the real
+    -- destination id (`v_dest_node`). The old code compared against the NULL
+    -- effective pin: `NULL IS DISTINCT FROM origin` was true, so the
+    -- attended operator's own origin was appended to its exclusion set and
+    -- the attended gate then self-rejected with `ineligible_target` — an
+    -- unpinned attended recovery could never succeed. A pinned call keeps
+    -- `v_dest_node = v_effective_target`.
+    if v_effective_target is null and v_old.attended_on is not null then
+        select n.* into v_target from spawn_node_state n where n.name = v_old.attended_on;
+    end if;
+    v_dest_node := coalesce(
+        v_effective_target,
+        case when v_old.attended_on is not null then v_target.node_id end
+    );
     v_excluded := coalesce(v_old.excluded_nodes, '{}');
+    v_origin_node := v_old.node_id;
+    -- A pin naming a node the old job already excludes (a prior host fault)
+    -- is refused pre-write with zero mutation.
     if v_effective_target is not null and v_effective_target = any(v_excluded) then
         return jsonb_build_object('ok', false, 'error', 'ineligible_target');
     end if;
-    v_origin_node := v_old.node_id;
+    -- Append the origin to the successor's exclusion set only when the
+    -- destination is a DIFFERENT node and the origin is not already excluded.
+    -- For a healthy unpinned attended recovery the destination IS the
+    -- operator's origin node, so no self-exclusion is appended; the same
+    -- job with an explicit pin naming that node takes the identical path.
     if v_origin_node is not null
-       and v_effective_target is distinct from v_origin_node
+       and v_dest_node is distinct from v_origin_node
        and not (v_origin_node = any(v_excluded)) then
         v_excluded := array_append(v_excluded, v_origin_node);
     end if;
@@ -12949,15 +12975,18 @@ begin
     v_cand.cost := coalesce(v_old.cost, '{}'::jsonb);
     v_cand.excluded_nodes := v_excluded;
 
-    -- R3-2: pre-write eligibility via PLAIN node reads (no `for update`),
+    -- R3-2/R4-4: pre-write eligibility via PLAIN node reads (no `for update`),
     -- so the lock order stays safe against `spawn_node_gw_beat`, which locks
     -- the node row before the job rows. Every rejection below returns before
     -- the fence UPDATE; the `v_old` row lock is released at commit and the
-    -- old job is untouched.
+    -- old job is untouched. R4-4: a node with `lost_recorded = true` is
+    -- known-lost even while its row still says `status = 'active'`; both the
+    -- pinned and the unpinned-attended gates reject it.
     if v_effective_target is not null then
         select n.* into v_target from spawn_node_state n where n.node_id = v_effective_target;
         if not found
            or v_target.status is distinct from 'active'
+           or v_target.lost_recorded
            or v_target.drained
            or v_target.degraded
            or v_target.cell_id is distinct from v_old.cell_id
@@ -12967,10 +12996,16 @@ begin
         v_event_name := v_target.name;
     elsif v_old.attended_on is not null then
         -- An unpinned attended recovery can only land on the operator's own
-        -- named node (owner decision 5A); it must not be excluded.
+        -- named node (owner decision 5A). Re-read the row here so this gate is
+        -- self-contained against the final candidate/exclusion state. The
+        -- `node_id = any(v_excluded)` check keeps a fault-excluded attended
+        -- node rejected with `ineligible_target` and ZERO mutation (the
+        -- healthy non-excluded attended node passes with NULL or explicit
+        -- `p_target_node_id` alike thanks to R4-3).
         select n.* into v_target from spawn_node_state n where n.name = v_old.attended_on;
         if not found
            or v_target.status is distinct from 'active'
+           or v_target.lost_recorded
            or v_target.drained
            or v_target.degraded
            or v_target.cell_id is distinct from v_old.cell_id

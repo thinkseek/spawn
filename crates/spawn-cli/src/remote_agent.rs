@@ -234,7 +234,13 @@ pub(crate) fn node_v1_to_candidate(node: &NodeV1, engine: &str) -> Option<NodeCa
     Some(NodeCandidate {
         node_id,
         name: node.name.clone(),
-        status_active: matches!(node.status, NodeStatus::Active),
+        // R4-4: a node whose loss was recorded (`lost_recorded = true`, the
+        // sweep's `node.lost` verdict) is known-dead even if its row still
+        // says `status = 'active'` (the loss marker is set before/alongside
+        // the status transition). It must never rank as a placement or
+        // recovery candidate, and the explicit-target rank gate rejects it
+        // through the same `status_active` filter.
+        status_active: matches!(node.status, NodeStatus::Active) && !node.lost_recorded,
         drained: node.drained,
         degraded: node.degraded,
         spec,
@@ -630,21 +636,36 @@ fn checkpoint_row_to_state(row: &RemoteCheckpointRow) -> Result<RemoteCheckpoint
     })
 }
 
-/// Classify the origin node's health for the recovery planner (R2-4).
+/// Classify the origin node's health for the recovery planner (R2-4, R4-1).
 ///
-/// An active, non-drained, non-degraded origin is `Online`: whether its live
-/// terminal is still adoptable is read from the job's last projected progress
-/// — a `Leased` row means the lease (and the spawn-hc PTY cgroup) is the
-/// current one, so the plan is `SameHostHotAdopt`; a queued/dead-lettered
-/// job has no live lease and a checkpoint native session drives
-/// `SameHostNativeResume`. The previous catch-all mapped every active origin
-/// to `LostOrRevoked`, making both same-host plans unreachable and excluding
-/// the attended operator's own node from its recovery ranking.
+/// An active, non-drained, non-degraded, not-lost origin is `Online`. Its
+/// `terminal_alive` flag — the ONLY condition under which the planner may
+/// choose `SameHostHotAdopt` — is true iff the job's CURRENT projected
+/// progress is a `Leased` row held by THIS origin (`node_id == origin_id`),
+/// that lease has not yet expired according to the Postgres ledger clock
+/// (`lease_expires_ms > now_ms`, where `now_ms` is `spawn_now_ms()` — the
+/// exact clock the SQL lease gates use), and the latest checkpoint's lease
+/// epoch matches the job's current live epoch
+/// (`ckpt_lease_epoch` is `None` only for callers without a checkpoint).
+///
+/// R4-1 closes three HotAdopt false-positives the loose
+/// `matches!(progress, Leased { .. })` predicate allowed:
+/// - the checkpoint was produced by predecessor A but the job is now leased
+///   to successor B (`Leased { node_id: B }` while `origin_id = A`);
+/// - A's lease already expired before the sweep (`lease_expires_ms <= now`);
+/// - the checkpoint belongs to an older lease epoch than the current one.
+///
+/// In every such case `terminal_alive = false`, so HotAdopt never fires for
+/// a fenced/superseded/expired predecessor; unattended jobs then fall to
+/// cross-host oneshot failover (R4-2) and attended jobs to native resume.
 fn origin_health_for_job(
     nodes: &[NodeV1],
     origin_id: &str,
     progress: &RemoteJobProgress,
     excluded_nodes: &[String],
+    old_job_lease_epoch: i64,
+    ckpt_lease_epoch: Option<i64>,
+    now_ms: i64,
 ) -> HostHealth {
     // R3-3: an origin the old job already excludes (a prior host fault was
     // recorded against it) is fenced from recovery: it can never be the
@@ -667,7 +688,17 @@ fn origin_health_for_job(
         Some(node) if node.drained => HostHealth::Drained,
         Some(_) if matches!(progress, RemoteJobProgress::Cancelled) => HostHealth::Fenced,
         Some(_) => HostHealth::Online {
-            terminal_alive: matches!(progress, RemoteJobProgress::Leased { .. }),
+            terminal_alive: matches!(
+                progress,
+                RemoteJobProgress::Leased {
+                    node_id,
+                    lease_expires_ms,
+                    ..
+                }
+                if node_id == origin_id
+                    && *lease_expires_ms > now_ms
+                    && ckpt_lease_epoch.is_none_or(|epoch| epoch == old_job_lease_epoch)
+            ),
         },
     }
 }
@@ -829,7 +860,10 @@ pub(crate) fn recover_report(
             "target_node_id": existing.spec.get("target_node_id").cloned().unwrap_or(Value::Null),
             "fenced_epoch": old_job.lease_epoch,
             "checkpoint": checkpoint,
-            "plan": existing.spec.get("recovery_plan").cloned().unwrap_or(Value::Null),
+            // R4-5: the key matches the SQL dedup/recover response
+            // (`recovery_plan`), so the unified `{ plan, recovery }` envelope
+            // renderer reads the canonical plan from either branch.
+            "recovery_plan": existing.spec.get("recovery_plan").cloned().unwrap_or(Value::Null),
         });
         return Ok(RecoverReport::CanonicalDedup { response });
     }
@@ -873,7 +907,19 @@ pub(crate) fn recover_report(
         .unwrap_or_default();
     // Health is read from the full node table (the origin row is unique by
     // id); only the ranking candidates are cell/exclusion-scoped above.
-    let origin_health = origin_health_for_job(&nodes, origin_id, &old_job.progress, excluded);
+    // R4-1: the liveness conjunction is evaluated against the Postgres ledger
+    // clock (`spawn_now_ms()`) — the exact clock the SQL lease gates use —
+    // and the checkpoint/current lease epochs.
+    let now_ms = store.now_ms().map_err(|error| error.to_string())?;
+    let origin_health = origin_health_for_job(
+        &nodes,
+        origin_id,
+        &old_job.progress,
+        excluded,
+        old_job.lease_epoch,
+        ckpt_row.as_ref().map(|row| row.lease_epoch),
+        now_ms,
+    );
     let plan = plan_recovery(
         origin_id,
         origin_health,
@@ -883,6 +929,47 @@ pub(crate) fn recover_report(
         attendance,
         old_job.base_commit.as_deref(),
     );
+
+    // R4-6: a strict R4-1 HotAdopt verdict means the CURRENT lease is live,
+    // held by this exact origin, unexpired on the ledger clock and
+    // epoch-matching the checkpoint. Re-adopt it in place immediately when
+    // the operator passed no target or named THIS origin (by node name or
+    // node id). This must run BEFORE `resolve_explicit_recovery_target`:
+    // that rank gate requires a free engine slot for a NEW job, while the
+    // live adoptable lease itself occupies the origin's slot — a beat
+    // advertising `free_engine_slots == 0` must not turn the explicit
+    // origin adoption into "not an eligible recovery target". Naming any
+    // OTHER node does not match here and falls through to explicit
+    // resolution + Case B cross-host override.
+    let hot_adopt_origin: Option<(String, u64, u64, bool)> = match &plan {
+        RemoteRecoveryPlan::SameHostHotAdopt {
+            node_id,
+            lease_epoch,
+            turn_seq,
+            ..
+        } => {
+            let same_hot_origin = match args.target_node.as_deref() {
+                None => true,
+                Some(wanted) => nodes.iter().any(|node| {
+                    (node.name == wanted || node.node_id.as_deref() == Some(wanted))
+                        && node.node_id.as_deref() == Some(node_id.as_str())
+                }),
+            };
+            Some((node_id.clone(), *lease_epoch, *turn_seq, same_hot_origin))
+        }
+        _ => None,
+    };
+    if let Some((node_id, lease_epoch, turn_seq, same_hot_origin)) = hot_adopt_origin
+        && same_hot_origin
+    {
+        return Ok(RecoverReport::Adopted {
+            plan,
+            old_job_id,
+            node_id,
+            lease_epoch,
+            turn_seq,
+        });
+    }
 
     // R3-4: parse/resolve the explicit target first; its exclusion, cell and
     // eligibility gates all run BEFORE the SQL recover call.
@@ -900,45 +987,22 @@ pub(crate) fn recover_report(
         None => None,
     };
 
-    // R3-4 Case A: a live leased terminal on the planned origin is
-    // re-adopted in place — NO SQL, fence or successor. An explicit target
-    // naming the same node is the same adoption; naming another host
-    // overrides HotAdopt and falls through to Case B.
-    let hot_adopt = match &plan {
-        RemoteRecoveryPlan::SameHostHotAdopt {
-            node_id,
-            lease_epoch,
-            turn_seq,
-            ..
-        } if explicit_target_id
-            .as_deref()
-            .is_none_or(|target| target == node_id.as_str()) =>
-        {
-            Some((node_id.clone(), *lease_epoch, *turn_seq))
-        }
-        _ => None,
-    };
-    if let Some((node_id, lease_epoch, turn_seq)) = hot_adopt {
-        return Ok(RecoverReport::Adopted {
-            plan,
-            old_job_id,
-            node_id,
-            lease_epoch,
-            turn_seq,
-        });
-    }
-
     // Case C: a non-leased attended/origin job with a native session resumes
     // on the planned host. An explicit target equal to that host is the same
-    // resume; an override to another host falls through to Case D.
+    // resume; an override to another host falls through to Case D. R4-2
+    // defense-in-depth: the execution arm additionally requires the job to
+    // carry an attended binding (the planner already gates the arm on
+    // `Attendance::Attended`; an unattended job's SQL contract is oneshot with
+    // a null native session id and must reach the cross-host branch).
     let native_resume = match &plan {
         RemoteRecoveryPlan::SameHostNativeResume {
             node_id,
             resume_native_session_id,
             ..
-        } if explicit_target_id
-            .as_deref()
-            .is_none_or(|target| target == node_id.as_str()) =>
+        } if old_job.attended_on.is_some()
+            && explicit_target_id
+                .as_deref()
+                .is_none_or(|target| target == node_id.as_str()) =>
         {
             Some((node_id.clone(), resume_native_session_id.clone()))
         }
@@ -1086,81 +1150,122 @@ fn recover_rejected_error(outcome: &Value) -> String {
     }
 }
 
-fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
-    let parsed = parse_recover_args(args)?;
-    let json_out = parsed.json_out;
-    match recover_report(store, &parsed)? {
+/// R4-5: the unified machine-readable envelope for every recover outcome
+/// that carries a ledger/SQL recovery object: `{ "plan": <canonical plan>,
+/// "recovery": <the SQL/ledger response> }`. A dedup answer carries the
+/// CANONICAL first successor's embedded plan under `recovery_plan` (the
+/// caller's locally planned ADT is ignored for it); a fresh recovery carries
+/// the plan this seam computed. The early `CanonicalDedup` report has no local
+/// plan, so it passes `None` and always reads `recovery.recovery_plan`.
+fn recovery_envelope(plan: Option<&RemoteRecoveryPlan>, recovery: &Value) -> Value {
+    let dedup = recovery
+        .get("dedup")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let plan_value = if dedup {
+        recovery
+            .get("recovery_plan")
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else if let Some(plan) = plan {
+        serde_json::to_value(plan).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    json!({ "plan": plan_value, "recovery": recovery })
+}
+
+/// Render a [`RecoverReport`] as the exact JSON string `spawn remote-agent
+/// recover --json` prints (without the trailing newline). Extracted as a pure
+/// function so the R4-5 envelope parity is testable without stdout capture.
+pub(crate) fn render_recover_json(report: &RecoverReport) -> Value {
+    match report {
         RecoverReport::Adopted {
             plan,
             old_job_id,
             node_id,
             lease_epoch,
             turn_seq,
-        } => {
-            if json_out {
-                println!(
-                    "{}",
-                    json!({
-                        "plan": plan,
-                        "adopted": true,
-                        "job_id": old_job_id,
-                        "node_id": node_id,
-                        "lease_epoch": lease_epoch,
-                        "turn_seq": turn_seq,
-                    })
-                );
-            } else {
-                println!(
-                    "adopted {old_job_id} in place on {node_id} \
-                     (lease_epoch={lease_epoch}, turn_seq={turn_seq})"
-                );
-            }
-        }
+        } => json!({
+            "plan": plan,
+            "adopted": true,
+            "job_id": old_job_id,
+            "node_id": node_id,
+            "lease_epoch": lease_epoch,
+            "turn_seq": turn_seq,
+        }),
+        RecoverReport::CanonicalDedup { response } => recovery_envelope(None, response),
+        RecoverReport::Recovered { plan, outcome, .. } => recovery_envelope(Some(plan), outcome),
+    }
+}
+
+/// Render a [`RecoverReport`] as the exact human-readable line `spawn
+/// remote-agent recover` prints (without the trailing newline).
+pub(crate) fn render_recover_text(report: &RecoverReport) -> String {
+    match report {
+        RecoverReport::Adopted {
+            old_job_id,
+            node_id,
+            lease_epoch,
+            turn_seq,
+            ..
+        } => format!(
+            "adopted {old_job_id} in place on {node_id} \
+             (lease_epoch={lease_epoch}, turn_seq={turn_seq})"
+        ),
         RecoverReport::CanonicalDedup { response } => {
-            if json_out {
-                println!("{response}");
-            } else {
-                println!(
-                    "recovered {} -> {} (dedup: existing successor) on {}",
-                    response["old_job_id"].as_str().unwrap_or("?"),
-                    response["new_job_id"].as_str().unwrap_or("?"),
-                    response["target_node_id"].as_str().unwrap_or("control"),
-                );
-            }
+            // R4-5: an unpinned canonical successor (e.g. an unpinned
+            // attended recovery resolved to the operator's named node inside
+            // SQL) has null `target_node_id`; the text names `control`
+            // rather than inventing a host.
+            format!(
+                "recovered {} -> {} (dedup: existing successor) on {}",
+                response["old_job_id"].as_str().unwrap_or("?"),
+                response["new_job_id"].as_str().unwrap_or("?"),
+                response["target_node_id"].as_str().unwrap_or("control"),
+            )
         }
         RecoverReport::Recovered {
-            plan,
             outcome,
             intended_target_id,
+            ..
         } => {
             let dedup = outcome["dedup"].as_bool().unwrap_or(false);
-            // R3-5 race branch: the SQL dedup answer carries the canonical
-            // successor's pin and embedded plan; never print the local plan
-            // or the locally generated id for it.
             let reported_new_id = outcome["new_job_id"].as_str().unwrap_or("?");
-            let reported_target = outcome["target_node_id"]
-                .as_str()
-                .unwrap_or(&intended_target_id);
-            if json_out {
-                let plan_value = if dedup {
-                    outcome.get("recovery_plan").cloned().unwrap_or(Value::Null)
-                } else {
-                    serde_json::to_value(&plan).unwrap_or(Value::Null)
-                };
-                println!("{}", json!({ "plan": plan_value, "recovery": outcome }));
-            } else if dedup {
-                println!(
-                    "recovered {} -> {reported_new_id} (dedup: existing successor) on \
-                     {reported_target}",
-                    outcome["old_job_id"].as_str().unwrap_or("?")
-                );
+            // R4-5: for a dedup answer the reported target is the CANONICAL
+            // successor's pin. When that successor is unpinned the SQL answer
+            // carries null and the line prints `control`; it must NEVER fall
+            // back to the losing caller's `--target-node`
+            // (`intended_target_id`). Fresh (non-dedup) outcomes always carry
+            // the destination this seam pinned, with the local id as a
+            // defensive last resort.
+            let reported_target = if dedup {
+                outcome["target_node_id"].as_str().unwrap_or("control")
             } else {
-                println!(
-                    "recovered {} -> {reported_new_id} on {reported_target}",
-                    outcome["old_job_id"].as_str().unwrap_or("?")
-                );
+                outcome["target_node_id"]
+                    .as_str()
+                    .unwrap_or(intended_target_id)
+            };
+            let old_job_id = outcome["old_job_id"].as_str().unwrap_or("?");
+            if dedup {
+                format!(
+                    "recovered {old_job_id} -> {reported_new_id} \
+                     (dedup: existing successor) on {reported_target}"
+                )
+            } else {
+                format!("recovered {old_job_id} -> {reported_new_id} on {reported_target}")
             }
         }
+    }
+}
+
+fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let parsed = parse_recover_args(args)?;
+    let report = recover_report(store, &parsed)?;
+    if parsed.json_out {
+        println!("{}", render_recover_json(&report));
+    } else {
+        println!("{}", render_recover_text(&report));
     }
     Ok(0)
 }
@@ -2423,8 +2528,10 @@ mod tests {
             leased_at_ms: 1,
             lease_expires_ms: 2,
         };
+        // R4-1 strict conjunction: now_ms=1 < expiry=2, checkpoint epoch 1
+        // matches the job's current lease epoch 1 -> live adoptable lease.
         assert_eq!(
-            super::origin_health_for_job(&nodes, &origin_id, &leased, &[]),
+            super::origin_health_for_job(&nodes, &origin_id, &leased, &[], 1, Some(1), 1),
             HostHealth::Online {
                 terminal_alive: true
             }
@@ -2437,12 +2544,23 @@ mod tests {
                 &nodes,
                 &origin_id,
                 &leased,
-                std::slice::from_ref(&origin_id)
+                std::slice::from_ref(&origin_id),
+                1,
+                Some(1),
+                1,
             ),
             HostHealth::Fenced
         );
         assert_eq!(
-            super::origin_health_for_job(&nodes, &origin_id, &leased, &["other-node".to_string()]),
+            super::origin_health_for_job(
+                &nodes,
+                &origin_id,
+                &leased,
+                &["other-node".to_string()],
+                1,
+                Some(1),
+                1,
+            ),
             HostHealth::Online {
                 terminal_alive: true
             }
@@ -2454,19 +2572,27 @@ mod tests {
             RemoteJobProgress::DeadLetter,
         ] {
             assert_eq!(
-                super::origin_health_for_job(&nodes, &origin_id, &progress, &[]),
+                super::origin_health_for_job(&nodes, &origin_id, &progress, &[], 1, Some(1), 1),
                 HostHealth::Online {
                     terminal_alive: false
                 }
             );
         }
         assert_eq!(
-            super::origin_health_for_job(&nodes, &origin_id, &RemoteJobProgress::Cancelled, &[]),
+            super::origin_health_for_job(
+                &nodes,
+                &origin_id,
+                &RemoteJobProgress::Cancelled,
+                &[],
+                1,
+                Some(1),
+                1,
+            ),
             HostHealth::Fenced
         );
         // No origin row at all.
         assert_eq!(
-            super::origin_health_for_job(&nodes, "missing-node", &leased, &[]),
+            super::origin_health_for_job(&nodes, "missing-node", &leased, &[], 1, Some(1), 1),
             HostHealth::LostOrRevoked
         );
         // Non-active, lost-recorded and degraded all collapse to LostOrRevoked.
@@ -2485,7 +2611,7 @@ mod tests {
                 Some(spec_value.clone()),
             );
             assert_eq!(
-                super::origin_health_for_job(&[node], &origin_id, &leased, &[]),
+                super::origin_health_for_job(&[node], &origin_id, &leased, &[], 1, Some(1), 1),
                 HostHealth::LostOrRevoked,
                 "status={status:?} drained={drained} degraded={degraded} lost={lost}"
             );
@@ -2501,7 +2627,7 @@ mod tests {
             Some(spec_value),
         );
         assert_eq!(
-            super::origin_health_for_job(&[drained_node], &origin_id, &leased, &[]),
+            super::origin_health_for_job(&[drained_node], &origin_id, &leased, &[], 1, Some(1), 1),
             HostHealth::Drained
         );
 
@@ -2538,7 +2664,14 @@ mod tests {
             "{hot:?}"
         );
 
-        let resume = plan_recovery(
+        // R4-2: an UNATTENDED job whose terminal is dead but whose checkpoint
+        // carries a native session id must NOT plan SameHostNativeResume —
+        // the SQL runtime-2 contract requires unattended jobs to be
+        // `prompt_mode='oneshot'` with a null resume id. It falls through to
+        // the deterministic cross-host rank; with only the healthy origin
+        // candidate present the failover target is that same node (a fresh
+        // oneshot job, not a native resume).
+        let unattended_failover = plan_recovery(
             &origin_id,
             HostHealth::Online {
                 terminal_alive: false,
@@ -2551,15 +2684,15 @@ mod tests {
         );
         assert!(
             matches!(
-                resume,
-                RemoteRecoveryPlan::SameHostNativeResume {
-                    ref node_id,
-                    ref resume_native_session_id,
+                unattended_failover,
+                RemoteRecoveryPlan::CrossHostCheckpointFailover {
+                    ref target,
                     turn_seq: 2,
                     ..
-                } if node_id == &origin_id && resume_native_session_id == "nat-cli-op-7"
+                } if target.node_id == origin_id
             ),
-            "{resume:?}"
+            "unattended dead-terminal job must cross-host fail over, never native-resume: \
+             {unattended_failover:?}"
         );
 
         // R2-4's headline: an attended job on its healthy operator node plans
@@ -2965,8 +3098,11 @@ mod tests {
             "canonical pin is the first successor's"
         );
         assert_eq!(dedup["fenced_epoch"], json!(2));
-        assert_eq!(dedup["plan"]["kind"], "same_host_native_resume");
-        assert_eq!(dedup["plan"]["resume_native_session_id"], "nat-r3-resume-1");
+        assert_eq!(dedup["recovery_plan"]["kind"], "same_host_native_resume");
+        assert_eq!(
+            dedup["recovery_plan"]["resume_native_session_id"],
+            "nat-r3-resume-1"
+        );
         assert_eq!(dedup["checkpoint"]["job_id"], old_id);
 
         // A ghost target would fail resolution; the early dedup still wins and
@@ -3122,7 +3258,10 @@ mod tests {
             super::RecoverReport::CanonicalDedup { response } => {
                 assert_eq!(response["new_job_id"], succ_id);
                 assert_eq!(response["target_node_id"], b);
-                assert_eq!(response["plan"]["kind"], "cross_host_checkpoint_failover");
+                assert_eq!(
+                    response["recovery_plan"]["kind"],
+                    "cross_host_checkpoint_failover"
+                );
             }
             other => panic!("expected CanonicalDedup, got {other:?}"),
         }
@@ -3321,6 +3460,9 @@ mod tests {
                 &fault,
                 &RemoteJobProgress::DeadLetter,
                 std::slice::from_ref(&fault),
+                1,
+                Some(1),
+                1,
             ),
             HostHealth::Fenced
         );
@@ -3695,5 +3837,811 @@ mod tests {
             Some(cell_c.as_str())
         );
         assert_eq!(ledger.job_row(&pos_id)["state"], "cancelled");
+    }
+
+    // ── PR#400 R4 author round: the six CR R3 findings pinned ──────────────
+
+    /// R4-1 pure seam: `origin_health_for_job` classifies the origin as
+    /// `Online { terminal_alive: true }` ONLY when every conjunct holds —
+    /// the current `Leased` holder is the checkpoint origin, the lease is
+    /// strictly unexpired on the supplied ledger clock, and the checkpoint
+    /// epoch matches the job's current lease epoch (`None` imposes no match).
+    #[test]
+    fn r4_1_origin_health_strict_live_lease_conjunction() {
+        let origin = "a".repeat(64);
+        let other = "b".repeat(64);
+        let spec_value = serde_json::to_value(spec_of(
+            "cli-r41-pure",
+            4,
+            8,
+            &["os:linux", SANDBOX_LABEL],
+            &PROBED,
+        ))
+        .expect("spec json");
+        let node = health_node_fixture(
+            &origin,
+            "cli-r41-pure",
+            NodeStatus::Active,
+            false,
+            false,
+            false,
+            Some(spec_value),
+        );
+        let nodes = vec![node];
+
+        let live_on_origin = RemoteJobProgress::Leased {
+            node_id: origin.clone(),
+            leased_at_ms: 1000,
+            lease_expires_ms: 5000,
+        };
+        // All four conjuncts hold: holder == origin, 5000 > 4000, epochs 3==3.
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin, &live_on_origin, &[], 3, Some(3), 4000),
+            HostHealth::Online {
+                terminal_alive: true
+            }
+        );
+        // A checkpoint without an epoch (`None`) imposes no epoch match.
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin, &live_on_origin, &[], 3, None, 4000),
+            HostHealth::Online {
+                terminal_alive: true
+            }
+        );
+        // Wrong current holder: checkpoint origin A while the job is leased to B.
+        let live_on_b = RemoteJobProgress::Leased {
+            node_id: other,
+            leased_at_ms: 1000,
+            lease_expires_ms: 5000,
+        };
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin, &live_on_b, &[], 2, Some(1), 4000),
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        );
+        // Expired lease on the origin: expiry equal to now is already expired
+        // because the predicate is strict `*lease_expires_ms > now_ms`.
+        let expired_at_boundary = RemoteJobProgress::Leased {
+            node_id: origin.clone(),
+            leased_at_ms: 1000,
+            lease_expires_ms: 4000,
+        };
+        assert_eq!(
+            super::origin_health_for_job(
+                &nodes,
+                &origin,
+                &expired_at_boundary,
+                &[],
+                1,
+                Some(1),
+                4000
+            ),
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        );
+        assert_eq!(
+            super::origin_health_for_job(
+                &nodes,
+                &origin,
+                &expired_at_boundary,
+                &[],
+                1,
+                Some(1),
+                4001
+            ),
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        );
+        // Epoch mismatch: checkpoint from epoch 1, job now at epoch 2.
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin, &live_on_origin, &[], 2, Some(1), 4000),
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        );
+        // Matching epochs but the clock has passed the expiry: still dead.
+        assert_eq!(
+            super::origin_health_for_job(&nodes, &origin, &live_on_origin, &[], 3, Some(3), 6000),
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        );
+    }
+
+    /// R4-1 ledger half: a checkpoint produced by predecessor A at epoch 1
+    /// while the job's current lease is held by successor B at epoch 2 must
+    /// NOT HotAdopt A; and an expired epoch-1 lease on A likewise never
+    /// HotAdopts. Both fall through to the SQL cross-host fresh-job path and
+    /// commit exactly one successor, fencing the current epoch.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_1_ledger_superseded_holder_and_expired_lease_never_hot_adopt() {
+        // Scenario 1: A (ckpt epoch 1) -> B (live lease epoch 2).
+        let ledger = Ledger::new("ra400_r41_ab");
+        let a = ledger.node_agent_cell("cli-r41ab-a", 90, "c0", 8);
+        let b = ledger.node_agent_cell("cli-r41ab-b", 91, "c0", 8);
+        // B advertises generous capacity before any ranking.
+        let b_beat = ledger
+            .store
+            .node_gw_beat(&b, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("B capacity beat");
+        assert!(b_beat.committed, "{}", b_beat.answer);
+
+        let marker_ab = "r41-ab-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r41ab-a".into(),
+                    "--prompt".into(),
+                    marker_ab.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("enqueue A-pinned unattended"),
+            0
+        );
+        let old_ab = ledger.job_id_by_prompt(marker_ab);
+        let grant_a = ledger
+            .store
+            .node_gw_beat(&a, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat A");
+        assert_eq!(r3_grant_pairs(&grant_a.answer), vec![(old_ab.clone(), 1)]);
+        r3_checkpoint(&ledger, &a, &old_ab, 1, 1, "r41ab", None);
+
+        // Supersession: A's epoch-1 checkpoint is the latest, but the job's
+        // projected current lease is held by B at epoch 2 with a live expiry.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'leased', node_id = $1, lease_epoch = 2, \
+                            leased_at_ms = spawn_now_ms(), \
+                            lease_expires_ms = \
+                              (extract(epoch from clock_timestamp()) * 1000 + 120000)::bigint, \
+                            grace_until_ms = null, grant_seq = 1 \
+                      where job_id = $2",
+                    &[&b, &old_ab],
+                )
+                .unwrap(),
+            1
+        );
+
+        let args = super::parse_recover_args(&["--job-id".into(), old_ab.clone(), "--json".into()])
+            .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("R4-1 AB report");
+        match report {
+            super::RecoverReport::Adopted { node_id, .. } => {
+                panic!(
+                    "A must not be HotAdopted while B holds the epoch-2 lease; adopted {node_id}"
+                )
+            }
+            super::RecoverReport::Recovered { plan, outcome, .. } => {
+                assert!(
+                    matches!(plan, RemoteRecoveryPlan::CrossHostCheckpointFailover { .. }),
+                    "superseded predecessor must cross-host fail over: {plan:?}"
+                );
+                assert_eq!(outcome["ok"], true, "{outcome}");
+                assert_eq!(outcome["dedup"], false);
+            }
+            other @ super::RecoverReport::CanonicalDedup { .. } => {
+                panic!("expected Recovered cross-host, got {other:?}")
+            }
+        }
+        assert_eq!(ledger.successor_count(&old_ab), 1);
+        let old_row = ledger.job_row(&old_ab);
+        assert_eq!(old_row["state"], "cancelled");
+        assert_eq!(
+            old_row["lease_epoch"], 3,
+            "the leased epoch-2 row fences to epoch 3"
+        );
+
+        // Scenario 2: A's own epoch-1 lease has already expired.
+        let ledger2 = Ledger::new("ra400_r41_exp");
+        let a2 = ledger2.node_agent_cell("cli-r41e-a", 92, "c0", 8);
+        let marker_exp = "r41-exp-marker-0002";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger2.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r41e-a".into(),
+                    "--prompt".into(),
+                    marker_exp.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("enqueue A-pinned unattended"),
+            0
+        );
+        let old_exp = ledger2.job_id_by_prompt(marker_exp);
+        let grant = ledger2
+            .store
+            .node_gw_beat(&a2, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat A");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_exp.clone(), 1)]);
+        r3_checkpoint(&ledger2, &a2, &old_exp, 1, 1, "r41exp", None);
+        assert_eq!(
+            ledger2
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'leased', node_id = $1, lease_epoch = 1, \
+                            leased_at_ms = spawn_now_ms() - 60000, \
+                            lease_expires_ms = spawn_now_ms() - 5000, \
+                            grace_until_ms = null \
+                      where job_id = $2",
+                    &[&a2, &old_exp],
+                )
+                .unwrap(),
+            1
+        );
+        let args =
+            super::parse_recover_args(&["--job-id".into(), old_exp.clone(), "--json".into()])
+                .expect("args");
+        let report = super::recover_report(&ledger2.store, &args).expect("R4-1 expired report");
+        match report {
+            super::RecoverReport::Adopted { node_id, .. } => {
+                panic!("an expired lease must not be HotAdopted; adopted {node_id}")
+            }
+            super::RecoverReport::Recovered { plan, outcome, .. } => {
+                assert!(
+                    matches!(
+                        plan,
+                        RemoteRecoveryPlan::CrossHostCheckpointFailover { ref target, .. }
+                            if target.node_id == a2
+                    ),
+                    "expired A starts a fresh cross-host/oneshot successor on A: {plan:?}"
+                );
+                assert_eq!(outcome["ok"], true, "{outcome}");
+            }
+            other @ super::RecoverReport::CanonicalDedup { .. } => {
+                panic!("expected Recovered cross-host, got {other:?}")
+            }
+        }
+        assert_eq!(ledger2.successor_count(&old_exp), 1);
+        assert_eq!(ledger2.job_row(&old_exp)["state"], "cancelled");
+        assert_eq!(ledger2.job_row(&old_exp)["lease_epoch"], 2);
+    }
+
+    /// R4-2 CLI ledger half: an UNATTENDED job whose latest checkpoint carries
+    /// a native session id and whose lease is gone (queued) must plan
+    /// `CrossHostCheckpointFailover` and commit a fresh `oneshot` successor
+    /// with NO `resume_native_session_id`; the SQL runtime-2 predicate accepts
+    /// it (no `bad_request`/problem).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_2_cli_unattended_native_checkpoint_uses_oneshot_cross_host() {
+        let ledger = Ledger::new("ra400_r42_unatt");
+        let op = ledger.node_agent_cell("cli-r42-op", 93, "c0", 8);
+
+        let marker = "r42-unatt-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r42-op".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("unattended enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        // The checkpoint remembers an engine-native session (the R3 shape that
+        // used to wrongly drive SameHostNativeResume for unattended jobs).
+        r3_checkpoint(&ledger, &op, &old_id, 1, 1, "r42", Some("nat-r42-unatt-1"));
+        // Lease gone: back in the queue with lease columns released.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'queued', node_id = null, \
+                            lease_expires_ms = null, grace_until_ms = null, \
+                            leased_at_ms = null \
+                      where job_id = $1",
+                    &[&old_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        let args = super::parse_recover_args(&["--job-id".into(), old_id.clone(), "--json".into()])
+            .expect("args");
+        let report = super::recover_report(&ledger.store, &args).expect("R4-2 report");
+        let (plan, outcome) = match report {
+            super::RecoverReport::Recovered { plan, outcome, .. } => (plan, outcome),
+            other => panic!("expected Recovered cross-host, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                plan,
+                RemoteRecoveryPlan::CrossHostCheckpointFailover { ref target, .. }
+                    if target.node_id == op && target.name == "cli-r42-op"
+            ),
+            "unattended native checkpoint must cross-host to the healthy origin as oneshot: {plan:?}"
+        );
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(
+            outcome["recovery_plan"]["kind"],
+            "cross_host_checkpoint_failover"
+        );
+
+        let succ_id = r3_successor_id(&ledger, &old_id);
+        let succ = ledger.job_row(&succ_id);
+        assert_eq!(succ["spec"]["inputs"]["prompt_mode"], "oneshot");
+        assert!(
+            succ["spec"]["inputs"]
+                .get("resume_native_session_id")
+                .is_none(),
+            "cross-host oneshot successor must not carry the origin native session"
+        );
+        assert!(r3_problem(&ledger, &succ_id).is_none());
+        assert_eq!(ledger.successor_count(&old_id), 1);
+    }
+
+    /// R4-4 CLI half: a node flagged `lost_recorded = true` while its row
+    /// still says `active` (and its last beat advertised free slots) is
+    /// rejected by the explicit-target rank gate before any SQL, and is
+    /// filtered out of automatic ranking: with no alternative the seam errors
+    /// `unrecoverable` before SQL; with a healthy peer the automatic failover
+    /// lands on the peer and records the lost node in the exclusion set.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_4_cli_lost_node_rejected_explicit_and_automatic() {
+        // Ledger 1: only the lost node — explicit target refused by the CLI
+        // rank gate; automatic ranking has no eligible node; neither path
+        // touches SQL.
+        let ledger = Ledger::new("ra400_r44_explicit");
+        let lost = ledger.node_agent_cell("cli-r44x-lost", 94, "c0", 8);
+        let marker = "r44-lost-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r44x-lost".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&lost, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(&ledger, &lost, &old_id, 1, 1, "r44x", None);
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_node_state set lost_recorded = true where node_id = $1",
+                    &[&lost],
+                )
+                .unwrap(),
+            1
+        );
+
+        let err = super::run_recover(
+            &ledger.store,
+            &[
+                "--job-id".into(),
+                old_id.clone(),
+                "--target-node".into(),
+                "cli-r44x-lost".into(),
+                "--json".into(),
+            ],
+        )
+        .expect_err("explicit lost target must be refused by the CLI rank gate");
+        assert!(
+            err.contains("not an eligible recovery target"),
+            "expected the rank-gate refusal, got {err}"
+        );
+        assert_eq!(ledger.successor_count(&old_id), 0);
+        assert_eq!(
+            ledger.job_row(&old_id)["state"],
+            "leased",
+            "the refused explicit path performs no SQL mutation"
+        );
+
+        let auto_err = super::recover_report(
+            &ledger.store,
+            &super::parse_recover_args(&["--job-id".into(), old_id.clone()]).unwrap(),
+        )
+        .expect_err("automatic ranking with only a lost node is Unrecoverable");
+        assert!(
+            auto_err.contains("unrecoverable") || auto_err.contains("NoEligibleNode"),
+            "expected unrecoverable/no-eligible-node, got {auto_err}"
+        );
+        assert_eq!(ledger.successor_count(&old_id), 0);
+
+        // Ledger 2: lost origin + healthy peer — automatic ranking chooses the
+        // healthy peer; the lost node is never the destination.
+        let ledger2 = Ledger::new("ra400_r44_auto");
+        let lost2 = ledger2.node_agent_cell("cli-r44a-lost", 95, "c0", 8);
+        let healthy = ledger2.node_agent_cell("cli-r44a-ok", 96, "c0", 8);
+        let healthy_beat = ledger2
+            .store
+            .node_gw_beat(&healthy, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("healthy capacity beat");
+        assert!(healthy_beat.committed, "{}", healthy_beat.answer);
+        let marker2 = "r44-auto-marker-0002";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger2.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r44a-lost".into(),
+                    "--prompt".into(),
+                    marker2.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("enqueue on lost origin"),
+            0
+        );
+        let old2 = ledger2.job_id_by_prompt(marker2);
+        let grant2 = ledger2
+            .store
+            .node_gw_beat(&lost2, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("grant beat on lost");
+        assert_eq!(r3_grant_pairs(&grant2.answer), vec![(old2.clone(), 1)]);
+        r3_checkpoint(&ledger2, &lost2, &old2, 1, 1, "r44a", None);
+        assert_eq!(
+            ledger2
+                .admin()
+                .execute(
+                    "update spawn_node_state set lost_recorded = true where node_id = $1",
+                    &[&lost2],
+                )
+                .unwrap(),
+            1
+        );
+
+        let report = super::recover_report(
+            &ledger2.store,
+            &super::parse_recover_args(&["--job-id".into(), old2.clone(), "--json".into()])
+                .unwrap(),
+        )
+        .expect("automatic recovery onto the healthy peer");
+        let (plan, outcome) = match report {
+            super::RecoverReport::Recovered { plan, outcome, .. } => (plan, outcome),
+            other => panic!("expected Recovered onto healthy peer, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                plan,
+                RemoteRecoveryPlan::CrossHostCheckpointFailover { ref target, .. }
+                    if target.node_id == healthy && target.name == "cli-r44a-ok"
+            ),
+            "ranking must skip the lost node and pick the healthy peer: {plan:?}"
+        );
+        assert_eq!(outcome["target_node_id"], healthy);
+        let succ_id = r3_successor_id(&ledger2, &old2);
+        let succ = ledger2.job_row(&succ_id);
+        assert_eq!(succ["spec"]["target_node_id"], healthy);
+        assert_eq!(succ["excluded_nodes"], json!([lost2]));
+        assert!(r3_problem(&ledger2, &succ_id).is_none());
+    }
+
+    /// R4-5 CLI half: the early `CanonicalDedup` report and a SQL race-dedup
+    /// `Recovered { dedup: true }` report render the SAME unified
+    /// `{ plan, recovery }` envelope for the canonical successor. The
+    /// canonical successor here is created by an UNPINNED attended SQL
+    /// recovery (R4-3), so its `target_node_id` is JSON null; both text
+    /// renderings print `control` and never the losing caller's node id.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_5_dedup_envelopes_unified_and_unpinned_text_control() {
+        let ledger = Ledger::new("ra400_r45_env");
+        let op = ledger.node_agent_cell("cli-r45-op", 97, "c0", 8);
+        let old_id = "agent-r45-env-0001";
+        let mut job = agent_job(old_id, Some("cli-r45-op"));
+        job.spec["inputs"]["prompt_mode"] = json!("interactive");
+        ledger
+            .store
+            .remote_job_enqueue(&job)
+            .expect("enqueue attended predecessor");
+
+        let grant = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.to_string(), 1)]);
+        r3_checkpoint(&ledger, &op, old_id, 1, 1, "r45env", Some("nat-r45-env-1"));
+        // Release the lease columns: the non-leased attended shape.
+        assert_eq!(
+            ledger
+                .admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set state = 'queued', node_id = null, \
+                            lease_expires_ms = null, grace_until_ms = null, \
+                            leased_at_ms = null \
+                      where job_id = $1",
+                    &[&old_id],
+                )
+                .unwrap(),
+            1
+        );
+
+        let canonical_plan = json!({
+            "kind": "same_host_native_resume",
+            "node_id": op,
+            "resume_native_session_id": "nat-r45-env-1",
+            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+            "turn_seq": 1,
+        });
+        let rec_spec = json!({ "recovery_plan": canonical_plan });
+        // First recovery via DIRECT SQL with NULL pin: the R4-3 unpinned
+        // attended path resolves the operator node and commits the canonical
+        // successor with no target_node_id in its spec/answer.
+        let first = ledger
+            .store
+            .remote_job_recover(old_id, "agent-r45-env-succ-1", None, &rec_spec)
+            .expect("unpinned SQL recover");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["dedup"], false);
+        assert!(
+            first["target_node_id"].is_null(),
+            "unpinned answer has null target"
+        );
+        assert_eq!(first["recovery_plan"]["kind"], "same_host_native_resume");
+        let succ_id = "agent-r45-env-succ-1";
+        let succ = ledger.job_row(succ_id);
+        assert!(succ["spec"].get("target_node_id").is_none());
+        assert_eq!(ledger.successor_count(old_id), 1);
+
+        // The CLI seam's early canonical-dedup branch builds the report.
+        let cd_report = super::recover_report(
+            &ledger.store,
+            &super::parse_recover_args(&["--job-id".into(), old_id.into(), "--json".into()])
+                .unwrap(),
+        )
+        .expect("canonical dedup report");
+        let env_cd = super::render_recover_json(&cd_report);
+        let text_cd = super::render_recover_text(&cd_report);
+        assert_eq!(env_cd.as_object().map(serde_json::Map::len), Some(2));
+        assert_eq!(env_cd["plan"], canonical_plan);
+        assert_eq!(env_cd["recovery"]["dedup"], true);
+        assert_eq!(env_cd["recovery"]["new_job_id"], succ_id);
+        assert_eq!(env_cd["recovery"]["old_job_id"], old_id);
+        assert!(env_cd["recovery"]["target_node_id"].is_null());
+        assert!(text_cd.contains("on control"), "{text_cd}");
+        assert!(
+            !text_cd.contains(&op),
+            "canonical text must not name the operator id: {text_cd}"
+        );
+
+        // A racing retry reaches the SQL dedup branch and returns the SAME
+        // canonical successor; wrap it as the Recovered(dedup:true) report
+        // the CLI renderer handles on the race path. The losing caller's
+        // intended pin is the operator id and must never leak into the text.
+        let dedup_out = ledger
+            .store
+            .remote_job_recover(old_id, "agent-r45-env-race-2", None, &rec_spec)
+            .expect("SQL dedup retry");
+        assert_eq!(dedup_out["ok"], true);
+        assert_eq!(dedup_out["dedup"], true);
+        assert_eq!(dedup_out["new_job_id"], succ_id);
+        assert!(dedup_out["target_node_id"].is_null());
+        let plan: RemoteRecoveryPlan = serde_json::from_value(dedup_out["recovery_plan"].clone())
+            .expect("canonical plan decodes");
+        let rec_report = super::RecoverReport::Recovered {
+            plan,
+            outcome: dedup_out,
+            intended_target_id: op.clone(),
+        };
+        let env_rec = super::render_recover_json(&rec_report);
+        let text_rec = super::render_recover_text(&rec_report);
+        assert_eq!(
+            env_rec["plan"], env_cd["plan"],
+            "envelope plan must be identical"
+        );
+        assert_eq!(
+            env_rec["recovery"]["recovery_plan"], env_cd["recovery"]["recovery_plan"],
+            "inner canonical plan must match"
+        );
+        assert_eq!(env_rec["recovery"]["new_job_id"], succ_id);
+        assert_eq!(env_rec["recovery"]["dedup"], true);
+        assert!(env_rec["recovery"]["target_node_id"].is_null());
+        assert!(text_rec.contains("on control"), "{text_rec}");
+        assert!(
+            !text_rec.contains(&op),
+            "dedup text must print control, not the loser's target {op}: {text_rec}"
+        );
+        // The two envelopes carry the same canonical identity core.
+        let cd_core = json!({
+            "plan": env_cd["plan"],
+            "new_job_id": env_cd["recovery"]["new_job_id"],
+            "dedup": env_cd["recovery"]["dedup"],
+        });
+        let rec_core = json!({
+            "plan": env_rec["plan"],
+            "new_job_id": env_rec["recovery"]["new_job_id"],
+            "dedup": env_rec["recovery"]["dedup"],
+        });
+        assert_eq!(cd_core, rec_core);
+    }
+
+    /// R4-6 CLI half: an explicit `--target-node <origin>` on a LIVE
+    /// adoptable HotAdopt lease succeeds with `Adopted` even when the
+    /// origin's latest beat reports `free_engine_slots == 0` (the live lease
+    /// occupies the slot; the explicit-target rank gate for a NEW job would
+    /// otherwise reject it). Both the node-name and node-id spellings take
+    /// the early path; the rendered CLI exits 0 and writes nothing.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r4_6_explicit_origin_zero_free_slots_still_adopts() {
+        let ledger = Ledger::new("ra400_r46_zero");
+        let op = ledger.node_agent_cell("cli-r46-op", 98, "c0", 8);
+
+        let marker = "r46-zero-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r46-op".into(),
+                    "--prompt".into(),
+                    marker.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("attended enqueue"),
+            0
+        );
+        let old_id = ledger.job_id_by_prompt(marker);
+        let grant = ledger
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("grant beat");
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(old_id.clone(), 1)]);
+        r3_checkpoint(&ledger, &op, &old_id, 1, 1, "r46", Some("nat-r46-1"));
+
+        // The live lease occupies the engine slot: the renewal beat echoes the
+        // epoch-1 lease and advertises ZERO free agent_claude slots.
+        let zero = ledger
+            .store
+            .node_gw_beat(
+                &op,
+                BOOT,
+                3,
+                &r3_beat(0, &[(old_id.as_str(), 1)], 16_384),
+                |_| true,
+            )
+            .expect("zero-free renewal beat");
+        assert!(zero.committed, "{}", zero.answer);
+        assert_eq!(zero.answer["fenced"], json!([]));
+
+        // Name spelling of the explicit origin -> immediate Adopted.
+        let args_name = super::parse_recover_args(&[
+            "--job-id".into(),
+            old_id.clone(),
+            "--target-node".into(),
+            "cli-r46-op".into(),
+            "--json".into(),
+        ])
+        .expect("args name");
+        let report = super::recover_report(&ledger.store, &args_name).expect("R4-6 name adopt");
+        match report {
+            super::RecoverReport::Adopted {
+                plan,
+                old_job_id,
+                node_id,
+                lease_epoch,
+                turn_seq,
+            } => {
+                assert_eq!(old_job_id, old_id);
+                assert_eq!(node_id, op);
+                assert_eq!(lease_epoch, 1);
+                assert_eq!(turn_seq, 1);
+                assert!(
+                    matches!(plan, RemoteRecoveryPlan::SameHostHotAdopt { .. }),
+                    "{plan:?}"
+                );
+            }
+            other => panic!("expected Adopted on zero-slot origin, got {other:?}"),
+        }
+
+        // Node-id spelling takes the same early path.
+        let args_id = super::parse_recover_args(&[
+            "--job-id".into(),
+            old_id.clone(),
+            "--target-node".into(),
+            op.clone(),
+            "--json".into(),
+        ])
+        .expect("args id");
+        let report_id = super::recover_report(&ledger.store, &args_id).expect("R4-6 id adopt");
+        assert!(
+            matches!(report_id, super::RecoverReport::Adopted { .. }),
+            "node-id spelling must also adopt: {report_id:?}"
+        );
+
+        // The rendered CLI path is Ok(0) and writes nothing.
+        assert_eq!(
+            super::run_recover(
+                &ledger.store,
+                &[
+                    "--job-id".into(),
+                    old_id.clone(),
+                    "--target-node".into(),
+                    "cli-r46-op".into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("r46 cli"),
+            0
+        );
+        assert_eq!(ledger.successor_count(&old_id), 0);
+        let total_agent: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_remote_jobs where kind = 'agent'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(total_agent, 1, "the adopted job is the only agent row");
+        let row = ledger.job_row(&old_id);
+        assert_eq!(row["state"], "leased");
+        assert_eq!(row["lease_epoch"], 1);
+        assert_eq!(row["node_id"], op);
+        let recovery_events: i64 = ledger
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(recovery_events, 0, "Adopted emits no recovery event");
     }
 }
