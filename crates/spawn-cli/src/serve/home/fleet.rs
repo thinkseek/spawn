@@ -63,7 +63,46 @@ pub(in crate::serve) struct Context {
     open: Option<usize>,
 }
 
+/// What the store says of the **whole** mission board, beyond the page the
+/// board read answers (`/api/missions?summary=1` answers its newest
+/// missions only, so a long board hides older ones):
+/// `PostgresStore::home_mission_facts`.
+pub(in crate::serve) enum Facts<'a> {
+    /// Not read: the page of the board is all that is known.
+    Unread,
+    /// Read: `{open_tasks, remote_residents}`.
+    Known(&'a Value),
+    /// The read failed: nothing of the whole board is known, so the fleet
+    /// is never taken for idle.
+    Failed,
+}
+
 impl Context {
+    /// From `/api/missions?summary=1` and the whole board's `facts`: the
+    /// facts outrank the page, which holds the newest missions only. A
+    /// task open on a mission the page does not hold keeps the fleet off
+    /// idle, and a resident an open mission off the page runs remotely is
+    /// still remote (no terminal here is expected of it).
+    pub(in crate::serve) fn new_with_facts(board: Option<&Value>, facts: Facts<'_>) -> Self {
+        let mut context = Self::new(board);
+        match facts {
+            Facts::Unread => {}
+            Facts::Failed => context.open = None,
+            Facts::Known(facts) => {
+                context.open = facts["open_tasks"]
+                    .as_i64()
+                    .and_then(|open| usize::try_from(open).ok());
+                let remote: BTreeSet<&str> = items(facts, "remote_residents")
+                    .filter_map(Value::as_str)
+                    .collect();
+                for resident in &mut context.residents {
+                    resident.remote = resident.remote || remote.contains(resident.name.as_str());
+                }
+            }
+        }
+        context
+    }
+
     /// From `/api/missions?summary=1`, or nothing known without it.
     pub(in crate::serve) fn new(board: Option<&Value>) -> Self {
         let mut residents = Vec::new();
@@ -427,9 +466,26 @@ pub(in crate::serve) struct ClusterNodesSummary {
     pub(in crate::serve) nodes: Vec<HomeNodeSummary>,
 }
 
+/// Whether a v1 node of `/api/nodes` takes grants: the rule the
+/// supervisor's capacity section reads it by (`crate::supervise`'s
+/// `NodeHealth::Active`), so Home's `live` and the supervisor's `active`
+/// are one count. Beating is not enough: a node drained (by its owner or
+/// by its low battery), degraded, whose own beat says `draining`, that
+/// gives an unready reason, or that owes a new spec, is granted nothing.
+fn v1_takes_grants(node: &Value, soft_drained: bool) -> bool {
+    node["drained"] != true
+        && node["degraded"] != true
+        && !soft_drained
+        && text(node, "beat_state").is_some_and(|state| state != "draining")
+        && items(node, "unready_reasons").next().is_none()
+        && node["spec_matched"] == true
+}
+
 /// One enrolled node of `/api/nodes`, or none for a revoked one. A node
 /// that beats but takes no work (drained by its owner or by its low
-/// battery, degraded, or a v1 node not keyed yet) is degraded.
+/// battery, degraded, draining, unready, or owing a new spec) is degraded,
+/// never live: live is the capacity the cluster has
+/// ([`v1_takes_grants`]).
 fn worker(node: &Value) -> Option<HomeNodeSummary> {
     let name = text(node, "name").unwrap_or_default().to_string();
     let soft_drained = node["effective_drained"] == true;
@@ -437,11 +493,7 @@ fn worker(node: &Value) -> Option<HomeNodeSummary> {
         let state = match text(node, "status") {
             Some("revoked") => return None,
             _ if node["lost"] == true => NodeState::Lost,
-            Some("active")
-                if node["drained"] != true && node["degraded"] != true && !soft_drained =>
-            {
-                NodeState::Live
-            }
+            Some("active") if v1_takes_grants(node, soft_drained) => NodeState::Live,
             _ => NodeState::Degraded,
         };
         (state, int(node, "last_beat_ms"))

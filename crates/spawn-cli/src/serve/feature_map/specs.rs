@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::ControlPlaneFallback;
-use super::mapping::parse_mapping;
+use super::mapping::parse_mapping_declared;
 use super::model::{Native, Source, Spec};
+use super::provenance::Declared;
 use super::spawn_repo::is_spawn_repo_mission_with;
 use crate::feature_inventory::DEFAULT_REGISTRY_REL;
 
@@ -32,10 +33,11 @@ fn try_spawn_registry_fallback(
     original_error: &str,
 ) -> (Vec<Spec>, Value) {
     let mission_id = mission["id"].as_i64().unwrap_or_default();
+    let declared = Declared::of(&mission["objectives"]);
     if let Some(cp) = cp
         && is_spawn_repo_mission_with(mission, cp.canonical_spawn_repo)
     {
-        return match read_mapping(cp.registry, mission_id) {
+        return match read_mapping_declared(cp.registry, mission_id, &declared) {
             Ok(specs) => (
                 specs,
                 json!({
@@ -124,7 +126,8 @@ pub(super) fn specs_for_with_fallback(
         }
     };
     let mission_id = mission["id"].as_i64().unwrap_or_default();
-    match read_mapping_classified(&path, mission_id) {
+    let declared = Declared::of(&mission["objectives"]);
+    match read_mapping_classified(&path, mission_id, &declared) {
         MappingRead::Loaded(specs) => (
             specs,
             json!({"kind": "file", "path": path.display().to_string(), "error": null}),
@@ -191,7 +194,12 @@ fn mirror_specs(
             json!({"kind": "objectives", "path": shown, "error": error}),
         );
     }
-    match parse_mapping_text(&text, &shown, mission_id) {
+    match parse_mapping_text(
+        &text,
+        &shown,
+        mission_id,
+        &Declared::of(&mission["objectives"]),
+    ) {
         Ok(specs) => (
             specs,
             json!({"kind": "file", "path": shown, "error": null, "mirror": true}),
@@ -203,11 +211,17 @@ fn mirror_specs(
     }
 }
 
-/// A mapping's text, `at` naming where it was read: parsed and checked.
-fn parse_mapping_text(text: &str, at: &str, mission_id: i64) -> Result<Vec<Spec>, String> {
+/// A mapping's text, `at` naming where it was read: parsed and checked,
+/// with what the mission's own objectives declare of it ([`Declared`]).
+fn parse_mapping_text(
+    text: &str,
+    at: &str,
+    mission_id: i64,
+    declared: &Declared,
+) -> Result<Vec<Spec>, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|error| format!("parse {at}: {error}"))?;
-    parse_mapping(&value, mission_id)
+    parse_mapping_declared(&value, mission_id, declared)
 }
 
 /// `given` against the mission's backlog: an absolute path as it is, a
@@ -231,17 +245,28 @@ pub(crate) fn validate_file(path: &Path, mission_id: i64) -> Result<(), String> 
     read_mapping(path, mission_id).map(|_| ())
 }
 
-/// The mapping at `path`, checked. `mission_id` is the mission the file
-/// belongs to: an objective source may leave its mission out, and may not
-/// name another.
+/// The mapping at `path`, checked, with nothing declared of it: the file
+/// alone decides which objectives a capability names. `mission_id` is the
+/// mission the file belongs to: an objective source may leave its mission
+/// out, and may not name another.
 pub(super) fn read_mapping(path: &Path, mission_id: i64) -> Result<Vec<Spec>, String> {
-    match read_mapping_classified(path, mission_id) {
+    read_mapping_declared(path, mission_id, &Declared::none())
+}
+
+/// As [`read_mapping`], with what the mission's objectives declare of the
+/// mapping ([`Declared`]).
+fn read_mapping_declared(
+    path: &Path,
+    mission_id: i64,
+    declared: &Declared,
+) -> Result<Vec<Spec>, String> {
+    match read_mapping_classified(path, mission_id, declared) {
         MappingRead::Loaded(specs) => Ok(specs),
         MappingRead::NotFound(err) | MappingRead::Invalid(err) => Err(err),
     }
 }
 
-fn read_mapping_classified(path: &Path, mission_id: i64) -> MappingRead {
+fn read_mapping_classified(path: &Path, mission_id: i64, declared: &Declared) -> MappingRead {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -267,7 +292,7 @@ fn read_mapping_classified(path: &Path, mission_id: i64) -> MappingRead {
             return MappingRead::Invalid(format!("read {}: {error}", path.display()));
         }
     };
-    match parse_mapping_text(&text, &path.display().to_string(), mission_id) {
+    match parse_mapping_text(&text, &path.display().to_string(), mission_id, declared) {
         Ok(specs) => MappingRead::Loaded(specs),
         Err(error) => MappingRead::Invalid(error),
     }

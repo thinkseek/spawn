@@ -53,6 +53,7 @@ fn inputs(agents: Value) -> Inputs {
         missions: Ok(json!({"missions": [], "residents": [], "holds": []})),
         alerts: Ok(json!([])),
         approvals: Ok(json!([])),
+        home_facts: None,
     }
 }
 
@@ -1247,6 +1248,181 @@ fn a_remote_resident_is_never_missing_for_want_of_a_terminal() {
         home.system_status.reasons
     );
     assert_eq!(home.always_on.missing, Vec::new());
+}
+
+/// The board read answers its newest missions only, so the store's facts
+/// of the whole board outrank it: a task open on a mission off the page
+/// keeps the fleet off idle (a lost worker is an outage again), a resident
+/// an open mission off the page runs remotely is still remote (no terminal
+/// here is expected of it), and facts that could not be read leave the
+/// fleet never idle.
+#[test]
+fn the_whole_boards_facts_outrank_the_page_the_board_read_answers() {
+    use super::fleet::{Facts, ResidentState};
+    // A page that holds the residents but none of their open tasks: by
+    // itself it reads as an idle fleet of local residents.
+    let mut page = remote_board();
+    page["missions"] = json!([]);
+    let page_only = Context::new_with_facts(Some(&page), Facts::Unread);
+    assert!(page_only.idle(), "the page holds no open task");
+    let facts = json!({"open_tasks": 2, "remote_residents": ["acme_core", "acme_web"]});
+    let known = Context::new_with_facts(Some(&page), Facts::Known(&facts));
+    assert!(!known.idle(), "two tasks are open off the page");
+    let supervisor = healthy_supervisor();
+    let rows = supervisor.as_array().expect("the supervisor's row");
+    let summary = super::fleet::always_on(rows, &known, true, 0);
+    let states: Vec<(&str, bool, ResidentState)> = summary
+        .residents
+        .iter()
+        .map(|resident| {
+            (
+                resident.name.as_str(),
+                resident.remote,
+                resident.state.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("acme_core", true, ResidentState::Idle),
+            (
+                "acme_docs",
+                false,
+                ResidentState::Down {
+                    reason: MissingReason::NoSession
+                }
+            ),
+            (
+                "acme_local",
+                false,
+                ResidentState::Down {
+                    reason: MissingReason::NoSession
+                }
+            ),
+            ("acme_web", true, ResidentState::Idle),
+        ],
+        "only the residents the facts name are remote"
+    );
+    // A lost worker is an outage while those tasks are open.
+    let nodes = json!([
+        {"name": "n-live", "state": "live", "heartbeat": {"at_ms": NOW - 1_000}},
+        {"name": "n-old", "state": "lost", "heartbeat": null},
+    ]);
+    let cluster = super::fleet::cluster(Some(&nodes), NOW);
+    assert!(!super::fleet::node_reasons(&cluster, known.idle()).is_empty());
+    // Facts that could not be read: the fleet is never taken for idle.
+    let failed = Context::new_with_facts(Some(&page), Facts::Failed);
+    assert!(!failed.idle(), "the whole board is unknown");
+    let mut unread = inputs(healthy_supervisor());
+    unread.nodes = Ok(nodes);
+    unread.home_facts = Some(Err("the facts did not answer".to_string()));
+    let home = build(&unread);
+    assert!(
+        home.freshness
+            .incomplete
+            .iter()
+            .any(|failed| failed.source == HomeSource::Missions),
+        "{:?}",
+        home.freshness.incomplete
+    );
+    assert_eq!(
+        home.freshness
+            .incomplete
+            .iter()
+            .filter(|failed| failed.source == HomeSource::Missions)
+            .count(),
+        1,
+        "the board is one source, named once"
+    );
+    assert!(
+        home.system_status
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, HealthReason::NodeOffline { .. })),
+        "{:?}",
+        home.system_status.reasons
+    );
+}
+
+/// A v1 worker that beats but takes no grant (its own beat draining, an
+/// unready reason, or a spec it owes) is degraded, never live: Home's live
+/// count is the capacity the supervisor grants on, so a degraded worker
+/// suppresses no lost one and nothing is scheduled on it.
+#[test]
+fn a_v1_worker_that_takes_no_grant_is_degraded() {
+    let lost = json!([{"name": "n-old", "state": "lost", "heartbeat": null}]);
+    for (what, change) in [
+        (
+            "draining",
+            Box::new(|node: &mut spawn_postgres::NodeV1| {
+                node.beat_state = Some("draining".to_string());
+            }) as Box<dyn Fn(&mut spawn_postgres::NodeV1)>,
+        ),
+        (
+            "unready",
+            Box::new(|node: &mut spawn_postgres::NodeV1| {
+                node.unready_reasons = vec!["disk_low_root".to_string()];
+            }),
+        ),
+        (
+            "owing a spec",
+            Box::new(|node: &mut spawn_postgres::NodeV1| node.spec_matched = false),
+        ),
+        (
+            "not beating at all",
+            Box::new(|node: &mut spawn_postgres::NodeV1| node.beat_state = None),
+        ),
+    ] {
+        let mut node = v1_node("n252");
+        change(&mut node);
+        let merged = super::super::merge_nodes_with_v1(
+            lost.clone(),
+            std::slice::from_ref(&node),
+            1_000_000,
+            0,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+            None,
+        );
+        let worker = merged
+            .as_array()
+            .and_then(|nodes| nodes.iter().find(|entry| entry["name"] == "n252"))
+            .expect("the v1 worker");
+        assert_eq!(worker["schedulable"], false, "{what}: {worker:#}");
+        let cluster = super::fleet::cluster(Some(&merged), NOW);
+        let state = |name: &str| {
+            cluster
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .map(|node| node.state)
+        };
+        assert_eq!(state("n252"), Some(NodeState::Degraded), "{what}");
+        // No live worker: an idle fleet's lost worker is still an outage.
+        assert_eq!(
+            super::fleet::node_reasons(&cluster, true),
+            [
+                HealthReason::NodeOffline {
+                    nodes: vec!["n-old".to_string()]
+                },
+                HealthReason::NodeDegraded {
+                    nodes: vec!["n252".to_string()]
+                },
+            ],
+            "{what}"
+        );
+    }
+    // Ready, and it is the cluster's live capacity again.
+    let merged = super::super::merge_nodes_with_v1(
+        lost,
+        &[v1_node("n252")],
+        1_000_000,
+        0,
+        spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
+    );
+    let cluster = super::fleet::cluster(Some(&merged), NOW);
+    assert!(super::fleet::node_reasons(&cluster, true).is_empty());
 }
 
 /// Healthy idle (owner acceptance standard #1): a lost worker leaves an

@@ -228,6 +228,7 @@ mod tests {
             contract: None,
             remote_job: None,
             reassign_from_job: None,
+            remote_placement: false,
         }
     }
 

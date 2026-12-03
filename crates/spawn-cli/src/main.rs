@@ -170,7 +170,7 @@ const MORE_USAGE: &str = concat!(
      spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]\n       \
      spawn context show <digest> [--cas-dir <dir>]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
-     spawn project up --source <path|url> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
+     spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
      spawn scratch renew <dir> [--lease-hours <h>]\n       \
      spawn scratch release <dir>\n       \

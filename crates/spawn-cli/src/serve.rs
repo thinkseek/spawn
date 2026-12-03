@@ -6318,6 +6318,13 @@ fn v1_node_json(
         "lost": v1_node_is_lost(node, now, lost_after_ms),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
+        // Why a beating node still takes no grant: its own beat's state,
+        // its readiness, and whether it holds the spec it was given. A
+        // reader of the list counts live capacity by these, as the
+        // supervisor's capacity section does ([`v1_takes_grants`]).
+        "beat_state": node.beat_state,
+        "unready_reasons": node.unready_reasons,
+        "spec_matched": node.spec_matched,
         "spec_sha256": node.spec_sha256,
         "warm_bases": node.warm_bases,
         "power": node.power,
@@ -6339,6 +6346,25 @@ fn v1_node_json(
         "mem_used_bytes": hw.mem_used_bytes,
         "mem_used_pct": hw.mem_used_pct,
     })
+}
+
+/// Whether an enrolled v1 node takes grants now: the rule the
+/// supervisor's capacity section reads a node by (`crate::supervise`'s
+/// `NodeHealth::Active`). Beating is not enough: a node drained, degraded,
+/// whose own beat says `draining`, that gives an unready reason, or that
+/// owes a new spec, is granted nothing, so the merged list never calls it
+/// `live` and nothing is scheduled on it (`nodes::power::schedulable`).
+fn v1_takes_grants(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> bool {
+    node.status == spawn_postgres::NodeStatus::Active
+        && !v1_node_is_lost(node, now, lost_after_ms)
+        && !node.drained
+        && !node.degraded
+        && node
+            .beat_state
+            .as_deref()
+            .is_some_and(|state| state != "draining")
+        && node.unready_reasons.is_empty()
+        && node.spec_matched
 }
 
 fn merge_nodes_with_v1(
@@ -6367,10 +6393,7 @@ fn merge_nodes_with_v1(
                     let mut obj = v1_node_json(node, now, lost_after_ms, release);
                     let mapped = if node.drained {
                         "drained"
-                    } else if node.status == spawn_postgres::NodeStatus::Active
-                        && !v1_node_is_lost(node, now, lost_after_ms)
-                        && !node.degraded
-                    {
+                    } else if v1_takes_grants(node, now, lost_after_ms) {
                         "live"
                     } else {
                         original_state.as_str()
@@ -6417,7 +6440,12 @@ fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, S
 /// `power` (null without a battery or AC sensor) and the low-battery soft drain
 /// at `SPAWN_NODE_LOW_BATTERY_PCT` (issue #91, crate nodes/power.rs):
 /// `low_battery_drain`, `effective_drained` and `schedulable`, which leave
-/// its `state` and the owner's drain as they are.
+/// its `state` and the owner's drain as they are. An enrolled v1 node also
+/// carries why a beating node still takes no grant: its last beat's
+/// `beat_state` and `unready_reasons`, and `spec_matched` (false while it
+/// owes a new spec). `schedulable` is false for every one of them
+/// ([`v1_takes_grants`]), and Home counts such a node degraded, never
+/// live.
 fn nodes() -> Result<Value, String> {
     let store = open_store()?;
     Ok(json!({ "nodes": merged_nodes(&store)? }))

@@ -130,6 +130,12 @@ pub(crate) struct TaskRow {
     /// replacement waits for none ([`reassign_held`](super::orders::reassign_held)).
     #[serde(default)]
     pub(crate) reassign_from_job: Option<String>,
+    /// Its mission places its work on a node (`objectives.placement`
+    /// `remote`, Phase 3): its **first** delivery is a node's, so nothing
+    /// here delivers it, unlike [`Self::remote_job`], which says a
+    /// delivery already went to one ([`Self::is_a_nodes_work`]).
+    #[serde(default)]
+    pub(crate) remote_placement: bool,
 }
 
 /// A resident of the roster (objective 239): its state and pool.
@@ -236,16 +242,27 @@ impl TaskRow {
             || (self.state == TaskState::Accepted && !self.gated)
     }
 
+    /// A node does this task's work, not a session here: its mission
+    /// places it on one ([`Self::remote_placement`], Phase 3), or a
+    /// delivery of it already went to one ([`Self::remote_job`], AR-5C).
+    /// Nothing here delivers it, restarts it, resumes it, collects its
+    /// report or retires a worker for it.
+    pub(crate) fn is_a_nodes_work(&self) -> bool {
+        self.remote_placement || self.remote_job.is_some()
+    }
+
     /// A finished ephemeral task whose worker here is retired (stopped):
-    /// one delivered to a node (AR-5C) had none here doing it.
+    /// one a node worked had none here doing it.
     pub(super) fn retires_its_worker_here(&self) -> bool {
-        self.is_finished() && self.kind == "ephemeral" && self.remote_job.is_none()
+        self.is_finished() && self.kind == "ephemeral" && !self.is_a_nodes_work()
     }
 
     /// A spent delivery of this task is re-issued, not escalated: its first
     /// delivery (assigned, never sent back), and it is no re-issue itself.
+    /// A task placed on a node has no delivery here to spend.
     pub(super) fn reissuable(&self) -> bool {
         self.state == TaskState::Assigned
+            && !self.remote_placement
             && self.revisions == 0
             && matches!(
                 self.predecessor(),
