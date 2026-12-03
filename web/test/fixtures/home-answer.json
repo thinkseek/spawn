@@ -257,6 +257,31 @@
         "role": "resident"
       }
     ],
+    "residents": [
+      {
+        "name": "Supply PA",
+        "remote": false,
+        "state": {
+          "kind": "idle"
+        }
+      },
+      {
+        "name": "Docs",
+        "remote": false,
+        "state": {
+          "kind": "down",
+          "reason": "unreachable"
+        }
+      },
+      {
+        "name": "Ghost",
+        "remote": false,
+        "state": {
+          "kind": "down",
+          "reason": "no_session"
+        }
+      }
+    ],
     "restarts_24h": 0,
     "running": 2
   },

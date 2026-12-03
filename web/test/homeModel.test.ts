@@ -74,6 +74,7 @@ function answer(): Record<string, unknown> {
       expected: 2,
       restarts_24h: 0,
       missing: [{ id: "session_res_pa", role: "resident", name: "Supply PA", reason: "unreachable" }],
+      residents: [{ name: "Supply PA", remote: false, state: { kind: "down", reason: "unreachable" } }],
     },
     agents: {
       running: 1,
@@ -183,6 +184,39 @@ test("a tag outside its closed set, or a field of the wrong type, is refused at 
   item.capability = { kind: "teleport" };
   assert.throws(() => normalizeHome(badCapability), /capability\.kind/);
   assert.throws(() => normalizeHome(null), /home is not an object/);
+});
+
+test("each resident's state is read by its kind, and an unknown kind or field is refused", () => {
+  const residents = [
+    { name: "acme_core", remote: true, state: { kind: "working", task: 31 } },
+    { name: "acme_docs", remote: true, state: { kind: "idle" } },
+    { name: "acme_local", remote: false, state: { kind: "down", reason: "no_session" } },
+    { name: "acme_web", remote: true, state: { kind: "waiting", children: [32, 33] } },
+  ];
+  const raw = answer();
+  (raw.always_on as { residents: unknown[] }).residents = residents;
+  const home = normalizeHome(raw);
+  assert.deepEqual(home.always_on.residents, residents);
+  assert.deepEqual(
+    home.always_on.residents.map((resident) => resident.state.kind),
+    ["working", "idle", "down", "waiting"],
+  );
+  const refuse = (state: unknown, message: RegExp) => {
+    const bad = answer();
+    (bad.always_on as { residents: unknown[] }).residents = [{ name: "acme_core", remote: true, state }];
+    assert.throws(() => normalizeHome(bad), HomeSchemaError);
+    assert.throws(() => normalizeHome(bad), message);
+  };
+  refuse({ kind: "napping" }, /always_on\.residents\[0\]\.state\.kind/);
+  refuse({ kind: "working" }, /always_on\.residents\[0\]\.state\.task is not a number/);
+  refuse({ kind: "waiting", children: ["32"] }, /state\.children\[0\] is not a number/);
+  refuse({ kind: "down", reason: "asleep" }, /always_on\.residents\[0\]\.state\.reason/);
+  const noResidents = answer();
+  delete (noResidents.always_on as { residents?: unknown }).residents;
+  assert.throws(() => normalizeHome(noResidents), /always_on\.residents is not an array/);
+  const badRemote = answer();
+  (badRemote.always_on as { residents: unknown[] }).residents = [{ name: "x", remote: "yes", state: { kind: "idle" } }];
+  assert.throws(() => normalizeHome(badRemote), /always_on\.residents\[0\]\.remote is not a boolean/);
 });
 
 test("the Nodes tile says the server's topology: single host only when it says so", () => {
