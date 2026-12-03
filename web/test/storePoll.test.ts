@@ -17,12 +17,18 @@
 //      resume() re-read.
 //
 // The storePoll -> appStore -> api graph uses explicit `.ts` specifiers
-// (homeApi.ts pins "./api.ts"), so this file needs no registerHooks
-// resolve/load prelude. Production React is selected by setting
-// NODE_ENV before the dynamic react/storePoll imports below.
+// (homeApi.ts pins "./api.ts"), so the hook-layer tests need no
+// registerHooks prelude. The R3 R2-5 regression additionally mounts the
+// REAL TSX ScorecardView (and its .tsx dependency graph), so a
+// registerHooks resolve/load prelude (same proven shape as
+// agentsConsoleRendered.test.ts) is installed below before that import.
+// Production React is selected by setting NODE_ENV before the dynamic
+// react/storePoll imports below.
 
+import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import type { PollResult, StorePollOptions } from "../src/storePoll.ts";
@@ -199,10 +205,16 @@ class MiniElement extends MiniNode {
     super(1, namespaceURI === MINI_HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
     this.tagName = this.nodeName;
     this.namespaceURI = namespaceURI;
+    if (tag === "OPTION" || tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA") {
+      this.value = "";
+    }
   }
 
   setAttribute(name: string, value: unknown): void {
     this.#attributes.set(name, String(value));
+    // An <option>'s value is its attribute; react-dom's select updateOptions
+    // reads the `value` property of each option.
+    if (name === "value" && this.nodeName === "OPTION") this.value = String(value);
   }
 
   setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
@@ -259,6 +271,12 @@ class MiniElement extends MiniNode {
     };
     walk(this);
     return found;
+  }
+
+  /** What a <select> offers react-dom's updateOptions: its <option>
+   *  descendants in document order. */
+  get options(): MiniElement[] {
+    return this.findAll((element) => element.nodeName === "OPTION");
   }
 }
 
@@ -413,6 +431,44 @@ const {
   LIVE_MIN_GAP_MS,
   CHECKED_AT_INTERVAL_MS,
 } = storePoll;
+
+// ---------------------------------------------------------------------------
+// TSX loading prelude for the real ScorecardView mount (R3 R2-5). Node strips
+// types from `.ts` itself but knows no JSX; extensionless relative specifiers
+// resolve the way the bundler does (`.ts` then `.tsx`). The transpile emits
+// the automatic jsx-runtime, so no global React is required by TSX modules.
+// ---------------------------------------------------------------------------
+
+const tsModule = (await import("typescript")).default;
+const SRC_URL = new URL("../src/", import.meta.url).href;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.startsWith(".") &&
+      context.parentURL?.startsWith(SRC_URL) &&
+      !/\.[cm]?[jt]sx?$/.test(specifier)
+    ) {
+      for (const suffix of [".ts", ".tsx"]) {
+        const url = new URL(specifier + suffix, context.parentURL);
+        if (existsSync(url)) return { url: url.href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (!url.startsWith(SRC_URL) || !url.endsWith(".tsx")) return nextLoad(url, context);
+    const { outputText } = tsModule.transpileModule(readFileSync(new URL(url), "utf8"), {
+      fileName: fileURLToPath(url),
+      compilerOptions: {
+        jsx: tsModule.JsxEmit.ReactJSX,
+        module: tsModule.ModuleKind.ESNext,
+        target: tsModule.ScriptTarget.ES2022,
+      },
+    });
+    return { format: "module", source: outputText, shortCircuit: true };
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -1240,7 +1296,7 @@ test("R2 P1-6: ScorecardView has no module-level LAST_LOADED cache; resetData wi
   assert.equal(/const\s+LAST_LOADED\b/.test(source), false, "the module-level LAST_LOADED Map declaration is deleted");
   assert.equal(/LAST_LOADED\.(get|set|has|delete|clear)/.test(source), false, "no LAST_LOADED Map access remains");
   assert.ok(
-    source.includes('useStorePoll<Loaded>('),
+    source.includes("useStorePoll<Loaded>("),
     "the scorecard polls through the unified useStorePoll hook",
   );
   assert.ok(
@@ -1249,9 +1305,43 @@ test("R2 P1-6: ScorecardView has no module-level LAST_LOADED cache; resetData wi
     ),
     "the scorecard loader returns { card, at_ms } directly (no module cache write)",
   );
+  // PR #506 R3 R2-5: the render-phase `lastLoaded` ref write was replaced by
+  // an epoch-tagged state captured in a commit effect and gated on
+  // useStoreResetCount, so a resetData epoch drops the prior card/seen/mission
+  // immediately instead of repainting the previous user's data.
   assert.ok(
-    source.includes("const lastLoaded = useRef<Loaded | null>(null)"),
-    "the component-local lastLoaded ref keeps the keptAnswer behavior",
+    source.includes("useStoreResetCount"),
+    "ScorecardView subscribes to the store reset epoch",
+  );
+  assert.ok(
+    source.includes("const resetCount = useStoreResetCount();"),
+    "the reset epoch is read as resetCount",
+  );
+  assert.ok(
+    source.includes("lastLoadedState"),
+    "the kept card lives in epoch-tagged lastLoadedState",
+  );
+  assert.ok(
+    source.includes("lastLoadedState.epoch === resetCount"),
+    "the kept card is epoch-gated before reaching keptAnswer",
+  );
+  assert.equal(
+    /const\s+lastLoaded\s*=\s*useRef/.test(source),
+    false,
+    "the component-local lastLoaded useRef is deleted (no render-phase ref cache)",
+  );
+  assert.equal(
+    /if\s*\(scorecard\.data\)\s*lastLoaded\.current\s*=/.test(source),
+    false,
+    "no render-phase ref write of the newest card remains",
+  );
+  assert.ok(
+    source.includes("seenState") && source.includes("seenState.epoch === resetCount"),
+    "seen mission ids are epoch-tagged and gated to the current reset epoch",
+  );
+  assert.ok(
+    source.includes("setMission(null)") && source.includes("[resetCount]"),
+    "a reset epoch clears the picked mission in an effect",
   );
 
   // Behavioral tooth: a scorecard-shaped poll entry on the singleton is wiped
@@ -1325,5 +1415,423 @@ test("R2 P1-2 capacity: two new useStorePoll mounts in one commit both register+
     }
   } finally {
     for (const release of fillerReleases) release();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #506 Round 3 surgical-fix regressions (Codex Mac24 R2 P1 edge cases).
+// ---------------------------------------------------------------------------
+
+/** Read every <option> value in a MiniDom tree (React may set the property
+ *  or the attribute depending on the element). */
+function optionValues(container: MiniElement): string[] {
+  return container
+    .findAll((element) => element.nodeName === "OPTION")
+    .map((element) => {
+      const propertyValue = (element as unknown as { value?: unknown }).value;
+      return typeof propertyValue === "string" ? propertyValue : (element.getAttribute("value") ?? "");
+    });
+}
+
+/** Minimal Response-like surface the `Validated` read path consumes. */
+interface R3FakeResponse {
+  status: number;
+  ok: boolean;
+  headers: { get(name: string): string | null };
+  json(): Promise<unknown>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  body: { cancel(): Promise<void> } | null;
+}
+
+function r3JsonResponse(payload: unknown, status = 200): R3FakeResponse {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: () => null },
+    json: async () => payload,
+    arrayBuffer: async () => new ArrayBuffer(0),
+    body: null,
+  };
+}
+
+/** A fetch router for the real ScorecardView mount: every `/api/scorecard`
+ *  read is parked on a controllable gate (in call order); fleet reads stay
+ *  pending (the decisions section renders its loading placeholder); any other
+ *  URL gets an empty JSON answer. Returns a restore handle. */
+function installScorecardFetchRouter(): {
+  calls: string[];
+  scorecardGates: Array<{ resolve: (response: R3FakeResponse) => void }>;
+  resolveScorecard: (index: number, payload: unknown) => void;
+  restore: () => void;
+} {
+  const calls: string[] = [];
+  const scorecardGates: Array<{ resolve: (response: R3FakeResponse) => void }> = [];
+  const originalFetch = globalThis.fetch;
+  const fetchStub = (async (input: unknown): Promise<R3FakeResponse> => {
+    const url = String(typeof input === "string" ? input : (input as { url?: string }).url ?? input);
+    calls.push(url);
+    if (url === "/api/scorecard" || url.startsWith("/api/scorecard?")) {
+      let resolve!: (response: R3FakeResponse) => void;
+      const promise = new Promise<R3FakeResponse>((res) => {
+        resolve = res;
+      });
+      scorecardGates.push({ resolve });
+      return promise;
+    }
+    if (url.includes("/api/scorecard/fleet")) {
+      // Parked for the whole test: FleetDecisions stays on its null placeholder.
+      return new Promise<R3FakeResponse>(() => undefined);
+    }
+    return r3JsonResponse({});
+  }) as unknown as typeof fetch;
+  globalThis.fetch = fetchStub;
+  return {
+    calls,
+    scorecardGates,
+    resolveScorecard(index: number, payload: unknown): void {
+      const gate = scorecardGates[index];
+      if (!gate) throw new Error(`scorecard gate ${index} does not exist (have ${scorecardGates.length})`);
+      gate.resolve(r3JsonResponse(payload));
+    },
+    restore(): void {
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+/** A minimal but normalization-valid Scorecard raw payload carrying one
+ *  mission scope (rich enough to render a ScopeCard when `rich`). */
+function r3ScorecardFixture(missionId: number, rich: boolean): unknown {
+  const t0 = 1_700_000_000_000;
+  const missionDimensions = rich
+    ? {
+        throughput: { value: 12, n: 20, enough: true, landed: 12, open_hours: 3 },
+        lead_time: { value: 4.5, n: 20, enough: true, p90: 9 },
+        report_to_live: { value: 0.8, n: 20, enough: true, p90: 2, not_live: 2 },
+        first_pass: { value: 0.9, n: 20, enough: true, first_pass: 18 },
+        rework: { value: 1, n: 20, enough: true, send_backs: 1, by_verdict: {} },
+        autonomy: { value: 2, n: 20, enough: true, interventions: 2, by_kind: {} },
+        reliability: { value: 0, n: 20, enough: true, events: 0, by_kind: {} },
+        cost: { value: 1234, n: 20, enough: true, tokens: 1234, by_model: {}, gate_ms: 5000, gate_ms_per_landed: 416 },
+        gate_time: { value: 250, n: 20, enough: true, runs: 20, task_runs: 18, owner_runs: 2, total_ms: 5000, undecided_ms: 0, undecided_runs: 0 },
+      }
+    : {};
+  return {
+    since_ms: t0,
+    until_ms: t0 + 7 * 86_400_000,
+    previous_since_ms: t0 - 7 * 86_400_000,
+    min_n: 5,
+    settling: false,
+    tokens_short: null,
+    tokens_from_ms: null,
+    owner_runs_from_ms: null,
+    scopes: [
+      { scope: "mission", mission: missionId, dimensions: missionDimensions, days: [] },
+      { scope: "fleet", mission: null, dimensions: {}, days: [] },
+    ],
+  };
+}
+
+test("R3 R2-1(1): a discarded Suspense render of poll:B writes only its own Map key and never nulls mounted checked poll:A", async () => {
+  const keyA = uniqueKey("r3-map-a");
+  const keyB = uniqueKey("r3-map-b");
+  const keyC = uniqueKey("r3-map-c");
+  const T0 = 2_300_000_000_000;
+  const clock = stubClock(T0);
+  const loaderA = scriptedLoader<{ v: string }>();
+  const loaderB = scriptedLoader<{ v: string }>();
+  const loaderC = scriptedLoader<{ v: string }>();
+  let lastPoll: PollResult<{ v: string }> | null = null;
+
+  // One hook instance (one fiber) driven A -> suspended-B -> back-to-A.
+  const controller: { mode: "A" | "B"; gateArmed: boolean } = { mode: "A", gateArmed: false };
+  let resolveGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+
+  function SwitchProbe() {
+    const isA = controller.mode === "A";
+    const key = isA ? keyA : keyB;
+    const poll = useStorePoll<{ v: string }>(
+      key,
+      isA ? loaderA.load : loaderB.load,
+      600_000,
+      { checked: true },
+    );
+    lastPoll = poll;
+    if (controller.gateArmed) throw gate;
+    return React.createElement(
+      "div",
+      { "data-probe": "r3-switch" },
+      React.createElement("span", { "data-role": "key" }, key),
+      React.createElement(
+        "span",
+        { "data-role": "data" },
+        poll.data === null || poll.data === undefined ? "none" : JSON.stringify(poll.data),
+      ),
+      React.createElement(
+        "span",
+        { "data-role": "checked" },
+        poll.checkedAt === null || poll.checkedAt === undefined ? "" : String(poll.checkedAt),
+      ),
+    );
+  }
+  const Tree = () =>
+    React.createElement(
+      React.Suspense,
+      { fallback: React.createElement("div", { "data-role": "b-fallback" }, "B-fallback") },
+      React.createElement(SwitchProbe),
+    );
+
+  const mounted = await mountProbe(Tree);
+  try {
+    // A commits, confirms at the injected clock T0 and paints checkedAt T0.
+    loaderA.resolveNext({ v: "A-ok" });
+    await miniSettle();
+    assert.equal(lastPoll?.checkedAt, T0, "A's first confirmation stamps T0");
+    assert.equal(roleText(mounted.container, "checked"), String(T0), "A's checked row paints T0");
+    assert.equal(roleText(mounted.container, "key"), keyA);
+
+    // Switch the SAME hook instance to B; the B render runs the getter
+    // (populating the per-key caches under poll:B) and then suspends, so the
+    // render is discarded: Effect 1 never registers poll:B.
+    controller.mode = "B";
+    controller.gateArmed = true;
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+    assert.equal(loaderB.calls.length, 0, "the discarded B render never starts a read");
+    assert.equal(appStore.has(pollStoreKey(keyB)), false, "no poll:B registration from the discarded render");
+
+    // An unrelated store notification (a throwaway retained entry C folds).
+    const storeKeyC = pollStoreKey(keyC);
+    appStore.register<{ v: string }>({ key: storeKeyC, load: loaderC.load, intervalMs: 600_000 });
+    const releaseC = appStore.retain(storeKeyC);
+    await miniSettle();
+    loaderC.resolveNext({ v: "C-ok" });
+    await miniSettle();
+    releaseC();
+    await miniSettle();
+
+    // The committed A row must still show its T0 checkedAt after the
+    // unrelated ping (the discarded B render must not have clobbered A's
+    // projection cache).
+    assert.equal(
+      mounted.container.findAll((el) => el.getAttribute("data-role") === "checked")[0]?.textContent,
+      String(T0),
+      "mounted A's checkedAt stays T0 through the discarded B render and unrelated notification",
+    );
+
+    // Resolve the gate and switch back to A: the committed A projection is
+    // read from its OWN Map entry and repaints T0. With the old single-cache
+    // ref the discarded B render had overwritten the cache with B's fresh
+    // null-checked projection, so this switch-back would paint an empty
+    // checked row (the exact R2-1 regression).
+    controller.gateArmed = false;
+    controller.mode = "A";
+    resolveGate();
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+    assert.equal(roleText(mounted.container, "key"), keyA, "the tree is back on committed A");
+    assert.equal(lastPoll?.checkedAt, T0, "A's projection cache entry survived and still carries T0");
+    assert.equal(roleText(mounted.container, "checked"), String(T0), "A's checked row repaints T0 after switch-back");
+    assert.deepEqual(lastPoll?.data, { v: "A-ok" }, "A's data is intact");
+  } finally {
+    clock.restore();
+    await unmountProbe(mounted);
+    appStore.resume();
+  }
+});
+
+test("R3 R2-1(2): a discarded B key-render captures a pre-reset seed; after resetData the committing B registers null, never the stale seed", async () => {
+  // The hook instance is FIRST committed on key A (so its refs survive the
+  // later discarded B render — a suspended INITIAL mount discards the whole
+  // hook state and could not exercise the memo across the discarded render).
+  const keyA = uniqueKey("r3-seed-a");
+  const keyB = uniqueKey("r3-seed-b");
+  const loaderA = scriptedLoader<{ v: string }>();
+  const loaderB = scriptedLoader<{ v: string }>();
+  // The seed source is live: it yields a pre-reset seed first and null once
+  // the reset epoch has wiped the (simulated) seed source.
+  const seedHolder: { value: { v: string } | null } = { value: { v: "pre-reset-seed" } };
+  const epochBefore = appStore.resetCount;
+  let resolveGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+  const controller: { mode: "A" | "B"; gateArmed: boolean } = { mode: "A", gateArmed: false };
+
+  function SeedGateProbe() {
+    const isA = controller.mode === "A";
+    const key = isA ? keyA : keyB;
+    const poll = useStorePoll<{ v: string }>(key, isA ? loaderA.load : loaderB.load, 600_000, {
+      checked: false,
+      // Only B carries the epoch-gated hydration thunk.
+      initial: isA ? undefined : () => seedHolder.value,
+    });
+    if (controller.gateArmed) throw gate;
+    return React.createElement(
+      "div",
+      { "data-role": "seed-row" },
+      React.createElement("span", { "data-role": "seed-key" }, key),
+      React.createElement(
+        "span",
+        { "data-role": "seed-data" },
+        poll.data === null || poll.data === undefined ? "none" : JSON.stringify(poll.data),
+      ),
+    );
+  }
+  const Tree = () =>
+    React.createElement(
+      React.Suspense,
+      { fallback: React.createElement("div", { "data-role": "b-fallback" }, "B-fallback") },
+      React.createElement(SeedGateProbe),
+    );
+
+  const mounted = await mountProbe(Tree);
+  try {
+    // A is committed and confirms.
+    assert.equal(roleText(mounted.container, "seed-key"), keyA);
+    assert.equal(loaderA.calls.length, 1);
+    loaderA.resolveNext({ v: "A-ok" });
+    await miniSettle();
+    assert.equal(roleText(mounted.container, "seed-data"), JSON.stringify({ v: "A-ok" }));
+
+    // Switch the committed instance to B: the B render's getter memoizes the
+    // pre-reset seed under the current reset epoch, then the render is
+    // discarded by the gate (Effect 1 never registers poll:B).
+    controller.mode = "B";
+    controller.gateArmed = true;
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+    assert.equal(loaderB.calls.length, 0, "the discarded B render never starts a read");
+    assert.equal(appStore.has(pollStoreKey(keyB)), false, "no poll:B registration from the discarded render");
+
+    // Reset epoch advances; the seed source is now empty (the initial thunk
+    // would return null on re-evaluation).
+    seedHolder.value = null;
+    appStore.resetData({ revalidate: true });
+    assert.equal(appStore.resetCount, epochBefore + 1, "resetData advances the reset epoch exactly once");
+    await miniSettle(); // drain resetData's 0ms trailing A read
+
+    // Release the gate and flush the retry with B still selected. The retry
+    // getter must see the epoch mismatch on the memoized seed and re-run the
+    // thunk (null); the committing Effect 1's register seed must be null.
+    controller.gateArmed = false;
+    resolveGate();
+    mounted.root.render(React.createElement(Tree));
+    await miniSettle();
+
+    assert.equal(roleText(mounted.container, "seed-key"), keyB, "B is the committed key");
+    assert.equal(loaderB.calls.length, 1, "committed B registered+retained and kicked its first read");
+    const snapB = appStore.getSnapshot<{ v: string }>(pollStoreKey(keyB));
+    assert.equal(snapB.data, null, "the kernel registered the epoch-1 null seed, not the pre-reset seed");
+    assert.equal(roleText(mounted.container, "seed-data"), "none", "B's committed paint is null after the reset");
+    assert.equal(
+      mounted.container.textContent.includes("pre-reset-seed"),
+      false,
+      "the stale pre-reset seed never paints",
+    );
+
+    // The real server answer arrives in the new epoch.
+    loaderB.resolveNext({ v: "B-answer" });
+    await miniSettle();
+    assert.equal(
+      roleText(mounted.container, "seed-data"),
+      JSON.stringify({ v: "B-answer" }),
+      "B's real answer paints after the null seed",
+    );
+  } finally {
+    await unmountProbe(mounted);
+    appStore.resume();
+  }
+});
+
+test("R3 R2-5: real ScorecardView drops the prior epoch's card and mission 42 choices on resetData; mission 99 then arrives and 42 never returns", async () => {
+  const { ScorecardView } = await import("../src/components/scorecard/ScorecardView.tsx");
+  const router = installScorecardFetchRouter();
+  const mounted = await mountProbe(() =>
+    React.createElement(ScorecardView, { missions: null, health: null }),
+  );
+  const scorecardStoreKey = pollStoreKey("scorecard?since=7d");
+  try {
+    // Mount read #0: the default 7d window scorecard request is gated.
+    await miniSettle();
+    assert.equal(router.scorecardGates.length, 1, "the scorecard poll issued exactly one gated read on mount");
+    assert.ok(
+      router.calls.some((url) => url === "/api/scorecard?since=7d"),
+      `the scorecard fetch uses the exact 7d query (calls: ${router.calls.join(", ")})`,
+    );
+
+    // User A's card: mission 42 with a rich (non-quiet) scope.
+    router.resolveScorecard(0, r3ScorecardFixture(42, true));
+    await miniSettle();
+    assert.equal(router.scorecardGates.length, 1);
+    let values = optionValues(mounted.container);
+    assert.ok(values.includes("42"), `mission 42 is a scope choice after A loads (options: ${values.join("|")})`);
+    assert.equal(values.filter((value) => value === "42").length, 2, "both desktop and mobile ScopeSelect list 42");
+    assert.ok(
+      /任务 #42|Mission #42/.test(mounted.container.textContent),
+      "A's mission-42 card heading paints",
+    );
+    assert.ok(
+      mounted.container.textContent.includes("正在加载评分卡…") === false,
+      "the loading branch is gone once A's card paints",
+    );
+
+    // Auth/reset epoch while the post-reset revalidation read is pending.
+    appStore.resetData({ revalidate: true });
+    await miniSettle();
+
+    // The reset re-kick issued read #1 (parked).
+    assert.equal(router.scorecardGates.length, 2, "resetData revalidates the retained scorecard with a fresh read");
+
+    // IMMEDIATE epoch drop: the loading branch returns and every 42 marker
+    // (options in both selects + the card heading) is gone.
+    assert.ok(
+      mounted.container.textContent.includes("正在加载评分卡…"),
+      "the scorecard loading text returns immediately after resetData",
+    );
+    values = optionValues(mounted.container);
+    assert.equal(values.includes("42"), false, `mission 42 option vanished from choices after reset (options: ${values.join("|")})`);
+    assert.equal(values.filter((value) => value !== "").length, 0, "both ScopeSelects hold only the All-scopes empty option");
+    assert.equal(
+      /任务 #42|Mission #42/.test(mounted.container.textContent),
+      false,
+      "A's mission-42 card/quiet marker is unmounted immediately after reset",
+    );
+    assert.equal(
+      appStore.getSnapshot(scorecardStoreKey).data,
+      null,
+      "the kernel scorecard snapshot is wiped synchronously by resetData",
+    );
+
+    // User B's card (mission 99, quiet/minimal scope) arrives in the new epoch.
+    router.resolveScorecard(1, r3ScorecardFixture(99, false));
+    await miniSettle();
+    await miniSettle();
+
+    values = optionValues(mounted.container);
+    assert.ok(values.includes("99"), `mission 99 becomes a choice after B loads (options: ${values.join("|")})`);
+    assert.equal(values.filter((value) => value === "99").length, 2, "both ScopeSelects list 99");
+    assert.equal(values.includes("42"), false, "mission 42 never merges back into the new epoch's seen/choices");
+    assert.ok(
+      /任务 #99|Mission #99/.test(mounted.container.textContent),
+      "B's mission-99 marker paints",
+    );
+    assert.equal(
+      /任务 #42|Mission #42/.test(mounted.container.textContent),
+      false,
+      "A's mission-42 card never repaints after B's answer",
+    );
+    const bSnapshot = appStore.getSnapshot<{ card?: { scopes?: Array<{ mission: number | null }> } }>(
+      scorecardStoreKey,
+    );
+    const missionIds = (bSnapshot.data?.card?.scopes ?? []).map((scope) => scope.mission);
+    assert.deepEqual(missionIds, [99, null], "the new epoch's store card carries only B's scopes");
+  } finally {
+    router.restore();
+    await unmountProbe(mounted);
+    appStore.resume();
   }
 });

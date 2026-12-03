@@ -247,7 +247,11 @@ interface ActiveRead {
   readonly seq: number;
   /** Whether the read asked for a fresh (`no-cache`) answer. */
   readonly fresh: boolean;
-  readonly promise: Promise<ReadOutcome<unknown>>;
+  /** The read's outcome promise. Mutable: the slot is published BEFORE the
+   *  async IIFE starts (R3 R2-6) and the promise is attached immediately
+   *  after the IIFE is created, so a synchronous loader throw still runs
+   *  the finally with the slot already owned by this seq. */
+  promise: Promise<ReadOutcome<unknown>>;
 }
 
 interface Entry<TTopic extends string = string> {
@@ -269,6 +273,12 @@ interface Entry<TTopic extends string = string> {
   liveIntervalMs: number;
   hiddenIntervalMs: number;
   refcount: number;
+  /** Monotonic claim epoch (PR #506 R3 R2-2): incremented whenever the last
+   *  retain release drops `refcount` to 0. A commit captures the epoch at
+   *  start; if the claim is released and immediately re-acquired inside the
+   *  settlement window (refcount restored to 1), the mismatch still marks
+   *  the commit's consumer claim as replaced and the commit aborts. */
+  claimEpoch: number;
   /** Monotonic-injected clock timestamp of the last register/retain/read;
    * the LRU tie-break (Map insertion order breaks equal timestamps). */
   lastUsed: number;
@@ -353,6 +363,19 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    *  (`retain` with the total refcount at 0), via `resume()`, or via a
    *  revalidating epoch (`resetData({ revalidate: true })`). */
   private suspended = false;
+  /** PR #506 R3 R2-1: monotonic reset epoch. Advanced by EVERY resetData()
+   *  call — including wipes whose entries all held null/unchanged data and
+   *  therefore fired no per-entry `bump`. React components read it through
+   *  `useStoreResetCount` to epoch-gate component-local caches (the last
+   *  card kept across loads, the seen-mission ids, the picked mission) so a
+   *  reset drops them immediately instead of repainting the prior epoch. */
+  private _resetCount = 0;
+
+  /** Current reset epoch; changes once per `resetData()` and is observed by
+   *  the `useStoreResetCount` external-store hook. */
+  get resetCount(): number {
+    return this._resetCount;
+  }
 
   constructor(deps: ResourceStoreDeps<TSignal, TTopic> = {}) {
     this.reader = deps.reader ?? null;
@@ -455,6 +478,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       liveIntervalMs: spec.liveIntervalMs ?? intervalMs * 4,
       hiddenIntervalMs: spec.hiddenIntervalMs ?? DEFAULT_HIDDEN_INTERVAL_MS,
       refcount: 0,
+      claimEpoch: 0,
       lastUsed: this.now(),
       pinned: spec.pinned ?? false,
       // URL-form `initial` is reconciled server truth (existing semantics);
@@ -642,6 +666,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (!entry) return;
     entry.refcount = Math.max(0, entry.refcount - 1);
     if (entry.refcount === 0) {
+      // R3 R2-2: the consumer claim epoch advances on every final release.
+      // An in-flight commit that captured the previous epoch is terminal even
+      // if a synchronous re-retain restores refcount to 1 before its guard.
+      entry.claimEpoch += 1;
       this.clearPollTimer(entry);
       this.clearInvalidationTimer(entry);
       for (const controller of entry.controllers) controller.abort();
@@ -695,8 +723,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
   }
 
-  /** Fire one invalidation-driven fresh read and stamp the gap clock. */
+  /** Fire one invalidation-driven fresh read and stamp the gap clock.
+   *  R3 R2-4: an immediate fire first cancels any armed trailing gap timer
+   *  for this entry, so a stale overdue callback captured before the fire
+   *  cannot later issue a duplicate read. */
   private fireInvalidation(entry: Entry<TTopic>): void {
+    this.clearInvalidationTimer(entry);
     entry.lastInvalidationAt = this.now();
     this.kick(entry, true);
   }
@@ -744,7 +776,13 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
               this.visible &&
               entry.refcount > 0
             ) {
-              this.fireInvalidation(entry);
+              // R3 R2-4: route the overdue callback back through the full
+              // throttle/gate path instead of firing directly. If an
+              // immediate frame already fired at the gap boundary (and
+              // cleared this timer), the re-check sees the fresh
+              // lastInvalidationAt, finds the elapsed time inside the gap
+              // and re-arms a trailing timer rather than duplicating read.
+              this.invalidateEntry(entry);
             }
           }, remaining);
         }
@@ -935,6 +973,20 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
     const { entry, mutation: committed } = record;
 
+    // R3 R2-2: capture the consumer-claim epoch at commit start. The
+    // settlement window can contain a final release (refcount -> 0, which
+    // increments claimEpoch) followed by an immediate re-retain (refcount
+    // restored to 1); a refcount-only guard would then let the commit remove
+    // the overlay and publish. The epoch/identity clauses catch the replaced
+    // claim on EVERY settlement path before any bump/rethrow.
+    const startClaimEpoch = entry.claimEpoch;
+    const releasedOrReplaced = (): boolean =>
+      this.disposed ||
+      this.suspended ||
+      entry.refcount === 0 ||
+      entry.claimEpoch !== startClaimEpoch ||
+      this.entries.get(entry.url) !== entry;
+
     // R6 P1/P2 closure: a commit starting while the store is suspended (a
     // sign-out epoch) fails fast with AbortError and never issues a read.
     if (this.disposed || this.suspended) {
@@ -957,6 +1009,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       try {
         outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
       } catch (error) {
+        // R3 R2-2: a final release / claim replacement landing in the window
+        // between the quiet read's rejection and this catch is terminal:
+        // reject AbortError and do NOT bump — the quiet-read error was
+        // recorded on the entry but suppressed, and publishing it would
+        // notify subscribers of a reconciliation whose consumer is gone.
+        if (releasedOrReplaced()) throw abortError();
         // The quiet read recorded the failure on the entry but suppressed its
         // own notification; publish the error once so the snapshot reflects
         // the failed reconciliation. The overlay is never removed here.
@@ -982,12 +1040,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
           // wins: reject AbortError and never remove the overlay or publish
           // the reconciled composition. The refcount/identity clauses are
           // defense-in-depth behind readEntryOutcome's own currentness guard.
-          if (
-            this.disposed ||
-            this.suspended ||
-            entry.refcount === 0 ||
-            this.entries.get(entry.url) !== entry
-          ) {
+          if (releasedOrReplaced()) {
             throw abortError();
           }
           const stillPending = entry.mutations.some(
@@ -1015,17 +1068,15 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         if (
           outcome.kind === "disposed" ||
           outcome.kind === "suspended" ||
-          this.disposed ||
-          this.suspended ||
-          entry.refcount <= 0
+          releasedOrReplaced()
         ) {
-          // Disposal, a sign-out suspension, or a final release (A2) wins:
-          // keep the optimistic record and publish nothing. A `suspended`
-          // outcome (or the suspended ADT flag itself) must throw
-          // immediately — never loop the hand-off chain or start a
-          // competing read while the store is suspended. At refcount 0 the
-          // commit is terminal too: it must not join-and-loop into a
-          // replacement read (the release aborted every controller).
+          // Disposal, a sign-out suspension, or a final release / claim
+          // replacement (A2 + R3 R2-2) wins: keep the optimistic record and
+          // publish nothing. A `suspended` outcome (or the suspended ADT
+          // flag itself) must throw immediately — never loop the hand-off
+          // chain or start a competing read while the store is suspended.
+          // At refcount 0 the commit is terminal too: it must not join-and-loop
+          // into a replacement read (the release aborted every controller).
           throw abortError();
         }
 
@@ -1051,6 +1102,8 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         try {
           outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
         } catch (error) {
+          // R3 R2-2: same terminal-claim guard as the first settlement catch.
+          if (releasedOrReplaced()) throw abortError();
           if (!this.disposed) this.bump(entry);
           throw error;
         }
@@ -1126,6 +1179,11 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    * and do the same. */
   resetData(options?: { revalidate?: boolean }): void {
     const revalidate = options?.revalidate ?? true;
+    // R3 R2-1: advance the React-visible reset epoch for EVERY reset, before
+    // the entry loop. Components reading useStoreResetCount drop epoch-scoped
+    // local caches on the resulting notification even when this wipe changes
+    // no entry snapshot (all entries idle/null).
+    this._resetCount += 1;
     // Enter suspension for a real sign-out; a revalidating epoch (token swap /
     // cookie bind) clears any prior suspension so the trailing read runs.
     this.suspended = !revalidate;
@@ -1182,6 +1240,19 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         }, 0);
       }
     }
+    // R3 R2-1: one unconditional listener notification after the whole wipe.
+    // Per-entry `bump`s already notified for changed entries; this final
+    // ping guarantees reset-count subscribers (and any external store whose
+    // snapshot did not change) observe the new resetCount even when every
+    // entry was null/unchanged and zero bumps fired.
+    this.notifyListeners();
+  }
+
+  /** Notify every subscriber without bumping any entry revision or rebuilding
+   *  a snapshot. Used by `resetData`'s epoch advance so `useStoreResetCount`
+   *  observes the new epoch on wipes that publish no entry change. */
+  private notifyListeners(): void {
+    for (const listener of [...this.listeners]) listener();
   }
 
   /** Leave the signed-out `suspended` state and immediately revalidate every
@@ -1486,6 +1557,20 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       (!startedRetained || entry.refcount > 0);
     const signal = options.fresh ? this.markFreshMarker(controller.signal) : controller.signal;
 
+    // R3 R2-6: publish the active-read slot BEFORE the async IIFE starts.
+    // A loader that throws synchronously (or whose first synchronous step
+    // rejects) runs the IIFE catch/finally while `entry.activeRead` already
+    // owns this seq, so `wasActive` clears the slot and the kick/poll
+    // settlement re-arms the retry loop. Assigning the slot only after the
+    // IIFE expression left a stale non-null slot on a synchronous throw and
+    // wedged the retry timer.
+    const slot: ActiveRead = {
+      seq,
+      fresh: options.fresh,
+      promise: null as unknown as Promise<ReadOutcome<unknown>>,
+    };
+    entry.activeRead = slot;
+
     const promise = (async (): Promise<ReadOutcome<T>> => {
       const reader = this.reader;
       // Custom-loader specs never touch the URL reader, so a store built
@@ -1596,11 +1681,9 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       }
     })();
 
-    entry.activeRead = {
-      seq,
-      fresh: options.fresh,
-      promise: promise as Promise<ReadOutcome<unknown>>,
-    };
+    // The IIFE is created above; attach its outcome promise to the slot that
+    // was already published before the IIFE ran (R3 R2-6).
+    slot.promise = promise as Promise<ReadOutcome<unknown>>;
     return promise;
   }
 }
