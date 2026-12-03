@@ -10601,50 +10601,16 @@ fn placed_mission(
     (mission, task, session)
 }
 
-/// Phase 3: the query takes the first delivery of every assigned task its
-/// mission places on a node, oldest first, with the engine and model its
-/// own override or its graded preset names; it takes no task of a mission
-/// placed here, and every condition that makes a delivery wrong now
-/// (paused, halted, no longer open, a contract, an open return lock, a
-/// sibling of the session still being worked) removes it.
-#[test]
-fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task() {
-    let (store, schema) = store("rj_placement_assigned_waiting");
-    let mut client = admin(&schema);
-    let (remote_mission, remote_task, session) =
-        placed_mission(&store, &mut client, "remote", Some("remote"));
-    let (_, local_task, _) = placed_mission(&store, &mut client, "local", None);
-    let (_, explicit_local, _) = placed_mission(&store, &mut client, "here", Some("local"));
-
-    let rows = store
-        .remote_placement_assigned_waiting()
-        .expect("the waiting rows");
-    let ids: Vec<i64> = rows.iter().map(|row| row.task_id).collect();
-    assert_eq!(ids, vec![remote_task], "{rows:?}");
-    assert!(!ids.contains(&local_task) && !ids.contains(&explicit_local));
-    assert_eq!(rows[0].mission_id, remote_mission);
-    assert_eq!(rows[0].revisions, 0, "its first delivery");
-    assert!(rows[0].updated_at_ms > 0);
-    assert_eq!(rows[0].engine, None, "the default engine");
-    assert_eq!(rows[0].model_label, None);
-    assert_eq!(rows[0].model, "default");
-
-    // Its own engine and model label are projected over its preset's.
-    client
-        .execute(
-            "update mission_tasks set engine = 'codex', model_label = 'codex-gpt-5',
-                    model = 'cheap' where id = $1",
-            &[&remote_task],
-        )
-        .expect("an engine and model override");
-    let rows = store
-        .remote_placement_assigned_waiting()
-        .expect("the waiting rows");
-    assert_eq!(rows[0].engine.as_deref(), Some("codex"));
-    assert_eq!(rows[0].model_label.as_deref(), Some("codex-gpt-5"));
-    assert_eq!(rows[0].model, "cheap");
-
-    // Every blocking condition, applied and undone one at a time.
+/// Phase 3: every condition that makes a delivery of a placed task wrong
+/// now, applied to `remote_mission` and then undone, asserting the query
+/// drops its one waiting row and takes it back. `SESSION` in a statement
+/// stands for the task's session.
+fn blockers_remove_a_placed_row(
+    store: &PostgresStore,
+    client: &mut Client,
+    remote_mission: i64,
+    session: &str,
+) {
     let blockers: [(&str, &str, &str); 6] = [
         (
             "paused",
@@ -10693,20 +10659,67 @@ fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task()
     ];
     for (what, block, undo) in blockers {
         client
-            .execute(&block.replace("SESSION", &session), &[&remote_mission])
+            .execute(&block.replace("SESSION", session), &[&remote_mission])
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         let rows = store
             .remote_placement_assigned_waiting()
             .expect("the waiting rows");
         assert!(rows.is_empty(), "{what} must remove it: {rows:?}");
         client
-            .execute(&undo.replace("SESSION", &session), &[&remote_mission])
+            .execute(&undo.replace("SESSION", session), &[&remote_mission])
             .unwrap_or_else(|error| panic!("{what} undo: {error}"));
         let rows = store
             .remote_placement_assigned_waiting()
             .expect("the waiting rows");
         assert_eq!(rows.len(), 1, "{what} undone: {rows:?}");
     }
+}
+
+/// Phase 3: the query takes the first delivery of every assigned task its
+/// mission places on a node, oldest first, with the engine and model its
+/// own override or its graded preset names; it takes no task of a mission
+/// placed here, and every condition that makes a delivery wrong now
+/// (paused, halted, no longer open, a contract, an open return lock, a
+/// sibling of the session still being worked) removes it.
+#[test]
+fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task() {
+    let (store, schema) = store("rj_placement_assigned_waiting");
+    let mut client = admin(&schema);
+    let (remote_mission, remote_task, session) =
+        placed_mission(&store, &mut client, "remote", Some("remote"));
+    let (_, local_task, _) = placed_mission(&store, &mut client, "local", None);
+    let (_, explicit_local, _) = placed_mission(&store, &mut client, "here", Some("local"));
+
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    let ids: Vec<i64> = rows.iter().map(|row| row.task_id).collect();
+    assert_eq!(ids, vec![remote_task], "{rows:?}");
+    assert!(!ids.contains(&local_task) && !ids.contains(&explicit_local));
+    assert_eq!(rows[0].mission_id, remote_mission);
+    assert_eq!(rows[0].revisions, 0, "its first delivery");
+    assert!(rows[0].updated_at_ms > 0);
+    assert_eq!(rows[0].engine, None, "the default engine");
+    assert_eq!(rows[0].model_label, None);
+    assert_eq!(rows[0].model, "default");
+
+    // Its own engine and model label are projected over its preset's.
+    client
+        .execute(
+            "update mission_tasks set engine = 'codex', model_label = 'codex-gpt-5',
+                    model = 'cheap' where id = $1",
+            &[&remote_task],
+        )
+        .expect("an engine and model override");
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    assert_eq!(rows[0].engine.as_deref(), Some("codex"));
+    assert_eq!(rows[0].model_label.as_deref(), Some("codex-gpt-5"));
+    assert_eq!(rows[0].model, "cheap");
+
+    // Every blocking condition, applied and undone one at a time.
+    blockers_remove_a_placed_row(&store, &mut client, remote_mission, &session);
 
     // An accepted sibling of a gated mission is still being worked; one of
     // a mission with no gate is done.

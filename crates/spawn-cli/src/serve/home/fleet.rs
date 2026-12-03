@@ -67,6 +67,7 @@ pub(in crate::serve) struct Context {
 /// board read answers (`/api/missions?summary=1` answers its newest
 /// missions only, so a long board hides older ones):
 /// `PostgresStore::home_mission_facts`.
+#[derive(Debug, Clone, Copy)]
 pub(in crate::serve) enum Facts<'a> {
     /// Not read: the page of the board is all that is known.
     Unread,

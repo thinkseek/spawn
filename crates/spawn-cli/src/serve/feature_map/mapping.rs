@@ -52,6 +52,65 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
     "status_note",
 ];
 
+/// How a registry's numeric `provenance.objectives` entries bind for
+/// `mission_id`: strictly while the mission's own objectives declare any
+/// capability (Phase 3), since a rebound historical prefix would claim
+/// another mission's objectives as this one's beside the declarations;
+/// else as [`resolve_objective_binding`] reads the registry.
+fn binding_of(features: &[Value], mission_id: i64, declared: &Declared) -> ObjectiveMissionBinding {
+    if declared.is_empty() || mission_id <= 0 {
+        resolve_objective_binding(features, mission_id)
+    } else {
+        ObjectiveMissionBinding::Exact { mission_id }
+    }
+}
+
+/// `sources` with what the mission's own objectives declare of capability
+/// `id` ([`Declared`]), and the objectives the result names, sorted and
+/// distinct.
+///
+/// A native claim on an objective that names another capability is dropped
+/// (whether the registry wrote it bare, `<n>`, or with this mission's
+/// prefix), and an objective that names this capability is bound as a
+/// native `objective` source, with its title.
+fn declared_objectives(
+    sources: &mut Vec<Source>,
+    id: &str,
+    mission_id: i64,
+    declared: &Declared,
+) -> Vec<u32> {
+    sources.retain(|source| match &source.native {
+        Some(Native::Objective { objective, .. }) => declared.allows(id, *objective),
+        _ => true,
+    });
+    for (objective, title) in declared.objectives_of(id) {
+        let reference = format!("objective:{mission_id}/{objective:03}");
+        if sources.iter().any(|seen| seen.reference == reference) {
+            continue;
+        }
+        sources.push(Source {
+            kind: "objective".to_string(),
+            reference,
+            url: None,
+            title,
+            native: Some(Native::Objective {
+                mission: mission_id,
+                objective,
+            }),
+        });
+    }
+    let mut objectives: Vec<u32> = sources
+        .iter()
+        .filter_map(|source| match &source.native {
+            Some(Native::Objective { objective, .. }) => Some(*objective),
+            _ => None,
+        })
+        .collect();
+    objectives.sort_unstable();
+    objectives.dedup();
+    objectives
+}
+
 /// As [`parse_mapping_declared`], with nothing declared: the mapping alone
 /// decides which objectives a capability names.
 #[cfg(test)]
@@ -93,17 +152,7 @@ pub(super) fn parse_mapping_declared(
             features.len()
         ));
     }
-    // The mission's own objectives name their capabilities (Phase 3): the
-    // registry's numeric entries are then read strictly, since a rebound
-    // historical prefix would claim another mission's objectives as this
-    // mission's beside the declarations.
-    let objective_binding = registry.then(|| {
-        if declared.is_empty() || mission_id <= 0 {
-            resolve_objective_binding(features, mission_id)
-        } else {
-            ObjectiveMissionBinding::Exact { mission_id }
-        }
-    });
+    let objective_binding = registry.then(|| binding_of(features, mission_id, declared));
     let mut specs = Vec::with_capacity(features.len());
     let mut ids = BTreeSet::new();
     let mut claims: BTreeMap<u32, String> = BTreeMap::new();
@@ -161,40 +210,7 @@ pub(super) fn parse_mapping_declared(
         } else {
             sources_of(object, &at, mission_id, &id, &mut claims)?
         };
-        // An objective of this mission that names another capability is
-        // that one's: a claim on this one counts for nothing, whether the
-        // registry wrote it bare (`<n>`) or with this mission's prefix.
-        sources.retain(|source| match &source.native {
-            Some(Native::Objective { objective, .. }) => declared.allows(&id, *objective),
-            _ => true,
-        });
-        // What this mission's objectives declare of this capability, as
-        // its native objective sources.
-        for (objective, title) in declared.objectives_of(&id) {
-            let reference = format!("objective:{mission_id}/{objective:03}");
-            if sources.iter().any(|seen| seen.reference == reference) {
-                continue;
-            }
-            sources.push(Source {
-                kind: "objective".to_string(),
-                reference,
-                url: None,
-                title,
-                native: Some(Native::Objective {
-                    mission: mission_id,
-                    objective,
-                }),
-            });
-        }
-        let mut objectives: Vec<u32> = sources
-            .iter()
-            .filter_map(|source| match &source.native {
-                Some(Native::Objective { objective, .. }) => Some(*objective),
-                _ => None,
-            })
-            .collect();
-        objectives.sort_unstable();
-        objectives.dedup();
+        let objectives = declared_objectives(&mut sources, &id, mission_id, declared);
         specs.push(Spec {
             id,
             title,

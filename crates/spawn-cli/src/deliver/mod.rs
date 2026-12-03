@@ -237,6 +237,8 @@ pub(crate) use engines::Runs;
 pub(crate) use pause::PausedMission;
 #[cfg(test)]
 pub(crate) use rows::Restart;
+#[cfg(test)]
+pub(crate) use rows::TaskPlacement;
 
 /// Where a worker writes its report, relative to its workspace.
 pub(crate) const REPORT: &str = ".spawn/report.md";

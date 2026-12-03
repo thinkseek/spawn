@@ -21,7 +21,7 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
                          "reissued_attempts": null, "mission_text": "m", "gated": false,
                          "mission_state": "open", "mission_halted": false,
                          "charter": null, "resident": null, "reassign_from_job": null,
-                         "remote_placement": false});
+                         "placement": "local"});
     for (key, value) in fields.as_object().expect("fields") {
         row[key] = value.clone();
     }
@@ -35,7 +35,7 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
 /// is delivered and restarted.
 #[test]
 fn a_task_placed_on_a_node_is_delivered_nothing_here() {
-    let placed = delivery_row(&json!({"remote_placement": true}));
+    let placed = delivery_row(&json!({"placement": "remote"}));
     let here = delivery_row(&json!({}));
     assert!(placed.is_a_nodes_work() && !here.is_a_nodes_work());
     assert!(!placed.reissuable() && here.reissuable());
@@ -54,7 +54,7 @@ fn a_task_placed_on_a_node_is_delivered_nothing_here() {
     facts.agent_id = "agent_worker_task_9".to_string();
     let restart = json!({"n": 1, "execution_id": "exec_3", "by": "owner", "reason": "stuck"});
     let working = super::work(vec![delivery_row(
-        &json!({"state": "delivered", "remote_placement": true, "restart": restart}),
+        &json!({"state": "delivered", "placement": "remote", "restart": restart}),
     )]);
     assert!(
         working.in_flight().is_empty(),
@@ -75,8 +75,7 @@ fn a_task_placed_on_a_node_is_delivered_nothing_here() {
     );
     // Finished: a worker here is retired only for work done here.
     assert!(
-        !delivery_row(&json!({"state": "landed", "remote_placement": true}))
-            .retires_its_worker_here()
+        !delivery_row(&json!({"state": "landed", "placement": "remote"})).retires_its_worker_here()
     );
     assert!(delivery_row(&json!({"state": "landed"})).retires_its_worker_here());
 }
