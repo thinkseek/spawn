@@ -97,7 +97,28 @@ export function ScorecardView({
     WINDOW_PRESETS,
     "7d",
   );
-  const [mission, setMission] = useState<number | null>(null);
+  // PR #506 R4 R3-3: the store reset epoch is read BEFORE the picked-mission
+  // state so the mission is derived synchronously for the current epoch. The
+  // previous implementation cleared `mission` in a passive useEffect keyed on
+  // resetCount: the FIRST post-reset commit still rendered mission=42 (both
+  // selectors carried 42 and the poll key stayed `mission=42`, firing one
+  // extra mission=42 request before the effect ran). The epoch-tagged state
+  // makes the derived `mission` null on the very first new-epoch render; the
+  // setter re-tags every new pick with the current epoch.
+  const resetCount = useStoreResetCount();
+  const [missionState, setMissionState] = useState<{ epoch: number; id: number | null }>({
+    epoch: resetCount,
+    id: null,
+  });
+  const mission = missionState.epoch === resetCount ? missionState.id : null;
+  const setMission = (
+    next: number | null | ((prev: number | null) => number | null),
+  ): void =>
+    setMissionState((prev) => {
+      const current = prev.epoch === resetCount ? prev.id : null;
+      const id = typeof next === "function" ? next(current) : next;
+      return { epoch: resetCount, id };
+    });
   const query = { mission, since };
   const scorecardKey = `scorecard${scorecardQuery(query)}`;
   const scorecard = useStorePoll<Loaded>(
@@ -112,7 +133,6 @@ export function ScorecardView({
   // The newest card is captured in a COMMIT effect into epoch-tagged state
   // (never a render-phase ref write); a card tagged with a prior epoch is
   // not passed to keptAnswer, so the old card vanishes on the reset render.
-  const resetCount = useStoreResetCount();
   const [lastLoadedState, setLastLoadedState] = useState<{
     epoch: number;
     value: Loaded;
@@ -193,11 +213,9 @@ export function ScorecardView({
   }, [data, resetCount]);
   const seen = seenState.epoch === resetCount ? seenState.ids : [];
 
-  // A reset epoch also clears the picked scope: the filter must not stay
-  // pinned to a mission id from the previous auth/reset epoch.
-  useEffect(() => {
-    setMission(null);
-  }, [resetCount]);
+  // The picked scope is epoch-cleared synchronously via the epoch-tagged
+  // missionState above (R4 R3-3): no passive reset effect may leave the
+  // first post-reset commit pinned to the previous epoch's mission id.
 
   const choices = useMemo(() => {
     const ids = new Set<number>([...seen, ...titles.keys()]);

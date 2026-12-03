@@ -2483,3 +2483,92 @@ test("R3 R2-6: a loader throwing synchronously on call 1 clears the active slot,
   release();
   store.dispose();
 });
+
+test("R4 R3-2: a final release in the joined replacement-rejection gap makes commitMutation reject AbortError and keeps the overlay", async () => {
+  // The commit's own quiet read (call 1) is superseded by an explicit fresh
+  // replacement (call 2); the commit joins `entry.activeRead.promise` (the
+  // replacement's outcome promise). Call 2 rejects with its RAW loader error
+  // ("replacement failed"); a reaction attached to the raw loader promise
+  // releases the last claim in the microtask gap AFTER the replacement IIFE
+  // catch rejects the joined outcome promise but BEFORE the commit's join
+  // continuation runs. Pre-R4 the unguarded `await active.promise` let the
+  // raw error reject the commit; R4 routes it through the claim guard to
+  // AbortError exactly like the first settlement catch.
+  const clock = new ManualClock();
+  const loader = gatedLoader<{ n: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  const KEY = "r4-join-rejection-release";
+  const handle = store.register<{ n: number }>({
+    key: KEY,
+    load: loader.load,
+    intervalMs: 60_000,
+  });
+  const release = handle.retain();
+  assert.equal(loader.calls.length, 1, "the retain kick starts the mount read");
+
+  loader.resolve(0, { n: 1 });
+  await flush();
+  await flush();
+  assert.deepEqual(store.getSnapshot<{ n: number }>(KEY).data, { n: 1 });
+
+  const mutId = store.applyOptimistic(
+    KEY,
+    (data) => ({ n: data.n + 100 }),
+    { id: "r4-r3-2" },
+  );
+  assert.deepEqual(
+    store.getSnapshot<{ n: number }>(KEY).data,
+    { n: 101 },
+    "the optimistic overlay paints over the mount answer",
+  );
+
+  const commitP = store.commitMutation(mutId);
+  assert.equal(loader.calls.length, 2, "the commit starts its quiet fresh read (call 1)");
+
+  // Call 2: a deterministic superseding fresh replacement that the commit will
+  // join once call 1 folds as superseded.
+  const replacement = handle.refresh({ fresh: true });
+  replacement.catch(() => undefined);
+  assert.equal(loader.calls.length, 3, "the fresh replacement starts call 2");
+  assert.equal(loader.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
+
+  // Settle call 1 as a superseded read and let the commit advance to the join
+  // await on call 2's active-read promise.
+  loader.reject(1, abortError());
+  await flush();
+  await flush();
+
+  // Reaction-order teeth: attached AFTER the store IIFE's await reaction on
+  // the raw call-2 promise, so when call 2 rejects the IIFE catch runs first
+  // (recording the raw error and rejecting the joined outcome promise), then
+  // this reaction releases the final claim (refcount 0 + claimEpoch bump),
+  // all before the commit's join-catch continuation.
+  loader.calls[2].promise.catch(() => {
+    release();
+  });
+  loader.reject(2, new Error("replacement failed"));
+
+  await assert.rejects(commitP, isAbortErrorPred);
+  await flush();
+  await flush();
+
+  const snap = store.getSnapshot<{ n: number }>(KEY);
+  assert.equal(snap.optimistic, true, "the optimistic overlay record survives the terminal join rejection");
+  assert.deepEqual(snap.data, { n: 101 }, "the snapshot stays the overlay composition {n:101}, never the raw failure");
+  assert.equal(
+    snap.error?.message,
+    "replacement failed",
+    "the replacement's own non-quiet failure is recorded on the entry, but the commit itself aborts as AbortError",
+  );
+
+  // The captured record is still indexed; a retry now hits the refcount gate
+  // (the claim was released) and launches no read.
+  await assert.rejects(() => store.commitMutation(mutId), isAbortErrorPred);
+  assert.equal(loader.calls.length, 3, "the refcount-gated retry launches no additional read");
+
+  store.dispose();
+});
