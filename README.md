@@ -11,6 +11,10 @@ Spawn runs coding agents in isolated workspaces and records everything they do i
 | [`thinkseek/spawn`](https://github.com/thinkseek/spawn) (this repo) | Rust core: the `spawn` CLI, event log, Bridge/Observer, missions, landing gate, dashboard and HTTP API |
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) | Go `spawn-node`: worker-node daemon plus the database-free edge, node-gateway and outbound fronts that talk to `spawn serve --ipc` over a local socket |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android client for the dashboard API: briefing, feature map, nodes, read-only agent views |
+| [`thinkseek/spawn-gate`](https://github.com/thinkseek/spawn-gate) [`v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0) | Standalone gate and static-analysis tools: `spawn-gate` and `spawn-check`, built as static musl binaries for Linux x86_64 and aarch64 from commit `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c` |
+| [`thinkseek/spawn-dsl`](https://github.com/thinkseek/spawn-dsl) [`v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) | Standalone DSL release with static musl binaries for Linux x86_64 and aarch64 |
+
+The standalone repositories have no path/git Cargo dependency or submodule edge into this workspace. `scripts/rsi/gate-fetch.sh spawn-gate` (or `spawn-check`) resolves the host binary against [`deploy/gate/pin-manifest.json`](./deploy/gate/pin-manifest.json): exact byte size and SHA-256 are mandatory, verified cache entries work offline, and downloads are installed atomically as non-symlink `0755` files.
 
 ## How it works
 

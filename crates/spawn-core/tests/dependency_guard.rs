@@ -9,16 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 8] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 6] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
     "spawn-kdf",
     "spawn-codegraph",
     "spawn-jev",
-    "spawn-check",
-    "spawn-gate",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -572,7 +571,6 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
         "spawn-hc",
         "ghostty-vt",
         "spawn-node-proto",
-        "spawn-check",
     ] {
         let found = collect_prod_std_net_files(&root, pure);
         assert!(
@@ -631,13 +629,84 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
     }
 }
 
+#[test]
+fn standalone_gate_crates_are_absent_from_workspace_metadata() {
+    let root = repo_root();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let members = parse_workspace_member_crates(&manifest);
+    assert_eq!(
+        members.len(),
+        12,
+        "ADR-011 workspace must contain 12 crates"
+    );
+
+    let output = Command::new("cargo")
+        .current_dir(&root)
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON");
+    let names: BTreeSet<&str> = metadata["packages"]
+        .as_array()
+        .expect("metadata packages array")
+        .iter()
+        .map(|package| package["name"].as_str().expect("package name"))
+        .collect();
+    assert_eq!(
+        names.len(),
+        12,
+        "metadata must describe exactly 12 workspace packages"
+    );
+
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let graph = parse_cargo_lock(&lock);
+    for removed in ["spawn-sandbox", "spawn-check", "spawn-gate"] {
+        assert!(
+            !members.contains(removed),
+            "{removed} remains a workspace member"
+        );
+        assert!(
+            !names.contains(removed),
+            "{removed} remains in cargo metadata"
+        );
+        assert!(
+            !graph.contains_key(removed),
+            "{removed} remains in Cargo.lock"
+        );
+    }
+
+    let host_manifest = fs::read_to_string(root.join("crates/spawn-host/Cargo.toml"))
+        .expect("read spawn-host Cargo.toml");
+    assert!(
+        !direct_dependencies_section(&host_manifest).contains("spawn-sandbox"),
+        "spawn-host must have no direct spawn-sandbox edge"
+    );
+    assert!(
+        !transitive_deps(&graph, "spawn-host").contains("spawn-sandbox"),
+        "spawn-host must have no transitive spawn-sandbox edge"
+    );
+}
+
 struct SafeCratePolicy {
     name: &'static str,
     entry_files: &'static [&'static str],
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 11] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -692,21 +761,6 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
         name: "spawn-cli",
         entry_files: &["main.rs"],
         require_missing_docs: false,
-    },
-    SafeCratePolicy {
-        name: "spawn-check",
-        entry_files: &["lib.rs", "main.rs"],
-        require_missing_docs: true,
-    },
-    SafeCratePolicy {
-        name: "spawn-sandbox",
-        entry_files: &["lib.rs"],
-        require_missing_docs: true,
-    },
-    SafeCratePolicy {
-        name: "spawn-gate",
-        entry_files: &["lib.rs", "main.rs"],
-        require_missing_docs: true,
     },
 ];
 

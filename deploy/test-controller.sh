@@ -165,8 +165,9 @@ echo "lockfile v1" >"$modules/.pnpm/lock.yaml"
 
 echo "== the packaged gate binary (build's optional fifth argument)"
 # deploy/controller.sh build ... [<web-node-modules>] [<gate-bin>] installs
-# the release spawn-gate as bin/spawn-gate. A fake executable stands in for
-# the cargo-built binary; the real deploy passes $target/release/spawn-gate.
+# the standalone release spawn-gate as bin/spawn-gate. A fake executable
+# stands in for the fetched binary; the real deploy passes gate-fetch.sh's
+# verified absolute path as the fifth argument.
 fake_gate=$scratch/fake-spawn-gate
 cat >"$fake_gate" <<'SH'
 #!/bin/sh

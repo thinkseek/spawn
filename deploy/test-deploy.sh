@@ -2049,9 +2049,9 @@ check "the untracked .cargo/config.toml did not reach spawn-hc" \
 check "first install of spawn-hc writes no .prev" [ ! -e "$live/bin/spawn-hc.prev" ]
 check "the controller is HEAD's tree" \
   bash -c '[ "$(cat "$1/controllers/spawn/.controller")" = "$2" ] && [ -f "$1/controllers/spawn/scripts/rsi/gate.sh" ]' _ "$live" "$head"
-check "the controller carries the release spawn-gate at bin/spawn-gate" \
+check "the controller carries the standalone spawn-gate at bin/spawn-gate" \
   bash -c '[ -f "$1/controllers/spawn/bin/spawn-gate" ] && [ -x "$1/controllers/spawn/bin/spawn-gate" ]' _ "$live"
-check "the controller's bin/spawn-gate is the built gate binary" \
+check "the controller's bin/spawn-gate is the verified fetched binary" \
   bash -c '"$1/controllers/spawn/bin/spawn-gate" --version | grep -qx "spawn-gate [0-9]*\.[0-9]*\.[0-9]*"' _ "$live"
 check "the controller has the UI's node_modules" [ -x "$live/controllers/spawn/web/node_modules/.bin/vite" ]
 check "the untracked web/public/stray.txt did not reach the controller" \

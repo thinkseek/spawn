@@ -1,0 +1,30 @@
+{
+  "repo": "thinkseek/spawn-gate",
+  "version": "v0.1.0",
+  "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0",
+  "commit_sha": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
+  "tag_object_sha": "33903f6b6232a9d1fe68329497cbdc22a7cf173d",
+  "linking": "static-musl",
+  "assets": {
+    "linux-x86_64": {
+      "spawn-gate": {
+        "sha256": "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371",
+        "size": 4346184
+      },
+      "spawn-check": {
+        "sha256": "b426bb4e3c69f185c84a04e7da2494975ff76ab930d7cbe91a0f5c8418131ea7",
+        "size": 3730656
+      }
+    },
+    "linux-aarch64": {
+      "spawn-gate": {
+        "sha256": "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e",
+        "size": 3874392
+      },
+      "spawn-check": {
+        "sha256": "6be7a682b7d00213d131c4880912b756c69b786f425cdff3a39c0bc4959a24f9",
+        "size": 3289064
+      }
+    }
+  }
+}
