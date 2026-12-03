@@ -4643,7 +4643,8 @@ mod tests {
     }
 
     /// Recorded mock-herdr wire frames: `(channel, kind, payload)`.
-    type R6MockFrames = Arc<Mutex<Vec<(u32, u8, Vec<u8>)>>>;
+    type R6FrameLog = Vec<(u32, u8, Vec<u8>)>;
+    type R6MockFrames = Arc<Mutex<R6FrameLog>>;
 
     fn spawn_r6_mock_herdr<F>(
         after_reply: F,
@@ -4747,6 +4748,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn observe_input_ack_and_policy_close_never_forward_data() {
+        fn run(frame: Vec<u8>) -> (WsOut, R6FrameLog, u64, bool) {
+            let (sock_path, dir, recorded, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+            let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+                .expect("open observe session to mock herdr");
+            let mut decoder = WsDecoder::new(frame).expect("client frame fits decoder cap");
+            let mut out = WsOut::default();
+            let mut close_sent = false;
+            let mut closing = None;
+            let mut client_echoed_close = false;
+            let mut pending_ack = 4;
+            let mut ack_stall_since = None;
+            let mut protocol_failure = None;
+            let mut herdr_dead = false;
+            let failed = {
+                let mut ctx = ClientEventCtx {
+                    out: &mut out,
+                    herdr: &mut herdr,
+                    close_sent: &mut close_sent,
+                    closing: &mut closing,
+                    client_echoed_close: &mut client_echoed_close,
+                    pending_ack: &mut pending_ack,
+                    ack_stall_since: &mut ack_stall_since,
+                    protocol_failure: &mut protocol_failure,
+                    herdr_dead: &mut herdr_dead,
+                };
+                ctx.drain(&mut decoder)
+            };
+            assert!(!failed, "input policy close is not a protocol failure");
+            herdr.flush_outbound().expect("flush herdr control frame");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let has_control = recorded
+                    .lock()
+                    .expect("recorded frames")
+                    .iter()
+                    .any(|(_, kind, _)| *kind == 1 || *kind == 2);
+                if has_control {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(herdr);
+            mock.join().expect("mock herdr thread");
+            let frames = recorded.lock().expect("recorded frames").clone();
+            std::fs::remove_dir_all(dir).expect("remove mock herdr dir");
+            (out, frames, pending_ack, close_sent)
+        }
+
+        fn assert_no_terminal_data(frames: &R6FrameLog) {
+            assert!(
+                frames
+                    .iter()
+                    .all(|(channel, kind, _)| { *channel != 7 || *kind != 0 }),
+                "observe input was forwarded as terminal DATA: {frames:?}"
+            );
+        }
+
+        let ack = masked_frame(OP_TEXT, true, br#"{"type":"ack","bytes":4}"#, [1, 2, 3, 4]);
+        let (out, frames, pending_ack, close_sent) = run(ack);
+        assert_eq!(pending_ack, 0);
+        assert!(!close_sent);
+        assert!(out.bytes.is_empty(), "ACK emits no browser frame");
+        assert!(frames.iter().any(|(channel, kind, payload)| {
+            (*channel, *kind, payload.as_slice()) == (7, 1, &4_u32.to_le_bytes()[..])
+        }));
+        assert_no_terminal_data(&frames);
+
+        for (label, opcode, payload) in [
+            ("invalid-text", OP_TEXT, &b"not-an-ack"[..]),
+            ("binary", OP_BINARY, &[0x00, 0x01, 0x02]),
+        ] {
+            let frame = masked_frame(opcode, true, payload, [5, 6, 7, 8]);
+            let (out, frames, _, close_sent) = run(frame);
+            assert!(close_sent, "{label} closes the browser side");
+            assert_eq!(out.bytes[0] & 0x0f, OP_CLOSE, "{label}");
+            assert_eq!(
+                &out.bytes[2..4],
+                &CLOSE_POLICY.to_be_bytes(),
+                "{label} uses 1008 CLOSE_POLICY"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|(channel, kind, _)| (*channel, *kind) == (7, 2)),
+                "{label} queues herdr CLOSE"
+            );
+            assert_no_terminal_data(&frames);
         }
     }
 

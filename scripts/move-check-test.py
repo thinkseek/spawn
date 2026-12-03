@@ -600,8 +600,7 @@ case("r7_p2_1: a live #[cfg(unix)] edge to the pre-existing file still activates
 # Codex High R9 regression cases (R9 round), driven through the real
 # move-check.py launcher + compiled spawn-check binary in scratch git repos.
 # These mirror the r9_* unit/integration tests in move_check.rs and
-# tests/static_checks.rs and the P1-1 shell tests in
-# move-check-wrapper-test.py.
+# tests/static_checks.rs and the trusted-launcher Rust unit tests.
 # ---------------------------------------------------------------------------
 
 # R9 P1-2: a repository-root package with an explicit `[lib] path =
