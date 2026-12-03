@@ -951,26 +951,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spawn-dsl"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "spawn-eval"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "spawn-core",
- "spawn-jev",
- "thiserror",
-]
-
-[[package]]
 name = "spawn-gate"
 version = "0.1.0"
 dependencies = [
@@ -1081,14 +1061,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "spawn-sim"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

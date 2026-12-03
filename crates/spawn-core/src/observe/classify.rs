@@ -171,8 +171,8 @@ pub(super) fn exited_failing(input: &JudgeInput) -> bool {
 
 /// Why a session in `state` waits, as far as the facts tell.
 ///
-/// Public so the offline `spawn-eval` replay can call the exact production
-/// derivation for the deterministic rules tier instead of keeping a copy.
+/// This is the single wait-reason derivation used by the live [`Observer`]
+/// resolution; the observer tier parity tests drive that same resolution.
 pub fn wait_reason(state: SemanticState, input: &JudgeInput) -> Option<WaitReason> {
     match state {
         SemanticState::Blocked if input.permission_pending => {

@@ -41,7 +41,7 @@ export interface GateRoom {
 type JsonObject = Record<string, unknown>;
 
 // The shared framework decoders back these two fail-soft checks: the same
-// strict object/finite-number contracts as the generated FoldSpec decoders.
+// strict object/finite-number contracts as `web/src/framework/decoders.ts`.
 // `decodeOrNull` preserves this module's historical normalization — an
 // unreadable or wrong-typed field becomes `null` rather than throwing.
 const decodeObjectOrNull = decodeOrNull(decodeRecord);
