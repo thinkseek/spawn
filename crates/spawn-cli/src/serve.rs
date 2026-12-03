@@ -926,9 +926,14 @@ fn serve_requests_with_queue(
         queue_cap,
         "serve-request",
         move |guarded: GuardedRequest| {
-            if let Err(error) = handle_captured(guarded.request, &handler) {
-                eprintln!("serve: {error}");
-            }
+            // R9 P2-3: the bundle stays intact through the handler;
+            // `GuardedRequest::handle` releases the Request before the
+            // in-flight guard decrements, including on a handler panic.
+            guarded.handle(|request| {
+                if let Err(error) = handle_captured(request, &handler) {
+                    eprintln!("serve: {error}");
+                }
+            });
         },
     );
     let mut refusals = Refusals::default();
@@ -969,9 +974,10 @@ fn serve_requests_with_queue(
         };
         // R8 P2-4: the receive-loop guard counts this request on its front
         // connection for its whole admitted lifetime. It travels inside
-        // [`GuardedRequest`] into the worker/stream thread; on a refusal
-        // path it is dropped BEFORE `busy.refuse` so the idle check sees only
-        // earlier in-flight requests on the same connection.
+        // [`GuardedRequest`] into the worker/stream thread or, on a refusal
+        // path, intact into [`BusyRefusals::refuse_guarded`] (R9 P2-3): the
+        // bundle is never unwrapped, and the count decision sees this
+        // request's own guard plus any earlier in-flight request.
         let guarded = GuardedRequest {
             request,
             _in_flight: in_flight.enter(client.abort.connection_id()),
@@ -986,18 +992,14 @@ fn serve_requests_with_queue(
                 // loop never blocks on a slow sender or answers a Request
                 // inline. R4 WI-1: the #448 overload capture is preserved on
                 // this stream-slot exhaustion path.
+                // R9 P2-3: the whole bundle (Request + its in-flight guard)
+                // moves into `refuse_guarded`; nothing is unwrapped here.
                 capture_overload();
-                let GuardedRequest {
-                    request,
-                    _in_flight: receive_guard,
-                } = guarded;
-                // Drop THIS request's own count before the idle decision.
-                drop(receive_guard);
-                busy.refuse(BusyRequest {
-                    request,
-                    reply: BusyReply::Stream(taken.err()),
-                    abort: client.abort.clone(),
-                });
+                busy.refuse_guarded(
+                    guarded,
+                    BusyReply::Stream(taken.err()),
+                    client.abort.clone(),
+                );
                 continue;
             };
             let shared = Arc::clone(shared);
@@ -1008,16 +1010,14 @@ fn serve_requests_with_queue(
                 .name("serve-stream".to_string())
                 .spawn(move || {
                     let _slot = slot;
-                    // Move the whole GuardedRequest in: the in-flight guard
-                    // stays alive until handle_captured (and the stream it
-                    // admits) finishes.
-                    let GuardedRequest {
-                        request,
-                        _in_flight: _in_flight_guard,
-                    } = guarded;
-                    if let Err(error) = handle_captured(request, &shared) {
-                        eprintln!("serve: {error}");
-                    }
+                    // R9 P2-3: move the whole GuardedRequest in and run the
+                    // handler through `handle`, so the Request is released
+                    // before the in-flight guard on every exit (panic too).
+                    guarded.handle(|request| {
+                        if let Err(error) = handle_captured(request, &shared) {
+                            eprintln!("serve: {error}");
+                        }
+                    });
                 });
             if let Err(error) = spawned {
                 server_error::capture_http(
@@ -1043,20 +1043,11 @@ fn serve_requests_with_queue(
                 // worker with the exact queue-busy body instead of responding
                 // inline. R4 WI-1: the #448 overload capture is preserved on
                 // this queue-full path too.
+                // R9 P2-3: the bundle (Request + its own in-flight guard)
+                // moves intact into `refuse_guarded`; the count decision is
+                // made from the tracker while the guard is still held.
                 capture_overload();
-                let GuardedRequest {
-                    request,
-                    _in_flight: receive_guard,
-                } = guarded;
-                // Drop THIS request's own count before the idle decision so a
-                // lone overloaded request still gets its queued 503; only a
-                // connection with an EARLIER request still in flight is shed.
-                drop(receive_guard);
-                busy.refuse(BusyRequest {
-                    request,
-                    reply: BusyReply::Queue,
-                    abort: client.abort,
-                });
+                busy.refuse_guarded(guarded, BusyReply::Queue, client.abort);
             }
         }
     }
@@ -1227,24 +1218,6 @@ impl ConnectionInFlight {
         }
     }
 
-    /// Take a guard only when `conn_id` currently has ZERO in-flight
-    /// requests. Returns `None` when the connection already has work under
-    /// way (a pipelined request behind a held one): the caller then sheds
-    /// the new refusal O(1) instead of queueing an answer the ordered
-    /// writer cannot deliver until the earlier request finishes.
-    fn try_enter_if_idle(self: &Arc<Self>, conn_id: u64) -> Option<InFlightGuard> {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(conn_id).or_insert(0);
-        if *count != 0 {
-            return None;
-        }
-        *count = 1;
-        Some(InFlightGuard {
-            tracker: Arc::clone(self),
-            conn_id,
-        })
-    }
-
     fn bump(&self, conn_id: u64, delta: usize) {
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         *counts.entry(conn_id).or_insert(0) += delta;
@@ -1260,7 +1233,9 @@ impl ConnectionInFlight {
         }
     }
 
-    #[cfg(test)]
+    /// Current per-connection in-flight count. Production refusal routing
+    /// (`BusyRefusals::refuse_guarded`) uses the `> 1` test; the unit teeth
+    /// assert the same accounting.
     fn count(&self, conn_id: u64) -> usize {
         self.counts
             .lock()
@@ -1292,24 +1267,163 @@ struct GuardedRequest {
     _in_flight: InFlightGuard,
 }
 
-/// The raw triple a receive loop hands to [`BusyRefusals::refuse`]. The
-/// receive-loop guard for this rejected request is dropped by the caller
-/// BEFORE the call so [`ConnectionInFlight::try_enter_if_idle`] sees only
-/// requests that were already in flight on the connection.
+impl GuardedRequest {
+    /// Run `f` with the wrapped [`Request`] while the in-flight guard stays
+    /// alive. Because `request` is the first field and is moved into `f`,
+    /// the Request (and its tiny_http writer) is released when `f` returns or
+    /// unwinds BEFORE `_in_flight` drops and decrements the per-connection
+    /// count (R9 P2-3). Every receive-loop ownership path goes through this
+    /// method so the drop order is structural rather than hand-ordered.
+    fn handle<F, R>(self, f: F) -> R
+    where
+        F: FnOnce(Request) -> R,
+    {
+        // R9 P2-3: destructure into an explicitly-named guard local. The
+        // Request moves into `f` and is released when the closure returns or
+        // unwinds; `in_flight_guard` stays alive in this frame until then and
+        // is dropped afterwards (or during unwind), so the count decrement
+        // always happens after the Request is gone.
+        let GuardedRequest {
+            request,
+            _in_flight: in_flight_guard,
+        } = self;
+        let result = f(request);
+        drop(in_flight_guard);
+        result
+    }
+}
+
+/// The raw triple accepted by [`BusyRefusals::refuse`] (test/legacy entry).
+/// The wrapper builds a fresh receive-loop guard for `abort`'s connection
+/// and delegates to [`BusyRefusals::refuse_guarded`]; production receive-loop
+/// callers construct the [`GuardedRequest`] once and call
+/// `refuse_guarded` directly so the guard is never unwrapped.
+#[cfg(test)]
 struct BusyRequest {
     request: Request,
     reply: BusyReply,
     abort: transport::TransportAbort,
 }
 
-/// One 503 overload item waiting for a [`BusyRefusals`] worker. `request`
-/// is declared first so its writer/Request is consumed/dropped before the
-/// in-flight guard's count decrement.
+/// One 503 overload item waiting for a [`BusyRefusals`] worker. The whole
+/// [`GuardedRequest`] bundle travels here (R9 P2-3); `answer_one` runs the
+/// answer through [`GuardedRequest::handle`], preserving Request-before-guard
+/// drop order.
 struct BusyItem {
-    request: Request,
+    guarded: GuardedRequest,
     reply: BusyReply,
     abort: transport::TransportAbort,
-    _in_flight: InFlightGuard,
+}
+
+/// R9 P1-2: a dedicated single-thread reaper for lazy-body shed cleanups.
+/// When a shed request carries a body tiny_http has not buffered
+/// (`Content-Length > 1024`, `Transfer-Encoding`, or `Connection: upgrade`),
+/// dropping its extracted writer can block inside tiny_http's `EqualReader`
+/// drain until the bridge closes. That blocking cleanup must never run on the
+/// shared receive thread (which would stall every other front connection) nor
+/// on a `serve-busy` worker (which other 503s queue behind), so the lazy
+/// bundle is handed to this lazily-spawned `"serve-shed"` thread.
+struct ShedReaper {
+    state: Arc<(Mutex<ShedState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct ShedState {
+    waiting: VecDeque<GuardedRequest>,
+    closed: bool,
+}
+
+impl Default for ShedReaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShedReaper {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(ShedState {
+                    waiting: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            thread: None,
+        }
+    }
+
+    /// Lazily spawn the single `"serve-shed"` thread. Returns `false` when
+    /// the spawn fails; the caller then drops the bundle inline (the R8
+    /// behavior, best-effort).
+    fn ensure_started(&mut self) -> bool {
+        if self.thread.is_some() {
+            return true;
+        }
+        let state = Arc::clone(&self.state);
+        match std::thread::Builder::new()
+            .name("serve-shed".to_string())
+            .spawn(move || Self::run(&state))
+        {
+            Ok(handle) => {
+                self.thread = Some(handle);
+                true
+            }
+            Err(error) => {
+                eprintln!("serve: no thread for lazy-body shed reaper: {error}");
+                false
+            }
+        }
+    }
+
+    fn push(&mut self, guarded: GuardedRequest) {
+        let (lock, cond) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiting.push_back(guarded);
+        cond.notify_one();
+    }
+
+    fn run(state: &Arc<(Mutex<ShedState>, Condvar)>) {
+        let (lock, cond) = &**state;
+        loop {
+            let guarded = {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(guarded) = state.waiting.pop_front() {
+                        break guarded;
+                    }
+                    if state.closed {
+                        // Closed and empty: every queued bundle has been
+                        // popped and released.
+                        return;
+                    }
+                    state = cond.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            // `handle` releases the extracted writer (and thus the lazy body
+            // reader) before the in-flight guard decrements; a blocked drain
+            // here only occupies the dedicated reaper thread.
+            guarded.handle(|request| drop(request.into_writer()));
+        }
+    }
+}
+
+impl Drop for ShedReaper {
+    fn drop(&mut self) {
+        {
+            let (lock, cond) = &*self.state;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            cond.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            // Drain every queued bundle first (each blocked lazy drain is
+            // unblocked by the transport abort/bridge teardown that `shed`
+            // already requested), then join so `BusyRefusals` drop does not
+            // outlive the cleanups.
+            let _ = handle.join();
+        }
+    }
 }
 
 /// The bounded, isolated 503 overload refusal pool (R4 WI-3). It is the
@@ -1323,6 +1437,8 @@ struct BusyRefusals {
     /// R8 P2-4: per-connection in-flight tracker shared with the receive
     /// loop. `Default` yields a fresh tracker via `Arc::default`.
     in_flight: Arc<ConnectionInFlight>,
+    /// R9 P1-2: off-thread cleanup for lazy-body shed bundles.
+    shed_reaper: ShedReaper,
 }
 
 #[derive(Default)]
@@ -1343,65 +1459,65 @@ impl BusyRefusals {
             queue: Arc::new(BusyQueue::default()),
             started: 0,
             in_flight,
+            shed_reaper: ShedReaper::new(),
         }
     }
 
-    /// Hand one overload request to the pool. First, if the request's front
-    /// connection already has work in flight (a pipelined request behind a
-    /// held one), shed it immediately: ask its transport to sever within
-    /// 50 ms and drop the raw writer, because the ordered tiny_http writer
-    /// could not deliver this 503 until the earlier request finished and
-    /// queueing would pin a busy worker on a stalled connection. Otherwise
-    /// take an idle guard and enqueue the item; when the queue is already at
-    /// [`MAX_BUSY_QUEUE`], shed it the same O(1) way. The receive loop never
-    /// blocks and the queue stays bounded.
+    /// Test/legacy entry for the raw triple: wrap the request with a fresh
+    /// guard for its connection and delegate to [`Self::refuse_guarded`].
+    /// Production receive-loop paths build the [`GuardedRequest`] themselves
+    /// and call `refuse_guarded` with the bundle intact.
+    #[cfg(test)]
     fn refuse(&mut self, raw: BusyRequest) {
-        let Some(in_flight) = self.in_flight.try_enter_if_idle(raw.abort.connection_id()) else {
-            let BusyRequest { request, abort, .. } = raw;
-            let severed = abort.abort_within(Duration::from_millis(50));
-            // R5 P1-1: extract the raw writer before dropping the Request so
-            // `Request::drop` does not run tiny_http's blocking synthesized
-            // 500 `respond_impl` path on the severed bridge; dropping the
-            // extracted writer closes the stream O(1).
-            drop(request.into_writer());
-            if !severed {
-                eprintln!("serve: busy refusal on an in-flight connection did not sever in 50 ms");
-            }
+        let BusyRequest {
+            request,
+            reply,
+            abort,
+        } = raw;
+        let guarded = GuardedRequest {
+            request,
+            _in_flight: self.in_flight.enter(abort.connection_id()),
+        };
+        self.refuse_guarded(guarded, reply, abort);
+    }
+
+    /// Hand one fully-bundled overload request to the pool (R9 P2-3). The
+    /// bundle already holds this request's one in-flight count for
+    /// `conn_id`. If the connection has ANOTHER request still in flight (a
+    /// pipelined request behind this one), shed the bundle immediately: the
+    /// ordered tiny_http writer could not deliver this 503 until the earlier
+    /// request finished, and queueing would pin a busy worker on a stalled
+    /// connection. Otherwise enqueue the item; when the queue is already at
+    /// [`MAX_BUSY_QUEUE`], shed it the same way. The receive loop never blocks
+    /// on a body cleanup and the queue stays bounded.
+    fn refuse_guarded(
+        &mut self,
+        guarded: GuardedRequest,
+        reply: BusyReply,
+        abort: transport::TransportAbort,
+    ) {
+        let conn_id = abort.connection_id();
+        if self.in_flight.count(conn_id) > 1 {
+            self.shed(guarded, &abort, "busy-in-flight");
             return;
-        };
-        let item = BusyItem {
-            request: raw.request,
-            reply: raw.reply,
-            abort: raw.abort,
-            _in_flight: in_flight,
-        };
+        }
         let mut state = self
             .queue
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if state.waiting.len() >= MAX_BUSY_QUEUE {
-            // At cap: do not push. Drop the lock first (the abort ask and
-            // its 50 ms gate wait must not hold the queue mutex), then shed
-            // the item O(1). The receive loop never blocks and the queue
-            // stays bounded.
+            // At cap: do not push. Drop the lock first (the abort ask and its
+            // 50 ms gate wait must not hold the queue mutex), then shed.
             drop(state);
-            let BusyItem {
-                abort,
-                request,
-                _in_flight: guard,
-                ..
-            } = item;
-            let severed = abort.abort_within(Duration::from_millis(50));
-            // The writer/Request is gone BEFORE the tracker count drops.
-            drop(request.into_writer());
-            drop(guard);
-            if !severed {
-                eprintln!("serve: busy queue cap reached and the transport did not sever in 50 ms");
-            }
+            self.shed(guarded, &abort, "busy-queue-full");
             return;
         }
-        state.waiting.push_back(item);
+        state.waiting.push_back(BusyItem {
+            guarded,
+            reply,
+            abort,
+        });
         drop(state);
         self.queue.cond.notify_one();
         if self.started < BUSY_REFUSERS {
@@ -1415,6 +1531,42 @@ impl BusyRefusals {
                     eprintln!("serve: no thread to answer busy refusals: {error}");
                 }
             }
+        }
+    }
+
+    /// Shed one refusal bundle off the receive path (R9 P1-2). Ask the
+    /// transport to sever within 50 ms — the wait is bounded and stays on the
+    /// caller — then release the request's raw writer. A request with no lazy
+    /// body drops O(1) inline; a lazy fixed-length/chunked/upgrade body whose
+    /// `EqualReader` drop may drain the unread body off the bridge is handed
+    /// to the single [`ShedReaper`] thread, so the shared receive thread (and
+    /// the busy workers) never block on a slow/stalled sender.
+    fn shed(
+        &mut self,
+        guarded: GuardedRequest,
+        abort: &transport::TransportAbort,
+        context: &'static str,
+    ) {
+        let severed = abort.abort_within(Duration::from_millis(50));
+        if !severed {
+            eprintln!(
+                "serve: busy refusal ({context}) did not sever within 50 ms; \
+                 lazy cleanup continues on the shed reaper"
+            );
+        }
+        if !request_has_lazy_body(&guarded.request) {
+            // R5 P1-1: extract the raw writer before dropping the Request so
+            // `Request::drop` does not run tiny_http's blocking synthesized
+            // 500 `respond_impl` path on the severed bridge; dropping the
+            // extracted writer closes the stream.
+            guarded.handle(|request| drop(request.into_writer()));
+            return;
+        }
+        if self.shed_reaper.ensure_started() {
+            self.shed_reaper.push(guarded);
+        } else {
+            // Reaper spawn failure: best-effort inline cleanup (R8 behavior).
+            guarded.handle(|request| drop(request.into_writer()));
         }
     }
 }
@@ -1463,33 +1615,34 @@ impl BusyQueue {
     /// `Connection: close` response with the close sentinel (R4 WI-2/WI-3,
     /// R5 P1-5).
     fn answer_one(item: BusyItem) {
-        // Destructure so the in-flight guard is an explicit local whose drop
-        // is ordered AFTER the Request has been consumed by the answer below
-        // (R8 P2-4: the count must not decrement before the 503 is written).
+        // R9 P2-3: the bundle stays intact; `GuardedRequest::handle` runs
+        // the answer with the guard alive and releases the Request before the
+        // guard's count decrement, including if the answer unwinds.
         let BusyItem {
-            request,
+            guarded,
             reply,
             abort,
-            _in_flight: in_flight_guard,
         } = item;
         let message = reply.message();
-        if !request_has_lazy_body(&request) {
-            let _guard = abort.arm_abort_at(Instant::now() + BUSY_REPLY_DEADLINE);
-            let result = request.respond(json_response_plain(503, &json!({ "error": message })));
-            if let Err(error) = result {
-                eprintln!("serve: busy refusal answer failed: {error}");
+        guarded.handle(|request| {
+            if !request_has_lazy_body(&request) {
+                let _guard = abort.arm_abort_at(Instant::now() + BUSY_REPLY_DEADLINE);
+                let result =
+                    request.respond(json_response_plain(503, &json!({ "error": message })));
+                if let Err(error) = result {
+                    eprintln!("serve: busy refusal answer failed: {error}");
+                }
+            } else if let Err(error) = respond_terminal_json(
+                request,
+                &abort,
+                503,
+                "Service Unavailable",
+                message,
+                BUSY_REPLY_DEADLINE,
+            ) {
+                eprintln!("serve: terminal busy refusal failed: {error}");
             }
-        } else if let Err(error) = respond_terminal_json(
-            request,
-            &abort,
-            503,
-            "Service Unavailable",
-            message,
-            BUSY_REPLY_DEADLINE,
-        ) {
-            eprintln!("serve: terminal busy refusal failed: {error}");
-        }
-        drop(in_flight_guard);
+        });
     }
 }
 
@@ -12411,8 +12564,9 @@ mod tests {
             let client_handle = peers
                 .client(&request)
                 .unwrap_or_else(|| panic!("queued request {i} has a registered relay peer"));
-            // R8 P2-4: each directly queued item carries its connection's
-            // in-flight guard exactly as the receive loop would attach one.
+            // R8 P2-4/R9 P2-3: each directly queued item carries its
+            // connection's in-flight guard inside a GuardedRequest exactly as
+            // the receive loop would attach one.
             let in_flight_guard = busy.in_flight.enter(client_handle.abort.connection_id());
             busy.queue
                 .state
@@ -12420,10 +12574,12 @@ mod tests {
                 .unwrap()
                 .waiting
                 .push_back(super::BusyItem {
-                    request,
+                    guarded: super::GuardedRequest {
+                        request,
+                        _in_flight: in_flight_guard,
+                    },
                     reply: super::BusyReply::Queue,
                     abort: client_handle.abort.clone(),
-                    _in_flight: in_flight_guard,
                 });
             clients.push(client);
         }
@@ -12643,7 +12799,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2100));
 
         // A2 reaches the busy refusal path while its connection is not idle:
-        // the tracker rejects the idle entry and refuse sheds synchronously.
+        // the raw wrapper attaches A2's own guard (count 2 with A1's held
+        // guard), `refuse_guarded` sees `count > 1` and sheds synchronously
+        // through the bundle's `handle` (R9 P2-3/P1-2).
         let shed_start = Instant::now();
         busy.refuse(super::BusyRequest {
             request: pipelined_request,
@@ -12665,7 +12823,7 @@ mod tests {
         assert_eq!(
             busy.in_flight.count(held_relay_id),
             1,
-            "the shed refusal takes no guard; A1's count remains"
+            "A2's bundled guard is consumed by the inline shed; only A1's held count remains"
         );
 
         // The shared front connection is reset by A2's shed abort.
@@ -12736,17 +12894,26 @@ mod tests {
         );
 
         let answer_start = Instant::now();
-        busy.refuse(super::BusyRequest {
+        // R9 P2-4 (Fix 5): build B1's bundle explicitly and assert the exact
+        // one-count accounting on the test thread BEFORE handing it to
+        // `refuse_guarded`, which wakes the live serve-busy worker. A
+        // count==1 assertion after the call would race that worker, which may
+        // already have written B1's 503 and dropped the guard.
+        let b1_guarded = super::GuardedRequest {
             request: fresh_request,
-            reply: super::BusyReply::Queue,
-            abort: fresh_peer.abort.clone(),
-        });
-        assert_eq!(busy.started, 1, "the idle refusal starts one busy worker");
+            _in_flight: busy.in_flight.enter(fresh_relay_id),
+        };
         assert_eq!(
             busy.in_flight.count(fresh_relay_id),
             1,
-            "the queued item holds B's in-flight guard"
+            "the un-woken B1 bundle holds exactly one in-flight count"
         );
+        busy.refuse_guarded(
+            b1_guarded,
+            super::BusyReply::Queue,
+            fresh_peer.abort.clone(),
+        );
+        assert_eq!(busy.started, 1, "the idle refusal starts one busy worker");
 
         let (status, head, body) = read_one_http_response(&mut fresh_conn);
         assert_eq!(status, 503, "B1 gets a prompt 503: {head}");
@@ -12788,12 +12955,250 @@ mod tests {
             "A's count drains when A1's guard is released"
         );
 
+        // R9 P2-4 (Fix 5): a deterministic count==1 tooth on a bundle that is
+        // NEVER queued or handed to a worker — a fresh conn C request held by
+        // the test thread. No background worker can race this count; releasing
+        // the bundle through `handle` drains C back to 0.
+        let mut c_conn = std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("connect deterministic held-bundle conn C");
+        c_conn
+            .write_all(
+                format!(
+                    "POST /api/r8-pipe-c1 HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 0\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write C1");
+        let c_request = server.recv().expect("recv C1");
+        let c_peer = peers
+            .client(&c_request)
+            .expect("C1 has a registered relay peer");
+        let c_id = c_peer.abort.connection_id();
+        let c_guarded = super::GuardedRequest {
+            request: c_request,
+            _in_flight: busy.in_flight.enter(c_id),
+        };
+        assert_eq!(
+            busy.in_flight.count(c_id),
+            1,
+            "an un-woken held GuardedRequest counts exactly one"
+        );
+        c_guarded.handle(|request| drop(request.into_writer()));
+        assert_eq!(
+            busy.in_flight.count(c_id),
+            0,
+            "releasing the held bundle through handle drains C"
+        );
+        drop(c_conn);
+
         // A1 was never answered; extract and drop its tiny_http writer O(1)
         // (the same non-blocking cleanup the shed path uses) rather than
         // running Request's synthesized-error drop on the torn bridge.
         drop(held_request.into_writer());
         drop(held_conn);
         drop(fresh_conn);
+    }
+
+    /// R9 P1-2 (Codex R8 P1-2): a lazy `Content-Length: 4096` request whose
+    /// body never arrives makes tiny_http's `EqualReader::drop` drain block
+    /// while the bridge stays open. `BusyRefusals::shed` must return in well
+    /// under 150 ms on the caller thread (the bounded 50 ms abort wait plus a
+    /// reaper handoff), move the blocking writer cleanup onto the dedicated
+    /// `"serve-shed"` thread while the bundle's count stays at 1, and drain
+    /// the bundle to count 0 once the live relay aborts the connection and
+    /// shuts the bridge write side (giving the blocked EqualReader EOF).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r9_busy_refusal_lazy_body_shed_reaper_returns_fast_and_drains() {
+        use std::io::Write as _;
+        const FAKE_CONN_ID: u64 = 9_001_001;
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen lazy-shed test server");
+        let port = server.address().port();
+        let peers = server.peers();
+        let mut busy = super::BusyRefusals::default();
+
+        // A headers-only lazy request: CL 4096 (> 1024) selects EqualReader;
+        // no body bytes are sent and the front client stays open, so the
+        // relay keeps the bridge to tiny_http open and the EqualReader drop
+        // would block in its drain loop.
+        let mut lazy_client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect lazy shed client");
+        lazy_client.set_nodelay(true).expect("lazy client nodelay");
+        lazy_client
+            .write_all(
+                format!(
+                    "POST /api/r9-lazy-shed HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 4096\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write lazy headers only");
+        let lazy_request = server.recv().expect("recv lazy request");
+        assert!(
+            super::request_has_lazy_body(&lazy_request),
+            "Content-Length: 4096 must classify as a lazy body"
+        );
+        let lazy_peer = peers
+            .client(&lazy_request)
+            .expect("lazy request has a registered relay peer");
+
+        // Inert abort handle: its 50 ms wait times out (no relay drains the
+        // door and the fresh gate never severs), deterministically exercising
+        // the `!severed` branch of `shed` without touching a live relay.
+        let fake_abort = super::transport::TransportAbort::test_unresponsive(FAKE_CONN_ID);
+        let guarded = super::GuardedRequest {
+            request: lazy_request,
+            _in_flight: busy.in_flight.enter(FAKE_CONN_ID),
+        };
+        assert_eq!(busy.in_flight.count(FAKE_CONN_ID), 1);
+
+        let shed_start = Instant::now();
+        busy.shed(guarded, &fake_abort, "r9-lazy-test");
+        let shed_elapsed = shed_start.elapsed();
+        assert!(
+            shed_elapsed < Duration::from_millis(150),
+            "lazy shed must return on the caller thread in <150 ms (50 ms abort budget + \
+             reaper handoff), took {shed_elapsed:?}"
+        );
+        assert_eq!(
+            busy.in_flight.count(FAKE_CONN_ID),
+            1,
+            "the reaper owns the bundle and its guard while the blocked drain is pending"
+        );
+        assert!(
+            busy.shed_reaper.thread.is_some(),
+            "the lazy bundle spawned the dedicated serve-shed reaper"
+        );
+
+        // The cleanup is genuinely still blocked on the open bridge: the
+        // count must not drain while no EOF has reached the EqualReader.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            busy.in_flight.count(FAKE_CONN_ID),
+            1,
+            "the EqualReader drain stays blocked off-thread until the bridge closes"
+        );
+
+        // Close the bridge as production abort teardown does: ask the LIVE
+        // relay for the lazy connection (the shed's fake abort touched no
+        // relay). `client_gone` shuts the bridge write side, so the reaper's
+        // EqualReader read sees EOF and the bundle (Request then guard) drops.
+        let severed = lazy_peer.abort.abort_within(Duration::from_secs(5));
+        assert!(severed, "the live relay severs the lazy connection");
+
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while busy.in_flight.count(FAKE_CONN_ID) != 0 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            busy.in_flight.count(FAKE_CONN_ID),
+            0,
+            "the serve-shed reaper drained the lazy bundle after bridge EOF"
+        );
+
+        drop(lazy_client);
+        // Dropping BusyRefusals closes the reaper state and joins the idle
+        // `"serve-shed"` thread after it drains.
+        drop(busy);
+    }
+
+    /// R9 P2-3 (Codex R8 P2-3): `GuardedRequest::handle` keeps the
+    /// in-flight guard alive for the whole closure and releases the Request
+    /// before the guard decrements — on the normal path and when the closure
+    /// panics under `catch_unwind`. The count is 1 inside the closure and 0
+    /// after `handle` returns / the unwind is caught, so no path leaks the
+    /// per-connection count by unwrapping the bundle.
+    #[test]
+    fn r9_guarded_request_handle_releases_guard_after_request_even_on_panic() {
+        use std::io::Write as _;
+        const ID_OK: u64 = 9_002_001;
+        const ID_PANIC: u64 = 9_002_002;
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen handle-order test server");
+        let port = server.address().port();
+        let tracker = Arc::new(super::ConnectionInFlight::new());
+
+        // Normal path: count bracketing around the closure.
+        let mut client_ok =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect handle-ok client");
+        client_ok
+            .write_all(
+                format!(
+                    "POST /api/r9-handle-ok HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 0\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write handle-ok request");
+        let request_ok = server.recv().expect("recv handle-ok request");
+        let guarded_ok = super::GuardedRequest {
+            request: request_ok,
+            _in_flight: tracker.enter(ID_OK),
+        };
+        assert_eq!(tracker.count(ID_OK), 1);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_inside = Arc::clone(&ran);
+        guarded_ok.handle(|request| {
+            assert_eq!(
+                tracker.count(ID_OK),
+                1,
+                "the guard is held while the closure owns the Request"
+            );
+            // Production cleanup shape: extract and drop the raw writer.
+            drop(request.into_writer());
+            ran_inside.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            tracker.count(ID_OK),
+            0,
+            "the guard decrements only after handle's closure completes"
+        );
+        drop(client_ok);
+
+        // Panicking closure under catch_unwind: the bundle unwinds and the
+        // guard is still released before catch_unwind returns.
+        let mut client_panic =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect handle-panic client");
+        client_panic
+            .write_all(
+                format!(
+                    "POST /api/r9-handle-panic HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 0\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write handle-panic request");
+        let request_panic = server.recv().expect("recv handle-panic request");
+        let guarded_panic = super::GuardedRequest {
+            request: request_panic,
+            _in_flight: tracker.enter(ID_PANIC),
+        };
+        assert_eq!(tracker.count(ID_PANIC), 1);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guarded_panic.handle(|_request| {
+                assert_eq!(tracker.count(ID_PANIC), 1);
+                panic!("r9 drop-order tooth");
+            });
+        }));
+        assert!(
+            caught.is_err(),
+            "the closure panic propagates through handle"
+        );
+        assert_eq!(
+            tracker.count(ID_PANIC),
+            0,
+            "the in-flight guard is released during unwind even when the closure panics"
+        );
+        drop(client_panic);
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

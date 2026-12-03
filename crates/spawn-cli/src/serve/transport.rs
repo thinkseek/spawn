@@ -481,6 +481,31 @@ impl TransportAbort {
         self.gate.wait(Reached::Severed, at_most)
     }
 
+    /// R9 P1-2 test harness: an abort handle whose door has NO relay thread
+    /// draining its ask queue and whose fresh gate never reaches Severed, so
+    /// [`TransportAbort::abort_within`] waits the full budget and returns
+    /// `false`. The ShedReaper timing tooth uses it to exercise the
+    /// non-severed lazy-shed path deterministically without touching a live
+    /// relay. The ask is queued on the inert door and the wake byte is
+    /// written to a pair nobody reads; both ends are nonblocking so the
+    /// wake write can never block.
+    #[cfg(test)]
+    pub(super) fn test_unresponsive(connection: u64) -> Self {
+        let (wake, woken) = UnixStream::pair().expect("a door wake socket pair");
+        let _ = wake.set_nonblocking(true);
+        let _ = woken.set_nonblocking(true);
+        Self {
+            connection,
+            gate: Arc::new(Gate::new()),
+            door: Arc::new(Door {
+                wake,
+                asks: Mutex::new(Vec::new()),
+                halt: OnceLock::new(),
+                until: OnceLock::new(),
+            }),
+        }
+    }
+
     /// Begin a terminal raw-JSON close (R4 WI-2). Mints the 45-byte sentinel,
     /// registers the begin ack and asks the relay to move the connection to
     /// [`Connection::Closing`]: the peer entry is removed immediately and the
@@ -2501,6 +2526,25 @@ impl Upgrading {
     fn handshake_expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started) >= UPGRADE_HANDSHAKE_TIMEOUT
     }
+
+    /// R9 P2-2: the unified deadline verdict for every upgrade checkpoint.
+    /// The 10 s handshake budget maps to [`UpgradeRefused::Missing`] (the
+    /// grant never happened and the bridge/101 handoff is incomplete); any
+    /// other governing deadline (bound stream deadline or tokenized abort)
+    /// maps to [`UpgradeRefused::Severed`]. Checking the handshake first
+    /// means a handshake expiry immediately before a queued-tail flush is
+    /// reported `Missing` and the flush is skipped entirely (zero partial
+    /// `101` bytes), instead of the old single `any_deadline_expired` sample
+    /// that could miss the handshake and write the tail.
+    fn expired_reason(&self, clocks: Clocks) -> Option<UpgradeRefused> {
+        if self.handshake_expired(clocks.monotonic) {
+            Some(UpgradeRefused::Missing)
+        } else if self.open.any_deadline_expired(clocks) {
+            Some(UpgradeRefused::Severed)
+        } else {
+            None
+        }
+    }
 }
 
 /// One connection, as far as it has got.
@@ -3535,26 +3579,26 @@ impl Relay {
         bridge_ready: bool,
         clock: &mut impl FnMut() -> Clocks,
     ) -> Option<Connection> {
-        // R7 P2-6 point (1): the 10 s handshake budget already elapsed before
-        // this turn does anything. Refuse Missing (the grant never happened)
-        // before any filtered byte is written.
-        let now = clock().monotonic;
-        if up.handshake_expired(now) {
-            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        // R9 P2-2: every checkpoint uses the unified verdict. At entry the
+        // 10 s handshake budget (-> Missing) or any governing deadline
+        // (-> Severed) may already have elapsed; refuse before any filtered
+        // byte is written.
+        if let Some(reason) = up.expired_reason(clock()) {
+            return self.upgrade_fail(up, reason);
         }
-        // R6 P2-1: a tokenized abort deadline (or the bound stream deadline)
-        // already expired before this turn does anything: refuse the handoff
-        // Severed immediately, before any filtered byte is written.
-        if up.open.any_deadline_expired(clock()) {
-            return self.upgrade_fail(up, UpgradeRefused::Severed);
-        }
-        // Flush queued `101` bytes to the client before waiting/read; the
-        // deadline is read afresh immediately before this write.
-        if !up.open.down.is_empty()
-            && (up.open.any_deadline_expired(clock())
-                || up.open.down.flush(&up.open.client).is_err())
-        {
-            return self.upgrade_fail(up, UpgradeRefused::Severed);
+        // Flush queued `101` bytes to the client before waiting/read. R9
+        // P2-2: the unified deadline verdict is sampled afresh immediately
+        // before the flush, INSIDE the non-empty-tail guard, so a handshake
+        // expiry landing between the turn entry and this write refuses
+        // `Missing` and writes ZERO tail bytes (the old combined guard only
+        // sampled `any_deadline_expired` and could flush a partial 101).
+        if !up.open.down.is_empty() {
+            if let Some(reason) = up.expired_reason(clock()) {
+                return self.upgrade_fail(up, reason);
+            }
+            if up.open.down.flush(&up.open.client).is_err() {
+                return self.upgrade_fail(up, UpgradeRefused::Severed);
+            }
         }
         // With a client-ready wake (POLLIN data/FIN/HUP, or POLLOUT while a
         // filtered tail is queued — the wait mask is OUT|IN in that case,
@@ -3610,17 +3654,11 @@ impl Relay {
                     // Only the filtered bytes (grant line stripped) are ever
                     // written to the real client or held for a partial write.
                     let filtered = up.filter.feed(chunk);
-                    // Fresh deadline verdict immediately before the direct
-                    // client write (R6 P2-1: includes tokenized aborts).
-                    if up.open.any_deadline_expired(clock()) {
-                        return self.upgrade_fail(up, UpgradeRefused::Severed);
-                    }
-                    // R7 P2-6 point (2): re-check the handshake budget on the
-                    // fresh turn clock immediately before writing filtered
-                    // 101 bytes to the client.
-                    let now = clock().monotonic;
-                    if up.handshake_expired(now) {
-                        return self.upgrade_fail(up, UpgradeRefused::Missing);
+                    // R9 P2-2: one unified fresh verdict immediately before
+                    // the direct client write — handshake timeout is Missing,
+                    // any tokenized/stream deadline is Severed.
+                    if let Some(reason) = up.expired_reason(clock()) {
+                        return self.upgrade_fail(up, reason);
                     }
                     match send(&up.open.client, &filtered) {
                         Ok(sent) => up.open.down.keep(&filtered[sent..]),
@@ -3631,32 +3669,23 @@ impl Relay {
                 Err(_) => return self.upgrade_fail(up, UpgradeRefused::Missing),
             }
         }
-        // R7 P2-6 point (3): the handshake budget may have elapsed while the
-        // bridge read/filter/send above ran; fail before flushing a partial
-        // 101 tail to the client.
-        let now = clock().monotonic;
-        if up.handshake_expired(now) {
-            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        // R9 P2-2: flush the tail a partial direct write left. The unified
+        // verdict is sampled immediately before the flush inside the
+        // non-empty-tail guard, so a handshake expiry during the bridge
+        // read/filter/send above refuses Missing without writing the tail.
+        if !up.open.down.is_empty() {
+            if let Some(reason) = up.expired_reason(clock()) {
+                return self.upgrade_fail(up, reason);
+            }
+            if up.open.down.flush(&up.open.client).is_err() {
+                return self.upgrade_fail(up, UpgradeRefused::Severed);
+            }
         }
-        // Flush the tail a partial direct write left, again with a fresh
-        // deadline check before the write (R6 P2-1: tokenized aborts too).
-        if !up.open.down.is_empty()
-            && (up.open.any_deadline_expired(clock())
-                || up.open.down.flush(&up.open.client).is_err())
-        {
-            return self.upgrade_fail(up, UpgradeRefused::Severed);
-        }
-        // R6 P2-1: never grant the lease if a deadline fired while the
-        // filtered block was completing/flushing.
-        if up.open.any_deadline_expired(clock()) {
-            return self.upgrade_fail(up, UpgradeRefused::Severed);
-        }
-        // R7 P2-6 point (4): final handshake-budget verdict immediately
-        // before the grant. The post-grant check below remains as a backstop
-        // for the clock value carried into the turn.
-        let now = clock().monotonic;
-        if up.handshake_expired(now) {
-            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        // R9 P2-2: final unified verdict immediately before the grant — never
+        // grant the lease if the handshake budget or any governing deadline
+        // fired while the filtered block was completing/flushing.
+        if let Some(reason) = up.expired_reason(clock()) {
+            return self.upgrade_fail(up, reason);
         }
         // Grant once the filter has passed the whole header block (grant
         // line stripped, empty line forwarded) and every filtered byte is
@@ -3664,8 +3693,11 @@ impl Relay {
         if up.filter.complete() && up.open.down.is_empty() {
             return self.upgrade_grant(up);
         }
-        if clock().monotonic.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT {
-            return self.upgrade_fail(up, UpgradeRefused::Missing);
+        // R9 P2-2: post-grant-condition fallback backstop for a deadline
+        // that elapsed after the pre-grant verdict but while the grant
+        // conditions were not yet met this turn.
+        if let Some(reason) = up.expired_reason(clock()) {
+            return self.upgrade_fail(up, reason);
         }
         Some(Connection::Upgrading(up))
     }
@@ -3776,7 +3808,14 @@ impl Relay {
             let next = match self.connections.remove(&id) {
                 Some(Connection::Open(open)) => self.client_gone(open),
                 Some(Connection::Upgrading(up)) => {
-                    self.upgrade_fail(up, UpgradeRefused::Severed);
+                    // R9 P2-2: the expire sweep may reap an Upgrading solely
+                    // because the 10 s handshake budget elapsed; that is a
+                    // Missing handoff (grant never happened), not a Severed
+                    // gate. Any other deadline keeps the historical Severed.
+                    let reason = up
+                        .expired_reason(Clocks::now())
+                        .unwrap_or(UpgradeRefused::Severed);
+                    self.upgrade_fail(up, reason);
                     None
                 }
                 Some(Connection::Closing(closing)) => self.client_gone(closing.open),

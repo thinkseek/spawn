@@ -2286,6 +2286,29 @@ fn apply_drain_close_latch(down: &mut CloseDown, now: Instant) {
     down.since = now;
 }
 
+/// R9 P1-1/P2-1: account for one successful [`WsOut::flush`] write against
+/// an in-flight close. A positive write renews the close-grace anchor ONLY
+/// while the grace has not already elapsed at `flush_now` — a flush that
+/// completes after the 2 s backstop expired must not resurrect the session
+/// (the loop's pre-flush grace check is the primary bound; this guard keeps
+/// the renewal itself honest). Once the flush has drained the whole queue
+/// (`out_flushed` == [`WsOut::is_flushed`]), progress extension is disarmed:
+/// later writes (e.g. Pong frames queued by a client that keeps pinging
+/// after the server Close) must not keep moving the anchor.
+fn note_close_write_progress(
+    down: &mut CloseDown,
+    written: usize,
+    out_flushed: bool,
+    flush_now: Instant,
+) {
+    if written > 0 && down.extend_on_progress && !close_grace_elapsed(down, flush_now) {
+        down.since = flush_now;
+    }
+    if out_flushed {
+        down.extend_on_progress = false;
+    }
+}
+
 /// Whether the principal's stream deadline has passed, evaluated against a
 /// FRESH clock reading (never a frozen `Instant` captured at session start).
 fn deadline_expired(deadline: StreamDeadline) -> bool {
@@ -2542,6 +2565,16 @@ fn run_session(
         // the deadline at every loop top immediately before a write and
         // returns FlushError::Expired; the teardown detaches herdr and
         // resets the socket with linger zero.
+        // R9 P1-1/P2-1: bound a closing session against a grace that
+        // expired while the previous poll/flush cycle ran. Checked with a
+        // FRESH clock immediately before every flush so a post-expiry flush
+        // (including Pong bytes queued by post-Close client Pings) can
+        // neither write nor renew the anchor.
+        if let Some(down) = closing.as_ref()
+            && close_grace_elapsed(down, Instant::now())
+        {
+            return;
+        }
         match out.flush(&mut client, deadline) {
             Ok(written) => {
                 let flush_now = Instant::now();
@@ -2551,15 +2584,11 @@ fn run_session(
                     &mut write_stall_since,
                     flush_now,
                 );
-                // R8 P1-1: a positive write while a progress-extended
-                // preservation close is in flight restarts the close-grace
-                // window at this flush, so a slow active reader is not cut
-                // off at the fixed 2 s anchor.
-                if written > 0
-                    && let Some(down) = closing.as_mut()
-                    && down.extend_on_progress
-                {
-                    down.since = flush_now;
+                // R8 P1-1 / R9 P1-1: progress-anchor renewal goes through the
+                // pure helper, which refuses to renew after grace expiry and
+                // disarms extension once the queue is fully drained.
+                if let Some(down) = closing.as_mut() {
+                    note_close_write_progress(down, written, out.is_flushed(), flush_now);
                 }
             }
             Err(FlushError::Expired) => {
@@ -2627,7 +2656,10 @@ fn run_session(
             if push_herdr {
                 fds.push(PollFd::new(herdr, herdr_events));
             }
-            let timeout = poll_timeout(deadline, closing.as_ref(), now);
+            // R9 P2-1: the close-grace remaining window must be computed
+            // from a FRESH clock at the poll call, not the loop-entry `now`
+            // captured before the top-of-loop flush and herdr drain.
+            let timeout = poll_timeout(deadline, closing.as_ref(), Instant::now());
             match poll(&mut fds[..], Some(&timeout)) {
                 Ok(_) => Ok((fds[0].revents(), fds.get(1).map(PollFd::revents))),
                 Err(error) => Err(error),
@@ -2644,6 +2676,15 @@ fn run_session(
 
         // Service writability immediately after the wait; the deadline is
         // re-checked inside the flush loop against a fresh clock.
+        // R9 P1-1/P2-1: the poll wait (up to TICK_MILLIS, or the close
+        // grace remainder) may have crossed CLOSE_GRACE; re-check with a
+        // fresh clock before this flush so a post-expiry tail/Pong write
+        // cannot slip through and renew the anchor.
+        if let Some(down) = closing.as_ref()
+            && close_grace_elapsed(down, Instant::now())
+        {
+            return;
+        }
         match out.flush(&mut client, deadline) {
             Ok(written) => {
                 let flush_now = Instant::now();
@@ -2653,12 +2694,10 @@ fn run_session(
                     &mut write_stall_since,
                     flush_now,
                 );
-                // R8 P1-1: same progress-anchor refresh as the loop-top flush.
-                if written > 0
-                    && let Some(down) = closing.as_mut()
-                    && down.extend_on_progress
-                {
-                    down.since = flush_now;
+                // R8 P1-1 / R9 P1-1: same helper-governed renewal as the
+                // loop-top flush (expiry guard + drain disarm).
+                if let Some(down) = closing.as_mut() {
+                    note_close_write_progress(down, written, out.is_flushed(), flush_now);
                 }
             }
             Err(FlushError::Expired) => {
@@ -2789,6 +2828,16 @@ fn run_session(
                         }
                     }
                     WsEvent::Ping(payload) => {
+                        // R9 P1-1: after the terminal Close is queued we must
+                        // not answer further client Pings. A Pong queued here
+                        // would be a positive flush write that (under the R8
+                        // renewal rule) kept moving the close-grace anchor
+                        // indefinitely while a client spammed Pings and never
+                        // echoed the Close. Post-Close Pings are discarded,
+                        // mirroring the Text arm's `close_sent` gate.
+                        if close_sent {
+                            continue;
+                        }
                         if !out.push_pong(&payload) {
                             protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
                             break;
@@ -5641,5 +5690,246 @@ mod tests {
         spawn_core::server_error::flush_sink();
         spawn_core::server_error::uninstall();
         println!("R8_PANIC_CHILD_OK");
+    }
+
+    // ───────────── R9 P1-1/P2-1: close bound against post-Close Pings ─────────────
+
+    /// R9 P1-1/P2-1 pure tooth (a): a positive flush write whose instant is
+    /// already past `CLOSE_GRACE` must not refresh the close anchor.
+    #[test]
+    fn r9_note_close_write_progress_expired_write_does_not_renew() {
+        let t0 = Instant::now();
+        let mut down = r8_test_close_down(t0, true);
+        let expired_flush = t0 + Duration::from_millis(2001);
+        assert!(close_grace_elapsed(&down, expired_flush));
+        note_close_write_progress(&mut down, 16, false, expired_flush);
+        assert_eq!(
+            down.since, t0,
+            "a post-expiry flush must not renew the close anchor"
+        );
+        assert!(
+            down.extend_on_progress,
+            "a non-draining flush leaves extension armed"
+        );
+    }
+
+    /// R9 P1-1/P2-1 pure tooth (b): a flush that drains the whole queue
+    /// (`out_flushed`) clears `extend_on_progress`; every later positive
+    /// write (e.g. a queued Pong) then cannot move the anchor.
+    #[test]
+    fn r9_note_close_write_progress_flushed_disarms_extension() {
+        let t0 = Instant::now();
+        let mut down = r8_test_close_down(t0, true);
+        let first_flush = t0 + Duration::from_millis(100);
+        note_close_write_progress(&mut down, 4, true, first_flush);
+        assert_eq!(down.since, first_flush);
+        assert!(
+            !down.extend_on_progress,
+            "a fully drained flush must disarm progress extension"
+        );
+        let later_flush = t0 + Duration::from_millis(1500);
+        note_close_write_progress(&mut down, 32, false, later_flush);
+        assert_eq!(
+            down.since, first_flush,
+            "a disarmed close must not renew on later writes"
+        );
+    }
+
+    /// R9 P1-1 end-to-end tooth: after the server's terminal 1000 Close is
+    /// on the wire, a client that continuously sends masked WS Ping frames
+    /// and never echoes the Close must receive ZERO Pong frames, and
+    /// `run_session` must return at the `CLOSE_GRACE` backstop (~2 s)
+    /// rather than staying alive. On the R8 code the Ping arm queued a Pong
+    /// per Ping and the positive Pong flushes renewed the progress anchor
+    /// indefinitely (the test would hang); the R9 Ping gate plus the
+    /// helper's expiry/drain guards make the session exit at ~2 s.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    fn r9_run_session_post_close_pings_get_no_pong_and_grace_exits() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            // The herdr side closes immediately: the session translates the
+            // channel-7 WIRE_CLOSE into the preserved empty-reason 1000
+            // Close as its terminal WS frame.
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty Herdr Close");
+            conn.flush().expect("mock flushes the Herdr Close");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "term-ping", 80, 24)
+            .expect("HerdrAttachStream::open against the post-close-ping mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect ping browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        // Reader thread: collect every server byte until EOF/reset/timeout.
+        let reader_browser = browser
+            .try_clone()
+            .expect("clone browser for the wire reader");
+        let reader = std::thread::spawn(move || {
+            let mut stream = reader_browser;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .expect("reader timeout");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                // A positive read is collected; clean EOF (`Ok(0)`), reset, or
+                // the 15 s read timeout all end collection. The assertions
+                // below decide whether the captured wire is right.
+                let read = match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => read,
+                    _ => break,
+                };
+                seen.extend_from_slice(&chunk[..read]);
+            }
+            seen
+        });
+
+        // Ping spammer: masked 4-byte Pings every 20 ms until the session
+        // ends (write failure) or an 8 s safety deadline. The fixed payload
+        // makes any stray server Pong unambiguous in the raw frame walk.
+        let ping_writer = browser
+            .try_clone()
+            .expect("clone browser for the Ping writer");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let pinger = std::thread::spawn(move || {
+            let mut writer = ping_writer;
+            let frame = masked_frame(OP_PING, true, b"ping", [0x5A, 0x5B, 0x5C, 0x5D]);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut sent = 0usize;
+            while !stop_for_thread.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if writer.write_all(&frame).is_err() {
+                    break;
+                }
+                sent += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            sent
+        });
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "term-ping",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+
+        assert!(
+            elapsed >= Duration::from_millis(1800),
+            "the CLOSE_GRACE backstop (~2 s) must run before exit; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "post-Close Pings must not keep the session alive; elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("wire reader thread joined");
+        let pings_sent = pinger.join().expect("Ping spammer thread joined");
+        assert!(
+            pings_sent >= 20,
+            "the spammer must send a steady Ping stream before the ~2 s exit; sent={pings_sent}"
+        );
+
+        // Walk the server->client UNMASKED WS frames IN ORDER and count
+        // opcodes. The R9 tooth is positional: Pings answered BEFORE the
+        // terminal Close are normal (the spammer starts before the session
+        // processes the mock Herdr Close); the fix under test is that NO Pong
+        // is written AFTER `close_sent` — the flood of Pings during the ~2 s
+        // close grace must all be ignored.
+        let mut pos = 0usize;
+        let mut pong_frames = 0usize;
+        let mut pong_after_close = 0usize;
+        let mut close_frames = 0usize;
+        let mut text_frames = 0usize;
+        let mut close_seen = false;
+        while pos + 2 <= seen.len() {
+            let first = seen[pos];
+            let second = seen[pos + 1];
+            assert_eq!(second & 0x80, 0, "server frames must be unmasked");
+            let opcode = first & 0x0f;
+            let mut len = (second & 0x7f) as usize;
+            pos += 2;
+            if len == 126 {
+                assert!(pos + 2 <= seen.len(), "truncated 126 length");
+                len = u16::from_be_bytes(seen[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+            } else if len == 127 {
+                assert!(pos + 8 <= seen.len(), "truncated 127 length");
+                len = u64::from_be_bytes(seen[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+            }
+            assert!(
+                pos + len <= seen.len(),
+                "truncated WS payload: need {len} at {pos}; wire={seen:?}"
+            );
+            match opcode {
+                OP_PONG => {
+                    pong_frames += 1;
+                    if close_seen {
+                        pong_after_close += 1;
+                    }
+                }
+                OP_CLOSE => {
+                    close_frames += 1;
+                    close_seen = true;
+                }
+                OP_TEXT => text_frames += 1,
+                _ => {}
+            }
+            pos += len;
+        }
+        assert_eq!(
+            pong_after_close,
+            0,
+            "zero Pong frames may be written after the server Close (total pre-close \
+             Pongs={pong_frames}); wire head={:?}",
+            &seen[..seen.len().min(256)]
+        );
+        assert_eq!(
+            close_frames,
+            1,
+            "exactly one terminal Close frame; wire tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+        assert!(
+            text_frames >= 1,
+            "the initial ready TEXT frame must be present; wire={seen:?}"
+        );
+        assert!(
+            seen.ends_with(&[0x88, 0x02, 0x03, 0xE8]),
+            "the exact empty-reason 1000 Close must be the final wire bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

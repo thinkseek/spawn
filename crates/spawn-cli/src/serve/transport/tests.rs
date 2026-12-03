@@ -4064,10 +4064,12 @@ fn r7_upgrading_handshake_timeout_fails_missing_before_grant() {
 /// `upgrading_turn_with_clock` with a clock that stays `started + 500 ms`
 /// (inside the 10 s budget) for the first `stale_from_call - 1` readings
 /// and reads `started + UPGRADE_HANDSHAKE_TIMEOUT + 1 ms` (expired) from
-/// the `stale_from_call`-th reading on. Clock call order on the full
-/// bridge-read path is: 1 entry handshake, 2 entry deadline, 3 pre-send
-/// deadline, 4 pre-send handshake, 5 post-read handshake, 6 pre-grant
-/// deadline, 7 pre-grant handshake.
+/// the `stale_from_call`-th reading on. R9 P2-2 collapsed every checkpoint
+/// onto one `Upgrading::expired_reason(clock())` reading; on the full
+/// bridge-read path with an empty client tail the call order is:
+/// 1 entry verdict (CP1), 2 pre-`send(101)` verdict after the bridge
+/// filter (CP3), 3 pre-grant verdict (CP5). The queued-tail checkpoints
+/// (CP2/CP4) make no clock call while `up.open.down` is empty.
 fn r8_scripted_handshake_turn(
     stale_from_call: usize,
 ) -> (mpsc::Receiver<UpgradeOutcome>, Arc<Gate>, TcpStream) {
@@ -4134,13 +4136,14 @@ fn r8_scripted_handshake_turn(
     (done_rx, gate, page)
 }
 
-/// R8 P2-1 (a): the scripted clock is fresh at the entry/deadline and
-/// pre-send-deadline readings but expires at the PRE-SEND handshake verdict
-/// (clock call 4). The turn must refuse `Missing` before writing any filtered
-/// 101 byte to the client, sever the gate, and deliver no grant lease.
+/// R8 P2-1 (a), re-indexed by R9 P2-2: the scripted clock is fresh at the
+/// entry verdict (call 1) but expires at the PRE-SEND unified verdict
+/// (clock call 2, CP3 after the bridge filter). The turn must refuse
+/// `Missing` before writing any filtered 101 byte to the client, sever the
+/// gate, and deliver no grant lease.
 #[test]
 fn r8_upgrading_scripted_clock_expiry_at_pre_send_refuses_missing_zero_bytes() {
-    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(4);
+    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(2);
     assert!(gate.severed(), "the fail path severs the client gate");
     match done_rx
         .recv_timeout(Duration::from_secs(5))
@@ -4168,13 +4171,14 @@ fn r8_upgrading_scripted_clock_expiry_at_pre_send_refuses_missing_zero_bytes() {
     assert!(!clean, "the timeout fail resets with SO_LINGER=0");
 }
 
-/// R8 P2-1 (b): the clock stays inside the budget through the pre-send
-/// verdict (so the filtered 101 block is written to the client) and expires
-/// only at the PRE-GRANT handshake verdict (clock call 7). The turn must
-/// still refuse `Missing` and must never deliver the grant lease.
+/// R8 P2-1 (b), re-indexed by R9 P2-2: the clock stays inside the budget
+/// through the entry and pre-send verdicts (calls 1–2, so the filtered 101
+/// block is written to the client) and expires only at the PRE-GRANT unified
+/// verdict (clock call 3, CP5). The turn must still refuse `Missing` and
+/// must never deliver the grant lease.
 #[test]
 fn r8_upgrading_scripted_clock_expiry_at_pre_grant_refuses_missing_no_lease() {
-    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(7);
+    let (done_rx, gate, mut page) = r8_scripted_handshake_turn(3);
     assert!(gate.severed(), "the fail path severs the client gate");
     match done_rx
         .recv_timeout(Duration::from_secs(5))
@@ -4216,5 +4220,165 @@ fn r8_upgrading_scripted_clock_expiry_at_pre_grant_refuses_missing_no_lease() {
     assert!(
         !contains_bytes(&wire, b"X-Spawn-Upgrade-Grant"),
         "the grant line is stripped before the client write; wire={wire:?}"
+    );
+}
+
+/// R9 P2-2 (a): the scripted clock is fresh at the entry verdict (call 1)
+/// but expires at the PRE-READ queued-tail flush checkpoint (CP2, call 2)
+/// while `up.open.down` holds unflushed `101` tail bytes. The unified
+/// verdict must refuse `Missing` BEFORE `down.flush`, so the client receives
+/// ZERO tail bytes. The R8 guard at this site sampled only
+/// `any_deadline_expired(clock())` once and could flush a partial 101 when
+/// the handshake budget expired in the same window.
+#[test]
+fn r9_upgrading_scripted_clock_expiry_at_pre_flush_tail_refuses_missing_zero_bytes() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"partial-101-tail");
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(()),
+        "the BeginUpgrade ask must be acked"
+    );
+
+    let Connection::Upgrading(up) = relay
+        .connections
+        .remove(&0)
+        .expect("the begin ack must install Connection::Upgrading")
+    else {
+        panic!("the begin ack must install Connection::Upgrading");
+    };
+    let started = up.started;
+    assert!(
+        !up.open.down.is_empty(),
+        "the fixture carries a queued tail"
+    );
+
+    let fresh = started + Duration::from_millis(500);
+    let stale = started + super::UPGRADE_HANDSHAKE_TIMEOUT + Duration::from_millis(1);
+    let calls = Cell::new(0usize);
+    let mut clock = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        let monotonic = if n >= 2 { stale } else { fresh };
+        Clocks {
+            monotonic,
+            wall_ms: None,
+        }
+    };
+
+    let next = relay.upgrading_turn_with_clock(up, false, false, &mut clock);
+    assert!(
+        next.is_none(),
+        "the pre-flush expiry terminates the handoff (no reinserted connection)"
+    );
+    assert_eq!(
+        calls.get(),
+        2,
+        "exactly the entry and pre-flush checkpoints read the clock"
+    );
+
+    assert!(gate.severed(), "the fail path severs the client gate");
+    match done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the done outcome is delivered")
+    {
+        UpgradeOutcome::Refused(reason) => {
+            assert_eq!(
+                reason,
+                UpgradeRefused::Missing,
+                "handshake expiry at the pre-flush checkpoint is Missing"
+            );
+        }
+        UpgradeOutcome::Granted(_) => panic!("an expired pre-flush verdict must never grant"),
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "exactly one terminal outcome is sent"
+    );
+
+    let (seen, clean) = read_out(&mut page);
+    assert!(
+        seen.is_empty(),
+        "zero tail bytes may be flushed after the expiry verdict: {seen:?}"
+    );
+    assert!(!clean, "the timeout fail resets with SO_LINGER=0");
+}
+
+/// R9 P2-2 (b): `Relay::expire` reaping an `Upgrading` that is past the
+/// 10 s handshake budget (with unbounded stream and abort deadlines) must
+/// deliver `UpgradeOutcome::Refused(UpgradeRefused::Missing)`. The R8
+/// expire arm mapped every Upgrading reap to `Severed`, mislabeling a pure
+/// handshake timeout.
+#[test]
+fn r9_relay_expire_upgrading_handshake_timeout_refuses_missing() {
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+            begin: begin_tx,
+            done: done_tx,
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(()),
+        "the BeginUpgrade ask must be acked"
+    );
+
+    let gate = match relay.connections.get(&0) {
+        Some(Connection::Upgrading(up)) => Arc::clone(&up.open.gate),
+        Some(_) => panic!("connection 0 must be Upgrading after the begin ack"),
+        None => panic!("connection 0 must exist after the begin ack"),
+    };
+    if let Some(Connection::Upgrading(up)) = relay.connections.get_mut(&0) {
+        up.started = Instant::now()
+            .checked_sub(Duration::from_secs(11))
+            .expect("11 seconds ago fits an Instant");
+    } else {
+        panic!("the begin ack must install Connection::Upgrading");
+    }
+
+    relay.expire(Instant::now());
+
+    assert!(
+        !relay.connections.contains_key(&0),
+        "expire removes the reaped Upgrading handoff"
+    );
+    assert!(gate.severed(), "the fail path severs the client gate");
+    match done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the done outcome is delivered")
+    {
+        UpgradeOutcome::Refused(reason) => {
+            assert_eq!(
+                reason,
+                UpgradeRefused::Missing,
+                "a pure handshake timeout reaped by expire is Missing"
+            );
+        }
+        UpgradeOutcome::Granted(_) => panic!("an expired handshake must never grant"),
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "exactly one terminal outcome is sent"
     );
 }
