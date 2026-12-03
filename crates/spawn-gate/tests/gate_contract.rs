@@ -1622,3 +1622,216 @@ fn cli_audit_rust_r8_alias_directory_symlink_canonical_fallback() {
         String::from_utf8_lossy(&clean.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_audit_rust_r9_p1_1_autobins_false_symlinked_main_not_heuristic_root() {
+    // Codex R9 P1 #1 real-binary closure. `demo/Cargo.toml` sets
+    // `autobins = false` and the only real target is the forbid-bearing
+    // `src/lib.rs`; `src/main.rs` is a symlink to `../../shared/main.rs`
+    // (bare content, and `shared/` has no Cargo.toml). The lexical walk finds
+    // `demo/Cargo.toml` and reports the symlinked main is NOT a resolved
+    // target; the new `saw_manifest` gate must suppress the legacy
+    // `src/main.rs` heuristic, so positional `audit-rust demo/src/main.rs`
+    // classifies the file as a non-root module and exits 0 instead of
+    // enforcing the root forbid (pre-fix it exited 1 with MissingForbid).
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let tmp = TempDir::new("r9-cli-p1-1-heuristic-gate");
+    let root = tmp.path();
+    let demo = root.join("demo");
+    write_file(
+        &demo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nautobins = false\n",
+    );
+    write_file(
+        &demo,
+        "src/lib.rs",
+        b"#![forbid(unsafe_code)]\n\npub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+    );
+    write_file(root, "shared/main.rs", R7_BARE_RS);
+    symlink("../../shared/main.rs", demo.join("src/main.rs"))
+        .expect("demo/src/main.rs -> ../../shared/main.rs");
+
+    let run = Command::new(bin)
+        .current_dir(root)
+        .args(["audit-rust", "demo/src/main.rs"])
+        .output()
+        .expect("run positional audit-rust on the symlinked main");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the manifest-listed-target set must gate the heuristic; the unlisted \
+         symlinked main is a submodule, not a root: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !err.contains("forbid(unsafe_code)"),
+        "a non-root file must not receive the root forbid diagnostic: {err}"
+    );
+
+    // Control: the genuine library root carries forbid and audits cleanly.
+    let lib_run = Command::new(bin)
+        .current_dir(root)
+        .args(["audit-rust", "demo/src/lib.rs"])
+        .output()
+        .expect("run positional audit-rust on lib.rs");
+    assert_eq!(
+        lib_run.status.code(),
+        Some(0),
+        "the real forbid-bearing lib root must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&lib_run.stdout),
+        String::from_utf8_lossy(&lib_run.stderr)
+    );
+}
+
+#[test]
+fn cli_audit_rust_r9_p1_2_dotdot_exclude_inherits_inner_2015() {
+    // Codex R9 P1 #2 real-binary closure for the exact shape cross-checked
+    // against real Cargo 1.95 (`cargo metadata --no-deps` on
+    // /tmp/r9p1-truth/F-dotdot): the outer workspace lists
+    // `inner/crates/demo` with edition 2024; the inner workspace has
+    // `members = ["crates/*"]` and `exclude = ["crates/../crates/demo"]`
+    // with edition 2015. Cargo's RAW `starts_with(root.join(entry))` keeps
+    // the literal `..`, so the exclude does NOT match and the inner 2015
+    // workspace is selected; the path-less package-named bin (M + F + T
+    // layout, autobins=false) is rescued by the 2015 legacy chain to
+    // `src/demo.rs`, which carries the required forbid -> exit 0. Pre-fix
+    // spawn-gate folded the `..`, skipped inner to outer 2024, and exited 2
+    // with the modern M/F ambiguity.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let tmp = TempDir::new("r9-cli-p1-2-dotdot-exclude");
+    let root = tmp.path();
+    write_file(
+        root,
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+    );
+    write_file(
+        root,
+        "inner/Cargo.toml",
+        b"[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/../crates/demo\"]\n\n\
+          [workspace.package]\nedition = \"2015\"\n",
+    );
+    let member = root.join("inner/crates/demo");
+    write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
+    write_file(&member, "src/main.rs", R7_BARE_RS);
+    write_file(&member, "src/bin/demo.rs", R7_BARE_RS);
+    write_file(&member, "src/demo.rs", R7_CLEAN_FORBID_RS);
+
+    let out = Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            member.to_str().expect("member path is utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate audit-rust for R9 P1 #2 dotdot exclude");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the literal `..` exclude must leave inner 2015 selected and resolve \
+         forbid-bearing src/demo.rs cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("cannot infer path") && !err.contains("multiple target files"),
+        "must not hit the outer-2024 M/F ambiguity: {err}"
+    );
+
+    // Positional mode on the resolved legacy root classifies it as a root and
+    // enforces the same forbid policy (already satisfied by the fixture).
+    let file_out = Command::new(bin)
+        .args(["audit-rust", &member.join("src/demo.rs").to_string_lossy()])
+        .output()
+        .expect("run positional audit-rust on resolved src/demo.rs");
+    assert_eq!(
+        file_out.status.code(),
+        Some(0),
+        "positional src/demo.rs is the inner-2015 resolved root and is clean: \
+         stdout={} stderr={}",
+        String::from_utf8_lossy(&file_out.stdout),
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_audit_rust_r9_p1_3_combined_alias_directory_and_file_symlink() {
+    // Codex R9 P1 #3 real-binary closure. TWO symlinks compose: a directory
+    // alias `alias -> demo/src/bin` ABOVE the package (no Cargo.toml on the
+    // lexical `alias/` ancestry) AND the flat bin
+    // `demo/src/bin/tool.rs -> ../../../shared/tool_impl.rs` (the real file
+    // lives outside every manifest). The new canonical-parent stage must
+    // re-enter `demo/src/bin`, find `demo/Cargo.toml`, and match the
+    // symlinked flat bin, so the root forbid policy is enforced through
+    // `alias/tool.rs`. Pre-fix the full-canonical walk landed in manifest-less
+    // shared/ and the non-conventional name failed the heuristic -> a
+    // violating root exited 0.
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let tmp = TempDir::new("r9-cli-p1-3-combined-alias");
+    let root = tmp.path();
+    let demo = root.join("demo");
+    write_file(
+        &demo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(root, "shared/tool_impl.rs", R7_BARE_RS);
+    fs::create_dir_all(demo.join("src/bin")).expect("create demo/src/bin");
+    symlink("../../../shared/tool_impl.rs", demo.join("src/bin/tool.rs"))
+        .expect("demo/src/bin/tool.rs -> ../../../shared/tool_impl.rs");
+    symlink("demo/src/bin", root.join("alias")).expect("alias -> demo/src/bin");
+    assert!(
+        root.join("alias")
+            .symlink_metadata()
+            .expect("lstat alias")
+            .file_type()
+            .is_symlink(),
+        "fixture alias must be a directory symlink"
+    );
+
+    let run_alias = || {
+        Command::new(bin)
+            .current_dir(root)
+            .args(["audit-rust", "alias/tool.rs"])
+            .output()
+            .expect("run positional audit-rust on combined alias/tool.rs")
+    };
+
+    // Violating target (no forbid): combined walk classifies the file as a
+    // demo crate root -> exit 1 naming the missing forbid.
+    let violating = run_alias();
+    assert_eq!(
+        violating.status.code(),
+        Some(1),
+        "combined alias+file-symlink missing forbid must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&violating.stdout),
+        String::from_utf8_lossy(&violating.stderr)
+    );
+    let violating_err = String::from_utf8_lossy(&violating.stderr);
+    assert!(
+        violating_err.contains("forbid(unsafe_code)"),
+        "combined alias stderr must name the missing forbid: {violating_err}"
+    );
+
+    // Replace the out-of-tree implementation with a forbid-bearing root (both
+    // symlinks untouched) -> the same invocation must now exit 0.
+    write_file(root, "shared/tool_impl.rs", R7_CLEAN_FORBID_RS);
+    let clean = run_alias();
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "combined alias+file-symlink carrying forbid must exit 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
+    );
+}
