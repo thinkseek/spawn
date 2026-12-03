@@ -22,6 +22,7 @@
 // NODE_ENV before the dynamic react/storePoll imports below.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { PollResult, StorePollOptions } from "../src/storePoll.ts";
@@ -125,6 +126,23 @@ class MiniText extends MiniNode {
 
   constructor(text: string, ownerDocument: MiniDocument) {
     super(3, "#text", ownerDocument);
+    this.nodeValue = text;
+  }
+
+  override get textContent(): string {
+    return this.nodeValue;
+  }
+
+  override set textContent(text: string) {
+    this.nodeValue = text;
+  }
+}
+
+class MiniComment extends MiniNode {
+  nodeValue: string;
+
+  constructor(text: string, ownerDocument: MiniDocument) {
+    super(8, "#comment", ownerDocument);
     this.nodeValue = text;
   }
 
@@ -307,6 +325,10 @@ class MiniDocument extends MiniNode {
     return new MiniText(text, this);
   }
 
+  createComment(text: string): MiniComment {
+    return new MiniComment(text, this);
+  }
+
   querySelectorAll(selector: string): MiniElement[] {
     return descendantElements(this).filter(selectorMatcher(selector));
   }
@@ -381,11 +403,12 @@ installMiniDom();
 const React = await import("react");
 const { createRoot } = await import("react-dom/client");
 const storePoll = await import("../src/storePoll.ts");
-const { appStore } = await import("../src/appStore.ts");
+const { appStore, APP_STORE_MAX_ENTRIES } = await import("../src/appStore.ts");
 const {
   useStorePoll,
   nextCheckedAt,
   resolveSseIntervalMs,
+  pollStoreKey,
   LIVE_STRETCH,
   LIVE_MIN_GAP_MS,
   CHECKED_AT_INTERVAL_MS,
@@ -544,42 +567,87 @@ test("resolveSseIntervalMs: the 4x live stretch and the keepInterval opt-out", (
   assert.equal(resolveSseIntervalMs(15_000, false, true), 15_000);
 });
 
-test("nextCheckedAt: unchecked stays null; checked emits on first/data-change/throttle", () => {
-  const base = { checked: true, dataChanged: false, firstSettled: false, now: 1_000_000, lastEmittedAt: null };
+test("nextCheckedAt: checkedAt advances only on NEW non-null server confirmations", () => {
+  // Base decision: a checked poll whose first real confirmation carries
+  // updatedAt T=1_000_000; the projection has not observed any timestamp yet.
+  const base = {
+    checked: true,
+    updatedAt: 1_000_000,
+    lastUpdatedAt: null,
+    dataChanged: false,
+    lastCheckedAt: null,
+  };
   assert.equal(nextCheckedAt({ ...base, checked: false }), null, "unchecked polls never carry checkedAt");
-  assert.equal(nextCheckedAt(base), 1_000_000, "first emission (no last timestamp) is now");
+  assert.equal(nextCheckedAt(base), 1_000_000, "first NEW confirmation stamps its server updatedAt");
+
+  // A loading/paint revision carries updatedAt === null: the previous
+  // checkedAt is retained (never advanced to the wall clock).
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 999_000, now: 1_000_000, firstSettled: true }),
+    nextCheckedAt({ ...base, updatedAt: null, lastCheckedAt: 1_000_000 }),
     1_000_000,
-    "first settled fold emits now even if a timestamp exists",
+    "null updatedAt (loading seed / failed revision) retains the last checkedAt",
   );
-  // Within the 30 s throttle with unchanged data: retain the previous timestamp
-  // so the projected PollResult stays referentially stable.
+  // The SAME updatedAt as the projection's last observed confirmation is a
+  // repeated revision (e.g. a re-fold of the same snapshot): no advance.
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 1_000_000, now: 1_010_000 }),
+    nextCheckedAt({ ...base, lastUpdatedAt: 1_000_000, lastCheckedAt: 1_000_000 }),
+    1_000_000,
+    "an unchanged updatedAt retains the previous checkedAt",
+  );
+
+  // Within the 30 s throttle with unchanged data and a NEW updatedAt: retain
+  // the previous timestamp so the projected PollResult stays stable.
+  assert.equal(
+    nextCheckedAt({
+      ...base,
+      updatedAt: 1_010_000,
+      lastUpdatedAt: 1_000_000,
+      lastCheckedAt: 1_000_000,
+    }),
     1_000_000,
     "10 s after emission: throttle retains the old checkedAt",
   );
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 1_000_000, now: 1_029_999 }),
+    nextCheckedAt({
+      ...base,
+      updatedAt: 1_029_999,
+      lastUpdatedAt: 1_000_000,
+      lastCheckedAt: 1_000_000,
+    }),
     1_000_000,
     "29.999 s after emission: still throttled",
   );
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 1_000_000, now: 1_030_000 }),
+    nextCheckedAt({
+      ...base,
+      updatedAt: 1_030_000,
+      lastUpdatedAt: 1_000_000,
+      lastCheckedAt: 1_000_000,
+    }),
     1_030_000,
-    "exactly 30 s elapses: a new timestamp is emitted",
+    "exactly 30 s elapses: the new confirmation timestamp is emitted",
   );
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 1_000_000, now: 1_031_000 }),
+    nextCheckedAt({
+      ...base,
+      updatedAt: 1_031_000,
+      lastUpdatedAt: 1_000_000,
+      lastCheckedAt: 1_000_000,
+    }),
     1_031_000,
-    "31 s after emission: a new timestamp is emitted",
+    "31 s after emission: the new confirmation timestamp is emitted",
   );
-  // A data change emits immediately regardless of the throttle window.
+  // A data change emits the NEW updatedAt immediately regardless of throttle.
   assert.equal(
-    nextCheckedAt({ ...base, lastEmittedAt: 1_000_000, now: 1_009_000, dataChanged: true }),
+    nextCheckedAt({
+      ...base,
+      updatedAt: 1_009_000,
+      lastUpdatedAt: 1_000_000,
+      dataChanged: true,
+      lastCheckedAt: 1_000_000,
+    }),
     1_009_000,
-    "data change overrides the throttle",
+    "data change overrides the throttle and stamps the new updatedAt",
   );
 });
 
@@ -638,6 +706,11 @@ test("useStorePoll folds loader errors into error while retaining the last good 
     assert.deepEqual(state.last?.data, { v: 1 }, "the last good data stays painted on error");
     assert.equal(roleText(mounted.container, "error"), "boom-42");
     assert.equal(roleText(mounted.container, "data"), JSON.stringify({ v: 1 }));
+
+    // R2 P1-4: the singleton enforces the real 750 ms invalidation gap.
+    // Wait past it so the recovery frame fires immediately instead of being
+    // deferred onto the gap timer.
+    await new Promise((resolve) => setTimeout(resolve, 780));
 
     // A later successful read clears the error and advances the data.
     appStore.invalidateTopics(FLEET_TOPIC);
@@ -723,9 +796,13 @@ test("useStorePoll unchecked projection stays referentially stable across a conf
     loader.resolveNext(sameValue);
     await miniSettle();
 
-    assert.equal(appStore.getSnapshot(key).revision, 3, "loading + first fold + confirmed-unchanged fold");
+    assert.equal(appStore.getSnapshot(pollStoreKey(key)).revision, 3, "loading + first fold + confirmed-unchanged fold");
     assert.equal(state.last, firstResult, "the projected PollResult reference is reused");
     assert.equal(state.renders, rendersAfterFirst, "no extra React render for a 304-only confirmation");
+
+    // R2 P1-4: wait out the singleton's 750 ms gap so the change frame is an
+    // immediate read rather than a deferred gap-timer read.
+    await new Promise((resolve) => setTimeout(resolve, 780));
 
     // A genuinely changed answer produces a new result and one render.
     appStore.invalidateTopics(FLEET_TOPIC);
@@ -829,7 +906,7 @@ test("useStorePoll dynamic key switch paints the new key without a stale flash a
     // repopulate A or touch B.
     loaderA.resolveNext({ v: "A-late" });
     await miniSettle();
-    assert.deepEqual(appStore.getSnapshot(keyA).data, { v: "A-1" }, "late A fold is rejected after release");
+    assert.deepEqual(appStore.getSnapshot(pollStoreKey(keyA)).data, { v: "A-1" }, "late A fold is rejected after release");
     assert.equal(roleText(mounted.container, "data"), "none", "B still pending after A's late answer");
 
     loaderB.resolveNext({ v: "B-ok" });
@@ -895,5 +972,358 @@ test("useStorePoll honors the signed-out suspension ADT and resume() re-reads re
   } finally {
     await unmountProbe(mounted);
     appStore.resume();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #506 Round 2 surgical-fix regressions (Codex Mac24 R1 P1-1..P1-6).
+// ---------------------------------------------------------------------------
+
+test("R2 P1-5: checkedAt stays null on seed/loading/failed revisions and stamps only new confirmations", async () => {
+  const key = uniqueKey("checked-fail");
+  const T0 = 2_100_000_000_000;
+  const T2 = T0 + 70_000;
+  const clock = stubClock(T0);
+  const loader = scriptedLoader<{ v: string }>();
+  const state: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const config: ProbeConfig<{ v: string }> = {
+    key,
+    load: loader.load,
+    intervalMs: 600_000,
+    options: { checked: true, live: FLEET_TOPIC, initial: () => ({ v: "seed" }) },
+  };
+  const Probe = createProbe(config, state);
+  const mounted = await mountProbe(Probe);
+  try {
+    // The one-time seed paints immediately but is NOT a server confirmation:
+    // checkedAt is null even though the checked projection is active.
+    assert.deepEqual(state.last?.data, { v: "seed" });
+    assert.equal(state.last?.checkedAt ?? null, null, "paint seed never advances checkedAt");
+    assert.equal(roleText(mounted.container, "checked"), "");
+    assert.equal(loader.calls.length, 1, "mount retain starts the first read");
+
+    // A failed first request 35 s later records the error but leaves
+    // updatedAt null; checkedAt must remain null.
+    clock.advance(35_000);
+    loader.rejectNext(new Error("http-500-r2"));
+    await miniSettle();
+    assert.equal(state.last?.error, "http-500-r2");
+    assert.equal(state.last?.checkedAt ?? null, null, "a failed request never stamps checkedAt");
+    assert.equal(roleText(mounted.container, "checked"), "");
+
+    // A real confirmation at T0+70s stamps checkedAt with the snapshot's
+    // server updatedAt (the injected clock), not Date.now() at projection.
+    clock.advance(35_000);
+    appStore.invalidateTopics(FLEET_TOPIC);
+    assert.equal(loader.calls.length, 2);
+    loader.resolveNext({ v: "confirmed" });
+    await miniSettle();
+    assert.deepEqual(state.last?.data, { v: "confirmed" });
+    assert.equal(state.last?.checkedAt, T2, "first real confirmation stamps snapshot.updatedAt");
+    assert.equal(roleText(mounted.container, "checked"), String(T2));
+
+    // A later failure 35 s on leaves the last confirmed checkedAt intact and
+    // keeps the last good data painted.
+    clock.advance(35_000);
+    appStore.invalidateTopics(FLEET_TOPIC);
+    assert.equal(loader.calls.length, 3);
+    loader.rejectNext(new Error("http-503-r2"));
+    await miniSettle();
+    assert.equal(state.last?.error, "http-503-r2");
+    assert.deepEqual(state.last?.data, { v: "confirmed" });
+    assert.equal(state.last?.checkedAt, T2, "a later failure retains the previous checkedAt");
+    assert.equal(roleText(mounted.container, "checked"), String(T2));
+  } finally {
+    clock.restore();
+    await unmountProbe(mounted);
+  }
+});
+
+test("R2 P1-3: a 401 body settling after abort rejects AbortError and never emits the unauthorized sync; live control does", async () => {
+  const api = await import("../src/api.ts");
+  const events: Array<{ kind: string }> = [];
+  const unsubscribe = api.subscribeAuthSync((event) => {
+    events.push(event as { kind: string });
+  });
+
+  // One controllable 401 response per read: json() stays pending until the
+  // test resolves the body, so the abort can land mid-body-read.
+  const bodyResolvers: Array<(body: unknown) => void> = [];
+  const originalFetch = globalThis.fetch;
+  const stubFetch = (): Promise<Response> =>
+    new Promise<Response>((resolveFetch) => {
+      let resolveBody: (body: unknown) => void = () => undefined;
+      const body = new Promise<unknown>((resolve) => {
+        resolveBody = resolve;
+      });
+      bodyResolvers.push(resolveBody);
+      resolveFetch({
+        status: 401,
+        ok: false,
+        headers: new Headers(),
+        json: () => body,
+        arrayBuffer: async () => new ArrayBuffer(0),
+      } as unknown as Response);
+    });
+  globalThis.fetch = stubFetch as unknown as typeof fetch;
+
+  try {
+    // Case A: the poll's consumer unmounts / aborts while the 401 body is in
+    // flight. The post-body currentness guard must throw AbortError before
+    // readApi's fail builder calls reportUnauthorizedStatus(401).
+    const aborted = new AbortController();
+    const abortedRead = api.readApi(
+      "/api/r2-p1-3-401-aborted",
+      aborted.signal,
+      (raw: unknown) => raw,
+    );
+    await miniSettle(); // fetch + response.json() parked on the deferred body
+    aborted.abort();
+    bodyResolvers[0]?.({ error: "unauthorized" });
+    await assert.rejects(
+      abortedRead,
+      (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+    );
+    await miniSettle();
+    assert.equal(events.length, 0, "aborted 401 must not trigger the global unauthorized sync");
+
+    // Case B (teeth/control): the same 401 with a live signal reaches the
+    // fail builder and emits exactly one unauthorized event.
+    const liveRead = api.readApi(
+      "/api/r2-p1-3-401-live",
+      new AbortController().signal,
+      (raw: unknown) => raw,
+    );
+    await miniSettle();
+    bodyResolvers[1]?.({ error: "unauthorized" });
+    await assert.rejects(liveRead, /401/);
+    await miniSettle();
+    assert.equal(events.length, 1, "a live 401 still emits the unauthorized sync");
+    assert.equal(events[0]?.kind, "unauthorized");
+  } finally {
+    globalThis.fetch = originalFetch;
+    unsubscribe();
+  }
+});
+
+test("R2 P1-1: poll: namespaces keep session deep-link keys disjoint from overview and /api/home", async () => {
+  const loaderOverview = scriptedLoader<{ v: string }>();
+  const loaderSessionOverview = scriptedLoader<{ v: string }>();
+  const loaderSessionHome = scriptedLoader<{ v: string }>();
+  const stateOverview: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const stateSessionOverview: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const stateSessionHome: ProbeState<{ v: string }> = { renders: 0, last: null };
+
+  // The raw keys are exactly what App passes after the P1-1 App fix for the
+  // routes #/sessions/overview and #/sessions/%2Fapi%2Fhome, plus a bare
+  // "overview" board key. The hook adds the `poll:` layer.
+  const ProbeOverview = createProbe(
+    { key: "overview", load: loaderOverview.load, intervalMs: 600_000 },
+    stateOverview,
+  );
+  const ProbeSessionOverview = createProbe(
+    { key: "session:overview", load: loaderSessionOverview.load, intervalMs: 600_000 },
+    stateSessionOverview,
+  );
+  const ProbeSessionHome = createProbe(
+    { key: "session:/api/home", load: loaderSessionHome.load, intervalMs: 600_000 },
+    stateSessionHome,
+  );
+  const Tree = () =>
+    React.createElement(
+      "div",
+      { "data-tree": "r2-collision" },
+      React.createElement(ProbeOverview),
+      React.createElement(ProbeSessionOverview),
+      React.createElement(ProbeSessionHome),
+    );
+  const mounted = await mountProbe(Tree);
+  try {
+    assert.equal(loaderOverview.calls.length, 1);
+    assert.equal(loaderSessionOverview.calls.length, 1);
+    assert.equal(loaderSessionHome.calls.length, 1);
+    assert.ok(appStore.has("poll:overview"), "bare overview is namespaced");
+    assert.ok(appStore.has("poll:session:overview"), "/sessions/overview key is namespaced");
+    assert.ok(appStore.has("poll:session:/api/home"), "encoded /api/home detail is namespaced");
+    // The pinned URL-backed Home resource at the bare path is untouched and
+    // still indexed under its six topics.
+    assert.ok(appStore.has("/api/home"), "the URL-backed /api/home entry exists");
+    assert.ok(appStore.urlsForTopic("fleet").includes("/api/home"));
+
+    // Kernel tooth: a same-key source-kind switch throws instead of silently
+    // re-pointing the Home URL entry at a custom loader.
+    assert.throws(
+      () => appStore.register({ key: "/api/home", load: async () => null }),
+      /already registered with a url source; switching it to a custom-load source is not allowed/,
+    );
+    assert.ok(appStore.urlsForTopic("fleet").includes("/api/home"), "the failed switch leaves topic index intact");
+
+    loaderOverview.resolveNext({ v: "overview-value" });
+    loaderSessionOverview.resolveNext({ v: "session-overview-value" });
+    loaderSessionHome.resolveNext({ v: "session-home-value" });
+    await miniSettle();
+    assert.deepEqual(stateOverview.last?.data, { v: "overview-value" });
+    assert.deepEqual(stateSessionOverview.last?.data, { v: "session-overview-value" });
+    assert.deepEqual(stateSessionHome.last?.data, { v: "session-home-value" });
+  } finally {
+    await unmountProbe(mounted);
+  }
+});
+
+test("R2 P1-2: a Suspense-discarded sibling render never registers; invalidation reaches only the committed probe", async () => {
+  const keyA = uniqueKey("suspense-a");
+  const keyB = uniqueKey("suspense-b");
+  const loaderA = scriptedLoader<{ v: string }>();
+  const loaderB = scriptedLoader<{ v: string }>();
+  const stateA: ProbeState<{ v: string }> = { renders: 0, last: null };
+  const ProbeA = createProbe(
+    { key: keyA, load: loaderA.load, intervalMs: 600_000, options: { live: FLEET_TOPIC } },
+    stateA,
+  );
+  // A thenable that never settles: B's render suspends forever and its commit
+  // effects must never run.
+  const neverResolves = new Promise<never>(() => undefined);
+  function SuspendingB() {
+    useStorePoll<{ v: string }>(keyB, loaderB.load, 600_000, { live: FLEET_TOPIC });
+    throw neverResolves;
+  }
+  const Tree = () =>
+    React.createElement(
+      "div",
+      null,
+      React.createElement(ProbeA),
+      React.createElement(
+        React.Suspense,
+        {
+          fallback: React.createElement("div", { "data-role": "b-fallback" }, "B-fallback"),
+        },
+        React.createElement(SuspendingB),
+      ),
+    );
+  const mounted = await mountProbe(Tree);
+  try {
+    assert.equal(roleText(mounted.container, "b-fallback"), "B-fallback", "the Suspense fallback paints");
+    assert.equal(loaderB.calls.length, 0, "the uncommitted B render never starts a read");
+    assert.equal(appStore.has(pollStoreKey(keyB)), false, "no ghost registration for the discarded B key");
+    assert.equal(loaderA.calls.length, 1, "the committed sibling A mounted and read once");
+    assert.equal(appStore.has(pollStoreKey(keyA)), true);
+
+    // A live frame invalidates A's pending non-fresh mount read; the kernel
+    // supersedes it with one fresh read. B must remain untouched.
+    appStore.invalidateTopics(FLEET_TOPIC);
+    assert.equal(loaderA.calls.length, 2, "invalidation reaches the committed A only");
+    assert.equal(loaderB.calls.length, 0);
+    assert.equal(appStore.has(pollStoreKey(keyB)), false);
+
+    // Settle the stale mount read (arbitrated superseded), then the current
+    // fresh read with the clean answer.
+    loaderA.resolveNext({ v: "stale-mount" });
+    await miniSettle();
+    loaderA.resolveNext({ v: "A-ok" });
+    await miniSettle();
+    assert.deepEqual(stateA.last?.data, { v: "A-ok" }, "A's projection stores the clean fold");
+    const dataTexts = mounted.container
+      .findAll((element) => element.getAttribute("data-role") === "data")
+      .map((element) => element.textContent);
+    assert.ok(dataTexts.includes(JSON.stringify({ v: "A-ok" })), "A's committed row paints the clean answer");
+    assert.equal(roleText(mounted.container, "b-fallback"), "B-fallback", "B stays suspended with no store footprint");
+  } finally {
+    await unmountProbe(mounted);
+  }
+});
+
+test("R2 P1-6: ScorecardView has no module-level LAST_LOADED cache; resetData wipes scorecard poll data", async () => {
+  const source = readFileSync(
+    new URL("../src/components/scorecard/ScorecardView.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal(/const\s+LAST_LOADED\b/.test(source), false, "the module-level LAST_LOADED Map declaration is deleted");
+  assert.equal(/LAST_LOADED\.(get|set|has|delete|clear)/.test(source), false, "no LAST_LOADED Map access remains");
+  assert.ok(
+    source.includes('useStorePoll<Loaded>('),
+    "the scorecard polls through the unified useStorePoll hook",
+  );
+  assert.ok(
+    source.includes(
+      "async (signal) => ({ card: await fetchScorecard(query, signal), at_ms: Date.now() })",
+    ),
+    "the scorecard loader returns { card, at_ms } directly (no module cache write)",
+  );
+  assert.ok(
+    source.includes("const lastLoaded = useRef<Loaded | null>(null)"),
+    "the component-local lastLoaded ref keeps the keptAnswer behavior",
+  );
+
+  // Behavioral tooth: a scorecard-shaped poll entry on the singleton is wiped
+  // by the sign-out reset; with the module Map gone there is no second cache
+  // that could repaint the previous user's card.
+  const rawKey = uniqueKey("scorecard-r2");
+  const storeKey = pollStoreKey(rawKey);
+  const loader = scriptedLoader<{ card: { id: number }; at_ms: number }>();
+  appStore.register<{ card: { id: number }; at_ms: number }>({
+    key: storeKey,
+    load: loader.load,
+    intervalMs: 600_000,
+  });
+  const release = appStore.retain(storeKey);
+  try {
+    loader.resolveNext({ card: { id: 7 }, at_ms: 123 });
+    await miniSettle();
+    assert.deepEqual(appStore.getSnapshot(storeKey).data, { card: { id: 7 }, at_ms: 123 });
+    appStore.resetData({ revalidate: false });
+    await miniSettle();
+    const wiped = appStore.getSnapshot(storeKey);
+    assert.equal(wiped.data, null, "sign-out reset drops the scorecard data");
+    assert.equal(wiped.status, "idle");
+  } finally {
+    release();
+    appStore.resume();
+  }
+});
+
+test("R2 P1-2 capacity: two new useStorePoll mounts in one commit both register+retain under a full retained cap", async () => {
+  const fillerReleases: Array<() => void> = [];
+  try {
+    // Fill the singleton past its 64-entry cap with RETAINED custom-load
+    // entries (all protected from LRU eviction), mirroring a long session
+    // with many live boards.
+    for (let i = 0; i < APP_STORE_MAX_ENTRIES + 4; i += 1) {
+      const fillerKey = uniqueKey(`cap-fill-${i}`);
+      appStore.register<null>({
+        key: fillerKey,
+        load: async () => null,
+        intervalMs: 600_000,
+      });
+      fillerReleases.push(appStore.retain(fillerKey));
+    }
+    await miniSettle();
+
+    const keyX = uniqueKey("cap-new-x");
+    const keyY = uniqueKey("cap-new-y");
+    const loaderX = scriptedLoader<{ v: string }>();
+    const loaderY = scriptedLoader<{ v: string }>();
+    const stateX: ProbeState<{ v: string }> = { renders: 0, last: null };
+    const stateY: ProbeState<{ v: string }> = { renders: 0, last: null };
+    const ProbeX = createProbe({ key: keyX, load: loaderX.load, intervalMs: 600_000 }, stateX);
+    const ProbeY = createProbe({ key: keyY, load: loaderY.load, intervalMs: 600_000 }, stateY);
+    // Both new hooks mount in ONE React commit (one root render, two children).
+    const Tree = () =>
+      React.createElement("div", null, React.createElement(ProbeX), React.createElement(ProbeY));
+    const mounted = await mountProbe(Tree);
+    try {
+      assert.equal(loaderX.calls.length, 1, "X registered+retained and kicked despite the full cap");
+      assert.equal(loaderY.calls.length, 1, "Y registered+retained and kicked in the same commit");
+      assert.ok(appStore.has(pollStoreKey(keyX)), "X's namespaced entry survives");
+      assert.ok(appStore.has(pollStoreKey(keyY)), "Y's namespaced entry survives");
+      loaderX.resolveNext({ v: "X-ok" });
+      loaderY.resolveNext({ v: "Y-ok" });
+      await miniSettle();
+      assert.deepEqual(stateX.last?.data, { v: "X-ok" });
+      assert.deepEqual(stateY.last?.data, { v: "Y-ok" });
+    } finally {
+      await unmountProbe(mounted);
+    }
+  } finally {
+    for (const release of fillerReleases) release();
   }
 });

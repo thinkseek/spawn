@@ -1836,3 +1836,314 @@ test("Wave 6 Slice 2 B1: re-register reconciles topics and re-arms changed caden
   release();
   store.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// PR #506 Round 2 — kernel regressions for the Codex R1 surgical pass:
+//   P1-4  750 ms invalidation gap throttle + hidden-tab silence/burst collapse
+//   P2-1  unretained direct refresh works; a read launched retained goes
+//         terminal when the final claim releases; a later refresh recovers
+//   P1-3  a commit joined to a replacement ok fold whose subscriber releases
+//         the last claim inside the publication rejects AbortError and keeps
+//         the overlay (the extended ok-branch refcount guard).
+// ---------------------------------------------------------------------------
+
+/** A custom loader whose every call returns a deferred controlled FIFO by
+ * the test; the deferred promise is not tied to the signal, mirroring a
+ * fetch whose answer arrives after an abort was requested. */
+function deferredLoad<T>(): {
+  readonly calls: Array<{ signal: AbortSignal }>;
+  load: (signal: AbortSignal) => Promise<T>;
+  resolveNext: (value: T) => void;
+  rejectNext: (error: unknown) => void;
+} {
+  const calls: Array<{ signal: AbortSignal }> = [];
+  const queue: Array<{ resolve: (value: T) => void; reject: (error: unknown) => void }> = [];
+  return {
+    calls,
+    load(signal) {
+      calls.push({ signal });
+      return new Promise<T>((resolve, reject) => {
+        queue.push({ resolve, reject });
+      });
+    },
+    resolveNext(value) {
+      queue.shift()?.resolve(value);
+    },
+    rejectNext(error) {
+      queue.shift()?.reject(error);
+    },
+  };
+}
+
+const isAbortErrorPred = (error: unknown): boolean =>
+  error instanceof DOMException && error.name === "AbortError";
+
+test("R2 P1-4: five invalidation frames at one instant collapse to one immediate read and one gap-boundary trailing read", async () => {
+  const clock = new ManualClock();
+  const loader = deferredLoad<{ ok: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    minInvalidationGapMs: 750,
+  });
+  store.register<{ ok: number }>({
+    key: "gap-burst",
+    load: loader.load,
+    topics: ["gap-topic"],
+    intervalMs: 60_000,
+  });
+  const release = store.retain("gap-burst");
+  assert.equal(loader.calls.length, 1, "the retain kick starts the first read");
+
+  loader.resolveNext({ ok: 1 });
+  await flush();
+  await flush();
+  assert.deepEqual(store.getSnapshot<{ ok: number }>("gap-burst").data, { ok: 1 });
+  assert.equal(clock.pendingTimers, 1, "the 60 s backstop poll is armed after the first fold");
+
+  // Move past the initial read but stay far inside every cadence boundary.
+  clock.advance(1_000);
+  for (let frame = 0; frame < 5; frame += 1) store.invalidateTopics("gap-topic");
+
+  assert.equal(loader.calls.length, 2, "the first frame fires one fresh invalidation read");
+  assert.equal(
+    clock.pendingTimers,
+    1,
+    "the in-flight fresh read coalesces the burst; only the 60 s poll timer exists",
+  );
+
+  // The immediate invalidation read settles: the coalesced trailing read is
+  // routed through the gap throttle and arms exactly one 750 ms timer.
+  loader.resolveNext({ ok: 2 });
+  await flush();
+  await flush();
+  assert.equal(loader.calls.length, 2, "the trailing read waits for the gap boundary");
+  assert.equal(
+    clock.pendingTimers,
+    2,
+    "the 60 s poll plus the single armed 750 ms gap timer",
+  );
+
+  // At the gap boundary exactly one trailing read fires; the five frames
+  // never produced five reads and the coalescing flag is consumed.
+  clock.advance(750);
+  assert.equal(loader.calls.length, 3, "the gap timer fires exactly one trailing fresh read");
+
+  loader.resolveNext({ ok: 3 });
+  await flush();
+  await flush();
+  assert.deepEqual(store.getSnapshot<{ ok: number }>("gap-burst").data, { ok: 3 });
+
+  release();
+  store.dispose();
+});
+
+test("R2 P1-4: a hidden entry ignores invalidation frames and the gap clock; visibility return issues the single recovery read", async () => {
+  const clock = new ManualClock();
+  const loader = deferredLoad<{ ok: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    minInvalidationGapMs: 750,
+  });
+  store.register<{ ok: number }>({
+    key: "hidden-gap",
+    load: loader.load,
+    topics: ["h-topic"],
+    intervalMs: 60_000,
+    hiddenIntervalMs: 60_000,
+  });
+  const release = store.retain("hidden-gap");
+  assert.equal(loader.calls.length, 1);
+  loader.resolveNext({ ok: 1 });
+  await flush();
+  await flush();
+  assert.equal(clock.pendingTimers, 1, "visible 60 s poll armed");
+
+  // Hiding reschedules the slow cadence (still 60 s in this spec).
+  store.setVisibility(false);
+  assert.equal(clock.pendingTimers, 1, "the hidden slow poll replaces the visible poll");
+
+  // A whole burst of SSE frames while hidden is silent: no read, no gap timer.
+  for (let frame = 0; frame < 5; frame += 1) store.invalidateTopics(["h-topic"]);
+  assert.equal(loader.calls.length, 1, "hidden invalidation frames start no read");
+  assert.equal(clock.pendingTimers, 1, "no gap timer is armed while hidden");
+
+  // Advancing well past the 750 ms gap changes nothing while hidden.
+  clock.advance(750);
+  assert.equal(loader.calls.length, 1);
+
+  // Returning visible is the single fresh recovery read (it clears the slow
+  // poll and kicks immediately, independent of the gap throttle).
+  store.setVisibility(true);
+  assert.equal(loader.calls.length, 2, "visibility return starts one recovery read");
+  loader.resolveNext({ ok: 2 });
+  await flush();
+  await flush();
+  assert.deepEqual(store.getSnapshot<{ ok: number }>("hidden-gap").data, { ok: 2 });
+
+  release();
+  store.dispose();
+});
+
+test("R2 P2-1: a direct refresh on an unretained custom-load entry works with a reader-less store and arms no poll", async () => {
+  const clock = new ManualClock();
+  let calls = 0;
+  const store = new ResourceStore<{ n: number }, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  store.register<{ n: number }>({
+    key: "standalone-load",
+    load: async () => {
+      calls += 1;
+      return { n: calls };
+    },
+  });
+  assert.equal(calls, 0, "registration alone starts no read");
+
+  const first = await store.refresh<{ n: number }>("standalone-load", { fresh: true });
+  assert.deepEqual(first, { n: 1 });
+  const snap1 = store.getSnapshot<{ n: number }>("standalone-load");
+  assert.equal(snap1.status, "ready");
+  assert.deepEqual(snap1.data, { n: 1 });
+  assert.equal(snap1.revision, 1, "the direct read's fold is the only bump (no loading kick)");
+  assert.equal(clock.pendingTimers, 0, "an unretained refresh must not arm the poll loop");
+
+  const second = await store.refresh<{ n: number }>("standalone-load");
+  assert.deepEqual(second, { n: 2 });
+  assert.equal(calls, 2);
+  assert.deepEqual(store.getSnapshot<{ n: number }>("standalone-load").data, { n: 2 });
+  assert.equal(clock.pendingTimers, 0);
+
+  store.dispose();
+});
+
+test("R2 P2-1: a load settling after the final retain release is terminal; a later unretained refresh still reconciles", async () => {
+  const clock = new ManualClock();
+  const loader = deferredLoad<{ v: number }>();
+  const store = new ResourceStore<{ v: number }, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  store.register<{ v: number }>({
+    key: "ret-terminal",
+    load: loader.load,
+    intervalMs: 60_000,
+  });
+  const release = store.retain("ret-terminal");
+  assert.equal(loader.calls.length, 1);
+
+  // The last claim releases while the read is in flight: the controller is
+  // aborted and the read is now terminal by the startedRetained clause.
+  release();
+  assert.equal(loader.calls[0].signal.aborted, true);
+
+  // An abort-ignoring loader settles 200 with fresh truth anyway. The
+  // refcount currentness clause must suppress the fold entirely.
+  loader.resolveNext({ v: 1 });
+  await flush();
+  await flush();
+  const late = store.getSnapshot<{ v: number }>("ret-terminal");
+  assert.equal(late.data, null, "the late fold after final release must not paint");
+  assert.equal(late.serverData, null);
+  assert.equal(late.status, "loading", "the retain loading bump remains the last publication");
+
+  // A direct refresh with no consumer launches a read whose
+  // startedRetained=false clause keeps it current at refcount 0.
+  const refreshed = store.refresh<{ v: number }>("ret-terminal");
+  assert.equal(loader.calls.length, 2, "the unretained refresh starts its own read");
+  loader.resolveNext({ v: 2 });
+  assert.deepEqual(await refreshed, { v: 2 });
+
+  const recovered = store.getSnapshot<{ v: number }>("ret-terminal");
+  assert.equal(recovered.status, "ready");
+  assert.deepEqual(recovered.data, { v: 2 });
+  assert.deepEqual(recovered.serverData, { v: 2 });
+  assert.equal(clock.pendingTimers, 0, "the unretained refresh leaves no poll timer");
+
+  store.dispose();
+});
+
+test("R2 P1-3: a commit joined to an ok fold whose subscriber releases the last claim rejects AbortError and keeps the overlay", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/mut-race",
+    normalize: normalizeNumber,
+    topics: ["race"],
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  const mutId = store.applyOptimistic(
+    "/api/mut-race",
+    (data) => ({ n: data.n + 100 }),
+    { id: "op-r2-p1-3" },
+  );
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.deepEqual(handle.snapshot().data, { n: 101 });
+
+  // Call 1: the commit's quiet fresh reconciliation read. Attach the
+  // rejection handler before any settlement (the race rejects later).
+  const commitP = store.commitMutation(mutId);
+  assert.equal(cf.requests.length, 2);
+  const commitRejects = assert.rejects(commitP, isAbortErrorPred);
+
+  // Call 2: a deterministic superseding fresh read (the R3-1 hand-off
+  // pattern; topic invalidation during a fresh read would only coalesce).
+  const replacement = handle.refresh({ fresh: true });
+  replacement.catch(() => undefined);
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
+
+  // Settle the stale commit read as a 200 after abort: Validated's
+  // post-fetch currentness guard turns it into AbortError, the kernel folds
+  // it as superseded, and the commit joins the replacement active read.
+  cf.resolve(1, jsonOk({ n: 1 }));
+  await flush();
+  await flush();
+
+  // Install the release inside the replacement's ok publication: when the
+  // fresh server truth {n:2} folds, the last consumer releases exactly in
+  // the settlement window the extended ok-branch guard closes.
+  let releasedDuringBump = false;
+  const unsub = store.subscribe(() => {
+    const snap = handle.snapshot();
+    if (
+      !releasedDuringBump &&
+      snap.serverData !== null &&
+      (snap.serverData as { n: number }).n === 2
+    ) {
+      releasedDuringBump = true;
+      release();
+    }
+  });
+
+  cf.resolve(2, jsonOk({ n: 2 }));
+  await commitRejects;
+  await flush();
+  await flush();
+
+  assert.equal(releasedDuringBump, true, "the final release ran during the ok fold");
+  const snap = handle.snapshot();
+  assert.equal(snap.optimistic, true, "the commit guard must not remove the surviving overlay record");
+  assert.deepEqual(snap.data, { n: 102 }, "the overlay recomposes over the fresh server answer {n:2}");
+  assert.deepEqual(snap.serverData, { n: 2 });
+
+  // The captured record survived the terminal ok guard, so a same-id commit
+  // now fails fast at the refcount gate with NO new read.
+  await assert.rejects(() => store.commitMutation(mutId), isAbortErrorPred);
+  assert.equal(cf.requests.length, 3, "the refcount-gated retry launches no read");
+
+  unsub();
+  store.dispose();
+});

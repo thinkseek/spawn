@@ -206,6 +206,12 @@ export interface ResourceStoreDeps<
   fail?: (status: number, detail: string) => Error;
   /** Default poll interval for resources that do not name one. */
   intervalMs?: number;
+  /** Minimum gap in injected-clock milliseconds between two
+   *  invalidation-driven reads for the same entry. The app singleton uses
+   *  750 ms to enforce the legacy SSE invalidation throttle. 0 (default)
+   *  disables the gap: every idle invalidation fires immediately while
+   *  burst coalescing still applies whenever a fresh read is in flight. */
+  minInvalidationGapMs?: number;
 }
 
 interface MutationRecord {
@@ -293,6 +299,14 @@ interface Entry<TTopic extends string = string> {
    * The burst is coalesced onto this single flag; the in-flight read's
    * finally starts exactly one trailing fresh read via a microtask. */
   pendingInvalidation: boolean;
+  /** Injected-clock timestamp of the last invalidation-driven read that
+   * actually fired for this entry (null until the first). The optional
+   * `minInvalidationGapMs` throttle compares against it. */
+  lastInvalidationAt: number | null;
+  /** The single deferred gap-throttle timer for this entry (`undefined`
+   * when none is armed). Cleared on release-to-zero, eviction, reset,
+   * dispose and tab hide. */
+  invalidationTimer: unknown;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -324,6 +338,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private readonly headers: () => Record<string, string>;
   private readonly fail: (status: number, detail: string) => Error;
   private readonly defaultIntervalMs: number;
+  private readonly minInvalidationGapMs: number;
   private visible: boolean;
   private sseConnected: boolean;
   private mutationSeq = 0;
@@ -351,6 +366,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.headers = deps.headers ?? (() => ({}));
     this.fail = deps.fail ?? defaultFail;
     this.defaultIntervalMs = deps.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.minInvalidationGapMs =
+      deps.minInvalidationGapMs && deps.minInvalidationGapMs > 0
+        ? Math.floor(deps.minInvalidationGapMs)
+        : 0;
     this.visible = deps.visible ?? true;
     this.sseConnected = deps.sseConnected ?? false;
   }
@@ -381,6 +400,20 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     const key = resourceSpecKey(spec);
     const existing = this.entries.get(key);
     if (existing) {
+      // P1-1 (R2): a key must never switch source kind. The hook namespaces
+      // its custom-loader keys (`poll:<raw>`) and App namespaces session
+      // keys (`session:<id>`) precisely so hook keys cannot collide with
+      // URL-backed registrations; this explicit throw is the kernel-level
+      // tooth for any future direct caller that does collide.
+      const existingIsLoad = existing.load !== null;
+      const nextIsLoad = typeof spec.load === "function";
+      if (existingIsLoad !== nextIsLoad) {
+        throw new Error(
+          `ResourceStore: key ${key} is already registered with a ${
+            existingIsLoad ? "custom-load" : "url"
+          } source; switching it to a ${nextIsLoad ? "custom-load" : "url"} source is not allowed`,
+        );
+      }
       this.applySpecUpdate(existing, spec);
       return this.handleFor<T>(existing);
     }
@@ -440,6 +473,8 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       controllers: new Set<AbortController>(),
       activeRead: null,
       pendingInvalidation: false,
+      lastInvalidationAt: null,
+      invalidationTimer: undefined,
     };
     if (isLoad && hasSeed) {
       // Paint seed lives in `server` for effectiveData but hasServer stays
@@ -608,6 +643,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     entry.refcount = Math.max(0, entry.refcount - 1);
     if (entry.refcount === 0) {
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
       this.enforceCapacity();
@@ -647,8 +683,75 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
     for (const url of urls) {
       const entry = this.entries.get(url);
-      if (entry && entry.refcount > 0) this.kick(entry, true);
+      if (entry) this.invalidateEntry(entry);
     }
+  }
+
+  /** Cancel a pending gap-throttle invalidation timer for one entry. */
+  private clearInvalidationTimer(entry: Entry<TTopic>): void {
+    if (entry.invalidationTimer !== undefined) {
+      this.clearTimer(entry.invalidationTimer);
+      entry.invalidationTimer = undefined;
+    }
+  }
+
+  /** Fire one invalidation-driven fresh read and stamp the gap clock. */
+  private fireInvalidation(entry: Entry<TTopic>): void {
+    entry.lastInvalidationAt = this.now();
+    this.kick(entry, true);
+  }
+
+  /**
+   * Route one topic-invalidation frame through the lifecycle gates and the
+   * optional per-entry minimum-gap throttle (Wave 6 Slice 2 R2 P1-4,
+   * mirroring the legacy hook's 750 ms SSE throttle and hidden-tab silence):
+   *
+   *  - disposed / suspended / unretained / HIDDEN entries issue no read and
+   *    arm no timer (a hidden tab stays silent; `setVisibility(true)` is
+   *    the single fresh-read recovery);
+   *  - a fresh read already in flight coalesces onto `pendingInvalidation`
+   *    exactly as `kick` does — its finally emits the trailing read, which
+   *    re-enters this throttle;
+   *  - idle and inside the gap since the last invalidation read: arm ONE
+   *    deferred timer for the remaining gap (further frames while it is
+   *    armed are no-ops);
+   *  - idle and past the gap (or gap disabled / no prior invalidation):
+   *    fire immediately.
+   *
+   * Five frames at one clock instant therefore produce exactly one
+   * immediate read plus one coalesced trailing read at the gap boundary —
+   * never five reads.
+   */
+  private invalidateEntry(entry: Entry<TTopic>): void {
+    if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    if (!this.visible) return;
+    if (entry.activeRead !== null && entry.activeRead.fresh) {
+      entry.pendingInvalidation = true;
+      return;
+    }
+    const gap = this.minInvalidationGapMs;
+    const lastAt = entry.lastInvalidationAt;
+    if (gap > 0 && lastAt !== null) {
+      const elapsed = this.now() - lastAt;
+      if (elapsed < gap) {
+        if (entry.invalidationTimer === undefined) {
+          const remaining = gap - elapsed;
+          entry.invalidationTimer = this.setTimer(() => {
+            entry.invalidationTimer = undefined;
+            if (
+              !this.disposed &&
+              !this.suspended &&
+              this.visible &&
+              entry.refcount > 0
+            ) {
+              this.fireInvalidation(entry);
+            }
+          }, remaining);
+        }
+        return;
+      }
+    }
+    this.fireInvalidation(entry);
   }
 
   /** Feed an SSE `TSignal` straight in: its topics are computed by the
@@ -676,6 +779,9 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (!changed) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
+      // A pending gap-deferred invalidation must not fire while hidden; the
+      // visible transition below issues its own immediate fresh read.
+      this.clearInvalidationTimer(entry);
       if (visible) this.kick(entry, true);
       else this.schedulePoll(entry);
     }
@@ -869,11 +975,19 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         }
 
         if (outcome.kind === "ok") {
-          // Issue #484 item 6: suspension can engage in the same settlement
-          // window (a quiet read folding ok exactly as the sign-out wipe
-          // runs). The wipe wins: reject AbortError and never remove the
-          // overlay or publish the reconciled composition.
-          if (this.disposed || this.suspended) {
+          // Issue #484 item 6 + R2 P1-3: suspension can engage in the same
+          // settlement window (a quiet read folding ok exactly as the sign-out
+          // wipe runs), and a final release / LRU eviction can drop the
+          // consumer or identity in the same window. The terminal state
+          // wins: reject AbortError and never remove the overlay or publish
+          // the reconciled composition. The refcount/identity clauses are
+          // defense-in-depth behind readEntryOutcome's own currentness guard.
+          if (
+            this.disposed ||
+            this.suspended ||
+            entry.refcount === 0 ||
+            this.entries.get(entry.url) !== entry
+          ) {
             throw abortError();
           }
           const stillPending = entry.mutations.some(
@@ -980,6 +1094,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.disposed = true;
     for (const entry of this.entries.values()) {
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
       entry.pendingInvalidation = false;
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
@@ -1035,6 +1150,8 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       entry.activeRead = null;
       entry.pendingInvalidation = false;
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
+      entry.lastInvalidationAt = null;
 
       for (const mutation of entry.mutations) this.mutationsById.delete(mutation.id);
       entry.mutations = [];
@@ -1207,6 +1324,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    * mutation index and topic-index membership. */
   private evictEntry(entry: Entry<TTopic>): void {
     this.clearPollTimer(entry);
+    this.clearInvalidationTimer(entry);
     entry.pendingInvalidation = false;
     entry.readSeq += 1;
     for (const controller of entry.controllers) controller.abort();
@@ -1339,6 +1457,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     // R6: while suspended (post-sign-out) no read may start — do not mutate
     // `readSeq`, register an `activeRead`, create a controller, or fetch.
     if (this.suspended) return Promise.resolve({ kind: "suspended" });
+    // P2-1 (R2): remember the claim state at launch. An explicit
+    // `refresh(key)` on a registered UNRETAINED custom-load entry must work
+    // with a bare `new ResourceStore()` (no reader); such a read stays
+    // current on seq/aliveness alone. A read launched while retained stays
+    // terminal when its final release drops refcount to 0 (the A2 guard).
+    const startedRetained = entry.refcount > 0;
     const seq = (entry.readSeq += 1);
     const controller = new AbortController();
     entry.controllers.add(controller);
@@ -1348,22 +1472,28 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     for (const prior of entry.controllers) {
       if (prior !== controller) prior.abort();
     }
-    // A read is current only while it owns the latest sequence AND its
-    // entry still has a consumer. A final `release()` at refcount 0 is
-    // terminal (A2, Wave 6 Slice 2): it aborts the controllers but does not
-    // bump readSeq, so without the refcount clause an abort-ignoring reader
-    // settling after release would still pass this predicate and run the
-    // injected `fail` builder — including the app's 401 unauthorized sync.
+    // A read is current only while it owns the latest sequence and its
+    // entry still has a consumer WHEN IT STARTED RETAINED. A final
+    // `release()` at refcount 0 is terminal (A2, Wave 6 Slice 2): it aborts
+    // the controllers but does not bump readSeq, so without the refcount
+    // clause an abort-ignoring reader settling after release would still
+    // pass this predicate and run the injected `fail` builder — including
+    // the app's 401 unauthorized sync.
     const isCurrent = (): boolean =>
       !this.disposed &&
       !this.suspended &&
       entry.readSeq === seq &&
-      entry.refcount > 0;
+      (!startedRetained || entry.refcount > 0);
     const signal = options.fresh ? this.markFreshMarker(controller.signal) : controller.signal;
 
     const promise = (async (): Promise<ReadOutcome<T>> => {
       const reader = this.reader;
-      if (!reader) throw new Error("ResourceStore: no reader configured");
+      // Custom-loader specs never touch the URL reader, so a store built
+      // without one (`new ResourceStore()` + `{ key, load }`) is fully
+      // functional for load-form entries. URL specs still require it.
+      if (!entry.load && !reader) {
+        throw new Error("ResourceStore: no reader configured");
+      }
       try {
         // Custom-loader specs bypass the injected URL reader but run the
         // exact same fold/catch/finally lifecycle below: sequence, abort,
@@ -1373,7 +1503,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         const data = (
           entry.load
             ? await entry.load(signal)
-            : await reader.read(entry.url, entry.normalize, {
+            : await reader!.read(entry.url, entry.normalize, {
                 signal,
                 headers: this.headers(),
                 fail: (status: number, detail: string) => {
@@ -1394,7 +1524,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         if (this.disposed) return { kind: "disposed" };
         if (this.suspended) return { kind: "suspended" };
         if (!isCurrent()) return { kind: "superseded" };
-        const etag = reader.etagOf(entry.url);
+        const etag = reader ? reader.etagOf(entry.url) : null;
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
         // A 304 confirmation returns the SAME normalized object (the
         // injected reader's structural sharing), so `dataChanged` is false;
@@ -1453,7 +1583,11 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
             }
             if (entry.pendingInvalidation && entry.activeRead === null) {
               entry.pendingInvalidation = false;
-              this.kick(entry, true);
+              // Route through the same throttle/gate path as a fresh frame:
+              // with minInvalidationGapMs configured the trailing coalesced
+              // read may be deferred to the gap boundary instead of firing
+              // in this microtask.
+              this.invalidateEntry(entry);
             }
             // If a fresh replacement still owns the slot, leave the flag
             // set: that active read's own finally arms the trailing microtask.

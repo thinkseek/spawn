@@ -132,8 +132,15 @@ export class Validated {
    * server's `error` when it sent one. */
   async read<T>(url: string, normalize: (raw: unknown) => T, options: ReadOptions): Promise<T> {
     const readGeneration = this.generation;
+    // PR #506 R2 P1-3: the caller's AbortSignal is part of currentness.
+    // A poll whose consumer unmounted / whose epoch moved while the error
+    // body (`response.json()`) was streaming must fail as AbortError at the
+    // post-body guard instead of invoking `options.fail` — which for the
+    // app's readApi path would emit the 401 unauthorized sync.
     const stillCurrent = () =>
-      this.generation === readGeneration && (options.isCurrent?.() ?? true);
+      !options.signal.aborted &&
+      this.generation === readGeneration &&
+      (options.isCurrent?.() ?? true);
     if (!stillCurrent()) throw staleReadAbort();
     const kept = this.kept.get(url);
     if (

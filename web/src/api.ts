@@ -734,12 +734,17 @@ export function readApi<T>(
   normalize: (raw: unknown) => T,
 ): Promise<T> {
   const requestEpoch = getAuthEpoch();
+  // PR #506 R2 P1-3: currentness includes the signal itself. A custom-loader
+  // poll's 401 response whose body settles AFTER unmount/abort or after an
+  // auth epoch change must surface AbortError and never reach
+  // reportUnauthorizedStatus (the global token-gate sync).
+  const isCurrent = () => !signal.aborted && getAuthEpoch() === requestEpoch;
   return reads.read(url, normalize, {
     signal,
     headers: apiHeaders(),
-    isCurrent: () => getAuthEpoch() === requestEpoch,
+    isCurrent,
     fail: (status, detail) => {
-      if (getAuthEpoch() !== requestEpoch) {
+      if (signal.aborted || getAuthEpoch() !== requestEpoch) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
       reportUnauthorizedStatus(status);
