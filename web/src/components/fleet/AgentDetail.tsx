@@ -6,6 +6,7 @@ import {
   CircleAlert,
   Copy,
   History,
+  RefreshCw,
   Send,
   Sparkles,
 } from "lucide-react";
@@ -14,6 +15,12 @@ import type { KeyboardEvent, ReactNode } from "react";
 
 import { fetchSessionTail, postKey, postTaskMove, usePoll } from "../../api";
 import type { SessionDetail } from "../../api";
+import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
+import { matchAgentTerminal } from "../../agentRoster";
+import type { DiscoveredTerminal } from "../../agentRuntime";
+import { fetchGlobalAgents } from "../../agentRuntimeApi";
+import type { ObserveWidthMode } from "../agents/agentConsoleHelpers";
+import { AgentObserveViewport } from "../agents/AgentObserveViewport";
 import { keepsKey, newKey } from "../../input";
 import type {
   CommandRecord,
@@ -913,6 +920,57 @@ function formatFactMs(value: string): string {
 
 type ScreenView = "live" | "judged";
 
+export interface StreamScopeState {
+  scopeKey: string;
+  preferLive: boolean;
+  attach: AttachConnectionState;
+  attachmentId: number;
+}
+
+export function makeInitialStreamScope(scopeKey: string, attachmentId = 1): StreamScopeState {
+  return {
+    scopeKey,
+    preferLive: true,
+    attach: IDLE_ATTACH_STATE,
+    attachmentId,
+  };
+}
+
+export function syncStreamScope(curr: StreamScopeState, scopeKey: string): StreamScopeState {
+  return curr.scopeKey === scopeKey
+    ? curr
+    : makeInitialStreamScope(scopeKey, curr.attachmentId + 1);
+}
+
+export function retryStreamScope(curr: StreamScopeState, scopeKey: string): StreamScopeState {
+  const base = syncStreamScope(curr, scopeKey);
+  return {
+    scopeKey,
+    preferLive: true,
+    attach: {
+      kind: "connecting",
+      reason: "connecting",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: base.attach.maxAttempts,
+    },
+    attachmentId: base.attachmentId + 1,
+  };
+}
+
+export function applyScopedAttachUpdate(
+  curr: StreamScopeState,
+  callbackAttachmentId: number,
+  callbackScope: string,
+  next: AttachConnectionState | ((prev: AttachConnectionState) => AttachConnectionState),
+): StreamScopeState {
+  if (curr.attachmentId !== callbackAttachmentId || curr.scopeKey !== callbackScope) {
+    return curr;
+  }
+  const attach = typeof next === "function" ? next(curr.attach) : next;
+  return { ...curr, attach };
+}
+
 /**
  * The agent's terminal pane, once: "Current screen" is its screen now (read
  * every 3 s from Herdr, the `herdr ${terminal}` tooltip names it) or, when
@@ -944,12 +1002,77 @@ function AgentScreen({
     intervalMs,
     { checked: true },
   );
+  const terminals = usePoll<DiscoveredTerminal[]>(
+    `agent-terminals:${sessionId}`,
+    async (signal) => {
+      const res = await fetchGlobalAgents(false, signal);
+      if (res.ok) return res.data.agents;
+      if (
+        res.error.kind === "unauthorized" ||
+        res.error.kind === "forbidden_readonly" ||
+        res.error.kind === "forbidden_external" ||
+        res.error.kind === "forbidden_origin"
+      ) {
+        return [];
+      }
+      throw new Error(res.error.message);
+    },
+    10_000,
+  );
+  const matchedTerminal = terminals.data ? matchAgentTerminal(terminals.data, sessionId) : null;
+  const liveAddress =
+    matchedTerminal && matchedTerminal.state.state === "live"
+      ? matchedTerminal.address
+      : null;
+
+  const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
+  const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
+  const [streamView, setStreamView] = useState<StreamScopeState>(() =>
+    makeInitialStreamScope(scopeKey),
+  );
+
+  // Reset stored attach state with a fresh monotonic attachmentId whenever
+  // scopeKey changes (including when a live terminal disappears and returns
+  // on the same address).
+  if (streamView.scopeKey !== scopeKey) {
+    setStreamView((curr) => syncStreamScope(curr, scopeKey));
+  }
+  const effectiveStreamView = syncStreamScope(streamView, scopeKey);
+  const preferLiveStream = effectiveStreamView.preferLive;
+  const attachState = effectiveStreamView.attach;
+  const activeAttachmentId = effectiveStreamView.attachmentId;
+
+  const updateStreamAttachFor = (
+    forAttachmentId: number,
+    forScope: string,
+    next:
+      | AttachConnectionState
+      | ((curr: AttachConnectionState) => AttachConnectionState),
+  ) => {
+    setStreamView((curr) =>
+      applyScopedAttachUpdate(curr, forAttachmentId, forScope, next),
+    );
+  };
+
   const data = pane.data;
-  const nextInterval = paneIntervalMs(data, keysTo !== null);
-  if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
   const live = view === "live";
+  const streamRequested = live && liveAddress !== null && preferLiveStream;
+  const streamMountPhase =
+    attachState.kind === "idle" ||
+    attachState.kind === "connecting" ||
+    attachState.kind === "live" ||
+    attachState.kind === "reconnecting";
+  const mountObserveLayer = streamRequested && streamMountPhase;
+  const streamLive = mountObserveLayer && attachState.kind === "live";
+
+  const nextInterval = streamLive ? 30_000 : paneIntervalMs(data, keysTo !== null);
+  if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
+
   const screen = liveScreen(data, judged);
-  const keys = useAgentKeys(sessionId, live && screen.kind === "live" ? keysTo : null);
+  const keys = useAgentKeys(
+    sessionId,
+    live && !mountObserveLayer && screen.kind === "live" ? keysTo : null,
+  );
   const ids = useId();
   const tabId = (target: ScreenView) => `${ids}-tab-${target}`;
   const panelId = `${ids}-panel`;
@@ -994,13 +1117,20 @@ function AgentScreen({
       {label}
     </button>
   );
-  // The screen is on another host and no judgement kept one: a short note,
-  // not a tall empty terminal.
-  const compact = live && screen.kind === "elsewhere";
+  // The screen is on another host and no live WS or kept snapshot covers it:
+  // a short note, not a tall empty terminal.
+  const compact = !mountObserveLayer && live && screen.kind === "elsewhere";
+  const handleRetryStream = () => {
+    setStreamView((curr) => retryStreamScope(curr, scopeKey));
+  };
   return (
     <TerminalPanel
       className={compact ? "h-32" : "h-[26rem]"}
       title={<span className="sr-only">{tr(locale, "屏幕", "Screen")}</span>}
+      tag={liveAddress ?? data?.terminal ?? null}
+      widthMode={widthMode}
+      onWidthModeChange={setWidthMode}
+      colsHint={live ? (matchedTerminal?.cols ?? null) : null}
       tabs={
         <div
           role="tablist"
@@ -1008,7 +1138,15 @@ function AgentScreen({
           onKeyDown={onTabKey}
           className="flex shrink-0 items-center gap-1"
         >
-          {tab("live", tr(locale, "当前屏幕", "Current screen"), data?.terminal ? `herdr ${data.terminal}` : undefined)}
+          {tab(
+            "live",
+            tr(locale, "当前屏幕", "Current screen"),
+            liveAddress
+              ? `herdr ${liveAddress}`
+              : data?.terminal
+                ? `herdr ${data.terminal}`
+                : undefined,
+          )}
           {tab(
             "judged",
             <span className="tnum whitespace-nowrap">
@@ -1018,6 +1156,118 @@ function AgentScreen({
             judged.seq !== null ? `seq ${judged.seq}` : undefined,
           )}
         </div>
+      }
+      controls={
+        live && liveAddress !== null ? (
+          <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
+              <button
+                type="button"
+                data-detail-observe-mode="live"
+                aria-pressed={preferLiveStream}
+                onClick={() => {
+                  if (attachState.kind === "fallback") {
+                    handleRetryStream();
+                  } else {
+                    setStreamView((curr) => {
+                      const base = syncStreamScope(curr, scopeKey);
+                      return base.preferLive
+                        ? base
+                        : {
+                            scopeKey,
+                            preferLive: true,
+                            attach: IDLE_ATTACH_STATE,
+                            attachmentId: base.attachmentId + 1,
+                          };
+                    });
+                  }
+                }}
+                className={cx(
+                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                  preferLiveStream
+                    ? "bg-info-tint font-semibold text-info"
+                    : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "实时", "Live")}
+              </button>
+              <button
+                type="button"
+                data-detail-observe-mode="snapshot"
+                aria-pressed={!preferLiveStream}
+                onClick={() => {
+                  setStreamView((curr) => {
+                    const base = syncStreamScope(curr, scopeKey);
+                    return !base.preferLive
+                      ? base
+                      : {
+                          scopeKey,
+                          preferLive: false,
+                          attach: IDLE_ATTACH_STATE,
+                          attachmentId: base.attachmentId + 1,
+                        };
+                  });
+                }}
+                className={cx(
+                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                  !preferLiveStream
+                    ? "bg-info-tint font-semibold text-info"
+                    : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "快照", "Snapshot")}
+              </button>
+            </div>
+            {preferLiveStream && attachState.kind === "fallback" && attachState.canRetry && (
+              <button
+                type="button"
+                data-detail-attach-retry=""
+                onClick={handleRetryStream}
+                className={cx(
+                  "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-8",
+                  FOCUS_RING,
+                )}
+              >
+                <RefreshCw size={10} />
+                {tr(locale, "重连", "Retry")}
+              </button>
+            )}
+          </div>
+        ) : null
+      }
+      liveLayer={
+        mountObserveLayer && liveAddress !== null ? (
+          <div
+            className="agent-observe-layer"
+            data-observe-layer={attachState.kind}
+            data-attach-state={attachState.kind}
+            data-attach-reason={attachState.reason}
+          >
+            <AgentObserveViewport
+              key={`${liveAddress}:${activeAttachmentId}`}
+              address={liveAddress}
+              widthMode={widthMode}
+              onStateChange={(next) =>
+                updateStreamAttachFor(activeAttachmentId, scopeKey, next)
+              }
+              onTerminalExited={() => {
+                updateStreamAttachFor(activeAttachmentId, scopeKey, (curr) =>
+                  curr.kind === "fallback"
+                    ? curr
+                    : {
+                        kind: "fallback",
+                        reason: "terminal_exited",
+                        canRetry: false,
+                        attempt: 0,
+                        maxAttempts: curr.maxAttempts,
+                      },
+                );
+              }}
+            />
+          </div>
+        ) : undefined
       }
       panel={{ id: panelId, labelledBy: tabId(view) }}
       keys={keys ?? undefined}
@@ -1030,20 +1280,41 @@ function AgentScreen({
       }
       placeholder={
         live
-          ? pane.error && screen.kind !== "elsewhere"
-            ? tr(locale, "这次没能读到它的屏幕，稍后重试", "Its screen could not be read this time; retrying soon")
-            : screen.kind === "live"
-              ? tr(locale, "屏幕为空", "The screen is empty")
-              : screen.kind === "elsewhere"
-                ? tr(locale, "它在另一台主机上运行，这里读不到它的屏幕", "Its screen is not readable on this host")
-                : tr(locale, "连接中…", "Connecting…")
+          ? mountObserveLayer
+            ? tr(locale, "正在连接实时终端…", "Connecting to live terminal…")
+            : pane.error && screen.kind !== "elsewhere"
+              ? tr(locale, "这次没能读到它的屏幕，稍后重试", "Its screen could not be read this time; retrying soon")
+              : screen.kind === "live"
+                ? tr(locale, "屏幕为空", "The screen is empty")
+                : screen.kind === "elsewhere"
+                  ? tr(locale, "它在另一台主机上运行，这里读不到它的屏幕", "Its screen is not readable on this host")
+                  : tr(locale, "连接中…", "Connecting…")
           : judged.judged
             ? tr(locale, "这次判断没有保存屏幕", "No screen was kept with this judgement")
             : tr(locale, "尚无判断", "Not judged yet")
       }
       status={
         live ? (
-          screen.kind === "snapshot" ? (
+          streamLive ? (
+            <LiveBadge
+              live
+              label={
+                matchedTerminal?.machine
+                  ? `${tr(locale, "屏幕实时", "Screen live")} · ${matchedTerminal.machine}`
+                  : tr(locale, "屏幕实时", "Screen live")
+              }
+            />
+          ) : mountObserveLayer ? (
+            <LiveBadge
+              live={false}
+              known={false}
+              label={
+                attachState.kind === "reconnecting"
+                  ? tr(locale, "重连中…", "Reconnecting…")
+                  : tr(locale, "连接实时屏…", "Connecting live…")
+              }
+            />
+          ) : screen.kind === "snapshot" ? (
             // Not an error: this host cannot read the pane, so the card
             // shows the screen the latest judgement kept, and says so.
             <span
@@ -1071,9 +1342,11 @@ function AgentScreen({
                 live={screen.kind === "live"}
                 known={screen.kind !== "connecting"}
                 label={
-                  screen.kind === "live"
-                    ? tr(locale, "屏幕实时", "Screen live")
-                    : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
+                  screen.kind === "connecting"
+                    ? undefined
+                    : screen.kind === "live"
+                      ? tr(locale, "屏幕实时", "Screen live")
+                      : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
                 }
               />
             </>

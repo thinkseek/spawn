@@ -31,16 +31,16 @@ import { Card, FOCUS_RING, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import {
   fitScreenFontSize,
+  measureCharAdvanceRatio,
+  measureContentWidthPx,
   MONO_CHAR_ADVANCE_RATIO,
   nextRadioValue,
   spanClassName,
+  WIDTH_MODES,
   type AgentStatusPill,
   type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
-
-/** The two presentation-width modes, in radiogroup arrow order. */
-const WIDTH_MODES: readonly ObserveWidthMode[] = ["fit", "one-to-one"];
 
 /** Short toolbar badge label for the attach state ADT (Track 2B). */
 function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string {
@@ -317,36 +317,11 @@ export function AgentScreenPanel({
     const node = viewportNodeRef.current;
     if (!node) return;
     const measure = () => {
-      const clientWidth = typeof node.clientWidth === "number" ? node.clientWidth : 0;
-      let paddingX = 28; // the viewport's px-3.5 is 14px per side at 16px root
-      if (typeof getComputedStyle === "function") {
-        const computed = getComputedStyle(node);
-        const paddingLeft = Number.parseFloat(computed.paddingLeft);
-        const paddingRight = Number.parseFloat(computed.paddingRight);
-        if (Number.isFinite(paddingLeft) && Number.isFinite(paddingRight)) {
-          paddingX = paddingLeft + paddingRight;
-        }
+      const nextWidth = measureContentWidthPx(node, 28);
+      if (nextWidth !== null) {
+        setViewportContentWidthPx(nextWidth);
       }
-      if (clientWidth > 0) {
-        setViewportContentWidthPx(Math.max(0, clientWidth - paddingX));
-      }
-      // Refine the cell advance ratio with a real canvas measure when the
-      // platform offers one; the 0.6em mono-stack estimate is the fallback.
-      try {
-        const canvas = document.createElement("canvas");
-        const ctx =
-          typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-        if (ctx) {
-          ctx.font =
-            '12px ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
-          const measured = ctx.measureText("0".repeat(100)).width / 100 / 12;
-          if (Number.isFinite(measured) && measured > 0.3 && measured < 1.2) {
-            charAdvanceRatioRef.current = measured;
-          }
-        }
-      } catch {
-        // Canvas measurement is an enhancement; the ratio estimate suffices.
-      }
+      charAdvanceRatioRef.current = measureCharAdvanceRatio();
     };
     measure();
     if (typeof ResizeObserver !== "undefined") {

@@ -147,6 +147,107 @@ export function fitScreenFontSize(
  * the host scroll horizontally. Neither mode ever resizes the PTY/WS grid. */
 export type ObserveWidthMode = "fit" | "one-to-one";
 
+/** The two presentation-width modes, in radiogroup arrow order. */
+export const WIDTH_MODES: readonly ObserveWidthMode[] = ["fit", "one-to-one"];
+
+/** Refine the monospace cell advance ratio with a 12px canvas measurement;
+ * falls back to `MONO_CHAR_ADVANCE_RATIO` when canvas is unavailable. */
+export function measureCharAdvanceRatio(): number {
+  try {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return MONO_CHAR_ADVANCE_RATIO;
+    }
+    const canvas = document.createElement("canvas");
+    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    if (!ctx) return MONO_CHAR_ADVANCE_RATIO;
+    ctx.font = `12px ${MONO_FONT_STACK}`;
+    const measured = ctx.measureText("0".repeat(100)).width / 100 / 12;
+    if (Number.isFinite(measured) && measured > 0.3 && measured < 1.2) {
+      return measured;
+    }
+  } catch {
+    // Canvas measurement is an enhancement; the ratio estimate suffices.
+  }
+  return MONO_CHAR_ADVANCE_RATIO;
+}
+
+/** Measure available horizontal content width (clientWidth minus horizontal
+ * padding) of a scroll host element, returning null when unmeasured. */
+export function measureContentWidthPx(
+  node: { clientWidth?: unknown },
+  fallbackPaddingX = 28,
+): number | null {
+  const clientWidth = typeof node.clientWidth === "number" ? node.clientWidth : 0;
+  if (clientWidth <= 0) return null;
+  let paddingX = fallbackPaddingX;
+  try {
+    if (typeof getComputedStyle === "function") {
+      const computed = getComputedStyle(node as Element);
+      const paddingLeft = Number.parseFloat(computed.paddingLeft);
+      const paddingRight = Number.parseFloat(computed.paddingRight);
+      if (Number.isFinite(paddingLeft) && Number.isFinite(paddingRight)) {
+        paddingX = paddingLeft + paddingRight;
+      }
+    }
+  } catch {
+    // Minimal test stubs may lack Element/getComputedStyle support; use fallbackPaddingX.
+  }
+  return Math.max(0, clientWidth - paddingX);
+}
+
+function charDisplayWidth(codePoint: number): number {
+  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) {
+    return 0;
+  }
+  if (
+    codePoint >= 0x1100 &&
+    (codePoint <= 0x115f ||
+      codePoint === 0x2329 ||
+      codePoint === 0x232a ||
+      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+      (codePoint >= 0x1f300 && codePoint <= 0x1faf8) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function lineDisplayCols(line: string): number {
+  let cols = 0;
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) {
+      cols += charDisplayWidth(cp);
+      if (cols >= 240) return 240;
+    }
+  }
+  return cols;
+}
+
+/** Estimate display-column width of plain terminal text for Fit scaling
+ * (counting fullwidth/CJK glyphs as 2 columns, clamped in `[40, 240]`;
+ * empty text defaults to 80 columns). */
+export function estimateTextCols(text: string): number {
+  const trimmed = text.replace(/\n+$/, "");
+  if (trimmed === "") return 80;
+  let maxCols = 40;
+  for (const line of trimmed.split("\n")) {
+    const cols = lineDisplayCols(line);
+    if (cols > maxCols) {
+      maxCols = cols;
+      if (maxCols >= 240) return 240;
+    }
+  }
+  return maxCols;
+}
+
 /** Minimal keyboard event shape consumed by {@link observePassiveKey}. */
 export interface ObserveKeyLike {
   key: string;
