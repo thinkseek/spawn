@@ -32,6 +32,7 @@ mod drift;
 mod error;
 mod extend;
 mod facts;
+pub mod fission;
 mod handoff;
 mod lease;
 mod path;
