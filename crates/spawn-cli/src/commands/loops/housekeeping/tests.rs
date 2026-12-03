@@ -208,6 +208,90 @@ fn a_stop_while_housekeeping_waits_is_bounded_and_cancels_it() {
     assert!(within(|| finished.load(Ordering::SeqCst)), "and finishes");
 }
 
+/// A Beside whose `open` signals `entered` and then blocks on `release`,
+/// standing in for a slow fenced store open. Its `pass` counts; the
+/// post-open stop recheck must ensure it never runs after a stop during
+/// the open.
+struct OpenBlockProbe {
+    entered: Option<std::sync::mpsc::Sender<()>>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+    passes: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Beside for OpenBlockProbe {
+    type Store = usize;
+
+    fn open(&mut self) -> Result<usize, String> {
+        if let Some(entered) = &self.entered {
+            let _ = entered.send(());
+        }
+        if let Some(release) = &self.release {
+            // Blocks as a slow connect/fence application would.
+            let _ = release.recv();
+        }
+        Ok(7)
+    }
+
+    fn pass(&mut self, _store: &usize) -> Passed {
+        self.passes.fetch_add(1, Ordering::SeqCst);
+        Passed::default()
+    }
+
+    fn finish(&mut self, _bound: Duration) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A stop set while `open` is still blocked: the bounded stop wait times
+/// out with the thread in open, and once the open returns the post-open
+/// recheck ends the thread BEFORE any pass runs; `finish` still runs.
+#[test]
+fn a_stop_set_during_open_skips_the_pass_and_ends_the_thread() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, inside) = std::sync::mpsc::channel::<()>();
+    let passes = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let probe = OpenBlockProbe {
+        entered: Some(entered),
+        release: Some(held),
+        passes: Arc::clone(&passes),
+        finished: Arc::clone(&finished),
+    };
+    let mut running = beside(
+        "test-housekeeping-open-stop",
+        Duration::from_millis(10),
+        probe,
+        Box::new(|| {}),
+        None,
+    )
+    .expect("the thread starts");
+    inside
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the open was entered");
+    assert!(
+        !running.stop_within(Duration::from_millis(300)),
+        "the thread is still blocked in open"
+    );
+    assert_eq!(
+        passes.load(Ordering::SeqCst),
+        0,
+        "no pass before the open returns"
+    );
+    // The slow open completes; the recheck sees the stop and skips the pass.
+    release.send(()).expect("let the open return");
+    assert!(
+        within(|| finished.load(Ordering::SeqCst)),
+        "the thread reaches finish after the post-open stop"
+    );
+    assert_eq!(
+        passes.load(Ordering::SeqCst),
+        0,
+        "the stop during open skips the pass entirely"
+    );
+    drop(running);
+}
+
 /// After a pass whose watermark an open transaction held back, the wait is
 /// [`WATERMARK_HELD_WAIT`] at most; otherwise the pause stands.
 #[test]

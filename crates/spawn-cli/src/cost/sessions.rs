@@ -64,13 +64,17 @@ const MOST_WAIT: Duration = Duration::from_mins(5);
 /// Count the sessions' transcripts under `$HOME/.claude/projects` beside the
 /// loop's passes, on a thread of its own at nice 19 with its own
 /// connection: once at the loop's lead, then every [`EVERY`], until `stop`
-/// is set (the lead given up: commands/loops/term.rs). The engines' project
-/// directories (those of `root`, the workspace root) are skipped.
+/// is set (the lead given up: commands/loops/term.rs). The store opens
+/// with the term's CAPTURED `fence` (never the process-global fence a
+/// newer term may have moved), and a stop landing during the open skips
+/// the count. The engines' project directories (those of `root`, the
+/// workspace root) are skipped.
 pub(crate) fn start(
     home: Option<PathBuf>,
     root: Option<&Path>,
     prices: &Prices,
     stop: &Arc<AtomicBool>,
+    fence: &spawn_postgres::LoopFence,
 ) {
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
         return;
@@ -79,14 +83,19 @@ pub(crate) fn start(
     let skip = root.map(engine_prefix);
     let prices = prices.clone();
     let stop = Arc::clone(stop);
+    let fence = fence.clone();
     let spawned = std::thread::Builder::new()
         .name("cost-sessions".to_string())
         .spawn(move || {
             lower_priority();
             let mut wait = Duration::from_secs(5);
             while !stop.load(Ordering::SeqCst) {
-                let rest = match crate::config::open_store() {
+                let rest = match crate::config::open_store_with_fence(Some(&fence)) {
                     Ok(store) => {
+                        // A stop during the (slow) open: do not count or write.
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
                         wait = Duration::from_secs(5);
                         for line in
                             count(&store, &projects, skip.as_deref(), &prices, Budget::pass())

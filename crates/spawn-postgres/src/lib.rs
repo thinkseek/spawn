@@ -582,6 +582,15 @@ pub struct PostgresStore {
     /// The schema a test store moved into ([`Self::connect_in_schema_with_options`]),
     /// for a connection of its own made elsewhere (nodes.rs `StoreConnector`).
     schema: SchemaScope,
+    /// The fence string (`<scope>@<epoch>`) this store's session carries,
+    /// remembered so [`Self::reconnect`] puts it back on the fresh session:
+    /// a reconnect must never silently drop the write guard a leading term
+    /// relies on. Set by [`crate::loop_fence::PostgresStore::loop_lead`] and
+    /// [`crate::loop_fence::PostgresStore::fenced`]. The mutex is boxed so
+    /// the inline size of `PostgresStore` stays small: serve's IPC pool
+    /// embeds stores by value in `PoolSlot`, which is a variant field of
+    /// `serve::OpenMode`/`ReaderContext` (clippy `large_enum_variant`).
+    fence: Box<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for PostgresStore {
@@ -627,6 +636,7 @@ impl PostgresStore {
             options: Box::new(options.clone()),
             statements: Mutex::new(Statements::default()),
             schema: SchemaScope::Default,
+            fence: Box::new(Mutex::new(None)),
         })
     }
 
@@ -726,6 +736,21 @@ impl PostgresStore {
             enter_schema(&mut client, schema)
                 .map_err(|error| error.during("reconnect: enter the schema"))?;
         }
+        // A fenced leader's fresh session must carry the same term fence or
+        // its trigger guard would be gone after the reconnect.
+        if let Some(fence) = self
+            .fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            client
+                .execute(
+                    "select set_config($1, $2, false)",
+                    &[&loop_fence::FENCE_SETTING, &fence],
+                )
+                .map_err(|error| backend(&error).during("reconnect: re-apply loop fence"))?;
+        }
         for (worker, shard) in workers {
             let taken = self
                 .take_worker(&mut client, &worker, shard)
@@ -785,9 +810,17 @@ impl PostgresStore {
         }
         store.schema = resolved_scope;
         // A leading loop's session carries its term's fence
-        // ([`PostgresStore::fenced`]): so does a connection made from it.
+        // ([`PostgresStore::fenced`]): so does a connection made from it, and
+        // the new store remembers the string for its own reconnects.
         match self.carried_fence()? {
-            Some(fence) => store.carrying(&fence),
+            Some(fence) => {
+                let store = store.carrying(&fence)?;
+                *store
+                    .fence
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence);
+                Ok(store)
+            }
             None => Ok(store),
         }
     }

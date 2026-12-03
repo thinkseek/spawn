@@ -56,23 +56,35 @@ const MOST_WAIT: Duration = Duration::from_mins(5);
 /// Count the archive under `root` beside the loop's passes: on its own
 /// thread and its own connection, tried again (with a doubling wait) until
 /// the database answers, once per lead of the loop (commands/loops/term.rs).
-/// `stop` set (the lead given up) ends it at its next try or wait; a write
-/// it makes after a newer loop led is refused by the fence its connection
-/// carries.
-pub(crate) fn start(root: Option<&Path>, prices: &Prices, stop: &Arc<AtomicBool>) {
+/// `stop` set (the lead given up) ends it at its next try or wait; the
+/// store opens with the term's CAPTURED `fence` (never the process-global
+/// fence, which a newer term may already have moved), and a stop landing
+/// during the open skips the count. A write it makes after a newer loop led
+/// is refused by the fence its connection carries.
+pub(crate) fn start(
+    root: Option<&Path>,
+    prices: &Prices,
+    stop: &Arc<AtomicBool>,
+    fence: &spawn_postgres::LoopFence,
+) {
     let Some(root) = root else {
         return;
     };
     let archive = root.join(spawn_host::TRANSCRIPT_DIRECTORY);
     let prices = prices.clone();
     let stop = Arc::clone(stop);
+    let fence = fence.clone();
     let spawned = std::thread::Builder::new()
         .name("cost-archive".to_string())
         .spawn(move || {
             let mut wait = Duration::from_secs(5);
             while !stop.load(Ordering::SeqCst) {
-                match crate::config::open_store() {
+                match crate::config::open_store_with_fence(Some(&fence)) {
                     Ok(store) => {
+                        // A stop during the (slow) open: do not count or write.
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
                         for line in count(&store, &archive, &prices) {
                             println!("{line}");
                         }

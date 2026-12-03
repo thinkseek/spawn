@@ -4182,3 +4182,60 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The persistent integrator writes `<SPAWN_GATE_ENV_FILE>.mode` as an
+/// atomic, private, PID-stamped record of whether its gate passes run as
+/// systemd units (`"<pid> units\n"`) or as this process's children
+/// (`"<pid> children\n"`). `deploy/deploy.sh`'s `integrator_uses_units`
+/// compares the file's content exactly against the live MainPID.
+#[test]
+fn a_persistent_integrator_startup_writes_a_pid_stamped_mode_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = crate::storage::tests::scratch("integrate-gate-mode");
+    // The deploy appends `.mode` to the configured gate-env path.
+    let units_mode = dir.join("gate-env.mode");
+    crate::gate::write_gate_mode(&units_mode, 4242, true).expect("write the units mode file");
+    assert_eq!(
+        std::fs::read_to_string(&units_mode).expect("read units mode"),
+        "4242 units\n",
+        "the content is exactly `<pid> units` plus one newline"
+    );
+    let mode = std::fs::metadata(&units_mode)
+        .expect("mode metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "the mode file is private from creation: {mode:o}"
+    );
+
+    let children_mode = dir.join("gate-env-children.mode");
+    crate::gate::write_gate_mode(&children_mode, 4242, false)
+        .expect("write the children mode file");
+    assert_eq!(
+        std::fs::read_to_string(&children_mode).expect("read children mode"),
+        "4242 children\n"
+    );
+    let mode = std::fs::metadata(&children_mode)
+        .expect("mode metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // The temp sibling used for the atomic rename is gone for both writes.
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read scratch dir")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("mode.4242"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no `.mode.<pid>` temp sibling may remain: {leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

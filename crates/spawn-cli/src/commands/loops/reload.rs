@@ -220,27 +220,32 @@ fn relay_changed(was: Option<&ModelRelay>, now: Option<&ModelRelay>) -> Vec<&'st
         .collect()
 }
 
-/// A value's SHA-256; none for one unset or empty.
+/// A value's SHA-256; `None` for one unset or empty.
 fn digest(value: Option<String>) -> Option<Vec<u8>> {
     value
         .filter(|value| !value.is_empty())
         .map(|value| Sha256::digest(value.as_bytes()).to_vec())
 }
 
-/// The file's variables as digests ([`digest`]), the empty ones left out.
-fn digests(values: &BTreeMap<String, String>) -> BTreeMap<String, Vec<u8>> {
+/// The file's variables as digests, with ONE entry per key the file names:
+/// an explicit empty assignment (`KEY=`) is preserved as `None` rather
+/// than dropped, so it can be compared against the process environment it
+/// shadows (adding such a line, or removing one that shadowed an env
+/// value, is a restart-only change and must refuse the reload).
+fn digests(values: &BTreeMap<String, String>) -> BTreeMap<String, Option<Vec<u8>>> {
     values
         .iter()
-        .filter_map(|(key, value)| Some((key.clone(), digest(Some(value.clone()))?)))
+        .map(|(key, value)| (key.clone(), digest(Some(value.clone()))))
         .collect()
 }
 
 /// One loop's reload state (module doc).
 pub(super) struct Reloader {
     file: Option<PathBuf>,
-    /// The file's variables in force, as digests: as read at start (none
-    /// when it could not be read then), or at the last reload.
-    base: Option<BTreeMap<String, Vec<u8>>>,
+    /// The file's variables in force, as digests (explicit empty
+    /// assignments are `None`): as read at start (none when it could not be
+    /// read then), or at the last reload.
+    base: Option<BTreeMap<String, Option<Vec<u8>>>>,
     settings: Settings,
     generation: u64,
 }
@@ -274,7 +279,14 @@ impl Reloader {
         let lookup = overlay(&values, environment);
         let now = digests(&values);
         let base = self.base.clone().unwrap_or_default();
-        let in_force = |key: &str| base.get(key).cloned().or_else(|| digest(environment(key)));
+        // A key the base map names (even with a `None` digest for an
+        // explicit empty assignment) stays in force as that digest; a key
+        // absent from the base falls back to the process environment.
+        let in_force = |key: &str| {
+            base.get(key)
+                .cloned()
+                .unwrap_or_else(|| digest(environment(key)))
+        };
         let refused: Vec<String> = base
             .keys()
             .chain(now.keys())

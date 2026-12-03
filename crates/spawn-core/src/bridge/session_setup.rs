@@ -31,6 +31,37 @@ pub(super) fn launch_settings(
     (relay.cloned(), config_dir, summary)
 }
 
+/// Why an unlabelled cheap-profile start cannot launch behind the Bridge's
+/// current relay, or `None` when it can. The fresh-start path
+/// ([`Bridge::engine_settings`]) and the two resume rechecks of a prepared
+/// start ([`super::starting`]) share this so a relay a reload removed or
+/// made unreachable fails a waiting cheap start with the exact message a
+/// fresh cheap start gets. A start told its model at launch (`label` is
+/// `Some`) runs on the engine's own named model and is never blocked; the
+/// default profile falls back to Claude Code's own settings instead.
+pub(super) fn cheap_relay_blocked(
+    relay: Option<&ModelRelay>,
+    model: ModelProfile,
+    label: Option<&str>,
+) -> Option<String> {
+    if label.is_some() || model != ModelProfile::Cheap {
+        return None;
+    }
+    match relay {
+        Some(relay) if relay.reachable() => None,
+        Some(relay) => Some(format!(
+            "the cheap profile needs the model relay, and {} is unreachable",
+            LaunchSummary::relay_origin(&relay.url)
+                .unwrap_or_else(|| "(address withheld)".to_string())
+        )),
+        None => Some(
+            "the cheap profile needs the model relay, and none is configured \
+             (SPAWN_MODEL_RELAY)"
+                .to_string(),
+        ),
+    }
+}
+
 impl Bridge {
     /// What an engine on `model` launches with: the relay it goes through
     /// and its configuration directory, which its driver makes its settings
@@ -64,16 +95,11 @@ impl Bridge {
                 Ok(settings(None))
             }
             (ModelProfile::Default, None, None) => Ok(settings(None)),
-            (ModelProfile::Cheap, Some(relay), None) => Err(format!(
-                "the cheap profile needs the model relay, and {} is unreachable",
-                LaunchSummary::relay_origin(&relay.url)
-                    .unwrap_or_else(|| "(address withheld)".to_string())
-            )),
-            (ModelProfile::Cheap, None, None) => Err(
-                "the cheap profile needs the model relay, and none is configured \
-                 (SPAWN_MODEL_RELAY)"
-                    .to_string(),
-            ),
+            // The two cheap arms (relay unreachable, or no relay at all)
+            // own their canonical messages in [`cheap_relay_blocked`],
+            // shared with the prepared-start resume rechecks.
+            (ModelProfile::Cheap, ..) => Err(cheap_relay_blocked(relay, ModelProfile::Cheap, None)
+                .expect("the cheap arms are reached only with no reachable relay")),
         }
     }
 

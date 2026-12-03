@@ -122,6 +122,44 @@ pub(crate) fn write_gate_env(
     }
 }
 
+/// Writes `<path>` (the deploy's `<SPAWN_GATE_ENV_FILE>.mode`) for the
+/// running persistent integrator: exactly `"<pid> units\n"` when this
+/// process runs the loop's unit-backed passes (systemd units available),
+/// or `"<pid> children\n"` when it runs the passes as its own children.
+/// `deploy/deploy.sh`'s `integrator_uses_units` reads this instead of
+/// grepping the installed binary's strings, so a `children` integrator is
+/// drained even when the `spawn` binary reports unit support. Like
+/// [`write_gate_env`], the file is mode `0600` from creation and written
+/// whole via a temp sibling renamed over the target.
+pub(crate) fn write_gate_mode(path: &Path, pid: u32, units: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let records = format!("{pid} {}\n", if units { "units" } else { "children" });
+    let staged = path.with_file_name(format!(
+        ".{}.mode.{pid}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("gate-env")
+    ));
+    let _ = std::fs::remove_file(&staged);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    let written = file
+        .write_all(records.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    match written.and_then(|()| std::fs::rename(&staged, path)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
 /// The decisive pass over [`gate_env`]'s result: SPAWN_TEST_DATABASE_URL
 /// stays only when the owner's server and the test server both answer with
 /// their identity (`identity`, `spawn_postgres::cluster_identity_with_passfile` in the

@@ -73,6 +73,16 @@
 # double-quoted value with $) is refused before anything is done, naming the
 # file and line and none of the line's text.
 #
+# R2 (PR#333 Round 2) adds the hold-ownership state machine and the
+# PID-stamped gate-mode reader: a manual operator hold with enough remaining
+# bound is left in place and never released on a deploy's success or failure;
+# one whose remaining bound cannot cover the drain need is refused before the
+# integrator is touched; a deploy/hold.sh "owner gate " hold is renewed with
+# an enlarged SPAWN_SOURCE_HOLD_SECS when its bound is short and released at
+# exit; and FAKE_INTEGRATOR_PID together with a "<pid> children|units"
+# gate-env.mode record decides drain vs the unit stop over the installed
+# binary's usage marker.
+#
 # TEST_DEPLOY_SCRIPT=<path> runs that deploy script instead of the
 # checkout's deploy/deploy.sh (to show which checks fail without a fix).
 set -euo pipefail
@@ -2299,6 +2309,10 @@ for arg in "$@"; do printf '%s\n' "$arg"; done >"$FAKE_SYSTEMD_RUN_LOG"
 EOF
 chmod 755 "$scratch/fakebin-warm/systemd-run"
 printf 'SPAWN_INTEGRATE_PID=4242\0HOME=%s\0PATH=%s\0' "$scratch/warm-home" "$PATH" >"$scratch/gate-env"
+# R2 P1-2B: the integrator's PID-stamped gate-mode record beside the env
+# file says this warm-up's integrator runs its gates in systemd units, so
+# integrator_uses_units takes the unit branch (exact "<pid> units" match).
+printf '4242 units\n' >"$scratch/gate-env.mode"
 deploy PATH="$scratch/fakebin-warm:$scratch/fakebin:$PATH" FAKE_INTEGRATOR_PID=4242 \
   SPAWN_GATE_ENV_FILE="$scratch/gate-env" FAKE_SYSTEMD_RUN_LOG="$scratch/systemd-run.args"
 check "the deploy succeeds (status $status)" [ "$status" -eq 0 ]
@@ -2759,6 +2773,195 @@ git --git-dir="$missions" remote remove leaky-push
 check "before any backup" [ "$(ls "$live/backups" | wc -l)" -eq "$backups_before" ]
 check "main did not move" [ "$(main)" = "$base" ]
 check "nothing was pushed to the mirror" [ "$(mirror_main)" = "$base" ]
+
+echo
+echo "== R2: hold ownership state machine and the PID-stamped gate mode (PR#333 Round 2)"
+# This section runs after the mirror suite, which left FAKE_INTEGRATOR_INACTIVE=1
+# exported and the real installed binary at $live/bin/spawn (restored from
+# $scratch/real-spawn). Every R2 deploy states its integrator environment
+# explicitly. The scenarios drive the substituted TEST_DEPLOY_SCRIPT (the
+# edited deploy/deploy.sh) against the same fake systemctl/git and the
+# ephemeral PG.
+r2=$scratch/r2
+mkdir -p "$r2"
+cp "$scratch/real-spawn" "$r2/real-spawn"
+# r2_shim <calls-log> <ttl-log>: an observing spawn at $live/bin/spawn that
+# logs every argv, records the SPAWN_SOURCE_HOLD_SECS handed to `mission
+# hold`, scripts `integrate --drain` (sleep FAKE_GATE_SECS, exit 0) and
+# delegates every other call to the real binary. Its marker comments carry
+# the same usage/units text as a gate-v2 units binary, so the binary probes
+# would answer "units-capable"; the PID-stamped mode file is the decisive
+# input under test.
+r2_shim() {
+  local calls=$1 ttl=$2
+  cat >"$live/bin/spawn" <<EOF
+#!/bin/sh
+# R2 observing shim; probe markers (same text as a gate-v2 units binary):
+# usage: spawn integrate [--once | --drain] [--root <dir>]
+# integrate: gates run in systemd user units (spawn-gate-*): a restart does not stop them
+printf '%s\n' "\$*" >>"$calls"
+if [ "\${1-}" = mission ] && [ "\${2-}" = hold ]; then
+  printf '%s\n' "\${SPAWN_SOURCE_HOLD_SECS-}" >>"$ttl"
+fi
+if [ "\${1-} \${2-}" = "integrate --drain" ]; then
+  sleep "\${FAKE_GATE_SECS:-1}"
+  exit 0
+fi
+exec "$r2/real-spawn" "\$@"
+EOF
+  chmod 755 "$live/bin/spawn"
+  : >"$calls"
+  : >"$ttl"
+}
+# r2_mode_fixture <dir> <pid> <children|units>: the NUL gate-env record the
+# warm-up waits for (pid first) and the exact "<pid> <mode>" .mode record.
+r2_mode_fixture() {
+  local dir=$1 pid=$2 mode=$3
+  mkdir -p "$dir"
+  printf 'SPAWN_INTEGRATE_PID=%s\0HOME=%s\0PATH=%s\0' "$pid" "$fake_home" "$PATH" >"$dir/gate-env"
+  printf '%s %s\n' "$pid" "$mode" >"$dir/gate-env.mode"
+}
+# r2_seed_manual_hold <ttl-secs> <reason>: a manual operator hold (a reason
+# that does not start with "owner gate ") through the real installed binary.
+r2_seed_manual_hold() {
+  local ttl=$1 reason=$2
+  ( set -a; . "$live/spawn.env"; set +a
+    SPAWN_SOURCE_HOLD_SECS="$ttl" "$live/bin/spawn" mission hold \
+      --source "$missions" --reason "$reason" ) >/dev/null
+}
+r2_hold_reason() {
+  spawn_live mission list |
+    jq -r --arg s "$missions" '[.holds[]? | select(.source == $s)] | first | .reason // ""'
+}
+# The no-op systemd-run fake first in PATH so a successful deploy's
+# warm_base_cache detaches its unit without touching the host user manager.
+r2_warm_path="$scratch/fakebin-warm:$scratch/fakebin:$PATH"
+
+echo "-- R2-A: a manual operator hold is preserved across a successful deploy"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+: >"$SYSTEMCTL_LOG"
+a_reason="manual operator hold R2-A $(date +%s)"
+r2_seed_manual_hold 86400 "$a_reason"
+a_held=$(missions_hold)
+check "R2-A: manual hold seeded (hold ${a_held:-none})" [ -n "$a_held" ]
+deploy FAKE_INTEGRATOR_INACTIVE=1
+check "R2-A: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R2-A: the manual hold survived" [ "$(missions_hold)" = "$a_held" ]
+check "R2-A: its reason is unchanged" [ "$(r2_hold_reason)" = "$a_reason" ]
+check "R2-A: deploy says it leaves the manual hold" \
+  grep -qF "leaving the pre-existing manual hold $a_held on $missions (reason: $a_reason; " "$out"
+check "R2-A: deploy never releases the manual hold" \
+  bash -c '! grep -q "released the owner.s hold" "$1"' _ "$out"
+check "R2-A: the integrator unit was stopped" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+check "R2-A: main moved to HEAD" [ "$(main)" = "$head" ]
+spawn_live mission release --source "$missions" >/dev/null
+
+echo "-- R2-B: a manual operator hold is preserved across a failed deploy"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+: >"$SYSTEMCTL_LOG"
+b_reason="manual operator hold R2-B $(date +%s)"
+r2_seed_manual_hold 86400 "$b_reason"
+b_held=$(missions_hold)
+check "R2-B: manual hold seeded (hold ${b_held:-none})" [ -n "$b_held" ]
+deploy FAKE_INTEGRATOR_INACTIVE=1 DEPLOY_TEST_AFTER_PUSH=fail
+check "R2-B: deploy failed after its push (status $status)" [ "$status" -ne 0 ]
+check "R2-B: the manual hold survived the failure" [ "$(missions_hold)" = "$b_held" ]
+check "R2-B: its reason is unchanged" [ "$(r2_hold_reason)" = "$b_reason" ]
+check "R2-B: deploy says it leaves the manual hold" \
+  grep -qF "leaving the pre-existing manual hold $b_held on $missions (reason: $b_reason; " "$out"
+check "R2-B: the failure path restarted the services" \
+  grep -qx -- "--user restart spawn-loop spawn-integrate spawn-serve" "$SYSTEMCTL_LOG"
+check "R2-B: main moved to HEAD by the landed push" [ "$(main)" = "$head" ]
+spawn_live mission release --source "$missions" >/dev/null
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+
+echo "-- R2-C: an expiring manual hold too short for the drain need is refused before the stop"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+r2_mode_fixture "$r2/c" 4242 children
+: >"$SYSTEMCTL_LOG"
+c_reason="manual operator hold R2-C expiring"
+r2_seed_manual_hold 3600 "$c_reason"
+c_held=$(missions_hold)
+check "R2-C: expiring manual hold seeded (hold ${c_held:-none})" [ -n "$c_held" ]
+deploy FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r2/c/gate-env" SPAWN_DEPLOY_DRAIN_SECS=86400
+check "R2-C: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R2-C: stable refusal phrase names the deploy and source" \
+  grep -qF "refusing to stop the integrator for a deploy on $missions" "$out"
+check "R2-C: names the active hold as a manual operator hold" \
+  grep -qF "is a manual operator hold (reason: $c_reason)" "$out"
+check "R2-C: names the capped need (86400s) and the TTL bound" \
+  bash -c 'grep -qF "the deploy needs 86400s" "$1" && grep -qF "SPAWN_SOURCE_HOLD_SECS at least 86400" "$1"' _ "$out"
+check "R2-C: no stop or kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R2-C: the manual hold survived" [ "$(missions_hold)" = "$c_held" ]
+check "R2-C: its reason is unchanged" [ "$(r2_hold_reason)" = "$c_reason" ]
+check "R2-C: main did not move" [ "$(main)" = "$base" ]
+spawn_live mission release --source "$missions" >/dev/null
+
+echo "-- R2-D: a long drain enlarges the hold TTL and renews the expiring owner-gate hold"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+hold_missions
+d_held=$(missions_hold)
+check "R2-D: owner-gate hold seeded by deploy/hold.sh (hold ${d_held:-none})" [ -n "$d_held" ]
+r2_shim "$r2/d-calls.log" "$r2/d-ttl.log"
+r2_mode_fixture "$r2/d" 4242 children
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r2/d/gate-env" SPAWN_DEPLOY_DRAIN_SECS=14400 \
+  FAKE_GATE_SECS=1 FAKE_SYSTEMD_RUN_LOG="$r2/d-warm.args"
+check "R2-D: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R2-D: the renewal carried exactly the enlarged TTL 15000 (one hold call)" \
+  bash -c '[ "$(wc -l <"$1")" -eq 1 ] && grep -qx 15000 "$1"' _ "$r2/d-ttl.log"
+check "R2-D: says it renewed the owner-gate hold for 15000s" \
+  grep -qF "renewed the owner-gate hold $d_held on $missions for 15000s" "$out"
+check "R2-D: the children mode forced exactly one --drain" \
+  [ "$(grep -cx -- "integrate --drain" "$r2/d-calls.log")" -eq 1 ]
+check "R2-D: says it is draining" grep -q "draining spawn-integrate" "$out"
+check "R2-D: the owner-gate hold was released at exit" [ -z "$(missions_hold)" ]
+check "R2-D: says it released the owner's hold" grep -qF "released the owner's hold" "$out"
+check "R2-D: main moved to HEAD" [ "$(main)" = "$head" ]
+
+echo "-- R2-E: the PID-stamped mode file decides drain vs units over the binary marker"
+# E-child: a marker-rich shim (claims units support) but the mode record says
+# "<pid> children": the deploy must drain exactly once.
+r2_mode_fixture "$r2/e-child" 4242 children
+r2_shim "$r2/e-child-calls.log" "$r2/e-child-ttl.log"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r2/e-child/gate-env" FAKE_GATE_SECS=1 \
+  FAKE_SYSTEMD_RUN_LOG="$r2/e-child-warm.args"
+check "R2-E child: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R2-E child: a 4242 children mode forces exactly one --drain despite the units marker" \
+  [ "$(grep -cx -- "integrate --drain" "$r2/e-child-calls.log")" -eq 1 ]
+check "R2-E child: says it drains" grep -q "draining spawn-integrate" "$out"
+check "R2-E child: the shim's clean drain is reported" \
+  grep -q "drained: every gate that was running recorded its verdict" "$out"
+check "R2-E child: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+# E-unit: the exact "<pid> units" record takes the unit branch: no drain.
+r2_mode_fixture "$r2/e-unit" 4242 units
+r2_shim "$r2/e-unit-calls.log" "$r2/e-unit-ttl.log"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r2/e-unit/gate-env" FAKE_GATE_SECS=1 \
+  FAKE_SYSTEMD_RUN_LOG="$r2/e-unit-warm.args"
+check "R2-E unit: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R2-E unit: a 4242 units mode never runs --drain" \
+  bash -c '! grep -q -- "--drain" "$1"' _ "$r2/e-unit-calls.log"
+check "R2-E unit: says the gates run in their own units and keep running" \
+  grep -q "its gates run in systemd units of their own and keep running" "$out"
+check "R2-E unit: never says it drains" bash -c '! grep -q "draining spawn-integrate" "$1"' _ "$out"
+check "R2-E unit: stopped the integrator" grep -qx -- "--user stop spawn-integrate" "$SYSTEMCTL_LOG"
+
+echo "== R2 hold/mode scenarios done =="
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-deploy: all passed"; else echo "test-deploy: $failures failed"; exit 1; fi

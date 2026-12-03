@@ -34,7 +34,13 @@ use crate::{PostgresStore, quote_pg_ident};
 pub(crate) const FENCED_SQLSTATE: &str = "SPF01";
 
 /// The session setting a fenced connection carries: `<scope>@<epoch>`.
-const FENCE_SETTING: &str = "spawn.loop_fence";
+pub(crate) const FENCE_SETTING: &str = "spawn.loop_fence";
+
+/// Bounded wait for the claim's epoch upsert behind a stale transaction
+/// holding `FOR SHARE` on the fence row. Without the bound a promotion can
+/// hang forever behind a retired term's open transaction instead of failing
+/// fast, dropping its store, and retrying after the loop's backoff.
+pub(crate) const CLAIM_LOCK_TIMEOUT: &str = "2000ms";
 
 /// Two-key advisory-lock namespace for the loops' leader locks, a key of
 /// its own beside the Bridges' (`1_399_957_338`) and every lock in
@@ -79,6 +85,16 @@ pub struct LoopFence {
 }
 
 impl LoopFence {
+    /// Build a term fence from a scope key ([`LoopScope::key`]) and the epoch
+    /// its claim moved the row to.
+    #[must_use]
+    pub fn new(scope: impl Into<String>, epoch: i64) -> Self {
+        Self {
+            scope: scope.into(),
+            epoch,
+        }
+    }
+
     /// The scope's key ([`LoopScope::key`]).
     #[must_use]
     pub fn scope(&self) -> &str {
@@ -123,33 +139,97 @@ impl PostgresStore {
     }
 
     /// Take `scope`'s leader lock on this store's own session without
-    /// waiting. Held: the scope's epoch moved up one and this session
-    /// carries the new fence, in one statement. Not held: nothing written.
-    /// The lock is the session's: it goes when the session ends (the loop
-    /// exits, is killed, or loses its connection). A statement that fails
-    /// after the lock was granted leaves it on the session, so a caller
-    /// drops a store whose try failed.
+    /// waiting for the advisory lock. Held: the scope's epoch moved up one
+    /// inside an explicit transaction with a bounded `lock_timeout`, and this
+    /// session carries the new fence; the store remembers the fence string so
+    /// a later [`PostgresStore::reconnect`] re-applies it. Not held: nothing
+    /// written.
+    ///
+    /// The epoch upsert can block on a stale transaction holding `FOR SHARE`
+    /// on the fence row (a retired term whose stop timed out). The claim
+    /// bounds that wait with [`CLAIM_LOCK_TIMEOUT`]; on any error the
+    /// transaction is rolled back and the advisory lock this try acquired is
+    /// released best-effort, because session advisory locks survive a
+    /// transaction rollback. The lock itself is the session's: it goes when
+    /// the session ends (the loop exits, is killed, or loses its connection).
+    /// A caller whose claim fails drops the store, so no failed try's
+    /// session — and no stacked advisory acquisition — leaks.
     pub fn loop_lead(&self, scope: &LoopScope) -> Result<Lead, StoreError> {
         let key = scope.key();
-        let sql = format!(
-            "with held as (select pg_try_advisory_lock($1, hashtext($2)) as held),
-                  bumped as (
-                      insert into {schema}.spawn_loop_fences as f (scope, epoch)
-                      select $2, 1 from held where held.held
-                      on conflict (scope) do update set epoch = f.epoch + 1, led_at = now()
-                      returning f.epoch)
-             select b.epoch,
-                    case when b.epoch is null then null
-                         else set_config('{FENCE_SETTING}', $2 || '@' || b.epoch, false)
-                    end as fence
-               from held h left join bumped b on true",
-            schema = quote_pg_ident(&scope.schema),
-        );
-        let row = self.query_one(&sql, &[&LOCK_NAMESPACE, &key])?;
-        Ok(match row.get::<_, Option<i64>>("epoch") {
-            Some(epoch) => Lead::Leader(LoopFence { scope: key, epoch }),
-            None => Lead::Standby,
-        })
+        let mut client = self.lock();
+
+        let mut tx = client
+            .transaction()
+            .map_err(|error| crate::backend(&error))?;
+        let claimed: Result<Option<i64>, StoreError> = (|| {
+            // `set_config(..., true)` is SET LOCAL: the bound dies with the
+            // claim transaction, and the parameter is passed as a value.
+            tx.execute(
+                "select set_config('lock_timeout', $1, true)",
+                &[&CLAIM_LOCK_TIMEOUT],
+            )
+            .map_err(|error| crate::backend(&error))?;
+            let held: bool = tx
+                .query_one(
+                    "select pg_try_advisory_lock($1, hashtext($2)) as held",
+                    &[&LOCK_NAMESPACE, &key],
+                )
+                .map_err(|error| crate::backend(&error))?
+                .get("held");
+            if !held {
+                return Ok(None);
+            }
+            let sql = format!(
+                "insert into {schema}.spawn_loop_fences as f (scope, epoch)
+                 values ($1, 1)
+                 on conflict (scope) do update set epoch = f.epoch + 1, led_at = now()
+                 returning f.epoch",
+                schema = quote_pg_ident(&scope.schema),
+            );
+            let row = tx
+                .query_one(&sql, &[&key])
+                .map_err(|error| crate::backend(&error))?;
+            let epoch: i64 = row.get(0);
+            // Session-level GUC (`is_local = false`): it outlives the claim
+            // transaction on the committed path, exactly like the old
+            // single-statement CTE's set_config. The rendered fence is one
+            // text parameter: concatenating an `i64` parameter in SQL would
+            // let operator resolution type it as text and fail serialization.
+            let fence_value = format!("{key}@{epoch}");
+            tx.execute(
+                "select set_config($1, $2, false)",
+                &[&FENCE_SETTING, &fence_value],
+            )
+            .map_err(|error| crate::backend(&error))?;
+            Ok(Some(epoch))
+        })();
+
+        let epoch = match claimed {
+            Ok(Some(epoch)) => epoch,
+            Ok(None) => {
+                tx.commit().map_err(|error| crate::backend(&error))?;
+                return Ok(Lead::Standby);
+            }
+            Err(error) => {
+                let _ = tx.rollback();
+                // The advisory lock is session-scoped and survived the
+                // rollback; release the acquisition this failed try took so a
+                // retry on a fresh store does not find it still held here.
+                let _ = client.execute(
+                    "select pg_advisory_unlock($1, hashtext($2))",
+                    &[&LOCK_NAMESPACE, &key],
+                );
+                return Err(error);
+            }
+        };
+        tx.commit().map_err(|error| crate::backend(&error))?;
+
+        let fence = LoopFence::new(key, epoch);
+        *self
+            .fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence.to_string());
+        Ok(Lead::Leader(fence))
     }
 
     /// This store with its session carrying `fence`: every write it makes
@@ -157,7 +237,13 @@ impl PostgresStore {
     /// connection this store makes ([`PostgresStore::new_connection`])
     /// carries it too.
     pub fn fenced(self, fence: &LoopFence) -> Result<Self, StoreError> {
-        self.carrying(&fence.to_string())
+        let rendered = fence.to_string();
+        let store = self.carrying(&rendered)?;
+        *store
+            .fence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rendered);
+        Ok(store)
     }
 
     /// This store with its session's `spawn.loop_fence` set to `fence`
@@ -172,7 +258,7 @@ impl PostgresStore {
 
     /// The fence this session carries, if any: the session itself is where
     /// it is kept, so the store holds nothing more than its connection.
-    pub(crate) fn carried_fence(&self) -> Result<Option<String>, StoreError> {
+    pub fn carried_fence(&self) -> Result<Option<String>, StoreError> {
         Ok(self
             .query_one(
                 "select current_setting($1, true) as fence",

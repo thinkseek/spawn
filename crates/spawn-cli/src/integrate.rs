@@ -2380,6 +2380,25 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
     integrator = integrator.with_nodes_from_env();
     let gate_env_file = crate::config::env_value(gate::GATE_ENV_FILE);
     give_deploy_gate_env(&integrator, gate_env_file.as_deref(), std::process::id());
+    // The deploy's stop path reads `<SPAWN_GATE_ENV_FILE>.mode` to learn
+    // whether this persistent integrator runs gate passes as systemd units
+    // or as this process's children. Written for every Loop-mode startup
+    // whenever the file is configured, BEFORE the loop: unlike the env
+    // file itself it is needed even when a remote control plane judges no
+    // gate here (`give_deploy_gate_env` skips then), and a one-shot
+    // `spawn integrate` (`RunMode::Once`) must never overwrite the
+    // service's mode file. A write failure is logged; the deploy then
+    // fails closed and drains.
+    if mode == RunMode::Loop
+        && let Some(path) = gate_env_file.as_deref()
+    {
+        let mode_path = format!("{path}.mode");
+        if let Err(error) =
+            crate::gate::write_gate_mode(Path::new(&mode_path), std::process::id(), units)
+        {
+            eprintln!("integrate: write {}: {error}", gate::GATE_ENV_FILE);
+        }
+    }
     // The base warm after each landing (warm.rs), unless the owner turned
     // it off; its logs and pid file under the user's cache, beside the base
     // cache it fills. A control plane that judges no gate warms nothing

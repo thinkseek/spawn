@@ -480,6 +480,15 @@ fn reload_status(line: &str, role: Role) -> String {
     format!("{line}; {}", role.said())
 }
 
+/// Whether a reload's changed keys include one of the model-relay keys
+/// ([`reload::RELAY_KEYS`]). Only a relay-key move may re-apply the cached
+/// relay to the running term's Bridge; a disk-only or stall-bounds-only
+/// reload leaves that Bridge's relay (and its startup preflight fallback)
+/// untouched.
+fn relay_keys_moved(keys: &[&'static str]) -> bool {
+    keys.iter().any(|key| reload::RELAY_KEYS.contains(key))
+}
+
 /// What a pass's errors leave of the loop's term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {
@@ -926,7 +935,7 @@ impl Fleet<'_> {
         let outcome = self
             .reloader
             .reload(&crate::config::process_env_for_config, &check);
-        if let crate::config_reload::Outcome::Reloaded { .. } = &outcome {
+        if let crate::config_reload::Outcome::Reloaded { keys, .. } = &outcome {
             let settings = self.reloader.settings();
             let bounds = !self.bounds.changed(&settings.bounds).is_empty();
             let disk = self.disk_thresholds != (settings.disk.low_gb, settings.disk.ok_gb);
@@ -940,7 +949,16 @@ impl Fleet<'_> {
             if disk {
                 self.hk.push_disk(settings.disk.low_gb, settings.disk.ok_gb);
             }
-            if let Some(term) = self.session.runtime_mut() {
+            // Re-apply the relay to the running term's Bridge ONLY when a
+            // relay key actually moved. A disk-only or stall-bounds-only
+            // reload leaves the term's Bridge relay — and the preflight
+            // fallback it settled on at the term's start — untouched;
+            // otherwise `Relay::apply` would push the cached boot/reload
+            // relay (possibly `None` after a failed probe's fallback) over
+            // a Bridge whose prepared starts were cleared against it.
+            if relay_keys_moved(keys)
+                && let Some(term) = self.session.runtime_mut()
+            {
                 settings.relay.apply(&mut term.engine.bridge);
             }
         }
@@ -1414,8 +1432,9 @@ mod tests {
 
     use super::{
         Fleet, Kept, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Notify, Pace, Role, SIGNAL_TEST_LOCK,
-        Schedule, Sessions, Step, Waited, backoff, now_ms, pause_unless_stopped, reload_on_signal,
-        reload_status, say_reload_ready, stop_on_signal, tick_bridge, wait_unless_stopped,
+        Schedule, Sessions, Step, Waited, backoff, now_ms, pause_unless_stopped, relay_keys_moved,
+        reload_on_signal, reload_status, say_reload_ready, stop_on_signal, tick_bridge,
+        wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1664,6 +1683,25 @@ mod tests {
             !pause_unless_stopped(Duration::from_millis(10), &stop),
             "a reload is no stop"
         );
+    }
+
+    /// Only a reload whose changed keys name a relay key may re-apply the
+    /// cached relay to the running term's Bridge (P1-1D): disk and
+    /// stall-bounds reloads leave it untouched.
+    #[test]
+    fn relay_apply_is_gated_on_a_relay_key_moving() {
+        assert!(!relay_keys_moved(&[]));
+        assert!(!relay_keys_moved(&["SPAWN_ALERT_DISK_LOW_GB"]));
+        assert!(!relay_keys_moved(&[
+            "SPAWN_STALL_GATE_SECS",
+            "SPAWN_ALERT_DISK_OK_GB"
+        ]));
+        assert!(relay_keys_moved(&["SPAWN_MODEL_RELAY"]));
+        assert!(relay_keys_moved(&[
+            "SPAWN_STALL_GATE_SECS",
+            "SPAWN_CHEAP_MODEL"
+        ]));
+        assert!(relay_keys_moved(&["SPAWN_OPUS_MODEL"]));
     }
 
     /// SIGUSR1 also exits `wait_unless_stopped` cleanly with `Waited::Stopped`

@@ -12,7 +12,7 @@ use super::mounts::{AbandonedMount, PendingMount};
 use super::prompt_state::{PreparedStart, PromptProgress};
 use super::view::SessionView;
 use crate::command::{Claimed, Outcome};
-use crate::event::{GlobalPosition, ModelProfile, NewEvent};
+use crate::event::{GlobalPosition, NewEvent};
 use crate::id::{AgentId, CommandId, ExecutionId, SessionId, TerminalName};
 use crate::port::{
     CommandQueue, EventLog, Runner, TerminalHost, TranscriptArchive, WorkspaceStore,
@@ -122,17 +122,19 @@ impl Bridge {
     /// running keeps the one it started with, and whether the relay
     /// answers is still asked at each launch ([`ModelRelay::reachable`]).
     ///
-    /// A Claude Code start already prepared behind the old relay and still
-    /// waiting for its mount launches behind this one, its launch summary
-    /// with it. Two keep what they were prepared with: an engine told its
-    /// model at launch (it runs on no relay of Claude Code's), and a cheap
-    /// start when this relay is none (the cheap profile has no launch
-    /// without one).
+    /// Every unlabelled prepared start is rewritten through
+    /// [`super::session_setup::launch_settings`] with the new relay —
+    /// including a cheap-profile start when the relay is removed: its
+    /// prepared launch is cleared to Claude Code's own settings, and its
+    /// next resume recheck ([`super::starting`] via
+    /// [`super::session_setup::cheap_relay_blocked`]) fails the start
+    /// cleanly with the canonical "the cheap profile needs the model
+    /// relay" message instead of launching through the removed endpoint.
+    /// An engine told its model at launch (it runs on no relay of Claude
+    /// Code's) keeps what it was prepared with.
     pub fn set_model_relay(&mut self, relay: Option<ModelRelay>) {
         for prepared in self.prepared.values_mut() {
-            if prepared.model_label.is_some()
-                || (relay.is_none() && prepared.model == ModelProfile::Cheap)
-            {
+            if prepared.model_label.is_some() {
                 continue;
             }
             let (next, config_dir, launch) = super::session_setup::launch_settings(

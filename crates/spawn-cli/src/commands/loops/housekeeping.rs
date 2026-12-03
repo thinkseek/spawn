@@ -11,11 +11,18 @@
 //! the cost record's lock while the archive or the sessions are counted,
 //! holds up none of the passes' claims, deliveries and screens.
 //!
-//! The thread opens its own connection through [`crate::config::open_store`],
-//! which carries the current term's fencing epoch (the process-wide fence is
-//! set by `fence_connections` before the term's runtime and this thread are
-//! built), so a stale term's housekeeping writes are refused with `SPF01`
-//! exactly like the term engine's.
+//! The thread opens its own connection through
+//! [`crate::config::open_store_with_fence`] with the term's CAPTURED
+//! [`LoopFence`] (passed into [`Housekeeping::start_term`] from
+//! [`super::term::Recipe::build`]), not the process-wide fence global: a
+//! retired term's housekeeping thread whose stop timed out can therefore
+//! never open a store carrying a newer term's fence. After the open
+//! succeeds the stop flag is rechecked before any pass, so a stop that
+//! landed during the (possibly slow) open skips the pass entirely; a stale
+//! term's writes are in any case refused with `SPF01` exactly like the
+//! term engine's.
+//!
+//! [`LoopFence`]: spawn_postgres::LoopFence
 //!
 //! The engine mechanisms here are the merged main line's:
 //! [`bridge_due`]'s spin-avoidance table, [`held_wait`] for a watermark an
@@ -29,7 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{LoopFence, PostgresStore};
 
 use crate::{alerts, cost};
 
@@ -245,6 +252,9 @@ pub(super) struct Housekeeping {
     interval: Duration,
     /// The process-long reload handle for disk thresholds.
     hk: Arc<HkReload>,
+    /// This term's captured fence, applied to the store this thread opens
+    /// (never re-read from the process-global after a newer term promotes).
+    fence: LoopFence,
 }
 
 impl Housekeeping {
@@ -257,6 +267,7 @@ impl Housekeeping {
         hk: Arc<HkReload>,
         disk: (u64, u64),
         interval: Duration,
+        fence: &LoopFence,
     ) -> Result<Running, String> {
         let (mut alerting, _warnings) = alerts::Monitor::from_env();
         alerting.set_disk_thresholds(disk.0, disk.1);
@@ -274,6 +285,7 @@ impl Housekeeping {
             alerts: Step::new(),
             interval,
             hk,
+            fence: fence.clone(),
         };
         housekeeping.start()
     }
@@ -356,7 +368,7 @@ impl Beside for Housekeeping {
     type Store = Arc<PostgresStore>;
 
     fn open(&mut self) -> Result<Self::Store, String> {
-        crate::config::open_store().map(Arc::new)
+        crate::config::open_store_with_fence(Some(&self.fence)).map(Arc::new)
     }
 
     fn pass(&mut self, store: &Self::Store) -> Passed {
@@ -546,6 +558,13 @@ fn beside<B: Beside>(
                         Ok(opened) => store = Some(opened),
                         Err(error) => eprintln!("spawn loop: {label}: {error}"),
                     }
+                }
+                // A stop that landed while the store was opening (or while
+                // the previous pass ran) skips this pass before any work: a
+                // retired term's thread must not start a recording pass after
+                // its term was dropped.
+                if stopped.load(Ordering::SeqCst) {
+                    break;
                 }
                 let lost = match &store {
                     Some(opened) => {

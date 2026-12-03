@@ -727,35 +727,55 @@ pub(crate) fn libpq_defaults() -> LibpqDefaults {
 }
 
 /// The leader's term this `spawn loop` process holds, or last held
-/// (commands/loops/leader.rs): every store it opens from then on carries it
-/// ([`PostgresStore::fenced`]), wherever it is opened (the Bridge's, the
-/// Observer's, a mount worker's, a collector's). It only ever moves to a
-/// newer term and is never cleared, so a store opened after this loop lost
-/// its lead still carries the old one and writes nothing a newer leader's
-/// epoch refuses. Unset in every other process.
+/// (commands/loops/leader.rs): the loop's own long-lived stores carry it
+/// ([`PostgresStore::fenced`]). It only ever moves to a newer term and is
+/// never cleared, so a store opened after this loop lost its lead still
+/// carries the old one and writes nothing a newer leader's epoch refuses.
+/// Unset in every other process.
+///
+/// Term-scoped worker threads (Housekeeping, the cost collectors) do NOT
+/// read this global when they open their own stores: each term captures its
+/// [`spawn_postgres::LoopFence`] at build time and passes it explicitly to
+/// [`open_store_with_fence`], so a retired term N thread whose stop timed
+/// out can never pick up term N+1's fence that the global now holds.
 static LOOP_FENCE: std::sync::Mutex<Option<spawn_postgres::LoopFence>> =
     std::sync::Mutex::new(None);
 
-/// From now on every store this process opens carries `fence`
-/// ([`LOOP_FENCE`]).
+/// From now on every process-global store opened through [`open_store`]
+/// carries `fence` ([`LOOP_FENCE`]). Term workers use
+/// [`open_store_with_fence`] with their captured fence instead.
 pub(crate) fn fence_connections(fence: &spawn_postgres::LoopFence) {
     *LOOP_FENCE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence.clone());
 }
 
-pub(crate) fn open_store() -> Result<PostgresStore, String> {
+/// Open a store and apply the EXPLICITLY passed term fence, never the
+/// mutable process-global [`LOOP_FENCE`]. A `None` fence opens an
+/// unfenced store (the CLI, the integrator, serve paths).
+pub(crate) fn open_store_with_fence(
+    fence: Option<&spawn_postgres::LoopFence>,
+) -> Result<PostgresStore, String> {
     let url = database_url_secret()?;
     let store = PostgresStore::connect_with_options(url.expose_secret(), &pg_connect_options(None))
         .map_err(|error| error.to_string())?;
+    match fence {
+        Some(fence) => store.fenced(fence).map_err(|error| error.to_string()),
+        None => Ok(store),
+    }
+}
+
+/// Open the process-global store, snapshotting [`LOOP_FENCE`] BEFORE the
+/// connection is made: the fence is applied to this exact session, and a
+/// term promotion racing the open cannot swap the global between connect
+/// and the fence application. Term-scoped workers call
+/// [`open_store_with_fence`] with their captured fence instead.
+pub(crate) fn open_store() -> Result<PostgresStore, String> {
     let fence = LOOP_FENCE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    match fence {
-        Some(fence) => store.fenced(&fence).map_err(|error| error.to_string()),
-        None => Ok(store),
-    }
+    open_store_with_fence(fence.as_ref())
 }
 
 /// Whether this host runs the supervisor (`SPAWN_SUPERVISOR` is set).

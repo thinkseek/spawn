@@ -7,8 +7,13 @@
 //! count ([`cost::archive::start`]), the other sessions' cost count
 //! ([`cost::sessions::start`]) and the engines' capability probe
 //! ([`crate::serve::capabilities::start`]). All of it is built when the loop
-//! takes the lead, with the new term's fence on every connection it opens,
-//! and dropped when the loop gives the lead up: a standby starts none of it.
+//! takes the lead, with the new term's fence on every connection it opens:
+//! the engine's store uses the process-global fence, while the term-scoped
+//! housekeeping and collector threads receive the term's captured
+//! [`LoopFence`] explicitly and open their stores through
+//! [`crate::config::open_store_with_fence`], so a retired term's threads can
+//! never inherit a newer term's global fence. Everything is dropped when the
+//! loop gives the lead up: a standby starts none of it.
 //!
 //! Drop order is load-bearing: the housekeeping thread is stopped and
 //! drained first (its storage-bytes script cancelled), then the collector
@@ -71,9 +76,11 @@ pub(super) struct Recipe<'a> {
 
 impl Recipe<'_> {
     /// The runtime of the term `fence` names, its model relay from
-    /// `relay`: every store this process opens from now on carries the
-    /// fence (`crate::config`'s `fence_connections`), the engine's, the
-    /// housekeeping's and the collectors' among them.
+    /// `relay`: the engine's store carries the fence through
+    /// `crate::config`'s process-global `fence_connections`, and the
+    /// housekeeping and collector threads get the same captured `fence`
+    /// explicitly (they must not read the mutable global after a newer term
+    /// promotes).
     pub(super) fn build(&self, fence: &LoopFence, relay: &RelaySource) -> Result<Runtime, String> {
         crate::config::fence_connections(fence);
         let engine = crate::runtime::runtime(self.flags, relay)?;
@@ -83,8 +90,9 @@ impl Recipe<'_> {
             Arc::clone(&self.hk),
             self.disk,
             self.interval,
+            fence,
         )?;
-        let collectors = Collectors::start(self.root, self.home.clone(), self.prices);
+        let collectors = Collectors::start(self.root, self.home.clone(), self.prices, fence);
         Ok(Runtime {
             _housekeeping: housekeeping,
             _collectors: collectors,
@@ -100,12 +108,19 @@ pub(super) struct Collectors {
 
 impl Collectors {
     /// Start the collectors over the workspace `root` and the account's
-    /// `home`.
-    pub(super) fn start(root: Option<&Path>, home: Option<PathBuf>, prices: &cost::Prices) -> Self {
-        Self::over(|stop| {
-            cost::archive::start(root, prices, stop);
+    /// `home`. The cost collectors open their own fenced stores with the
+    /// term's captured `fence`.
+    pub(super) fn start(
+        root: Option<&Path>,
+        home: Option<PathBuf>,
+        prices: &cost::Prices,
+        fence: &LoopFence,
+    ) -> Self {
+        let fence = fence.clone();
+        Self::over(move |stop| {
+            cost::archive::start(root, prices, stop, &fence);
             crate::serve::capabilities::start(stop);
-            cost::sessions::start(home, root, prices, stop);
+            cost::sessions::start(home, root, prices, stop, &fence);
         })
     }
 

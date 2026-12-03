@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use postgres::Client;
 use spawn_core::port::{BridgeShard, StoreError};
 use spawn_postgres::testing::test_connect_options;
-use spawn_postgres::{Lead, LoopScope, PostgresStore};
+use spawn_postgres::{Lead, LoopFence, LoopScope, PostgresStore};
 
 mod common;
 use common::{admin, child_var, store, url};
@@ -240,4 +240,143 @@ fn a_loop_whose_lock_session_died_writes_nothing_once_its_successor_leads() {
     );
     drop((a, b));
     std::fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+/// A stale explicit transaction holding `FOR SHARE` on the fence row (a
+/// retired term whose stop timed out) must not hang a promotion forever:
+/// the claim hits the bounded `lock_timeout` (SQLSTATE 55P03) after ~2 s,
+/// rolls back, releases the session-scoped advisory lock its try took, and
+/// a fresh claim succeeds once the stale transaction finishes.
+#[test]
+fn a_claim_behind_a_stale_for_share_tx_times_out_unlocks_and_reclaims() {
+    let (_base, schema) = store("loop_fence_claim_timeout");
+    let scope = scope(&child_store(&schema));
+    let key = scope.key();
+
+    let mut observer = admin(&schema);
+    observer
+        .execute(
+            &format!(
+                "insert into \"{}\".spawn_loop_fences (scope, epoch) values ($1, 1) \
+                 on conflict (scope) do nothing",
+                schema.name()
+            ),
+            &[&key],
+        )
+        .expect("seed the fence row at epoch 1");
+
+    // The stale writer's open transaction: it holds a row share lock but no
+    // advisory leader lock.
+    let mut blocker = admin(&schema);
+    let mut stale_tx = blocker.transaction().expect("open the stale transaction");
+    stale_tx
+        .execute(
+            &format!(
+                "select epoch from \"{}\".spawn_loop_fences where scope = $1 for share",
+                schema.name()
+            ),
+            &[&key],
+        )
+        .expect("the stale transaction holds FOR SHARE");
+
+    let contender = child_store(&schema);
+    let started = Instant::now();
+    let result = contender.loop_lead(&scope);
+    let elapsed = started.elapsed();
+    let error = result.expect_err("the claim times out behind the stale row lock");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("55P03"),
+        "the lock timeout reaches the caller typed with its SQLSTATE: {rendered}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1900),
+        "the claim waited for the 2000 ms lock_timeout, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the bounded claim returned promptly instead of hanging: {elapsed:?}"
+    );
+    assert!(
+        lock_holder(&mut observer, &scope).is_none(),
+        "the failed try released its session advisory lock after rollback"
+    );
+
+    // The retired transaction finishes; the same contender claims and moves
+    // the seeded epoch 1 to 2.
+    stale_tx.rollback().expect("the stale transaction ends");
+    let fence = match contender
+        .loop_lead(&scope)
+        .expect("the reclaim succeeds once the row lock is gone")
+    {
+        Lead::Leader(fence) => fence,
+        Lead::Standby => panic!("the reclaim acquires the leader lock"),
+    };
+    assert_eq!(fence.scope(), key);
+    assert_eq!(fence.epoch(), 2, "the upsert bumps the seeded epoch");
+    assert!(
+        lock_holder(&mut observer, &scope).is_some(),
+        "the reclaimed leader holds the advisory lock"
+    );
+}
+
+/// A fenced store that reconnects puts its term fence back on the fresh
+/// session, so the trigger guard is neither lost nor stale: writes at the
+/// remembered epoch pass, and a successor's epoch move is still refused.
+#[test]
+fn reconnecting_a_fenced_store_reapplies_its_fence() {
+    let (store, schema) = store("loop_fence_reconnect");
+    let scope = scope(&store);
+    let key = scope.key();
+    let fence = LoopFence::new(key.clone(), 42);
+
+    let mut admin_client = admin(&schema);
+    admin_client
+        .execute(
+            &format!(
+                "insert into \"{}\".spawn_loop_fences (scope, epoch) values ($1, 42)",
+                schema.name()
+            ),
+            &[&key],
+        )
+        .expect("seed the fence row at the term's epoch");
+
+    let fenced = store
+        .fenced(&fence)
+        .expect("the store carries the term fence");
+    assert_eq!(
+        fenced
+            .carried_fence()
+            .expect("read the carried fence")
+            .as_deref(),
+        Some(fence.to_string().as_str())
+    );
+    write(&fenced, "before-reconnect").expect("the matching fence writes");
+
+    fenced.reconnect().expect("reconnect the fenced store");
+    assert_eq!(
+        fenced
+            .carried_fence()
+            .expect("read the fence after reconnect")
+            .as_deref(),
+        Some(fence.to_string().as_str()),
+        "the fresh session re-applies the remembered fence"
+    );
+    write(&fenced, "after-reconnect").expect("the re-applied fence still matches the row epoch");
+
+    // A successor moves the epoch; the reconnected session's old fence must
+    // still be enforced by the trigger through the re-applied GUC.
+    admin_client
+        .execute(
+            &format!(
+                "update \"{}\".spawn_loop_fences set epoch = 43 where scope = $1",
+                schema.name()
+            ),
+            &[&key],
+        )
+        .expect("a successor moves the epoch");
+    match write(&fenced, "stale-after-reconnect") {
+        Err(StoreError::Fenced(_)) => {}
+        other => panic!("the reconnected stale fence is refused as fenced: {other:?}"),
+    }
 }

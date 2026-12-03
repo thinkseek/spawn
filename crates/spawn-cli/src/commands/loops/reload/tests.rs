@@ -366,3 +366,79 @@ fn a_variable_the_unit_unsets_but_the_file_holds_refuses_nothing_while_it_stays(
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// The process environment with `SPAWN_MODEL_PREFLIGHT=strict` in force
+/// (the production default mode that must not be bypassed by an empty file
+/// assignment), everything else as the fixed test environment.
+fn environment_with_strict_preflight(name: &str) -> Option<String> {
+    match name {
+        "SPAWN_MODEL_PREFLIGHT" => Some("strict".to_string()),
+        _ => environment(name),
+    }
+}
+
+/// Adding an explicit empty `SPAWN_MODEL_PREFLIGHT=` to the reload file
+/// while the process env has `strict` must refuse the whole reload: the
+/// empty assignment is a present key with a `None` digest, so the comparison
+/// against the env's `sha256("strict")` sees a change instead of treating
+/// the empty line as "no value".
+#[test]
+fn an_added_empty_preflight_assignment_refuses_instead_of_shadowing_strict() {
+    let dir = crate::storage::tests::scratch("loop-reload-empty-add");
+    let file = dir.join("spawn.env");
+    std::fs::write(&file, "").expect("the reload file is empty at start");
+    let settings = Settings::boot(
+        Bounds::default(),
+        Disk {
+            low_gb: 40,
+            ok_gb: 45,
+        },
+        &environment_with_strict_preflight,
+    );
+    let mut reloader = Reloader::new(Some(file.clone()), settings);
+    std::fs::write(&file, "SPAWN_MODEL_PREFLIGHT=\n")
+        .expect("the reload file adds an explicit empty assignment");
+    let outcome = reloader.reload(&environment_with_strict_preflight, ANSWERS);
+    assert_eq!(
+        outcome,
+        Outcome::Refused {
+            keys: vec!["SPAWN_MODEL_PREFLIGHT".to_string()]
+        }
+    );
+    assert_eq!(reloader.generation, 0, "nothing swapped");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Removing an initial explicit `FOO=` (whose `None` digest was in force
+/// and shadowed the process env `FOO=bar`) from the reload file must also
+/// refuse: the new overlay reads the env value while the base still
+/// records the explicit empty assignment.
+#[test]
+fn removing_an_empty_assignment_that_shadowed_an_env_value_refuses() {
+    let dir = crate::storage::tests::scratch("loop-reload-empty-remove");
+    let file = dir.join("spawn.env");
+    std::fs::write(&file, "FOO=\n").expect("the start file explicitly empties FOO");
+    let environment_with_foo = |name: &str| match name {
+        "FOO" => Some("bar".to_string()),
+        _ => environment(name),
+    };
+    let settings = Settings::boot(
+        Bounds::default(),
+        Disk {
+            low_gb: 40,
+            ok_gb: 45,
+        },
+        &environment_with_foo,
+    );
+    let mut reloader = Reloader::new(Some(file.clone()), settings);
+    std::fs::write(&file, "# the FOO line is gone\n").expect("the reload file drops FOO");
+    let outcome = reloader.reload(&environment_with_foo, ANSWERS);
+    assert_eq!(
+        outcome,
+        Outcome::Refused {
+            keys: vec!["FOO".to_string()]
+        }
+    );
+    assert_eq!(reloader.generation, 0, "nothing swapped");
+    std::fs::remove_dir_all(dir).ok();
+}

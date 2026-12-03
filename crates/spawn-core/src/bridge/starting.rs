@@ -51,6 +51,14 @@ impl Bridge {
             }
             MountProgress::Failed(why) => return finished(Outcome::Failed(why)),
         };
+        // Second resume recheck after the mount settled: a reload at the
+        // pass boundary may have removed the relay since prepare_start
+        // checked the cached preparation. Fail through the mount release
+        // path with the canonical message, never behind a gone endpoint.
+        if let Some(why) = self.relay_resume_blocked(&prepared) {
+            self.prepared.remove(&claimed.command_id);
+            return finished(self.give_up_mount(claimed, &workspace, why));
+        }
         if let Some(why) = self.no_agent_host(claimed, driver, &workspace) {
             return finished(self.give_up_mount(claimed, &workspace, why));
         }
@@ -255,6 +263,18 @@ impl Bridge {
         Outcome::Failed(why)
     }
 
+    /// Canonical refusal for a prepared cheap start whose relay vanished or
+    /// became unreachable after preparation. `None` when the start may still
+    /// launch. Shared by the cached-preparation recheck in [`Self::prepare_start`]
+    /// and the post-mount recheck in [`Self::start`].
+    fn relay_resume_blocked(&self, prepared: &PreparedStart) -> Option<String> {
+        super::session_setup::cheap_relay_blocked(
+            self.config.model_relay.as_ref(),
+            prepared.model,
+            prepared.model_label.as_deref(),
+        )
+    }
+
     /// Choose and retain everything a start decided before its mount. On a
     /// later claim the same model, fork, settings and launch summary are used.
     fn prepare_start(
@@ -265,6 +285,15 @@ impl Bridge {
         report: &mut TickReport,
     ) -> Result<Result<PreparedStart, String>, StoreError> {
         if let Some(prepared) = self.prepared.get(&claimed.command_id) {
+            // Resume recheck at the cached prepared arm: a reload may have
+            // removed the relay (or made it unreachable) after this start
+            // was prepared and while it waited for its mount. Drop the
+            // stale preparation and fail through `fail_prepared_start`,
+            // which releases any mount already recorded.
+            if let Some(why) = self.relay_resume_blocked(prepared) {
+                self.prepared.remove(&claimed.command_id);
+                return Ok(Err(why));
+            }
             return Ok(Ok(prepared.clone()));
         }
         let Begin {

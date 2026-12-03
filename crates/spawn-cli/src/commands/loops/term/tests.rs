@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use super::Collectors;
 use crate::cost;
+#[cfg(target_os = "linux")]
+use spawn_postgres::LoopFence;
 
 /// This process's threads named `name` (Linux: `/proc/self/task/*/comm`).
 #[cfg(target_os = "linux")]
@@ -27,11 +29,20 @@ fn the_cost_collectors_end_once_their_term_gives_the_lead_up() {
     let root = crate::storage::tests::scratch("term-root");
     let home = crate::storage::tests::scratch("term-home");
     let prices = cost::Prices::parse("{}").expect("no prices");
+    // A term's captured fence, threaded into the collectors exactly as
+    // `Recipe::build` threads its `fence`.
+    let fence = LoopFence::new("test-oid:0/1", 1);
     // A term's collectors as `Collectors::start` makes them, but for the
     // engines' probe (it would run the host's engine programs).
     let collectors = Collectors::over(|stop| {
-        cost::archive::start(Some(root.as_path()), &prices, stop);
-        cost::sessions::start(Some(home.clone()), Some(root.as_path()), &prices, stop);
+        cost::archive::start(Some(root.as_path()), &prices, stop, &fence);
+        cost::sessions::start(
+            Some(home.clone()),
+            Some(root.as_path()),
+            &prices,
+            stop,
+            &fence,
+        );
     });
     // The sessions' count waits an hour (or a retry) between its passes:
     // it is there until stopped, whether the database answers or not.
