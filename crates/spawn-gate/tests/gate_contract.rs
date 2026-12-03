@@ -1315,9 +1315,15 @@ fn cli_audit_rust_r7_workspace_exclude_members_precedence() {
         "R7 (c) directory-prefix exclude skips inner",
     );
 
-    // (d1) Glob `exclude = ["crates/*"]` with no overriding members entry
-    // covers `crates/demo`; the inner workspace is skipped -> outer 2024.
-    let d1 = TempDir::new("r7-cli-d1-glob-exclude");
+    // (d1) A GLOB in `exclude = ["crates/*"]` is NOT expanded during
+    // Cargo 1.95's nearest-root `is_excluded` literal prefix walk: the
+    // literal component `*` does not prefix-match `crates/demo`, so the
+    // edition-less inner workspace is selected and the CLI exits 2 naming
+    // inner/Cargo.toml + the missing edition (real `cargo metadata` 1.95
+    // rc101 "`workspace.package.edition` was not defined"). The outer 2024
+    // M/F ambiguity is never reached (Codex R8 P1 #1; reverses the R8
+    // glob-expansion expectation).
+    let d1 = TempDir::new("r8-cli-d1-glob-exclude-literal");
     let out_d1 = run_r7_exclude_matrix_case(
         &d1,
         outer_2024_crates,
@@ -1328,8 +1334,8 @@ fn cli_audit_rust_r7_workspace_exclude_members_precedence() {
     );
     assert_audit_resolver_exit2(
         &out_d1,
-        &[R5_MF_AMBIGUITY],
-        "R7 (d1) glob exclude skips inner",
+        &["inner/Cargo.toml", "[workspace.package].edition"],
+        "R8 (d1) literal glob exclude selects the edition-less inner ws",
     );
 
     // (d2) `members = ["crates/demo"]` overrides `exclude = ["crates/*"]`;
@@ -1468,5 +1474,151 @@ fn cli_audit_rust_r7_symlinked_bin_outside_package_forbid_enforced() {
         "positional symlink mode must pass the forbid-bearing root: stdout={} stderr={}",
         String::from_utf8_lossy(&file_clean.stdout),
         String::from_utf8_lossy(&file_clean.stderr)
+    );
+}
+
+#[test]
+fn cli_audit_rust_r8_headline_glob_members_literal_exclude() {
+    // Codex R8 P1 #1 real-binary closure for the headline nested workspace
+    // shape, cross-checked against real Cargo 1.95 `cargo metadata`
+    // (/tmp/r8p1-truth/E*): the outer workspace literally lists
+    // `inner/crates/demo` with edition 2024; the inner workspace has a GLOB
+    // `members = ["crates/*"]` and a LITERAL `exclude = ["crates/demo"]` and
+    // no edition. Cargo's literal `is_excluded` skips the inner workspace
+    // (the glob member is a literal `*` component that does not match; the
+    // literal exclude does), so the member inherits the outer 2024 edition.
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let outer_2024_crates =
+        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+    let inner_e = b"[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n";
+
+    // Ambiguity variant (M + F bare files via the shared matrix builder):
+    // inherited 2024 -> modern M/F ambiguity -> CLI exit 2.
+    let amb = TempDir::new("r8-cli-e-headline-amb");
+    let out_amb = run_r7_exclude_matrix_case(
+        &amb,
+        outer_2024_crates,
+        "inner",
+        Some(inner_e),
+        "inner/crates/demo",
+        false,
+    );
+    assert_audit_resolver_exit2(
+        &out_amb,
+        &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
+        "R8 headline E ambiguity must inherit outer 2024",
+    );
+
+    // Clean variant: only src/main.rs carrying the unconditional
+    // `#![forbid(unsafe_code)]` -> the single inherited-2024 root audits
+    // cleanly with exit 0.
+    let clean = TempDir::new("r8-cli-e-headline-clean");
+    let root = clean.path();
+    write_file(root, "Cargo.toml", outer_2024_crates);
+    write_file(root, "inner/Cargo.toml", inner_e);
+    let member = root.join("inner/crates/demo");
+    write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
+    write_file(&member, "src/main.rs", R7_CLEAN_FORBID_RS);
+    let out_clean = Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            member.to_str().expect("member path is utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate audit-rust for R8 headline E clean");
+    assert_eq!(
+        out_clean.status.code(),
+        Some(0),
+        "R8 headline E clean inherited-2024 main must audit cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_clean.stdout),
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_audit_rust_r8_alias_directory_symlink_canonical_fallback() {
+    // Codex R8 P1 #2 real-binary closure. A directory symlink
+    // `alias -> demo/src/bin` lives OUTSIDE demo with no Cargo.toml above
+    // `alias` on the lexical ancestry. `audit-rust alias/tool.rs` must fall
+    // back to canonical ancestry, find `demo/Cargo.toml`, match the resolved
+    // flat `tool` bin, and enforce the crate-root
+    // `#![forbid(unsafe_code)]` policy. Pre-fix the lexical-only walk found
+    // no manifest and the non-conventional file name made the legacy
+    // heuristic return false, so the violating root exited 0.
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let tmp = TempDir::new("r8-cli-alias-dir-symlink");
+    let root = tmp.path();
+    let demo = root.join("demo");
+    write_file(
+        &demo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&demo, "src/bin/tool.rs", R7_BARE_RS);
+    symlink(demo.join("src/bin"), root.join("alias")).expect("alias -> demo/src/bin");
+    assert!(
+        root.join("alias")
+            .symlink_metadata()
+            .expect("lstat alias")
+            .file_type()
+            .is_symlink(),
+        "fixture alias must be a directory symlink"
+    );
+
+    let run_alias = |content: &[u8]| {
+        write_file(&demo, "src/bin/tool.rs", content);
+        Command::new(bin)
+            .current_dir(root)
+            .args(["audit-rust", "alias/tool.rs"])
+            .output()
+            .expect("run positional audit-rust on alias/tool.rs")
+    };
+
+    // Violating root (no forbid): relative alias path -> exit 1 naming the
+    // missing unconditional forbid.
+    let violating = run_alias(R7_BARE_RS);
+    assert_eq!(
+        violating.status.code(),
+        Some(1),
+        "alias/tool.rs missing forbid must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&violating.stdout),
+        String::from_utf8_lossy(&violating.stderr)
+    );
+    let violating_err = String::from_utf8_lossy(&violating.stderr);
+    assert!(
+        violating_err.contains("forbid(unsafe_code)"),
+        "alias/tool.rs stderr must name the missing forbid: {violating_err}"
+    );
+
+    // The absolute alias spelling must classify identically.
+    let abs = Command::new(bin)
+        .args(["audit-rust", &root.join("alias/tool.rs").to_string_lossy()])
+        .output()
+        .expect("run absolute alias audit-rust");
+    assert_eq!(
+        abs.status.code(),
+        Some(1),
+        "absolute alias/tool.rs missing forbid must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&abs.stdout),
+        String::from_utf8_lossy(&abs.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&abs.stderr).contains("forbid(unsafe_code)"),
+        "absolute alias stderr must name the missing forbid"
+    );
+
+    // Replacing the real root with a forbid-bearing file (the alias link is
+    // untouched) must make both the relative invocation pass with exit 0.
+    let clean = run_alias(R7_CLEAN_FORBID_RS);
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "alias/tool.rs carrying forbid must exit 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
     );
 }
