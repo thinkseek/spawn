@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
