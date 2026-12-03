@@ -24,8 +24,8 @@ pub use framework::{
     AttemptRecord, GatePipelineIr, IrError, PipelineOverall, PipelinePlan, PipelineRunOutcome,
     PlatformTrustFloor, PluginError, PluginRegistry, StageExecRequest, StageExecResult,
     StageExecutor, StageRecord, StageStatus, SubprocessStageExecutor, TrustViolation, build_plan,
-    cmd_pipeline_plan, cmd_pipeline_run, glob_match, load_changed_nul, merge_trust_overlay,
-    parse_pipeline_ir, run_pipeline,
+    cmd_pipeline_plan, cmd_pipeline_run, glob_match, load_changed_lines, load_changed_nul,
+    merge_trust_overlay, parse_pipeline_ir, run_pipeline, validate_floor_contract,
 };
 
 pub use cache::{BASE_CACHE_KEY_PREFIX, BaseCacheKey, BaseCacheKeyInputs};

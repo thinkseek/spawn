@@ -44,6 +44,11 @@ use super::ir::{PluginDefIr, PluginKind, SandboxLevel};
 /// is drained and discarded so a chatty process can never block on a pipe.
 pub const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 256 * 1024;
 
+/// Maximum time to wait for pipe-drain reader threads after the child has
+/// been reaped and its process group killed. Bounds total capture wall time
+/// even if an unkilled descendant holds a pipe fd open.
+const DRAIN_JOIN_GRACE: Duration = Duration::from_millis(800);
+
 /// Errors raised while loading or reloading the plugin registry.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PluginError {
@@ -122,6 +127,14 @@ pub enum PluginError {
         /// Failure detail.
         detail: String,
     },
+    /// Writing/chmodding an immutable sealed snapshot failed.
+    #[error("plugin `{name}` snapshot sealing failed: {detail}")]
+    SnapshotWrite {
+        /// Plugin name (or `<registry>` for the snapshot root).
+        name: String,
+        /// Underlying IO error text.
+        detail: String,
+    },
 }
 
 /// Snapshot integrity fingerprint for one loaded plugin.
@@ -146,8 +159,9 @@ pub struct LoadedPlugin {
     pub name: String,
     /// Plugin kind.
     pub kind: PluginKind,
-    /// Resolved canonical entrypoint path for file plugins; `None` for
-    /// `http_judge`.
+    /// Immutable sealed snapshot path that MUST be executed/bound for file
+    /// plugins; `None` for `http_judge`. The mutable source path in
+    /// `--plugin-dir` is never reopened after loading.
     pub path: Option<PathBuf>,
     /// Observed content SHA-256 for file plugins.
     pub sha256: Option<String>,
@@ -172,18 +186,37 @@ impl LoadedPlugin {
     }
 }
 
-/// Runtime plugin registry: owns the resolved plugin directory and the
-/// verified loaded plugins.
-#[derive(Debug, Clone)]
+/// Runtime plugin registry: owns the resolved plugin source directory and a
+/// private `0700` directory of immutable sealed plugin snapshots.
+///
+/// Every file plugin is read once from an opened handle (`fstat` on that
+/// handle for type/execute bits), SHA-verified against the bytes read, and
+/// copied into the snapshot directory with mode `0500` (executable) or
+/// `0400` (`gate_spec`). Execution and sandbox binds reference only the
+/// snapshot path, so a concurrent swap of the mutable source file cannot
+/// change what runs (TOCTOU-free). The snapshot root is removed on [`Drop`].
+#[derive(Debug)]
 pub struct PluginRegistry {
+    /// Canonical operator-supplied plugin source directory (used for reload).
     plugin_dir: PathBuf,
+    /// Private immutable snapshot root (mode `0700`).
+    snapshot_dir: PathBuf,
     defs: Vec<PluginDefIr>,
     plugins: BTreeMap<String, LoadedPlugin>,
 }
 
+impl Drop for PluginRegistry {
+    fn drop(&mut self) {
+        // Rust-side recursive removal of the registry's own private snapshot
+        // root only; this is not a shell `rm -rf` and never touches the
+        // operator plugin directory.
+        let _ = fs::remove_dir_all(&self.snapshot_dir);
+    }
+}
+
 impl PluginRegistry {
     /// Load every declared plugin from `plugin_dir`, verifying confinement,
-    /// execute bits, and SHA pins.
+    /// execute bits, and SHA pins, and sealing immutable snapshots.
     ///
     /// # Errors
     ///
@@ -201,13 +234,15 @@ impl PluginRegistry {
                 detail: "path is not a directory".to_string(),
             });
         }
+        let snapshot_dir = create_snapshot_root()?;
         let mut plugins = BTreeMap::new();
         for def in defs {
-            let loaded = load_one(&canonical_dir, def)?;
+            let loaded = load_one(&canonical_dir, &snapshot_dir, def)?;
             plugins.insert(def.name.clone(), loaded);
         }
         Ok(Self {
             plugin_dir: canonical_dir,
+            snapshot_dir,
             defs: defs.to_vec(),
             plugins,
         })
@@ -218,15 +253,24 @@ impl PluginRegistry {
     pub fn empty() -> Self {
         Self {
             plugin_dir: PathBuf::from("."),
+            // No snapshot root is created; Drop's remove_dir_all on an empty
+            // path is a harmless no-op error.
+            snapshot_dir: PathBuf::new(),
             defs: Vec::new(),
             plugins: BTreeMap::new(),
         }
     }
 
-    /// The canonical plugin directory.
+    /// The canonical plugin source directory.
     #[must_use]
     pub fn plugin_dir(&self) -> &Path {
         &self.plugin_dir
+    }
+
+    /// The private immutable snapshot root that execution/binds must use.
+    #[must_use]
+    pub fn snapshot_dir(&self) -> &Path {
+        &self.snapshot_dir
     }
 
     /// Look up a loaded plugin by name.
@@ -252,17 +296,18 @@ impl PluginRegistry {
         lines.join("\n")
     }
 
-    /// Re-scan the plugin directory and atomically replace the loaded set when
-    /// any entrypoint content/metadata changed.
+    /// Re-scan the plugin source directory and atomically replace the loaded
+    /// set when any entrypoint content/metadata changed.
     ///
     /// Returns `Ok(true)` when the registry was refreshed, `Ok(false)` when
-    /// the snapshot is unchanged.
+    /// the snapshot is unchanged. A failed rebuild leaves `self` (and its
+    /// previous immutable snapshots) fully intact because the fresh registry
+    /// is built and verified before assignment; the fresh registry's own
+    /// snapshot root is cleaned up by its [`Drop`] when it is discarded.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::Reload`] if the fresh scan fails verification
-    /// (the existing registry is left untouched in that case because the
-    /// fresh registry is built before assignment).
+    /// Returns [`PluginError::Reload`] if the fresh scan fails verification.
     pub fn reload_if_changed(&mut self) -> Result<bool, PluginError> {
         let fresh = Self::load_from_dir(&self.plugin_dir, &self.defs).map_err(|source| {
             PluginError::Reload {
@@ -278,8 +323,57 @@ impl PluginRegistry {
     }
 }
 
-/// Load and verify a single plugin declaration against the canonical dir.
-fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, PluginError> {
+/// Create the registry-private snapshot root under the system temp directory
+/// with mode `0700` (only the owner may traverse/read it).
+fn create_snapshot_root() -> Result<PathBuf, PluginError> {
+    use std::os::unix::fs::PermissionsExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "spawn-w4-plugin-snap-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).map_err(|err| PluginError::SnapshotWrite {
+        name: "<registry>".to_string(),
+        detail: format!("create snapshot root {}: {err}", root.display()),
+    })?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        PluginError::SnapshotWrite {
+            name: "<registry>".to_string(),
+            detail: format!("chmod 0700 snapshot root {}: {err}", root.display()),
+        }
+    })?;
+    Ok(root)
+}
+
+/// Process-wide sequence for unique snapshot root names.
+static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sanitize a plugin name for use as a snapshot file component.
+fn sanitize_snapshot_component(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Load and verify a single plugin declaration against the canonical source
+/// dir, then seal an immutable copy inside `snapshot_dir`.
+#[allow(clippy::too_many_lines)] // one ordered load/seal arm per plugin kind
+fn load_one(
+    plugin_dir: &Path,
+    snapshot_dir: &Path,
+    def: &PluginDefIr,
+) -> Result<LoadedPlugin, PluginError> {
+    use std::os::unix::fs::PermissionsExt;
     match def.kind {
         PluginKind::HttpJudge => {
             validate_http_judge_endpoint(&def.name, &def.entrypoint)?;
@@ -308,9 +402,9 @@ fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, Plugin
         }
         PluginKind::Executable | PluginKind::GateSpec => {
             let joined = plugin_dir.join(&def.entrypoint);
-            // Canonicalize resolves symlinks and `..`; the IR validator already
-            // forbids literal traversal, but a symlink inside the dir may point
-            // outside, which this check catches.
+            // Resolve the source path for the confinement check (resolves
+            // symlinks and `..`; the IR validator already forbids literal
+            // traversal, but a symlink inside the dir may point outside).
             let canonical = fs::canonicalize(&joined).map_err(|_| PluginError::NotFile {
                 name: def.name.clone(),
                 entrypoint: def.entrypoint.clone(),
@@ -322,7 +416,14 @@ fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, Plugin
                     dir: plugin_dir.to_path_buf(),
                 });
             }
-            let metadata = fs::metadata(&canonical).map_err(|_| PluginError::NotFile {
+            // Open the source handle ONCE and derive every property from that
+            // handle (fstat + read), so a swap after the confinement check
+            // cannot change what is verified or sealed.
+            let file = fs::File::open(&canonical).map_err(|_| PluginError::NotFile {
+                name: def.name.clone(),
+                entrypoint: def.entrypoint.clone(),
+            })?;
+            let metadata = file.metadata().map_err(|_| PluginError::NotFile {
                 name: def.name.clone(),
                 entrypoint: def.entrypoint.clone(),
             })?;
@@ -332,21 +433,23 @@ fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, Plugin
                     entrypoint: def.entrypoint.clone(),
                 });
             }
-            if def.kind == PluginKind::Executable {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = metadata.permissions().mode();
-                if mode & 0o111 == 0 {
-                    return Err(PluginError::NotExecutable {
-                        name: def.name.clone(),
-                        entrypoint: def.entrypoint.clone(),
-                    });
-                }
+            let source_mode = metadata.permissions().mode();
+            if def.kind == PluginKind::Executable && source_mode & 0o111 == 0 {
+                return Err(PluginError::NotExecutable {
+                    name: def.name.clone(),
+                    entrypoint: def.entrypoint.clone(),
+                });
             }
-            let actual_sha =
-                sha256_file(&canonical).map_err(|err| PluginError::DirectoryUnreadable {
+            // Read all bytes from the single handle and hash the bytes read.
+            let mut bytes = Vec::new();
+            let mut handle = &file;
+            handle
+                .read_to_end(&mut bytes)
+                .map_err(|err| PluginError::DirectoryUnreadable {
                     dir: canonical.clone(),
                     detail: err.to_string(),
                 })?;
+            let actual_sha = sha256_hex(&bytes);
             if let Some(pinned) = &def.sha256 {
                 let expected = pinned.to_ascii_lowercase();
                 if expected != actual_sha {
@@ -354,7 +457,7 @@ fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, Plugin
                         name: def.name.clone(),
                         entrypoint: def.entrypoint.clone(),
                         expected,
-                        actual: actual_sha,
+                        actual: actual_sha.clone(),
                     });
                 }
             }
@@ -363,16 +466,46 @@ fn load_one(plugin_dir: &Path, def: &PluginDefIr) -> Result<LoadedPlugin, Plugin
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos().cast_signed());
+
+            // Seal the verified bytes into the private snapshot root with the
+            // locked mode: 0500 for executables (owner r-x), 0400 for
+            // gate_spec scripts (owner r--, interpreted by `sh`).
+            let sealed_mode = if def.kind == PluginKind::Executable {
+                0o500u32
+            } else {
+                0o400
+            };
+            let snapshot_path = snapshot_dir.join(format!(
+                "plugin-{}-{}",
+                sanitize_snapshot_component(&def.name),
+                &actual_sha[..16]
+            ));
+            fs::write(&snapshot_path, &bytes).map_err(|err| PluginError::SnapshotWrite {
+                name: def.name.clone(),
+                detail: format!("write sealed snapshot {}: {err}", snapshot_path.display()),
+            })?;
+            fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(sealed_mode)).map_err(
+                |err| PluginError::SnapshotWrite {
+                    name: def.name.clone(),
+                    detail: format!(
+                        "chmod {sealed_mode:o} sealed snapshot {}: {err}",
+                        snapshot_path.display()
+                    ),
+                },
+            )?;
+
             Ok(LoadedPlugin {
                 def: def.clone(),
                 name: def.name.clone(),
                 kind: def.kind,
-                path: Some(canonical.clone()),
+                path: Some(snapshot_path),
                 sha256: Some(actual_sha.clone()),
                 snapshot: PluginSnapshot {
+                    // Location keeps the canonical SOURCE path for change
+                    // fingerprints; execution uses `path` (the snapshot).
                     location: canonical.display().to_string(),
                     sha256: Some(actual_sha),
-                    len: metadata.len(),
+                    len: bytes.len() as u64,
                     modified_ns,
                 },
             })
@@ -418,78 +551,213 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(encode_hex(&hasher.finalize()))
 }
 
-/// Validate an `http_judge` endpoint: only `http`/`https` schemes and no
-/// loopback/link-local/unspecified hosts (SSRF fail-closed). Private LAN
-/// hosts (e.g. `http://10.0.0.5:9000/judge`) are permitted.
+/// Validate an `http_judge` endpoint: only `http`/`https` schemes, no
+/// credentials in the authority, and no loopback/unspecified/link-local/
+/// multicast or obfuscated-literal hosts (SSRF fail-closed). Private LAN
+/// hosts (e.g. `http://10.0.0.5:9000/judge`) and ordinary public hostnames
+/// are permitted.
+///
+/// The host classifier understands canonical IPv4/IPv6 literals plus the
+/// classic inet_aton obfuscations (single-integer decimal/hex/octal,
+/// octal-leading components, and shorthand `a.b`/`a.b.c` forms) and
+/// IPv4-mapped/compatible IPv6 spellings.
 ///
 /// # Errors
 ///
 /// Returns a human-readable reason when the endpoint is unsafe.
 pub fn validate_http_judge_endpoint(name: &str, endpoint: &str) -> Result<(), PluginError> {
+    let reject = |reason: &str| PluginError::HttpEndpoint {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        reason: reason.to_string(),
+    };
+
     let Some((scheme, rest)) = endpoint.split_once("://") else {
-        return Err(PluginError::HttpEndpoint {
-            name: name.to_string(),
-            endpoint: endpoint.to_string(),
-            reason: "missing `http://` or `https://` scheme".to_string(),
-        });
+        return Err(reject("missing `http://` or `https://` scheme"));
     };
-    if scheme != "http" && scheme != "https" {
-        return Err(PluginError::HttpEndpoint {
-            name: name.to_string(),
-            endpoint: endpoint.to_string(),
-            reason: format!("scheme `{scheme}` is not http or https"),
-        });
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(reject(&format!("scheme `{scheme}` is not http or https")));
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    // Authority ends at the first path/query/fragment delimiter.
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
     if authority.is_empty() {
-        return Err(PluginError::HttpEndpoint {
-            name: name.to_string(),
-            endpoint: endpoint.to_string(),
-            reason: "missing host".to_string(),
-        });
+        return Err(reject("missing host"));
     }
-    // Strip any userinfo (`user:pass@host`).
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    // Strip an IPv6 bracket or a trailing `:port`.
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower.is_empty() {
-        return Err(PluginError::HttpEndpoint {
-            name: name.to_string(),
-            endpoint: endpoint.to_string(),
-            reason: "empty host".to_string(),
-        });
+    // Userinfo (`user:pass@host`) is forbidden: credentials in judge URLs
+    // are an SSRF/credential-leak surface and the kernel never sends them.
+    if authority.contains('@') {
+        return Err(reject("userinfo credentials (`user@host`) are not allowed"));
     }
-    let loopback = lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower == "::1"
-        || lower == "0:0:0:0:0:0:0:1"
-        || lower.starts_with("127.")
-        || lower == "0.0.0.0"
-        || lower.starts_with("::ffff:127.");
-    if loopback {
-        return Err(PluginError::HttpEndpoint {
-            name: name.to_string(),
-            endpoint: endpoint.to_string(),
-            reason: "loopback/unspecified hosts are forbidden for http_judge".to_string(),
-        });
+
+    // Split host and optional port (bracketed IPv6 is handled separately).
+    let (host_raw, port_raw): (&str, Option<&str>) =
+        if let Some(bracketed) = authority.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            let (inside, after) = bracketed;
+            let port = after.strip_prefix(':').filter(|p| !p.is_empty());
+            (inside, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) if !port.contains(':') => (host, Some(port)),
+                _ => (authority, None),
+            }
+        };
+    if let Some(port) = port_raw
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().map_or(true, |p| p == 0))
+    {
+        return Err(reject(&format!("invalid port `{port}`")));
     }
-    // IPv4 link-local 169.254.0.0/16 (cloud metadata endpoints).
-    if let Some(rest) = lower.strip_prefix("169.254.") {
-        let second = rest.split('.').next().unwrap_or("");
-        if second.parse::<u8>().is_ok() {
-            return Err(PluginError::HttpEndpoint {
-                name: name.to_string(),
-                endpoint: endpoint.to_string(),
-                reason: "link-local 169.254.0.0/16 hosts are forbidden".to_string(),
-            });
-        }
+    let host = host_raw.trim_end_matches('.');
+    if host.is_empty() {
+        return Err(reject("empty host"));
+    }
+
+    if host_is_forbidden(host) {
+        return Err(reject(
+            "loopback/unspecified/link-local/multicast or obfuscated local host is forbidden \
+             for http_judge",
+        ));
     }
     Ok(())
+}
+
+/// Classify a parsed host string (IPv6 bracket content, IPv4 literal in any
+/// inet_aton form, or DNS name) against the SSRF denylist.
+fn host_is_forbidden(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+
+    // IPv6 literals (brackets already stripped).
+    if host.contains(':') {
+        if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
+            let oct = addr.octets();
+            // ::1 loopback, :: unspecified, ff00::/8 multicast,
+            // fe80::/10 link-local, fc00::/7 unique-local (ULA).
+            let loopback = addr.is_loopback();
+            let unspecified = addr.is_unspecified();
+            let multicast = oct[0] == 0xff;
+            let link_local = oct[0] == 0xfe && (oct[1] & 0xc0) == 0x80;
+            let unique_local = (oct[0] & 0xfe) == 0xfc;
+            if loopback || unspecified || multicast || link_local || unique_local {
+                return true;
+            }
+            // IPv4-mapped (::ffff:a.b.c / ::ffff:7f00:1) and IPv4-compatible
+            // (::127.0.0.1) spellings collapse to their embedded IPv4.
+            if let Some(v4) = addr.to_ipv4_mapped().or_else(|| addr.to_ipv4()) {
+                return ipv4_is_forbidden(v4);
+            }
+            return false;
+        }
+        // Unparseable IPv6-ish host: fail closed.
+        return true;
+    }
+
+    // IPv4 literal in canonical or obfuscated form.
+    if let Some(v4) = parse_obfuscated_ipv4(host) {
+        return ipv4_is_forbidden(v4);
+    }
+    // An all-numeric/dotted-numeric host that is not a valid IP literal is
+    // suspicious (e.g. `999.1.2.3`); fail closed rather than DNS-resolve.
+    // Hex/octal obfuscations are already handled by `parse_obfuscated_ipv4`.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.contains('.') {
+        return true;
+    }
+
+    // DNS names: localhost and its subdomains (case-insensitive).
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+/// Whether an IPv4 address falls in a forbidden range.
+fn ipv4_is_forbidden(addr: std::net::Ipv4Addr) -> bool {
+    let oct = addr.octets();
+    // 127.0.0.0/8 loopback.
+    oct[0] == 127
+    // 0.0.0.0/8 unspecified / "this network".
+    || oct[0] == 0
+    // 169.254.0.0/16 link-local (cloud metadata 169.254.169.254).
+    || (oct[0] == 169 && oct[1] == 254)
+    // 224.0.0.0/4 multicast.
+    || (oct[0] & 0b1111_0000) == 224
+    // 255.255.255.255 limited broadcast (and any 255.255.255.x).
+    || (oct[0] == 255 && oct[1] == 255 && oct[2] == 255)
+}
+
+/// Parse an IPv4 literal in the classic inet_aton forms:
+///
+/// * `a.b.c.d` — four parts, each decimal (`0177` is octal per inet_aton),
+///   `0x..` hex, or leading-zero octal;
+/// * `a.b.c` — `a`/`b` are 8-bit and `c` is 16-bit;
+/// * `a.b` — `a` is 8-bit and `b` is 24-bit;
+/// * `a` — one 32-bit integer in decimal/hex/octal (`2130706433`,
+///   `0x7f000001`, `017700000001`).
+///
+/// Returns `None` when the string is not an IPv4 literal in any supported
+/// form (ordinary hostnames return `None`).
+#[allow(clippy::cast_possible_truncation)] // every cast is bounds-checked to its octet width
+fn parse_obfuscated_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    let parse_part = |raw: &str, bits: u32| -> Option<u32> {
+        if raw.is_empty() || raw.len() > 11 {
+            return None;
+        }
+        let value = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if raw.len() > 1 && raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()) {
+            // Leading-zero component is octal in inet_aton semantics.
+            u32::from_str_radix(raw, 8).ok()?
+        } else {
+            raw.parse::<u32>().ok()?
+        };
+        let max = if bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << bits) - 1
+        };
+        (value <= max).then_some(value)
+    };
+
+    match parts.len() {
+        1 => {
+            let value = parse_part(parts[0], 32)?;
+            Some(std::net::Ipv4Addr::from(value.to_be_bytes()))
+        }
+        2 => {
+            let a = parse_part(parts[0], 8)?;
+            let b = parse_part(parts[1], 24)?;
+            Some(std::net::Ipv4Addr::new(
+                a as u8,
+                (b >> 16) as u8,
+                (b >> 8) as u8,
+                b as u8,
+            ))
+        }
+        3 => {
+            let a = parse_part(parts[0], 8)?;
+            let b = parse_part(parts[1], 8)?;
+            let c = parse_part(parts[2], 16)?;
+            Some(std::net::Ipv4Addr::new(
+                a as u8,
+                b as u8,
+                (c >> 8) as u8,
+                c as u8,
+            ))
+        }
+        4 => {
+            let a = parse_part(parts[0], 8)?;
+            let b = parse_part(parts[1], 8)?;
+            let c = parse_part(parts[2], 8)?;
+            let d = parse_part(parts[3], 8)?;
+            Some(std::net::Ipv4Addr::new(a as u8, b as u8, c as u8, d as u8))
+        }
+        _ => None,
+    }
 }
 
 /// One stage attempt execution request.
@@ -616,6 +884,15 @@ impl SubprocessStageExecutor {
     }
 
     /// Run a child with piped bounded drains and a wall-clock timeout.
+    ///
+    /// On timeout the child's ENTIRE process group is killed with
+    /// `/bin/kill -KILL -<pgid>` (the direct executor spawns with
+    /// `process_group(0)`, so the child is a group leader and descendants
+    /// that inherited the group — e.g. a backgrounded `sleep` grandchild —
+    /// are reaped too), with `Child::kill` as fallback. Pipe-drain joins
+    /// are bounded so a descendant that still holds a pipe fd can never
+    /// block the wait past the drain grace; such a drain timeout marks the
+    /// result `truncated`.
     fn capture_child(
         &self,
         mut child: Child,
@@ -644,26 +921,33 @@ impl SubprocessStageExecutor {
                 Ok(None) => {
                     if started.elapsed() >= timeout {
                         timed_out = true;
-                        let _ = child.kill();
+                        kill_child_process_group(&mut child);
                         let status = child.wait().ok();
                         break status;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => {
-                    let _ = child.kill();
+                    kill_child_process_group(&mut child);
                     let _ = child.wait();
                     return Err(StageExecError::Spawn(format!("wait failed: {err}")));
                 }
             }
         };
 
-        let _ = out_drain.join();
-        let _ = err_drain.join();
+        // Bound the drain joins: reader threads end on pipe EOF, which the
+        // process-group kill normally guarantees. If a pipe stays open
+        // (unkilled external descendant), detach the readers after the grace
+        // and flag truncation instead of blocking indefinitely.
+        let drain_deadline = Instant::now() + DRAIN_JOIN_GRACE;
+        let out_complete = join_drain_bounded(out_drain, drain_deadline);
+        let err_complete = join_drain_bounded(err_drain, drain_deadline);
         let stdout_bytes = lock_buffer(&stdout_buf);
         let stderr_bytes = lock_buffer(&stderr_buf);
         let truncated = stdout_bytes.len() >= self.capture_limit_bytes
-            || stderr_bytes.len() >= self.capture_limit_bytes;
+            || stderr_bytes.len() >= self.capture_limit_bytes
+            || !out_complete
+            || !err_complete;
         let exit_code = match exit_status {
             Some(status) => status.code().unwrap_or_else(|| {
                 #[cfg(unix)]
@@ -700,6 +984,14 @@ impl SubprocessStageExecutor {
         command.stderr(Stdio::piped());
         for (key, value) in &request.env {
             command.env(key, value);
+        }
+        // Put the child in its own process group (pgid == child pid) so a
+        // timeout can kill the whole descendant tree with one
+        // `kill -KILL -<pgid>`; the safe std API requires no `unsafe`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
         let child = command
             .spawn()
@@ -814,6 +1106,46 @@ fn lock_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
         .clone()
 }
 
+/// Kill the entire process group of `child` (the direct executor spawns with
+/// `process_group(0)`, so `child.id()` is the group id) using the safe
+/// `/bin/kill -KILL -<pgid>` interface, then fall back to killing the direct
+/// child handle. The caller reaps with `child.wait()`.
+fn kill_child_process_group(child: &mut Child) {
+    let pgid = child.id();
+    // The direct executor spawns with `process_group(0)`, so `child.id()` is
+    // the group id and this kills the whole descendant tree (including
+    // backgrounded grandchildren that inherited the group).
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        if Path::new(kill_bin).is_file() {
+            let _ = Command::new(kill_bin)
+                .args(["-KILL", &format!("-{pgid}")])
+                .status();
+            break;
+        }
+    }
+    // Always signal the direct child as a fallback (no `/bin/kill`, or the
+    // group id does not exist for a sandbox child); `kill` on an already-dead
+    // pid is ignored by the OS. The caller reaps with `child.wait()`.
+    let _ = child.kill();
+}
+
+/// Join a pipe-drain reader with a bounded deadline. Returns `true` when the
+/// reader finished (pipe EOF); `false` when it is still blocked after the
+/// deadline (the handle is detached on drop and the stream is marked
+/// truncated by the caller).
+fn join_drain_bounded(handle: JoinHandle<()>, deadline: Instant) -> bool {
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,20 +1154,126 @@ mod tests {
     fn http_endpoint_ssrf_rules() {
         assert!(validate_http_judge_endpoint("j", "https://judge.example.com/hook").is_ok());
         assert!(validate_http_judge_endpoint("j", "http://10.0.0.5:9000/j").is_ok());
+        assert!(validate_http_judge_endpoint("j", "http://192.168.1.10/j").is_ok());
+        assert!(validate_http_judge_endpoint("j", "http://172.16.0.1/j").is_ok());
+        assert!(validate_http_judge_endpoint("j", "http://[2606:4700::1]/j").is_ok());
         for bad in [
             "ftp://example.com/",
             "file:///etc/passwd",
+            "HTTP://127.0.0.1:8080/j",
             "http://127.0.0.1:8080/j",
             "http://localhost:8080/j",
+            "http://localhost./j",
+            "http://foo.localhost/j",
             "http://[::1]/j",
+            "http://[::]/j",
+            "http://[fe80::1]/j",
+            "http://[fc00::1]/j",
+            "http://[ff02::1]/j",
             "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0:80/j",
+            "http://224.0.0.1/j",
+            // Obfuscated IPv4 literals.
+            "http://2130706433/j",
+            "http://0177.0.0.1/j",
+            "http://0x7f000001/j",
+            "http://127.1/j",
+            "http://[::ffff:127.0.0.1]/j",
+            "http://[::ffff:7f00:1]/j",
+            "http://[::127.0.0.1]/j",
+            // Credentials and invalid ports.
+            "http://user:pass@127.0.0.1/j",
+            "http://user@localhost/j",
+            "http://example.com:0/j",
+            "http://example.com:99999/j",
             "not-a-url",
         ] {
             assert!(
                 validate_http_judge_endpoint("j", bad).is_err(),
-                "expected rejection for {bad}"
+                "expected SSRF rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn obfuscated_ipv4_parser_forms() {
+        let octets = |raw: &str| parse_obfuscated_ipv4(raw).map(|addr| addr.octets());
+        assert_eq!(octets("2130706433"), Some([127, 0, 0, 1]));
+        assert_eq!(octets("0x7f000001"), Some([127, 0, 0, 1]));
+        assert_eq!(octets("0177.0.0.1"), Some([127, 0, 0, 1]));
+        assert_eq!(octets("127.1"), Some([127, 0, 0, 1]));
+        assert_eq!(octets("10.0.0.5"), Some([10, 0, 0, 5]));
+        // Hostnames are not IPv4 literals.
+        assert_eq!(parse_obfuscated_ipv4("judge.example.com"), None);
+        // Out-of-range octet rejected.
+        assert_eq!(parse_obfuscated_ipv4("999.1.2.3"), None);
+    }
+
+    #[test]
+    fn plugin_load_seals_immutable_snapshot_with_locked_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "w4-plugin-snap-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exec_src = dir.join("tool.sh");
+        fs::write(&exec_src, b"#!/bin/sh\necho sealed-exec\n").unwrap();
+        fs::set_permissions(&exec_src, fs::Permissions::from_mode(0o755)).unwrap();
+        let spec_src = dir.join("gate.gate");
+        fs::write(&spec_src, b"#!/bin/sh\necho sealed-spec\n").unwrap();
+        fs::set_permissions(&spec_src, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let defs = vec![
+            PluginDefIr {
+                name: "tool".to_string(),
+                kind: PluginKind::Executable,
+                entrypoint: "tool.sh".to_string(),
+                capabilities: vec![],
+                sha256: None,
+            },
+            PluginDefIr {
+                name: "gate".to_string(),
+                kind: PluginKind::GateSpec,
+                entrypoint: "gate.gate".to_string(),
+                capabilities: vec![],
+                sha256: None,
+            },
+        ];
+        let registry = PluginRegistry::load_from_dir(&dir, &defs).expect("registry loads");
+        let snap_root = registry.snapshot_dir().to_path_buf();
+        assert!(snap_root.starts_with(std::env::temp_dir()));
+        let root_mode = fs::metadata(&snap_root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700);
+
+        let tool = registry.get("tool").expect("tool loaded");
+        let tool_snap = tool.path.clone().expect("exec has snapshot");
+        assert!(tool_snap.starts_with(&snap_root));
+        assert_ne!(tool_snap, exec_src);
+        let tool_mode = fs::metadata(&tool_snap).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tool_mode, 0o500);
+        assert_eq!(
+            fs::read(&tool_snap).unwrap(),
+            b"#!/bin/sh\necho sealed-exec\n"
+        );
+
+        let gate = registry.get("gate").expect("gate loaded");
+        let gate_snap = gate.path.clone().expect("spec has snapshot");
+        assert!(gate_snap.starts_with(&snap_root));
+        let gate_mode = fs::metadata(&gate_snap).unwrap().permissions().mode() & 0o777;
+        assert_eq!(gate_mode, 0o400);
+
+        // Dropping the registry removes the private snapshot root only.
+        drop(registry);
+        assert!(!snap_root.exists(), "snapshot root cleaned on Drop");
+        // The operator source directory and files are untouched.
+        assert!(exec_src.exists());
+        assert!(spec_src.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::ir::{SandboxLevel, TrustFloorIr};
+use super::ir::{GatePipelineIr, SandboxLevel, StageActionIr, StageKind, TrustFloorIr};
 
 /// Secure default protected path prefixes shipped with the platform floor.
 ///
@@ -126,6 +126,21 @@ pub enum TrustViolation {
         /// Effective floor level.
         floor: SandboxLevel,
     },
+    /// The effective floor requires a kernel `static_audit` builtin stage but
+    /// the IR does not declare an unconditional one with unconditional
+    /// transitive prerequisites.
+    #[error("trust violation `required_static_audit_missing`: {detail}")]
+    RequiredStaticAuditMissing {
+        /// Human-readable explanation.
+        detail: String,
+    },
+    /// The effective floor forbids empty test suites but the IR declares no
+    /// verification stage (`scenario`/`benchmark`/`judge`).
+    #[error("trust violation `required_verification_missing`: {detail}")]
+    RequiredVerificationMissing {
+        /// Human-readable explanation.
+        detail: String,
+    },
 }
 
 impl TrustViolation {
@@ -141,6 +156,8 @@ impl TrustViolation {
             Self::PlatformPathRemoved { .. } => "platform_path_removed",
             Self::StageTimeoutTooLarge { .. } => "stage_timeout_too_large",
             Self::StageSandboxTooWeak { .. } => "stage_sandbox_too_weak",
+            Self::RequiredStaticAuditMissing { .. } => "required_static_audit_missing",
+            Self::RequiredVerificationMissing { .. } => "required_verification_missing",
         }
     }
 }
@@ -213,9 +230,9 @@ pub struct EffectiveTrustFloor {
     pub protected_paths: Vec<String>,
     /// Strongest of platform/project minimum sandbox.
     pub min_sandbox: SandboxLevel,
-    /// Logical AND of audit requirements (always true if platform requires).
+    /// Logical OR of audit requirements (enabled if either layer requires it).
     pub require_static_audit: bool,
-    /// Logical AND of empty-test prohibitions.
+    /// Logical OR of empty-test prohibitions (enabled if either layer requires it).
     pub forbid_empty_tests: bool,
     /// Tightest timeout ceiling (minimum of platform/project).
     pub max_timeout_s: u64,
@@ -259,8 +276,13 @@ pub struct EffectivePipeline {
 }
 
 /// Validate a protected path string used in either floor layer.
+///
+/// Negation entries (`!prefix`, the legacy `ProtectedRules` exception
+/// syntax) are rejected: the unified v1 protected set is monotonic and a
+/// project layer must never be able to cancel an operator rule.
 fn validate_floor_path(path: &str) -> Result<(), TrustViolation> {
     if path.is_empty()
+        || path.starts_with('!')
         || path.contains('\0')
         || path.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
         || path.starts_with('/')
@@ -373,6 +395,97 @@ pub fn path_covers(rule: &str, target: &str) -> bool {
     // A rule without trailing slash is treated as a path prefix on component
     // boundaries: `crates/spawn-gate` covers `crates/spawn-gate/src/lib.rs`.
     target.starts_with(&format!("{rule}/"))
+}
+
+/// A stage counts as the mandatory kernel static-audit anchor when it is a
+/// `static_audit`-kind stage whose action is the builtin `static_audit`,
+/// it has no change-trigger globs (it always runs), and every transitive
+/// `depends_on` prerequisite is likewise unconditional.
+#[must_use]
+pub fn is_required_static_audit_stage(ir: &GatePipelineIr, stage: &super::ir::StageDefIr) -> bool {
+    if stage.kind != StageKind::StaticAudit {
+        return false;
+    }
+    if !matches!(&stage.action, StageActionIr::Builtin { name } if name == "static_audit") {
+        return false;
+    }
+    if !stage.when_changed.is_empty() {
+        return false;
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = stage.depends_on.iter().map(String::as_str).collect();
+    while let Some(dep_id) = stack.pop() {
+        if !seen.insert(dep_id) {
+            continue;
+        }
+        let Some(dep) = ir.stages.iter().find(|s| s.id == dep_id) else {
+            // Unresolved dependencies are rejected by IR validation; fail
+            // the anchor predicate rather than assuming unconditional.
+            return false;
+        };
+        if !dep.when_changed.is_empty() {
+            return false;
+        }
+        for parent in &dep.depends_on {
+            stack.push(parent.as_str());
+        }
+    }
+    true
+}
+
+/// Ids of every stage satisfying the mandatory static-audit anchor shape.
+#[must_use]
+pub fn qualifying_static_audit_stages(ir: &GatePipelineIr) -> Vec<String> {
+    ir.stages
+        .iter()
+        .filter(|stage| is_required_static_audit_stage(ir, stage))
+        .map(|stage| stage.id.clone())
+        .collect()
+}
+
+/// Ids of verification stages (`scenario`/`benchmark`/`judge`).
+#[must_use]
+pub fn verification_stage_ids(ir: &GatePipelineIr) -> Vec<String> {
+    ir.stages
+        .iter()
+        .filter(|stage| {
+            matches!(
+                stage.kind,
+                StageKind::Scenario | StageKind::Benchmark | StageKind::Judge
+            )
+        })
+        .map(|stage| stage.id.clone())
+        .collect()
+}
+
+/// Enforce the effective floor's *structural* stage-contract requirements.
+///
+/// This runs identically in `pipeline-plan` and `pipeline-run` (before
+/// execution): change-trigger skips can never bypass a floor requirement.
+///
+/// # Errors
+///
+/// Returns the first [`TrustViolation`] describing the missing anchor.
+pub fn validate_floor_contract(
+    ir: &GatePipelineIr,
+    floor: &EffectiveTrustFloor,
+) -> Result<(), TrustViolation> {
+    if floor.require_static_audit && qualifying_static_audit_stages(ir).is_empty() {
+        return Err(TrustViolation::RequiredStaticAuditMissing {
+            detail: "effective floor requires an unconditional `static_audit` stage with \
+                     `action: {\"kind\":\"builtin\",\"name\":\"static_audit\"}` and only \
+                     unconditional transitive dependencies"
+                .to_string(),
+        });
+    }
+    if floor.forbid_empty_tests && verification_stage_ids(ir).is_empty() {
+        return Err(TrustViolation::RequiredVerificationMissing {
+            detail: "effective floor forbids empty test suites but the pipeline declares no \
+                     `scenario`, `benchmark`, or `judge` stage"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,5 +638,129 @@ mod tests {
         ));
         assert!(path_covers("a/b", "a/b"));
         assert!(!path_covers("a/b/", "a/b"));
+    }
+
+    #[test]
+    fn negation_entries_rejected_in_operator_and_project_layers() {
+        // Operator floor carrying a `!` exception fails validation.
+        let mut operator = PlatformTrustFloor::secure_default();
+        operator.protected_paths = vec!["!scripts/rsi/".to_string()];
+        assert_eq!(
+            operator.validate().unwrap_err().code(),
+            "unsafe_protected_path"
+        );
+
+        // Project floor carrying `!` is rejected by the merge even when the
+        // operator floor is permissive.
+        let operator = PlatformTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: 3600,
+        };
+        let project = TrustFloorIr {
+            protected_paths: vec!["!crates/".to_string()],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: 3600,
+        };
+        assert_eq!(
+            merge_trust_overlay(&operator, &project).unwrap_err().code(),
+            "unsafe_protected_path"
+        );
+    }
+
+    #[test]
+    fn floor_contract_requires_anchor_and_verification_stage() {
+        use crate::framework::ir::parse_pipeline_ir;
+
+        let floor_json = r#"{"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": true, "forbid_empty_tests": true, "max_timeout_s": 100}"#;
+        let strict_doc = format!(
+            r#"{{
+              "schema_version": 1, "name": "c", "version": 1,
+              "trust_floor": {floor_json},
+              "plugins": [], "policies": {{}},
+              "stages": [
+                {{"id": "build", "kind": "build", "depends_on": [], "when_changed": [],
+                 "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+                 "cache_inputs": [], "env": {{}},
+                 "action": {{"kind": "builtin", "name": "pass"}}, "policy": []}}
+              ],
+              "topo_order": ["build"]
+            }}"#
+        );
+        let ir = parse_pipeline_ir(&strict_doc).expect("strict doc parses");
+        let platform = PlatformTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: true,
+            forbid_empty_tests: true,
+            max_timeout_s: 100,
+        };
+        let effective = merge_trust_overlay(&platform, &ir.trust_floor).unwrap();
+        // No kernel static_audit anchor and no verification stage.
+        let err = validate_floor_contract(&ir, &effective.floor).unwrap_err();
+        assert_eq!(err.code(), "required_static_audit_missing");
+
+        // Add the anchor plus a scenario verification stage.
+        let anchored_doc = format!(
+            r#"{{
+              "schema_version": 1, "name": "c2", "version": 1,
+              "trust_floor": {floor_json},
+              "plugins": [], "policies": {{}},
+              "stages": [
+                {{"id": "audit", "kind": "static_audit", "depends_on": [], "when_changed": [],
+                 "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+                 "cache_inputs": [], "env": {{}},
+                 "action": {{"kind": "builtin", "name": "static_audit"}}, "policy": []}},
+                {{"id": "tests", "kind": "scenario", "depends_on": ["audit"], "when_changed": [],
+                 "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+                 "cache_inputs": [], "env": {{}},
+                 "action": {{"kind": "builtin", "name": "pass"}}, "policy": []}},
+                {{"id": "build", "kind": "build", "depends_on": ["tests"], "when_changed": [],
+                 "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+                 "cache_inputs": [], "env": {{}},
+                 "action": {{"kind": "builtin", "name": "pass"}}, "policy": []}}
+              ],
+              "topo_order": ["audit", "tests", "build"]
+            }}"#
+        );
+        let ir2 = parse_pipeline_ir(&anchored_doc).expect("anchored doc parses");
+        let effective2 = merge_trust_overlay(&platform, &ir2.trust_floor).unwrap();
+        validate_floor_contract(&ir2, &effective2.floor).expect("contract satisfied");
+        assert_eq!(
+            qualifying_static_audit_stages(&ir2),
+            vec!["audit".to_string()]
+        );
+        assert_eq!(verification_stage_ids(&ir2), vec!["tests".to_string()]);
+    }
+
+    #[test]
+    fn audit_anchor_requires_unconditional_transitive_deps() {
+        use crate::framework::ir::parse_pipeline_ir;
+        // The audit stage itself is unconditional but depends on a stage with
+        // when_changed globs -> not a valid anchor.
+        let doc = r#"{
+          "schema_version": 1, "name": "a", "version": 1,
+          "trust_floor": {"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 100},
+          "plugins": [], "policies": {},
+          "stages": [
+            {"id": "pre", "kind": "build", "depends_on": [], "when_changed": ["src/**"],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "pass"}, "policy": []},
+            {"id": "audit", "kind": "static_audit", "depends_on": ["pre"], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "static_audit"}, "policy": []}
+          ],
+          "topo_order": ["pre", "audit"]
+        }"#;
+        let ir = parse_pipeline_ir(doc).expect("parses");
+        assert!(qualifying_static_audit_stages(&ir).is_empty());
     }
 }

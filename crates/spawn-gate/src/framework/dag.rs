@@ -18,7 +18,7 @@
 //!
 //! All ordering, matching, hashing, and aggregation is deterministic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
@@ -31,10 +31,10 @@ use super::plugin::{
     sha256_hex,
 };
 use super::policy::{
-    PolicyReason, StageVerdict, attempt_plan, attempt_succeeded, evaluate_stage_policies,
+    PolicyReason, StageVerdict, attempt_plan, attempt_succeeded, combine_verdicts,
+    evaluate_stage_policies,
 };
-use super::trust::EffectiveTrustFloor;
-use crate::protected::{ProtectedRules, check_protected_and_build};
+use super::trust::{EffectiveTrustFloor, qualifying_static_audit_stages, verification_stage_ids};
 
 /// Outcome class for the whole pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -253,6 +253,10 @@ pub struct PipelineRunOutcome {
     pub metrics: Vec<StageMetric>,
     /// Canonical topological order.
     pub topo_order: Vec<String>,
+    /// Floor execution-enforcement findings (e.g. `empty_tests_forbidden`);
+    /// non-empty forces the overall outcome to `rejected` unless a
+    /// cannot-judge host fault already dominates.
+    pub floor_enforcement: Vec<String>,
     /// Total scheduler wall-clock duration in milliseconds.
     pub duration_ms: u64,
 }
@@ -390,36 +394,297 @@ fn segment_glob(pattern: &str, text: &str) -> bool {
     dp[p.len()][t.len()]
 }
 
-/// Load a NUL-delimited changed-path list (`git diff --name-only -z`).
+// ---------------------------------------------------------------------------
+// Direct protected-path matching (monotonic, negation-free)
+// ---------------------------------------------------------------------------
+
+/// Normalize a repo-relative path/rule into path components, dropping empty
+/// and `.` components. Returns `None` for NUL/control bytes or a `..`
+/// traversal component (callers fail closed).
+fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
+    if value.is_empty()
+        || value.contains('\0')
+        || value.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            return None;
+        }
+        components.push(component);
+    }
+    Some(components)
+}
+
+/// Match one effective protected rule against a candidate changed path.
 ///
-/// When the file contains no NUL bytes, newline delimiters are accepted as a
-/// lenient fallback for manual invocation.
+/// Glob rules (containing `*`/`?`) use the deterministic segment matcher;
+/// plain rules use component-boundary prefix semantics so `crates/spawn-gate`
+/// covers `crates/spawn-gate/src/lib.rs` but NOT `crates/spawn-gate-evil/x`.
+/// The merged floor contains no `!` negations (rejected at both trust layers),
+/// so every rule can only restrict.
+#[must_use]
+pub fn protected_rule_matches(rule: &str, path: &str) -> bool {
+    if rule.contains('*') || rule.contains('?') {
+        return glob_match(rule, path);
+    }
+    let (Some(rule_components), Some(path_components)) = (
+        normalize_rel_components(rule),
+        normalize_rel_components(path),
+    ) else {
+        return false;
+    };
+    path_components.len() >= rule_components.len()
+        && rule_components
+            .iter()
+            .zip(path_components.iter())
+            .all(|(rule_part, path_part)| rule_part == path_part)
+}
+
+/// A static-audit violation with the same wire shape as the legacy checker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuditViolation {
+    reason: String,
+    paths: Vec<String>,
+}
+
+/// Legacy build-time-code guard: `build.rs` at any depth or `.cargo/` config.
+fn is_build_script_or_cargo_config(path: &str) -> bool {
+    path == "build.rs"
+        || path.ends_with("/build.rs")
+        || path.starts_with(".cargo/")
+        || path.contains("/.cargo/")
+}
+
+/// Legacy planted-cache-dir guard: `node_modules/` or `target/` trees.
+fn is_planted_cache_dir(path: &str) -> bool {
+    path.starts_with("node_modules/")
+        || path.contains("/node_modules/")
+        || path.starts_with("target/")
+        || path.contains("/target/")
+}
+
+/// Run the kernel `static_audit` builtin directly against the effective
+/// monotonic protected rules (never reparsed through the negation-aware
+/// `ProtectedRules` parser) plus the build-time/cache-dir guards.
 ///
 /// # Errors
 ///
-/// Returns an IO error description when the file cannot be read.
+/// Returns an error when a candidate changed path is unsafe (traversal or
+/// control bytes); the builtin turns that into a fail-closed exit-1 result.
+fn audit_changed_paths(
+    rules: &[String],
+    changed: &[String],
+) -> Result<Option<AuditViolation>, String> {
+    for path in changed {
+        if normalize_rel_components(path).is_none() {
+            return Err(format!(
+                "static_audit: unsafe changed path `{path}` (traversal or control bytes)"
+            ));
+        }
+    }
+    let touched: Vec<String> = changed
+        .iter()
+        .filter(|path| rules.iter().any(|rule| protected_rule_matches(rule, path)))
+        .cloned()
+        .collect();
+    if !touched.is_empty() {
+        return Ok(Some(AuditViolation {
+            reason: "candidate touches protected paths".to_string(),
+            paths: touched,
+        }));
+    }
+    let build_time: Vec<String> = changed
+        .iter()
+        .filter(|path| is_build_script_or_cargo_config(path))
+        .cloned()
+        .collect();
+    if !build_time.is_empty() {
+        return Ok(Some(AuditViolation {
+            reason: "candidate adds build-time code (build.rs or .cargo/)".to_string(),
+            paths: build_time,
+        }));
+    }
+    let planted: Vec<String> = changed
+        .iter()
+        .filter(|path| is_planted_cache_dir(path))
+        .cloned()
+        .collect();
+    if !planted.is_empty() {
+        return Ok(Some(AuditViolation {
+            reason: "candidate changes a path under node_modules/ or target/".to_string(),
+            paths: planted,
+        }));
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Cache-input glob expansion against the canonical workspace
+// ---------------------------------------------------------------------------
+
+/// One matched cache input file with its content SHA-256.
+#[derive(Serialize)]
+struct CacheMatchedFile {
+    /// Workspace-relative `/`-separated path.
+    path: String,
+    /// Lowercase hex SHA-256 of the file bytes (or an `unreadable:` marker).
+    sha256: String,
+}
+
+/// One cache-input pattern and every workspace file it expanded to.
+#[derive(Serialize)]
+struct CacheInputHash {
+    /// The declared glob/pattern string.
+    pattern: String,
+    /// Deterministically sorted matched files with content hashes.
+    matches: Vec<CacheMatchedFile>,
+}
+
+/// Hard bound on directory entries walked during cache glob expansion (a
+/// deterministic DoS bound; pipeline workspaces are source trees).
+const CACHE_WALK_MAX_ENTRIES: usize = 200_000;
+
+/// Collect regular files under `root` as sorted workspace-relative paths.
+/// Symlinks (files and directories) are not followed, keeping expansion
+/// strictly confined to the canonical workspace tree.
+fn collect_workspace_files(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
+    let mut entries_seen = 0usize;
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            entries_seen += 1;
+            if entries_seen > CACHE_WALK_MAX_ENTRIES {
+                return files;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mut child_rel = rel.clone();
+            child_rel.push(name);
+            let rel_string = child_rel.join("/");
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push((entry.path(), child_rel));
+            } else if file_type.is_file() {
+                files.push(rel_string);
+            }
+            // Symlinks are skipped so a link cannot escape the workspace.
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Expand every `cache_inputs` pattern against `workspace`, sorting matched
+/// relative paths deterministically and hashing each file's bytes.
+fn expand_cache_inputs(workspace: &Path, patterns: &[String]) -> Vec<CacheInputHash> {
+    let all_files = collect_workspace_files(workspace);
+    patterns
+        .iter()
+        .map(|pattern| {
+            let mut matches = Vec::new();
+            for rel in &all_files {
+                if glob_match(pattern, rel) {
+                    let full = workspace.join(rel);
+                    let sha256 =
+                        sha256_file(&full).unwrap_or_else(|err| format!("unreadable:{err}"));
+                    matches.push(CacheMatchedFile {
+                        path: rel.clone(),
+                        sha256,
+                    });
+                }
+            }
+            matches.sort_by(|a, b| a.path.cmp(&b.path));
+            CacheInputHash {
+                pattern: pattern.clone(),
+                matches,
+            }
+        })
+        .collect()
+}
+
+/// Load a strict NUL-delimited changed-path list (`git diff --name-only -z`).
+///
+/// The file is split strictly on `b'\0'`; there is NO newline fallback, NO
+/// `\r` stripping, and NO lossy UTF-8. Every non-empty record must be valid
+/// UTF-8 and contain no ASCII control characters (including `\r`/`\n`/TAB
+/// and DEL); malformed records fail closed with a descriptive error. Empty
+/// records (the NUL terminator after the final path, or separators) are
+/// skipped.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the file cannot be read or a record
+/// violates the byte-fidelity contract.
 pub fn load_changed_nul(path: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(path) = path else {
         return Ok(Vec::new());
     };
     let bytes = std::fs::read(path)
         .map_err(|err| format!("read changed-nul file {}: {err}", path.display()))?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+    parse_changed_nul_bytes(&bytes)
+}
+
+/// Parse strict NUL-delimited changed-path bytes (split out for unit tests).
+pub fn parse_changed_nul_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for (index, chunk) in bytes.split(|b| *b == 0).enumerate() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(chunk).map_err(|err| {
+            format!("changed-nul record {index} is not valid UTF-8 (byte fidelity required): {err}")
+        })?;
+        if let Some(bad) = chunk.iter().find(|b| u32::from(**b) < 0x20 || **b == 0x7f) {
+            return Err(format!(
+                "changed-nul record {index} `{text}` contains forbidden ASCII control byte \
+                 0x{bad:02x}; NUL mode preserves exact path bytes and rejects CR/LF/control chars"
+            ));
+        }
+        paths.push(text.to_string());
     }
-    let split: Vec<&[u8]> = if bytes.contains(&0) {
-        bytes.split(|b| *b == 0).collect()
-    } else {
-        bytes.split(|b| *b == b'\n').collect()
+    Ok(paths)
+}
+
+/// Load a line-based changed-path list (`--changed <file>`).
+///
+/// Lines are split on `\n`; a single trailing `\r` is stripped from each
+/// record so CRLF checkouts work (this `\r\n` tolerance is confined to
+/// line mode). Records must be valid UTF-8; blank lines are skipped.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the file cannot be read or contains
+/// invalid UTF-8.
+pub fn load_changed_lines(path: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
     };
-    Ok(split
-        .into_iter()
-        .filter(|chunk| !chunk.is_empty() && *chunk != b"\r")
-        .map(|chunk| {
-            String::from_utf8_lossy(chunk)
-                .trim_end_matches('\r')
-                .to_string()
-        })
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("read changed file {}: {err}", path.display()))?;
+    parse_changed_lines_bytes(&bytes)
+}
+
+/// Parse line-delimited changed-path bytes with CRLF tolerance.
+pub fn parse_changed_lines_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|err| format!("changed file is not valid UTF-8: {err}"))?;
+    Ok(text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
         .collect())
 }
 
@@ -467,13 +732,6 @@ pub fn compute_waves(ir: &GatePipelineIr) -> Vec<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
-struct CacheInputHash {
-    path: String,
-    present: bool,
-    sha256: Option<String>,
-}
-
-#[derive(Serialize)]
 struct CacheKeyInputs<'a> {
     cache_contract: &'static str,
     stage_id: &'a str,
@@ -486,39 +744,22 @@ struct CacheKeyInputs<'a> {
 
 /// Compute the deterministic SHA-256 stage cache key from the full stage spec,
 /// resolved action fingerprint (including plugin content SHA), the effective
-/// trust floor, sorted changed paths, and hashed `cache_inputs` files.
+/// trust floor, sorted changed paths, and the expanded+hashed `cache_inputs`
+/// glob matches (file bytes content hashes). Modifying any file matched by a
+/// `cache_inputs` glob changes the key.
 #[must_use]
 pub fn compute_stage_cache_key(
     stage: &StageDefIr,
     action_fingerprint: &str,
     floor: &EffectiveTrustFloor,
     changed: &[String],
-    ir_dir: &Path,
+    workspace: &Path,
 ) -> String {
     let stage_spec = serde_json::to_string(stage).unwrap_or_default();
     let trust_floor = serde_json::to_string(floor).unwrap_or_default();
     let mut changed_sorted = changed.to_vec();
     changed_sorted.sort();
-    let cache_inputs = stage
-        .cache_inputs
-        .iter()
-        .map(|input| {
-            let full = ir_dir.join(input);
-            if full.is_file() {
-                CacheInputHash {
-                    path: input.clone(),
-                    present: true,
-                    sha256: sha256_file(&full).ok(),
-                }
-            } else {
-                CacheInputHash {
-                    path: input.clone(),
-                    present: false,
-                    sha256: None,
-                }
-            }
-        })
-        .collect();
+    let cache_inputs = expand_cache_inputs(workspace, &stage.cache_inputs);
     let inputs = CacheKeyInputs {
         cache_contract: "spawn-gate-stage-cache-v1",
         stage_id: &stage.id,
@@ -545,10 +786,14 @@ struct ResolvedAction {
 }
 
 /// Resolve a stage action into an executable argv plus sandbox binds and a
-/// content-aware fingerprint.
+/// content-aware fingerprint. Repo-relative `scenario` paths resolve against
+/// the canonical `--workspace` root (never the IR file's directory) and are
+/// confined inside it; plugin actions execute the registry's immutable
+/// sealed snapshot and bind only the snapshot directory.
+#[allow(clippy::too_many_lines)] // one arm per action kind keeps the resolution table explicit
 fn resolve_action(
     stage: &StageDefIr,
-    ir_dir: &Path,
+    workspace: &Path,
     registry: &PluginRegistry,
 ) -> Result<ResolvedAction, String> {
     match &stage.action {
@@ -570,11 +815,30 @@ fn resolve_action(
             builtin: None,
         }),
         super::ir::StageActionIr::Scenario { path } => {
-            let full = ir_dir.join(path);
-            let sha = sha256_file(&full).ok();
+            let ws_canon = std::fs::canonicalize(workspace)
+                .map_err(|err| format!("canonicalize workspace {}: {err}", workspace.display()))?;
+            let full = ws_canon.join(path);
+            let canonical = std::fs::canonicalize(&full).map_err(|_| {
+                format!(
+                    "scenario path `{path}` does not exist under workspace {}",
+                    ws_canon.display()
+                )
+            })?;
+            if !canonical.starts_with(&ws_canon) {
+                return Err(format!(
+                    "scenario path `{path}` escapes canonical workspace {}",
+                    ws_canon.display()
+                ));
+            }
+            // The scenario is interpreted by `sh`; require readability.
+            std::fs::File::open(&canonical)
+                .map_err(|err| format!("scenario `{path}` is not readable: {err}"))?;
+            let sha = sha256_file(&canonical).ok();
             Ok(ResolvedAction {
-                argv: vec!["sh".to_string(), full.display().to_string()],
-                ro_binds: vec![ir_dir.to_path_buf()],
+                argv: vec!["sh".to_string(), canonical.display().to_string()],
+                // The scenario lives inside the workspace, which the sandbox
+                // profile binds read-write at the same path and uses as cwd.
+                ro_binds: Vec::new(),
                 fingerprint: format!(
                     "scenario:{path}:{}",
                     sha.unwrap_or_else(|| "missing".into())
@@ -596,12 +860,18 @@ fn resolve_action(
                     builtin: None,
                 }),
                 super::ir::PluginKind::Executable => {
-                    let path = loaded.path.clone().expect("file plugin has resolved path");
+                    // Execute ONLY the immutable sealed snapshot path.
+                    let path = loaded
+                        .path
+                        .clone()
+                        .expect("file plugin has sealed snapshot path");
                     let mut argv = vec![path.display().to_string()];
                     argv.extend(args.iter().cloned());
                     Ok(ResolvedAction {
                         argv,
-                        ro_binds: vec![registry.plugin_dir().to_path_buf()],
+                        // Bind only the private snapshot directory (the mutable
+                        // --plugin-dir source is never mounted or reopened).
+                        ro_binds: vec![registry.snapshot_dir().to_path_buf()],
                         fingerprint: format!(
                             "plugin-exec:{plugin}:{}:{}",
                             loaded.sha256.clone().unwrap_or_default(),
@@ -612,12 +882,15 @@ fn resolve_action(
                     })
                 }
                 super::ir::PluginKind::GateSpec => {
-                    let path = loaded.path.clone().expect("file plugin has resolved path");
+                    let path = loaded
+                        .path
+                        .clone()
+                        .expect("file plugin has sealed snapshot path");
                     let mut argv = vec!["sh".to_string(), path.display().to_string()];
                     argv.extend(args.iter().cloned());
                     Ok(ResolvedAction {
                         argv,
-                        ro_binds: vec![registry.plugin_dir().to_path_buf()],
+                        ro_binds: vec![registry.snapshot_dir().to_path_buf()],
                         fingerprint: format!(
                             "plugin-gatespec:{plugin}:{}:{}",
                             loaded.sha256.clone().unwrap_or_default(),
@@ -638,6 +911,7 @@ fn run_builtin(
     stage: &StageDefIr,
     floor: &EffectiveTrustFloor,
     changed: &[String],
+    changed_provided: bool,
 ) -> Result<StageExecResult, String> {
     let started = Instant::now();
     let result = match name {
@@ -657,45 +931,75 @@ fn run_builtin(
             timed_out: false,
             truncated: false,
         },
-        "static_audit" => {
-            let rules_text = floor.protected_paths.join("\n");
-            let rules = ProtectedRules::parse(&rules_text);
-            let refs: Vec<&str> = changed.iter().map(String::as_str).collect();
-            match check_protected_and_build(&rules, &refs) {
-                Ok(Some(violation)) => StageExecResult {
-                    exit_code: 1,
-                    stdout: format!(
-                        "static_audit: {}: {}\n",
-                        violation.reason,
-                        violation.paths.join(" ")
-                    ),
-                    stderr: String::new(),
-                    duration_ms: 0,
-                    timed_out: false,
-                    truncated: false,
-                },
-                Ok(None) => StageExecResult {
-                    exit_code: 0,
-                    stdout: format!(
-                        "static_audit: {} changed path(s) clear of the effective trust floor\n",
-                        changed.len()
-                    ),
-                    stderr: String::new(),
-                    duration_ms: 0,
-                    timed_out: false,
-                    truncated: false,
-                },
-                Err(err) => {
-                    return Err(format!("static_audit input error: {err}"));
-                }
-            }
-        }
+        "static_audit" => run_static_audit(floor, changed, changed_provided),
         other => return Err(format!("unknown builtin `{other}`")),
     };
     Ok(StageExecResult {
         duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         ..result
     })
+}
+
+/// The `static_audit` builtin body: fail closed when no changed-input flag
+/// was supplied (an explicitly empty file is supplied with zero paths),
+/// otherwise evaluate the merged monotonic protected rules directly.
+fn run_static_audit(
+    floor: &EffectiveTrustFloor,
+    changed: &[String],
+    changed_provided: bool,
+) -> StageExecResult {
+    if changed_provided {
+        // Direct normalized matching over the merged monotonic rules; the
+        // union is never reparsed through the negation-aware ProtectedRules
+        // parser, and `!` rules are rejected at both trust layers.
+        match audit_changed_paths(&floor.protected_paths, changed) {
+            Ok(Some(violation)) => StageExecResult {
+                exit_code: 1,
+                stdout: format!(
+                    "static_audit: {}: {}\n",
+                    violation.reason,
+                    violation.paths.join(" ")
+                ),
+                stderr: String::new(),
+                duration_ms: 0,
+                timed_out: false,
+                truncated: false,
+            },
+            Ok(None) => StageExecResult {
+                exit_code: 0,
+                stdout: format!(
+                    "static_audit: {} changed path(s) clear of the effective trust floor\n",
+                    changed.len()
+                ),
+                stderr: String::new(),
+                duration_ms: 0,
+                timed_out: false,
+                truncated: false,
+            },
+            Err(message) => StageExecResult {
+                exit_code: 1,
+                stdout: format!("static_audit: {message}\n"),
+                stderr: String::new(),
+                duration_ms: 0,
+                timed_out: false,
+                truncated: false,
+            },
+        }
+    } else {
+        // No --changed/--changed-nul flag at all: the audit cannot judge an
+        // implicit change set. An explicitly supplied empty changed file sets
+        // `changed_provided=true` with zero paths and is allowed.
+        StageExecResult {
+            exit_code: 6,
+            stdout: String::new(),
+            stderr: "static_audit: no --changed or --changed-nul change list was supplied; \
+                     failing closed (cannot judge the change set)"
+                .to_string(),
+            duration_ms: 0,
+            timed_out: false,
+            truncated: false,
+        }
+    }
 }
 
 /// Char-safe bounded preview.
@@ -706,19 +1010,6 @@ fn preview(text: &str, max_chars: usize) -> String {
     }
     let truncated: String = text.chars().take(max_chars).collect();
     format!("{truncated}\n…[truncated {count} chars total]")
-}
-
-/// Sanitize a stage id for use as a directory name.
-fn sanitize_dir_component(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 /// Build the per-attempt environment map (stage env plus deterministic
@@ -733,19 +1024,67 @@ fn attempt_env(stage: &StageDefIr, attempt_no: u64, budget: u64) -> BTreeMap<Str
 
 /// Immutable execution context shared by all stage workers.
 struct RunContext<'a> {
-    ir_dir: &'a Path,
+    /// Canonical workspace root: cwd for direct executions and the sandbox
+    /// tree/bind root; repo-relative scenario/cache paths resolve here.
+    workspace: &'a Path,
     floor: &'a EffectiveTrustFloor,
     registry: &'a PluginRegistry,
     executor: &'a dyn StageExecutor,
     changed: &'a [String],
+    /// Whether either `--changed` or `--changed-nul` was explicitly supplied
+    /// (an explicitly supplied empty file still counts as supplied).
+    changed_provided: bool,
     baseline: &'a BTreeMap<String, f64>,
-    run_root: &'a Path,
 }
 
-/// Execute one stage end-to-end (skip/policy/attempts/aggregation).
+/// Evaluate a stage-owned `quorum` combinator inline against the settled
+/// records of its members (all members live in earlier topological waves).
+fn evaluate_quorum_inline(
+    required: u64,
+    members: &[String],
+    records: &BTreeMap<String, StageRecord>,
+) -> PolicyReason {
+    let passing = members
+        .iter()
+        .filter(|sid| {
+            records
+                .get(*sid)
+                .is_some_and(|record| record.status.actually_passed())
+        })
+        .count() as u64;
+    let ok = passing >= required;
+    let member_detail = members
+        .iter()
+        .map(|sid| {
+            let status = records
+                .get(sid)
+                .map_or("missing", |record| record.status.code());
+            format!("{sid}={status}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    PolicyReason {
+        combinator: "quorum".to_string(),
+        verdict: if ok {
+            StageVerdict::Accepted
+        } else {
+            StageVerdict::Rejected
+        },
+        message: format!(
+            "quorum {passing}/{} referenced stages passed (required {required}; members [{member_detail}])",
+            members.len()
+        ),
+    }
+}
+
+/// Execute one stage end-to-end (skip/policy/attempts/inline-quorum).
 #[allow(clippy::too_many_lines)] // stage execution is one ordered pipeline: skip, trust, resolve, run, decide
 #[allow(clippy::cast_possible_truncation)] // attempt indices/budgets are tiny bounded vote/retry counts
-fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> StageRecord {
+fn run_stage(
+    stage: &StageDefIr,
+    ctx: &RunContext<'_>,
+    records: &BTreeMap<String, StageRecord>,
+) -> StageRecord {
     let matched = matched_changed_paths(stage, ctx.changed);
     let base_record = |status: StageStatus, reason: Option<String>| StageRecord {
         id: stage.id.clone(),
@@ -772,7 +1111,7 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
             Some("no changed path matched when_changed globs".to_string()),
         );
         record.cache_key =
-            compute_stage_cache_key(stage, "skip", ctx.floor, ctx.changed, ctx.ir_dir);
+            compute_stage_cache_key(stage, "skip", ctx.floor, ctx.changed, ctx.workspace);
         return record;
     }
 
@@ -784,7 +1123,7 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
         let message = violation.to_string();
         let mut record = base_record(StageStatus::Rejected, Some(message.clone()));
         record.cache_key =
-            compute_stage_cache_key(stage, "trust", ctx.floor, ctx.changed, ctx.ir_dir);
+            compute_stage_cache_key(stage, "trust", ctx.floor, ctx.changed, ctx.workspace);
         record.reasons.push(PolicyReason {
             combinator: "trust_floor".to_string(),
             verdict: StageVerdict::Rejected,
@@ -794,12 +1133,17 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
     }
 
     // Resolve the action.
-    let resolved = match resolve_action(stage, ctx.ir_dir, ctx.registry) {
+    let resolved = match resolve_action(stage, ctx.workspace, ctx.registry) {
         Ok(resolved) => resolved,
         Err(message) => {
             let mut record = base_record(StageStatus::CannotJudge, Some(message.clone()));
-            record.cache_key =
-                compute_stage_cache_key(stage, "resolve-error", ctx.floor, ctx.changed, ctx.ir_dir);
+            record.cache_key = compute_stage_cache_key(
+                stage,
+                "resolve-error",
+                ctx.floor,
+                ctx.changed,
+                ctx.workspace,
+            );
             record.reasons.push(PolicyReason {
                 combinator: "action_resolution".to_string(),
                 verdict: StageVerdict::CannotJudge,
@@ -814,7 +1158,7 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
         &resolved.fingerprint,
         ctx.floor,
         ctx.changed,
-        ctx.ir_dir,
+        ctx.workspace,
     );
 
     // HTTP judges are validated declarations but not executed locally.
@@ -834,19 +1178,6 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
         return record;
     }
 
-    let stage_dir = ctx.run_root.join(format!(
-        "{position:03}-{}",
-        sanitize_dir_component(&stage.id)
-    ));
-    if let Err(err) = std::fs::create_dir_all(&stage_dir) {
-        let mut record = base_record(
-            StageStatus::CannotJudge,
-            Some(format!("create stage dir {}: {err}", stage_dir.display())),
-        );
-        record.cache_key = cache_key;
-        return record;
-    }
-
     let plan = attempt_plan(&stage.policy);
     let budget = plan.max_attempts() as usize;
     let mut results: Vec<StageExecResult> = Vec::new();
@@ -856,7 +1187,7 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
     for attempt_no in 1..=budget {
         let env = attempt_env(stage, attempt_no as u64, budget as u64);
         let outcome = if let Some(builtin) = &resolved.builtin {
-            run_builtin(builtin, stage, ctx.floor, ctx.changed)
+            run_builtin(builtin, stage, ctx.floor, ctx.changed, ctx.changed_provided)
                 .map_err(super::plugin::StageExecError::Unsupported)
         } else {
             let mut argv = resolved.argv.clone();
@@ -867,7 +1198,10 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
             }
             let request = StageExecRequest {
                 argv,
-                work_dir: stage_dir.clone(),
+                // Direct children run with cwd = canonical workspace; the
+                // sandbox profile binds this same root read-write and chdirs
+                // into it.
+                work_dir: ctx.workspace.to_path_buf(),
                 env,
                 timeout_s: stage.timeout_s,
                 sandbox: stage.sandbox,
@@ -921,7 +1255,29 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
         return record;
     }
 
-    let decision = evaluate_stage_policies(&stage.policy, &results, ctx.baseline);
+    let mut decision = evaluate_stage_policies(&stage.policy, &results, ctx.baseline);
+
+    // Inline quorum settlement at the exact moment this aggregator stage
+    // executes: member records are already final (earlier waves), so the
+    // quorum verdict is the true one observed by downstream stages and
+    // nested quorums. This never rewrites a skipped stage.
+    let mut quorum_present = false;
+    for combinator in &stage.policy {
+        if let PolicyCombinatorIr::Quorum { required, stages } = combinator {
+            quorum_present = true;
+            let reason = evaluate_quorum_inline(*required, stages, records);
+            decision.reasons.push(reason);
+        }
+    }
+    if quorum_present {
+        let verdicts: Vec<StageVerdict> = decision
+            .reasons
+            .iter()
+            .map(|reason| reason.verdict)
+            .collect();
+        decision.verdict = combine_verdicts(&verdicts);
+    }
+
     let status = StageStatus::from_verdict(decision.verdict);
     let reason = decision
         .reasons
@@ -963,7 +1319,7 @@ fn run_stage(stage: &StageDefIr, position: usize, ctx: &RunContext<'_>) -> Stage
 /// Whether `dep` is one of the member stages explicitly adjudicated by a
 /// `quorum` combinator on `stage`. A quorum-bearing stage is the aggregator
 /// for exactly those members: a blocking member must not halt the aggregator
-/// before the quorum post-pass records the accepted/downgraded verdict.
+/// before the aggregator runs its inline quorum settlement.
 fn quorum_covers_stage(stage: &StageDefIr, dep: &str) -> bool {
     stage.policy.iter().any(|combinator| {
         matches!(
@@ -974,66 +1330,82 @@ fn quorum_covers_stage(stage: &StageDefIr, dep: &str) -> bool {
     })
 }
 
-/// Apply cross-stage `quorum` combinators after all stages settled.
-fn apply_quorums(ir: &GatePipelineIr, records: &mut BTreeMap<String, StageRecord>) {
-    // First compute every quorum verdict against immutable records, then apply
-    // mutations (avoids holding a mutable record borrow while reading others).
-    let mut adjustments: BTreeMap<String, Vec<(bool, String)>> = BTreeMap::new();
+/// Compute the set of member stage ids settled by an EXECUTED, accepted
+/// quorum aggregator. A settled dissenting member's hard outcome is preserved
+/// in its stage record/counts but does not fail the pipeline overall;
+/// `MainRed` and the structural trust-floor contract are never excused.
+fn settled_quorum_members(
+    ir: &GatePipelineIr,
+    records: &BTreeMap<String, StageRecord>,
+) -> BTreeSet<String> {
+    let mut settled = BTreeSet::new();
     for stage in &ir.stages {
-        for combinator in &stage.policy {
-            if let PolicyCombinatorIr::Quorum { required, stages } = combinator {
-                let passing = stages
-                    .iter()
-                    .filter(|sid| {
-                        records
-                            .get(*sid)
-                            .is_some_and(|r| r.status.actually_passed())
-                    })
-                    .count() as u64;
-                let ok = passing >= *required;
-                let message = format!(
-                    "quorum {passing}/{} referenced stages passed (required {required}; \
-                     stages [{}])",
-                    stages.len(),
-                    stages.join(", ")
-                );
-                adjustments
-                    .entry(stage.id.clone())
-                    .or_default()
-                    .push((ok, message));
-            }
-        }
-    }
-
-    for (stage_id, verdicts) in adjustments {
-        let Some(record) = records.get_mut(&stage_id) else {
+        let Some(record) = records.get(&stage.id) else {
             continue;
         };
-        for (ok, message) in verdicts {
-            record.reasons.push(PolicyReason {
-                combinator: "quorum".to_string(),
-                verdict: if ok {
-                    StageVerdict::Accepted
-                } else {
-                    StageVerdict::Rejected
-                },
-                message: message.clone(),
-            });
-            if !ok
-                && !matches!(
-                    record.status,
-                    StageStatus::Rejected
-                        | StageStatus::MainRed
-                        | StageStatus::MetricRegression
-                        | StageStatus::CannotJudge
-                )
-            {
-                record.status = StageStatus::Rejected;
-                record.verdict = Some(StageStatus::Rejected.code().to_string());
-                record.reason = Some(message);
+        // A skipped aggregator never adjudicates anything.
+        if matches!(
+            record.status,
+            StageStatus::SkippedUnchanged | StageStatus::SkippedDependency
+        ) {
+            continue;
+        }
+        for combinator in &stage.policy {
+            if let PolicyCombinatorIr::Quorum { required, stages } = combinator {
+                let reason = evaluate_quorum_inline(*required, stages, records);
+                if reason.verdict == StageVerdict::Accepted {
+                    for member in stages {
+                        settled.insert(member.clone());
+                    }
+                }
             }
         }
     }
+    settled
+}
+
+/// Post-execution teeth for the effective floor's structural requirements.
+/// Returns human-readable enforcement findings (empty when satisfied).
+fn floor_execution_findings(
+    ir: &GatePipelineIr,
+    floor: &EffectiveTrustFloor,
+    records: &BTreeMap<String, StageRecord>,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    if floor.require_static_audit {
+        let anchors = qualifying_static_audit_stages(ir);
+        let accepted = anchors.iter().any(|id| {
+            records
+                .get(id)
+                .is_some_and(|record| record.status == StageStatus::Accepted)
+        });
+        if !accepted {
+            findings.push(format!(
+                "static_audit_not_accepted: required unconditional kernel static_audit \
+                 stage(s) [{}] did not execute and end Accepted",
+                anchors.join(", ")
+            ));
+        }
+    }
+    if floor.forbid_empty_tests {
+        let verification = verification_stage_ids(ir);
+        let executed = verification.iter().any(|id| {
+            records.get(id).is_some_and(|record| {
+                !matches!(
+                    record.status,
+                    StageStatus::SkippedUnchanged | StageStatus::SkippedDependency
+                )
+            })
+        });
+        if !executed {
+            findings.push(
+                "empty_tests_forbidden: no scenario/benchmark/judge verification stage \
+                 actually executed (all were skipped)"
+                    .to_string(),
+            );
+        }
+    }
+    findings
 }
 
 /// Run the full pipeline and produce the deterministic outcome summary.
@@ -1045,20 +1417,20 @@ pub fn run_pipeline(
     registry: &PluginRegistry,
     executor: &dyn StageExecutor,
     changed: &[String],
+    changed_provided: bool,
     baseline: &BTreeMap<String, f64>,
-    ir_dir: &Path,
-    run_root: &Path,
+    workspace: &Path,
 ) -> PipelineRunOutcome {
     let started = Instant::now();
     let waves = compute_waves(ir);
     let ctx = RunContext {
-        ir_dir,
+        workspace,
         floor,
         registry,
         executor,
         changed,
+        changed_provided,
         baseline,
-        run_root,
     };
 
     let mut records: BTreeMap<String, StageRecord> = BTreeMap::new();
@@ -1074,8 +1446,8 @@ pub fn run_pipeline(
                 .find(|s| &s.id == id)
                 .expect("stage exists");
             let blocked_by = stage.depends_on.iter().find_map(|dep| {
-                // Quorum members are adjudicated by the quorum post-pass, not
-                // by the generic dependency-halt rule.
+                // Quorum members are adjudicated by the aggregator's inline
+                // quorum settlement, not by the generic dependency-halt rule.
                 if quorum_covers_stage(stage, dep) {
                     return None;
                 }
@@ -1103,7 +1475,7 @@ pub fn run_pipeline(
                         "dependency-skip",
                         floor,
                         changed,
-                        ir_dir,
+                        workspace,
                     ),
                     matched_changed: matched_changed_paths(stage, changed),
                     stdout_preview: String::new(),
@@ -1130,18 +1502,21 @@ pub fn run_pipeline(
                 .iter()
                 .find(|s| &s.id == id)
                 .expect("stage exists");
-            let position = ir.topo_order.iter().position(|x| x == id).unwrap_or(0);
             if stage.concurrency == super::ir::Concurrency::Serial {
-                let record = run_stage(stage, position, &ctx);
+                let record = run_stage(stage, &ctx, &records);
                 records.insert(id.clone(), record);
             } else {
                 parallel_ids.push(id.clone());
             }
         }
 
-        // Parallel stages on scoped threads.
+        // Parallel stages on scoped threads. The shared records reference is
+        // confined to this scope; `thread::scope` joins every worker before
+        // the borrow ends, and quorum members always live in earlier waves.
         if !parallel_ids.is_empty() {
             let ctx_ref: &RunContext<'_> = &ctx;
+            let records_ref: &BTreeMap<String, StageRecord> = &records;
+            let mut joined: Vec<(String, StageRecord)> = Vec::new();
             thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for id in &parallel_ids {
@@ -1150,8 +1525,7 @@ pub fn run_pipeline(
                         .iter()
                         .find(|s| &s.id == id)
                         .expect("stage exists");
-                    let position = ir.topo_order.iter().position(|x| x == id).unwrap_or(0);
-                    let handle = scope.spawn(move || run_stage(stage, position, ctx_ref));
+                    let handle = scope.spawn(move || run_stage(stage, ctx_ref, records_ref));
                     handles.push((id.clone(), handle));
                 }
                 for (id, handle) in handles {
@@ -1172,13 +1546,18 @@ pub fn run_pipeline(
                         timed_out: false,
                         metrics: Vec::new(),
                     });
-                    records.insert(id, record);
+                    joined.push((id, record));
                 }
             });
+            for (id, record) in joined {
+                records.insert(id, record);
+            }
         }
     }
 
-    apply_quorums(ir, &mut records);
+    // Floor execution teeth and quorum settlement against final records.
+    let floor_enforcement = floor_execution_findings(ir, floor, &records);
+    let settled_members = settled_quorum_members(ir, &records);
 
     let mut counts = StageCounts::default();
     let mut stages_out: Vec<StageRecord> = Vec::with_capacity(ir.topo_order.len());
@@ -1192,18 +1571,39 @@ pub fn run_pipeline(
         stages_out.push(record);
     }
 
-    let overall = if counts.cannot_judge > 0 {
+    // Aggregate with quorum settlement: an accepted quorum aggregator settles
+    // its dissenting members (their true outcomes remain in `stages`/counts),
+    // but MainRed is never excused and host-fault classes of non-settled
+    // stages keep the cannot-judge exit-6 class.
+    let mut cannot_judge = 0usize;
+    let mut hard_rejection = 0usize;
+    for record in &stages_out {
+        let settled = settled_members.contains(&record.id);
+        match record.status {
+            StageStatus::CannotJudge if !settled => cannot_judge += 1,
+            // MainRed can never be quorum-settled away.
+            StageStatus::MainRed => hard_rejection += 1,
+            StageStatus::Rejected
+            | StageStatus::MetricRegression
+            | StageStatus::SkippedDependency
+                if !settled =>
+            {
+                hard_rejection += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut overall = if cannot_judge > 0 {
         PipelineOverall::CannotJudge
-    } else if counts.rejected
-        + counts.main_red
-        + counts.metric_regression
-        + counts.skipped_dependency
-        > 0
-    {
+    } else if hard_rejection > 0 {
         PipelineOverall::Rejected
     } else {
         PipelineOverall::Passed
     };
+    if !floor_enforcement.is_empty() && overall == PipelineOverall::Passed {
+        overall = PipelineOverall::Rejected;
+    }
 
     PipelineRunOutcome {
         schema_version: ir.schema_version,
@@ -1215,6 +1615,7 @@ pub fn run_pipeline(
         stages: stages_out,
         metrics: metrics_out,
         topo_order: ir.topo_order.clone(),
+        floor_enforcement,
         duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
     }
 }
@@ -1233,6 +1634,9 @@ pub fn build_plan(
     for stage in &ir.stages {
         floor.check_stage(&stage.id, stage.sandbox, stage.timeout_s)?;
     }
+    // Same structural floor contract enforced by pipeline-run (change
+    // triggers can never bypass the mandatory audit/verification anchors).
+    super::trust::validate_floor_contract(ir, floor)?;
     let waves = compute_waves(ir);
     let mut stages = Vec::with_capacity(ir.topo_order.len());
     for id in &ir.topo_order {
@@ -1335,6 +1739,161 @@ mod tests {
         std::fs::write(&path, b"src/a.rs\0src/b.rs\0").unwrap();
         let loaded = load_changed_nul(Some(&path)).unwrap();
         assert_eq!(loaded, vec!["src/a.rs", "src/b.rs"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strict_nul_parser_preserves_bytes_and_rejects_controls() {
+        assert_eq!(
+            parse_changed_nul_bytes(b"src/a.rs\0src/b.rs\0").unwrap(),
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        // Trailing NUL terminator yields no empty record.
+        assert_eq!(parse_changed_nul_bytes(b"a\0").unwrap(), vec!["a"]);
+        // CR embedded in a NUL record is rejected (no CR stripping).
+        assert!(parse_changed_nul_bytes(b"src/a\r.rs\0").is_err());
+        // LF embedded is rejected.
+        assert!(parse_changed_nul_bytes(b"src/a\n.rs\0").is_err());
+        // TAB / DEL rejected.
+        assert!(parse_changed_nul_bytes(b"src/a\t.rs\0").is_err());
+        assert!(parse_changed_nul_bytes(b"src/a\x7f.rs\0").is_err());
+        // Invalid UTF-8 rejected (no lossy replacement).
+        assert!(parse_changed_nul_bytes(b"src/a\xff.rs\0").is_err());
+        // `..` traversal is accepted by the loader itself but flagged by the
+        // static-audit matcher (see protected matcher tests).
+        assert_eq!(
+            parse_changed_nul_bytes(b"../etc/passwd\0").unwrap(),
+            vec!["../etc/passwd"]
+        );
+    }
+
+    #[test]
+    fn line_parser_strips_crlf_only_in_line_mode() {
+        assert_eq!(
+            parse_changed_lines_bytes(b"src/a.rs\r\nsrc/b.rs\r\n").unwrap(),
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        assert_eq!(
+            parse_changed_lines_bytes(b"docs/readme.md\n").unwrap(),
+            vec!["docs/readme.md"]
+        );
+        // A bare CR in the middle of a record is preserved (only trailing CRLF
+        // is stripped); strict control rejection belongs to NUL mode/audit.
+        let parsed = parse_changed_lines_bytes(b"src/a\rb.rs\n").unwrap();
+        assert_eq!(parsed, vec!["src/a\rb.rs"]);
+    }
+
+    #[test]
+    fn direct_protected_matcher_uses_component_boundaries_and_globs() {
+        // Directory-prefix rules with component boundaries.
+        assert!(protected_rule_matches(
+            "crates/spawn-gate",
+            "crates/spawn-gate/src/lib.rs"
+        ));
+        assert!(protected_rule_matches(
+            "crates/spawn-gate/",
+            "crates/spawn-gate/src/lib.rs"
+        ));
+        assert!(!protected_rule_matches(
+            "crates/spawn-gate",
+            "crates/spawn-gate-evil/src/lib.rs"
+        ));
+        // Exact file rule.
+        assert!(protected_rule_matches("Cargo.toml", "Cargo.toml"));
+        assert!(!protected_rule_matches("Cargo.toml", "Cargo.toml.bak"));
+        // Segment globs.
+        assert!(protected_rule_matches(
+            "crates/**/Cargo.toml",
+            "crates/spawn-gate/Cargo.toml"
+        ));
+        assert!(protected_rule_matches(
+            "crates/**/Cargo.toml",
+            "crates/Cargo.toml"
+        ));
+        assert!(!protected_rule_matches(
+            "crates/**/Cargo.toml",
+            "crates/spawn-gate/src/lib.rs"
+        ));
+        // Traversal candidates never match a positive rule (normalization
+        // returns None -> false); the audit layer reports them as unsafe.
+        assert!(!protected_rule_matches("crates/", "../crates/x.rs"));
+    }
+
+    #[test]
+    fn audit_changed_paths_direct_enforcement_and_unsafe_candidates() {
+        let rules = vec!["scripts/rsi/".to_string(), "Cargo.toml".to_string()];
+        let violation = audit_changed_paths(&rules, &["scripts/rsi/gate.sh".to_string()]).unwrap();
+        let violation = violation.expect("protected touch detected");
+        assert_eq!(violation.reason, "candidate touches protected paths");
+        assert_eq!(violation.paths, vec!["scripts/rsi/gate.sh"]);
+
+        assert!(
+            audit_changed_paths(&rules, &["src/main.rs".to_string()])
+                .unwrap()
+                .is_none()
+        );
+
+        // Traversal candidate -> hard error (fail closed).
+        assert!(audit_changed_paths(&rules, &["../etc/passwd".to_string()]).is_err());
+
+        // Build-time and cache-dir guards retained.
+        let build = audit_changed_paths(&rules, &["crates/x/build.rs".to_string()])
+            .unwrap()
+            .expect("build.rs flagged");
+        assert!(build.reason.contains("build-time"));
+        let planted = audit_changed_paths(&rules, &["node_modules/pkg/index.js".to_string()])
+            .unwrap()
+            .expect("node_modules flagged");
+        assert!(planted.reason.contains("node_modules"));
+    }
+
+    #[test]
+    fn cache_key_tracks_glob_expanded_file_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "w4-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("crates/spawn-gate")).unwrap();
+        let manifest = dir.join("crates/spawn-gate/Cargo.toml");
+        std::fs::write(&manifest, b"[package]\nname = \"v1\"\n").unwrap();
+
+        let ir_json = r#"{
+          "schema_version": 1, "name": "cache", "version": 1,
+          "trust_floor": {"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 100},
+          "plugins": [], "policies": {},
+          "stages": [
+            {"id": "s", "kind": "build", "depends_on": [], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": ["crates/**/Cargo.toml"], "env": {},
+             "action": {"kind": "builtin", "name": "pass"}, "policy": []}
+          ],
+          "topo_order": ["s"]
+        }"#;
+        let ir = crate::framework::ir::parse_pipeline_ir(ir_json).unwrap();
+        let stage = &ir.stages[0];
+        let floor = EffectiveTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: 100,
+            protected_path_sources: BTreeSet::new(),
+        };
+        let key_v1 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        // Changing a matched glob file's bytes changes the key.
+        std::fs::write(&manifest, b"[package]\nname = \"v2-changed\"\n").unwrap();
+        let key_v2 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        assert_ne!(key_v1, key_v2);
+
+        // Adding an unrelated file does not change the key.
+        std::fs::write(dir.join("crates/spawn-gate/other.txt"), b"unrelated").unwrap();
+        let key_v2_again = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        assert_eq!(key_v2, key_v2_again);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
