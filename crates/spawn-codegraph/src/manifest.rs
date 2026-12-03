@@ -70,20 +70,15 @@ impl Parser {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
+        crate::scaffold::peek(&self.chars, self.at)
     }
 
     fn peek_at(&self, offset: usize) -> Option<char> {
-        self.chars.get(self.at + offset).copied()
+        crate::scaffold::peek_at(&self.chars, self.at, offset)
     }
 
     fn bump(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.at += 1;
-        if c == '\n' {
-            self.line += 1;
-        }
-        Some(c)
+        crate::scaffold::bump(&self.chars, &mut self.at, &mut self.line)
     }
 
     fn starts_with(&self, text: &str) -> bool {
@@ -913,7 +908,7 @@ fn is_json_number(word: &str) -> bool {
 
 /// Parse strict JSON (RFC 8259: what `package.json` must be).
 pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = crate::scaffold::strip_bom(text);
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         at: 0,
