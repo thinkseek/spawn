@@ -169,16 +169,18 @@ function useDraft(): Draft {
 }
 
 /**
- * R2 P1-8: the responsive visibility gate for the observe layer. The Agents
- * console is a two-pane layout at `md` (768px) but the observe surface only
- * becomes safe to mount at the desktop breakpoint (1024px): below it the
- * console shows the list OR the detail pane, and the live viewport mounts
- * only while the mobile detail pane is open with a selection. `matchMedia`
- * is read lazily with a `true` default so the MiniDom rendered harness (no
- * matchMedia) and first paint on an unknown environment keep the desktop
- * behavior; the subscription keeps the gate live across rotation/resize.
+ * R2 P1-8 / R3 P2-2: the responsive visibility gate for the observe layer.
+ * The Agents console is a two-pane layout at Tailwind `md` (768px), and the
+ * observe surface is safe to mount at that same breakpoint: 768–1023px
+ * tablets attach Live with the detail pane side-by-side with the list.
+ * Below 768px the console shows the list OR the detail pane, and the live
+ * viewport mounts only while the mobile detail pane is open with a
+ * selection. `matchMedia` is read lazily with a `true` default so the
+ * MiniDom rendered harness (no matchMedia) and first paint on an unknown
+ * environment keep the desktop behavior; the subscription keeps the gate
+ * live across rotation/resize.
  */
-const DESKTOP_VIEWPORT_QUERY = "(min-width: 1024px)";
+const DESKTOP_VIEWPORT_QUERY = "(min-width: 768px)";
 
 function useDesktopViewport(): boolean {
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
@@ -923,6 +925,29 @@ export function AgentsConsoleView({
     }
     return { kind: "loading", address: selectedAddress, previous: null };
   }, [snapshotState, selectedAddress]);
+
+  // R3 P2-1: AgentScreenPanel is only rendered for a selected address whose
+  // snapshot is not a terminal gate (forbidden/unauthorized/not-found) — see
+  // the render branch below. When that presence flips true -> false (panel
+  // unmount, or an HTTP snapshot error removing the panel), force Observe
+  // mode off so the snapshot poll effect cannot stay pinned at the 5000 ms
+  // fallback cadence for a panel that no longer exists. The ref is seeded to
+  // the initial value and the reset is transition-only: on first mount with a
+  // bare list the panel is not yet rendered (selectedAddress === null), and
+  // the J-UI-09d tap-to-Live flow relies on observeLive staying at its
+  // default until the user picks an agent.
+  const agentScreenPanelRendered =
+    selectedAddress !== null &&
+    scopedSnapshotState.kind !== "forbidden_external" &&
+    scopedSnapshotState.kind !== "unauthorized" &&
+    scopedSnapshotState.kind !== "not_found";
+  const prevPanelRenderedRef = useRef(agentScreenPanelRendered);
+  useEffect(() => {
+    if (prevPanelRenderedRef.current && !agentScreenPanelRendered) {
+      setObserveLive(false);
+    }
+    prevPanelRenderedRef.current = agentScreenPanelRendered;
+  }, [agentScreenPanelRendered]);
 
   const scopedQueueState: AgentQueueLoadState = useMemo(() => {
     if (selectedAddress === null) return { kind: "idle" };

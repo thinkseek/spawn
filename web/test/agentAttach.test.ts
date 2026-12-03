@@ -941,10 +941,102 @@ test("parseAttachTicketResponse accepts the exact Rust ticket body shape", () =>
     expires_in_secs: 30,
   };
   assert.deepEqual(parseAttachTicketResponse(good), good);
-  // Positive finite TTLs of any numeric value pass the parser; the endpoint
-  // contract emits integer seconds.
+  // R3 P2-3: the TTL is an integer second count; positive integers pass,
+  // fractional TTLs fail closed (see the dedicated R3 contract test).
   assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1 })?.expires_in_secs, 1);
-  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 0.5 })?.expires_in_secs, 0.5);
+  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 30 })?.expires_in_secs, 30);
+  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 0.5 }), null);
+  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }), null);
+});
+
+test("R3 P2-3: ticket must be one RFC 7230 token and TTL a positive integer", () => {
+  const good = {
+    ticket: "fixture-ticket-452-0-0123456789abcdef",
+    subprotocol: ATTACH_WS_PROTOCOL,
+    protocol: "spawn-attach-ticket",
+    mode: "observe",
+    expires_in_secs: 30,
+  };
+  // The two mandated teeth from the Author R3 brief: a slash-bearing ticket
+  // (path/separator injection into the Sec-WebSocket-Protocol entry) and a
+  // fractional TTL are both rejected.
+  assert.equal(parseAttachTicketResponse({ ...good, ticket: "abc/def" }), null, "slash ticket rejected");
+  assert.equal(
+    parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }),
+    null,
+    "fractional TTL rejected",
+  );
+
+  // Every RFC 7230 token character class the regex allows is accepted,
+  // including the punctuation that also appears in real fixture tokens.
+  const allowedToken = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  assert.equal(
+    parseAttachTicketResponse({ ...good, ticket: allowedToken })?.ticket,
+    allowedToken,
+    "full RFC 7230 token class accepted",
+  );
+  // The Rust minter emits 43-char unpadded URL-safe base64; that exact shape
+  // must remain a strict subset of the grammar.
+  const rustShape = "A".repeat(43);
+  assert.equal(
+    parseAttachTicketResponse({ ...good, ticket: rustShape })?.ticket,
+    rustShape,
+    "Rust 43-char URL-safe base64 ticket accepted",
+  );
+  const rustUrlSafe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  assert.equal(rustUrlSafe.length, 64);
+  assert.equal(
+    parseAttachTicketResponse({ ...good, ticket: rustUrlSafe })?.ticket,
+    rustUrlSafe,
+    "URL-safe base64 alphabet accepted",
+  );
+
+  // Separator / delimiter characters that would break the single
+  // Sec-WebSocket-Protocol token entry are rejected, one by one.
+  const separatorTickets = [
+    "a/b",
+    "a=b",
+    "a:b",
+    "a;b",
+    "a,b",
+    "a?b",
+    "a@b",
+    "a(b)",
+    "a[b]",
+    "a{b}",
+    'a"b',
+    "a\\b",
+    "a b",
+    "a\tb",
+    "a\nb",
+    "a\x00b",
+    "a\x7fb",
+    "aé b",
+  ];
+  for (const ticket of separatorTickets) {
+    assert.equal(
+      parseAttachTicketResponse({ ...good, ticket }),
+      null,
+      `separator/non-token ticket must be rejected: ${JSON.stringify(ticket)}`,
+    );
+  }
+
+  // Integer TTL discipline: zero/negative/non-integer/non-number all fail.
+  for (const ttl of [0, -1, 0.1, 0.999, 1.0001, 1.5, 2.25, Number.NaN, Number.POSITIVE_INFINITY, "30", null, undefined]) {
+    assert.equal(
+      parseAttachTicketResponse({ ...good, expires_in_secs: ttl as number }),
+      null,
+      `non-positive-integer TTL must be rejected: ${JSON.stringify(ttl)}`,
+    );
+  }
+  // Boundary positive integers pass.
+  for (const ttl of [1, 2, 30, 3600]) {
+    assert.equal(
+      parseAttachTicketResponse({ ...good, expires_in_secs: ttl })?.expires_in_secs,
+      ttl,
+      `positive integer TTL accepted: ${ttl}`,
+    );
+  }
 });
 
 test("parseAttachTicketResponse fails closed on every contract drift", () => {
@@ -968,6 +1060,18 @@ test("parseAttachTicketResponse fails closed on every contract drift", () => {
     { ...good, ticket: "has\nnewline" },
     { ...good, ticket: "a,b" },
     { ...good, ticket: "a,b c" },
+    // R3 P2-3: full RFC 7230 token grammar — slash and other separators.
+    { ...good, ticket: "a/b" },
+    { ...good, ticket: "a=b" },
+    { ...good, ticket: "a:b" },
+    { ...good, ticket: "a;b" },
+    { ...good, ticket: "a?b" },
+    { ...good, ticket: "a@b" },
+    { ...good, ticket: "a(b)" },
+    { ...good, ticket: "a[b]" },
+    { ...good, ticket: "a{b}" },
+    { ...good, ticket: 'a"b' },
+    { ...good, ticket: "a\\b" },
     { ...good, subprotocol: "spawn-terminal.v2" },
     { ...good, subprotocol: "" },
     { ...good, subprotocol: "spawn-attach-ticket" },
@@ -979,6 +1083,10 @@ test("parseAttachTicketResponse fails closed on every contract drift", () => {
     { ...good, mode: undefined },
     { ...good, expires_in_secs: 0 },
     { ...good, expires_in_secs: -30 },
+    // R3 P2-3: TTL must be an integer second count.
+    { ...good, expires_in_secs: 0.5 },
+    { ...good, expires_in_secs: 1.5 },
+    { ...good, expires_in_secs: 2.25 },
     { ...good, expires_in_secs: Number.NaN },
     { ...good, expires_in_secs: Number.POSITIVE_INFINITY },
     { ...good, expires_in_secs: "30" },

@@ -362,6 +362,42 @@ function probeSnapshotMarker(marker) {
   };
 }
 
+/** J-UI-09 R3 P1 drop-edge sampler: at the CENTRE of the xterm host (the
+ * viewport centre the brief names), read the state-bound attr and the
+ * computed hide/hit-test styles, then ask elementFromPoint what is on top.
+ * While data-xterm-live="0" the host must be visibility:hidden +
+ * pointer-events:none (and the layer pointer-transparent), so the topmost
+ * hit target must be a line box of the uncovered snapshot <pre> inside
+ * [data-screen-snapshot] — never the xterm host or the observe layer. */
+function probeLiveDropCoverage() {
+  const host = document.querySelector("[data-xterm-host]");
+  const layer = document.querySelector(".agent-observe-layer");
+  const snap = document.querySelector("[data-screen-snapshot]");
+  if (!host) return { found: false, reason: "no xterm host" };
+  const rect = host.getBoundingClientRect();
+  const x = rect.x + rect.width / 2;
+  const y = rect.y + rect.height / 2;
+  const top = document.elementFromPoint(x, y);
+  const hostStyle = getComputedStyle(host);
+  return {
+    found: true,
+    live: host.getAttribute("data-xterm-live"),
+    x,
+    y,
+    hostRect: rect.toJSON(),
+    hostVisibility: hostStyle.visibility,
+    hostPointerEvents: hostStyle.pointerEvents,
+    layerPointerEvents: layer ? getComputedStyle(layer).pointerEvents : null,
+    topTag: top ? top.tagName.toLowerCase() : null,
+    topClass: top ? (top.className ?? "").toString().slice(0, 120) : null,
+    topText: top ? (top.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80) : null,
+    topInSnapshot: top ? Boolean(snap?.contains(top)) : false,
+    topInPre: top ? Boolean(top.closest?.("pre")) : false,
+    topInObserveLayer: Boolean(top?.closest?.(".agent-observe-layer")),
+    topIsHostOrDescendant: Boolean(top?.closest?.("[data-xterm-host]")),
+  };
+}
+
 /** Assert the R2 width-mode contract on a sampled geometry record. */
 function assertWidthGeometry(geo, where, { mode, mobile }) {
   assert.ok(geo.found, `${where}: width geometry sampled: ${JSON.stringify(geo)}`);
@@ -399,8 +435,12 @@ function assertWidthGeometry(geo, where, { mode, mobile }) {
 
 /** J-UI-09 happy path: the real @xterm viewport over the RFC6455 fixture
  * stream — fixed 160×32 ready/size grids, CJK+ANSI paint, ack-only frames,
- * a journey driven 1012 drain with a second ticket, Snapshot/Live toggling
- * with unmount/1000 close and a third ticket, the R2 width-mode geometry
+ * a journey driven 1012 drain with a second ticket and the R3 drop tooth
+ * (data-xterm-live="0" + hidden/pointer-none host + elementFromPoint at the
+ * host centre reaching the uncovered snapshot <pre>, then attr "1" returns
+ * on reconnect), a post-ready 1000 terminal-exit fallback that UNMOUNTS the
+ * layer/host with an enabled strip Retry and ticket #3 recovery, Snapshot/Live
+ * toggling with unmount/1000 close and ticket #4, the R2 width-mode geometry
  * (fit half-step band vs pinned 12px 1:1 with host horizontal scroll and
  * the F4 wrapping toolbar), the Direct Keyboard guarded-snapshot handoff
  * (P1-1/P1-2), the xterm 6 DOM-renderer dark surface with the normalized
@@ -495,6 +535,59 @@ async function runJUi09ObserveHappy(page, mobile) {
   //    whose scripted marker carries the second-ticket assertion.
   const drainedId = server.attach.drainOldestSession();
   assert.equal(drainedId, 1, "drained the oldest open session (id 1)");
+
+  // R3 P1 tooth (drop edge on the STILL-MOUNTED host): the 1012 close task
+  // routes through scheduleReconnect -> emitState("reconnecting"), and the
+  // viewport's single emitState funnel binds data-xterm-live="0" in the same
+  // synchronous call. The first backoff is 250ms + 0..250ms jitter, so the
+  // "0" window is long enough to poll and probe. The CSS [data-xterm-live="0"]
+  // rule must hide the frozen opaque xterm (visibility:hidden) and remove it
+  // from hit-testing (pointer-events:none); elementFromPoint at the host
+  // centre must then reach a <pre> line box of the uncovered snapshot
+  // underlay — the exact P1 defect was the stale live="1" frozen host
+  // covering/intercepting the snapshot through recovery.
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-live") === "0",
+    { timeout: 5_000, what: "data-xterm-live drops to 0 on the 1012 reconnect edge" },
+  );
+  const dropProbe = await page.evaluate(probeLiveDropCoverage);
+  assert.equal(dropProbe.live, "0", `drop probe sampled attr 0: ${JSON.stringify(dropProbe)}`);
+  assert.equal(
+    dropProbe.hostVisibility,
+    "hidden",
+    `the dropped xterm host is visibility:hidden: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.hostPointerEvents,
+    "none",
+    `the dropped xterm host is pointer-events:none: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.layerPointerEvents,
+    "none",
+    `the observe layer stays pointer-transparent: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.topInSnapshot,
+    true,
+    `elementFromPoint at the host centre stays inside [data-screen-snapshot]: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.topInPre,
+    true,
+    `elementFromPoint at the viewport centre hits the uncovered snapshot <pre> line box: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.topInObserveLayer,
+    false,
+    `the centre point is not intercepted by the observe layer/host: ${JSON.stringify(dropProbe)}`,
+  );
+  assert.equal(
+    dropProbe.topIsHostOrDescendant,
+    false,
+    `elementFromPoint never returns the hidden xterm host subtree: ${JSON.stringify(dropProbe)}`,
+  );
+
   await waitForAttach(() => server.attach.tickets.length >= 2, "the reconnect ticket", 15_000);
   assert.equal(server.attach.tickets[0].address, OBSERVE_ADDRESS);
   assert.equal(server.attach.tickets[1].address, OBSERVE_ADDRESS);
@@ -521,10 +614,100 @@ async function runJUi09ObserveHappy(page, mobile) {
     2,
     "two accepted upgrades correspond to the two tickets",
   );
+  // R3 P1 recovery half of the drop tooth: the reconnect ready re-emits
+  // live through the funnel and the attr returns to "1" (host visible and
+  // hit-testable again) on the SAME mounted viewport.
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+    { timeout: 15_000, what: "data-xterm-live returns to 1 on the 1012 reconnect ready" },
+  );
+
+  // 3c. R3 P1 UNMOUNT tooth — a post-ready 1000 terminal-exit close of the
+  //     current session (session 2, the 1012 reconnect's session) is
+  //     classified terminal_exited with autoReconnect:false. The panel must
+  //     UNMOUNT the observe layer and xterm host even though this viewport
+  //     previously reached ready (the R2 bug kept the fallback layer tagged
+  //     fallback with the frozen host in the tree). The compact strip owns
+  //     recovery with an enabled Retry; the snapshot underlay is the sole
+  //     screen and its marker is the topmost hit target. Clicking Retry
+  //     bumps the scoped generation, mints ticket #3 and remounts a fresh
+  //     viewport that returns to data-xterm-live="1".
+  const exitId = server.attach.drainOldestSession(1000, "fixture: terminal exited");
+  assert.equal(exitId, 2, "drained the post-reconnect oldest open session (id 2) with a 1000 terminal exit");
+  await page.waitFor(
+    () => {
+      const strip = document.querySelector("[data-attach-fallback]");
+      return (
+        strip?.getAttribute("data-attach-state") === "fallback" &&
+        strip?.getAttribute("data-attach-reason") === "terminal_exited"
+      );
+    },
+    { timeout: 10_000, what: "the terminal_exited fallback strip is tagged" },
+  );
+  await page.waitFor(
+    () =>
+      document.querySelector(".agent-observe-layer") === null &&
+      document.querySelector("[data-xterm-host]") === null,
+    { timeout: 8_000, what: "the observe layer/host unmount on terminal_exited fallback" },
+  );
+  const exitProbe = await page.evaluate(probeSnapshotMarker, OBSERVE_UNDERLAY_MARKER);
+  assert.ok(exitProbe.found, `the underlay marker is probeable after the exit unmount: ${JSON.stringify(exitProbe)}`);
+  assert.equal(
+    exitProbe.insideSnapshot,
+    true,
+    `the snapshot marker stays inside [data-screen-snapshot] after the exit: ${JSON.stringify(exitProbe)}`,
+  );
+  assert.equal(
+    exitProbe.inObserveLayer,
+    false,
+    `no observe layer covers the marker after the exit unmount: ${JSON.stringify(exitProbe)}`,
+  );
+  const retryState = await page.evaluate(() => {
+    const button = document.querySelector("[data-attach-fallback-retry]");
+    return {
+      exists: Boolean(button),
+      disabled: button?.disabled ?? null,
+      text: button?.textContent?.trim() ?? "",
+    };
+  });
+  assert.equal(retryState.exists, true, "the terminal_exited strip renders its Retry button");
+  assert.equal(
+    retryState.disabled,
+    false,
+    `the strip Retry is enabled for terminal_exited: ${JSON.stringify(retryState)}`,
+  );
+  await page.click("[data-attach-fallback-retry]");
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+    { timeout: 20_000, what: "the terminal-exit Retry remount reaches live data-xterm-live=1" },
+  );
+  await waitForAttach(
+    () => server.attach.tickets.length >= 3,
+    "the terminal-exit Retry ticket (#3)",
+    15_000,
+  );
+  assert.equal(server.attach.tickets[2].address, OBSERVE_ADDRESS, "Retry ticket #3 is for the observe address");
+  assert.equal(
+    server.attach.upgrades.filter((upgrade) => upgrade.accepted).length,
+    3,
+    "three accepted upgrades after the terminal-exit Retry",
+  );
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "CJK marker repaints after the terminal-exit Retry" },
+    "CJK-中文-MARKER-452",
+  );
+  await assertNoOverflow(page, "J-UI-09 terminal-exit fallback + Retry");
 
   // 4. Switch to Snapshot: the observe layer unmounts (the viewport cleanup
   //    closes the socket with 1000) and the polled snapshot underlay is the
-  //    visible surface carrying the fixture marker.
+  //    visible surface carrying the fixture marker. The 3c 1000 exit already
+  //    completed the close handshake on session 2 (the browser echoes the
+  //    server's 1000), so the client-close wait is baseline-count based.
+  const close1000BeforeSnapshot = server.attach.sessions.filter(
+    (session) => session.clientCloseCode === 1000,
+  ).length;
   await page.click('[data-observe-mode="snapshot"]');
   await page.waitForText(OBSERVE_UNDERLAY_MARKER, { timeout: 8_000 });
   await page.waitFor(
@@ -532,21 +715,24 @@ async function runJUi09ObserveHappy(page, mobile) {
     { timeout: 8_000, what: "the observe layer unmounted in Snapshot mode" },
   );
   await waitForAttach(
-    () => server.attach.sessions.some((session) => session.clientCloseCode === 1000),
+    () =>
+      server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length >=
+      close1000BeforeSnapshot + 1,
     "a client-initiated 1000 close when switching to Snapshot",
     10_000,
   );
   await assertNoOverflow(page, "J-UI-09 snapshot mode");
 
-  // 5. Back to Live: a fresh viewport mounts, mints ticket #3, opens session
-  //    3 and paints the marker again. The DOM renderer must show the opaque
+  // 5. Back to Live: a fresh viewport mounts, mints ticket #4 (tickets #1
+  //    boot, #2 1012 reconnect, #3 terminal-exit Retry) and opens session 4
+  //    and paints the marker again. The DOM renderer must show the opaque
   //    dark terminal surface with the normalized green/cyan ANSI runs.
   await page.click('[data-observe-mode="live"]');
   await page.waitFor(
     () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
     { timeout: 20_000, what: "the remounted xterm reached its ready frame" },
   );
-  await waitForAttach(() => server.attach.tickets.length >= 3, "the post-toggle Live ticket", 15_000);
+  await waitForAttach(() => server.attach.tickets.length >= 4, "the post-Snapshot-toggle Live ticket (#4)", 15_000);
   await page.waitFor(
     (needle) =>
       (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
@@ -785,15 +971,17 @@ async function runJUi09ObserveForbidden(page) {
   await page.waitFor(
     () => {
       const strip = document.querySelector("[data-attach-fallback]");
-      const layer = document.querySelector("[data-observe-layer]");
+      // R3 P1: a non-retryable ticket fallback unmounts the observe layer
+      // and xterm host entirely (the layer no longer carries a fallback tag);
+      // only the compact strip owns the failure UI.
       return (
         strip?.getAttribute("data-attach-notice") === "fallback" &&
         strip?.getAttribute("data-attach-reason") === "ticket_forbidden" &&
-        layer?.getAttribute("data-observe-layer") === "fallback" &&
-        layer?.getAttribute("data-attach-reason") === "ticket_forbidden"
+        document.querySelector("[data-observe-layer]") === null &&
+        document.querySelector("[data-xterm-host]") === null
       );
     },
-    { timeout: 10_000, what: "the compact notice strip and layer are tagged ticket_forbidden" },
+    { timeout: 10_000, what: "the compact strip is tagged ticket_forbidden and the fallback layer/host unmounted (R3 P1)" },
   );
   const stripClass = await page.evaluate(
     () => document.querySelector("[data-attach-fallback]")?.className ?? "",
@@ -1552,7 +1740,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
     });
 
-    test("J-UI-09 Observe viewport (PR 2B #452 R2): 160x32 grid, strict ticket contract, ack-only stream, 1012 drain, snapshot toggle, width geometry + F4 wrap, Direct Keyboard guarded snapshot, dark ANSI palette in both themes", async () => {
+    test("J-UI-09 Observe viewport (PR 2B #452 R3): 160x32 grid, strict ticket contract, ack-only stream, 1012 drain drop-hit-test + live recovery, post-ready 1000 terminal-exit unmount + Retry ticket, snapshot toggle, width geometry + F4 wrap, Direct Keyboard guarded snapshot, dark ANSI palette in both themes", async () => {
       await journey(
         "J-UI-09-observe-452",
         viewport,

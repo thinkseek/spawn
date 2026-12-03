@@ -994,27 +994,32 @@ function observeSwitchAgents() {
 function observeSnapshot(address, marker = OBSERVE_UNDERLAY_MARKER) {
   const underlayLine = `${marker} 快照底图 · snapshot underlay`;
   const isExt = address === OBSERVE_EXT_ADDRESS;
+  const rows = isExt ? 24 : 32;
+  // R3 P1 hit-test tooth: a real VT snapshot fills its declared grid with
+  // line boxes, so the centre of the observe host (which mirrors the
+  // snapshot content box) elementFromPoint lands on a <pre> line rather than
+  // the sparse container. Pad the three scripted lines with blank rows; the
+  // snapshot group scrolls internally, so page-level overflow is unaffected.
+  const scriptedLines = [
+    `spawn observe fixture (Track 2B / #452) ${address}`,
+    underlayLine,
+    "ready: the Live xterm layer overlays this snapshot",
+  ];
+  const paddedLines = [...scriptedLines];
+  while (paddedLines.length < rows) paddedLines.push("");
   return {
     address,
     cols: isExt ? 80 : 160,
-    rows: isExt ? 24 : 32,
+    rows,
     live_state: { state: "live", pid: isExt ? 4031 : 4614 },
     title: isExt ? "observe-ext-shell-403" : "observe-shell-452",
     fidelity: {
       fidelity: "styled_vt",
       cursor: { row: 2, col: 0 },
       alt_screen: false,
-      styled_lines: [
-        `spawn observe fixture (Track 2B / #452) ${address}`,
-        underlayLine,
-        "ready: the Live xterm layer overlays this snapshot",
-      ],
+      styled_lines: paddedLines,
     },
-    plain_lines: [
-      `spawn observe fixture (Track 2B / #452) ${address}`,
-      underlayLine,
-      "ready: the Live xterm layer overlays this snapshot",
-    ],
+    plain_lines: paddedLines,
     agent: isExt ? null : "claude",
     agent_status: "idle",
     rule: null,

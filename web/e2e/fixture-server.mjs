@@ -472,10 +472,23 @@ function createAttachSimulator() {
         session.clientCloseCode = code ?? null;
         session.clientCloseReason = reason ?? "";
         session.closedAt = session.closedAt ?? Date.now();
-        try {
-          wsSendClose(socket, code ?? 1000, reason ?? "");
-        } catch {
-          // Socket already gone.
+        // Close-handshake discipline: when WE initiated the close (a journey
+        // drain via drainOldestSession or a policy close above), the browser's
+        // close frame is the RFC 6455 close ECHO of our own close frame.
+        // Echoing it back would write a SECOND close control frame into a
+        // peer already in the closing state; Chromium then logs
+        // "Close received after close" (Network.webSocketFrameError) and
+        // surfaces the edge to the page as code 1006 (abnormal), which makes
+        // a scripted 1000 terminal-exit look like a transient drop and
+        // triggers an unwanted auto-reconnect. For a client-initiated close
+        // (the Snapshot/Live toggle unmounts the viewport with 1000) we still
+        // answer with the echoed code so the handshake completes cleanly.
+        if (session.serverCloseCode === null) {
+          try {
+            wsSendClose(socket, code ?? 1000, reason ?? "");
+          } catch {
+            // Socket already gone.
+          }
         }
         later(() => {
           try {
