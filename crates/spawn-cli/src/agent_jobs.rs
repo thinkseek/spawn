@@ -362,9 +362,13 @@ const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget
 /// `sync` is the main-fold outcome [`crate::remote_main_sync::MainSync`]
 /// published for this dispatch (`None` for the pre-publish validation call
 /// and for non-revise tasks): when it names a clean or conflicted main
-/// sync, its capped paragraph is part of the skeleton the review note's
-/// budget is measured against, so the final prompt stays within
-/// [`MAX_PROMPT_BYTES`]. With `None` the bytes are exactly the historical
+/// sync, its paragraph is sized against the *actual* slack of this brief
+/// and wrapper — the merge/resolution core is rendered first and the
+/// filename enumeration is reduced to fit — and the review note then takes
+/// whatever room remains. The arithmetic proves the invariant: whenever the
+/// `None` call is Ok, the `Some` call is Ok and at most
+/// [`MAX_PROMPT_BYTES`] for any file count and note length. With `None`
+/// (and with [`MainSync::UpToDate`]) the bytes are exactly the historical
 /// prompt.
 fn task_prompt(
     task: i64,
@@ -380,7 +384,6 @@ fn task_prompt(
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .unwrap_or("see the review");
-    let sync_block = crate::remote_main_sync::prompt_block(sync);
     let compose = |note: &str, sync_block: &str| {
         let mut text = format!(
             "{}\n\nTask #{task} was sent back by the supervisor: {note}\nFix it: your earlier \
@@ -393,10 +396,27 @@ fn task_prompt(
         }
         text
     };
-    // The skeleton with an empty review note carries the sync block; the
-    // review note is cut to whatever room remains under the prompt cap.
-    let bare = prompt(&compose("", &sync_block))?;
-    let room = MAX_PROMPT_BYTES.saturating_sub(bare.len());
+    // The irreducible skeleton: the trimmed brief inside the revise wrapper
+    // with an empty review note and no sync block, plus the footer. Its
+    // length is the fixed cost every revise prompt pays; `prompt` rejects a
+    // brief that already overflows the cap exactly as the pre-publish
+    // validation did.
+    let skeleton_base = prompt(&compose("", ""))?;
+    let slack = MAX_PROMPT_BYTES.saturating_sub(skeleton_base.len());
+    // Size the sync block against the slack after the "\n\n" separator that
+    // precedes it, never above its historical 1400-byte ceiling. The
+    // renderer keeps the merge/resolution core first and shrinks only the
+    // filename enumeration (whole names with a remaining-count tail, then
+    // the count-only collapse, then omission).
+    let sync_budget = slack
+        .saturating_sub(2)
+        .min(crate::remote_main_sync::SYNC_BLOCK_MAX_BYTES);
+    let sync_block = crate::remote_main_sync::prompt_block_budgeted(sync, sync_budget);
+    // The skeleton now includes the bounded sync block; the review note is
+    // cut to exactly the room left under the cap, so the final prompt can
+    // never exceed MAX_PROMPT_BYTES for any note or file count.
+    let skeleton = prompt(&compose("", &sync_block))?;
+    let room = MAX_PROMPT_BYTES.saturating_sub(skeleton.len());
     prompt(&compose(&bounded_note(note, room), &sync_block))
 }
 
@@ -422,6 +442,19 @@ fn bounded_note(note: &str, room: usize) -> String {
     format!("{}{NOTE_CUT}{}", &note[..head], &note[tail..])
 }
 
+/// How a remote dispatch was triggered: an explicit `spawn task remote`
+/// command run by an operator ([`DispatchMode::Manual`]) or the unattended
+/// revision re-dispatch pass ([`DispatchMode::Auto`]). The automatic path
+/// repeats the mission-liveness predicate at the last moment before the
+/// fenced delivery, closing the window between the waiting query's read
+/// and the base publication; the manual path is operator-initiated and its
+/// CLI surfaces the task state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchMode {
+    Manual,
+    Auto,
+}
+
 /// `spawn task remote`: deliver `remote.task` to an agent on a node, with
 /// the integrator's mirrors under `root` and the gateway's files where
 /// `lookup` says. Nothing is published before the task and its prompt are
@@ -432,6 +465,7 @@ pub(crate) fn dispatch(
     root: &Path,
     remote: &Remote,
     lookup: &impl Fn(&str) -> Option<String>,
+    mode: DispatchMode,
 ) -> Result<Value, String> {
     let task = remote.task;
     let facts = TaskFacts::read(store, task)?;
@@ -487,6 +521,24 @@ pub(crate) fn dispatch(
         artifacts: std::slice::from_ref(&base.baseline),
     });
     check_inputs(&spec)?;
+    // Auto re-dispatch only: re-check the mission is still live immediately
+    // before the fenced delivery. `remote_agent_revisions_waiting` applied
+    // the same open/active + pause/halt predicates at pass-read time, but
+    // the base refresh/merge/bundle publication above takes real time; a
+    // pause or halt recorded in that window must skip the delivery and the
+    // enqueue. The atomic transactional lock-check half is tracked in
+    // issue #483.
+    if mode == DispatchMode::Auto
+        && !store
+            .mission_remote_dispatch_open(facts.mission_id)
+            .map_err(|error| format!("task {task}: {error}"))?
+    {
+        return Err(format!(
+            "task {task}: mission {} is paused or halted (or no longer open/active); automatic \
+             re-dispatch is skipped before delivery",
+            facts.mission_id
+        ));
+    }
     let delivered = store
         .task_delivered_remote_fenced(task, &facts.fence(), &spec, Some(expected_gen))
         .map_err(|error| format!("task {task}: {error}"))?;
@@ -1791,11 +1843,13 @@ fn holds(mirror: &str, commit: &str) -> bool {
 }
 
 /// Whether `mirror` holds `base`, the bundle's prerequisite, after fetching
-/// the source's main and the agent's branch when it did not. All of it
-/// runs under one hold of the mirror while it is one of its own, within
-/// one bound ([`probe_deadline`]) that the lock's wait and both fetches
-/// share: a mirror that is not one of its own, or a lock not taken in
-/// time, holds nothing.
+/// the source's main, the agent's branch and the immutable per-base ref
+/// `refs/spawn-remote-base/<base>` when it did not. All of it runs under
+/// one hold of the mirror while it is one of its own, within one bound
+/// ([`probe_deadline`]) that the lock's wait and both fetches share: a
+/// mirror that is not one of its own, or a lock not taken in time, holds
+/// nothing. A missing base ref on the source is tolerated (the base may
+/// already arrive via main or the agent branch).
 fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
     let deadline = probe_deadline();
     let Ok(_hold) = crate::sources::hold_safe_mirror_within(Path::new(mirror), deadline) else {
@@ -1810,7 +1864,7 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
     for wanted in [
         "refs/heads/main".to_string(),
         format!("refs/heads/spawn/{agent}"),
-        format!("{}{agent}", crate::remote_main_sync::REMOTE_BASE_REF_PREFIX),
+        crate::remote_main_sync::remote_base_ref_for(base),
     ] {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

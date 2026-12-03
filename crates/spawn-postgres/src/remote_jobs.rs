@@ -2288,6 +2288,26 @@ impl PostgresStore {
             .collect())
     }
 
+    /// Whether mission `mission_id` is still live for a remote dispatch at
+    /// the exact pre-delivery point: its state is `open` or `active` and
+    /// neither a pause event nor a halt is recorded. This is the CLI-half
+    /// recheck for automatic re-dispatch (the waiting query filters the
+    /// same predicates at pass-read time; this closes the preparation
+    /// window between that read and the fenced delivery). Pure read over
+    /// existing tables; the atomic lock-check half is tracked separately.
+    pub fn mission_remote_dispatch_open(&self, mission_id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select exists(select 1 from mission_missions m
+                                where m.id = $1
+                                  and m.state in ('open', 'active')
+                                  and m.pause_event is null
+                                  and m.halted is null)",
+                &[&mission_id],
+            )?
+            .get(0))
+    }
+
     /// What a remote delivery of `task` and the collection of its agent's
     /// return read (owner only, AR-5C): `{id, mission_id, state,
     /// revisions, review_note, brief, agent_id, session_id, source,
