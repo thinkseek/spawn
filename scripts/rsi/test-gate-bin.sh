@@ -669,6 +669,54 @@ if [ -n "$release_ready" ]; then
         "$release_fetcher" spawn-gate >"$work/cache-symlink.out" 2>"$work/cache-symlink.err" || cache_symlink_status=$?
     assert_status "the cache asset destination rejects a symlink-to-directory" 1 "$cache_symlink_status"
 
+    # The final version directory is a trust boundary, not a sticky ancestor.
+    # An existing writable directory must be rejected before any chmod or open.
+    for cache_mode in 1777 0777; do
+        unsafe_final=$work/unsafe-final-$cache_mode
+        mkdir -p "$unsafe_final/v0.1.0"
+        chmod "$cache_mode" "$unsafe_final/v0.1.0"
+        unsafe_final_status=0
+        SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$unsafe_final \
+            "$release_fetcher" spawn-gate >"$work/final-$cache_mode.out" 2>"$work/final-$cache_mode.err" || unsafe_final_status=$?
+        assert_status "an existing $cache_mode final cache directory fails closed" 1 "$unsafe_final_status"
+        if grep -Fq 'must already be mode 0700' "$work/final-$cache_mode.err"; then
+            ok "the $cache_mode final cache is rejected before chmod"
+        else
+            bad "unsafe final cache error unexpected: $(cat "$work/final-$cache_mode.err")"
+        fi
+    done
+
+    writable_asset_cache=$work/writable-asset-cache
+    mkdir -p "$writable_asset_cache/v0.1.0"
+    chmod 0700 "$writable_asset_cache/v0.1.0"
+    cp -- "$release_bin" "$writable_asset_cache/v0.1.0/$release_asset"
+    chmod 0666 "$writable_asset_cache/v0.1.0/$release_asset"
+    writable_asset_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$writable_asset_cache \
+        "$release_fetcher" spawn-gate >"$work/writable-asset.out" 2>"$work/writable-asset.err" || writable_asset_status=$?
+    assert_status "a group/other-writable cached asset fails closed" 1 "$writable_asset_status"
+    if grep -Fq 'cached asset is group/other-writable' "$work/writable-asset.err"; then
+        ok "cached asset writability is checked before its digest is accepted"
+    else
+        bad "writable cached asset error unexpected: $(cat "$work/writable-asset.err")"
+    fi
+
+    hardlink_asset_cache=$work/hardlink-asset-cache
+    mkdir -p "$hardlink_asset_cache/v0.1.0"
+    chmod 0700 "$hardlink_asset_cache/v0.1.0"
+    cp -- "$release_bin" "$hardlink_asset_cache/v0.1.0/$release_asset"
+    chmod 0755 "$hardlink_asset_cache/v0.1.0/$release_asset"
+    ln -- "$hardlink_asset_cache/v0.1.0/$release_asset" "$hardlink_asset_cache/v0.1.0/second-link"
+    hardlink_asset_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$hardlink_asset_cache \
+        "$release_fetcher" spawn-gate >"$work/hardlink-asset.out" 2>"$work/hardlink-asset.err" || hardlink_asset_status=$?
+    assert_status "a multiply-hardlinked cached asset fails closed" 1 "$hardlink_asset_status"
+    if grep -Fq 'exactly one hard link' "$work/hardlink-asset.err"; then
+        ok "cached asset hardlink count is checked before its digest is accepted"
+    else
+        bad "hardlinked cached asset error unexpected: $(cat "$work/hardlink-asset.err")"
+    fi
+
     # Minimal copy of the real scenario: its nested test-gate is a small probe,
     # not the 17-minute suite. The outer bwrap removes network access, the cache
     # path does not exist, and the host release is rebound read-only. Success
@@ -738,6 +786,137 @@ OFFLINE_PROBE_EOF
         ok "check-test-gate rejects a missing host binary before the nested suite"
     else
         bad "check-test-gate accepted a missing host binary"
+    fi
+
+    # Reproduce the old 759ee60a4 controller boundary: no SPAWN_GATE_BIN after
+    # clearenv, an empty HOME and /tmp, no network, and selected non-HOME PATH
+    # directories rebound read-only after the masks. Instrumentation variables
+    # only let the tiny probe report which case ran; they provide no gate bytes.
+    old_rollout=$work/old-controller-rollout
+    old_stale=$old_rollout/stale-bin
+    old_trusted=$old_rollout/trusted-bin
+    old_planted=$offline/tree/planted-bin
+    mkdir -p "$old_stale" "$old_trusted" "$old_planted" "$old_rollout/empty-tmp"
+    mk_exec "$old_stale/spawn-gate" "stale non-release gate"
+    cp -- "$release_bin" "$old_trusted/spawn-gate"
+    chmod 0755 "$old_trusted/spawn-gate"
+    cp -- "$release_bin" "$old_planted/spawn-gate"
+    chmod 0755 "$old_planted/spawn-gate"
+    run_old_rollout() {
+        rollout_path=$1
+        rollout_marker=$2
+        bwrap --ro-bind / / --dev /dev --proc /proc \
+            --bind "$old_rollout/empty-tmp" /tmp --tmpfs /run \
+            --unshare-net --die-with-parent --tmpfs "$offline/home" \
+            --ro-bind "$old_stale" "$old_stale" \
+            --ro-bind "$old_trusted" "$old_trusted" \
+            --bind "$offline/tree" "$offline/tree" \
+            --chdir "$offline/tree" --clearenv \
+            --setenv HOME "$offline/home" --setenv PATH "$rollout_path" \
+            --setenv TMPDIR /tmp --setenv SPAWN_GATE_SANDBOX 1 \
+            --setenv SPAWN_GATE_CACHE /tmp/old-controller-cold-cache \
+            --setenv SPAWN_GATE_TEST_MARKER "$rollout_marker" \
+            --setenv SPAWN_GATE_HOST_BIN "$old_trusted/spawn-gate" \
+            sh rsi/scenarios/check-test-gate.sh
+    }
+    old_bwrap_dir=$(dirname "$(command -v bwrap)")
+    old_path=$old_stale:$old_trusted:$old_bwrap_dir:/usr/bin:/bin
+    old_rollout_status=0
+    run_old_rollout "$old_path" old-rollout-success >"$work/old-rollout.out" 2>"$work/old-rollout.err" || old_rollout_status=$?
+    assert_status "old-controller offline rollout skips a stale PATH gate and finds the verified release" 0 "$old_rollout_status"
+    if [ "$(cat "$offline/tree/old-rollout-success" 2>/dev/null || true)" = offline-ok ]; then
+        ok "old-controller rollout executes exact staged host bytes offline"
+    else
+        bad "old-controller rollout probe failed: $(cat "$work/old-rollout.err")"
+    fi
+
+    old_tampered_status=0
+    run_old_rollout "$old_stale:$old_bwrap_dir:/usr/bin:/bin" old-tampered-success >"$work/old-tampered.out" 2>"$work/old-tampered.err" || old_tampered_status=$?
+    if [ "$old_tampered_status" -ne 0 ] && [ ! -e "$offline/tree/old-tampered-success" ] &&
+        grep -Fq 'offline old-controller sandbox' "$work/old-tampered.err" &&
+        ! grep -Fq 'curl download failed' "$work/old-tampered.err"; then
+        ok "old-controller sandbox rejects tampered PATH bytes without a download attempt"
+    else
+        bad "old-controller tampered PATH case did not fail closed: $(cat "$work/old-tampered.err")"
+    fi
+
+    old_planted_status=0
+    run_old_rollout "$old_planted:$old_bwrap_dir:/usr/bin:/bin" old-planted-success >"$work/old-planted.out" 2>"$work/old-planted.err" || old_planted_status=$?
+    if [ "$old_planted_status" -ne 0 ] && [ ! -e "$offline/tree/old-planted-success" ] &&
+        grep -Fq 'offline old-controller sandbox' "$work/old-planted.err" &&
+        ! grep -Fq 'curl download failed' "$work/old-planted.err"; then
+        ok "old-controller sandbox excludes a candidate-planted exact release without downloading"
+    else
+        bad "old-controller candidate-planted gate was not rejected: $(cat "$work/old-planted.err")"
+    fi
+
+    # Execute the real production sandbox_once, extracted directly from gate.sh
+    # rather than reimplementing its argument ordering. The verified host pin is
+    # below both HOME and TMPDIR; only the late fixed /tmp bind can survive.
+    production_home=$work/production-sandbox-home
+    production_tmp=$production_home/test-gate/tmp
+    production_pin_dir=$production_tmp/pin
+    production_work=$work/production-sandbox-work
+    production_tree=$work/production-sandbox-tree
+    mkdir -p "$production_pin_dir" "$production_work/base-cache" \
+        "$production_tree/scripts/rsi" "$production_tree/rsi/scenarios" \
+        "$production_tree/deploy/gate"
+    cp -- "$release_bin" "$production_pin_dir/spawn-gate"
+    chmod 0500 "$production_pin_dir/spawn-gate"
+    cp -- "$release_fetcher" "$production_tree/scripts/rsi/"
+    cp -- "$release_root/rsi/scenarios/check-test-gate.sh" "$production_tree/rsi/scenarios/"
+    cp -- "$release_manifest" "$production_tree/deploy/gate/"
+    : >"$production_work/gitconfig"
+    printf '#!/usr/bin/python3\n' >"$production_work/empty-locations.py"
+    cat >"$production_tree/scripts/rsi/test-gate.sh" <<'PRODUCTION_SANDBOX_PROBE_EOF'
+#!/bin/sh
+set -eu
+[ "$SPAWN_GATE_BIN" = "$HOME/test-gate/bin/spawn-gate" ] || {
+    echo "production sandbox probe: unexpected nested gate path: $SPAWN_GATE_BIN" >&2
+    exit 83
+}
+[ -f /tmp/spawn-gate-pin/spawn-gate ] && [ -x /tmp/spawn-gate-pin/spawn-gate ] || exit 84
+cmp -s -- "$SPAWN_GATE_BIN" /tmp/spawn-gate-pin/spawn-gate || exit 85
+"$SPAWN_GATE_BIN" --version >/dev/null || exit 86
+printf 'production-sandbox-ok\n' >"$PWD/production-sandbox-success"
+PRODUCTION_SANDBOX_PROBE_EOF
+    awk '
+        /^sandbox_once\(\) \{$/ { copying = 1 }
+        copying { print }
+        copying && /^\}$/ { exit }
+    ' "$release_root/scripts/rsi/gate.sh" >"$old_rollout/sandbox-once.sh"
+    production_sandbox_status=0
+    (
+        HOME=$production_home
+        TMPDIR=$production_tmp
+        SPAWN_GATE_BIN=$production_pin_dir/spawn-gate
+        work=$production_work
+        cargo_home=$production_work/cargo-home
+        base_cache=$production_work/base-cache
+        solved_base=
+        SPAWN_GATE_VERDICT=
+        hidden_path_dirs=
+        home_binds=
+        home_links=
+        scenarios=$production_tree/rsi/scenarios
+        scenario=
+        db_socket=
+        sandbox_db_socket=
+        sandbox_db_url=
+        socket_masks=
+        SPAWN_GATE_TEST_HOLD=
+        sandbox_hold_here=
+        LANG=C
+        RUSTUP_HOME=
+        SUPPLY_PA_DEPS=
+        . "$old_rollout/sandbox-once.sh"
+        sandbox_once "$production_tree" sh rsi/scenarios/check-test-gate.sh
+    ) >"$work/production-sandbox.out" 2>"$work/production-sandbox.err" || production_sandbox_status=$?
+    assert_status "production sandbox_once preserves the fixed gate pin with TMPDIR below HOME" 0 "$production_sandbox_status"
+    if [ "$(cat "$production_tree/production-sandbox-success" 2>/dev/null || true)" = production-sandbox-ok ]; then
+        ok "production sandbox_once runs the offline nested check through /tmp/spawn-gate-pin/spawn-gate"
+    else
+        bad "production sandbox_once nested probe failed: $(cat "$work/production-sandbox.err")"
     fi
 fi
 

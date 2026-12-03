@@ -917,6 +917,30 @@ def run_resolver_trust_boundary_tests(scratch: str, base_env: dict[str, str]) ->
         f"exit={done.returncode}, selected={selected!r}\n{done.stdout}{done.stderr}",
     )
 
+    # Raw stdout parsing must not apply universal-newline conversion: the real
+    # fetcher prints the literal override followed by LF, yielding <CR><LF>.
+    # Both names exist, so stripping CR would observably run the wrong file.
+    carriage_analyzer = os.path.join(trusted, "analyzer\r")
+    with open(carriage_analyzer, "w") as out:
+        out.write("#!/bin/sh\nprintf '%s\\n' carriage >\"$MOVE_ANALYZER_LOG\"\nexit 0\n")
+    os.chmod(carriage_analyzer, 0o755)
+    carriage_log = os.path.join(scratch, "selected-analyzer-carriage")
+    env = base_env.copy()
+    env.pop("SPAWN_MOVE_CHECK_BIN", None)
+    env["SPAWN_CHECK_BIN"] = carriage_analyzer
+    env["MOVE_ANALYZER_LOG"] = carriage_log
+    done = run(
+        [sys.executable, "-I", CHECK, "-C", candidate, "base", "head", "src/lib.rs"],
+        scratch,
+        env,
+    )
+    selected = Path(carriage_log).read_text().splitlines() if os.path.exists(carriage_log) else []
+    record(
+        "SPAWN_CHECK_BIN trailing carriage return is preserved as raw bytes",
+        done.returncode == 0 and selected == ["carriage"],
+        f"exit={done.returncode}, selected={selected!r}\n{done.stdout}{done.stderr}",
+    )
+
     directory_override = os.path.join(trusted, "analyzer-directory")
     nonexec_override = os.path.join(trusted, "analyzer-nonexec")
     os.mkdir(directory_override)
@@ -942,6 +966,59 @@ def run_resolver_trust_boundary_tests(scratch: str, base_env: dict[str, str]) ->
             done.returncode == 2 and not os.path.exists(env["MOVE_ANALYZER_LOG"]),
             f"exit={done.returncode}\n{done.stdout}{done.stderr}",
         )
+    # Exercise main()'s managed lifetime, not just resolve_runner(). The fake
+    # fetcher implements the production --install-to contract and the analyzer
+    # records its actual argv[0] and parent mode while the private copy exists.
+    private_shared = os.path.join(trusted, "private-shared-spawn-check")
+    private_path_log = os.path.join(scratch, "private-analyzer-path")
+    private_mode_log = os.path.join(scratch, "private-analyzer-mode")
+    with open(private_shared, "w") as out:
+        out.write(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$0\" >\"$PRIVATE_PATH_LOG\"\n"
+            "stat -c %a \"$(dirname \"$0\")\" >\"$PRIVATE_MODE_LOG\"\n"
+            "exit 0\n"
+        )
+    os.chmod(private_shared, 0o755)
+    with open(fetcher, "w") as out:
+        out.write(
+            "#!/bin/sh\n"
+            "[ \"$#\" -eq 3 ] && [ \"$1\" = --install-to ] && [ \"$2\" = spawn-check ] || exit 90\n"
+            "cp -- \"$FETCH_ANALYZER\" \"$3\" || exit 91\n"
+            "chmod 0700 \"$3\" || exit 92\n"
+            "printf '%s\\n' \"$3\"\n"
+        )
+    os.chmod(fetcher, 0o755)
+    saved_environ = os.environ.copy()
+    saved_root = launcher.script_repo_root
+    try:
+        os.environ["PATH"] = os.pathsep.join(("/usr/bin", "/bin"))
+        os.environ["TMPDIR"] = scratch
+        os.environ.pop("SPAWN_CHECK_BIN", None)
+        os.environ.pop("SPAWN_MOVE_CHECK_BIN", None)
+        os.environ["FETCH_ANALYZER"] = private_shared
+        os.environ["PRIVATE_PATH_LOG"] = private_path_log
+        os.environ["PRIVATE_MODE_LOG"] = private_mode_log
+        launcher.script_repo_root = lambda: fake_root
+        private_status = launcher.main(["-C", candidate, "base", "head", "src/lib.rs"])
+        private_path = Path(private_path_log).read_text().splitlines()[0]
+        private_mode = Path(private_mode_log).read_text().strip()
+        record(
+            "release fetch executes a private 0700 copy and cleans it after main",
+            private_status == 0
+            and private_path != private_shared
+            and os.path.basename(private_path) == "spawn-check"
+            and private_mode == "700"
+            and not os.path.exists(private_path)
+            and not os.path.exists(os.path.dirname(private_path)),
+            f"exit={private_status}, shared={private_shared!r}, executed={private_path!r}, mode={private_mode!r}",
+        )
+    except Exception as exc:
+        record("release fetch executes a private 0700 copy and cleans it after main", False, repr(exc))
+    finally:
+        launcher.script_repo_root = saved_root
+        os.environ.clear()
+        os.environ.update(saved_environ)
     return failed
 
 
