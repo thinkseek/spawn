@@ -13,11 +13,20 @@ pub mod cache;
 pub mod cargo_targets;
 pub mod emit;
 pub mod failures;
+pub mod framework;
 pub mod protected;
 pub mod run_spec;
 pub mod runner;
 pub mod static_checks;
 pub mod verdict;
+
+pub use framework::{
+    AttemptRecord, GatePipelineIr, IrError, PipelineOverall, PipelinePlan, PipelineRunOutcome,
+    PlatformTrustFloor, PluginError, PluginRegistry, StageExecRequest, StageExecResult,
+    StageExecutor, StageRecord, StageStatus, SubprocessStageExecutor, TrustViolation, build_plan,
+    cmd_pipeline_plan, cmd_pipeline_run, glob_match, load_changed_lines, load_changed_nul,
+    merge_trust_overlay, parse_pipeline_ir, run_pipeline, validate_floor_contract,
+};
 
 pub use cache::{BASE_CACHE_KEY_PREFIX, BaseCacheKey, BaseCacheKeyInputs};
 pub use cargo_targets::{
