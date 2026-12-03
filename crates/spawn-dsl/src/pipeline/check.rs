@@ -8,8 +8,8 @@
 //! [`check_pipeline`]'s `topo_order`; when the graph is cyclic an exact cycle
 //! is extracted and reported with the cycle stage ids and a source span.
 
+use core::net::Ipv6Addr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv6Addr;
 
 use crate::pipeline::ast::{
     ActionAst, CombinatorAst, PipelineAst, PluginAst, PluginKind, PolicyDefAst, Spanned, StageAst,
