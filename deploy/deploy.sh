@@ -1823,33 +1823,88 @@ check_env_file() {
 }
 check_env_file "$live/spawn.env"
 
-# R10-1 (Codex CR R9 P1): the startup block below is the ONE authoritative
-# source of $live/spawn.env for this process. spawn_env_loaded starts 0 (it is
-# initialized before the EXIT trap is registered); the startup validation +
-# `set -a; . "$live/spawn.env"; set +a` block sets it to 1 immediately after
-# the source. Every post-startup spawn CLI call must go through
-# run_with_spawn_env: with the latch at 1 it execs the command directly in this
-# shell, which already carries the startup-validated, exported environment —
-# so the EXIT cleanup paths (mission_holds_json, release_owned_hold,
-# record_finished) and the hold/landing calls NEVER re-read or re-source a
-# file the build window may have rewritten. A mid-build poison rewrite that
-# the second check_env_file gate rejects inside hold_landings therefore can
-# never be sourced during the trap: its shell metacharacters (e.g. a
-# `POISON=$(touch ...)` payload) never execute, while release/record still use
-# the startup-validated database URL. On an early exit before the startup
-# source completed (latch still 0), the helper runs the same fail-closed
-# classifier inside a subshell and only sources the file when it passes.
+# R11-1 (Mac24 Codex CR R10 P1, closed permanently): spawn.env is loaded by
+# load_checked_env_file, a strict line parser that NEVER dot-sources (`.`) and
+# NEVER evals the file. The file is opened once on a single FD (`8<`) and
+# every line is classified with the same NAME=value grammar as check_env_file;
+# parsed pairs are accumulated and applied only after the whole file validates,
+# via individual `export -- NAME=value` calls. A missing file, a non-regular
+# file (a directory), an unreadable file, a syntax/grammar rejection or an
+# export failure returns 1 before ANY variable is exported, so a poisoned or
+# swapped file can neither execute payload bytes nor partially populate the
+# environment. `_lce_`-prefixed locals cannot collide with a key in spawn.env.
+#
+# The startup block below is the ONE authoritative load of $live/spawn.env
+# for this process. spawn_env_loaded starts 0 (it is initialized before the
+# EXIT trap is registered); the startup validation + load block sets it to 1
+# immediately after load_checked_env_file returns 0. Every post-startup spawn
+# CLI call must go through run_with_spawn_env: with the latch at 1 it execs
+# the command directly in this shell, which already carries the
+# startup-validated, exported environment — so the EXIT cleanup paths
+# (mission_holds_json, release_owned_hold, record_finished) and the
+# hold/landing calls NEVER re-read or re-load a file the build window may
+# have rewritten. A mid-build poison rewrite that the second check_env_file
+# gate rejects inside hold_landings therefore can never be parsed as shell
+# during the trap: its metacharacters (e.g. a `POISON=$(touch ...)` payload)
+# are rejected by the grammar and never execute, while release/record still
+# use the startup-validated database URL. On an early exit before the startup
+# load completed (latch still 0), the helper runs the same validated loader
+# inside a subshell and exits 1 (never running "$@") when the file cannot be
+# loaded — including under on_exit's `set +e`, and even when the caller
+# environment already carries a DATABASE_URL.
+load_checked_env_file() {
+  local _lce_file=$1 _lce_line _lce_name _lce_value
+  local -a _lce_names=() _lce_values=()
+  {
+    [ -f /dev/fd/8 ] || return 1
+    while IFS= read -r _lce_line <&8 || [ -n "$_lce_line" ]; do
+      if [[ $_lce_line == *$'\r' ]]; then
+        return 1
+      elif [[ $_lce_line =~ ^[[:space:]]*$ ]]; then
+        continue
+      elif [[ $_lce_line =~ ^[[:space:]]*# ]]; then
+        [[ $_lce_line == *\\ ]] || continue
+        return 1
+      elif [[ $_lce_line =~ ^[[:space:]]*export[[:space:]] ]]; then
+        return 1
+      elif [[ $_lce_line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+        _lce_name=${_lce_line%%=*}
+        _lce_value=${_lce_line#"$_lce_name="}
+        if [[ -z $_lce_value ]]; then
+          _lce_names+=("$_lce_name")
+          _lce_values+=("")
+        elif [[ $_lce_value == \'* ]]; then
+          [[ $_lce_value =~ ^\'([^\']*)\'$ ]] || return 1
+          _lce_names+=("$_lce_name")
+          _lce_values+=("${BASH_REMATCH[1]}")
+        elif [[ $_lce_value == \"* ]]; then
+          [[ $_lce_value =~ ^\"([^\"\$\`\\]*)\"$ ]] || return 1
+          _lce_names+=("$_lce_name")
+          _lce_values+=("${BASH_REMATCH[1]}")
+        elif [[ $_lce_value == *[[:space:]\$\`\;\&\|\(\)\<\>\"\'\\~]* ]]; then
+          return 1
+        else
+          _lce_names+=("$_lce_name")
+          _lce_values+=("$_lce_value")
+        fi
+      else
+        return 1
+      fi
+    done
+  } 2>/dev/null 8<"$_lce_file" || return 1
+  local _lce_i
+  for ((_lce_i = 0; _lce_i < ${#_lce_names[@]}; _lce_i++)); do
+    export -- "${_lce_names[_lce_i]}=${_lce_values[_lce_i]}" 2>/dev/null || return 1
+  done
+  return 0
+}
+
 run_with_spawn_env() {
   if [ "${spawn_env_loaded-0}" = 1 ]; then
     "$@"
   else
-    local env_file=$live/spawn.env
     (
-      check_env_file "$env_file" >/dev/null 2>&1 || exit 1
-      set -a
-      # shellcheck disable=SC1091
-      . "$env_file"
-      set +a
+      load_checked_env_file "$live/spawn.env" || exit 1
       "$@"
     )
   fi
@@ -2163,10 +2218,11 @@ record_finished() {
   fi
   return 0
 }
-# R10-1: the spawn.env latch MUST exist before the EXIT trap is registered:
-# an exit between here and the startup source block below runs on_exit with
-# the latch still 0, and run_with_spawn_env takes the fail-closed
-# re-check/source subshell path instead of assuming a loaded environment.
+# R10-1/R11-1: the spawn.env latch MUST exist before the EXIT trap is
+# registered: an exit between here and the startup load block below runs
+# on_exit with the latch still 0, and run_with_spawn_env takes the
+# fail-closed load_checked_env_file subshell path (zero dot-source/eval)
+# instead of assuming a loaded environment.
 spawn_env_loaded=0
 trap on_exit EXIT
 
@@ -2208,14 +2264,16 @@ edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-
 integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
 unset SPAWN_INTEGRATE_DRAIN_SECS
-set -a
-# shellcheck disable=SC1091
-. "$live/spawn.env"
-set +a
-# R10-1: the single authoritative startup source is complete and the file
-# passed check_env_file at L1824 (and is the same bytes just sourced). From
-# here on run_with_spawn_env reuses this exported environment and never
-# re-sources spawn.env, even from the EXIT trap after a mid-build poison die.
+# R11-1: the single authoritative startup load goes through the strict
+# single-FD parser (zero dot-source / eval / temp file). The L1824
+# check_env_file gate above already emitted the precise file:line:why
+# diagnostics for the same bytes; the loader is the fail-closed applier that
+# guarantees only validated NAME=value pairs are exported.
+load_checked_env_file "$live/spawn.env" || die "could not load validated $live/spawn.env"
+# R10-1/R11-1: the startup load is complete and the file passed check_env_file
+# at the lock gate (and is the same bytes just loaded). From here on
+# run_with_spawn_env reuses this exported environment and never re-reads or
+# re-loads spawn.env, even from the EXIT trap after a mid-build poison die.
 spawn_env_loaded=1
 persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}

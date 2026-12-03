@@ -2664,6 +2664,7 @@ r10_deploy="$R7_DEPLOY"
 r10_readme="$R7_README"
 r10_test_self=${BASH_SOURCE[0]}
 r5_func_body run_with_spawn_env "$r5_tmpd/r10-run-env.fn"
+r5_func_body load_checked_env_file "$r5_tmpd/r11-load-env.fn"
 r5_func_body check_env_file "$r5_tmpd/r10-check-env.fn"
 r5_func_body mission_holds_json "$r5_tmpd/r10-holds-json.fn"
 r5_func_body release_owned_hold "$r5_tmpd/r10-release-own.fn"
@@ -2671,29 +2672,44 @@ r5_func_body record_finished "$r5_tmpd/r10-record-finished.fn"
 r5_func_body hold_landings "$r5_tmpd/r10-hold.fn"
 r5_func_body stop_integrator "$r5_tmpd/r10-stop.fn"
 
-# --- R10-1: latch lifecycle and the single startup source ------------------
+# --- R11-1: latch lifecycle + the single-FD validated loader ---------------
 r10_flag0=$(grep -nF 'spawn_env_loaded=0' "$r10_deploy" | head -1 | cut -d: -f1 || true)
 r10_trap_line=$(grep -nF 'trap on_exit EXIT' "$r10_deploy" | head -1 | cut -d: -f1 || true)
 r10_flag1=$(grep -nF 'spawn_env_loaded=1' "$r10_deploy" | head -1 | cut -d: -f1 || true)
-r10_start_src=$(grep -nE '^[[:space:]]*\. "\$live/spawn\.env"[[:space:]]*$' "$r10_deploy" | head -1 | cut -d: -f1 || true)
-check "R10-1 pin: spawn_env_loaded=0 is initialized before trap on_exit EXIT (lines $r10_flag0/$r10_trap_line)" \
+r11_start_load=$(grep -nF 'load_checked_env_file "$live/spawn.env" || die "could not load validated $live/spawn.env"' "$r10_deploy" | head -1 | cut -d: -f1 || true)
+check "R11-1 pin: spawn_env_loaded=0 is initialized before trap on_exit EXIT (lines $r10_flag0/$r10_trap_line)" \
   bash -c 'a=$1; b=$2; [ -n "$a$b" ] && [ "$a" -lt "$b" ]' _ "$r10_flag0" "$r10_trap_line"
-check "R10-1 pin: spawn_env_loaded=1 is set after the startup source (lines $r10_start_src/$r10_flag1)" \
-  bash -c 'a=$1; b=$2; [ -n "$a$b" ] && [ "$a" -lt "$b" ]' _ "$r10_start_src" "$r10_flag1"
-r10_real_sources=$(grep -cE '^[[:space:]]*\. "\$live/spawn\.env"[[:space:]]*$' "$r10_deploy" || true)
-check "R10-1 pin: exactly one real . \"\$live/spawn.env\" source line remains (startup), got $r10_real_sources" \
-  [ "$r10_real_sources" -eq 1 ]
+check "R11-1 pin: spawn_env_loaded=1 is set right after the R11 startup loader (lines $r11_start_load/$r10_flag1)" \
+  bash -c 'a=$1; b=$2; [ -n "$a$b" ] && [ "$a" -lt "$b" ]' _ "$r11_start_load" "$r10_flag1"
+# R11 permanently removes dot-sourcing: ZERO literal `. "$live/spawn.env"` or
+# `. "$env_file"` text anywhere in deploy.sh (code and comments alike).
+r11_dot_live=$(grep -cF '. "$live/spawn.env"' "$r10_deploy" || true)
+r11_dot_env=$(grep -cF '. "$env_file"' "$r10_deploy" || true)
+check "R11-1 pin: ZERO dot-source of \"\$live/spawn.env\" anywhere in deploy.sh (got $r11_dot_live)" \
+  [ "$r11_dot_live" -eq 0 ]
+check "R11-1 pin: ZERO dot-source of \"\$env_file\" anywhere in deploy.sh (got $r11_dot_env)" \
+  [ "$r11_dot_env" -eq 0 ]
 r10_legacy_blocks=$(grep -cF 'set -a && . "$live/spawn.env"' "$r10_deploy" || true)
-check "R10-1 pin: zero legacy one-line source blocks remain, got $r10_legacy_blocks" \
+check "R11-1 pin: zero legacy one-line source blocks remain, got $r10_legacy_blocks" \
   [ "$r10_legacy_blocks" -eq 0 ]
-check "R10-1 pin: run_with_spawn_env is defined with the mandated body" \
+check "R11-1 pin: load_checked_env_file is defined" \
+  grep -qF 'load_checked_env_file() {' "$r10_deploy"
+check "R11-1 pin: loader opens one snapshot FD via 8<\"\$_lce_file\"" \
+  grep -qF '8<"$_lce_file"' "$r10_deploy"
+check "R11-1 pin: loader rejects a non-regular /dev/fd/8 snapshot" \
+  grep -qF '[ -f /dev/fd/8 ] || return 1' "$r10_deploy"
+check "R11-1 pin: loader applies parsed pairs only via export --" \
+  grep -qF 'export -- "${_lce_names[_lce_i]}=${_lce_values[_lce_i]}"' "$r10_deploy"
+check "R11-1 pin: extracted loader body contains no dot-source or eval" \
+  bash -c '! grep -nE "(^|[[:space:]])(\.|eval)([[:space:]]|$)" "$1"' _ "$r5_tmpd/r11-load-env.fn"
+check "R11-1 pin: run_with_spawn_env is defined with the mandated body" \
   grep -qF 'run_with_spawn_env() {' "$r10_deploy"
-check "R10-1 pin: helper fast path keys on the spawn_env_loaded latch" \
+check "R11-1 pin: helper fast path keys on the spawn_env_loaded latch" \
   grep -qF 'if [ "${spawn_env_loaded-0}" = 1 ]; then' "$r5_tmpd/r10-run-env.fn"
-check "R10-1 pin: helper early path fail-closed re-checks via check_env_file in a subshell" \
-  grep -qF 'check_env_file "$env_file" >/dev/null 2>&1 || exit 1' "$r5_tmpd/r10-run-env.fn"
-check "R10-1 pin: helper early path sources the validated env file" \
-  grep -qF '. "$env_file"' "$r5_tmpd/r10-run-env.fn"
+check "R11-1 pin: helper early path loads via load_checked_env_file and exits 1 on failure" \
+  grep -qF 'load_checked_env_file "$live/spawn.env" || exit 1' "$r5_tmpd/r10-run-env.fn"
+check "R11-1 pin: helper early path no longer calls check_env_file or dot-sources" \
+  bash -c '! grep -qF "check_env_file" "$1" && ! grep -qF ". \"$env_file\"" "$1"' _ "$r5_tmpd/r10-run-env.fn"
 
 # --- R10-1: every post-startup site funnels through the helper -------------
 check "R10-1 pin: mission_holds_json calls run_with_spawn_env mission list" \
@@ -2739,6 +2755,28 @@ check "R10-3 pin: README documents the R10-2 capture fallback immune to a mid-bu
 check "R10-3 pin: README documents the truthful 7200-vs-8000 warning" \
   bash -c 'grep -qF "7200 s) is below the deploy" "$1" && grep -qF "(8000 s)" "$1"' _ "$r10_readme"
 
+# --- R11-2: README documents the zero-dot-source loader and narrowed funnel
+check "R11-2 pin: README names load_checked_env_file as the startup loader" \
+  grep -qF 'loads it exactly once at startup through' "$r10_readme"
+check "R11-2 pin: README documents the single-FD snapshot marker" \
+  grep -qF 'single file descriptor (`8<"$file"`)' "$r10_readme"
+check "R11-2 pin: README states the loader has no dot-source / eval / temp file" \
+  grep -qF 'with no `.` dot-source, no `eval` and no temp file' "$r10_readme"
+check "R11-2 pin: README narrows the funnel list to hold/landing/cleanup calls" \
+  grep -qF 'These hold, landing, and cleanup spawn CLI calls' "$r10_readme"
+check "R11-2 pin: README notes integrate --drain and staged init-db inherit env directly" \
+  bash -c 'grep -qF "spawn integrate --drain" "$1" && grep -qF "spawn.staged init-db" "$1"' _ "$r10_readme"
+check "R11-2 pin: README says deleting only the DRAIN assignment line is a valid edit" \
+  grep -qF 'is a valid edit' "$r10_readme"
+check "R11-2 pin: README says no caller override falls back to the compiled 7200 bound" \
+  grep -qF 'compiled `7200` bound' "$r10_readme"
+check "R11-2 pin: README keeps the startup-captured persisted-value diagnostic distinction" \
+  grep -qF 'it keeps the startup-captured persisted value' "$r10_readme"
+check "R11-2 pin: README documents fail-closed even under the EXIT trap set +e" \
+  grep -qF 'trap'"'"'s `set +e`' "$r10_readme"
+check "R11-2 pin: README documents the inherited caller DATABASE_URL differential" \
+  bash -c 'grep -qF "caller already exports a" "$1" && grep -qF "DATABASE_URL" "$1"' _ "$r10_readme"
+
 # --- R10-4: the updated selftest source carries the marker/Case-5 teeth -----
 check "R10-4 pin: the R9 selftest run_case explicitly sets the R10 caller markers" \
   grep -qF 'integrate_drain_env_val="$caller"' "$r10_test_self"
@@ -2747,105 +2785,215 @@ check "R10-4 pin: the R9 selftest adds the R10-2 Case 5 mid-build-86000 tooth" \
 check "R10-4 pin: the R9 selftest summary reports 5 cases" \
   grep -qF 'all 5 R9/R10 stop_integrator derivation cases passed' "$r10_test_self"
 
-# --- R10-1 behavioral teeth: the extracted helper's latch/source semantics --
+# --- R11-1 behavioral teeth: the extracted REAL loader + helper -----------
+# The R10 selftest is rewritten for R11: it runs under `set +e` exactly like
+# the deploy's EXIT-trap context, sources the extracted load_checked_env_file
+# and run_with_spawn_env bodies, and proves the complete fail-closed matrix.
 cat > "$r5_tmpd/r10-selftest.sh" <<'R10SELF'
 #!/bin/bash
-# R10-1 teeth for run_with_spawn_env against the extracted REAL helper +
-# check_env_file bodies. Proves: loaded=1 fast path execs without sourcing
-# (a cmd-sub poison in the file never runs); loaded=0 valid file passes the
-# fail-closed gate and is sourced for the child; loaded=0 cmd-sub poison is
-# rejected non-zero and its command substitution never executes; a missing
-# file fails closed.
+# R11-1 teeth for load_checked_env_file + run_with_spawn_env against the
+# extracted REAL function bodies from deploy/deploy.sh. The loader never
+# dot-sources or evals: one snapshot FD, line classification, deferred
+# `export --` application. Matrix:
+#   A. latch=1 + poisoned/deleted file -> child gets the startup env; the
+#      poison payload is inert and the child runs (the R10 P1 regression).
+#   B. latch=0 + empty / single-quoted / double-quoted / plain -> exact vals.
+#   C. latch=0 + POISON=$(touch ...) -> rc!=0; poison + child sentinels absent.
+#   D. latch=0 + missing file with inherited caller DATABASE_URL -> rc!=0 and
+#      the child never runs (fail-closed even under set +e with caller env).
+#   E. latch=0 + directory / chmod 000 unreadable -> rc!=0 child never runs.
+#   F. grammar rejection matrix (CR / export prefix / bad quotes / metachars /
+#      backslash-continued comment / garbage line).
 set -u
-work=${1:?usage: r10-selftest.sh <workdir> <run-env.fn> <check-env.fn>}
+set +e
+work=${1:?usage: r10-selftest.sh <workdir> <run-env.fn> <load-env.fn>}
 runfn=${2:?}
-checkfn=${3:?}
-# check_env_file's fail-closed message interpolates the deploy's $missions
-# global; the extracted body has no other deploy-global dependency.
-missions=r10-selftest-missions
+loadfn=${3:?}
 # shellcheck disable=SC1090
-. "$checkfn"
+. "$loadfn"
 # shellcheck disable=SC1090
 . "$runfn"
-r10f_fail=0
-r10f_ok() { printf 'r10-selftest ok: %s\n' "$1"; }
-r10f_bad() { printf 'r10-selftest FAIL: %s\n' "$1"; r10f_fail=$((r10f_fail + 1)); }
-die() { printf 'DIE|%s\n' "$*" >&2; exit 42; }
+r11f_fail=0
+r11f_n=0
+r11f_ok() { r11f_n=$((r11f_n + 1)); printf 'r11-selftest ok %02d: %s\n' "$r11f_n" "$1"; }
+r11f_bad() { r11f_fail=$((r11f_fail + 1)); printf 'r11-selftest FAIL: %s\n' "$1"; }
 
-# Write an env file whose poison line is LITERAL text: the escaped \$( keeps
-# the command substitution out of the writer shell so it can only execute if
-# a later shell actually sources the file (the bug R10-1 closes).
-write_poison_env() { # <file> <sentinel-path>
-  printf '%s\n' "POISON=\$(touch '$2')" >"$1"
+write_env() { # <file> <literal-content>
+  printf '%s\n' "$2" >"$1"
   chmod 600 "$1"
 }
 
-# Case 1: latch=1 -> direct exec; the file is never read/sourced even when it
-# carries a command-substitution poison payload.
-c1="$work/case1"; mkdir -p "$c1/live"
-write_poison_env "$c1/live/spawn.env" "$c1/pwned-c1"
-printf '%s\n' 'R10_KEEP=from-file' >>"$c1/live/spawn.env"
-live="$c1/live"; spawn_env_loaded=1
-export R10_KEEP=startup-value
+# --- A1: latch=1 + cmd-sub poison file: startup env passthrough, poison inert
+a1="$work/a1-loaded1-poison"; mkdir -p "$a1/live"
+a1_psent="$a1/pwned"; a1_csent="$a1/child-ran"
+printf '%s\n' "POISON=\$(touch '$a1_psent')" >"$a1/live/spawn.env"
+printf '%s\n' 'R11_KEEP=from-file' >>"$a1/live/spawn.env"
+chmod 600 "$a1/live/spawn.env"
+live="$a1/live"; spawn_env_loaded=1
+export R11_KEEP=startup-value R11_CHILD_SENTINEL="$a1_csent"
 rc=0
-out=$(run_with_spawn_env sh -c 'printf "%s" "$R10_KEEP"') || rc=$?
+out=$(run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"; printf "%s" "$R11_KEEP"') || rc=$?
 if [ "$rc" -ne 0 ]; then
-  r10f_bad "case1 helper rc=$rc"
+  r11f_bad "A1 loaded=1 poison helper rc=$rc"
 elif [ "$out" != "startup-value" ]; then
-  r10f_bad "case1 expected startup-value passthrough, got [$out]"
-elif [ -e "$c1/pwned-c1" ]; then
-  r10f_bad "case1 poison command substitution executed despite spawn_env_loaded=1"
+  r11f_bad "A1 expected startup-value passthrough, got [$out]"
+elif [ ! -e "$a1_csent" ]; then
+  r11f_bad "A1 child did not run"
+elif [ -e "$a1_psent" ]; then
+  r11f_bad "A1 poison command substitution executed with latch=1"
 else
-  r10f_ok "case1 loaded=1 execs with the startup env and never sources the file"
+  r11f_ok "A1 loaded=1 + poisoned file: startup env passthrough, child ran, poison inert"
 fi
 
-# Case 2: latch=0 + valid file -> gate passes, the file is sourced in the
-# helper subshell and the child sees the file-assigned value.
-c2="$work/case2"; mkdir -p "$c2/live"
-printf '%s\n' 'R10_FROM_FILE=file-value' >"$c2/live/spawn.env"
-chmod 600 "$c2/live/spawn.env"
-live="$c2/live"; spawn_env_loaded=0
-unset R10_FROM_FILE
+# --- A2: latch=1 + deleted file: child still runs on the startup environment
+a2="$work/a2-loaded1-missing"; mkdir -p "$a2/live"
+a2_csent="$a2/child-ran"
+live="$a2/live"; spawn_env_loaded=1
+export R11_KEEP=startup-value2 R11_CHILD_SENTINEL="$a2_csent"
 rc=0
-out=$(run_with_spawn_env sh -c 'printf "%s" "$R10_FROM_FILE"') || rc=$?
+out=$(run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"; printf "%s" "$R11_KEEP"') || rc=$?
 if [ "$rc" -ne 0 ]; then
-  r10f_bad "case2 helper rc=$rc"
-elif [ "$out" != "file-value" ]; then
-  r10f_bad "case2 expected file-value, got [$out]"
+  r11f_bad "A2 loaded=1 missing helper rc=$rc"
+elif [ "$out" != "startup-value2" ]; then
+  r11f_bad "A2 expected startup-value2, got [$out]"
+elif [ ! -e "$a2_csent" ]; then
+  r11f_bad "A2 child did not run despite latch=1"
 else
-  r10f_ok "case2 loaded=0 valid env file is gated and sourced for the child"
+  r11f_ok "A2 loaded=1 + deleted file: child runs on captured startup env"
 fi
 
-# Case 3: latch=0 + cmd-sub poison -> check_env_file rejects inside the
-# helper subshell; the helper returns non-zero and the payload never runs.
-c3="$work/case3"; mkdir -p "$c3/live"
-write_poison_env "$c3/live/spawn.env" "$c3/pwned-c3"
-live="$c3/live"; spawn_env_loaded=0
-if run_with_spawn_env true >/dev/null 2>&1; then
-  r10f_bad "case3 poison file was accepted by the helper fail-closed path"
-elif [ -e "$c3/pwned-c3" ]; then
-  r10f_bad "case3 poison command substitution executed around the gate"
+# --- B: latch=0 valid grammar arms -> exact values reach the child
+b_case() { # <name> <content> <expected>
+  local name=$1 content=$2 expected=$3
+  local d="$work/b-$name"; mkdir -p "$d/live"
+  write_env "$d/live/spawn.env" "$content"
+  live="$d/live"; spawn_env_loaded=0
+  unset R11_V
+  local rc=0 out
+  out=$(run_with_spawn_env sh -c 'printf "%s" "$R11_V"') || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    r11f_bad "B/$name helper rc=$rc for content $(printf '%q' "$content")"
+  elif [ "$out" != "$expected" ]; then
+    r11f_bad "B/$name expected [$expected], got [$out]"
+  else
+    r11f_ok "B/$name exact value [$expected]"
+  fi
+}
+b_case empty '' ''
+b_case single "R11_V='single quoted value'" 'single quoted value'
+b_case double 'R11_V="double quoted value"' 'double quoted value'
+b_case plain 'R11_V=plain-value' 'plain-value'
+
+# --- C: latch=0 + cmd-sub poison -> non-zero, payload + child both absent
+c="$work/c-poison"; mkdir -p "$c/live"
+c_psent="$c/pwned"; c_csent="$c/child-ran"
+printf '%s\n' "POISON=\$(touch '$c_psent')" >"$c/live/spawn.env"
+chmod 600 "$c/live/spawn.env"
+live="$c/live"; spawn_env_loaded=0
+export R11_CHILD_SENTINEL="$c_csent"
+rc=0
+run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"' >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ]; then
+  r11f_bad "C poison file accepted by the R11 fail-closed loader"
+elif [ -e "$c_psent" ]; then
+  r11f_bad "C poison command substitution executed"
+elif [ -e "$c_csent" ]; then
+  r11f_bad "C child ran despite rejected env"
 else
-  r10f_ok "case3 loaded=0 cmd-sub poison rejected fail-closed; sentinel absent"
+  r11f_ok "C loaded=0 cmd-sub poison: rc=$rc fail-closed, payload and child absent"
 fi
 
-# Case 4: latch=0 + missing file -> fail-closed non-zero.
-c4="$work/case4"; mkdir -p "$c4/live"
-live="$c4/live"; spawn_env_loaded=0
-if run_with_spawn_env true >/dev/null 2>&1; then
-  r10f_bad "case4 missing env file was accepted"
+# --- D: latch=0 + missing file + inherited caller DATABASE_URL -------------
+d="$work/d-missing"; mkdir -p "$d/live"
+d_csent="$d/child-ran"
+live="$d/live"; spawn_env_loaded=0
+export DATABASE_URL='postgres://caller:inherited@127.0.0.1:56452/never'
+export R11_CHILD_SENTINEL="$d_csent"
+rc=0
+run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"; printf "%s" "$DATABASE_URL"' >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ]; then
+  r11f_bad "D missing env accepted despite inherited DATABASE_URL"
+elif [ -e "$d_csent" ]; then
+  r11f_bad "D child ran despite missing env file"
 else
-  r10f_ok "case4 loaded=0 missing env file fails closed"
+  r11f_ok "D loaded=0 missing file + caller DATABASE_URL: rc=$rc, child never runs"
+fi
+if [ "${DATABASE_URL-}" = 'postgres://caller:inherited@127.0.0.1:56452/never' ]; then
+  r11f_ok "D caller DATABASE_URL remains exported in the parent shell"
+else
+  r11f_bad "D caller DATABASE_URL was mutated"
 fi
 
-if [ "$r10f_fail" -ne 0 ]; then
-  echo "r10-selftest: FAILURES above ($r10f_fail)"
+# --- E1: env path is a directory -> /dev/fd/8 regular-file guard rejects ----
+e1="$work/e1-dir"; mkdir -p "$e1/live/spawn.env"
+e1_csent="$e1/child-ran"
+live="$e1/live"; spawn_env_loaded=0
+export R11_CHILD_SENTINEL="$e1_csent"
+rc=0
+run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"' >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ]; then
+  r11f_bad "E1 directory-as-env accepted"
+elif [ -e "$e1_csent" ]; then
+  r11f_bad "E1 child ran for directory env"
+else
+  r11f_ok "E1 directory env rejected by /dev/fd/8 regular-file guard (rc=$rc)"
+fi
+
+# --- E2: chmod 000 unreadable -> open fails closed (root bypasses DAC) ------
+e2="$work/e2-unread"; mkdir -p "$e2/live"
+write_env "$e2/live/spawn.env" 'R11_V=secret'
+chmod 000 "$e2/live/spawn.env"
+e2_csent="$e2/child-ran"
+live="$e2/live"; spawn_env_loaded=0
+export R11_CHILD_SENTINEL="$e2_csent"
+rc=0
+run_with_spawn_env sh -c 'touch "$R11_CHILD_SENTINEL"' >/dev/null 2>&1 || rc=$?
+chmod 600 "$e2/live/spawn.env"
+if [ "$(id -u)" -eq 0 ]; then
+  r11f_ok "E2 chmod-000 tooth skipped under root (DAC override); live verification runs non-root"
+elif [ "$rc" -eq 0 ]; then
+  r11f_bad "E2 unreadable chmod-000 env accepted"
+elif [ -e "$e2_csent" ]; then
+  r11f_bad "E2 child ran for unreadable env"
+else
+  r11f_ok "E2 chmod-000 unreadable env rejected at open (rc=$rc), child absent"
+fi
+
+# --- F: grammar rejection matrix against the loader directly ----------------
+f_lines=(
+  $'FOO=bar\r'
+  'export FOO=bar'
+  "FOO='unclosed"
+  'FOO="bad$x"'
+  'FOO="bad`x`"'
+  '# comment with backslash \'
+  'notanassignment'
+  'FOO=bar; touch /tmp/x'
+  'FOO=bar baz'
+  'FOO=bar$(touch /tmp/x)'
+)
+f_i=0
+for f_line in "${f_lines[@]}"; do
+  f_i=$((f_i + 1))
+  f="$work/f-grammar-$f_i"; mkdir -p "$f/live"
+  printf '%s\n' "$f_line" >"$f/live/spawn.env"
+  chmod 600 "$f/live/spawn.env"
+  if load_checked_env_file "$f/live/spawn.env" 2>/dev/null; then
+    r11f_bad "F grammar accepted: $(printf '%q' "$f_line")"
+  else
+    r11f_ok "F grammar rejected: $(printf '%q' "$f_line")"
+  fi
+  rm -rf "$f"
+done
+
+if [ "$r11f_fail" -ne 0 ]; then
+  echo "r11-selftest: FAILURES above ($r11f_fail), assertions run=$r11f_n"
   exit 1
 fi
-echo "r10-selftest: all 4 run_with_spawn_env latch cases passed"
+echo "r11-selftest: all $r11f_n R11 loader/helper teeth passed"
 R10SELF
-check "R10 behavioral: run_with_spawn_env latch/source teeth (4 cases)" \
-  bash "$r5_tmpd/r10-selftest.sh" "$r5_tmpd/r10-work" "$r5_tmpd/r10-run-env.fn" "$r5_tmpd/r10-check-env.fn"
+check "R11 behavioral: load_checked_env_file + run_with_spawn_env matrix under set +e (A latch poison/deleted, B four quote arms, C cmd-sub poison, D missing+caller DATABASE_URL, E dir/chmod000, F grammar)" \
+  bash "$r5_tmpd/r10-selftest.sh" "$r5_tmpd/r10-work" "$r5_tmpd/r10-run-env.fn" "$r5_tmpd/r11-load-env.fn"
 
 echo "== R10 static pins done =="
 

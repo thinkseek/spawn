@@ -224,10 +224,17 @@ The stop action differs by mode:
   `stopped` is still 0 here. Deleting the whole `spawn.env` file is
   refused by the gate (the startup gate already requires the file);
   deleting only the `SPAWN_INTEGRATE_DRAIN_SECS` assignment line inside
-  an otherwise valid `spawn.env` is a valid edit and triggers the
-  unset-default path (the reader reports the key absent and
-  `stop_integrator` falls back to the startup caller capture or the
-  integrator's compiled `7200` default). The `trim_ends` helper used on
+  an otherwise valid `spawn.env` is a valid edit. At the pre-hold refresh
+  the pure byte reader reports the key absent and `hold_landings` unsets
+  the variable for hold sizing, so with no caller override the sizing
+  falls back to the integrator's compiled `7200` bound. The
+  `stop_integrator` drain-mode short-bound diagnostic is deliberately
+  different: it keeps the startup-captured persisted value
+  (`persisted_integrate_drain_set/val`) whenever the key existed at
+  startup — even if that one line was deleted mid-build — and only falls
+  back to the startup caller capture (`integrate_drain_env/val`) or to
+  `7200` when the key was already absent at startup. The `trim_ends`
+  helper used on
   `TimeoutStopUSec` and on persisted drain values strips only leading and
   trailing POSIX `[[:space:]]`; an interior CR or other control byte is
   preserved and the strict full-string span/numeric checks reject it instead
@@ -258,15 +265,21 @@ The stop action differs by mode:
   `drained: every gate that was running recorded its verdict` claim.
 
   **Round 10: the startup-validated environment funnel and the
-  startup-truth drain fallback.** The deploy validates and sources
-  `$live/spawn.env` exactly once, at startup, behind a process-wide
-  `spawn_env_loaded` latch initialized to `0` before the EXIT trap is
-  registered; immediately after the startup `set -a; . "$live/spawn.env";
-  set +a` block it sets `spawn_env_loaded=1`. Every later spawn CLI call —
-  `mission_holds_json`, `release_owned_hold`, `record_finished`, the three
-  `hold_landings` hold create/renew calls (the per-call TTL rides an
+  startup-truth drain fallback.** The deploy validates
+  `$live/spawn.env` with the strict `check_env_file` gate at the deploy
+  lock and loads it exactly once at startup through
+  `load_checked_env_file`, behind a process-wide `spawn_env_loaded`
+  latch initialized to `0` before the EXIT trap is registered;
+  immediately after the validated load returns it sets
+  `spawn_env_loaded=1`. These hold, landing, and cleanup spawn CLI calls
+  — `mission_holds_json`, `release_owned_hold`, `record_finished`, the
+  three `hold_landings` hold create/renew calls (the per-call TTL rides an
   `env SPAWN_SOURCE_HOLD_SECS=...` prefix), and the `--main`
-  `mission landing` read — goes through the `run_with_spawn_env` helper.
+  `mission landing` read — go through the `run_with_spawn_env` helper.
+  Other post-startup CLI calls — such as `spawn integrate --drain` and
+  the staged `spawn.staged init-db` migration — inherit the
+  already-loaded exported environment directly and do not re-read the
+  file.
   With `spawn_env_loaded=1` the helper execs the command directly in the
   shell that already carries the startup-validated, exported environment,
   so the EXIT cleanup (the exact-id hold release, the hold list and the
@@ -277,10 +290,23 @@ The stop action differs by mode:
   metacharacters never execute (the sentinel file is never created), the
   owned hold is still released by its exact CAS id, and
   `deploy.finished ok=false` is still written with the startup database
-  URL. On an early exit before the startup source completed (latch still
-  `0`), the helper runs the same fail-closed `check_env_file` classifier
-  inside a subshell and only then sources the file. The
-  `SPAWN_SOURCE_HOLD_SECS` TTL lookup in `hold_landings` uses the pure
+  URL. On an early exit before the startup load completed (latch still
+  `0`), the helper calls `load_checked_env_file` inside a subshell. That
+  loader opens the file once on a single file descriptor (`8<"$file"`),
+  so every line is parsed from one open snapshot with no TOCTOU window;
+  it classifies each line with the same strict NAME=value grammar as
+  `check_env_file` (a trailing CR, a backslash-continued `#` comment, an
+  `export ` prefix, an unclosed quote or a shell metacharacter is
+  rejected), accumulates the parsed pairs, and applies them only after
+  the whole file validates, via individual `export -- NAME=value` calls
+  — with no `.` dot-source, no `eval` and no temp file. Any open
+  failure, a non-regular file such as a directory, an unreadable file
+  (`chmod 000`), a syntax rejection or an `export` failure makes the
+  loader return 1 before any variable is exported; the helper's subshell
+  then exits 1 and the requested CLI never runs, even under the EXIT
+  trap's `set +e` and even when the caller already exports a
+  `DATABASE_URL`. The `SPAWN_SOURCE_HOLD_SECS` TTL lookup in
+  `hold_landings` uses the pure
   `read_env_var_from_file` byte reader instead of a sourcing subshell.
   Separately, the `stop_integrator` short-bound diagnostic no longer reads
   the live `SPAWN_INTEGRATE_DRAIN_SECS` shell variable in the
