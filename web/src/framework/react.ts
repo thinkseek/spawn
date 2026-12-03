@@ -17,7 +17,10 @@ import type { ResourceSnapshot, ResourceStore } from "./store.ts";
  * during render before this hook runs, and the store's cached (or
  * deterministic idle) snapshot is safe to read under `renderToStaticMarkup`;
  * effects (and therefore the retain claim / fetch) never run there. */
-export function useResource<T>(store: ResourceStore, url: string): ResourceSnapshot<T> {
+export function useResource<T, TSignal = unknown, TTopic extends string = string>(
+  store: ResourceStore<TSignal, TTopic>,
+  url: string,
+): ResourceSnapshot<T> {
   useEffect(() => store.retain(url), [store, url]);
   const getSnapshot = () => store.getSnapshot<T>(url);
   return useSyncExternalStore((onChange) => store.subscribe(onChange), getSnapshot, getSnapshot);
@@ -25,6 +28,9 @@ export function useResource<T>(store: ResourceStore, url: string): ResourceSnaps
 
 /** The effective data of a resource (`snapshot.data`), for components that
  * render only the model. */
-export function useResourceData<T>(store: ResourceStore, url: string): T | null {
-  return useResource<T>(store, url).data;
+export function useResourceData<T, TSignal = unknown, TTopic extends string = string>(
+  store: ResourceStore<TSignal, TTopic>,
+  url: string,
+): T | null {
+  return useResource<T, TSignal, TTopic>(store, url).data;
 }

@@ -131,7 +131,14 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding");
   assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
   const homeResourceSrc = readFileSync(new URL("../src/homeResource.ts", import.meta.url), "utf8");
-  assert.match(homeResourceSrc, /useResource<Home>\(appStore, HOME_URL\)/);
+  // Wave 6 Slice 1 decouples `ResourceStore` on `TSignal`/`TTopic`; the Home
+  // binding threads the app-shell `LiveSignal`/`LiveTopic` generics explicitly.
+  // The ratchet still pins the essential binding: Home through the shared
+  // `appStore` singleton at `HOME_URL`.
+  assert.match(
+    homeResourceSrc,
+    /useResource<Home(?:\s*,\s*LiveSignal\s*,\s*LiveTopic)?>\(appStore,\s*HOME_URL\)/,
+  );
   const appStoreSrc = readFileSync(new URL("../src/appStore.ts", import.meta.url), "utf8");
   assert.ok(appStoreSrc.includes("url: HOME_URL"), "appStore registers the /api/home resource");
   assert.ok(

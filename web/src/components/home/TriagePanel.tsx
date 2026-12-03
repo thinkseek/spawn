@@ -175,6 +175,13 @@ export function useTriage(acts: readonly HomeActionItem[]): TriageController {
   // createTriageKeyDownHandler so the same handler is unit-tested.
   const enabled = acts.length > 0 || state.armed !== null;
   useEffect(() => {
+    // Issue #484 item 3: with an empty queue and no pending arm there is
+    // nothing to triage, so do NOT install the window keydown layer at all
+    // (the effect re-runs on the `enabled` flip and attaches/detaches the
+    // same factory-bound listener). The pure handler itself also passes
+    // every key through on an empty queue; this keeps the global listener
+    // (and its focus/modal queries) off the page in the empty state.
+    if (!enabled) return;
     const onKeyDown = createTriageKeyDownHandler({
       state: () => stateRef.current,
       queue: () => actsRef.current,
