@@ -559,3 +559,13 @@ world::tests::cas_push_rejects_unknown_or_non_descendant_commits
 world::tests::is_ancestor_accepts_long_honest_chain_to_recorded_root
 world::tests::is_ancestor_rejects_broken_parent_tail_even_when_ancestor_reached
 world::tests::is_ancestor_rejects_cycles_containing_the_queried_ancestor
+#
+# Wave 4 W1a: spawn-host internalized the sandbox wire and deleted the
+# spawn-sandbox profile, execution-plan, prepared-launch, and real-exec seams.
+# The remaining nine engine-view tests retain native planning, strict pin
+# verification, non-UTF-8 behavior, and native argv round trips.
+engine_view::tests::engines::r1_strict_isolation_and_microvm_plan_fail_closed
+engine_view::tests::engines::r5_p1_1_bwrap_view_prepare_launch_fd_pin_real_exec
+engine_view::tests::engines::r6_p1_1_host_pin_argv_index_shifts_off_program_word
+engine_view::tests::engines::r6_p2_6_exit_file_reaches_workload_real_exec
+engine_view::tests::engines::r6_p2_6_exit_file_verbatim_when_canonical_none

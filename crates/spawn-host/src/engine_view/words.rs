@@ -3,7 +3,7 @@
 //!
 //! Every word is a native [`OsString`]: path arguments are pushed as
 //! `Path::as_os_str().to_owned()` and mount specs are serialized by
-//! [`spawn_sandbox::emit_mount_args_os`], so non-UTF-8 paths survive the
+//! [`super::sandbox_wire::emit_mount_args_os`], so non-UTF-8 paths survive the
 //! native plan byte-for-byte. The strict UTF-8 projection happens only in
 //! [`BwrapView::plan`](super::BwrapView::plan).
 
@@ -11,12 +11,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use spawn_core::port::ViewedLaunch;
-use spawn_sandbox::{MountSpec, emit_mount_args_os};
 
 use super::bwrap::{BwrapView, Mask};
 use super::contexts::{EngineDataPlan, PlannedBinds};
 use super::engines::ViewEngine;
 use super::mirror::emit_root_mirror_for_target;
+use super::sandbox_wire::{PinnedMount, WireMount, emit_mount_args_os};
 
 impl BwrapView {
     /// Build the root filesystem prefix and namespace flags.
@@ -29,7 +29,7 @@ impl BwrapView {
         if let Some(target) = &self.config.canonical_workspace {
             match std::fs::symlink_metadata(target) {
                 Ok(meta) if meta.is_dir() => {
-                    prefix_mounts.push(MountSpec::RoBind {
+                    prefix_mounts.push(WireMount::RoBind {
                         src: PathBuf::from("/"),
                         dst: PathBuf::from("/"),
                     });
@@ -48,12 +48,12 @@ impl BwrapView {
                 }
             }
         } else {
-            prefix_mounts.push(MountSpec::RoBind {
+            prefix_mounts.push(WireMount::RoBind {
                 src: PathBuf::from("/"),
                 dst: PathBuf::from("/"),
             });
         }
-        prefix_mounts.extend([MountSpec::Dev, MountSpec::Proc]);
+        prefix_mounts.extend([WireMount::Dev, WireMount::Proc]);
         emit_mount_args_os(&prefix_mounts, words).map_err(|err| err.to_string())?;
         words.push(OsString::from("--die-with-parent"));
         words.push(OsString::from("--unshare-pid"));
@@ -139,12 +139,12 @@ impl BwrapView {
     ) -> Result<(), String> {
         let mut head_mounts = Vec::with_capacity(binds.host_inherit_binds.len() + 1);
         for (src, dest) in binds.host_inherit_binds {
-            head_mounts.push(MountSpec::RoBind {
+            head_mounts.push(WireMount::RoBind {
                 src: src.clone(),
                 dst: dest.clone(),
             });
         }
-        head_mounts.push(MountSpec::RwBind {
+        head_mounts.push(WireMount::RwBind {
             src: binds.workspace_src.to_path_buf(),
             dst: binds.workspace_dest.to_path_buf(),
         });
@@ -190,7 +190,7 @@ impl BwrapView {
                 );
                 let mut none_masks = Vec::new();
                 if engine == Some(ViewEngine::Claude) && binds.mask_claude_cc_socks {
-                    none_masks.push(MountSpec::Tmpfs {
+                    none_masks.push(WireMount::Tmpfs {
                         dst: binds.engine_home.join("cc-socks"),
                         size_bytes: None,
                     });
@@ -224,19 +224,19 @@ impl BwrapView {
             Vec::with_capacity(binds.extra_binds.len() + binds.engine_ro_binaries.len());
         for (resolved, writable) in binds.extra_binds {
             if *writable {
-                tail_mounts.push(MountSpec::RwBind {
+                tail_mounts.push(WireMount::RwBind {
                     src: resolved.clone(),
                     dst: resolved.clone(),
                 });
             } else {
-                tail_mounts.push(MountSpec::RoBind {
+                tail_mounts.push(WireMount::RoBind {
                     src: resolved.clone(),
                     dst: resolved.clone(),
                 });
             }
         }
         for (src, dest) in binds.engine_ro_binaries {
-            tail_mounts.push(MountSpec::RoBind {
+            tail_mounts.push(WireMount::RoBind {
                 src: src.clone(),
                 dst: dest.clone(),
             });
@@ -250,11 +250,11 @@ impl BwrapView {
         directories: &[PathBuf],
         files: &[PathBuf],
         words: &mut Vec<OsString>,
-    ) -> Result<(Vec<Mask>, Vec<spawn_sandbox::PinnedMount>), String> {
+    ) -> Result<(Vec<Mask>, Vec<PinnedMount>), String> {
         let mut masks = Vec::with_capacity(directories.len() + files.len());
         let mut mounts = Vec::with_capacity(directories.len() + files.len());
         for dir in directories {
-            mounts.push(spawn_sandbox::MountSpec::Tmpfs {
+            mounts.push(WireMount::Tmpfs {
                 dst: dir.clone(),
                 size_bytes: None,
             });
@@ -263,7 +263,7 @@ impl BwrapView {
         if !files.is_empty() {
             let empty = self.empty_file()?;
             for file in files {
-                mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                mounts.push(WireMount::MaskFile {
                     empty_file: empty.clone(),
                     dst: file.clone(),
                 });
