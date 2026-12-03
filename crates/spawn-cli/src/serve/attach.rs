@@ -1715,6 +1715,42 @@ fn prefix_drain_barrier_handoff(key: &str) {
     }
 }
 
+/// R13 F5: outcome of the bounded pipelined-prefix drain. A partial prefix
+/// followed by an I/O error is a hard failure: the caller must reset the
+/// leased client instead of splicing the incomplete bytes onto the relay
+/// tail and entering the session loop.
+#[derive(Debug)]
+enum PrefixDrainError {
+    /// More than `max_pipeline` bytes arrived. The reader was capped at
+    /// `max_pipeline + 1`, so the collected length carries the overflow
+    /// witness (`len > cap`).
+    TooLarge { len: usize, cap: u64 },
+    /// The underlying reader failed mid-drain; any collected prefix is
+    /// incomplete and must never be spliced into the lease tail.
+    Io(io::Error),
+}
+
+/// Drain the upgrade prefix from `reader`, bounded to `max_pipeline` bytes.
+///
+/// Reads through [`io::Read::take`] with a limit of `max_pipeline + 1` so
+/// an over-cap prefix is detectable by length while the overflow byte is
+/// still collected as a witness. Any read error is surfaced as
+/// [`PrefixDrainError::Io`] even when some bytes were already read.
+fn drain_upgrade_prefix(
+    reader: &mut dyn io::Read,
+    max_pipeline: u64,
+) -> Result<Vec<u8>, PrefixDrainError> {
+    let mut prefix = Vec::new();
+    match io::Read::take(reader, max_pipeline + 1).read_to_end(&mut prefix) {
+        Ok(_read) if prefix.len() as u64 > max_pipeline => Err(PrefixDrainError::TooLarge {
+            len: prefix.len(),
+            cap: max_pipeline,
+        }),
+        Ok(_read) => Ok(prefix),
+        Err(error) => Err(PrefixDrainError::Io(error)),
+    }
+}
+
 /// The spawned `serve-attach` session thread: ordered two-phase upgrade
 /// handoff through the relay with a per-handoff CSPRNG grant nonce, bounded
 /// pipeline-prefix drain, then the RFC 6455 session loop. The `ActiveSession`
@@ -1808,10 +1844,10 @@ fn run_attach_thread(
 
     // Drain the ordered prefix held by tiny_http's header BufReader and the
     // bridge kernel until the relay shuts its bridge write side at grant
-    // (EOF). Cap at MAX_PIPELINED_UPGRADE+1; more is a desync/abuse.
-    let mut prefix = Vec::new();
-    let drain_result =
-        io::Read::take(upgraded.stream_mut(), MAX_PIPELINED_UPGRADE + 1).read_to_end(&mut prefix);
+    // (EOF). Cap at MAX_PIPELINED_UPGRADE+1; more is a desync/abuse. R13 F5:
+    // the extracted helper distinguishes overflow from a mid-drain I/O error;
+    // either is a hard fail that resets the leased client below.
+    let drain = drain_upgrade_prefix(upgraded.stream_mut(), MAX_PIPELINED_UPGRADE);
     // R10 F4: release tiny_http's upgraded SequentialWriter/reader (stream
     // field) and THEN the in-flight guard immediately after the drain, before
     // the pipeline cap checks and the long-lived run_session on the leased
@@ -1828,21 +1864,24 @@ fn run_attach_thread(
     prefix_drain_barrier_handoff(key);
     drop(upgraded);
     let max_pipeline = usize::try_from(MAX_PIPELINED_UPGRADE).expect("the pipeline cap is 128 KiB");
-    let too_large = prefix.len() > max_pipeline;
-    match drain_result {
-        Ok(_) if !too_large => {}
-        Ok(_) => {
+    // R13 F5: on ANY drain error — overflow OR a partial-prefix I/O failure —
+    // reset the leased client and return immediately. The incomplete prefix
+    // must never be spliced onto `lease.trailing` or fed to run_session.
+    let mut prefix = match drain {
+        Ok(prefix) => prefix,
+        Err(PrefixDrainError::TooLarge { len, cap }) => {
+            eprintln!(
+                "serve-attach: pipelined prefix exceeds {cap} bytes (collected {len}); resetting"
+            );
             reset_with_linger_zero(lease.client);
             return;
         }
-        Err(error) => {
-            eprintln!("serve-attach: pipelined prefix drain: {error}");
-            if too_large {
-                reset_with_linger_zero(lease.client);
-                return;
-            }
+        Err(PrefixDrainError::Io(error)) => {
+            eprintln!("serve-attach: pipelined prefix drain failed: {error}; resetting");
+            reset_with_linger_zero(lease.client);
+            return;
         }
-    }
+    };
     // R3 P1-4: enforce the COMBINED cap before concatenating the relay's
     // frozen client→bridge tail: prefix (tiny_http BufReader + bridge) plus
     // lease.trailing must fit MAX_PIPELINED_UPGRADE (= MAX_CLIENT_BUF).
@@ -2731,6 +2770,151 @@ fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool
     (client_events, herdr_events, push_herdr)
 }
 
+/// R13 F4: the mutable session state touched while draining decoded client
+/// events and running the cap-aware client read turn. Bundling the mutable
+/// references lets the read loop drain ALL complete decoder events
+/// immediately after every chunk (and once before the first live read)
+/// without duplicating the event match or holding overlapping borrows.
+struct ClientEventCtx<'a> {
+    out: &'a mut WsOut,
+    herdr: &'a mut HerdrAttachStream,
+    close_sent: &'a mut bool,
+    closing: &'a mut Option<CloseDown>,
+    client_echoed_close: &'a mut bool,
+    pending_ack: &'a mut u64,
+    ack_stall_since: &'a mut Option<Instant>,
+    protocol_failure: &'a mut Option<WsProtocolError>,
+    herdr_dead: &'a mut bool,
+}
+
+impl ClientEventCtx<'_> {
+    /// Handle one decoded inbound event. Returns `true` when a protocol
+    /// failure was recorded (the caller must stop the read/drain turn and
+    /// run the terminal close path).
+    fn handle_event(&mut self, event: WsEvent) -> bool {
+        match event {
+            WsEvent::Text(data) => {
+                if *self.close_sent {
+                    return false;
+                }
+                match parse_ack(&data) {
+                    Some(ack)
+                        if ack >= 1 && ack <= *self.pending_ack && u32::try_from(ack).is_ok() =>
+                    {
+                        *self.pending_ack -= ack;
+                        let credit = u32::try_from(ack).expect("guard proved u32");
+                        self.herdr.queue_credit(credit);
+                        // A valid ack is progress: restart the ack stall
+                        // window, or clear it once fully acked.
+                        *self.ack_stall_since = if *self.pending_ack == 0 {
+                            None
+                        } else {
+                            Some(Instant::now())
+                        };
+                    }
+                    _ => {
+                        self.herdr.queue_close();
+                        begin_close(
+                            self.out,
+                            self.close_sent,
+                            self.closing,
+                            CLOSE_POLICY,
+                            b"only {\"type\":\"ack\",\"bytes\":n} is accepted",
+                            Instant::now(),
+                            CloseQueue::TruncateToCurrentFrame,
+                        );
+                    }
+                }
+            }
+            WsEvent::Binary(_) => {
+                if !*self.close_sent {
+                    self.herdr.queue_close();
+                    begin_close(
+                        self.out,
+                        self.close_sent,
+                        self.closing,
+                        CLOSE_POLICY,
+                        b"binary frames are not accepted on an observe session",
+                        Instant::now(),
+                        CloseQueue::TruncateToCurrentFrame,
+                    );
+                }
+            }
+            WsEvent::Ping(payload) => {
+                // R9 P1-1: after the terminal Close is queued we must not
+                // answer further client Pings. A Pong queued here would be a
+                // positive flush write that (under the R8 renewal rule) kept
+                // moving the close-grace anchor indefinitely while a client
+                // spammed Pings and never echoed the Close. Post-Close Pings
+                // are discarded, mirroring the Text arm's `close_sent` gate.
+                if *self.close_sent {
+                    return false;
+                }
+                if !self.out.push_pong(&payload) {
+                    *self.protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
+                    return true;
+                }
+            }
+            WsEvent::Pong(_) => {}
+            WsEvent::Close { code } => {
+                *self.client_echoed_close = true;
+                self.herdr.queue_close();
+                if !*self.close_sent {
+                    *self.close_sent = true;
+                    // Echo the client's close code with no reason; the
+                    // terminal frame is cap-exempt so a backed-up queue
+                    // cannot swallow the handshake echo.
+                    self.out
+                        .push_terminal_close(code.unwrap_or(CLOSE_NORMAL), &[]);
+                    *self.closing = Some(CloseDown {
+                        since: Instant::now(),
+                        wait_echo: false,
+                        // R8 P1-1: the browser's own Close echo is appended
+                        // behind already-queued output frames; an actively
+                        // draining slow reader may extend the grace until
+                        // they flush.
+                        extend_on_progress: true,
+                    });
+                }
+            }
+        }
+        self.protocol_failure.is_some()
+    }
+
+    /// Drain every complete event currently held by `decoder`. Returns
+    /// `true` if a protocol failure was recorded (including a decoder parse
+    /// error); the caller must break its read loop and take the failure
+    /// close path.
+    fn drain(&mut self, decoder: &mut WsDecoder) -> bool {
+        loop {
+            match decoder.next_event() {
+                Ok(Some(event)) => {
+                    if self.handle_event(event) {
+                        return true;
+                    }
+                }
+                Ok(None) => return false,
+                Err(error) => {
+                    *self.protocol_failure = Some(error);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// R6 P2-3 / R13 F4: the client's write side reached EOF (Ok(0) read).
+    /// Mark the half-close, detach the herdr direction with a queued CLOSE
+    /// and best-effort flush it now; the decoder drain still runs over bytes
+    /// read in the same batch (a WS Close may be piggy-backed on the FIN).
+    fn on_client_half_close(&mut self) {
+        self.herdr.queue_close();
+        if !*self.herdr_dead && self.herdr.flush_outbound().is_err() {
+            eprintln!("serve-attach: herdr outbound flush on client half-close failed");
+            *self.herdr_dead = true;
+        }
+    }
+}
+
 /// Run one observe session until the client or herdr side ends it.
 #[allow(clippy::too_many_lines)]
 fn run_session(
@@ -3032,41 +3216,84 @@ fn run_session(
             }
         }
 
-        // Read every available client byte, pausing at the decoder buffer cap
-        // so the event loop can consume complete frames first. R6 P2-3: once
-        // the client's write side has reached EOF there is nothing more to
-        // read (the poll mask also drops IN); keep the gate explicit so a
-        // stale HUP/ERR revents cannot re-enter the read loop.
-        if !client_read_eof
+        // R13 F4: bundle the session state touched by event handling so the
+        // decoder is drained BEFORE the first live read and immediately after
+        // every read chunk. The previous shape read up to 16 KiB into the
+        // decoder first and only then drained events; a legal prefix near
+        // MAX_CLIENT_BUF (e.g. ~1040 masked 120-byte Pings = 131040 bytes,
+        // leaving 32 bytes) left no room for the next valid frame, so
+        // `decoder.push` tripped the 128 KiB cap and the session answered
+        // 1009 even though every frame was well-formed and the control
+        // frames should have been answered.
+        let mut event_ctx = ClientEventCtx {
+            out: &mut out,
+            herdr,
+            close_sent: &mut close_sent,
+            closing: &mut closing,
+            client_echoed_close: &mut client_echoed_close,
+            pending_ack: &mut pending_ack,
+            ack_stall_since: &mut ack_stall_since,
+            protocol_failure: &mut protocol_failure,
+            herdr_dead: &mut herdr_dead,
+        };
+
+        // 1) Drain every complete event already buffered (the upgrade prefix
+        // / leased trailing bytes) BEFORE issuing any live read.
+        let mut turn_failed = event_ctx.drain(&mut decoder);
+
+        // 2) Cap-aware live read turn. Each read length is bounded by the
+        // decoder's remaining capacity; the per-turn byte budget
+        // (MAX_CLIENT_BUF) makes a continuous control-frame stream yield to
+        // the outer deadline / draining latch / flush / herdr poll.
+        let mut bytes_read_this_turn: usize = 0;
+        if !turn_failed
+            && !client_read_eof
             && client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
         {
-            loop {
-                if decoder.buffer_len() >= MAX_CLIENT_BUF {
+            'read_turn: loop {
+                if event_ctx.protocol_failure.is_some() {
+                    turn_failed = true;
                     break;
                 }
-                match client.read(&mut read_chunk) {
+                let remaining = MAX_CLIENT_BUF.saturating_sub(decoder.buffer_len());
+                if remaining == 0 {
+                    // The pre-read and per-chunk drains reclaim decoder space
+                    // after every complete event; reaching zero here means a
+                    // single event exceeds the cap or the decoder is wedged —
+                    // fail 1009 instead of overflowing the buffer.
+                    *event_ctx.protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
+                    turn_failed = true;
+                    break;
+                }
+                let read_len = remaining.min(read_chunk.len());
+                match client.read(&mut read_chunk[..read_len]) {
                     Ok(0) => {
                         // First FIN: mark the half-close, detach the herdr
                         // direction with a queued CLOSE and best-effort flush
-                        // it now. We do NOT return here: the decoder event
-                        // loop below still runs over bytes read in this same
-                        // batch (a WS Close frame may be piggy-backed on the
-                        // FIN), and the drain block after it flushes the
-                        // echo/tail before exit.
+                        // it now. We do NOT return here: the drain sweep
+                        // below still processes a WS Close frame piggy-backed
+                        // on the FIN, and the half-close tail block flushes
+                        // the echo before exit.
                         client_read_eof = true;
-                        herdr.queue_close();
-                        if !herdr_dead && herdr.flush_outbound().is_err() {
-                            eprintln!(
-                                "serve-attach: herdr outbound flush on client half-close failed"
-                            );
-                            herdr_dead = true;
-                        }
+                        event_ctx.on_client_half_close();
                         break;
                     }
                     Ok(read) => {
+                        bytes_read_this_turn += read;
                         if let Err(error) = decoder.push(&read_chunk[..read]) {
-                            protocol_failure = Some(error);
+                            *event_ctx.protocol_failure = Some(error);
+                            turn_failed = true;
                             break;
+                        }
+                        // Drain ALL complete events before reading again:
+                        // answer Pings / act on Close / reclaim decoder
+                        // capacity immediately.
+                        if event_ctx.drain(&mut decoder) {
+                            turn_failed = true;
+                            break;
+                        }
+                        if bytes_read_this_turn >= MAX_CLIENT_BUF {
+                            break 'read_turn;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -3079,102 +3306,17 @@ fn run_session(
             }
         }
 
-        // Process all complete inbound WS events.
-        loop {
-            match decoder.next_event() {
-                Ok(Some(event)) => match event {
-                    WsEvent::Text(data) => {
-                        if close_sent {
-                            continue;
-                        }
-                        match parse_ack(&data) {
-                            Some(ack)
-                                if ack >= 1 && ack <= pending_ack && u32::try_from(ack).is_ok() =>
-                            {
-                                pending_ack -= ack;
-                                let credit = u32::try_from(ack).expect("guard proved u32");
-                                herdr.queue_credit(credit);
-                                // A valid ack is progress: restart the ack
-                                // stall window, or clear it once fully acked.
-                                ack_stall_since = if pending_ack == 0 {
-                                    None
-                                } else {
-                                    Some(Instant::now())
-                                };
-                            }
-                            _ => {
-                                herdr.queue_close();
-                                begin_close(
-                                    &mut out,
-                                    &mut close_sent,
-                                    &mut closing,
-                                    CLOSE_POLICY,
-                                    b"only {\"type\":\"ack\",\"bytes\":n} is accepted",
-                                    Instant::now(),
-                                    CloseQueue::TruncateToCurrentFrame,
-                                );
-                            }
-                        }
-                    }
-                    WsEvent::Binary(_) => {
-                        if !close_sent {
-                            herdr.queue_close();
-                            begin_close(
-                                &mut out,
-                                &mut close_sent,
-                                &mut closing,
-                                CLOSE_POLICY,
-                                b"binary frames are not accepted on an observe session",
-                                Instant::now(),
-                                CloseQueue::TruncateToCurrentFrame,
-                            );
-                        }
-                    }
-                    WsEvent::Ping(payload) => {
-                        // R9 P1-1: after the terminal Close is queued we must
-                        // not answer further client Pings. A Pong queued here
-                        // would be a positive flush write that (under the R8
-                        // renewal rule) kept moving the close-grace anchor
-                        // indefinitely while a client spammed Pings and never
-                        // echoed the Close. Post-Close Pings are discarded,
-                        // mirroring the Text arm's `close_sent` gate.
-                        if close_sent {
-                            continue;
-                        }
-                        if !out.push_pong(&payload) {
-                            protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
-                            break;
-                        }
-                    }
-                    WsEvent::Pong(_) => {}
-                    WsEvent::Close { code } => {
-                        client_echoed_close = true;
-                        herdr.queue_close();
-                        if !close_sent {
-                            close_sent = true;
-                            // Echo the client's close code with no reason;
-                            // the terminal frame is cap-exempt so a backed-up
-                            // queue cannot swallow the handshake echo.
-                            out.push_terminal_close(code.unwrap_or(CLOSE_NORMAL), &[]);
-                            closing = Some(CloseDown {
-                                since: Instant::now(),
-                                wait_echo: false,
-                                // R8 P1-1: the browser's own Close echo is
-                                // appended behind already-queued output
-                                // frames; an actively draining slow reader
-                                // may extend the grace until they flush.
-                                extend_on_progress: true,
-                            });
-                        }
-                    }
-                },
-                Ok(None) => break,
-                Err(error) => {
-                    protocol_failure = Some(error);
-                    break;
-                }
-            }
+        // 3) Final sweep for any complete event completed after the last
+        // drain (each push already drains; this also covers the budget-break
+        // and zero-new-read paths).
+        if !turn_failed && event_ctx.drain(&mut decoder) {
+            turn_failed = true;
         }
+        // `event_ctx`'s mutable borrows of the session locals end at this
+        // last use (NLL); the terminal close path below takes those locals
+        // directly. An explicit `drop(event_ctx)` is a no-op (the context
+        // holds only references) and is rejected by clippy::drop_non_drop.
+
         if let Some(error) = protocol_failure.take() {
             herdr.queue_close();
             begin_close(
@@ -6608,5 +6750,255 @@ mod tests {
         );
         drop(recorded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Walk server→client (unmasked) WebSocket frames, returning
+    /// `(opcode, decoded_payload)`. Stops at the first truncated tail.
+    fn r13_walk_ws_frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let mut i = 0;
+        while i + 2 <= bytes.len() {
+            let opcode = bytes[i] & 0x0F;
+            let masked = bytes[i + 1] & 0x80 != 0;
+            let len_bits = bytes[i + 1] & 0x7F;
+            let mut header_len = 2_usize;
+            let payload_len = match len_bits.cmp(&126) {
+                std::cmp::Ordering::Less => len_bits as usize,
+                std::cmp::Ordering::Equal => {
+                    if i + 4 > bytes.len() {
+                        break;
+                    }
+                    header_len = 4;
+                    u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize
+                }
+                std::cmp::Ordering::Greater => {
+                    if i + 10 > bytes.len() {
+                        break;
+                    }
+                    header_len = 10;
+                    let len64 = u64::from_be_bytes([
+                        bytes[i + 2],
+                        bytes[i + 3],
+                        bytes[i + 4],
+                        bytes[i + 5],
+                        bytes[i + 6],
+                        bytes[i + 7],
+                        bytes[i + 8],
+                        bytes[i + 9],
+                    ]);
+                    // Test fixtures never carry a 64-bit length; the fallible
+                    // conversion keeps the walker portable to 32-bit targets.
+                    usize::try_from(len64).expect("test WS frame length fits usize")
+                }
+            };
+            let mask_len = if masked { 4 } else { 0 };
+            let payload_start = i + header_len + mask_len;
+            let payload_end = payload_start + payload_len;
+            if payload_end > bytes.len() {
+                break;
+            }
+            let mut payload = bytes[payload_start..payload_end].to_vec();
+            if masked {
+                let mask = &bytes[i + header_len..i + header_len + 4];
+                for (index, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[index % 4];
+                }
+            }
+            frames.push((opcode, payload));
+            i = payload_end;
+        }
+        frames
+    }
+
+    /// R13 F4 regression: a LEGAL prefix sitting within 32 bytes of the
+    /// 128 KiB decoder cap (1040 masked 120-byte Pings = 131040 B) must be
+    /// drained/answered BEFORE the live 16 KiB burst is read. The old
+    /// read-first shape pushed the burst into the still-full decoder, tripped
+    /// `MAX_CLIENT_BUF` and answered 1009 (`88 02 03 F1`) instead of echoing
+    /// the final Close(1000) (`88 02 03 E8`) and returning 1170 Pongs.
+    #[test]
+    // Single end-to-end acceptance scenario (prefix setup + live burst +
+    // frame-walk assertions); splitting it would obscure the regression.
+    #[allow(clippy::too_many_lines)]
+    fn r13_f4_near_cap_legal_prefix_then_live_burst_close_is_clean() {
+        use std::net::{Shutdown, TcpListener};
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("HerdrAttachStream::open against mock core");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let mut browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        let reader_stream = browser
+            .try_clone()
+            .expect("clone browser stream for the concurrent reader");
+        let _ = reader_stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let reader = std::thread::spawn(move || {
+            let mut stream = reader_stream;
+            let mut seen = Vec::new();
+            let mut buf = [0_u8; 16 * 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => seen.extend_from_slice(&buf[..read]),
+                }
+            }
+            seen
+        });
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+
+        // Legal near-cap prefix delivered as the primed `trailing` buffer
+        // (exactly what run_attach_thread splices from the upgrade drain +
+        // lease tail).
+        let mask = [0x0A, 0x1B, 0x2C, 0x3D];
+        let ping_payload = vec![0x5A_u8; 120];
+        let mut prefix = Vec::with_capacity(1040 * 126);
+        for _ in 0..1040 {
+            prefix.extend_from_slice(&masked_frame(OP_PING, true, &ping_payload, mask));
+        }
+        assert_eq!(prefix.len(), 131_040, "1040 * 126-byte Ping frames");
+        assert!(prefix.len() < MAX_CLIENT_BUF);
+        assert!(MAX_CLIENT_BUF - prefix.len() < 64, "only 32 B headroom");
+
+        // Live burst already queued in the socket before the session runs:
+        // 130 more 120-byte masked Pings (16380 B) + masked Close(1000)
+        // (8 B) = 16388 B, followed by the TCP FIN.
+        let mut burst = Vec::with_capacity(16_388);
+        for _ in 0..130 {
+            burst.extend_from_slice(&masked_frame(OP_PING, true, &ping_payload, mask));
+        }
+        burst.extend_from_slice(&masked_frame(OP_CLOSE, true, &[0x03, 0xE8], mask));
+        assert_eq!(burst.len(), 16_388);
+        browser
+            .write_all(&burst)
+            .expect("write the live Ping+Close burst");
+        browser
+            .shutdown(Shutdown::Write)
+            .expect("half-close browser write side after the burst");
+
+        run_session(client, &mut herdr, prefix, "t1", StreamDeadline::Unbounded);
+
+        let seen = reader.join().expect("concurrent browser reader thread");
+
+        // The session must NOT have emitted a 1009 close anywhere.
+        assert!(
+            !r6_contains(&seen, &[0x88, 0x02, 0x03, 0xF1]),
+            "R13 F4 regression: session answered 1009 (88 02 03 f1) in {seen_len} bytes",
+            seen_len = seen.len()
+        );
+        // The clean Close(1000) echo must be present.
+        assert!(
+            r6_contains(&seen, &[0x88, 0x02, 0x03, 0xE8]),
+            "expected clean Close(1000) echo (88 02 03 e8) in {} bytes",
+            seen.len()
+        );
+
+        let frames = r13_walk_ws_frames(&seen);
+        let pongs: Vec<&(u8, Vec<u8>)> = frames
+            .iter()
+            .filter(|(opcode, _)| *opcode == OP_PONG)
+            .collect();
+        assert_eq!(
+            pongs.len(),
+            1170,
+            "1040 prefix Pings + 130 live Pings must each get a Pong; frames={}",
+            frames.len()
+        );
+        assert!(
+            pongs
+                .iter()
+                .all(|(_, payload)| payload.len() == 120 && payload.iter().all(|&b| b == 0x5A)),
+            "every Pong must echo the full 120-byte Ping payload"
+        );
+        let close_codes: Vec<u16> = frames
+            .iter()
+            .filter(|(opcode, payload)| *opcode == OP_CLOSE && payload.len() >= 2)
+            .map(|(_, payload)| u16::from_be_bytes([payload[0], payload[1]]))
+            .collect();
+        assert_eq!(
+            close_codes,
+            vec![1000],
+            "the only terminal Close must be the echoed 1000, never 1009"
+        );
+
+        // The mock core observed the channel-7 WIRE_CLOSE.
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "expected channel-7 WIRE_CLOSE, recorded={recorded:?}"
+        );
+        drop(recorded);
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reader that yields `partial` bytes (< the drain cap) and then fails
+    /// with a deterministic I/O error.
+    struct R13PartialThenIoReader {
+        partial: Vec<u8>,
+        pos: usize,
+    }
+
+    impl io::Read for R13PartialThenIoReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.partial.len() {
+                let n = buf.len().min(self.partial.len() - self.pos);
+                buf[..n].copy_from_slice(&self.partial[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "r13 injected prefix drain failure",
+                ))
+            }
+        }
+    }
+
+    /// R13 F5: a partial prefix (< cap) followed by an I/O error must surface
+    /// `PrefixDrainError::Io` (the production caller resets and returns without
+    /// splicing the incomplete prefix).
+    #[test]
+    fn r13_f5_drain_prefix_partial_then_io_error_is_io_variant() {
+        let mut reader = R13PartialThenIoReader {
+            partial: vec![0xAB; 100],
+            pos: 0,
+        };
+        let result = drain_upgrade_prefix(&mut reader, 128);
+        assert!(
+            matches!(result, Err(PrefixDrainError::Io(ref error))
+                if error.kind() == io::ErrorKind::ConnectionReset),
+            "partial-then-Io drain must be PrefixDrainError::Io(ConnectionReset)"
+        );
+    }
+
+    /// R13 F5: the cap boundary is exact — `cap+1` collected bytes are
+    /// `TooLarge { len: cap+1, cap }`; exactly `cap` bytes are Ok.
+    #[test]
+    fn r13_f5_drain_prefix_cap_boundary_and_short_ok() {
+        let too_large = drain_upgrade_prefix(&mut io::Cursor::new(vec![0_u8; 5]), 4);
+        if let Err(PrefixDrainError::TooLarge { len, cap }) = too_large {
+            assert_eq!(len, 5);
+            assert_eq!(cap, 4);
+        } else {
+            panic!("5 bytes against a 4-byte cap must be TooLarge");
+        }
+
+        let exact = drain_upgrade_prefix(&mut io::Cursor::new(vec![0xCD; 4]), 4)
+            .expect("exactly cap bytes is a successful drain");
+        assert_eq!(exact.len(), 4);
+        assert!(exact.iter().all(|&b| b == 0xCD));
+
+        let short = drain_upgrade_prefix(&mut io::Cursor::new(vec![0xEF; 3]), 4)
+            .expect("a short clean EOF prefix is successful");
+        assert_eq!(short.len(), 3);
     }
 }

@@ -22,8 +22,8 @@ use super::{
     MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
     PendingReject, Rejecting, Relay, RequestLineInfo, SCRATCH, SentinelFilter, Source, Step,
     StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused,
-    closing_deadline_passed, mint_close_sentinel, parse_header_routing, reset,
-    tiny_http_connection_closes,
+    close_bridge_and_mark, closing_deadline_passed, mint_close_sentinel, parse_header_routing,
+    reset, shutdown_bridge_write, tiny_http_connection_closes,
 };
 
 fn door() -> BoundServer {
@@ -4539,4 +4539,89 @@ fn r12_test_unresponsive_with_bridge_shuts_live_bridge_without_relay_wake() {
         matches!(relay.connections.get(&0), Some(Connection::Open(_))),
         "the relay connection is untouched by the direct bridge shutdown"
     );
+}
+
+/// R13 F3(b): `close_bridge_and_mark` must publish bridge EOF ONLY when the
+/// final strong `Arc<TcpStream>` is consumed by `Arc::into_inner` and the fd
+/// is synchronously closed. While another strong Arc exists (the relay's
+/// `Open`/`Drain` ownership shape), the helper is a no-op: no mark and the
+/// peer can still read bytes written through the surviving Arc.
+#[test]
+fn r13_close_bridge_and_mark_publishes_eof_only_on_final_arc_drop() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind r13 f3b listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let mut peer = TcpStream::connect(addr).expect("connect r13 f3b peer");
+    peer.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("peer read timeout");
+    let (server_side, _) = listener.accept().expect("accept r13 f3b bridge");
+
+    let gate = Gate::new();
+    assert!(!gate.bridge_eof(), "fresh gate has no confirmed bridge EOF");
+
+    // The relay-side ownership shape: one Arc moved into the helper plus a
+    // second strong clone held by the relay's Open/Drain.
+    let bridge = Arc::new(server_side);
+    let relay_held = Arc::clone(&bridge);
+    assert_eq!(Arc::strong_count(&bridge), 2);
+
+    // First call: two strong refs remain -> into_inner returns None -> the
+    // fd stays open and EOF is NOT published.
+    close_bridge_and_mark(bridge, &gate);
+    assert!(
+        !gate.bridge_eof(),
+        "EOF must not be published while another strong Arc owns the fd"
+    );
+    assert_eq!(
+        Arc::strong_count(&relay_held),
+        1,
+        "the surviving relay Arc is the sole strong reference after the no-op call"
+    );
+
+    // The fd is genuinely still open: bytes written through the surviving Arc
+    // reach the peer. `Write for &TcpStream` lets us write through the Arc's
+    // deref without needing `Arc: DerefMut`.
+    let mut relay_stream: &TcpStream = &relay_held;
+    relay_stream
+        .write_all(b"r13-f3b-still-open")
+        .expect("write through the surviving bridge Arc");
+    let mut buf = [0_u8; 32];
+    let read = peer.read(&mut buf).expect("peer reads the live bridge");
+    assert_eq!(&buf[..read], b"r13-f3b-still-open");
+
+    // Final call with the last strong Arc: into_inner yields the stream,
+    // drop closes the fd synchronously, and only then is EOF published.
+    close_bridge_and_mark(relay_held, &gate);
+    assert!(
+        gate.bridge_eof(),
+        "the final Arc drop must publish bridge EOF after close(fd)"
+    );
+    let read = peer
+        .read(&mut buf)
+        .expect("peer read after the final close");
+    assert_eq!(read, 0, "the peer must observe FIN/EOF after the fd closed");
+
+    // `shutdown_bridge_write` publishes on a confirmed Write shutdown and the
+    // peer sees the write-side FIN; a repeated shutdown still reports the
+    // confirmed-EOF outcome (Ok or NotConnected).
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind r13 f3b listener 2");
+    let addr2 = listener2.local_addr().expect("listener addr 2");
+    let mut peer2 = TcpStream::connect(addr2).expect("connect r13 f3b peer 2");
+    peer2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("peer2 read timeout");
+    let (bridge2, _) = listener2.accept().expect("accept r13 f3b bridge 2");
+    let gate2 = Gate::new();
+    assert!(
+        shutdown_bridge_write(&bridge2, &gate2),
+        "first Write shutdown confirms EOF"
+    );
+    assert!(gate2.bridge_eof(), "shutdown(Write) publishes EOF");
+    assert!(
+        shutdown_bridge_write(&bridge2, &gate2),
+        "a repeated shutdown (Ok/NotConnected) still confirms EOF"
+    );
+    let read = peer2.read(&mut buf).expect("peer2 sees the write FIN");
+    assert_eq!(read, 0, "shutdown(Write) sends FIN to the peer");
+    drop(bridge2);
+    drop(peer2);
 }
