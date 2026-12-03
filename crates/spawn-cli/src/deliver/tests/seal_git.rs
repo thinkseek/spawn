@@ -13,49 +13,62 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use spawn_core::coord::{
-    Canonical, FileLockLease, HandoffDraft, LeaseMode, LeasePath, RepoPath, Sha256,
+    Canonical, FileLockLease, HandoffDraft, LeaseMode, LeasePath, RECORD_CAP, RepoPath, Sha256,
 };
 use spawn_core::id::CommitId;
 
-use super::super::invariants::Sources;
-use super::super::seal::{CommitView, Entry, Sealing, seal};
-use super::super::seal_git::{GitTree, feature_slice_at};
+use super::super::invariants::{Sources, added};
+use super::super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, seal};
+use super::super::seal_git::{GitTree, feature_slice_at, fresh_draft};
+use super::super::stub::HANDOFF;
 use super::context_files::Scratch;
 use crate::sources::test_git as git;
 
 const DRAFT: &[u8] = include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-draft.ctx");
 
-/// A bare mirror of one commit holding `files` (path and bytes) and a
-/// symlink `link` to `src`; the mirror and the commit.
-fn mirror(scratch: &Scratch, files: &[(&str, &[u8])]) -> (PathBuf, String) {
+/// A bare mirror of a history on `main`: each commit writes its files
+/// (path and bytes) over the one before, the first a symlink `link` to
+/// `src` too. The mirror and each commit, in order.
+fn history(scratch: &Scratch, commits: &[&[(&str, &[u8])]]) -> (PathBuf, Vec<String>) {
     let seed = scratch.0.join("seed");
     let seed_text = seed.to_string_lossy().to_string();
     git(&["init", "-q", "--initial-branch=main", &seed_text]).expect("init");
-    for (path, bytes) in files {
-        let file = seed.join(path);
-        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
-        std::fs::write(&file, bytes).expect("write");
-    }
     std::os::unix::fs::symlink("src", seed.join("link")).expect("a symlink");
-    git(&["-C", &seed_text, "add", "-A"]).expect("add");
-    git(&[
-        "-C",
-        &seed_text,
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@t",
-        "commit",
-        "--no-gpg-sign",
-        "-qm",
-        "seed",
-    ])
-    .expect("commit");
-    let head = git(&["-C", &seed_text, "rev-parse", "HEAD"]).expect("a head");
+    let mut heads = Vec::new();
+    for files in commits {
+        for (path, bytes) in *files {
+            let file = seed.join(path);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+            std::fs::write(&file, bytes).expect("write");
+        }
+        git(&["-C", &seed_text, "add", "-A"]).expect("add");
+        git(&[
+            "-C",
+            &seed_text,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "seed",
+        ])
+        .expect("commit");
+        heads.push(git(&["-C", &seed_text, "rev-parse", "HEAD"]).expect("a head"));
+    }
     let bare = scratch.0.join("mirror.git");
     let bare_text = bare.to_string_lossy().to_string();
     git(&["clone", "-q", "--bare", &seed_text, &bare_text]).expect("a bare clone");
-    (bare, head)
+    (bare, heads)
+}
+
+/// A bare mirror of one commit holding `files` (path and bytes) and a
+/// symlink `link` to `src`; the mirror and the commit.
+fn mirror(scratch: &Scratch, files: &[(&str, &[u8])]) -> (PathBuf, String) {
+    let (bare, mut heads) = history(scratch, &[files]);
+    (bare, heads.pop().expect("a commit"))
 }
 
 fn path(text: &str) -> RepoPath {
@@ -201,4 +214,97 @@ fn the_registry_of_a_commit_gives_the_slice_its_leases_fall_in() {
     }]
     .into();
     assert_eq!(feature_slice_at(&bare, &head, &unleased, deadline()), None);
+}
+
+/// A handoff is one written for this delivery: the draft its delivery's
+/// base already held, left as it was though the work moved on, is refused;
+/// one written anew is read and parsed; one over `RECORD_CAP` is refused
+/// unread.
+#[test]
+fn a_handoff_is_one_written_for_this_delivery_within_its_cap() {
+    let scratch = Scratch::new("seal-git-fresh");
+    let oversized = vec![b'x'; RECORD_CAP + 1];
+    let earlier: &[u8] = b"an earlier turn's draft";
+    let (bare, heads) = history(
+        &scratch,
+        &[
+            &[(HANDOFF, earlier), ("src/fix.rs", b"one\n")],
+            &[("src/fix.rs", b"two\n")],
+            &[(HANDOFF, DRAFT)],
+            &[(HANDOFF, oversized.as_slice())],
+        ],
+    );
+    let base = GitTree::new(&bare, &heads[0], None);
+    let untouched = fresh_draft(&GitTree::new(&bare, &heads[1], None), &base).expect("read");
+    assert!(
+        matches!(&untouched, Err(why) if why.contains("afresh")),
+        "{untouched:?}"
+    );
+    let written = fresh_draft(&GitTree::new(&bare, &heads[2], None), &base).expect("read");
+    assert_eq!(
+        written,
+        Ok(HandoffDraft::decode(DRAFT).expect("the golden draft"))
+    );
+    let over = fresh_draft(&GitTree::new(&bare, &heads[3], None), &base).expect("read");
+    assert!(
+        matches!(&over, Err(why) if why.contains("over")),
+        "{over:?}"
+    );
+    // On a base with no draft, the one in the head is fresh.
+    let (bare_two, heads_two) = {
+        let other = Scratch::new("seal-git-fresh-none");
+        let (bare, heads) = history(&other, &[&[("README.md", b"r\n")], &[(HANDOFF, DRAFT)]]);
+        let kept = scratch.0.join("none.git");
+        std::fs::rename(bare, &kept).expect("kept");
+        (kept, heads)
+    };
+    let first = fresh_draft(
+        &GitTree::new(&bare_two, &heads_two[1], None),
+        &GitTree::new(&bare_two, &heads_two[0], None),
+    )
+    .expect("read");
+    assert!(first.is_ok(), "{first:?}");
+}
+
+/// A file past `MAX_SEAL_BLOB_BYTES` is told a leaf from the tree's
+/// listings alone (an added file the invariants see), is never read whole,
+/// and cited by a draft is refused as too large: the handoff's fault,
+/// never a store error tried again.
+#[test]
+fn a_file_past_the_cap_is_told_a_leaf_unread_and_refused_as_cited() {
+    let scratch = Scratch::new("seal-git-large");
+    let big = vec![b'b'; MAX_SEAL_BLOB_BYTES + 1];
+    let (bare, heads) = history(
+        &scratch,
+        &[
+            &[("src/fix.rs", b"x\n")],
+            &[("src/big.bin", big.as_slice())],
+        ],
+    );
+    let before = GitTree::new(&bare, &heads[0], None);
+    let tree = GitTree::new(&bare, &heads[1], None);
+    let large = path("src/big.bin");
+    assert!(tree.is_leaf(&large).expect("listed"));
+    assert!(!before.is_leaf(&large).expect("listed"));
+    let touched: BTreeSet<RepoPath> = [large.clone()].into();
+    assert_eq!(added(&touched, &tree, &before).expect("told"), touched);
+    let size = u64::try_from(big.len()).expect("a size");
+    assert_eq!(
+        tree.entry(&large).expect("listed"),
+        Some(Entry::Oversized(size))
+    );
+    assert!(tree.read_file(&large).is_err(), "never read whole");
+    let mut draft = HandoffDraft::decode(DRAFT).expect("the golden draft");
+    draft.artifacts = vec![large.clone()];
+    draft.facts.clear();
+    let sealing = Sealing {
+        task: 612,
+        contract: draft.contract,
+        commit: CommitId::new(heads[1].as_str()).expect("a commit"),
+        touched,
+    };
+    assert_eq!(
+        seal(draft, sealing, &tree),
+        Err(SealRefusal::TooLarge { path: large, size })
+    );
 }

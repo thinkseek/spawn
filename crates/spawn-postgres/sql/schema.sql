@@ -5301,8 +5301,12 @@ $$;
 -- longer the task the
 -- delivery read (`p_revisions`, its worker `p_agent` and `p_session`): a
 -- review or a reassign while its base was published makes the job stale.
--- A task with a contract is refused (22023): its report is a handoff
--- sealed under its contract, which a remote agent does not seal. Taken
+-- A task with a contract goes only with its context pack named
+-- (`inputs.context_digest`; 22023 otherwise), and only under the contract
+-- the delivery packed (`p_expected_contract_digest`, its latest revision's
+-- digest when the delivery read it, '' when it read none; null asks
+-- nothing): a contract revised or attached meanwhile makes the job stale,
+-- false and nothing queued. Taken
 -- under the session's admission lock too (1399957404, after the
 -- mission's, as spawn_task_delivery_submit and spawn_session_local_submit
 -- take it): a local command planned for the session before this delivery
@@ -5315,13 +5319,16 @@ $$;
 -- would start from a base behind that work.
 drop function if exists spawn_task_delivered_remote(bigint, jsonb);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb);
+drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint);
 create or replace function spawn_task_delivered_remote(p_task bigint, p_revisions integer,
                                                        p_agent text, p_session text,
                                                        p_job jsonb,
-                                                       p_expected_remote_gen bigint default null)
+                                                       p_expected_remote_gen bigint default null,
+                                                       p_expected_contract_digest text default null)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
+    v_latest_contract_digest text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -5351,6 +5358,14 @@ begin
            and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
         return false;
     end if;
+    -- The contract the delivery packed is still the task's latest (a
+    -- contract is written under the mission's lock held here).
+    select c.digest into v_latest_contract_digest from coord_contracts c
+     where c.task = p_task order by c.revision desc limit 1;
+    if p_expected_contract_digest is not null
+       and v_latest_contract_digest is distinct from nullif(p_expected_contract_digest, '') then
+        return false;
+    end if;
     if p_job ->> 'kind' is distinct from 'agent'
        or (p_job ->> 'task_id')::bigint is distinct from p_task then
         raise exception 'a remote delivery queues an agent job for its own task'
@@ -5359,7 +5374,7 @@ begin
     -- A contracted task goes to a node with its context (Phase 2A): its
     -- job names the context pack its contract is in, and its report is the
     -- handoff the collection seals from the returned commit.
-    if exists (select 1 from coord_contracts c where c.task = p_task)
+    if v_latest_contract_digest is not null
        and p_job #>> '{spec,inputs,context_digest}' is null then
         raise exception 'task % has a contract: its remote job must carry its context pack (inputs.context_digest)',
             p_task using errcode = '22023';
@@ -14817,7 +14832,7 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)',
-        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text)',
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
         'spawn_agent_remote_return_gen(text)',

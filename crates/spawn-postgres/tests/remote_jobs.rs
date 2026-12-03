@@ -5952,6 +5952,86 @@ fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, S
     (task, worker)
 }
 
+/// Phase 2A: a remote delivery goes only under the contract its context
+/// pack was built from, checked under the mission's lock: a contract
+/// attached since the delivery read none (`""`), or revised since it read
+/// one, leaves the job unqueued and the task as it was (false); the
+/// latest one read, it goes.
+#[test]
+fn a_contract_attached_or_revised_meanwhile_leaves_a_remote_delivery_unqueued() {
+    use common::coord::{contract, lease};
+    use spawn_core::coord::LeaseMode::Exclusive;
+    let (store, _schema) = store("rj_contract_fence");
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("contract fence", &json!([source]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fence it", "default")
+        .expect("a task");
+    let worker = worker_of(&store, task);
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let deliver = |job: &str, packed: &str| {
+        let mut agent = agent_job(job, None);
+        agent.task_id = Some(task);
+        agent.mission_id = Some(mission);
+        agent.spec["inputs"]["context_digest"] = json!(pack);
+        agent.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack,
+                                              "size": 2048,
+                                              "url": format!("/node/v1/artifacts/{pack}")}]);
+        let delivered = store
+            .task_delivered_remote_fenced_contract(
+                task,
+                &worker_fence(&worker),
+                &agent,
+                None,
+                Some(packed),
+            )
+            .expect("answered");
+        let queued = store.remote_job(job).expect("the ledger").is_some();
+        assert_eq!(delivered, queued, "{job}: queued exactly when delivered");
+        delivered
+    };
+    let latest = || {
+        store
+            .task_contract_held(task)
+            .expect("its contract")
+            .expect("held")
+            .digest
+            .to_string()
+    };
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            1,
+            &[lease("src/r/", Exclusive)],
+        ))
+        .expect("contracted");
+    assert!(!deliver("agent-fence-0001", ""), "attached meanwhile");
+    let first = latest();
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            2,
+            &[lease("src/s/", Exclusive)],
+        ))
+        .expect("revised");
+    assert!(!deliver("agent-fence-0002", &first), "revised meanwhile");
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    assert_eq!(facts["state"], json!("assigned"), "nothing moved");
+    assert!(
+        deliver("agent-fence-0003", &latest()),
+        "the latest one read"
+    );
+}
+
 /// Phase 2A: a contracted task goes to a node only with its context pack
 /// named (22023 otherwise), and the publication of its return reports it
 /// by the handoff sealed from the returned commit only: prose for it is

@@ -5,9 +5,11 @@
 //! of the work a node returns, through every way it can fail.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use spawn_core::coord::{
-    Canonical, FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
+    Canonical, ContextBundle, FileLockLease, Invariant, LeaseMode, LeasePath, RepoPath,
+    TaskContract, Text,
 };
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
@@ -822,17 +824,26 @@ impl World {
         let cas = crate::coord_cli::cas::ContextCas::new(
             spawn_cas::Store::open(cas_dir).expect("the host's store"),
         );
-        let bundle = b"spawn-context-v1\n{\"bundle\":\"remote\"}";
+        let mission = self.facts().mission_id;
+        let bundle = ContextBundle {
+            mission,
+            through_event: 0,
+            goal: spawn_core::coord::Sha256::of(b"remote"),
+            invariants: BTreeSet::new(),
+            facts: BTreeSet::new(),
+            decisions: BTreeSet::new(),
+            siblings: BTreeSet::new(),
+        };
         let mut contract = TaskContract::decode(CONTRACT).expect("the golden contract");
         contract.task = self.task;
-        contract.mission = self.facts().mission_id;
+        contract.mission = mission;
         contract.source = Text::new(self.source.as_str()).expect("a source");
         contract.leases = leases.iter().cloned().collect();
         contract.invariants = [Invariant::LeasesRespected].into();
         contract.context.bundle = if stored {
-            cas.put_bytes(bundle).expect("the bundle")
+            cas.put(&bundle).expect("the bundle")
         } else {
-            spawn_core::coord::Sha256::of(bundle)
+            bundle.digest().expect("a digest")
         };
         self.store.task_contract(&contract).expect("contracted");
         self.store
@@ -1601,6 +1612,21 @@ fn assert_marker_guard_settled(world: &World, merge: &str, tip: &str) {
     );
 }
 
+/// A handoff draft under `contract`, summed up as `summary`, citing
+/// `src/fix.rs` as its artifact and its one fact's evidence.
+fn handoff_draft(contract: &spawn_postgres::HeldContract, summary: &str) -> String {
+    json!({
+        "contract": contract.digest.to_string(),
+        "outcome": {"type": "done"},
+        "summary": summary,
+        "facts": [{"claim": "The fix is in.",
+                   "evidence": {"type": "blob", "path": "src/fix.rs"}}],
+        "artifacts": ["src/fix.rs"],
+        "open": [],
+    })
+    .to_string()
+}
+
 /// A lease of the directory `path`, held exclusively.
 fn dir_lease(path: &str) -> FileLockLease {
     FileLockLease {
@@ -1702,16 +1728,7 @@ fn a_contracted_task_goes_with_its_context_pack_and_reports_its_sealed_handoff()
     queued_grant(job).validate().expect("a grant a node takes");
     // The node's work: the fix, and the handoff its agent committed.
     let (job_id, epoch, _) = world.lease();
-    let draft = json!({
-        "contract": contract.digest.to_string(),
-        "outcome": {"type": "done"},
-        "summary": "Fixed the parser.",
-        "facts": [{"claim": "The fix is in.",
-                   "evidence": {"type": "blob", "path": "src/fix.rs"}}],
-        "artifacts": ["src/fix.rs"],
-        "open": [],
-    })
-    .to_string();
+    let draft = handoff_draft(&contract, "Fixed the parser.");
     let (base, head, bundle) = world.work_with(&[
         ("src/fix.rs", "pub fn fixed() {}\n"),
         (".spawn/handoff.json", draft.as_str()),
@@ -1775,6 +1792,146 @@ fn a_contracted_return_without_a_handoff_is_raised_never_taken_as_prose() {
     assert!(world.records("task.reported").is_empty(), "no prose taken");
     assert_eq!(world.agent_branch().as_deref(), Some(head.as_str()));
     assert!(world.completed().is_empty(), "judged valid at {epoch}");
+}
+
+/// `files` (path and text) committed on the source's main, as a person's
+/// push would.
+fn main_with(world: &World, files: &[(&str, &str)]) {
+    let seed = world.dir.0.join("seed");
+    for (name, text) in files {
+        let file = seed.join(name);
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+        std::fs::write(file, text).expect("write");
+    }
+    let seed = seed.to_string_lossy().to_string();
+    commit_in(&seed, "main moves");
+    git(&[
+        "-C",
+        &seed,
+        "push",
+        "-q",
+        &world.source,
+        "HEAD:refs/heads/main",
+    ]);
+}
+
+/// A contracted task's handoff is one its agent wrote for this delivery:
+/// a `.spawn/handoff.json` its delivery's base already held (an earlier
+/// turn's) is refused and a person told, never sealed, whether its return
+/// is published or a crashed publication of it is settled from the agent's
+/// branch (the base read from the ledger then).
+#[test]
+fn an_inherited_handoff_is_refused_never_sealed() {
+    for lost in [false, true] {
+        let world = World::new(
+            if lost { "inherited_lost" } else { "inherited" },
+            "Fix the parser.",
+        );
+        let contract = world.contract(&[dir_lease("src")], true);
+        let earlier = handoff_draft(&contract, "An earlier turn.");
+        main_with(&world, &[(".spawn/handoff.json", earlier.as_str())]);
+        world.dispatch().expect("delivered with its context");
+        let (job, epoch, _) = world.lease();
+        let (base, head, bundle) = world.work_with(&[("src/fix.rs", "pub fn fixed() {}\n")]);
+        let (meta, log) = meta(
+            &job,
+            epoch,
+            Some(agent_return(&base, &head, &bundle, "done")),
+        );
+        world.finish(&meta, &log, &bundle);
+        if lost {
+            let reserved = world
+                .store
+                .remote_return_reserve(world.task, &job, epoch, &head, &crashed_writer())
+                .expect("reserved");
+            assert_eq!(reserved, Reservation::Reserved(ReturnState::Publishing));
+            let work = world
+                .dir
+                .0
+                .join(format!("node-work-{}", world.clones.get()));
+            let work = work.to_string_lossy().to_string();
+            let branch = format!("{head}:refs/heads/spawn/{}", world.facts().agent_id);
+            git(&["-C", &work, "push", "-q", &world.source, &branch]);
+            std::fs::remove_dir_all(world.result_dir(&job, meta.lease_epoch)).expect("lost");
+            expire_publication(&world);
+        }
+        let collected = world.collect();
+        let [(id, Collected::Unclaimed(why))] = collected.as_slice() else {
+            panic!("unclaimed: {collected:?}");
+        };
+        assert_eq!(id, &job);
+        assert!(why.contains("afresh"), "{why}");
+        assert!(world.records("task.reported").is_empty(), "never sealed");
+        assert_eq!(world.facts().state, "delivered");
+    }
+}
+
+/// A return on its delivery's base is no handoff of this delivery, and
+/// with no base known a contracted task's seal waits (an error, a later
+/// pass); a task with no contract reports in prose whatever its base.
+#[test]
+fn a_return_on_its_base_or_with_no_base_known_is_never_sealed() {
+    let world = World::new("contracted_on_base", "Fix the parser.");
+    let mirror = world.mirror();
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+    let report = |base: Option<&str>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        crate::deliver::remote_report(
+            &world.store,
+            &world.root(),
+            &mirror,
+            world.task,
+            base,
+            &main,
+            deadline,
+        )
+    };
+    assert_eq!(report(None), Ok(RemoteReport::Prose), "no contract: prose");
+    world.contract(&[dir_lease("src")], true);
+    let on_base = report(Some(main.as_str()));
+    assert!(
+        matches!(&on_base, Ok(RemoteReport::Refused(why)) if why.contains("its delivery's base")),
+        "{on_base:?}"
+    );
+    let unknown = report(None);
+    assert!(
+        matches!(&unknown, Err(why) if why.contains("base is not known")),
+        "{unknown:?}"
+    );
+}
+
+/// A sealed handoff holding credential-shaped text is refused before
+/// anything is kept: a person is told, and the context store holds none of
+/// what it cites.
+#[test]
+fn a_handoff_with_credential_shaped_text_is_refused_and_keeps_nothing() {
+    let world = World::new("contracted_credential", "Fix the parser.");
+    let contract = world.contract(&[dir_lease("src")], true);
+    world.dispatch().expect("delivered with its context");
+    let (job, epoch, _) = world.lease();
+    let leaky = handoff_draft(&contract, "Fixed it with PGPASSWORD=s3cretvalue psql.");
+    let fix = "pub fn fixed_with_a_secret() {}\n";
+    let (base, head, bundle) =
+        world.work_with(&[("src/fix.rs", fix), (".spawn/handoff.json", leaky.as_str())]);
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let collected = world.collect();
+    let [(_, Collected::Unclaimed(why))] = collected.as_slice() else {
+        panic!("unclaimed: {collected:?}");
+    };
+    assert!(why.contains("credential-shaped"), "{why}");
+    assert!(world.records("task.reported").is_empty());
+    let cas = crate::deliver::context_store(&world.root()).expect("the host's store");
+    let cited = spawn_core::coord::Sha256::of(fix.as_bytes());
+    assert_eq!(
+        cas.get(&cited).expect("read"),
+        None,
+        "nothing it cites kept"
+    );
 }
 
 /// The prompt names the context by what its job carries, within the same

@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use spawn_core::coord::{Invariant, RepoPath, Sha256, TaskContract};
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 
-use super::seal::{CommitView, Entry};
+use super::seal::CommitView;
 use crate::coord_cli::protected::ProtectedList;
 
 /// Where the feature registry is in a source's tree.
@@ -88,18 +88,17 @@ impl Violation {
 }
 
 /// The paths of `touched` where `head` holds a leaf and `base` holds none
-/// exactly there ([`Entry::is_leaf`]): the files a task
+/// exactly there ([`CommitView::is_leaf`]): the files a task
 /// added, a file where the base had a directory, or below what was a
-/// symlink, among them.
+/// symlink, among them. No file's bytes need be read to tell.
 pub(crate) fn added(
     touched: &BTreeSet<RepoPath>,
     head: &impl CommitView,
     base: &impl CommitView,
 ) -> Result<BTreeSet<RepoPath>, String> {
-    let leaf = |entry: Option<Entry>| entry.is_some_and(Entry::is_leaf);
     let mut added = BTreeSet::new();
     for path in touched {
-        if leaf(head.entry(path)?) && !leaf(base.entry(path)?) {
+        if head.is_leaf(path)? && !base.is_leaf(path)? {
             added.insert(path.clone());
         }
     }

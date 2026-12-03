@@ -2,8 +2,9 @@
 //! ([`ContextPack`], the one serializer a remote delivery's archive uses
 //! too) written under `.spawn/context/`: its contract's canonical bytes as
 //! `contract.json`, its bundle as `bundle.json`, every record the contract
-//! names (its own, its bundle, its protected lists) as
-//! `records/<hex>.json`, and `manifest.json`, under `.spawn/`, which is
+//! names (its own, its bundle, its protected lists) and its bundle names
+//! (facts, decisions, protected lists) as `records/<hex>.json`, and
+//! `manifest.json`, under `.spawn/`, which is
 //! never committed. The worker reads files; it never needs the database.
 //!
 //! They are written for one task at a time, the one whose text is about to

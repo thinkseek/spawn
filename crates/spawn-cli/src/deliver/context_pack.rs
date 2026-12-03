@@ -32,7 +32,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use spawn_core::coord::{
-    Canonical, FileLockLease, HandoffPacket, Outcome, RECORD_CAP, RepoPath, Sha256, Text,
+    Canonical, ContextBundle, FileLockLease, HandoffPacket, Invariant, Outcome, RECORD_CAP,
+    RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
 use spawn_postgres::{HeldContract, PostgresStore};
@@ -193,27 +194,42 @@ pub(crate) struct ContextPack {
 impl ContextPack {
     /// The context of task `task` held under `held` (checked as task
     /// `task`'s recorded revision first): its contract, the bundle it
-    /// names, and every record it names (its own record, the bundle's and
-    /// its protected lists'), from `cas`. A record `cas` does not hold is an
-    /// error: nothing is sent that names a file the worker cannot read.
+    /// names, and every record either names (the contract's own record, its
+    /// bundle's and protected lists'; the bundle's facts, decisions and
+    /// protected lists, `bundled`), from `cas`. A record `cas` does not
+    /// hold, or a bundle that is none, is an error: nothing is sent that
+    /// names a file the worker cannot read.
     pub(crate) fn contracted(
         task: i64,
         held: &HeldContract,
         cas: &ContextCas,
     ) -> Result<Self, String> {
         held.check(task)?;
+        let fetch = |digest: Sha256, by: &str| -> Result<Vec<u8>, String> {
+            cas.get(&digest)?.ok_or_else(|| {
+                format!(
+                    "the context store does not hold {digest}, which its {by} names: write \
+                     the contract again (`spawn task contract {task} --contract-file <file>`)"
+                )
+            })
+        };
         let contract = held.contract.encode().map_err(|error| error.to_string())?;
         let mut records = BTreeMap::from([(held.digest, contract.clone())]);
         for digest in referenced(held) {
-            let bytes = cas.get(&digest)?.ok_or_else(|| {
-                format!(
-                    "the context store does not hold {digest}, which its contract names: write \
-                     the contract again (`spawn task contract {task} --contract-file <file>`)"
-                )
-            })?;
-            records.insert(digest, bytes);
+            records.insert(digest, fetch(digest, "contract")?);
         }
         let bundle = held.contract.context.bundle;
+        let named = records
+            .get(&bundle)
+            .map(Vec::as_slice)
+            .map(ContextBundle::decode)
+            .transpose()
+            .map_err(|error| {
+                format!("{bundle}, the bundle its contract names, is no bundle: {error}")
+            })?;
+        for digest in named.iter().flat_map(bundled) {
+            records.insert(digest, fetch(digest, "bundle")?);
+        }
         Ok(Self {
             contract: Some(Record {
                 digest: held.digest,
@@ -294,6 +310,26 @@ impl ContextPack {
     pub(crate) fn archive(&self) -> Result<Vec<u8>, String> {
         ustar(&self.entries())
     }
+}
+
+/// The digests `bundle` names whose records a worker may read: its facts,
+/// its decisions in force and its invariants' protected lists. Never its
+/// goal (the digest of the mission's text, which is in the contract and is
+/// no record), nor what a decision supersedes.
+fn bundled(bundle: &ContextBundle) -> impl Iterator<Item = Sha256> + '_ {
+    let lists = bundle
+        .invariants
+        .iter()
+        .filter_map(|invariant| match invariant {
+            Invariant::ProtectedPathsUntouched { list } => Some(*list),
+            _ => None,
+        });
+    bundle
+        .facts
+        .iter()
+        .chain(&bundle.decisions)
+        .copied()
+        .chain(lists)
 }
 
 /// `name` as a pack's member may be named: relative, plain ASCII, short
