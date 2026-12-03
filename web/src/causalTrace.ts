@@ -327,11 +327,15 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
   } else {
     attemptGates = allGates;
   }
-  // The top-level task.gate_log is valid for the legacy fold and for a
-  // scoped attempt whose failure gate lacks its own inline log. In scoped
-  // mode with an empty current attempt it is a stale log from an older
-  // candidate and must be suppressed.
-  const topLevelLogAllowed = !candidateScoped || attemptGates.length > 0;
+  // R3 P1-3: the top-level `task.gate_log` is a coalesced column
+  // (`coalesce(p_record ->> 'log', gate_log)`) that retains the PREVIOUS
+  // candidate's log across logless rows. It is only trustworthy when the
+  // task has NO per-gate rows at all (the legacy fold). As soon as any
+  // `gates[]` row exists, every scenario/checkpoint excerpt must come from
+  // that row's own inline `log`; falling back to the coalesced top-level
+  // string let a logless accepted Candidate B inherit Candidate A's red
+  // failure text and gate_log jump target.
+  const topLevelLogAllowed = allGates.length === 0;
 
   const gates = attemptGates;
   const newest = gates.length > 0 ? gates[gates.length - 1] : null;

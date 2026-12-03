@@ -1,8 +1,28 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { ResourceStore } from "../src/framework/store.ts";
 import type { FetchLike, Validated } from "../src/validated.ts";
+
+// The R3 P1-1 integration tests dynamically import the REAL api.ts /
+// appStore.ts singleton. homeApi.ts imports the extensionless "./api"
+// specifier (valid for the Vite build, but bare Node ESM resolution does not
+// append .ts). This resolve fallback retries extensionless relative
+// specifiers with a .ts suffix, registered before those dynamic imports.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if (specifier.startsWith(".") && !/\.[a-zA-Z0-9]+$/.test(specifier)) {
+        return nextResolve(`${specifier}.ts`, context);
+      }
+      throw error;
+    }
+  },
+});
 
 // Regression suite for Wave 5 Track 5B / issue #472 item 3:
 //  - a delayed (stale) abort rejection arriving AFTER a newer read settled
@@ -576,4 +596,402 @@ test("P1-1e a reader invoking fail after reset gets AbortError and the injected 
 
   release();
   store.dispose();
+});
+
+// ---- R3 P1-1/P1-2/P1-3: Round 3 surgical author fixes -------------------
+
+test("R3 P1-1 setSseConnected(false, { kick: false }) preserves the reset timer while the default still kicks", async () => {
+  // Phase A: the sign-out bridge's stop-like mapping must be a no-kick
+  // transition: it must neither clear resetData()'s armed 0ms trailing timer
+  // nor start a read of its own.
+  {
+    const clock = new ManualClock();
+    const cf = new ControlledFetch();
+    const store = makeStore(cf, clock);
+    const handle = store.register<{ n: number }>({
+      url: "/api/r3-kick-option",
+      normalize: norm,
+      topics: ["work"],
+    });
+    const release = handle.retain();
+
+    assert.equal(cf.calls.length, 1);
+    cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "e1" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+    store.setSseConnected(true);
+    assert.equal(cf.calls.length, 2);
+    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+    cf.resolve(1, new FakeResponse(200, { n: 2 }, { ETag: "e2" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 2 });
+
+    store.resetData();
+    assert.equal(handle.snapshot().data, null);
+    assert.equal(clock.pendingTimers, 1, "reset arms one 0ms trailing timer");
+
+    store.setSseConnected(false, { kick: false });
+    assert.equal(store.isSseConnected, false);
+    assert.equal(clock.pendingTimers, 1, "kick:false must not clear the reset timer");
+    assert.equal(cf.calls.length, 2, "kick:false must not start a read");
+
+    clock.advance(0);
+    assert.equal(cf.calls.length, 3, "the preserved reset tick still starts the trailing read");
+    assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+    cf.resolve(2, new FakeResponse(200, { n: 3 }, { ETag: "e3" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 3 });
+
+    release();
+    store.dispose();
+  }
+
+  // Phase B: the backward-compatible default (no options) keeps the old
+  // behavior — a disconnect clears the pending reset timer and kicks now.
+  {
+    const clock = new ManualClock();
+    const cf = new ControlledFetch();
+    const store = makeStore(cf, clock);
+    const handle = store.register<{ n: number }>({ url: "/api/r3-kick-default", normalize: norm });
+    const release = handle.retain();
+
+    cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "e1" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+    store.setSseConnected(true);
+    assert.equal(cf.calls.length, 2);
+    cf.resolve(1, new FakeResponse(200, { n: 2 }, { ETag: "e2" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 2 });
+
+    store.resetData();
+    assert.equal(clock.pendingTimers, 1);
+
+    store.setSseConnected(false);
+    assert.equal(store.isSseConnected, false);
+    assert.equal(clock.pendingTimers, 0, "the default disconnect clears the reset timer");
+    assert.equal(cf.calls.length, 3, "the default disconnect kicks an immediate fresh read");
+    assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+
+    cf.resolve(2, new FakeResponse(200, { n: 9 }, { ETag: "e9" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 9 });
+
+    release();
+    store.dispose();
+  }
+});
+
+test("R3 P1-2 an aborted superseded routine poll must not clear a coalesced SSE burst flag", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({
+    url: "/api/r3-burst",
+    normalize: norm,
+    topics: ["work"],
+  });
+  const release = handle.retain();
+
+  // Call 0: the initial retain read, settled before the burst scenario.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  // Call 1: a routine (non-fresh) poll started by the view poll loop.
+  const routinePoll = handle.refresh();
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
+
+  // Seven SSE invalidation frames in one burst. Frame 1 supersedes the
+  // routine poll with a fresh read (call 2); frames 2..7 coalesce onto the
+  // pendingInvalidation flag and must not start more reads.
+  for (let i = 0; i < 7; i += 1) store.invalidateTopics("work");
+  assert.equal(cf.calls.length, 3);
+  assert.equal(cf.calls[1].signal.aborted, true, "frame 1 aborts the routine poll");
+  assert.equal(cf.calls[2].signal.aborted, false);
+  assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+
+  // The superseded routine poll settles with AbortError; its finally and
+  // queued microtasks drain BEFORE the fresh replacement resolves.
+  cf.reject(1, abortError());
+  await flush();
+  await flush();
+  await routinePoll.catch(() => undefined);
+  await flush();
+
+  // With the ownership guard, the stale poll's finally must not touch the
+  // burst flag while the fresh replacement still owns the active slot.
+  assert.equal(cf.calls.length, 3, "the aborted poll's finally must not swallow the burst");
+
+  // Resolve the fresh burst read (call 2): its own finally sees the flag and
+  // arms the single coalesced trailing fresh read (call 3).
+  cf.resolve(2, new FakeResponse(200, { n: 200 }, { ETag: "e2" }));
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(cf.calls.length, 4, "the burst converges to exactly one trailing fresh read");
+  assert.equal(cf.calls[3].headers["cache-control"], "no-cache");
+
+  cf.resolve(3, new FakeResponse(200, { n: 300 }, { ETag: "e3" }));
+  await flush();
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 300 }, "the trailing read converges to the post-burst state");
+
+  release();
+  store.dispose();
+});
+
+// ---- R3 P1-1 end-to-end wiring through the real api/appStore singletons --
+
+class R3MemoryStorage {
+  private readonly map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
+  getItem(key: string): string | null {
+    return this.map.has(key) ? (this.map.get(key) as string) : null;
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+interface R3HomeCall {
+  url: string;
+  auth: string | null;
+  cacheControl: string | null;
+}
+
+interface R3IntegrationEnv {
+  win: EventTarget;
+  api: typeof import("../src/api.ts");
+  appStore: ResourceStore;
+  HOME_URL: string;
+  homeCalls: R3HomeCall[];
+  resetHomeCalls: () => void;
+  realWait: (ms: number) => Promise<void>;
+  waitForLive: () => Promise<void>;
+  waitForHomeData: () => Promise<void>;
+}
+
+let r3EnvPromise: Promise<R3IntegrationEnv> | null = null;
+
+async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
+  if (r3EnvPromise) return r3EnvPromise;
+  r3EnvPromise = (async (): Promise<R3IntegrationEnv> => {
+    // Install the minimal browser globals api.ts / LiveStream touch at module
+    // scope and at event time. The window EventTarget is the SAME instance for
+    // both integration tests because api.ts registers its storage listener on
+    // the window object captured at import.
+    const localStorage = new R3MemoryStorage();
+    const sessionStorage = new R3MemoryStorage();
+    const win = new EventTarget();
+    (win as unknown as { location: { href: string } }).location = {
+      href: "http://127.0.0.1:8787/",
+    };
+    (win as unknown as { history: { replaceState: () => void } }).history = {
+      replaceState() {},
+    };
+    (win as unknown as { localStorage: R3MemoryStorage }).localStorage = localStorage;
+    (win as unknown as { sessionStorage: R3MemoryStorage }).sessionStorage = sessionStorage;
+    (globalThis as Record<string, unknown>).window = win;
+    (globalThis as Record<string, unknown>).localStorage = localStorage;
+    (globalThis as Record<string, unknown>).sessionStorage = sessionStorage;
+    // No BroadcastChannel/locks: LiveStream takes the solo-leader path and
+    // connects directly to the fetch router below.
+    (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
+
+    const homeFixture = JSON.parse(
+      readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"),
+    ) as unknown;
+
+    const homeCalls: R3HomeCall[] = [];
+    const encoder = new TextEncoder();
+    const readyFrame =
+      'event: ready\ndata: {"latest_event_id": 101, "replayed": 0}\n\n';
+
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      const u = String(url);
+      const headers = headersToRecord(init?.headers);
+      if (u.startsWith("/api/stream")) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(readyFrame));
+          },
+        });
+        return {
+          status: 200,
+          ok: true,
+          body: stream,
+          headers: { get: () => null },
+          async json() {
+            return null;
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        } as unknown as Response;
+      }
+      if (u.startsWith("/api/home")) {
+        homeCalls.push({
+          url: u,
+          auth: headers.authorization ?? null,
+          cacheControl: headers["cache-control"] ?? null,
+        });
+        return new FakeResponse(200, homeFixture, { ETag: "r3-home-etag" }) as unknown as Response;
+      }
+      return new FakeResponse(404, { error: `R3 harness unexpected URL ${u}` }) as unknown as Response;
+    }) as typeof fetch;
+
+    // The resolve hook registered at module top makes the extensionless
+    // "./api" import inside homeApi.ts resolve to ./api.ts.
+    const api = await import("../src/api.ts");
+    const { appStore } = await import("../src/appStore.ts");
+    const { HOME_URL } = await import("../src/homeApi.ts");
+
+    const realWait = (ms: number): Promise<void> =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+
+    const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error(`R3 integration harness timed out waiting for ${label}`);
+        await realWait(10);
+      }
+    };
+
+    return {
+      win,
+      api,
+      appStore,
+      HOME_URL,
+      homeCalls,
+      resetHomeCalls: () => {
+        homeCalls.length = 0;
+      },
+      realWait,
+      waitForLive: () => waitFor(() => api.live.status.state === "live", "live status live"),
+      waitForHomeData: () =>
+        waitFor(() => appStore.getSnapshot(HOME_URL).data !== null, "Home fixture folded"),
+    };
+  })();
+  return r3EnvPromise;
+}
+
+test("R3 P1-1 cross-tab signed_out storage event starts no Home read before the consumer releases", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, appStore, HOME_URL, realWait } = env;
+  env.resetHomeCalls();
+
+  // A cookie/header-authenticated session with a fully valid Home answer.
+  api.setServeToken("r3-cross-tab-token");
+  const releaseHome = appStore.retain(HOME_URL);
+  try {
+    await env.waitForHomeData();
+    assert.ok(appStore.getSnapshot(HOME_URL).data, "pre-signout Home must load the fixture");
+    await realWait(30); // settle the initial read's poll re-arm
+
+    api.live.start();
+    await env.waitForLive();
+    await realWait(60); // let the live-status kick and the ready-frame burst settle
+
+    const homeBefore = env.homeCalls.length;
+    assert.ok(homeBefore >= 1, "the retained Home must have fetched at least once");
+    assert.equal(appStore.isSseConnected, true);
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
+
+    // Exact cross-tab sign-out event the browser delivers to this tab.
+    const event = new Event("storage");
+    Object.defineProperty(event, "key", { value: "spawn.serve.token" });
+    Object.defineProperty(event, "newValue", { value: null });
+    Object.defineProperty(event, "oldValue", { value: "r3-cross-tab-token" });
+    env.win.dispatchEvent(event);
+
+    assert.equal(api.live.status.state, "idle", "live.stop() emits the terminal idle status");
+    assert.equal(appStore.isSseConnected, false);
+    // The fixed ordering + kick:false mapping must not start a Home read
+    // synchronously inside the storage handler.
+    assert.equal(env.homeCalls.length, homeBefore, "sign-out dispatch must not kick a Home read");
+
+    // React releases the Home consumer before resetData()'s 0ms tick fires;
+    // release() cancels that trailing timer.
+    releaseHome();
+    await flush();
+    await realWait(60);
+
+    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur");
+    assert.equal(
+      appStore.getSnapshot(HOME_URL).data,
+      null,
+      "the auth-epoch wipe must stay null (no cookie-200 repopulation)",
+    );
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R3 P1-1 same-tab setServeToken(null) while live is live starts no Home read before release", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, appStore, HOME_URL, realWait } = env;
+  env.resetHomeCalls();
+
+  api.setServeToken("r3-same-tab-token");
+  const releaseHome = appStore.retain(HOME_URL);
+  try {
+    await env.waitForHomeData();
+    assert.ok(appStore.getSnapshot(HOME_URL).data, "pre-signout Home must load the fixture");
+    await realWait(30);
+
+    // The previous test's cleanup stopped the singleton; restart it and wait
+    // for the ready frame again.
+    api.live.start();
+    await env.waitForLive();
+    await realWait(60);
+
+    const homeBefore = env.homeCalls.length;
+    assert.ok(homeBefore >= 1);
+    assert.equal(appStore.isSseConnected, true);
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
+
+    // The exact same-tab sign-out path (sign-out button -> setServeToken).
+    api.setServeToken(null);
+
+    assert.equal(api.live.status.state, "idle");
+    assert.equal(appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) must not kick a Home read");
+
+    releaseHome();
+    await flush();
+    await realWait(60);
+
+    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null);
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
 });

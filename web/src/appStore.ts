@@ -60,10 +60,23 @@ export function ensureAppStoreBridge(): void {
   bridgeInstalled = true;
   live.subscribe((signal) => {
     if (signal.kind === "status") {
-      // "live" uses the stretched live cadence; connecting/retrying/paused/
-      // unauthorized fall back to the normal backstop (and the transition
-      // itself kicks an immediate fresh read in setSseConnected).
-      appStore.setSseConnected(signal.status.state === "live");
+      // "live" uses the stretched live cadence; connecting/retrying fall back
+      // to the normal backstop and the transition kicks an immediate fresh
+      // read in setSseConnected. R3 P1-1: terminal/stop-like states
+      // (paused/unauthorized/idle — notably the synchronous "idle" emitted by
+      // live.stop() during sign-out) must NOT kick a read and must NOT cancel
+      // resetData()'s armed 0ms wipe timer. The sign-out ordering in api.ts
+      // stops live BEFORE advancing the auth epoch, so this status lands
+      // while the old Home consumer is still retained; a kick here produced a
+      // cookie-authenticated 200 Home read that repopulated the wiped cache
+      // before React released Home.
+      const stopLike =
+        signal.status.state === "paused" ||
+        signal.status.state === "unauthorized" ||
+        signal.status.state === "idle";
+      appStore.setSseConnected(signal.status.state === "live", {
+        kick: !stopLike,
+      });
     } else {
       appStore.invalidateSignal(signal);
     }
