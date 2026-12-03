@@ -178,3 +178,58 @@ pub enum CheckError {
         detail: String,
     },
 }
+
+/// Whether `c` is a valid **first** character of a Rust identifier.
+///
+/// Rust identifiers follow Unicode XID_Start with the additional ASCII
+/// underscore (`_foo`); the exact table is the one the compiler uses, so we
+/// ask `syn` (which depends on the same `unicode-ident` data as `rustc`) to
+/// parse the character as an identifier. This matters for boundary scanning:
+/// U+0085 (NEL) is Rust whitespace and must terminate a `mod` keyword scan,
+/// while U+00B7 (middle dot) is XID_Continue but not XID_Start.
+pub fn is_rust_xid_start(c: char) -> bool {
+    c == '_' || syn::parse_str::<syn::Ident>(&c.to_string()).is_ok()
+}
+
+/// Whether `c` is a valid **subsequent** character of a Rust identifier
+/// (Unicode XID_Continue plus ASCII underscore).
+///
+/// The character is sandwiched between two ASCII identifier letters so that
+/// separator/whitespace characters (which would make a lone-character parse
+/// fail for unrelated token reasons) are judged as continuation characters
+/// exactly as the Rust lexer judges them inside an identifier.
+pub fn is_rust_xid_continue(c: char) -> bool {
+    c == '_' || syn::parse_str::<syn::Ident>(&format!("x{c}y")).is_ok()
+}
+
+#[cfg(test)]
+mod xid_tests {
+    use super::{is_rust_xid_continue, is_rust_xid_start};
+
+    #[test]
+    fn rust_xid_boundaries_match_the_rust_lexer() {
+        // U+0085 NEXT LINE is Rust whitespace: never an identifier char.
+        assert!(!is_rust_xid_start('\u{0085}'));
+        assert!(!is_rust_xid_continue('\u{0085}'));
+        // U+00B7 MIDDLE DOT is XID_Continue (so `a·b` is one ident) but
+        // not XID_Start (so `·b` is not an ident).
+        assert!(!is_rust_xid_start('\u{00B7}'));
+        assert!(is_rust_xid_continue('\u{00B7}'));
+        // ASCII identifier rules.
+        assert!(is_rust_xid_start('a'));
+        assert!(is_rust_xid_start('_'));
+        assert!(!is_rust_xid_start('0'));
+        assert!(is_rust_xid_continue('0'));
+        assert!(is_rust_xid_continue('_'));
+        // Non-ASCII XID identifiers.
+        assert!(is_rust_xid_start('é'));
+        assert!(is_rust_xid_continue('é'));
+        assert!(is_rust_xid_start('中'));
+        assert!(is_rust_xid_continue('中'));
+        // Whitespace and punctuation are neither.
+        assert!(!is_rust_xid_continue(' '));
+        assert!(!is_rust_xid_continue('\n'));
+        assert!(!is_rust_xid_continue('-'));
+        assert!(!is_rust_xid_start('.'));
+    }
+}

@@ -27,7 +27,8 @@ base=${SPAWN_BASELINE_TREE-}
 if [ -n "$base" ] && [ -d "$base" ]; then
     same=1
     for path in scripts/rsi scripts/disk.sh scripts/stage.sh scripts/pg-url.sh rsi/scenarios/protected \
-        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh; do
+        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh \
+        crates/spawn-gate crates/spawn-check crates/spawn-sandbox; do
         if [ -e "$path" ] || [ -e "$base/$path" ]; then
             diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || {
                 same=""
@@ -47,12 +48,30 @@ fi
 # beside it. That path is the sandbox's own /tmp/test-gate (on disk, in the
 # gate's scratch) mounted there by a bwrap of its own: the sandbox's $HOME
 # is a tmpfs, and the suite's trees and builds are not to be held in memory.
+cargo test --offline --locked -p spawn-gate --test gate_contract
+cargo build --offline --locked --quiet -p spawn-gate
+# The nested suite runs the binary just built. Cargo writes it under
+# CARGO_TARGET_DIR when the slot overrides the target directory, so resolve
+# the absolute source instead of hardcoding target/debug/spawn-gate. The
+# binary path is passed to the inner shell as a positional argument (`$1`)
+# and copied with `cp --`, so no target path is interpolated into the
+# single-quoted bwrap body.
+gate_bin=${CARGO_TARGET_DIR:-$PWD/target}/debug/spawn-gate
+# Strict predicate like scripts/rsi/gate-bin.sh: the build output must be a
+# regular, non-symlink executable (`[ -f ]`/`[ -x ]` follow symlinks).
+if [ -L "$gate_bin" ] || [ ! -f "$gate_bin" ] || [ ! -x "$gate_bin" ]; then
+    echo "check-test-gate: spawn-gate build output is not a regular non-symlink executable: $gate_bin" >&2
+    exit 3
+fi
 mkdir -p /tmp/test-gate "$HOME/test-gate"
-exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" sh -c '
+exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" \
+    sh -c '
     set -eu
     root=$HOME/test-gate
-    mkdir -p "$root/tree/rsi" "$root/tmp"
+    mkdir -p "$root/tree/rsi" "$root/tmp" "$root/bin"
     cp -a scripts "$root/tree/"
     cp -a rsi/scenarios "$root/tree/rsi/"
-    TMPDIR=$root/tmp exec sh "$root/tree/scripts/rsi/test-gate.sh"
-'
+    cp -- "$1" "$root/bin/spawn-gate"
+    chmod 0755 "$root/bin/spawn-gate"
+    SPAWN_GATE_BIN="$root/bin/spawn-gate" TMPDIR="$root/tmp" exec sh "$root/tree/scripts/rsi/test-gate.sh"
+    ' sh "$gate_bin"

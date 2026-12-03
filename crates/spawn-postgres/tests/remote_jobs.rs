@@ -8808,3 +8808,221 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
     assert_eq!(successor_count(&mut client), 1);
     assert_eq!(recovery_events(&mut client), 1);
 }
+
+/// R3 P1 #3, SQL half: `spawn_node_effective_holds` normalizes the default
+/// spawn-node `labels` into the `os`/`arch` hold grammar, lets explicit
+/// `holds` keys win, and fails closed (key omitted) on missing or conflicting
+/// label families. This matrix is the exact counterpart of the Rust unit
+/// matrix in `spawn_core::node_proto::spec::tests`; the two must stay in
+/// lockstep.
+#[test]
+fn effective_holds_derives_platform_from_labels_fail_closed() {
+    let (_store, schema) = store("rj_r3_effective_holds_sql");
+    let mut client = admin(&schema);
+    let cases: Vec<(Value, Value)> = vec![
+        (
+            json!({"labels": ["linux", "x86_64"],
+                   "holds": {"pg": "17", "toolchain": "1.95"}}),
+            json!({"os": "linux", "arch": "x86_64", "pg": "17", "toolchain": "1.95"}),
+        ),
+        (
+            json!({"labels": ["linux", "amd64"], "holds": {}}),
+            json!({"os": "linux", "arch": "x86_64"}),
+        ),
+        (
+            json!({"labels": ["linux", "aarch64"], "holds": {}}),
+            json!({"os": "linux", "arch": "aarch64"}),
+        ),
+        (
+            json!({"labels": ["linux", "arm64"], "holds": {}}),
+            json!({"os": "linux", "arch": "aarch64"}),
+        ),
+        (
+            json!({"labels": ["darwin", "aarch64"], "holds": {}}),
+            json!({"os": "macos", "arch": "aarch64"}),
+        ),
+        (
+            json!({"labels": ["macos", "arm64"], "holds": {}}),
+            json!({"os": "macos", "arch": "aarch64"}),
+        ),
+        // Both arch families labeled: arch conflict fails closed.
+        (
+            json!({"labels": ["macos", "arm64", "amd64"], "holds": {}}),
+            json!({"os": "macos"}),
+        ),
+        // Both arch families on linux: os survives, arch omitted.
+        (
+            json!({"labels": ["linux", "x86_64", "aarch64"], "holds": {}}),
+            json!({"os": "linux"}),
+        ),
+        // Both OS families: os omitted; the coherent arch survives.
+        (
+            json!({"labels": ["linux", "darwin", "x86_64"], "holds": {}}),
+            json!({"arch": "x86_64"}),
+        ),
+        // No platform labels: environment holds pass through untouched.
+        (
+            json!({"labels": [], "holds": {"registry": "r1"}}),
+            json!({"registry": "r1"}),
+        ),
+        // No labels key at all.
+        (json!({"holds": {"pg": "16"}}), json!({"pg": "16"})),
+        // Explicit platform holds win even when labels say otherwise, and
+        // explicit values are never rewritten/canonicalized.
+        (
+            json!({"labels": ["linux", "x86_64"],
+                   "holds": {"os": "windows", "arch": "arm64"}}),
+            json!({"os": "windows", "arch": "arm64"}),
+        ),
+        // A non-array labels value is treated as no labels.
+        (json!({"labels": "linux", "holds": {}}), json!({})),
+    ];
+    for (spec, want) in &cases {
+        let got: Value = client
+            .query_one("select spawn_node_effective_holds($1::jsonb)", &[spec])
+            .expect("spawn_node_effective_holds")
+            .get(0);
+        assert_eq!(&got, want, "effective_holds({spec})");
+    }
+}
+
+/// R3 P1 #3, placement half: the stock default worker publishes platform only
+/// in `labels`. A coherent `linux/x86_64` label worker leases an os/arch
+/// constrained gate job; an aarch64 worker, a conflicted-label worker and a
+/// label-less worker are dropped by `spawn_node_admits` before the gw beat's
+/// `limit 32` candidate cut, so they get neither grants nor a need_sync
+/// (the static platform keys must never reach the syncer).
+#[test]
+fn label_only_workers_lease_platform_jobs_and_exclude_incompatible() {
+    let (store, _schema) = store("rj_r3_label_placement");
+    let job_id = "gate-r3-x86-0001";
+    store
+        .remote_job_enqueue(&job(
+            job_id,
+            &[("os", "linux"), ("arch", "x86_64")],
+            &[("gate_sandbox", 1), ("tmpfs_mb", 20480)],
+        ))
+        .expect("enqueue the platform-constrained gate job");
+
+    let px86 = enroll_with(
+        &store,
+        "px86",
+        31,
+        &json!({"v": 1, "name": "px86", "cell_id": "c0",
+                "labels": ["linux", "x86_64"],
+                "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+    );
+    let parm = enroll_with(
+        &store,
+        "parm",
+        32,
+        &json!({"v": 1, "name": "parm", "cell_id": "c0",
+                "labels": ["linux", "aarch64"],
+                "holds": {"pg": "17"}}),
+    );
+    let pbad = enroll_with(
+        &store,
+        "pbad",
+        33,
+        &json!({"v": 1, "name": "pbad", "cell_id": "c0",
+                "labels": ["linux", "x86_64", "aarch64"],
+                "holds": {}}),
+    );
+    let pnone = enroll_with(
+        &store,
+        "pnone",
+        34,
+        &json!({"v": 1, "name": "pnone", "cell_id": "c0",
+                "labels": [], "holds": {}}),
+    );
+
+    let body = beat(&[], &[], 4, 262_144);
+    for node in [&parm, &pbad, &pnone] {
+        let answer = beat_once(&store, node, &boot(1), 1, &body);
+        assert_eq!(grants(&answer), [], "{node} must not lease the x86 job");
+        assert_eq!(
+            answer["need_sync"],
+            json!({}),
+            "{node} must not receive os/arch sync asks: {answer}"
+        );
+    }
+
+    let answer = beat_once(&store, &px86, &boot(1), 1, &body);
+    assert_eq!(
+        grants(&answer),
+        vec![(job_id.to_string(), 1)],
+        "the coherent label worker leases: {answer}"
+    );
+    assert_eq!(answer["need_sync"], json!({}), "{answer}");
+
+    // The lease row is bound to px86 at epoch 1.
+    let row = store
+        .remote_job(job_id)
+        .expect("fetch the job")
+        .expect("the job exists");
+    assert_eq!(row.state(), RemoteJobState::Leased);
+    assert_eq!(row.node_id(), Some(px86.as_str()));
+    assert_eq!(row.lease_epoch, 1);
+}
+
+/// R3 P1 #3, need_sync stripping + spec update half: a label-matching worker
+/// missing a syncable hold (`registry`) is not leased and receives exactly
+/// `{"registry":"r1"}` — os/arch are stripped from the sync set. After the
+/// owner registers the completed spec under a new SHA and the node's next beat
+/// carries that SHA, the job leases at epoch 1 with no pending sync.
+#[test]
+fn matching_label_worker_missing_registry_gets_stripped_need_sync_then_leases() {
+    let (store, _schema) = store("rj_r3_stripped_sync");
+    let job_id = "gate-r3-reg-x86-0001";
+    store
+        .remote_job_enqueue(&job(
+            job_id,
+            &[("os", "linux"), ("arch", "x86_64"), ("registry", "r1")],
+            &[("gate_sandbox", 1), ("tmpfs_mb", 20480)],
+        ))
+        .expect("enqueue the platform+registry job");
+
+    let pxreg = enroll_with(
+        &store,
+        "pxreg",
+        35,
+        &json!({"v": 1, "name": "pxreg", "cell_id": "c0",
+                "labels": ["linux", "x86_64"],
+                "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+    );
+
+    let answer1 = beat_once(&store, &pxreg, &boot(1), 1, &beat(&[], &[], 4, 262_144));
+    assert_eq!(grants(&answer1), [], "registry missing: no lease yet");
+    assert_eq!(
+        answer1["need_sync"],
+        json!({"registry": "r1"}),
+        "only the syncable key is asked; os/arch are stripped: {answer1}"
+    );
+
+    let new_sha = "c".repeat(64);
+    let new_spec = json!({"v": 1, "name": "pxreg", "cell_id": "c0",
+                           "labels": ["linux", "x86_64"],
+                           "holds": {"pg": "17", "toolchain": "1.95.0",
+                                     "registry": "r1"}});
+    let registered = store
+        .node_gw_spec(&pxreg, &boot(1), &new_sha, &new_spec, |answer| {
+            answer["ok"] == true
+        })
+        .expect("node_gw_spec");
+    assert!(
+        registered.committed,
+        "spec update commits: {}",
+        registered.answer
+    );
+    assert_eq!(registered.answer["changed"], true);
+
+    let mut body2 = beat(&[], &[], 4, 262_144);
+    body2["spec_sha256"] = json!(new_sha);
+    let answer2 = beat_once(&store, &pxreg, &boot(1), 2, &body2);
+    assert_eq!(
+        grants(&answer2),
+        vec![(job_id.to_string(), 1)],
+        "the completed spec leases the job: {answer2}"
+    );
+    assert_eq!(answer2["need_sync"], json!({}), "{answer2}");
+}
