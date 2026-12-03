@@ -109,12 +109,21 @@ exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by default);
 
 With gates in units of their own (the usual case under a user manager,
 `spawn-gate-*` units outside the integrator's cgroup), the SIGTERM from a
-plain stop ends the integrator **at once**: the drain handler is registered
-only when `term_drains = (OnTerm == Drain) && !units && (mode == Loop)`
-(`crates/spawn-cli/src/integrate.rs`), and in units mode `units` is true, so
-no SIGTERM/SIGUSR1 drain request is installed. The `spawn-gate-*` units keep
-running untouched and the next integrator adopts them (recording each once
-against the strict marker match). The stop is still a plain
+plain stop ends the integrator **at once**: the SIGTERM-as-drain handler is
+installed only when the predicate
+`term_drains = (OnTerm == Drain) && !units && (mode == Loop)`
+(`crates/spawn-cli/src/integrate.rs`) is true — that is, only in `children`
+mode with `SPAWN_INTEGRATE_TERM=drain`. In `units` mode `units` is true, so
+that SIGTERM handler is not registered and the default SIGTERM disposition
+exits the process immediately. SIGUSR1 is different: the persistent
+`spawn integrate` Loop path registers the SIGUSR1 drain flag
+unconditionally at startup, BEFORE it asks the user manager whether gates
+run as systemd units or as this process's children, so a SIGUSR1 (or
+`spawn integrate --drain` through `<root>/integrate.pid`) still requests a
+drain in units mode too. What units mode omits is only the SIGTERM→drain
+alias. The `spawn-gate-*` units keep running untouched when the integrator
+exits and the next integrator adopts them (recording each once against the
+strict marker match). The stop is still a plain
 `systemctl --user stop` — never a SIGKILL in this mode — and systemd waits up
 to the unit's `TimeoutStopUSec` for the main process to exit.
 
@@ -138,12 +147,21 @@ The stop action differs by mode:
 - **`units` (the strict record above):** the hold's TTL need is
   `effective_units_stop_secs + 600`, where
   `effective_units_stop_secs = max(SPAWN_DEPLOY_DRAIN_SECS, SPAWN_INTEGRATE_DRAIN_SECS + 60, TimeoutStopUSec ceiling)`
-  and the `TimeoutStopUSec` span is parsed from systemd's human output
-  (`d/h/min/m/s/ms/us`, rounded up to whole seconds; empty → 7260;
-  `infinity` or an unparseable span fails the deploy closed).
+  and the `TimeoutStopUSec` span is read with
+  `systemctl --user show -p TimeoutStopUSec --value spawn-integrate`; a
+  nonzero show exit dies before the integrator is touched, empty stdout with
+  exit 0 → 7260, and a non-empty span is parsed by the strict full-string systemd.time(7) parser.
+  The grammar is systemd.time(7): ns/nsec, us/usec/µs/μs, ms/msec,
+  s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s), w/week(s),
+  M/month(s), y/year(s), or a bare decimal whole string = seconds; Decimal
+  ceiling to whole seconds; any unmatched token or trailing junk, `0`/`0s`,
+  `infinity`, or a ceiling over 9 digits fails the deploy closed.
   `SPAWN_INTEGRATE_DRAIN_SECS` is read from the deploy environment when set
-  and otherwise from `$live/spawn.env`; unset/non-numeric falls back to the
-  integrator default 7200 with a warning. With all defaults
+  and otherwise from `$live/spawn.env`; whitespace/CR is trimmed and leading
+  zeros are stripped as decimal (`070000` → 70000, so a zero-padded value is
+  never read as a Bash octal; `0000`/empty/all-zero/non-numeric falls back to
+  the integrator default 7200 with a warning, matching `integrate.rs`'s
+  `>= 1` rule), and more than 9 digits dies cleanly before arithmetic. With all defaults
   (`SPAWN_DEPLOY_DRAIN_SECS=3600`, integrator drain 7200,
   `TimeoutStopSec=7260`) the effective window is 7260 s and the hold need is
   **7860 s**; a manual hold of 4200 s is refused and one of 8000 s is
@@ -152,7 +170,8 @@ The stop action differs by mode:
   `SPAWN_INTEGRATE_DRAIN_SECS=86000` yields eff 86060 and need 86660 and is
   refused. `stop_integrator` issues only a plain
   `systemctl --user stop spawn-integrate`; because the integrator's SIGTERM
-  is an immediate exit in units mode (no drain handler, see above), this
+  is an immediate exit in units mode (no SIGTERM-as-drain handler; SIGUSR1
+  still arms the drain, see above), this
   sizing is the conservative bound for the synchronous stop plus the
   migration/install/restart tail the hold must outlive. The deploy never
   sends `kill --kill-whom=main --signal=SIGKILL` in this mode. The

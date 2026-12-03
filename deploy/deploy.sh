@@ -2192,14 +2192,28 @@ drain_supported() {
 #   2. own_window — the running integrator's own SIGTERM/drain bound
 #      (SPAWN_INTEGRATE_DRAIN_SECS from the deploy environment when set, else
 #      the value in $live/spawn.env that the unit's EnvironmentFile reads;
-#      unset/empty/non-numeric -> the integrator default 7200 with a warning)
-#      plus the 60 s systemd stop margin the shipped unit leaves
-#      (TimeoutStopSec=7260 = SPAWN_INTEGRATE_DRAIN_SECS 7200 + 60);
-#   3. unit_timeout — the running unit's actual TimeoutStopUSec, parsed from
-#      systemd's human spans (d/h/min/m/s/ms/us) and rounded UP to whole
-#      seconds via `python3 -I`; an empty value -> the shipped 7260 default.
-# `infinity` and an unparseable span die fail-closed (an unbounded or
-# unreadable stop cannot be covered by the Rust hold's 86400 s cap). The
+#      whitespace/CR is trimmed and the value must be base-10 whole digits with
+#      leading zeros stripped by parameter expansion, so '070000' is the
+#      decimal 70000 and '08600' is 8600 rather than a Bash octal error;
+#      all-zero/empty/non-numeric -> the integrator default 7200 with a
+#      warning matching integrate.rs's >=1 rule; more than 9 digits dies
+#      cleanly before any 64-bit arithmetic) plus the 60 s systemd stop margin
+#      the shipped unit leaves (TimeoutStopSec=7260 = 7200 + 60);
+#   3. unit_timeout — the running unit's actual TimeoutStopUSec, read with
+#      `systemctl --user show -p TimeoutStopUSec --value spawn-integrate`.
+#      A nonzero show exit is a real read failure: the function captures the
+#      rc and dies BEFORE touching the integrator; the 7260 default is
+#      reserved for show_rc==0 with empty trimmed stdout. Non-empty spans go
+#      through the R7 strict full-string systemd.time(7) parser (embedded
+#      Python + Decimal, ceiling to whole seconds): ns/nsec, us/usec and the
+#      micro signs, ms/msec, s/sec/second(s), m/min/minute(s), h/hr/hour(s),
+#      d/day(s), w/week(s), M/month(s), y/year(s), or a bare decimal whole
+#      string = seconds. The ENTIRE trimmed string must be consumed: unknown
+#      units, trailing junk, a unitless token in a multi-token span and
+#      total_us <= 0 (0 / 0s, which systemd treats as infinity) all fail
+#      closed; a ceiling with more than 9 digits dies before Bash arithmetic.
+# `infinity` and an unparseable/unreadable span die fail-closed (an unbounded
+# or unreadable stop cannot be covered by the Rust hold's 86400 s cap). The
 # resolved inputs are published in units_size_* globals (and the effective
 # window in units_effective_stop_secs) so the caller's over-cap refusal can
 # name them all. The caller MUST invoke this function directly, never inside
@@ -2213,7 +2227,7 @@ drain_supported() {
 # for the synchronous plain stop plus the migration/install/restart tail the
 # hold must outlive, and the caller refuses (never clips) when eff+600 > 86400.
 effective_units_stop_secs() {
-  local own_raw own_drain own_window raw parsed
+  local own_raw own_trimmed own_drain own_window raw parsed show_rc=0
   units_size_own_drain=7200
   units_size_own_window=7260
   units_size_timeout_raw=""
@@ -2223,16 +2237,42 @@ effective_units_stop_secs() {
   else
     read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS own_raw
   fi
-  if [[ $own_raw =~ ^[0-9]+$ ]] && [ "$own_raw" -ge 1 ]; then
-    own_drain=$own_raw
+  # R7-3: strict base-10 parsing. Trim whitespace/CR first, then strip leading
+  # zeros with the parameter-expansion idiom so a zero-padded value
+  # ('070000', '08600') is the decimal 70000/8600 and never a Bash octal
+  # (Bash arithmetic rejects '08600' as an invalid octal). An all-zero
+  # string ('0', '0000') is zero/invalid -> the integrator's >=1 default 7200
+  # (integrate.rs rejects drain < 1). More than 9 digits dies before any
+  # arithmetic: it is far above the 86400s hold cap and would overflow Bash's
+  # 64-bit integers.
+  own_raw=$(printf '%s' "${own_raw-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  if [[ $own_raw =~ ^[0-9]+$ ]]; then
+    own_trimmed=${own_raw#"${own_raw%%[!0]*}"}
+    if [ -z "$own_trimmed" ]; then
+      say "SPAWN_INTEGRATE_DRAIN_SECS is zero ('$own_raw'); sizing the units hold with the integrator default 7200s" >&2
+      own_drain=7200
+    elif [ "${#own_trimmed}" -gt 9 ]; then
+      die "SPAWN_INTEGRATE_DRAIN_SECS='$own_raw' is more than 9 decimal digits: it exceeds the 86400s landing-hold cap and the deploy's shell integer safety bound; set a whole number from 1 to 86400 and deploy again; the integrator was not touched"
+    else
+      own_drain=$own_trimmed
+    fi
   else
-    say "SPAWN_INTEGRATE_DRAIN_SECS is unset or not a positive integer ('${own_raw:-<empty>}'); sizing the units hold with the integrator default 7200s" >&2
+    say "SPAWN_INTEGRATE_DRAIN_SECS is unset or not a base-10 whole number ('${own_raw:-<empty>}'); sizing the units hold with the integrator default 7200s" >&2
     own_drain=7200
   fi
   units_size_own_drain=$own_drain
   own_window=$((own_drain + 60))
   units_size_own_window=$own_window
-  raw=$(systemctl --user show -p TimeoutStopUSec --value spawn-integrate 2>/dev/null) || raw=""
+  # R7-2: a nonzero `systemctl show` exit is a real failure to read the unit's
+  # bound. Capture the rc explicitly and die BEFORE touching the integrator;
+  # never collapse a nonzero exit into empty stdout and silently use 7260.
+  # The 7260 default is reserved for show_rc == 0 with empty trimmed stdout.
+  raw=""
+  show_rc=0
+  raw=$(systemctl --user show -p TimeoutStopUSec --value spawn-integrate 2>/dev/null) || show_rc=$?
+  if [ "$show_rc" -ne 0 ]; then
+    die "could not read spawn-integrate's TimeoutStopUSec from systemctl --user show (exit $show_rc); refusing to size the units hold with the guessed 7260s default; check the user systemd manager and deploy again; the integrator was not touched"
+  fi
   raw=$(printf '%s' "$raw" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   units_size_timeout_raw=$raw
   if [ -z "$raw" ]; then
@@ -2240,33 +2280,102 @@ effective_units_stop_secs() {
   elif [ "$raw" = "infinity" ]; then
     die "spawn-integrate's systemd TimeoutStopUSec is 'infinity': a units-mode stop has no bounded window, so the landing hold cannot be sized under the 86400s hold cap; set a finite TimeoutStopSec (the shipped unit uses 7260) and deploy again; the integrator was not touched"
   else
+    # R7-1: STRICT full-string systemd.time(7) parser backed by Decimal.
+    # The parser must consume the ENTIRE trimmed string with zero unmatched
+    # tokens/characters: each token is a decimal number (fraction allowed)
+    # followed by one official unit (the maximal alphabetic run); a bare
+    # decimal alone is seconds (systemd.time's default unit). Unknown units,
+    # trailing junk, a unitless token inside a multi-token span and total_us
+    # <= 0 all exit nonzero and the deploy dies fail-closed. Ceiling to whole
+    # seconds uses Decimal divmod (exact, no float rounding). The embedded
+    # Python is ASCII-only; the micro-sign units use \u escapes.
     parsed=$(python3 -I - "$raw" <<'PY' 2>/dev/null
-import math, re, sys
-raw = sys.argv[1]
-total_us = 0.0
-seen = False
-for num, unit in re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(d|h|min|m|s|ms|us)(?![A-Za-z])", raw):
-    seen = True
-    v = float(num)
-    if unit == "d":
-        total_us += v * 86400 * 1_000_000
-    elif unit == "h":
-        total_us += v * 3600 * 1_000_000
-    elif unit in ("min", "m"):
-        total_us += v * 60 * 1_000_000
-    elif unit == "s":
-        total_us += v * 1_000_000
-    elif unit == "ms":
-        total_us += v * 1_000
-    elif unit == "us":
-        total_us += v
-if not seen:
+import re
+import sys
+from decimal import Decimal, getcontext
+
+getcontext().prec = 60
+
+UNIT_US = {
+    "ns": Decimal("0.001"), "nsec": Decimal("0.001"),
+    "us": Decimal("1"), "usec": Decimal("1"),
+    "\u00b5s": Decimal("1"), "\u03bcs": Decimal("1"),  # U+00B5 micro sign / U+03BC Greek mu; ASCII source escapes
+    "ms": Decimal("1000"), "msec": Decimal("1000"),
+    "s": Decimal("1000000"), "sec": Decimal("1000000"),
+    "second": Decimal("1000000"), "seconds": Decimal("1000000"),
+    "m": Decimal("60000000"), "min": Decimal("60000000"),
+    "minute": Decimal("60000000"), "minutes": Decimal("60000000"),
+    "h": Decimal("3600000000"), "hr": Decimal("3600000000"),
+    "hour": Decimal("3600000000"), "hours": Decimal("3600000000"),
+    "d": Decimal("86400000000"), "day": Decimal("86400000000"),
+    "days": Decimal("86400000000"),
+    "w": Decimal("604800000000"), "week": Decimal("604800000000"),
+    "weeks": Decimal("604800000000"),
+    "M": Decimal("2629800000000"), "month": Decimal("2629800000000"),
+    "months": Decimal("2629800000000"),
+    "y": Decimal("31557600000000"), "year": Decimal("31557600000000"),
+    "years": Decimal("31557600000000"),
+}
+
+raw = sys.argv[1].strip()
+if not raw:
     sys.exit(2)
-print(max(1, math.ceil(total_us / 1_000_000)))
+
+num_re = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+unit_re = re.compile(r"[A-Za-z" + "\u00b5\u03bc" + r"]+")  # micro signs via escapes; source stays ASCII
+
+def parse_span(text):
+    total_us = Decimal(0)
+    pos = 0
+    n = len(text)
+    tokens = 0
+    while pos < n:
+        while pos < n and text[pos] in " \t":
+            pos += 1
+        if pos >= n:
+            break
+        mnum = num_re.match(text, pos)
+        if not mnum:
+            return None  # junk or a unitless token where a number must start
+        pos = mnum.end()
+        while pos < n and text[pos] in " \t":
+            pos += 1
+        munit = unit_re.match(text, pos)
+        if not munit:
+            return None  # a number without a unit (legal only as the whole string)
+        unit = munit.group(0)
+        pos = munit.end()
+        factor = UNIT_US.get(unit)
+        if factor is None:
+            return None  # unknown/unsupported unit
+        total_us += Decimal(mnum.group(0)) * factor
+        tokens += 1
+    return total_us if tokens > 0 else None
+
+# A bare decimal number as the WHOLE string is seconds (systemd.time default).
+if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+    total_us = Decimal(raw) * Decimal("1000000")
+else:
+    total_us = parse_span(raw)
+    if total_us is None:
+        sys.exit(2)
+
+if total_us <= 0:
+    sys.exit(3)  # 0 / 0s: systemd treats TimeoutStopSec=0 as infinity
+
+q, r = divmod(total_us, Decimal("1000000"))
+secs = int(q) + (1 if r > 0 else 0)
+print(secs)
 PY
 ) || parsed=""
     if ! [[ $parsed =~ ^[0-9]+$ ]] || [ "$parsed" -lt 1 ]; then
-      die "could not parse spawn-integrate's TimeoutStopUSec '$raw' as a timespan (expected spans such as '2h 1min 30s' or the single word 'infinity'); fix the unit's TimeoutStopSec and deploy again; the integrator was not touched"
+      die "could not parse spawn-integrate's TimeoutStopUSec '$raw' as a strict systemd.time(7) span (full-string units ns/nsec, us/usec/µs/μs, ms/msec, s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s), w/week(s), M/month(s), y/year(s), plus a bare decimal = seconds; e.g. '2h 1min 30s'; 'infinity' is handled separately); fix the unit's TimeoutStopSec and deploy again; the integrator was not touched"
+    fi
+    # R7-1 bash overflow guard: a ceiling with more than 9 digits cannot be
+    # safely compared/added by Bash's 64-bit arithmetic and is already far over
+    # the 86400s hold cap; die cleanly before any arithmetic or unit touch.
+    if [ "${#parsed}" -gt 9 ]; then
+      die "spawn-integrate's TimeoutStopUSec '$raw' parses to ${parsed} ceiling seconds, beyond the 86400s landing-hold cap and the deploy's 9-digit shell integer safety bound; set a finite TimeoutStopSec whose window fits the cap and deploy again; the integrator was not touched"
     fi
     units_size_timeout_secs=$parsed
   fi

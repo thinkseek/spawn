@@ -1815,11 +1815,33 @@ r5_deploy="$repo/deploy/deploy.sh"
 r5_readme="$repo/deploy/systemd/README.md"
 
 # Extract a top-level `name() { ... }` function body (the closing brace is
-# column 0) to a temp file; callers grep/awk it.
+# column 0) to a temp file; callers grep/awk it. The extractor is heredoc
+# aware: an embedded heredoc body (e.g. the R7 Python span parser with its
+# column-0 `UNIT_US = { ... }` dict close) must not be mistaken for the
+# function's closing brace. Here-strings (`<<<`) are not heredoc introducers
+# and the tag regex cannot match them.
 r5_func_body() { # <function-name> <out-file>
   awk -v fn="$1" '
+    function heredoc_tag(line,   m) {
+      if (match(line, /<<(-?[[:space:]]*)?['\''"]?[A-Za-z_][A-Za-z0-9_]*/)) {
+        m = substr(line, RSTART, RLENGTH)
+        gsub(/[^A-Za-z0-9_]/, "", m)
+        return m
+      }
+      return ""
+    }
     index($0, fn "() {") == 1 { in_fn=1; print; next }
-    in_fn { print; if ($0 == "}") { exit } }
+    in_fn && htag != "" {
+      print
+      if ($0 == htag) htag=""
+      next
+    }
+    in_fn {
+      print
+      t = heredoc_tag($0)
+      if (t != "") { htag = t; next }
+      if ($0 == "}") { exit }
+    }
   ' "$r5_deploy" >"$2"
 }
 r5_tmpd=$(mktemp -d "${TMPDIR:-/tmp}/spawn-r5-static.XXXXXX")
@@ -1904,7 +1926,7 @@ check "R6-2 empty TimeoutStopUSec defaults to 7260" \
 check "R6-2 infinity fails closed" \
   grep -qF "TimeoutStopUSec is 'infinity'" "$r5_tmpd/eus.fn"
 check "R6-2 spans are parsed ceiling via python3 -I" \
-  bash -c 'grep -qF "python3 -I - \"\$raw\"" "$1" && grep -qF "math.ceil(total_us / 1_000_000)" "$1"' _ "$r5_tmpd/eus.fn"
+  bash -c 'grep -qF "python3 -I - \"\$raw\"" "$1" && grep -qF "q, r = divmod(total_us, Decimal(\"1000000\"))" "$1" && grep -qF "secs = int(q) + (1 if r > 0 else 0)" "$1"' _ "$r5_tmpd/eus.fn"
 check "R6-2 unparseable span dies" \
   grep -qF "could not parse spawn-integrate's TimeoutStopUSec" "$r5_tmpd/eus.fn"
 check "R6-2 effective window is max(drain_secs, own_window, timeout)" \
@@ -2063,6 +2085,92 @@ check "R6 test-deploy.sh contains the units hold sizing scenario" \
   grep -qF 'r6-heavy-units-hold-sizing' "$repo/deploy/test-deploy.sh"
 check "R6 test-deploy.sh contains the on_exit rm-fault scenario" \
   grep -qF 'r6-heavy-onexit-rm-fault' "$repo/deploy/test-deploy.sh"
+
+echo "== R7 static pins: strict TimeoutStopUSec parser, show rc, octal-safe drain, README signal truth =="
+R7_DEPLOY="$repo/deploy/deploy.sh"
+R7_README="$repo/deploy/systemd/README.md"
+r7_parser="$scratch/r7-parser.py"
+check "R7 pin: deploy/deploy.sh passes bash -n" bash -n "$R7_DEPLOY"
+check "R7 pin: deploy/test-deploy.sh passes bash -n" bash -n "$repo/deploy/test-deploy.sh"
+awk '/python3 -I - "\$raw" <<.PY./{f=1;next} f&&/^PY$/{f=0} f' "$R7_DEPLOY" >"$r7_parser"
+check "R7 pin: the embedded R7 parser extracts and is valid ASCII Python" \
+  python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="ascii").read())' "$r7_parser"
+r7_parser_expect() { # <span> <expected-seconds|REJECT> [env assignments...]
+  local span=$1 want=$2; shift 2
+  local got rc=0
+  got=$(env "$@" python3 -I "$r7_parser" "$span" 2>/dev/null) || rc=$?
+  if [ "$want" = REJECT ]; then
+    check "R7 parser rejects span [$span] (rc=$rc)" [ "$rc" -ne 0 ]
+  else
+    check "R7 parser span [$span] -> $want (got '${got:-<none>}', rc=$rc)" \
+      bash -c '[ "$1" = 0 ] && [ "$2" = "$3" ]' _ "$rc" "$got" "$want"
+  fi
+}
+# Pinned R7-1 cases from the Round 7 brief plus the full unit table.
+r7_parser_expect '1w 1h' 608400
+r7_parser_expect '2h 1min' 7260
+r7_parser_expect '500ms' 1
+r7_parser_expect '1min 30s' 90
+r7_parser_expect '1s' 1
+r7_parser_expect '7260' 7260
+r7_parser_expect '1w' 604800
+r7_parser_expect '1M' 2629800
+r7_parser_expect '1y' 31557600
+r7_parser_expect '1d' 86400
+r7_parser_expect '1h' 3600
+r7_parser_expect '1m' 60
+r7_parser_expect '1ns' 1
+r7_parser_expect '500us' 1
+r7_parser_expect '1500msec' 2
+r7_parser_expect '2seconds' 2
+r7_parser_expect '500µs' 1
+r7_parser_expect '500μs' 1
+# The parser source is ASCII escapes; runtime micro chars must survive a C locale.
+r7_parser_expect '500µs' 1 LC_ALL=C LANG=C
+r7_parser_expect '1w 1h' 608400 LC_ALL=C LANG=C
+r7_parser_expect '2h bogus' REJECT
+r7_parser_expect '0s' REJECT
+r7_parser_expect '0' REJECT
+r7_parser_expect '2h 30' REJECT
+r7_parser_expect '100x' REJECT
+r7_parser_expect '2h!' REJECT
+r7_parser_expect '2h30x' REJECT
+r7_parser_expect '' REJECT
+# R7-2: a nonzero systemctl show rc is captured and dies before the integrator
+# is touched; the old collapse-to-empty-stdout idiom is gone.
+check "R7-2 pin: systemctl show rc is captured explicitly" \
+  grep -Fq 'raw=$(systemctl --user show -p TimeoutStopUSec --value spawn-integrate 2>/dev/null) || show_rc=$?' "$R7_DEPLOY"
+check "R7-2 pin: nonzero show rc dies with the read-failure message" \
+  grep -Fq 'could not read spawn-integrate'"'"'s TimeoutStopUSec from systemctl --user show (exit $show_rc)' "$R7_DEPLOY"
+check "R7-2 pin: the old show-or-empty collapse idiom is removed" \
+  bash -c '! grep -Fq "TimeoutStopUSec --value spawn-integrate 2>/dev/null) || raw=\"\"" "$1"' _ "$R7_DEPLOY"
+# R7-1: strict Decimal parser markers and removal of the loose regex.
+check "R7-1 pin: parser uses Decimal with 60-digit precision" \
+  grep -Fq 'getcontext().prec = 60' "$R7_DEPLOY"
+check "R7-1 pin: parser has the full systemd.time unit table (years factor)" \
+  grep -Fq '"years": Decimal("31557600000000")' "$R7_DEPLOY"
+check "R7-1 pin: parser guards a >9-digit ceiling" \
+  grep -Fq 'if [ "${#parsed}" -gt 9 ]; then' "$R7_DEPLOY"
+check "R7-1 pin: the old loose re.findall span parser is removed" \
+  bash -c '! grep -q "re.findall" "$1"' _ "$R7_DEPLOY"
+# R7-3: octal-safe leading-zero strip and the 9-digit guard/default.
+check "R7-3 pin: leading zeros are stripped with the parameter-expansion idiom" \
+  grep -Fq 'own_trimmed=${own_raw#"${own_raw%%[!0]*}"}' "$R7_DEPLOY"
+check "R7-3 pin: >9-digit drain value dies before arithmetic" \
+  grep -Fq 'elif [ "${#own_trimmed}" -gt 9 ]; then' "$R7_DEPLOY"
+check "R7-3 pin: zero/empty drain falls back to the integrator default 7200" \
+  grep -Fq "sizing the units hold with the integrator default 7200s" "$R7_DEPLOY"
+# R7-4: README states the true SIGUSR1-before-mode / SIGTERM-children-only contract.
+check "R7-4 pin: README says SIGUSR1 is registered before gate-mode choice" \
+  grep -Fq 'registers the SIGUSR1 drain flag' "$R7_README"
+check "R7-4 pin: README says the SIGTERM drain alias is children-only" \
+  grep -Fq 'that is, only in `children`' "$R7_README"
+check "R7-4 pin: the old false no-SIGUSR1 claim is removed" \
+  bash -c '! grep -Fq "no SIGTERM/SIGUSR1 drain request is installed" "$1"' _ "$R7_README"
+check "R7-4 pin: README documents the strict systemd.time(7) grammar" \
+  grep -Fq 'strict full-string systemd.time(7) parser' "$R7_README"
+echo "== R7 static pins done =="
+
 rm -rf "$r5_tmpd"
 
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL
