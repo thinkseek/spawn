@@ -6,14 +6,18 @@
 //! in a schema of its own.
 
 use postgres::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod common;
 use common::{admin, store, url};
 use spawn_postgres::{PostgresStore, PushRequest};
 
+/* ------------------------------------------------------------------ */
+/* Fold / log readers.                                                 */
+/* ------------------------------------------------------------------ */
+
 /// Every row of the three tables, in a stable order.
-fn tables(client: &mut Client) -> serde_json::Value {
+fn tables(client: &mut Client) -> Value {
     let row = client
         .query_one(
             "select jsonb_build_object(
@@ -48,30 +52,676 @@ fn refold(client: &mut Client) {
         .expect("refold the control stream");
 }
 
+/// Refold the log and assert the folded tables are unchanged.
+fn fold_stable(client: &mut Client, context: &str) {
+    let live = tables(client);
+    refold(client);
+    assert_eq!(tables(client), live, "{context}");
+}
+
+/// The error text of a refused call.
+fn refusal<T: std::fmt::Debug>(result: Result<T, spawn_core::port::StoreError>) -> String {
+    result.expect_err("refused").to_string()
+}
+
+fn mission_row0(client: &mut Client) -> Value {
+    tables(client)["missions"][0].clone()
+}
+
+fn task_row(client: &mut Client, id: i64) -> Value {
+    tables(client)["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .find(|row| row["id"] == id)
+        .cloned()
+        .expect("the task")
+}
+
+fn task_state(client: &mut Client, task: i64) -> String {
+    client
+        .query_one("select state from mission_tasks where id = $1", &[&task])
+        .expect("task")
+        .get(0)
+}
+
+/// The stored control record and its `recorded_at_ms` for an event id.
+fn recorded_pair(client: &mut Client, event: i64) -> (Value, i64) {
+    let row = client
+        .query_one(
+            "select kind -> 'detail' -> 'record', recorded_at_ms from spawn_events where id = $1",
+            &[&event],
+        )
+        .expect("the record");
+    (row.get(0), row.get(1))
+}
+
+/// The control-stream record of an event id.
+fn control_record(client: &mut Client, event: i64) -> Value {
+    client
+        .query_one(
+            "select kind -> 'detail' -> 'record' from spawn_events
+              where id = $1 and session_id = 'session_control'",
+            &[&event],
+        )
+        .expect("the record")
+        .get(0)
+}
+
+/// Insert a delivered supervisor digest carrying `tag` (the "told once" path).
+fn digest(client: &mut Client, idempotency_key: &str, tag: &str) {
+    client
+        .execute(
+            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id,
+                                         action, state, succeeded, created_at_ms)
+             values ('spawn-dispatch', $1, 'agent_supervisor', 'session_supervisor',
+                     jsonb_build_object('type', 'input', 'text', 'digest',
+                                        'tags', jsonb_build_array($2::text)),
+                     'finished', true, 0)",
+            &[&idempotency_key, &tag],
+        )
+        .expect("a delivered digest");
+}
+
+/// `(gate_aborts, gate_rejections)` for a mission.
+fn gate_counters(client: &mut Client, mission: i64) -> (i32, i32) {
+    let row = client
+        .query_one(
+            "select gate_aborts, gate_rejections from mission_missions where id = $1",
+            &[&mission],
+        )
+        .expect("the mission");
+    (row.get(0), row.get(1))
+}
+
+/// The id of every mission the integrator visits.
+fn gated_mission_ids(store: &PostgresStore) -> Vec<i64> {
+    store
+        .gated_missions()
+        .expect("gated")
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|row| row["id"].as_i64())
+        .collect()
+}
+
+/// The ids of the tasks the integrator is handed, by mission.
+fn gated_task_ids(store: &PostgresStore, mission: i64) -> Vec<i64> {
+    store
+        .gated_missions()
+        .expect("gated")
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter(|row| row["id"].as_i64() == Some(mission))
+        .flat_map(|row| row["tasks"].as_array().cloned().unwrap_or_default())
+        .filter_map(|task| task["id"].as_i64())
+        .collect()
+}
+
+/// How many `task.cancelled` records the control stream holds for `task`.
+fn cancelled_records(client: &mut Client, task: i64) -> i64 {
+    client
+        .query_one(
+            "select count(*) from spawn_events
+              where session_id = 'session_control' and event_name = 'control.recorded'
+                and kind -> 'detail' -> 'record' ->> 'type' = 'task.cancelled'
+                and kind -> 'detail' -> 'record' ->> 'id' = $1",
+            &[&task.to_string()],
+        )
+        .expect("count the records")
+        .get(0)
+}
+
+/// The last stage `spawn task stages` shows for `task`.
+fn last_stage(store: &PostgresStore, task: i64) -> String {
+    let stages = store.task_stages(task).expect("stages");
+    stages
+        .as_array()
+        .and_then(|stages| stages.last())
+        .and_then(|stage| stage["stage"].as_str())
+        .unwrap_or("none")
+        .to_string()
+}
+
+/// Each of `cancelled` is cancelled, its stages end with `cancelled`, and the
+/// stream holds exactly one record of it; each of `kept` is in its state and
+/// has no such record.
+fn assert_cancelled_once(
+    store: &PostgresStore,
+    client: &mut Client,
+    cancelled: &[i64],
+    kept: &[(i64, &str)],
+    when: &str,
+) {
+    for &task in cancelled {
+        assert_eq!(task_state(client, task), "cancelled", "task {task} {when}");
+        assert_eq!(
+            last_stage(store, task),
+            "cancelled",
+            "task {task}'s stages {when}"
+        );
+        assert_eq!(
+            cancelled_records(client, task),
+            1,
+            "task {task}'s records {when}"
+        );
+    }
+    for &(task, expected) in kept {
+        assert_eq!(task_state(client, task), expected, "task {task} {when}");
+        assert_eq!(
+            cancelled_records(client, task),
+            0,
+            "task {task}'s records {when}"
+        );
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Concise fixtures: one call per repeated setup block.                */
+/* ------------------------------------------------------------------ */
+
+/// Add a human-owned mission on `sources` (an empty slice = no source).
+fn add_mission(store: &PostgresStore, name: &str, sources: &[&str]) -> i64 {
+    store
+        .mission_add(name, &json!(sources), "human")
+        .expect("add a mission")
+}
+
+/// Configure a mission's gate directory, accept mode, budget and objectives.
+fn configure(
+    store: &PostgresStore,
+    mission: i64,
+    gate: Option<&str>,
+    accept: &str,
+    budget: Option<&Value>,
+    objectives: Option<&Value>,
+) {
+    store
+        .mission_configure(mission, gate, accept, budget, objectives)
+        .expect("configure the mission");
+}
+
+/// A mission on one source with a scenario directory and accept mode.
+fn gate_mission(
+    store: &PostgresStore,
+    name: &str,
+    source: &str,
+    scenarios: &str,
+    accept: &str,
+) -> i64 {
+    let mission = add_mission(store, name, &[source]);
+    configure(store, mission, Some(scenarios), accept, None, None);
+    mission
+}
+
+fn assign(
+    store: &PostgresStore,
+    mission: i64,
+    kind: &str,
+    worker: &str,
+    brief: &str,
+    model: &str,
+) -> i64 {
+    store
+        .task_assign(mission, kind, worker, brief, model)
+        .expect("assign a task")
+}
+
+fn deliver(store: &PostgresStore, task: i64, command: i64) {
+    store
+        .task_delivered(task, command)
+        .expect("deliver the task");
+}
+
+/// assign -> deliver(1), without a report.
+fn delivered_task(store: &PostgresStore, mission: i64, worker: &str) -> i64 {
+    let task = assign(store, mission, "ephemeral", worker, "brief", "default");
+    deliver(store, task, 1);
+    task
+}
+
+fn mark_reported(store: &PostgresStore, task: i64, text: &str) -> bool {
+    store.task_reported(task, text).expect("report the task")
+}
+
+fn accept_review(store: &PostgresStore, task: i64) {
+    store
+        .task_review(task, true, "", None)
+        .expect("accept the report");
+}
+
+/// assign -> deliver(1) -> report("done").
+fn reported_task(store: &PostgresStore, mission: i64, worker: &str) -> i64 {
+    let task = assign(store, mission, "ephemeral", worker, "brief", "default");
+    deliver(store, task, 1);
+    assert!(mark_reported(store, task, "done"));
+    task
+}
+
+/// assign -> deliver -> report -> human accept, with an explicit brief.
+fn accepted_brief(store: &PostgresStore, mission: i64, worker: &str, brief: &str) -> i64 {
+    let task = assign(store, mission, "ephemeral", worker, brief, "default");
+    deliver(store, task, 1);
+    assert!(mark_reported(store, task, "done"));
+    accept_review(store, task);
+    task
+}
+
+/// A review-configured mission whose task passed the gate and is `landing`.
+fn landing_setup(store: &PostgresStore, name: &str) -> (i64, i64) {
+    let mission = add_mission(store, name, &["/tmp/source.git"]);
+    configure(store, mission, Some("/scenarios"), "review", None, None);
+    let task = accepted_brief(store, mission, "w", "brief");
+    store
+        .integrator_record(&json!({"type": "task.gated", "revision": 0, "id": task,
+                                   "verdict": "accepted", "base": "b1", "candidate": "c1",
+                                   "scenarios": 1}))
+        .expect("the gate accepts");
+    (mission, task)
+}
+
+/// A review mission with one accepted task (no gate verdict).
+fn review_accepted_mission(store: &PostgresStore, name: &str) -> (i64, i64) {
+    let mission = add_mission(store, name, &["/tmp/source.git"]);
+    configure(store, mission, Some("/scenarios"), "review", None, None);
+    let task = accepted_brief(store, mission, "w", "brief");
+    (mission, task)
+}
+
+/// A second store connection into the same schema (lock tests).
+fn second_store(schema: &common::Schema) -> PostgresStore {
+    PostgresStore::connect_in_schema_with_options(
+        &url(),
+        schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("a second connection")
+}
+
+/// A `host.disk` fact record.
+fn disk_record(path: &str, state: &str, free: u64) -> Value {
+    json!({"type": "host.disk", "label": "workspace", "path": path,
+           "state": state, "free_bytes": free, "warn_bytes": 20, "floor_bytes": 2})
+}
+
+/// The canonical `no_room` verdict record, with `extra` merged over its base.
+fn no_room_record(task: i64, extra: &Value) -> Value {
+    let mut record = json!({"type": "task.gated", "id": task, "revision": 0,
+                            "verdict": "no_room", "base": "b1", "scenarios": 7,
+                            "reason": "no room to judge now; not a verdict, judged again later",
+                            "log": "the gate did not run", "escalate": false});
+    record
+        .as_object_mut()
+        .expect("object")
+        .extend(extra.as_object().expect("object").clone());
+    record
+}
+
+/// The canonical `host_fault` evidence (`failures` class `connection`).
+fn host_fault_record(task: i64, revision: i32, faults: i64, backoff_ms: i64) -> Value {
+    json!({"type": "task.gated", "id": task, "revision": revision, "verdict": "host_fault",
+           "base": "b1", "scenarios": 7, "candidate": "c-host",
+           "reason": "host fault: every failure check-tests.sh printed (1) is a connection \
+                      error to the test database",
+           "log": "| FAILED api::tests::one: Connection refused", "evidence": "failures",
+           "failures": [{"test": "api::tests::one", "message": "Connection refused",
+                         "class": "connection"}],
+           "host_faults": faults, "backoff_ms": backoff_ms, "escalate": faults == 2})
+}
+
+/// The `base_disagrees` host-fault shape (011.sh exited 1 then 0).
+fn base_disagrees_record(task: i64, revision: i32, faults: i64, count: i64, alert: bool) -> Value {
+    json!({"type": "task.gated", "id": task, "revision": revision, "verdict": "host_fault",
+           "base": "b1", "scenarios": 7, "candidate": "c-host",
+           "reason": "host fault: the base disagrees with itself: 011.sh exited 1, then 0 on \
+                      the base; not a verdict, judged again later",
+           "log": "| 011.sh exited 1, then 0 on the base: a harness error, not a verdict; \
+                   the gate aborts",
+           "evidence": "base_disagrees", "scenario": "011.sh", "exits": [1, 0],
+           "setup_s": 244, "host_faults": faults, "backoff_ms": 300_000,
+           "escalate": false, "base_disagrees": count, "alert": alert})
+}
+
+/// A validator-defect host-fault record (028.sh).
+fn validator_defect_record(task: i64) -> Value {
+    json!({"type": "task.gated", "id": task, "revision": 0,
+           "verdict": "host_fault", "base": "b1", "candidate": "c1",
+           "reason": "validator defect: 028.sh fails on the base too",
+           "evidence": "validator_defect",
+           "validator_defects": ["028.sh"],
+           "fact": {"scenario": "028.sh", "on": "candidate and base",
+                    "runs": "1, then 1; 1", "reason": "r"},
+           "host_faults": 1, "backoff_ms": 60_000, "escalate": false})
+}
+
+/// A real gate verdict with the shared shape (`note: real`, resource facts).
+fn real_verdict(store: &PostgresStore, task: i64, revision: i32, verdict: &str) {
+    store
+        .integrator_record(
+            &json!({"type": "task.gated", "id": task, "revision": revision,
+                                   "verdict": verdict, "base": "b1", "note": "real",
+                                   "candidate": "c1", "reason": "r", "free_kb": 1,
+                                   "min_gb": 10, "tmpdir": "/t"}),
+        )
+        .expect("record a verdict");
+}
+
+/// Turn a host-fault record into the `evidence: gate` fact shape.
+fn apply_gate_fact(record: &mut Value) {
+    record["evidence"] = json!("gate");
+    record["failures"] = json!([]);
+    record["fact"] = json!({"scenario": "012.sh", "on": "base", "runs": "1, then 0"});
+}
+
+/// The load-sensitive host-fault base; the parked variant adds its flags.
+fn load_fault_base(id: i64, evidence: &str, pushed: &str) -> Value {
+    let mut record = json!({"type": "task.gated", "id": id, "revision": 0,
+                            "verdict": "host_fault", "base": "b1", "candidate": "c1",
+                            "reason": "host fault: load-sensitive",
+                            "evidence": evidence, "scenario": "099.sh",
+                            "sensitive": ["099.sh"], "pushed": pushed,
+                            "host_faults": 1, "backoff_ms": 60_000, "escalate": false});
+    if evidence == "load_sensitive_parked" {
+        record["parked"] = json!(true);
+        record["escalate"] = json!(true);
+        record["backoff_ms"] = json!(0);
+    }
+    record
+}
+
+/// `(counting pushed, scenarios, parked pushed)` for a load-sensitive task.
+fn park_held(client: &mut Client, id: i64) -> (Option<String>, Option<Value>, Option<String>) {
+    let row = client
+        .query_one(
+            "select gate_load_sensitive_pushed, gate_load_sensitive_scenarios,
+                    gate_parked_pushed from mission_tasks where id = $1",
+            &[&id],
+        )
+        .expect("the task");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// `(gate_host_faults, gate_host_task)` for a mission's host-fault run.
+fn host_run(client: &mut Client, mission: i64) -> (i32, Option<i64>) {
+    let row = client
+        .query_one(
+            "select gate_host_faults, gate_host_task from mission_missions where id = $1",
+            &[&mission],
+        )
+        .expect("the mission");
+    (row.get(0), row.get(1))
+}
+
+/// The board's `parked` JSON for one task.
+fn board_parked(store: &PostgresStore, id: i64) -> Value {
+    let board = store.mission_board(50).expect("the board");
+    board["missions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|mission| mission["tasks"].as_array().cloned().unwrap_or_default())
+        .find(|row| row["id"] == id)
+        .expect("the task on the board")["parked"]
+        .clone()
+}
+
+/// The identical RSI objective mission used by the solved-on-base tests.
+fn solved_objective_setup(store: &PostgresStore) -> (i64, i64) {
+    let mission = add_mission(store, "objectives", &["/tmp/solved.git"]);
+    store
+        .resident_propose("rsi", "Pursues objectives")
+        .expect("propose");
+    store.resident_approve("rsi").expect("approve");
+    configure(
+        store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
+    );
+    let task = store
+        .objective_assign(mission, 34, Some("/s/034.sh"), "Objective 34")
+        .expect("assign");
+    deliver(store, task, 1);
+    assert!(mark_reported(store, task, "done"));
+    (mission, task)
+}
+
+/* ------------------------------------------------------------------ */
+/* Domain helpers shared by the scenario tests.                         */
+/* ------------------------------------------------------------------ */
+
+/// The RSI page's reads on the objective mission built above: the mission
+/// with its resident and its tasks' gate verdicts, newest task first; one
+/// task with its logs; and the board's last verdict per task.
+fn the_rsi_page_reads_it(store: &PostgresStore, mission: i64, task: i64) {
+    let page = store.objective_missions().expect("objective missions");
+    assert_eq!(page.as_array().map(Vec::len), Some(1));
+    assert_eq!(page[0]["id"], mission);
+    assert_eq!(page[0]["accept"], "gate");
+    assert_eq!(page[0]["resident"]["session_id"], "session_resident_rsi");
+    assert_eq!(page[0]["tasks"][0]["id"], task);
+    assert_eq!(page[0]["tasks"][0]["gates"][0]["verdict"], "rejected");
+    assert_eq!(
+        page[0]["tasks"][0]["gates"][0]["reason"],
+        "scenario fails on the candidate"
+    );
+    assert!(
+        page[0]["tasks"][0]["gates"][0]["log"].is_null(),
+        "no logs in the overview"
+    );
+    let detail = store
+        .objective_task(task)
+        .expect("one task")
+        .expect("it exists");
+    assert_eq!(detail["mission_id"], mission);
+    assert_eq!(detail["brief"], "brief");
+    assert_eq!(detail["gates"][0]["verdict"], "rejected");
+    assert!(store.objective_task(task + 1000).expect("read").is_none());
+    let gates = store.last_gates().expect("last gates");
+    assert_eq!(gates[task.to_string()]["verdict"], "rejected");
+}
+
+/// Move a task's control records, oldest first, to `base` plus `seconds`.
+fn set_record_times(client: &mut Client, task: i64, base: i64, seconds: &[i64]) {
+    let seqs: Vec<i64> = client
+        .query(
+            "select session_seq from spawn_events
+              where session_id = 'session_control'
+                and kind -> 'detail' -> 'record' ->> 'id' = $1
+                and kind -> 'detail' -> 'record' ->> 'type' like 'task.%'
+              order by session_seq",
+            &[&task.to_string()],
+        )
+        .expect("the task's records")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(seqs.len(), seconds.len());
+    for (seq, after) in seqs.iter().zip(seconds) {
+        client
+            .execute(
+                "update spawn_events set recorded_at_ms = $1
+                  where session_id = 'session_control' and session_seq = $2",
+                &[&(base + after * 1000), seq],
+            )
+            .expect("set the record's time");
+    }
+}
+
+/// One event of `session` at `at`, written straight into the log.
+fn session_event(client: &mut Client, session: &str, at: i64, name: &str, detail: &Value) -> i64 {
+    client
+        .query_one(
+            "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
+             values ('agent_budget', $1, 'test',
+                     jsonb_build_object('name', $2::text, 'detail', $3::jsonb),
+                     (select coalesce(max(session_seq), 0) + 1 from spawn_events
+                       where session_id = $1),
+                     $4)
+             returning id",
+            &[&session, &name, detail, &at],
+        )
+        .expect("write an event")
+        .get(0)
+}
+
+/// A gate-mode mission with one task reported at revision 0.
+fn gate_mode_task(store: &PostgresStore, source: &str) -> (i64, i64) {
+    let mission = add_mission(store, "Gate alone", &[source]);
+    configure(
+        store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        None,
+    );
+    let task = assign(store, mission, "ephemeral", "w", "brief", "default");
+    deliver(store, task, 1);
+    assert!(mark_reported(store, task, "rev0"));
+    (mission, task)
+}
+
+/// A gated mission on `source` whose first verdict left `baseline`.
+fn mission_at(store: &PostgresStore, source: &str, baseline: &str) -> i64 {
+    let mission = add_mission(store, "On the source", &[source]);
+    configure(store, mission, Some("/scenarios"), "gate", None, None);
+    let task = reported_task(store, mission, "w");
+    store
+        .integrator_record(
+            &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "aborted",
+                    "base": baseline, "reason": "a gate that died"}),
+        )
+        .expect("a first verdict sets the baseline");
+    mission
+}
+
+/// Every task state, in the order the walk below reaches them.
+const TASK_STATES: [&str; 8] = [
+    "assigned",
+    "delivered",
+    "reported",
+    "revise",
+    "accepted",
+    "cancelled",
+    "landing",
+    "landed",
+];
+
+/// Walk a new task of `mission` (assigned to `worker`, a resident's name
+/// for `kind` = resident) to `state`, through the checked functions.
+fn task_in(store: &PostgresStore, mission: i64, kind: &str, worker: &str, state: &str) -> i64 {
+    let task = assign(store, mission, kind, worker, "brief", "default");
+    if state == "assigned" {
+        return task;
+    }
+    if state == "cancelled" {
+        store.task_cancel(task).expect("cancel");
+        return task;
+    }
+    deliver(store, task, 1);
+    if state == "delivered" {
+        return task;
+    }
+    assert!(mark_reported(store, task, "done"));
+    match state {
+        // A mission its gate alone accepts takes no review: its gate sends
+        // work back, and only a mission reviewed before it was switched to
+        // the gate holds accepted work (its gate is `/scenarios`).
+        "revise" if store.task_review(task, false, "again", None).is_err() => {
+            store
+                .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                                           "verdict": "rejected", "note": "again"}))
+                .expect("the gate sends it back");
+        }
+        "accepted" if store.task_review(task, true, "", None).is_err() => {
+            configure(store, mission, Some("/scenarios"), "review", None, None);
+            accept_review(store, task);
+            configure(store, mission, Some("/scenarios"), "gate", None, None);
+        }
+        "reported" | "revise" | "accepted" => {}
+        "landing" | "landed" => {
+            store
+                .integrator_record(
+                    &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "accepted",
+                                           "base": "b", "candidate": format!("c{task}")}),
+                )
+                .expect("gate passed");
+            if state == "landed" {
+                store
+                    .integrator_record(&json!({"type": "task.landed", "id": task,
+                                               "from": "b", "to": format!("c{task}")}))
+                    .expect("landed");
+            }
+        }
+        other => panic!("no walk to {other}"),
+    }
+    task
+}
+
+/// An assigned, a reported and an accepted task, for `worker` of `kind`.
+fn three_tasks(store: &PostgresStore, mission: i64, kind: &str, worker: &str) -> [i64; 3] {
+    let tasks = ["assigned", "reported", "accepted"]
+        .map(|brief| assign(store, mission, kind, worker, brief, "default"));
+    for (&task, command) in tasks[1..].iter().zip([70, 71]) {
+        deliver(store, task, command);
+        assert!(mark_reported(store, task, "done"));
+    }
+    accept_review(store, tasks[2]);
+    tasks
+}
+
+/// The settings `mission_missions` holds for a mission, and those its latest
+/// `mission.configured` record carries.
+fn settings(client: &mut Client, mission: i64) -> (Value, Value) {
+    let row = client
+        .query_one(
+            "select jsonb_build_object('gate', gate, 'accept', accept, 'budget', budget,
+                                       'objectives', objectives)
+               from mission_missions where id = $1",
+            &[&mission],
+        )
+        .expect("the mission")
+        .get(0);
+    let record: Value = client
+        .query_one(
+            "select kind -> 'detail' -> 'record' from spawn_events
+              where session_id = 'session_control' and source = 'control'
+                and event_name = 'control.recorded'
+                and kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'
+                and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1
+              order by session_seq desc limit 1",
+            &[&mission],
+        )
+        .expect("its latest mission.configured")
+        .get(0);
+    let record = json!({"gate": record["gate"], "accept": record["accept"],
+                        "budget": record["budget"], "objectives": record["objectives"]});
+    (row, record)
+}
+
 #[test]
 fn every_mission_change_is_an_event_and_the_tables_are_its_fold() {
     let (store, schema) = store("control_fold");
-    let mission = store
-        .mission_add("Ship it", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Ship it", &["/tmp/source.git"]);
     store
         .resident_propose("core", "Owns the core")
         .expect("propose");
     store.resident_approve("core").expect("approve");
-    let first = store
-        .task_assign(mission, "resident", "core", "first", "default")
-        .expect("assign to the resident");
-    let second = store
-        .task_assign(mission, "ephemeral", "Probe!", "second", "cheap")
-        .expect("assign to an ephemeral worker");
-    store.task_delivered(first, 41).expect("delivered");
+    let first = assign(&store, mission, "resident", "core", "first", "default");
+    let second = assign(&store, mission, "ephemeral", "Probe!", "second", "cheap");
+    deliver(&store, first, 41);
     assert!(store.task_reported(first, "done once").expect("reported"));
     store
         .task_review(first, false, "again", None)
         .expect("send back");
-    store.task_delivered(first, 42).expect("delivered again");
+    deliver(&store, first, 42);
     assert!(store.task_reported(first, "done twice").expect("reported"));
-    store.task_review(first, true, "", None).expect("accept");
+    accept_review(&store, first);
     assert!(
         !store.task_reported(first, "late").expect("a late report"),
         "an accepted task takes no report"
@@ -115,13 +765,7 @@ fn every_mission_change_is_an_event_and_the_tables_are_its_fold() {
     assert_eq!(live["tasks"][1]["model"], "cheap");
     assert_eq!(live["missions"][0]["state"], "done");
     assert_eq!(live["residents"][0]["state"], "retired");
-
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 
     // The stream belongs to no agent.
     let projected: i64 = client
@@ -137,10 +781,8 @@ fn every_mission_change_is_an_event_and_the_tables_are_its_fold() {
 #[test]
 fn a_refused_change_records_nothing() {
     let (store, schema) = store("control_refused");
-    let mission = store.mission_add("One", &json!([]), "human").expect("add");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
+    let mission = add_mission(&store, "One", &[]);
+    let task = assign(&store, mission, "ephemeral", "w", "brief", "default");
     assert!(
         store.task_review(task, true, "", None).is_err(),
         "no report yet"
@@ -167,10 +809,8 @@ fn a_refused_change_records_nothing() {
 #[test]
 fn rows_from_before_the_stream_are_imported_once() {
     let (store, schema) = store("control_import");
-    let mission = store.mission_add("Old", &json!([]), "human").expect("add");
-    store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
+    let mission = add_mission(&store, "Old", &[]);
+    assign(&store, mission, "ephemeral", "w", "brief", "default");
     let mut client = admin(&schema);
     // A database from before the control stream: rows, and no events.
     client
@@ -196,22 +836,17 @@ fn rows_from_before_the_stream_are_imported_once() {
     store
         .task_review(task, true, "", None)
         .expect("accept the old report");
-    let next = store
-        .task_assign(mission, "ephemeral", "w", "more", "default")
-        .expect("assign");
+    let next = assign(&store, mission, "ephemeral", "w", "more", "default");
     assert!(next > task);
 }
 
 #[test]
 fn the_task_model_column_migrates_in_place_and_old_records_fold_as_default() {
     let (store, schema) = store("control_model");
-    let mission = store.mission_add("Old", &json!([]), "human").expect("add");
-    store
-        .task_assign(mission, "ephemeral", "w", "brief", "cheap")
-        .expect("assign");
+    let mission = add_mission(&store, "Old", &[]);
+    assign(&store, mission, "ephemeral", "w", "brief", "cheap");
     let mut client = admin(&schema);
-    // A record written without the model, then a table from before the
-    // column.
+    // A record written without the model, then a table from before the column.
     client
         .batch_execute(&format!(
             "select spawn_control_record(jsonb_build_object(
@@ -254,32 +889,23 @@ fn the_task_model_column_migrates_in_place_and_old_records_fold_as_default() {
 #[allow(clippy::too_many_lines)]
 fn gate_verdicts_landings_and_halts_fold_into_the_mission() {
     let (store, schema) = store("control_landing");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "review",
-            None,
-            None,
-        )
-        .expect("configure");
+    let mission = gate_mission(
+        &store,
+        "Gated",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "review",
+    );
     assert!(
         store
             .mission_configure(mission, Some("relative/path"), "review", None, None)
             .is_err(),
         "a gate is an absolute path"
     );
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
-    store.task_review(task, true, "", None).expect("accept");
+    let task = reported_task(&store, mission, "w");
+    accept_review(&store, task);
 
-    let gated = |verdict: &str, extra: serde_json::Value| {
+    let gated = |verdict: &str, extra: Value| {
         // Rejected once, so every later verdict judges revision 1.
         let revision = i32::from(verdict != "rejected");
         let mut record = json!({"type": "task.gated", "id": task, "verdict": verdict,
@@ -305,11 +931,9 @@ fn gate_verdicts_landings_and_halts_fold_into_the_mission() {
     );
     assert_eq!(after["missions"][0]["scenario_floor"], 7);
 
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "fixed").expect("reported"));
-    store
-        .task_review(task, true, "", None)
-        .expect("accept again");
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "fixed"));
+    accept_review(&store, task);
     gated("aborted", json!({}));
     assert_eq!(row(&mut client)["missions"][0]["gate_aborts"], 1);
     assert_eq!(
@@ -374,13 +998,7 @@ fn gate_verdicts_landings_and_halts_fold_into_the_mission() {
         "not halted any more"
     );
 
-    let live = row(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// Objective 018: a `no_room` the integrator records when a check before
@@ -394,38 +1012,19 @@ fn gate_verdicts_landings_and_halts_fold_into_the_mission() {
 #[allow(clippy::too_many_lines)]
 fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
     let (store, schema) = store("control_no_room_checks");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let mission = gate_mission(
+        &store,
+        "Gated",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "gate",
+    );
+    let task = reported_task(&store, mission, "w");
     let mut client = admin(&schema);
-    let no_room = |fields: serde_json::Value| {
-        let mut record = json!({"type": "task.gated", "id": task, "revision": 0,
-                                "verdict": "no_room", "base": "b1", "scenarios": 7,
-                                "reason": "no room to judge now; not a verdict, judged again later",
-                                "log": "the gate did not run", "escalate": false});
-        record
-            .as_object_mut()
-            .expect("object")
-            .extend(fields.as_object().expect("object").clone());
-        store.integrator_record(&record)
-    };
+    let no_room = |fields: &Value| store.integrator_record(&no_room_record(task, fields));
     let mission_row = |client: &mut Client| tables(client)["missions"][0].clone();
 
-    no_room(json!({"check": "memory", "measured": 1500, "threshold": 2048}))
+    no_room(&json!({"check": "memory", "measured": 1500, "threshold": 2048}))
         .expect("a memory no_room names no free_kb or tmpdir");
     let after = tables(&mut client);
     assert_eq!(after["tasks"][0]["state"], "reported", "the task stays");
@@ -442,17 +1041,17 @@ fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
     assert!(row["gate_room_since_ms"].is_number() && row["gate_room_last_ms"].is_number());
     assert_eq!(row["gate_room_escalated"], false);
 
-    no_room(json!({"check": "database",
+    no_room(&json!({"check": "database",
                    "measured": "ERROR: could not resize shared memory segment (53100)",
                    "threshold": "a parallel query within 10 s",
                    "server": "/run/test-pg:5432/spawn_test", "escalate": true}))
     .expect("a database no_room");
     no_room(
-        json!({"check": "disk", "measured": 1024, "threshold": 10_485_760,
+        &json!({"check": "disk", "measured": 1024, "threshold": 10_485_760,
                    "free_kb": 1024, "min_gb": 10, "tmpdir": "/tmp"}),
     )
     .expect("a disk no_room");
-    no_room(json!({"free_kb": 0, "min_gb": 10, "tmpdir": "/data/tmp"}))
+    no_room(&json!({"free_kb": 0, "min_gb": 10, "tmpdir": "/data/tmp"}))
         .expect("the gate's own fact, as before, names no check");
     let row = mission_row(&mut client);
     assert_eq!(
@@ -479,7 +1078,7 @@ fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
         json!({"check": null, "measured": 1, "threshold": 2, "free_kb": 1, "tmpdir": "/t"}),
         json!({}),
     ] {
-        assert!(no_room(refused.clone()).is_err(), "{refused}");
+        assert!(no_room(&refused).is_err(), "{refused}");
     }
     assert_eq!(mission_row(&mut client)["gate_room_waits"], 4);
 
@@ -505,13 +1104,7 @@ fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
     );
     assert!(row["gate_room_task"].is_null());
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// Objective 16: `incompatible` (the head passes the gate alone and fails
@@ -524,19 +1117,16 @@ fn a_no_room_with_its_check_measure_and_threshold_folds_as_before() {
 #[allow(clippy::too_many_lines)]
 fn an_incompatible_verdict_sends_the_task_back_and_counts_no_rejection() {
     let (store, schema) = store("control_incompatible");
-    let mission = store
-        .mission_add("Improve", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Improve", &["/tmp/source.git"]);
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"});
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            Some(&objectives),
-        )
-        .expect("configure");
+    configure(
+        &store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        Some(&objectives),
+    );
     store
         .resident_propose("rsi", "Pursues objectives")
         .expect("propose");
@@ -625,21 +1215,13 @@ fn an_incompatible_verdict_sends_the_task_back_and_counts_no_rejection() {
         "an unknown verdict is still refused"
     );
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 #[test]
 fn objective_tasks_go_to_the_missions_resident_and_keep_their_history() {
     let (store, schema) = store("control_objectives");
-    let mission = store
-        .mission_add("Improve", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Improve", &["/tmp/source.git"]);
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"});
     assert!(
         store
@@ -647,15 +1229,14 @@ fn objective_tasks_go_to_the_missions_resident_and_keep_their_history() {
             .is_err(),
         "objectives need a gate"
     );
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            Some(&objectives),
-        )
-        .expect("configure");
+    configure(
+        &store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        Some(&objectives),
+    );
     assert!(
         store.objective_assign(mission, 2, None, "brief").is_err(),
         "the resident is not approved yet"
@@ -673,8 +1254,8 @@ fn objective_tasks_go_to_the_missions_resident_and_keep_their_history() {
             "brief",
         )
         .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    deliver(&store, task, 1);
+    assert!(mark_reported(&store, task, "done"));
     store
         .integrator_record(
             &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "rejected",
@@ -702,30 +1283,27 @@ fn objective_tasks_go_to_the_missions_resident_and_keep_their_history() {
         live["tasks"][0]["scenario"],
         "/controller/rsi/scenarios/002.sh"
     );
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live);
-}
-
-/// The error text of a refused call.
-fn refusal<T: std::fmt::Debug>(result: Result<T, spawn_core::port::StoreError>) -> String {
-    result.expect_err("refused").to_string()
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 #[test]
 fn an_objective_mission_keeps_up_to_its_workers_in_flight_each_on_its_own_agent() {
     let (store, schema) = store("control_objective_workers");
-    let mission = store
-        .mission_add("Improve faster", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Improve faster", &["/tmp/source.git"]);
     store
         .resident_propose("wide", "Pursues objectives")
         .expect("propose");
     store.resident_approve("wide").expect("approve");
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "wide",
                             "workers": 2});
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, Some(&objectives))
-        .expect("configure with two workers");
+    configure(
+        &store,
+        mission,
+        Some("/scenarios"),
+        "gate",
+        None,
+        Some(&objectives),
+    );
 
     // The resident has none open: it takes the first task.
     let first = store
@@ -746,19 +1324,10 @@ fn an_objective_mission_keeps_up_to_its_workers_in_flight_each_on_its_own_agent(
     assert!(full.contains("2 tasks in flight"), "{full}");
 
     let mut client = admin(&schema);
-    let task = |client: &mut Client, id: i64| -> serde_json::Value {
-        client
-            .query_one(
-                "select to_jsonb(t) from mission_tasks t where id = $1",
-                &[&id],
-            )
-            .expect("a task")
-            .get(0)
-    };
-    let one = task(&mut client, first);
+    let one = task_row(&mut client, first);
     assert_eq!(one["agent_id"], "agent_resident_wide");
     assert_eq!(one["kind"], "resident");
-    let two = task(&mut client, second);
+    let two = task_row(&mut client, second);
     assert_eq!(two["kind"], "ephemeral");
     assert_eq!(
         two["agent_id"],
@@ -778,31 +1347,31 @@ fn an_objective_mission_keeps_up_to_its_workers_in_flight_each_on_its_own_agent(
     let third = store
         .objective_assign(mission, 1, None, "brief one again")
         .expect("a free slot");
-    assert_eq!(task(&mut client, third)["agent_id"], "agent_resident_wide");
-
-    let live = tables(&mut client);
-    refold(&mut client);
     assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
+        task_row(&mut client, third)["agent_id"],
+        "agent_resident_wide"
     );
+
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 #[test]
 fn a_mission_without_workers_keeps_one_task_in_flight() {
     let (store, _schema) = store("control_objective_one");
-    let mission = store
-        .mission_add("Improve", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Improve", &["/tmp/source.git"]);
     store
         .resident_propose("narrow", "Pursues objectives")
         .expect("propose");
     store.resident_approve("narrow").expect("approve");
     let objectives = json!({"backlog": "/controller/rsi/backlog", "resident": "narrow"});
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, Some(&objectives))
-        .expect("configure");
+    configure(
+        &store,
+        mission,
+        Some("/scenarios"),
+        "gate",
+        None,
+        Some(&objectives),
+    );
     store
         .objective_assign(mission, 1, None, "brief")
         .expect("first");
@@ -813,10 +1382,8 @@ fn a_mission_without_workers_keeps_one_task_in_flight() {
 #[test]
 fn a_mission_is_configured_with_one_to_sixteen_workers() {
     let (store, _schema) = store("control_objective_limit");
-    let mission = store
-        .mission_add("Improve", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let with = |workers: serde_json::Value| json!({"backlog": "/controller/rsi/backlog", "resident": "r", "workers": workers});
+    let mission = add_mission(&store, "Improve", &[]);
+    let with = |workers: Value| json!({"backlog": "/controller/rsi/backlog", "resident": "r", "workers": workers});
     for refused in [json!(0), json!(129), json!(2.5), json!("3"), json!(-1)] {
         let error = refusal(store.mission_configure(
             mission,
@@ -843,30 +1410,22 @@ fn a_mission_is_configured_with_one_to_sixteen_workers() {
 #[test]
 fn a_landing_moves_the_baseline_of_every_mission_on_its_source() {
     let (store, schema) = store("control_shared_source");
-    let source = json!(["/tmp/shared.git"]);
-    let first = store.mission_add("First", &source, "human").expect("add");
-    let second = store.mission_add("Second", &source, "human").expect("add");
-    let other = store
-        .mission_add("Elsewhere", &json!(["/tmp/other.git"]), "human")
-        .expect("add");
+    let first = add_mission(&store, "First", &["/tmp/shared.git"]);
+    let second = add_mission(&store, "Second", &["/tmp/shared.git"]);
+    let other = add_mission(&store, "Elsewhere", &["/tmp/other.git"]);
     for mission in [first, second, other] {
-        store
-            .mission_configure(
-                mission,
-                Some("/controller/rsi/scenarios"),
-                "gate",
-                None,
-                None,
-            )
-            .expect("configure");
+        configure(
+            &store,
+            mission,
+            Some("/controller/rsi/scenarios"),
+            "gate",
+            None,
+            None,
+        );
     }
     let mut tasks = Vec::new();
     for mission in [first, second, other] {
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
+        let task = reported_task(&store, mission, "w");
         store
             .integrator_record(
                 &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "rejected",
@@ -875,8 +1434,8 @@ fn a_landing_moves_the_baseline_of_every_mission_on_its_source() {
             .expect("a first verdict sets the baselines");
         tasks.push(task);
     }
-    store.task_delivered(tasks[0], 2).expect("delivered");
-    assert!(store.task_reported(tasks[0], "done").expect("reported"));
+    deliver(&store, tasks[0], 2);
+    assert!(mark_reported(&store, tasks[0], "done"));
     store
         .integrator_record(
             &json!({"type": "task.gated", "revision": 1, "id": tasks[0], "verdict": "accepted",
@@ -899,30 +1458,20 @@ fn a_landing_moves_the_baseline_of_every_mission_on_its_source() {
         live["missions"][2]["baseline"], "b0",
         "another source is untouched"
     );
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live);
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 #[test]
 fn a_verdict_does_not_bring_back_a_cancelled_task() {
     let (store, _schema) = store("control_cancelled_verdict");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let mission = gate_mission(
+        &store,
+        "Gated",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "gate",
+    );
+    let task = reported_task(&store, mission, "w");
     // The gate is running when the supervisor cancels the task.
     store.task_cancel(task).expect("cancel");
     for record in [
@@ -940,21 +1489,8 @@ fn a_verdict_does_not_bring_back_a_cancelled_task() {
 #[test]
 fn an_accepted_task_in_a_gated_mission_can_be_cancelled() {
     let (store, schema) = store("control_cancel_accepted_gated");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "review", None, None)
-        .expect("configure");
-    let accepted = |brief: &str| {
-        let task = store
-            .task_assign(mission, "ephemeral", "w", brief, "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        task
-    };
+    let mission = gate_mission(&store, "Gated", "/tmp/source.git", "/scenarios", "review");
+    let accepted = |brief: &str| accepted_brief(&store, mission, "w", brief);
     let cancel_first = accepted("cancel first");
     let accept_first = accepted("accept first");
     let retryable = accepted("aborted and stale");
@@ -1009,64 +1545,29 @@ fn an_accepted_task_in_a_gated_mission_can_be_cancelled() {
     assert!(!handed.contains(&cancel_first));
     assert!(!handed.contains(&retryable));
     assert!(handed.contains(&accept_first), "landing still goes on");
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live, "the tables are the log's fold");
+    fold_stable(&mut client, "the tables are the log's fold");
 }
 
 #[test]
 fn an_accepted_task_without_a_gate_remains_closed() {
     let (store, schema) = store("control_cancel_accepted_ungated");
-    let mission = store
-        .mission_add("Ungated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
-    store.task_review(task, true, "", None).expect("accept");
+    let mission = add_mission(&store, "Ungated", &["/tmp/source.git"]);
+    let task = accepted_brief(&store, mission, "w", "brief");
 
     assert!(store.task_cancel(task).is_err(), "accepted is final");
     let mut client = admin(&schema);
     assert_eq!(task_state(&mut client, task), "accepted");
     assert_eq!(cancelled_records(&mut client, task), 0);
     assert!(gated_task_ids(&store, mission).is_empty());
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live, "the refusal records nothing");
+    fold_stable(&mut client, "the refusal records nothing");
 }
 
 #[test]
 fn accepted_work_of_a_done_mission_still_lands_and_a_dropped_one_lets_it_go() {
     let (store, schema) = store("control_closed");
-    let accepted_task = |text: &str| {
-        let mission = store
-            .mission_add(text, &json!(["/tmp/source.git"]), "human")
-            .expect("add");
-        store
-            .mission_configure(mission, Some("/scenarios"), "review", None, None)
-            .expect("configure");
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        (mission, task)
-    };
-    let gated_ids = || -> Vec<i64> {
-        store
-            .gated_missions()
-            .expect("gated")
-            .as_array()
-            .expect("rows")
-            .iter()
-            .filter_map(|row| row["id"].as_i64())
-            .collect()
-    };
-    let (done, done_task) = accepted_task("Done");
-    let (dropped, dropped_task) = accepted_task("Dropped");
+    let gated_ids = || gated_mission_ids(&store);
+    let (done, done_task) = review_accepted_mission(&store, "Done");
+    let (dropped, dropped_task) = review_accepted_mission(&store, "Dropped");
     store.mission_close(done, "done", "shipped").expect("close");
     store
         .mission_close(dropped, "dropped", "gone")
@@ -1078,13 +1579,7 @@ fn accepted_work_of_a_done_mission_still_lands_and_a_dropped_one_lets_it_go() {
     );
 
     let mut client = admin(&schema);
-    let state = |client: &mut Client, task: i64| -> String {
-        client
-            .query_one("select state from mission_tasks where id = $1", &[&task])
-            .expect("task")
-            .get(0)
-    };
-    assert_eq!(state(&mut client, dropped_task), "cancelled");
+    assert_eq!(task_state(&mut client, dropped_task), "cancelled");
     store
         .integrator_record(
             &json!({"type": "task.gated", "revision": 0, "id": done_task, "verdict": "accepted",
@@ -1096,16 +1591,10 @@ fn accepted_work_of_a_done_mission_still_lands_and_a_dropped_one_lets_it_go() {
             &json!({"type": "task.landed", "id": done_task, "from": "b1", "to": "c1"}),
         )
         .expect("landed");
-    assert_eq!(state(&mut client, done_task), "landed");
+    assert_eq!(task_state(&mut client, done_task), "landed");
     assert!(gated_ids().is_empty(), "nothing left to land");
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 #[test]
@@ -1113,17 +1602,9 @@ fn a_halted_mission_keeps_its_baseline_when_the_owner_moves_its_source() {
     let (store, schema) = store("control_moved_halted");
     let source = "/tmp/moved.git";
     let mission = || {
-        let mission = store
-            .mission_add("On the source", &json!([source]), "human")
-            .expect("add");
-        store
-            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-            .expect("configure");
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
+        let mission = add_mission(&store, "On the source", &[source]);
+        configure(&store, mission, Some("/scenarios"), "gate", None, None);
+        let task = reported_task(&store, mission, "w");
         store
             .integrator_record(
                 &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "rejected",
@@ -1167,43 +1648,15 @@ fn a_halted_mission_keeps_its_baseline_when_the_owner_moves_its_source() {
 #[test]
 fn a_dropped_mission_lands_nothing_even_with_a_push_in_flight() {
     let (store, schema) = store("control_dropped_landing");
-    // A gated mission whose task the gate passed: landing.
-    let landing_task = || {
-        let mission = store
-            .mission_add("Land", &json!(["/tmp/source.git"]), "human")
-            .expect("add");
-        store
-            .mission_configure(mission, Some("/scenarios"), "review", None, None)
-            .expect("configure");
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        store
-            .integrator_record(
-                &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "accepted",
-                                       "base": "b1", "candidate": "c1", "scenarios": 1}),
-            )
-            .expect("gate");
-        (mission, task)
-    };
     let mut client = admin(&schema);
-    let state = |client: &mut Client, task: i64| -> String {
-        client
-            .query_one("select state from mission_tasks where id = $1", &[&task])
-            .expect("task")
-            .get(0)
-    };
 
     // Dropping the mission cancels its landing.
-    let (mission, task) = landing_task();
-    assert_eq!(state(&mut client, task), "landing");
+    let (mission, task) = landing_setup(&store, "Land");
+    assert_eq!(task_state(&mut client, task), "landing");
     store
         .mission_close(mission, "dropped", "gone")
         .expect("drop");
-    assert_eq!(state(&mut client, task), "cancelled");
+    assert_eq!(task_state(&mut client, task), "cancelled");
     assert!(store.landing_hold(task).expect("hold").is_none());
     assert!(
         store
@@ -1215,7 +1668,7 @@ fn a_dropped_mission_lands_nothing_even_with_a_push_in_flight() {
     );
 
     // While the integrator holds a landing for its push, a drop waits.
-    let (mission, task) = landing_task();
+    let (mission, task) = landing_setup(&store, "Land");
     let hold = store.landing_hold(task).expect("hold").expect("landing");
     client
         .batch_execute("set lock_timeout = '300ms'")
@@ -1247,14 +1700,14 @@ fn a_dropped_mission_lands_nothing_even_with_a_push_in_flight() {
         )
         .expect("the drop goes through after the push");
     assert_eq!(
-        state(&mut client, task),
+        task_state(&mut client, task),
         "landed",
         "landed work stays landed"
     );
 
     // A landing a fold from before left under a dropped mission is
     // recorded cancelled instead of landed.
-    let (mission, task) = landing_task();
+    let (mission, task) = landing_setup(&store, "Land");
     store
         .mission_close(mission, "dropped", "gone")
         .expect("drop");
@@ -1265,7 +1718,7 @@ fn a_dropped_mission_lands_nothing_even_with_a_push_in_flight() {
         )
         .expect("the earlier fold's table");
     assert!(store.landing_hold(task).expect("hold").is_none());
-    assert_eq!(state(&mut client, task), "cancelled");
+    assert_eq!(task_state(&mut client, task), "cancelled");
     assert_eq!(
         control_types(&mut client).last().map(String::as_str),
         Some("task.cancelled")
@@ -1275,34 +1728,7 @@ fn a_dropped_mission_lands_nothing_even_with_a_push_in_flight() {
 #[test]
 fn a_done_missions_landing_that_stays_stale_is_aborted_after_three_tries() {
     let (store, schema) = store("control_done_stale");
-    let landing_task = |text: &str| {
-        let mission = store
-            .mission_add(text, &json!(["/tmp/source.git"]), "human")
-            .expect("add");
-        store
-            .mission_configure(mission, Some("/scenarios"), "review", None, None)
-            .expect("configure");
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        store
-            .integrator_record(
-                &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "accepted",
-                                       "base": "b1", "candidate": "c1", "scenarios": 1}),
-            )
-            .expect("gate");
-        (mission, task)
-    };
     let mut client = admin(&schema);
-    let state = |client: &mut Client, task: i64| -> String {
-        client
-            .query_one("select state from mission_tasks where id = $1", &[&task])
-            .expect("task")
-            .get(0)
-    };
     let gate_stale = |task: i64| {
         store
             .integrator_record(
@@ -1313,27 +1739,27 @@ fn a_done_missions_landing_that_stays_stale_is_aborted_after_three_tries() {
 
     // An open mission's stale landings go back to be judged, every time:
     // its worker may still push.
-    let (_open, open_task) = landing_task("Open");
+    let (_open, open_task) = landing_setup(&store, "Open");
     for _ in 0..4 {
         gate_stale(open_task);
-        assert_eq!(state(&mut client, open_task), "accepted");
+        assert_eq!(task_state(&mut client, open_task), "accepted");
     }
 
     // A done mission's: twice, then the third aborts it, and the integrator
     // has nothing left to judge.
-    let (done, done_task) = landing_task("Done");
+    let (done, done_task) = landing_setup(&store, "Done");
     gate_stale(done_task);
     store.mission_close(done, "done", "shipped").expect("close");
     for _ in 0..2 {
         gate_stale(done_task);
         assert_eq!(
-            state(&mut client, done_task),
+            task_state(&mut client, done_task),
             "accepted",
             "stale before the bound"
         );
     }
     gate_stale(done_task);
-    assert_eq!(state(&mut client, done_task), "cancelled");
+    assert_eq!(task_state(&mut client, done_task), "cancelled");
     assert_eq!(
         control_types(&mut client).last().map(String::as_str),
         Some("task.aborted")
@@ -1349,26 +1775,14 @@ fn a_done_missions_landing_that_stays_stale_is_aborted_after_three_tries() {
         note,
         format!("the landing went stale 3 times after mission {done} was done")
     );
-    let gated: Vec<i64> = store
-        .gated_missions()
-        .expect("gated")
-        .as_array()
-        .expect("rows")
-        .iter()
-        .filter_map(|row| row["id"].as_i64())
-        .collect();
+    let gated = gated_mission_ids(&store);
     assert!(!gated.contains(&done), "{gated:?}");
 }
 
 #[test]
 fn one_integrator_holds_the_lock() {
     let (first, schema) = store("control_integrator_lock");
-    let second = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("second connection");
+    let second = second_store(&schema);
     assert!(
         first.integrator_try_lock().expect("lock"),
         "the first takes it"
@@ -1396,12 +1810,7 @@ fn one_integrator_holds_the_lock() {
 #[test]
 fn the_integrators_lock_names_its_holder_and_says_who_holds_it() {
     let (first, schema) = store("control_integrator_holder");
-    let second = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("second connection");
+    let second = second_store(&schema);
     assert_eq!(
         second.integrator_lock_holder().expect("holder"),
         None,
@@ -1446,64 +1855,6 @@ fn the_integrators_lock_names_its_holder_and_says_who_holds_it() {
     assert!(free, "the lock dies with its connection");
 }
 
-/// The RSI page's reads on the objective mission built above: the mission
-/// with its resident and its tasks' gate verdicts, newest task first; one
-/// task with its logs; and the board's last verdict per task.
-fn the_rsi_page_reads_it(store: &PostgresStore, mission: i64, task: i64) {
-    let page = store.objective_missions().expect("objective missions");
-    assert_eq!(page.as_array().map(Vec::len), Some(1));
-    assert_eq!(page[0]["id"], mission);
-    assert_eq!(page[0]["accept"], "gate");
-    assert_eq!(page[0]["resident"]["session_id"], "session_resident_rsi");
-    assert_eq!(page[0]["tasks"][0]["id"], task);
-    assert_eq!(page[0]["tasks"][0]["gates"][0]["verdict"], "rejected");
-    assert_eq!(
-        page[0]["tasks"][0]["gates"][0]["reason"],
-        "scenario fails on the candidate"
-    );
-    assert!(
-        page[0]["tasks"][0]["gates"][0]["log"].is_null(),
-        "no logs in the overview"
-    );
-    let detail = store
-        .objective_task(task)
-        .expect("one task")
-        .expect("it exists");
-    assert_eq!(detail["mission_id"], mission);
-    assert_eq!(detail["brief"], "brief");
-    assert_eq!(detail["gates"][0]["verdict"], "rejected");
-    assert!(store.objective_task(task + 1000).expect("read").is_none());
-    let gates = store.last_gates().expect("last gates");
-    assert_eq!(gates[task.to_string()]["verdict"], "rejected");
-}
-
-/// Move a task's control records, oldest first, to `base` plus `seconds`.
-fn set_record_times(client: &mut Client, task: i64, base: i64, seconds: &[i64]) {
-    let seqs: Vec<i64> = client
-        .query(
-            "select session_seq from spawn_events
-              where session_id = 'session_control'
-                and kind -> 'detail' -> 'record' ->> 'id' = $1
-                and kind -> 'detail' -> 'record' ->> 'type' like 'task.%'
-              order by session_seq",
-            &[&task.to_string()],
-        )
-        .expect("the task's records")
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(seqs.len(), seconds.len());
-    for (seq, after) in seqs.iter().zip(seconds) {
-        client
-            .execute(
-                "update spawn_events set recorded_at_ms = $1
-                  where session_id = 'session_control' and session_seq = $2",
-                &[&(base + after * 1000), seq],
-            )
-            .expect("set the record's time");
-    }
-}
-
 /// Objective 035: a verdict's `class`, `inputs` and `env` are folded like
 /// any record's fields (the counts and states move as before), shown on the
 /// task's stages and its last gate; a record without them (from before)
@@ -1512,23 +1863,14 @@ fn set_record_times(client: &mut Client, task: i64, base: i64, seconds: &[i64]) 
 #[test]
 fn a_verdicts_class_inputs_and_env_fold_and_show_and_old_records_still_read() {
     let (store, schema) = store("control_binding");
-    let mission = store
-        .mission_add("Bound", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let mission = gate_mission(
+        &store,
+        "Bound",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "gate",
+    );
+    let task = reported_task(&store, mission, "w");
     let inputs = json!({"base": "b1", "candidate": "c1",
                         "controller": "0123456789abcdef0123456789abcdef01234567",
                         "scenarios_sha256": "ab", "scenario": null});
@@ -1561,7 +1903,7 @@ fn a_verdicts_class_inputs_and_env_fold_and_show_and_old_records_still_read() {
         wrong.is_err(),
         "a host fault is never a statement about the code"
     );
-    let gated: Vec<serde_json::Value> = store
+    let gated: Vec<Value> = store
         .task_stages(task)
         .expect("stages")
         .as_array()
@@ -1587,8 +1929,8 @@ fn a_verdicts_class_inputs_and_env_fold_and_show_and_old_records_still_read() {
     assert!(last.get("class").is_none(), "{last}");
     // A refold reads the same; the task comes back for its next verdict.
     refold(&mut client);
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "fixed").expect("reported again"));
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "fixed"));
     store
         .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 1,
             "verdict": "stale", "class": "superseded",
@@ -1604,36 +1946,27 @@ fn a_verdicts_class_inputs_and_env_fold_and_show_and_old_records_still_read() {
 #[test]
 fn a_tasks_stages_are_its_records_in_order_with_the_time_each_took() {
     let (store, schema) = store("control_stages");
-    let mission = store
-        .mission_add("Timed", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "review",
-            None,
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    let other = store
-        .task_assign(mission, "ephemeral", "w", "other", "default")
-        .expect("assign another");
+    let mission = gate_mission(
+        &store,
+        "Timed",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "review",
+    );
+    let task = assign(&store, mission, "ephemeral", "w", "brief", "default");
+    let other = assign(&store, mission, "ephemeral", "w", "other", "default");
     assert_eq!(
         task, mission,
         "the mission's records carry the task's id and are not its stages"
     );
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    deliver(&store, task, 1);
+    assert!(mark_reported(&store, task, "done"));
     store
         .task_review(task, false, "again", None)
         .expect("send back");
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "fixed").expect("reported again"));
-    store.task_review(task, true, "", None).expect("accept");
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "fixed"));
+    accept_review(&store, task);
     store
         .integrator_record(
             &json!({"type": "task.gated", "revision": 1, "id": task, "verdict": "accepted",
@@ -1682,7 +2015,7 @@ fn a_tasks_stages_are_its_records_in_order_with_the_time_each_took() {
     assert_eq!(board["missions"][0]["tasks"][0]["stages"], expected);
     for login in ["spawn_supervisor", "spawn_reader"] {
         let mut as_login = common::as_login(&schema, login);
-        let stages: serde_json::Value = as_login
+        let stages: Value = as_login
             .query_one("select spawn_task_stages($1)", &[&task])
             .expect("the login reads the stages")
             .get(0);
@@ -1702,10 +2035,7 @@ fn a_tasks_stages_are_its_records_in_order_with_the_time_each_took() {
 fn host_disk_records_are_owner_only_facts_the_fold_ignores() {
     let (store, schema) = store("control_host_disk");
     let mut client = admin(&schema);
-    let record = |path: &str, state: &str, free: u64| {
-        json!({"type": "host.disk", "label": "workspace", "path": path,
-               "state": state, "free_bytes": free, "warn_bytes": 20, "floor_bytes": 2})
-    };
+    let record = disk_record;
     assert_eq!(store.host_disk().expect("none yet"), json!([]));
     store
         .host_record(&record("/ws", "low", 10))
@@ -1761,25 +2091,6 @@ fn host_disk_records_are_owner_only_facts_the_fold_ignores() {
     );
 }
 
-/// The id of every mission the integrator visits.
-fn gated_mission_ids(store: &PostgresStore) -> Vec<i64> {
-    store
-        .gated_missions()
-        .expect("gated")
-        .as_array()
-        .expect("rows")
-        .iter()
-        .filter_map(|row| row["id"].as_i64())
-        .collect()
-}
-
-fn task_state(client: &mut Client, task: i64) -> String {
-    client
-        .query_one("select state from mission_tasks where id = $1", &[&task])
-        .expect("task")
-        .get(0)
-}
-
 /// Audit L7: a gated mission that accepts by `gate` is closed done while its
 /// task is delivered. The report arrives (the dispatcher still collects it),
 /// the task is `reported`, and that is the state the integrator judges in
@@ -1790,16 +2101,8 @@ fn task_state(client: &mut Client, task: i64) -> String {
 #[test]
 fn a_gate_missions_report_that_arrives_after_done_is_judged() {
     let (store, schema) = store("control_l7_gate");
-    let mission = store
-        .mission_add("Gate", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
+    let mission = gate_mission(&store, "Gate", "/tmp/source.git", "/scenarios", "gate");
+    let task = delivered_task(&store, mission, "w");
     store
         .mission_close(mission, "done", "shipped")
         .expect("close");
@@ -1823,16 +2126,8 @@ fn a_gate_missions_report_that_arrives_after_done_is_judged() {
 #[test]
 fn a_dropped_missions_delivered_task_is_cancelled() {
     let (store, schema) = store("control_l7_drop");
-    let mission = store
-        .mission_add("Drop", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "review", None, None)
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
+    let mission = gate_mission(&store, "Drop", "/tmp/source.git", "/scenarios", "review");
+    let task = delivered_task(&store, mission, "w");
     store
         .mission_close(mission, "dropped", "gone")
         .expect("drop");
@@ -1851,89 +2146,6 @@ fn a_dropped_missions_delivered_task_is_cancelled() {
     );
 }
 
-/// Every task state, in the order the walk below reaches them.
-const TASK_STATES: [&str; 8] = [
-    "assigned",
-    "delivered",
-    "reported",
-    "revise",
-    "accepted",
-    "cancelled",
-    "landing",
-    "landed",
-];
-
-/// Walk a new task of `mission` (assigned to `worker`, a resident's name
-/// for `kind` = resident) to `state`, through the checked functions.
-fn task_in(store: &PostgresStore, mission: i64, kind: &str, worker: &str, state: &str) -> i64 {
-    let task = store
-        .task_assign(mission, kind, worker, "brief", "default")
-        .expect("assign");
-    if state == "assigned" {
-        return task;
-    }
-    if state == "cancelled" {
-        store.task_cancel(task).expect("cancel");
-        return task;
-    }
-    store.task_delivered(task, 1).expect("delivered");
-    if state == "delivered" {
-        return task;
-    }
-    assert!(store.task_reported(task, "done").expect("reported"));
-    match state {
-        // A mission its gate alone accepts takes no review: its gate sends
-        // work back, and only a mission reviewed before it was switched to
-        // the gate holds accepted work (its gate is `/scenarios`).
-        "revise" if store.task_review(task, false, "again", None).is_err() => {
-            store
-                .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 0,
-                                           "verdict": "rejected", "note": "again"}))
-                .expect("the gate sends it back");
-        }
-        "accepted" if store.task_review(task, true, "", None).is_err() => {
-            store
-                .mission_configure(mission, Some("/scenarios"), "review", None, None)
-                .expect("review for a while");
-            store.task_review(task, true, "", None).expect("accept");
-            store
-                .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-                .expect("back to the gate");
-        }
-        "reported" | "revise" | "accepted" => {}
-        "landing" | "landed" => {
-            store
-                .integrator_record(
-                    &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "accepted",
-                                           "base": "b", "candidate": format!("c{task}")}),
-                )
-                .expect("gate passed");
-            if state == "landed" {
-                store
-                    .integrator_record(&json!({"type": "task.landed", "id": task,
-                                               "from": "b", "to": format!("c{task}")}))
-                    .expect("landed");
-            }
-        }
-        other => panic!("no walk to {other}"),
-    }
-    task
-}
-
-/// The ids of the tasks the integrator is handed, by mission.
-fn gated_task_ids(store: &PostgresStore, mission: i64) -> Vec<i64> {
-    store
-        .gated_missions()
-        .expect("gated")
-        .as_array()
-        .expect("rows")
-        .iter()
-        .filter(|row| row["id"].as_i64() == Some(mission))
-        .flat_map(|row| row["tasks"].as_array().cloned().unwrap_or_default())
-        .filter_map(|task| task["id"].as_i64())
-        .collect()
-}
-
 /// Audit L7, the sweep: a mission closed done or dropped, accepting by the
 /// gate or by review, or without a gate, with one task in every state. After
 /// the close every task is closed, or the integrator is handed it; what goes
@@ -1945,17 +2157,9 @@ fn a_closed_missions_tasks_are_all_closed_or_handed_to_the_integrator() {
     for close in ["done", "dropped"] {
         for accept in ["gate", "review", "none"] {
             let gated = accept != "none";
-            let mission = store
-                .mission_add(
-                    &format!("{close} {accept}"),
-                    &json!(["/tmp/source.git"]),
-                    "human",
-                )
-                .expect("add");
+            let mission = add_mission(&store, &format!("{close} {accept}"), &["/tmp/source.git"]);
             if gated {
-                store
-                    .mission_configure(mission, Some("/scenarios"), accept, None, None)
-                    .expect("configure");
+                configure(&store, mission, Some("/scenarios"), accept, None, None);
             }
             let tasks: Vec<(&str, i64)> = TASK_STATES
                 .iter()
@@ -2017,13 +2221,7 @@ fn a_closed_missions_tasks_are_all_closed_or_handed_to_the_integrator() {
             }
         }
     }
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// A retired resident's work that needs it again (queued, running,
@@ -2037,12 +2235,8 @@ fn a_retired_residents_work_is_cancelled_unless_it_only_has_to_land() {
         .resident_propose("core", "Owns the core")
         .expect("propose");
     store.resident_approve("core").expect("approve");
-    let mission = store
-        .mission_add("Core work", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "review", None, None)
-        .expect("configure");
+    let mission = add_mission(&store, "Core work", &["/tmp/source.git"]);
+    configure(&store, mission, Some("/scenarios"), "review", None, None);
     // The delivered task is made last (a resident's session takes no
     // delivery while another of its tasks is delivered), and listed second.
     let mut tasks: Vec<(&str, i64)> = ["assigned", "reported", "accepted", "landing", "delivered"]
@@ -2099,13 +2293,7 @@ fn a_retired_residents_work_is_cancelled_unless_it_only_has_to_land() {
     );
     store.migrate().expect("migrate again");
     assert_eq!(task_state(&mut client, reported), "cancelled");
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// A done gated mission's delivered task stays with the integrator, so its
@@ -2117,18 +2305,15 @@ fn a_done_missions_running_task_is_still_held_to_its_budget() {
     let (store, schema) = store("control_closure_budget");
     let mut client = admin(&schema);
     let running = |close: &str| {
-        let mission = store
-            .mission_add(close, &json!(["/tmp/source.git"]), "human")
-            .expect("add");
-        store
-            .mission_configure(
-                mission,
-                Some("/scenarios"),
-                "review",
-                Some(&json!({"minutes": 1})),
-                None,
-            )
-            .expect("configure");
+        let mission = add_mission(&store, close, &["/tmp/source.git"]);
+        configure(
+            &store,
+            mission,
+            Some("/scenarios"),
+            "review",
+            Some(&json!({"minutes": 1})),
+            None,
+        );
         let task = task_in(&store, mission, "ephemeral", "w", "delivered");
         store
             .mission_close(mission, close, "closed")
@@ -2160,29 +2345,6 @@ fn a_done_missions_running_task_is_still_held_to_its_budget() {
         gated_mission_ids(&store).is_empty(),
         "nothing is left to land or to hold to a budget"
     );
-}
-
-/// One event of `session` at `at`, written straight into the log.
-fn session_event(
-    client: &mut Client,
-    session: &str,
-    at: i64,
-    name: &str,
-    detail: &serde_json::Value,
-) -> i64 {
-    client
-        .query_one(
-            "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
-             values ('agent_budget', $1, 'test',
-                     jsonb_build_object('name', $2::text, 'detail', $3::jsonb),
-                     (select coalesce(max(session_seq), 0) + 1 from spawn_events
-                       where session_id = $1),
-                     $4)
-             returning id",
-            &[&session, &name, detail, &at],
-        )
-        .expect("write an event")
-        .get(0)
 }
 
 /// What a task's active time reads: its session's events after delivery
@@ -2264,28 +2426,6 @@ fn a_tasks_activity_and_the_fleets_silences_are_read_from_the_log() {
     );
 }
 
-/// A gate-mode mission with one task reported at revision 0.
-fn gate_mode_task(store: &PostgresStore, source: &str) -> (i64, i64) {
-    let mission = store
-        .mission_add("Gate alone", &json!([source]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "rev0").expect("reported"));
-    (mission, task)
-}
-
 /// Audit #10: a gate verdict names the revision it judged. A verdict on
 /// revision 0 that arrives after the task went back and reported revision 1
 /// is refused: it would land revision 0's candidate over unjudged work.
@@ -2299,8 +2439,8 @@ fn a_gate_verdict_lands_only_on_the_revision_it_judged() {
                                    "revision": 0, "base": "b0", "note": "redo"}),
         )
         .expect("a verdict on revision 0");
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "rev1").expect("reported again"));
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "rev1"));
     let mut client = admin(&schema);
     let before = tables(&mut client);
     assert!(
@@ -2357,14 +2497,9 @@ fn a_gate_verdict_lands_only_on_the_revision_it_judged() {
 fn a_gate_mode_report_is_neither_news_nor_reviewed() {
     let (store, _schema) = store("control_gate_no_review");
     let (_, gated) = gate_mode_task(&store, "/tmp/source.git");
-    let reviewed = store
-        .mission_add("Reviewed", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(reviewed, "ephemeral", "v", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 3).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let reviewed = add_mission(&store, "Reviewed", &["/tmp/source.git"]);
+    let task = delivered_task(&store, reviewed, "v");
+    assert!(mark_reported(&store, task, "done"));
 
     let news = store.mission_news().expect("news");
     let ids: Vec<i64> = news["reports"]
@@ -2397,26 +2532,20 @@ fn a_landing_moves_only_the_missions_at_its_from() {
         .iter()
         .map(|name| {
             let mission = store.mission_add(name, &source, "human").expect("add");
-            store
-                .mission_configure(
-                    mission,
-                    Some("/controller/rsi/scenarios"),
-                    "gate",
-                    None,
-                    None,
-                )
-                .expect("configure");
+            configure(
+                &store,
+                mission,
+                Some("/controller/rsi/scenarios"),
+                "gate",
+                None,
+                None,
+            );
             mission
         })
         .collect();
     let mut tasks = Vec::new();
     for &mission in &missions {
-        let task = store
-            .task_assign(mission, "ephemeral", "w", "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        tasks.push(task);
+        tasks.push(reported_task(&store, mission, "w"));
     }
     // B at b0, C at b1, D at b1 but halted; A has no baseline yet.
     for (task, base) in [(tasks[1], "b0"), (tasks[2], "b1"), (tasks[3], "b1")] {
@@ -2448,8 +2577,7 @@ fn a_landing_moves_only_the_missions_at_its_from() {
     assert_eq!(baseline(1), "b0", "B was not at the landing's from");
     assert_eq!(baseline(2), "c2", "C was");
     assert_eq!(baseline(3), "b1", "D is halted");
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live);
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// Audit #14: only a directory on the integrator's host receives agents'
@@ -2459,9 +2587,7 @@ fn a_landing_moves_only_the_missions_at_its_from() {
 fn a_gate_needs_a_source_that_receives_branches() {
     let (store, _schema) = store("control_remote_gate");
     for source in ["https://example.com/repo.git", "git@example.com:repo.git"] {
-        let mission = store
-            .mission_add("Remote", &json!([source]), "human")
-            .expect("add");
+        let mission = add_mission(&store, "Remote", &[source]);
         assert!(
             store
                 .mission_configure(
@@ -2490,19 +2616,15 @@ fn a_gate_needs_a_source_that_receives_branches() {
 #[test]
 fn a_review_lands_only_on_the_revision_it_read() {
     let (store, schema) = store("control_review_revision");
-    let mission = store
-        .mission_add("Reviewed", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "rev0").expect("reported"));
+    let mission = add_mission(&store, "Reviewed", &["/tmp/source.git"]);
+    let task = assign(&store, mission, "ephemeral", "w", "brief", "default");
+    deliver(&store, task, 1);
+    assert!(mark_reported(&store, task, "rev0"));
     store
         .task_review(task, false, "again", None)
         .expect("a human sends it back");
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "rev1").expect("reported again"));
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "rev1"));
     let mut client = admin(&schema);
     let before = tables(&mut client);
     assert!(
@@ -2552,85 +2674,10 @@ fn a_review_lands_only_on_the_revision_it_read() {
     );
 }
 
-/// How many `task.cancelled` records the control stream holds for `task`.
-fn cancelled_records(client: &mut Client, task: i64) -> i64 {
-    client
-        .query_one(
-            "select count(*) from spawn_events
-              where session_id = 'session_control' and event_name = 'control.recorded'
-                and kind -> 'detail' -> 'record' ->> 'type' = 'task.cancelled'
-                and kind -> 'detail' -> 'record' ->> 'id' = $1",
-            &[&task.to_string()],
-        )
-        .expect("count the records")
-        .get(0)
-}
-
-/// The last stage `spawn task stages` shows for `task`.
-fn last_stage(store: &PostgresStore, task: i64) -> String {
-    let stages = store.task_stages(task).expect("stages");
-    stages
-        .as_array()
-        .and_then(|stages| stages.last())
-        .and_then(|stage| stage["stage"].as_str())
-        .unwrap_or("none")
-        .to_string()
-}
-
-/// Each of `cancelled` is cancelled, its stages end with `cancelled`, and the
-/// stream holds exactly one record of it; each of `kept` is in its state and
-/// has no such record.
-fn assert_cancelled_once(
-    store: &PostgresStore,
-    client: &mut Client,
-    cancelled: &[i64],
-    kept: &[(i64, &str)],
-    when: &str,
-) {
-    for &task in cancelled {
-        assert_eq!(task_state(client, task), "cancelled", "task {task} {when}");
-        assert_eq!(
-            last_stage(store, task),
-            "cancelled",
-            "task {task}'s stages {when}"
-        );
-        assert_eq!(
-            cancelled_records(client, task),
-            1,
-            "task {task}'s records {when}"
-        );
-    }
-    for &(task, expected) in kept {
-        assert_eq!(task_state(client, task), expected, "task {task} {when}");
-        assert_eq!(
-            cancelled_records(client, task),
-            0,
-            "task {task}'s records {when}"
-        );
-    }
-}
-
-/// An assigned, a reported and an accepted task, for `worker` of `kind`.
-fn three_tasks(store: &PostgresStore, mission: i64, kind: &str, worker: &str) -> [i64; 3] {
-    let tasks = ["assigned", "reported", "accepted"].map(|brief| {
-        store
-            .task_assign(mission, kind, worker, brief, "default")
-            .expect("assign")
-    });
-    for (&task, command) in tasks[1..].iter().zip([70, 71]) {
-        store.task_delivered(task, command).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-    }
-    store.task_review(tasks[2], true, "", None).expect("accept");
-    tasks
-}
-
 #[test]
 fn a_retirement_records_task_cancelled_for_each_task_it_cancels() {
     let (store, schema) = store("control_retire_records");
-    let mission = store
-        .mission_add("Core work", &json!([]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Core work", &[]);
     store
         .resident_propose("core", "Owns the core")
         .expect("propose");
@@ -2685,10 +2732,8 @@ fn a_retirement_records_task_cancelled_for_each_task_it_cancels() {
 #[test]
 fn a_mission_close_records_task_cancelled_for_each_task_it_cancels() {
     let (store, schema) = store("control_close_records");
-    let done = store.mission_add("Done", &json!([]), "human").expect("add");
-    let dropped = store
-        .mission_add("Dropped", &json!([]), "human")
-        .expect("add");
+    let done = add_mission(&store, "Done", &[]);
+    let dropped = add_mission(&store, "Dropped", &[]);
     let [done_assigned, done_reported, done_accepted] = three_tasks(&store, done, "ephemeral", "a");
     let [dropped_assigned, dropped_reported, dropped_accepted] =
         three_tasks(&store, dropped, "ephemeral", "b");
@@ -2734,11 +2779,9 @@ fn a_mission_close_records_task_cancelled_for_each_task_it_cancels() {
 #[test]
 fn a_task_cancelled_before_the_records_gets_its_record_once_on_migration() {
     let (store, schema) = store("control_cancelled_backfill");
-    let mission = store.mission_add("Old", &json!([]), "human").expect("add");
+    let mission = add_mission(&store, "Old", &[]);
     let [assigned, reported, accepted] = three_tasks(&store, mission, "ephemeral", "w");
-    let budget = store
-        .task_assign(mission, "ephemeral", "w", "over budget", "default")
-        .expect("assign");
+    let budget = assign(&store, mission, "ephemeral", "w", "over budget", "default");
     let mut client = admin(&schema);
     // An abort is a task's closing record of its own.
     client
@@ -2800,18 +2843,14 @@ fn a_task_cancelled_before_the_records_gets_its_record_once_on_migration() {
 #[test]
 fn a_report_names_the_checkpoint_of_its_turn() {
     let (store, _schema) = store("control_report_commit");
-    let mission = store
-        .mission_add("Report", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
+    let mission = add_mission(&store, "Report", &["/tmp/source.git"]);
+    let task = assign(&store, mission, "ephemeral", "w", "brief", "default");
     assert_eq!(
         store.reported_commit(task).expect("read"),
         None,
         "no report"
     );
-    store.task_delivered(task, 1).expect("delivered");
+    deliver(&store, task, 1);
     let commit = "c".repeat(40);
     assert!(
         store
@@ -2822,7 +2861,7 @@ fn a_report_names_the_checkpoint_of_its_turn() {
     store
         .task_review(task, false, "again", None)
         .expect("send back");
-    store.task_delivered(task, 2).expect("delivered again");
+    deliver(&store, task, 2);
     assert!(
         store
             .task_reported(task, "fixed")
@@ -2846,74 +2885,21 @@ fn a_report_names_the_checkpoint_of_its_turn() {
 #[allow(clippy::too_many_lines)]
 fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     let (store, schema) = store("control_host_fault");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "review",
-            None,
-            None,
-        )
-        .expect("configure");
-    let accepted_task = |brief: &str| {
-        let task = store
-            .task_assign(mission, "ephemeral", "w", brief, "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        task
-    };
-    let task = accepted_task("first");
+    let mission = gate_mission(
+        &store,
+        "Gated",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "review",
+    );
+    let task = accepted_brief(&store, mission, "w", "first");
     let mut client = admin(&schema);
-    let host_fault = |task: i64, revision: i32, faults: i64, backoff_ms: i64| {
-        json!({"type": "task.gated", "id": task, "revision": revision, "verdict": "host_fault",
-               "base": "b1", "scenarios": 7, "candidate": "c-host",
-               "reason": "host fault: every failure check-tests.sh printed (1) is a connection \
-                          error to the test database",
-               "log": "| FAILED api::tests::one: Connection refused", "evidence": "failures",
-               "failures": [{"test": "api::tests::one", "message": "Connection refused",
-                             "class": "connection"}],
-               "host_faults": faults, "backoff_ms": backoff_ms, "escalate": faults == 2})
-    };
-    let verdict = |task: i64, revision: i32, verdict: &str| {
-        store
-            .integrator_record(
-                &json!({"type": "task.gated", "id": task, "revision": revision,
-                                       "verdict": verdict, "base": "b1", "note": "real",
-                                       "candidate": "c1", "reason": "r", "free_kb": 1,
-                                       "min_gb": 10, "tmpdir": "/t"}),
-            )
-            .expect("record a verdict");
-    };
-    let mission_row = |client: &mut Client| tables(client)["missions"][0].clone();
-    let task_row = |client: &mut Client, id: i64| {
-        tables(client)["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|row| row["id"] == id)
-            .cloned()
-            .expect("the task")
-    };
-    let recorded = |client: &mut Client, event: i64| -> (serde_json::Value, i64) {
-        let row = client
-            .query_one(
-                "select kind -> 'detail' -> 'record', recorded_at_ms from spawn_events
-                  where id = $1",
-                &[&event],
-            )
-            .expect("the record");
-        (row.get(0), row.get(1))
-    };
+    let mission_row = mission_row0;
 
     // Only with its evidence: the failures, the crash lines when the log
     // decided it, and its backoff.
-    let refused = |change: &dyn Fn(&mut serde_json::Value)| {
-        let mut record = host_fault(task, 0, 1, 300_000);
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut record = host_fault_record(task, 0, 1, 300_000);
         change(&mut record);
         store.integrator_record(&record).is_err()
     };
@@ -2933,32 +2919,27 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     }));
     // The gate's own fact (evidence `gate`): it names its scenario and
     // where it failed, and needs no failures.
-    let gate_fact = |record: &mut serde_json::Value| {
-        record["evidence"] = json!("gate");
-        record["failures"] = json!([]);
-        record["fact"] = json!({"scenario": "012.sh", "on": "base", "runs": "1, then 0"});
-    };
     assert!(refused(&|record| {
-        gate_fact(record);
+        apply_gate_fact(record);
         record.as_object_mut().expect("object").remove("fact");
     }));
     assert!(refused(&|record| {
-        gate_fact(record);
+        apply_gate_fact(record);
         record["fact"]["scenario"] = json!("");
     }));
     assert!(refused(&|record| {
-        gate_fact(record);
+        apply_gate_fact(record);
         record["fact"]["on"] = json!("candidate");
     }));
 
     // A rejection and an abort first: the runs a host fault must leave.
-    verdict(task, 0, "rejected");
-    store.task_delivered(task, 2).expect("delivered again");
-    assert!(store.task_reported(task, "again").expect("reported"));
+    real_verdict(&store, task, 0, "rejected");
+    deliver(&store, task, 2);
+    assert!(mark_reported(&store, task, "again"));
     store
         .task_review(task, true, "", Some(1))
         .expect("accept again");
-    verdict(task, 1, "aborted");
+    real_verdict(&store, task, 1, "aborted");
     let before = task_row(&mut client, task);
     assert_eq!(
         (before["state"].clone(), before["revisions"].clone()),
@@ -2966,9 +2947,9 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     );
 
     let event = store
-        .integrator_record(&host_fault(task, 1, 1, 300_000))
+        .integrator_record(&host_fault_record(task, 1, 1, 300_000))
         .expect("the store accepts host_fault");
-    let (record, at) = recorded(&mut client, event);
+    let (record, at) = recorded_pair(&mut client, event);
     assert_eq!(
         record["due_ms"],
         at + 300_000,
@@ -3000,16 +2981,16 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     );
 
     // `no_room` and `stale` keep the run; the next host fault grows it.
-    verdict(task, 1, "no_room");
-    verdict(task, 1, "stale");
+    real_verdict(&store, task, 1, "no_room");
+    real_verdict(&store, task, 1, "stale");
     let row = mission_row(&mut client);
     assert_eq!(row["gate_host_faults"], 1);
     assert_eq!(row["gate_host_due_ms"], at + 300_000);
     assert_eq!(task_row(&mut client, task)["state"], "accepted");
     let second = store
-        .integrator_record(&host_fault(task, 1, 2, 600_000))
+        .integrator_record(&host_fault_record(task, 1, 2, 600_000))
         .expect("a second host fault");
-    let (record, at) = recorded(&mut client, second);
+    let (record, at) = recorded_pair(&mut client, second);
     let row = mission_row(&mut client);
     assert_eq!(row["gate_host_faults"], 2);
     assert_eq!(row["gate_host_due_ms"], at + 600_000);
@@ -3030,18 +3011,11 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     assert_eq!(escalations[0]["mission"], mission);
     assert_eq!(escalations[0]["due_ms"], at + 600_000);
     assert!(escalations[0].get("log").is_none());
-    client
-        .execute(
-            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id,
-                                         action, state, succeeded, created_at_ms)
-             values ('spawn-dispatch', 'dispatch-digest-host', 'agent_supervisor',
-                     'session_supervisor',
-                     jsonb_build_object('type', 'input', 'text', 'digest',
-                                        'tags', jsonb_build_array($1::text)),
-                     'finished', true, 0)",
-            &[&format!("host gate-host-fault-{second}")],
-        )
-        .expect("a delivered digest");
+    digest(
+        &mut client,
+        "dispatch-digest-host",
+        &format!("host gate-host-fault-{second}"),
+    );
     assert_eq!(
         store
             .gate_host_fault_escalations()
@@ -3053,18 +3027,18 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     );
 
     // A real verdict ends the run.
-    verdict(task, 1, "rejected");
+    real_verdict(&store, task, 1, "rejected");
     let row = mission_row(&mut client);
     assert_eq!(row["gate_host_faults"], 0);
     assert!(row["gate_host_task"].is_null() && row["gate_host_due_ms"].is_null());
     assert_eq!(row["gate_rejections"], 2);
 
     // A landing ends it: another task's host fault, then a landing.
-    let landing = accepted_task("second");
-    verdict(landing, 0, "accepted");
-    let third = accepted_task("third");
+    let landing = accepted_brief(&store, mission, "w", "second");
+    real_verdict(&store, landing, 0, "accepted");
+    let third = accepted_brief(&store, mission, "w", "third");
     store
-        .integrator_record(&host_fault(third, 0, 1, 300_000))
+        .integrator_record(&host_fault_record(third, 0, 1, 300_000))
         .expect("a host fault on another task");
     assert_eq!(mission_row(&mut client)["gate_host_faults"], 1);
     assert_eq!(mission_row(&mut client)["gate_host_task"], third);
@@ -3078,7 +3052,7 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
 
     // A resume ends it.
     store
-        .integrator_record(&host_fault(third, 0, 1, 300_000))
+        .integrator_record(&host_fault_record(third, 0, 1, 300_000))
         .expect("a host fault");
     store
         .integrator_record(&json!({"type": "mission.halted", "id": mission, "reason": "x"}))
@@ -3090,13 +3064,7 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
     assert!(row["gate_host_due_ms"].is_null());
     assert_eq!(task_row(&mut client, third)["state"], "accepted");
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// Objective 33: a `host_fault` whose evidence is a base that disagreed with
@@ -3111,74 +3079,20 @@ fn a_host_fault_moves_no_count_and_its_run_is_folded() {
 #[allow(clippy::too_many_lines)]
 fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
     let (store, schema) = store("control_base_disagrees");
-    let mission = store
-        .mission_add("Gated", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "review",
-            None,
-            None,
-        )
-        .expect("configure");
-    let accepted_task = |brief: &str| {
-        let task = store
-            .task_assign(mission, "ephemeral", "w", brief, "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        store.task_review(task, true, "", None).expect("accept");
-        task
-    };
-    let task = accepted_task("first");
+    let mission = gate_mission(
+        &store,
+        "Gated",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "review",
+    );
+    let task = accepted_brief(&store, mission, "w", "first");
     let mut client = admin(&schema);
-    let disagrees = |task: i64, revision: i32, faults: i64, count: i64, alert: bool| {
-        json!({"type": "task.gated", "id": task, "revision": revision, "verdict": "host_fault",
-               "base": "b1", "scenarios": 7, "candidate": "c-host",
-               "reason": "host fault: the base disagrees with itself: 011.sh exited 1, then 0 on \
-                          the base; not a verdict, judged again later",
-               "log": "| 011.sh exited 1, then 0 on the base: a harness error, not a verdict; \
-                       the gate aborts",
-               "evidence": "base_disagrees", "scenario": "011.sh", "exits": [1, 0],
-               "setup_s": 244, "host_faults": faults, "backoff_ms": 300_000,
-               "escalate": false, "base_disagrees": count, "alert": alert})
-    };
-    let verdict = |task: i64, revision: i32, verdict: &str| {
-        store
-            .integrator_record(
-                &json!({"type": "task.gated", "id": task, "revision": revision,
-                                       "verdict": verdict, "base": "b1", "note": "real",
-                                       "candidate": "c1", "reason": "r", "free_kb": 1,
-                                       "min_gb": 10, "tmpdir": "/t"}),
-            )
-            .expect("record a verdict");
-    };
-    let mission_row = |client: &mut Client| tables(client)["missions"][0].clone();
-    let task_row = |client: &mut Client, id: i64| {
-        tables(client)["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .find(|row| row["id"] == id)
-            .cloned()
-            .expect("the task")
-    };
-    let recorded = |client: &mut Client, event: i64| -> (serde_json::Value, i64) {
-        let row = client
-            .query_one(
-                "select kind -> 'detail' -> 'record', recorded_at_ms from spawn_events
-                  where id = $1",
-                &[&event],
-            )
-            .expect("the record");
-        (row.get(0), row.get(1))
-    };
+    let mission_row = mission_row0;
 
     // Only with its facts.
-    let refused = |change: &dyn Fn(&mut serde_json::Value)| {
-        let mut record = disagrees(task, 0, 1, 1, false);
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut record = base_disagrees_record(task, 0, 1, 1, false);
         change(&mut record);
         store.integrator_record(&record).is_err()
     };
@@ -3214,12 +3128,12 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
     // leaves `setup_s` out, and the store takes it.
     let event = store
         .integrator_record(&{
-            let mut record = disagrees(task, 0, 1, 1, false);
+            let mut record = base_disagrees_record(task, 0, 1, 1, false);
             record.as_object_mut().expect("object").remove("setup_s");
             record
         })
         .expect("the store accepts a base that disagrees");
-    let (record, at) = recorded(&mut client, event);
+    let (record, at) = recorded_pair(&mut client, event);
     assert_eq!(record["due_ms"], at + 300_000);
     let after = task_row(&mut client, task);
     assert_eq!(after["state"], "accepted", "the task stays where it was");
@@ -3256,8 +3170,8 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
 
     // `no_room` and `stale` keep both runs; 020's evidence ends this one and
     // grows the shared one.
-    verdict(task, 0, "no_room");
-    verdict(task, 0, "stale");
+    real_verdict(&store, task, 0, "no_room");
+    real_verdict(&store, task, 0, "stale");
     let row = mission_row(&mut client);
     assert_eq!(
         (
@@ -3286,13 +3200,13 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
 
     // Three in a row: the third is the alert, folded as 3.
     store
-        .integrator_record(&disagrees(task, 0, 3, 1, false))
+        .integrator_record(&base_disagrees_record(task, 0, 3, 1, false))
         .expect("a base disagrees");
     store
-        .integrator_record(&disagrees(task, 0, 4, 2, false))
+        .integrator_record(&base_disagrees_record(task, 0, 4, 2, false))
         .expect("a second base disagrees");
     let third = store
-        .integrator_record(&disagrees(task, 0, 5, 3, true))
+        .integrator_record(&base_disagrees_record(task, 0, 5, 3, true))
         .expect("a third base disagrees");
     let row = mission_row(&mut client);
     assert_eq!(row["gate_base_disagrees"], 3);
@@ -3307,18 +3221,11 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
     assert_eq!(alerts[0]["setup_s"], 244);
     assert!(alerts[0].get("log").is_none(), "the gate's log stays out");
     // Told once: a digest carrying its tag ends it.
-    client
-        .execute(
-            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id,
-                                         action, state, succeeded, created_at_ms)
-             values ('spawn-dispatch', 'dispatch-digest-base', 'agent_supervisor',
-                     'session_supervisor',
-                     jsonb_build_object('type', 'input', 'text', 'digest',
-                                        'tags', jsonb_build_array($1::text)),
-                     'finished', true, 0)",
-            &[&format!("host gate-base-disagrees-{third}")],
-        )
-        .expect("a delivered digest");
+    digest(
+        &mut client,
+        "dispatch-digest-base",
+        &format!("host gate-base-disagrees-{third}"),
+    );
     assert_eq!(
         store
             .gate_base_disagrees_alerts()
@@ -3330,7 +3237,7 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
     );
 
     // A real abort counts and resets both runs; so does a real verdict.
-    verdict(task, 0, "aborted");
+    real_verdict(&store, task, 0, "aborted");
     let row = mission_row(&mut client);
     assert_eq!(
         (
@@ -3342,16 +3249,16 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
     );
 
     // A landing ends both runs.
-    let landing = accepted_task("second");
+    let landing = accepted_brief(&store, mission, "w", "second");
     store
-        .integrator_record(&disagrees(task, 0, 2, 2, false))
+        .integrator_record(&base_disagrees_record(task, 0, 2, 2, false))
         .expect("a base disagrees");
     assert_eq!(
         mission_row(&mut client)["gate_base_disagrees"],
         1,
         "a new run after the abort"
     );
-    verdict(landing, 0, "accepted");
+    real_verdict(&store, landing, 0, "accepted");
     store
         .integrator_record(&json!({"type": "task.landed", "id": landing, "from": "b1",
                                    "to": "c1"}))
@@ -3368,7 +3275,7 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
 
     // A resume ends both runs.
     store
-        .integrator_record(&disagrees(task, 0, 1, 1, false))
+        .integrator_record(&base_disagrees_record(task, 0, 1, 1, false))
         .expect("a base disagrees");
     store
         .integrator_record(&json!({"type": "mission.halted", "id": mission, "reason": "x"}))
@@ -3385,13 +3292,7 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
         "a resume ends both runs"
     );
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// A report still a draft is not taken (crates/spawn-cli/src/deliver.rs):
@@ -3400,12 +3301,8 @@ fn a_base_that_disagrees_with_itself_is_a_host_fault_with_its_own_count() {
 #[test]
 fn an_unfinished_report_is_recorded_once_per_content_and_revision_and_moves_nothing() {
     let (store, schema) = store("control_unfinished");
-    let mission = store
-        .mission_add("Payouts", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(mission, "ephemeral", "draft", "brief", "default")
-        .expect("assign");
+    let mission = add_mission(&store, "Payouts", &["/tmp/source.git"]);
+    let task = assign(&store, mission, "ephemeral", "draft", "brief", "default");
     let markers = json!([{"line": 9, "kind": "placeholder", "marker": "PENDING_RESULTS",
                           "text": "**Results.** PENDING_RESULTS"}]);
     assert!(
@@ -3414,7 +3311,7 @@ fn an_unfinished_report_is_recorded_once_per_content_and_revision_and_moves_noth
             .expect("an undelivered task"),
         "only a delivered task's report is read"
     );
-    store.task_delivered(task, 41).expect("delivered");
+    deliver(&store, task, 41);
     let mut client = admin(&schema);
     let before = tables(&mut client);
     assert!(!store.report_unfinished_recorded(task, "d1").expect("read"));
@@ -3450,7 +3347,7 @@ fn an_unfinished_report_is_recorded_once_per_content_and_revision_and_moves_noth
     store
         .task_review(task, false, "again", None)
         .expect("send back");
-    store.task_delivered(task, 42).expect("delivered again");
+    deliver(&store, task, 42);
     assert!(!store.report_unfinished_recorded(task, "d1").expect("read"));
     assert!(
         store
@@ -3458,14 +3355,8 @@ fn an_unfinished_report_is_recorded_once_per_content_and_revision_and_moves_noth
             .expect("revision 1")
     );
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
-    let record: serde_json::Value = client
+    fold_stable(&mut client, "the tables are the fold of the log");
+    let record: Value = client
         .query_one(
             "select kind -> 'detail' -> 'record' from spawn_events
               where session_id = 'session_control'
@@ -3503,35 +3394,6 @@ fn an_unfinished_report_is_recorded_once_per_content_and_revision_and_moves_noth
     );
 }
 
-/// The settings `mission_missions` holds for a mission, and those its latest
-/// `mission.configured` record carries.
-fn settings(client: &mut Client, mission: i64) -> (serde_json::Value, serde_json::Value) {
-    let row = client
-        .query_one(
-            "select jsonb_build_object('gate', gate, 'accept', accept, 'budget', budget,
-                                       'objectives', objectives)
-               from mission_missions where id = $1",
-            &[&mission],
-        )
-        .expect("the mission")
-        .get(0);
-    let record: serde_json::Value = client
-        .query_one(
-            "select kind -> 'detail' -> 'record' from spawn_events
-              where session_id = 'session_control' and source = 'control'
-                and event_name = 'control.recorded'
-                and kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'
-                and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1
-              order by session_seq desc limit 1",
-            &[&mission],
-        )
-        .expect("its latest mission.configured")
-        .get(0);
-    let record = json!({"gate": record["gate"], "accept": record["accept"],
-                        "budget": record["budget"], "objectives": record["objectives"]});
-    (row, record)
-}
-
 /// `spawn mission configure --id 4 --tool-calls 600` (2026-11-08) replaced
 /// every setting of mission 4: a change keeps what it does not name, and
 /// only an explicit null clears.
@@ -3540,19 +3402,16 @@ fn settings(client: &mut Client, mission: i64) -> (serde_json::Value, serde_json
 fn a_partial_configure_keeps_the_other_settings_and_only_a_null_clears() {
     let (store, schema) = store("control_reconfigure");
     let mut client = admin(&schema);
-    let mission = store
-        .mission_add("Supply", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
+    let mission = add_mission(&store, "Supply", &["/tmp/source.git"]);
     let objectives = json!({"backlog": "/controller/backlog", "resident": "supply", "workers": 2});
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/scenarios"),
-            "gate",
-            Some(&json!({"minutes": 90})),
-            Some(&objectives),
-        )
-        .expect("configure");
+    configure(
+        &store,
+        mission,
+        Some("/controller/scenarios"),
+        "gate",
+        Some(&json!({"minutes": 90})),
+        Some(&objectives),
+    );
     let full = json!({"gate": "/controller/scenarios", "accept": "gate",
                       "budget": {"minutes": 90}, "objectives": objectives});
     assert_eq!(settings(&mut client, mission), (full.clone(), full.clone()));
@@ -3644,13 +3503,7 @@ fn a_partial_configure_keeps_the_other_settings_and_only_a_null_clears() {
     let cleared = json!({"gate": null, "accept": "review", "budget": null, "objectives": null});
     assert_eq!(settings(&mut client, mission), (cleared.clone(), cleared));
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the tables are the fold of the log"
-    );
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// GitHub issue #9 (objective 027): clearing a gated mission's gate, or moving
@@ -3661,12 +3514,8 @@ fn a_partial_configure_keeps_the_other_settings_and_only_a_null_clears() {
 fn a_gate_is_not_cleared_while_a_task_of_its_mission_is_landing() {
     let (store, schema) = store("control_configure_landing");
     let mut client = admin(&schema);
-    let mission = store
-        .mission_add("Landing", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
+    let mission = add_mission(&store, "Landing", &["/tmp/source.git"]);
+    configure(&store, mission, Some("/scenarios"), "gate", None, None);
     let task = task_in(&store, mission, "ephemeral", "w", "landing");
     assert_eq!(task_state(&mut client, task), "landing");
 
@@ -3701,31 +3550,7 @@ fn a_gate_is_not_cleared_while_a_task_of_its_mission_is_landing() {
         .expect("nothing is landing");
     assert_eq!(after["after"]["gate"], json!(null));
     assert_eq!(after["after"]["accept"], "review");
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(tables(&mut client), live);
-}
-
-/// A gated mission on `source` whose first verdict left `baseline`.
-fn mission_at(store: &PostgresStore, source: &str, baseline: &str) -> i64 {
-    let mission = store
-        .mission_add("On the source", &json!([source]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
-    store
-        .integrator_record(
-            &json!({"type": "task.gated", "revision": 0, "id": task, "verdict": "aborted",
-                    "base": baseline, "reason": "a gate that died"}),
-        )
-        .expect("a first verdict sets the baseline");
-    mission
+    fold_stable(&mut client, "the tables are the fold of the log");
 }
 
 /// Objective 21: the owner's landing is a record, `source.push_requested`
@@ -3742,16 +3567,6 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
     let (source, other) = ("/tmp/owner.git", "/tmp/owner-other.git");
     let (c1, c2, c3) = ("1".repeat(40), "2".repeat(40), "3".repeat(64));
     let owner_ref = |commit: &str| format!("refs/spawn-owner/{commit}");
-    let record_of = |client: &mut Client, event: i64| -> serde_json::Value {
-        client
-            .query_one(
-                "select kind -> 'detail' -> 'record' from spawn_events
-                  where id = $1 and session_id = 'session_control'",
-                &[&event],
-            )
-            .expect("the request's event")
-            .get(0)
-    };
 
     assert!(
         refusal(store.source_push_request(source, &c1, &owner_ref(&c1), &PushRequest::default()))
@@ -3762,9 +3577,7 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
     let halted = mission_at(&store, source, "b0");
     let elsewhere = mission_at(&store, other, "b0");
     // No verdict yet, so no baseline: the owner's move gives it its first.
-    let fresh = store
-        .mission_add("New on the source", &json!([source]), "human")
-        .expect("add");
+    let fresh = add_mission(&store, "New on the source", &[source]);
     store
         .integrator_record(&json!({"type": "mission.halted", "id": halted, "reason": "stop"}))
         .expect("halt");
@@ -3804,7 +3617,7 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
     let request = store
         .source_push_request(source, &c1, &owner_ref(&c1), &PushRequest::default())
         .expect("the owner's request");
-    let recorded = record_of(&mut client, request);
+    let recorded = control_record(&mut client, request);
     assert_eq!(recorded["type"], "source.push_requested");
     assert_eq!(recorded["source"], source);
     assert_eq!(recorded["commit"], c1.as_str());
@@ -3890,7 +3703,7 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
                                    "to": "n1", "request": second, "by": "human"}),
         )
         .expect("moved");
-    let recorded = record_of(&mut client, moved);
+    let recorded = control_record(&mut client, moved);
     assert_eq!(recorded["missions"], json!([on_source]), "{recorded}");
     assert_eq!(recorded["without_baseline"], json!([fresh]), "{recorded}");
     assert_eq!(recorded["request"], json!(second));
@@ -3964,13 +3777,7 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
         json!([])
     );
 
-    let live = tables(&mut client);
-    refold(&mut client);
-    assert_eq!(
-        tables(&mut client),
-        live,
-        "the log folds to the same tables"
-    );
+    fold_stable(&mut client, "the log folds to the same tables");
     let types = control_types(&mut client);
     for kind in [
         "source.push_requested",
@@ -3985,7 +3792,7 @@ fn an_owner_landing_is_a_request_and_one_outcome_and_only_the_move_folds() {
         supervisor
             .query_one(
                 "select spawn_source_push_request($1, $2, $3)",
-                &[&source, &c1, &owner_ref(&c1)],
+                &[&source, &c1, &owner_ref(&c1)]
             )
             .is_err(),
         "the supervisor asks for no owner landing"
@@ -4034,14 +3841,7 @@ fn a_gated_owner_request_and_its_judged_outcome_are_on_the_record() {
     let request = store
         .source_push_request(source, &c1, &owner_ref(&c1), &how)
         .expect("a gated request");
-    let recorded: serde_json::Value = client
-        .query_one(
-            "select kind -> 'detail' -> 'record' from spawn_events
-              where id = $1 and session_id = 'session_control'",
-            &[&request],
-        )
-        .expect("the request's event")
-        .get(0);
+    let recorded = control_record(&mut client, request);
     assert_eq!(recorded["gated"], json!(true), "{recorded}");
     assert_eq!(recorded["urgent"], json!(true), "{recorded}");
     assert_eq!(recorded["reason"], "046 is red on main: the fix");
@@ -4119,31 +3919,22 @@ fn an_owner_landing_takes_the_landing_holds_lock() {
 #[test]
 fn an_overrun_takes_its_task_out_of_flight_and_moves_no_counter() {
     let (store, schema) = store("control_over_budget");
-    let mission = store
-        .mission_add("Over budget", &json!(["/tmp/source.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            Some(&json!({"tool_calls": 5})),
-            None,
-        )
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    let counters = |client: &mut Client| -> (i32, i32) {
-        let row = client
-            .query_one(
-                "select gate_aborts, gate_rejections from mission_missions where id = $1",
-                &[&mission],
-            )
-            .expect("the mission");
-        (row.get(0), row.get(1))
-    };
+    let mission = gate_mission(
+        &store,
+        "Over budget",
+        "/tmp/source.git",
+        "/controller/rsi/scenarios",
+        "gate",
+    );
+    configure(
+        &store,
+        mission,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        Some(&json!({"tool_calls": 5})),
+        None,
+    );
+    let task = delivered_task(&store, mission, "w");
     let mut client = admin(&schema);
     store
         .integrator_record(&json!({"type": "task.over_budget", "id": task,
@@ -4151,18 +3942,19 @@ fn an_overrun_takes_its_task_out_of_flight_and_moves_no_counter() {
                                    "tool_calls": 6, "elapsed_ms": 1_000,
                                    "budget": {"tool_calls": 5}}))
         .expect("the overrun");
-    let state: String = client
-        .query_one("select state from mission_tasks where id = $1", &[&task])
-        .expect("the task")
-        .get(0);
-    assert_eq!(state, "cancelled", "the task leaves flight");
-    assert_eq!(counters(&mut client), (0, 0), "no halt counts it");
+    assert_eq!(
+        task_state(&mut client, task),
+        "cancelled",
+        "the task leaves flight"
+    );
+    assert_eq!(
+        gate_counters(&mut client, mission),
+        (0, 0),
+        "no halt counts it"
+    );
 
     // The record names its reason, its tool calls and its budget.
-    let task2 = store
-        .task_assign(mission, "ephemeral", "v", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task2, 1).expect("delivered");
+    let task2 = delivered_task(&store, mission, "v");
     for record in [
         json!({"type": "task.over_budget", "id": task2, "reason": "",
                "tool_calls": 6, "budget": {"tool_calls": 5}}),
@@ -4177,9 +3969,7 @@ fn an_overrun_takes_its_task_out_of_flight_and_moves_no_counter() {
         );
     }
     // Only a delivered task: not one still assigned, not one reported.
-    let assigned = store
-        .task_assign(mission, "ephemeral", "u", "brief", "default")
-        .expect("assign");
+    let assigned = assign(&store, mission, "ephemeral", "u", "brief", "default");
     assert!(
         store
             .integrator_record(&json!({"type": "task.over_budget", "id": assigned,
@@ -4208,17 +3998,9 @@ fn an_overrun_takes_its_task_out_of_flight_and_moves_no_counter() {
 fn a_move_clears_the_halt_that_names_it() {
     let (store, schema) = store("move_clears_halt");
     let source = "/tmp/cleared.git";
-    let moved = store
-        .mission_add("moved", &json!([source]), "human")
-        .expect("add");
-    let kept = store
-        .mission_add("kept", &json!([source]), "human")
-        .expect("add");
-    let task = store
-        .task_assign(moved, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let moved = add_mission(&store, "moved", &[source]);
+    let kept = add_mission(&store, "kept", &[source]);
+    let task = reported_task(&store, moved, "w");
     store
         .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 0,
                                    "verdict": "aborted", "base": "b0"}))
@@ -4238,11 +4020,7 @@ fn a_move_clears_the_halt_that_names_it() {
                                    "cause": "main_moved", "source": source,
                                    "from": "b0", "to": "c1"}))
         .expect("halted on the move");
-    let other = store
-        .task_assign(kept, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(other, 1).expect("delivered");
-    assert!(store.task_reported(other, "done").expect("reported"));
+    let other = reported_task(&store, kept, "w");
     store
         .integrator_record(&json!({"type": "task.gated", "id": other, "revision": 0,
                                    "verdict": "aborted", "base": "b0"}))
@@ -4255,7 +4033,7 @@ fn a_move_clears_the_halt_that_names_it() {
     let mut client = admin(&schema);
     assert_eq!(store.source_moved(source, "b0", "c1").expect("moved"), 1);
     let board = store.mission_board(10).expect("board");
-    let found = |id: i64| -> serde_json::Value {
+    let found = |id: i64| -> Value {
         board["missions"]
             .as_array()
             .expect("missions")
@@ -4267,10 +4045,12 @@ fn a_move_clears_the_halt_that_names_it() {
     let after = found(moved);
     assert!(after["halted"].is_null(), "{after}");
     assert_eq!(after["baseline"], json!("c1"));
-    let kept = found(kept);
-    assert_eq!(kept["halted"], json!("three gate rejections in a row"));
-    assert_eq!(kept["baseline"], json!("b0"));
+    let kept_row = found(kept);
+    assert_eq!(kept_row["halted"], json!("three gate rejections in a row"));
+    assert_eq!(kept_row["baseline"], json!("b0"));
     refold(&mut client);
+    // `found` reads the board snapshot taken before the refold; the fold is
+    // checked against that same snapshot, exactly as the original suite.
     let folded = found(moved);
     assert!(folded["halted"].is_null(), "the fold agrees: {folded}");
     assert_eq!(folded["baseline"], json!("c1"));
@@ -4283,27 +4063,7 @@ fn a_move_clears_the_halt_that_names_it() {
 #[test]
 fn an_objective_solved_on_the_base_ends_its_task() {
     let (store, _schema) = store("solved_on_base");
-    let mission = store
-        .mission_add("objectives", &json!(["/tmp/solved.git"]), "human")
-        .expect("add");
-    store
-        .resident_propose("rsi", "Pursues objectives")
-        .expect("propose");
-    store.resident_approve("rsi").expect("approve");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
-        )
-        .expect("configure");
-    let task = store
-        .objective_assign(mission, 34, Some("/s/034.sh"), "Objective 34")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let (mission, task) = solved_objective_setup(&store);
     assert!(
         store
             .integrator_record(&json!({"type": "objective.solved", "id": mission,
@@ -4342,18 +4102,15 @@ fn an_objective_solved_on_the_base_ends_its_task() {
     // The views of the backlog read the record (spawn-cli's RSI page and
     // `spawn mission objectives`): the mission's own records only, and when
     // it was last configured, as the integrator's choice reads them.
-    let other = store
-        .mission_add("objectives too", &json!(["/tmp/other.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(
-            other,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
-        )
-        .expect("configure");
+    let other = add_mission(&store, "objectives too", &["/tmp/other.git"]);
+    configure(
+        &store,
+        other,
+        Some("/controller/rsi/scenarios"),
+        "gate",
+        None,
+        Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
+    );
     let missions = store.objective_missions().expect("objective missions");
     let row = |id: i64| {
         missions
@@ -4388,27 +4145,7 @@ fn an_objective_solved_on_the_base_ends_its_task() {
 #[test]
 fn an_objective_solved_is_news_until_a_digest_tells_it() {
     let (store, schema) = store("solved_news");
-    let mission = store
-        .mission_add("objectives", &json!(["/tmp/solved.git"]), "human")
-        .expect("add");
-    store
-        .resident_propose("rsi", "Pursues objectives")
-        .expect("propose");
-    store.resident_approve("rsi").expect("approve");
-    store
-        .mission_configure(
-            mission,
-            Some("/controller/rsi/scenarios"),
-            "gate",
-            None,
-            Some(&json!({"backlog": "/controller/rsi/backlog", "resident": "rsi"})),
-        )
-        .expect("configure");
-    let task = store
-        .objective_assign(mission, 34, Some("/s/034.sh"), "Objective 34")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let (mission, task) = solved_objective_setup(&store);
     let solved = store
         .integrator_record(&json!({"type": "objective.solved", "id": mission,
                                    "objective": 34, "task": task, "scenario": "/s/034.sh",
@@ -4425,18 +4162,12 @@ fn an_objective_solved_is_news_until_a_digest_tells_it() {
     assert_eq!(news[0]["base"], "f05915f5a98fa3cf6e3db78ce9a1a5ee14801f84");
     assert!(news[0]["at_ms"].is_i64());
     assert!(news[0].get("log").is_none(), "the gate's log stays out");
-    admin(&schema)
-        .execute(
-            "insert into spawn_commands (principal, idempotency_key, agent_id, session_id,
-                                         action, state, succeeded, created_at_ms)
-             values ('spawn-dispatch', 'dispatch-digest-solved', 'agent_supervisor',
-                     'session_supervisor',
-                     jsonb_build_object('type', 'input', 'text', 'digest',
-                                        'tags', jsonb_build_array($1::text)),
-                     'finished', true, 0)",
-            &[&format!("missions objective-solved-{solved}")],
-        )
-        .expect("a delivered digest");
+    let mut client = admin(&schema);
+    digest(
+        &mut client,
+        "dispatch-digest-solved",
+        &format!("missions objective-solved-{solved}"),
+    );
     assert_eq!(
         store
             .objective_solved_news()
@@ -4456,44 +4187,35 @@ fn an_objective_solved_is_news_until_a_digest_tells_it() {
 #[test]
 fn a_validator_defect_is_a_host_fault_of_its_own_shape() {
     let (store, schema) = store("control_validator_defect");
-    let mission = store
-        .mission_add("Gated", &json!(["/srv/validator.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
-    let defect = |change: &dyn Fn(&mut serde_json::Value)| {
-        let mut record = json!({"type": "task.gated", "id": task, "revision": 0,
-                                "verdict": "host_fault", "base": "b1", "candidate": "c1",
-                                "reason": "validator defect: 028.sh fails on the base too",
-                                "evidence": "validator_defect",
-                                "validator_defects": ["028.sh"],
-                                "fact": {"scenario": "028.sh", "on": "candidate and base",
-                                         "runs": "1, then 1; 1", "reason": "r"},
-                                "host_faults": 1, "backoff_ms": 60_000, "escalate": false});
-        change(&mut record);
-        record
-    };
+    let mission = gate_mission(&store, "Gated", "/srv/validator.git", "/scenarios", "gate");
+    let task = reported_task(&store, mission, "w");
     for (what, change) in [
         (
             "no list",
-            &(|r: &mut serde_json::Value| {
+            &(|r: &mut Value| {
                 r.as_object_mut().map(|o| o.remove("validator_defects"));
-            }) as &dyn Fn(&mut serde_json::Value),
+            }) as &dyn Fn(&mut Value),
         ),
-        ("an empty list", &|r| r["validator_defects"] = json!([])),
-        ("a path", &|r| r["validator_defects"] = json!(["../028.sh"])),
-        ("not a name", &|r| r["validator_defects"] = json!([28])),
-        ("on the base", &|r| r["fact"]["on"] = json!("base")),
-        ("no scenario", &|r| r["fact"]["scenario"] = json!("")),
+        ("an empty list", &|r: &mut Value| {
+            r["validator_defects"] = json!([]);
+        }),
+        ("a path", &|r: &mut Value| {
+            r["validator_defects"] = json!(["../028.sh"]);
+        }),
+        ("not a name", &|r: &mut Value| {
+            r["validator_defects"] = json!([28]);
+        }),
+        ("on the base", &|r: &mut Value| {
+            r["fact"]["on"] = json!("base");
+        }),
+        ("no scenario", &|r: &mut Value| {
+            r["fact"]["scenario"] = json!("");
+        }),
     ] {
+        let mut record = validator_defect_record(task);
+        change(&mut record);
         let error = store
-            .integrator_record(&defect(change))
+            .integrator_record(&record)
             .expect_err(what)
             .to_string();
         assert!(
@@ -4502,7 +4224,7 @@ fn a_validator_defect_is_a_host_fault_of_its_own_shape() {
         );
     }
     store
-        .integrator_record(&defect(&|_| {}))
+        .integrator_record(&validator_defect_record(task))
         .expect("a validator defect");
     let mut client = admin(&schema);
     let row = client
@@ -4529,17 +4251,8 @@ fn an_owner_landing_starts_the_scenario_floor_again() {
     let mut client = admin(&schema);
     let source = "/tmp/owner-floor.git";
     let c1 = "1".repeat(40);
-    let mission = store
-        .mission_add("On the source", &json!([source]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let task = store
-        .task_assign(mission, "ephemeral", "w", "brief", "default")
-        .expect("assign");
-    store.task_delivered(task, 1).expect("delivered");
-    assert!(store.task_reported(task, "done").expect("reported"));
+    let mission = gate_mission(&store, "On the source", source, "/scenarios", "gate");
+    let task = reported_task(&store, mission, "w");
     let gated = |revision: i32, base: &str, scenarios: u32| {
         store
             .integrator_record(
@@ -4582,7 +4295,7 @@ fn an_owner_landing_starts_the_scenario_floor_again() {
         .expect("the owner's landing");
     assert_eq!(
         floor(&mut client),
-        (json!(0), serde_json::Value::Null, json!(c1)),
+        (json!(0), Value::Null, json!(c1)),
         "the floor starts again at the owner's landing"
     );
     // A task gate in flight across the landing ends `stale`, on the old
@@ -4596,7 +4309,7 @@ fn an_owner_landing_starts_the_scenario_floor_again() {
         .expect("a stale verdict");
     assert_eq!(
         floor(&mut client),
-        (json!(0), serde_json::Value::Null, json!(c1)),
+        (json!(0), Value::Null, json!(c1)),
         "a stale verdict leaves the floor"
     );
     gated(0, "b1", 56);
@@ -4634,22 +4347,10 @@ fn an_owner_landing_starts_the_scenario_floor_again() {
 fn every_end_of_a_task_takes_it_out_of_the_load_sensitive_bound() {
     let (store, schema) = store("control_bound_ends");
     let mut client = admin(&schema);
-    let mission = store
-        .mission_add("Gated", &json!(["/srv/ends.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let delivered = |worker: &str| {
-        let task = store
-            .task_assign(mission, "ephemeral", worker, "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        task
-    };
+    let mission = gate_mission(&store, "Gated", "/srv/ends.git", "/scenarios", "gate");
     let landing = {
-        let task = delivered("w-landed");
-        assert!(store.task_reported(task, "done").expect("reported"));
+        let task = delivered_task(&store, mission, "w-landed");
+        assert!(mark_reported(&store, task, "done"));
         store
             .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 0,
                                        "verdict": "accepted", "base": "b1", "candidate": "c1",
@@ -4675,14 +4376,17 @@ fn every_end_of_a_task_takes_it_out_of_the_load_sensitive_bound() {
         ),
         (
             json!({"type": "task.aborted", "reason": "over"}),
-            delivered("w-aborted"),
+            delivered_task(&store, mission, "w-aborted"),
         ),
         (
             json!({"type": "task.over_budget", "reason": "over", "tool_calls": 6,
                    "budget": {"tool_calls": 5}}),
-            delivered("w-over"),
+            delivered_task(&store, mission, "w-over"),
         ),
-        (json!({"type": "task.cancelled"}), delivered("w-cancelled")),
+        (
+            json!({"type": "task.cancelled"}),
+            delivered_task(&store, mission, "w-cancelled"),
+        ),
     ] {
         let what = end["type"].as_str().expect("a type").to_string();
         client
@@ -4733,67 +4437,45 @@ fn every_end_of_a_task_takes_it_out_of_the_load_sensitive_bound() {
 fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
     let (store, schema) = store("control_load_sensitive");
     let mut client = admin(&schema);
-    let mission = store
-        .mission_add("Gated", &json!(["/srv/load.git"]), "human")
-        .expect("add");
-    store
-        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
-        .expect("configure");
-    let reported = |worker: &str| {
-        let task = store
-            .task_assign(mission, "ephemeral", worker, "brief", "default")
-            .expect("assign");
-        store.task_delivered(task, 1).expect("delivered");
-        assert!(store.task_reported(task, "done").expect("reported"));
-        task
-    };
-    let task = reported("w1");
-    let other = reported("w2");
+    let mission = gate_mission(&store, "Gated", "/srv/load.git", "/scenarios", "gate");
+    let task = reported_task(&store, mission, "w1");
+    let other = reported_task(&store, mission, "w2");
     let pushed = "a".repeat(40);
-    let fault = |id: i64, evidence: &str, change: &dyn Fn(&mut serde_json::Value)| {
-        let mut record = json!({"type": "task.gated", "id": id, "revision": 0,
-                                "verdict": "host_fault", "base": "b1", "candidate": "c1",
-                                "reason": "host fault: load-sensitive",
-                                "evidence": evidence, "scenario": "099.sh",
-                                "sensitive": ["099.sh"], "pushed": pushed,
-                                "host_faults": 1, "backoff_ms": 60_000, "escalate": false});
-        if evidence == "load_sensitive_parked" {
-            record["parked"] = json!(true);
-            record["escalate"] = json!(true);
-            record["backoff_ms"] = json!(0);
-        }
-        change(&mut record);
-        record
-    };
     for (what, evidence, change) in [
         (
             "no pushed commit",
             "load_sensitive",
-            &(|r: &mut serde_json::Value| {
+            &(|r: &mut Value| {
                 r.as_object_mut().map(|o| o.remove("pushed"));
-            }) as &dyn Fn(&mut serde_json::Value),
+            }) as &dyn Fn(&mut Value),
         ),
-        ("not a commit", "load_sensitive", &|r| {
+        ("not a commit", "load_sensitive", &|r: &mut Value| {
             r["pushed"] = json!("main; drop");
         }),
-        ("no scenarios", "load_sensitive", &|r| {
+        ("no scenarios", "load_sensitive", &|r: &mut Value| {
             r["sensitive"] = json!([]);
         }),
-        ("a path", "load_sensitive", &|r| {
+        ("a path", "load_sensitive", &|r: &mut Value| {
             r["sensitive"] = json!(["../099.sh"]);
         }),
-        ("no escalate", "load_sensitive", &|r| {
+        ("no escalate", "load_sensitive", &|r: &mut Value| {
             r["escalate"] = json!(null);
         }),
-        ("not parked", "load_sensitive_parked", &|r| {
+        ("not parked", "load_sensitive_parked", &|r: &mut Value| {
             r["parked"] = json!(false);
         }),
-        ("not escalated", "load_sensitive_parked", &|r| {
-            r["escalate"] = json!(false);
-        }),
+        (
+            "not escalated",
+            "load_sensitive_parked",
+            &|r: &mut Value| {
+                r["escalate"] = json!(false);
+            },
+        ),
     ] {
+        let mut record = load_fault_base(task, evidence, &pushed);
+        change(&mut record);
         let error = store
-            .integrator_record(&fault(task, evidence, change))
+            .integrator_record(&record)
             .expect_err(what)
             .to_string();
         assert!(
@@ -4801,27 +4483,6 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
             "{what}: {error}"
         );
     }
-    let held = |client: &mut Client,
-                id: i64|
-     -> (Option<String>, Option<serde_json::Value>, Option<String>) {
-        let row = client
-            .query_one(
-                "select gate_load_sensitive_pushed, gate_load_sensitive_scenarios,
-                        gate_parked_pushed from mission_tasks where id = $1",
-                &[&id],
-            )
-            .expect("the task");
-        (row.get(0), row.get(1), row.get(2))
-    };
-    let run = |client: &mut Client| -> (i32, Option<i64>) {
-        let row = client
-            .query_one(
-                "select gate_host_faults, gate_host_task from mission_missions where id = $1",
-                &[&mission],
-            )
-            .expect("the mission");
-        (row.get(0), row.get(1))
-    };
     // Not held: no release.
     let error = store
         .integrator_record(
@@ -4836,13 +4497,13 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
     );
 
     store
-        .integrator_record(&fault(task, "load_sensitive", &|_| {}))
+        .integrator_record(&load_fault_base(task, "load_sensitive", &pushed))
         .expect("load_sensitive");
     assert_eq!(
-        held(&mut client, task),
+        park_held(&mut client, task),
         (Some(pushed.clone()), Some(json!(["099.sh"])), None)
     );
-    assert_eq!(run(&mut client), (1, Some(task)));
+    assert_eq!(host_run(&mut client, mission), (1, Some(task)));
     // `no_room` keeps it.
     store
         .integrator_record(&json!({"type": "task.gated", "id": task, "revision": 0,
@@ -4852,44 +4513,31 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
                                    "check": "memory", "measured": 1500, "threshold": 2048}))
         .expect("no room");
     assert_eq!(
-        held(&mut client, task).0,
+        park_held(&mut client, task).0,
         Some(pushed.clone()),
         "no_room keeps it"
     );
     // The bound's record parks it and ends the run.
-    store
-        .integrator_record(&fault(task, "load_sensitive_parked", &|r| {
-            r["sensitive"] = json!(["099.sh", "046.sh"]);
-        }))
-        .expect("parked");
+    let mut parked = load_fault_base(task, "load_sensitive_parked", &pushed);
+    parked["sensitive"] = json!(["099.sh", "046.sh"]);
+    store.integrator_record(&parked).expect("parked");
     assert_eq!(
-        held(&mut client, task),
+        park_held(&mut client, task),
         (
             Some(pushed.clone()),
             Some(json!(["099.sh", "046.sh"])),
             Some(pushed.clone())
         )
     );
-    assert_eq!(run(&mut client), (0, None), "the run ends");
+    assert_eq!(host_run(&mut client, mission), (0, None), "the run ends");
     // The board says it (rev-e F1): the pushed commit and the scenarios.
-    let on_board = |id: i64| -> serde_json::Value {
-        let board = store.mission_board(50).expect("the board");
-        board["missions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|mission| mission["tasks"].as_array().cloned().unwrap_or_default())
-            .find(|row| row["id"] == id)
-            .expect("the task on the board")["parked"]
-            .clone()
-    };
     assert_eq!(
-        on_board(task),
+        board_parked(&store, task),
         json!({"pushed": pushed, "scenarios": ["099.sh", "046.sh"]})
     );
     assert_eq!(
-        on_board(other),
-        serde_json::Value::Null,
+        board_parked(&store, other),
+        Value::Null,
         "counting is not parked"
     );
     let row = client
@@ -4906,7 +4554,7 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
     );
     // Another task's load_sensitive leaves this one alone; its release too.
     store
-        .integrator_record(&fault(other, "load_sensitive", &|_| {}))
+        .integrator_record(&load_fault_base(other, "load_sensitive", &pushed))
         .expect("the other's");
     let before = tables(&mut client);
     refold(&mut client);
@@ -4949,14 +4597,14 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
     assert_eq!(released["pushed"], json!(pushed));
     assert_eq!(released["scenarios"], json!(["099.sh", "046.sh"]));
     assert!(released["event"].as_i64().is_some(), "{released}");
-    assert_eq!(held(&mut client, task), (None, None, None));
+    assert_eq!(park_held(&mut client, task), (None, None, None));
     assert_eq!(
-        on_board(task),
-        serde_json::Value::Null,
+        board_parked(&store, task),
+        Value::Null,
         "released: off the board's line"
     );
     assert_eq!(
-        held(&mut client, other).0,
+        park_held(&mut client, other).0,
         Some(pushed.clone()),
         "only its own task"
     );
@@ -4964,18 +4612,18 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
     // cancelled by the owner (a reported task's end), it is off the board's
     // line and its release is refused.
     store
-        .integrator_record(&fault(task, "load_sensitive_parked", &|_| {}))
+        .integrator_record(&load_fault_base(task, "load_sensitive_parked", &pushed))
         .expect("parked again");
-    assert_eq!(held(&mut client, task).2, Some(pushed.clone()));
+    assert_eq!(park_held(&mut client, task).2, Some(pushed.clone()));
     store.task_cancel(task).expect("cancelled");
     assert_eq!(
-        held(&mut client, task),
+        park_held(&mut client, task),
         (None, None, None),
         "ended: out of the bound"
     );
     assert_eq!(
-        on_board(task),
-        serde_json::Value::Null,
+        board_parked(&store, task),
+        Value::Null,
         "ended: no board line"
     );
     let error = store
@@ -4991,5 +4639,5 @@ fn a_load_sensitive_commit_is_kept_parked_and_released_on_its_task() {
         .integrator_record(&json!({"type": "task.gated", "id": other, "revision": 0,
                                    "verdict": "rejected", "reason": "r", "note": "n"}))
         .expect("rejected");
-    assert_eq!(held(&mut client, other), (None, None, None));
+    assert_eq!(park_held(&mut client, other), (None, None, None));
 }
