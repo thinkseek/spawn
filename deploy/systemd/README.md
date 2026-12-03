@@ -108,10 +108,15 @@ exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by default);
 7200 s needs a drop-in raising `TimeoutStopSec` too.
 
 With gates in units of their own (the usual case under a user manager,
-`spawn-gate-*` units outside the integrator's cgroup), the same SIGTERM is
-still a graceful drain of the integrator itself: it stops starting gates
-and exits after its drain, while the `spawn-gate-*` units keep running and
-the next integrator adopts them. It does **not** end the integrator at once.
+`spawn-gate-*` units outside the integrator's cgroup), the SIGTERM from a
+plain stop ends the integrator **at once**: the drain handler is registered
+only when `term_drains = (OnTerm == Drain) && !units && (mode == Loop)`
+(`crates/spawn-cli/src/integrate.rs`), and in units mode `units` is true, so
+no SIGTERM/SIGUSR1 drain request is installed. The `spawn-gate-*` units keep
+running untouched and the next integrator adopts them (recording each once
+against the strict marker match). The stop is still a plain
+`systemctl --user stop` — never a SIGKILL in this mode — and systemd waits up
+to the unit's `TimeoutStopUSec` for the main process to exit.
 
 `deploy/deploy.sh` decides which mode the **running** integrator is in from
 its PID-stamped `<SPAWN_GATE_ENV_FILE>.mode` record. The strict read
@@ -131,12 +136,31 @@ naming the recorded and the now-observed pid.
 The stop action differs by mode:
 
 - **`units` (the strict record above):** the hold's TTL need is
-  `SPAWN_DEPLOY_DRAIN_SECS + 600` (the drain cap 85800 makes the sum at
-  most the 86400 s hold cap), because `stop_integrator` issues only a plain
-  `systemctl --user stop spawn-integrate`. That is the graceful SIGTERM
-  drain described above, bounded by the same drain window the hold covers;
-  the deploy never sends `kill --kill-whom=main --signal=SIGKILL` in this
-  mode. The `spawn-gate-*` units survive.
+  `effective_units_stop_secs + 600`, where
+  `effective_units_stop_secs = max(SPAWN_DEPLOY_DRAIN_SECS, SPAWN_INTEGRATE_DRAIN_SECS + 60, TimeoutStopUSec ceiling)`
+  and the `TimeoutStopUSec` span is parsed from systemd's human output
+  (`d/h/min/m/s/ms/us`, rounded up to whole seconds; empty → 7260;
+  `infinity` or an unparseable span fails the deploy closed).
+  `SPAWN_INTEGRATE_DRAIN_SECS` is read from the deploy environment when set
+  and otherwise from `$live/spawn.env`; unset/non-numeric falls back to the
+  integrator default 7200 with a warning. With all defaults
+  (`SPAWN_DEPLOY_DRAIN_SECS=3600`, integrator drain 7200,
+  `TimeoutStopSec=7260`) the effective window is 7260 s and the hold need is
+  **7860 s**; a manual hold of 4200 s is refused and one of 8000 s is
+  accepted. If `need > 86400` (the Rust hold cap) the deploy dies BEFORE
+  touching the integrator and names every input and the cap — for example
+  `SPAWN_INTEGRATE_DRAIN_SECS=86000` yields eff 86060 and need 86660 and is
+  refused. `stop_integrator` issues only a plain
+  `systemctl --user stop spawn-integrate`; because the integrator's SIGTERM
+  is an immediate exit in units mode (no drain handler, see above), this
+  sizing is the conservative bound for the synchronous stop plus the
+  migration/install/restart tail the hold must outlive. The deploy never
+  sends `kill --kill-whom=main --signal=SIGKILL` in this mode. The
+  `spawn-gate-*` units survive and are adopted. On a successful units-mode
+  landing the deploy also logs a separate `hold sizing basis:` line carrying
+  the same `max(...)` inputs and the parsed `TimeoutStopUSec` span (including
+  the empty→7260 default and the sub-second ceiling), so the derived need is
+  auditable in the deploy log without waiting for a cap or hold refusal.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus
@@ -151,9 +175,14 @@ the integrator's landing lock: `--if-unheld` for a fresh hold and
 `--expect-hold <id>` for renewals; the hold this deploy owns is released by
 its exact id on every exit, and a newer replacement hold is left intact).
 On a first rollout whose live binary still lacks the hold-CAS flags, the
-freshly built `spawn.staged` provides them; a pending completion that finds
-neither a CAS-capable live nor staged binary builds the pending head's
-binary into `spawn.staged` before taking the pending hold.
+freshly built `spawn.staged` provides them; a pending completion whose pending
+record names an older pre-CAS head (for example a deploy started before the
+CAS flags landed) still archives the **checked-out HEAD** (`git archive
+"$(git rev-parse HEAD)"`, built with `SPAWN_BUILD_SHA` set to its 12-char
+short SHA) into `spawn.staged` and completes the pending deploy with that
+CAS-capable binary; the pending record's own 40-hex name is only used in
+validation and diagnostics, and a dirty tracked tree or a non-40-hex pending
+name fails closed.
 
 A plain `systemctl --user restart spawn-integrate` (self-upgrade.sh's,
 after its own `--drain`) still drains whatever the integrator runs then,

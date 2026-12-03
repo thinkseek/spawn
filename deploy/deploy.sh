@@ -204,15 +204,23 @@
 # "<that pid> units", and only THEN `systemctl --user is-active --quiet
 # spawn-integrate` must succeed. Only that exact record means the gates run in
 # systemd user units of their own (spawn-gate-*), so the main deploy takes
-# `units` mode: its hold need is drain_secs + 600 (clamped to 86400; the
-# drain cap 85800 makes the sum fit), because the stop is a PLAIN
+# `units` mode: its hold need is effective_units_stop_secs + 600, where the
+# effective window is max(SPAWN_DEPLOY_DRAIN_SECS,
+# SPAWN_INTEGRATE_DRAIN_SECS+60, the unit's TimeoutStopUSec ceiling) and a
+# need above 86400 is refused naming every input (R6-2) instead of being
+# silently clamped; the stop itself is a PLAIN
 # `systemctl --user stop spawn-integrate` — never stop_unit_now and never a
-# SIGKILL-by-name. The unit is KillMode=mixed and its SIGTERM is a drain
-# request (SPAWN_INTEGRATE_TERM=drain), so the integrator lets its gates
-# record verdicts under the same drain bound the hold covers; systemd waits
-# up to TimeoutStopSec. The spawn-gate-* units live outside the integrator's
-# cgroup and survive the stop; the integrator that starts after it adopts
-# each running gate and records it once. The pending-completion path is
+# SIGKILL-by-name. R6-4 truth from crates/spawn-cli/src/integrate.rs
+# term_drains: the SIGTERM-as-drain handler is registered only when
+# SPAWN_INTEGRATE_TERM=drain AND the gates are the integrator's own children
+# (!units) AND the mode is Loop; in `units` mode that handler is NOT
+# registered, so SIGTERM is the default action and ends the integrator at
+# once (it does not run a TERM drain). KillMode=mixed signals the main
+# process alone; the spawn-gate-* units are separate units outside the
+# integrator's cgroup and survive the stop; the integrator that starts after
+# it adopts each running gate and records it once. The hold sizing is the
+# conservative bound for the synchronous plain stop plus the
+# migration/install/restart tail. The pending-completion path is
 # different: it calls hold_landings/stop_integrator with `now`, which stops
 # at once via the SIGKILL-first path (a gate landing on the pending head
 # would move main past it). A missing/non-numeric MainPID, a "children"
@@ -240,13 +248,16 @@
 # anything else otherwise), then stops the unit at once either way: it
 # restarts an integrator that
 # exited after RestartSec (10 s), and a stop in that wait cancels it. That
-# stop never drains again: spawn-integrate.service makes a SIGTERM a drain
-# request (SPAWN_INTEGRATE_TERM=drain), so on the drain and `now` paths the
-# deploy sends SIGKILL to the integrator's main process first, and the
-# drain's bound is the deploy's whole wait (stop_unit_now). The strict
-# `units` decision never reaches this block: stop_integrator's units branch
-# re-verifies the record and issues only a plain `systemctl --user stop`
-# (graceful TERM drain sized drain_secs + 600, no SIGKILL-by-name; see
+# stop never drains again: in children mode spawn-integrate.service's
+# SPAWN_INTEGRATE_TERM=drain makes a SIGTERM a drain request (the integrator
+# registers the SIGTERM-as-drain handler only when term_drains holds:
+# drain && !units && Loop), so on the drain and `now` paths the deploy sends
+# SIGKILL to the integrator's main process first, and the drain's bound is
+# the deploy's whole wait (stop_unit_now). The strict `units` decision never
+# reaches this block: stop_integrator's units branch re-verifies the record
+# and issues only a plain `systemctl --user stop` (in units mode SIGTERM ends
+# the integrator at once rather than draining; the hold is sized
+# effective_units_stop_secs + 600, no SIGKILL-by-name; see
 # "Gates outlive the integrator"). A
 # drain past the bound stops the gates still running, as a stop always did,
 # and is said, not a failure; a binary that cannot drain, or a drain that
@@ -1778,11 +1789,20 @@ hold_cas_or_die() {
 # trap removed it after release_hold, or the run was killed before the main
 # build copied it). Completing that pending still has to take/renew/release
 # landing holds through a CAS-capable binary (hold_landings now ->
-# hold_cas_or_die), so build the pending file's deployed head ("<old40>
-# <head40>") from this checkout's object store into spawn.staged, exactly as
-# the main build does but for the pending head and with only the spawn
-# binary. The caller invokes this only when hold_bin cannot resolve a CAS
-# binary, immediately before `hold_landings now`.
+# hold_cas_or_die), so build a CAS-capable spawn into spawn.staged.
+#
+# R6-1: that shim is built from the CHECKED-OUT HEAD (`stage_head`), NOT from
+# the pending file's `$pending_head`. The staged binary only manages the hold
+# CAS while the pending bookkeeping completes; the main deploy later in this
+# same run builds and installs the checked-out HEAD for real. A pending file
+# left by an interrupted PRE-CAS deploy can name a head older than the CAS
+# flags (the flags landed in 32fa3f941; e.g. 5580b267b / 5bef18b30), and
+# archiving that head produced a spawn without --if-unheld/--expect-hold, so
+# the binary_supports_hold_cas check died and pending recovery could never
+# finish. The two 40-hex pending fields are still validated (complete_pending
+# reads them) and the clean-tracked-tree die is kept. The caller invokes this
+# only when hold_bin cannot resolve a CAS binary, immediately before
+# `hold_landings now`.
 #
 # The sandbox registration (sandbox_rw/sandbox_env append to GLOBAL arrays in
 # scripts/sandbox.sh) and the sandbox_run happen in a SUBSHELL so the pending
@@ -1791,34 +1811,37 @@ hold_cas_or_die() {
 # on purpose: deploy/test-deploy.sh pins the column-0 `sandbox_run "$export_dir`
 # call count at two (the main release build and the web build).
 stage_pending_cas_binary() {
-  local pending_from pending_head pending_short
+  local pending_from pending_head stage_head stage_short
   read -r pending_from pending_head <"$pending" ||
     die "$pending does not hold two commits; read it and remove it by hand"
   [[ $pending_from =~ ^[0-9a-f]{40}$ && $pending_head =~ ^[0-9a-f]{40}$ ]] ||
     die "$pending does not hold two full 40-hex commits; read it and remove it by hand"
   [ -z "$(git status --porcelain --untracked-files=no)" ] ||
     die "the tree has uncommitted changes; stage or stash them before completing the pending deploy of $pending_head"
-  pending_short=$(git rev-parse --short=12 "$pending_head") ||
-    die "the pending head $pending_head is not in this checkout's object store; fetch it and deploy again"
-  say "staging the pending deploy's CAS-capable spawn binary from $pending_head ($pending_short) so the pending hold can be managed"
+  stage_head=$(git rev-parse HEAD) ||
+    die "cannot resolve the checked-out HEAD for the pending CAS binary; run deploy.sh from a git checkout"
+  stage_short=$(git rev-parse --short=12 "$stage_head") ||
+    die "cannot abbreviate the checked-out HEAD $stage_head for the pending CAS binary"
+  say "staging a CAS-capable spawn binary from the checked-out HEAD $stage_head ($stage_short) to complete the pending deploy named $pending_head"
   rm -rf "$export_dir"
   mkdir -m 700 "$export_dir"
-  git archive "$pending_head" | tar -x -m -C "$export_dir"
+  git archive "$stage_head" | tar -x -m -C "$export_dir" ||
+    die "could not archive the checked-out HEAD $stage_head into $export_dir"
   # Host fetch (the sandbox unshares the network and forces offline cargo).
   ( cd "$export_dir" && cargo fetch --locked -q )
   (
     sandbox_rw "$export_dir" "$target"
     sandbox_env CARGO_TARGET_DIR "$target"
-    sandbox_env SPAWN_BUILD_SHA "$pending_short"
+    sandbox_env SPAWN_BUILD_SHA "$stage_short"
     sandbox_run "$export_dir" cargo build --release -q
   )
   cp "$target/release/spawn" "$live/bin/spawn.staged"
   chmod 0755 "$live/bin/spawn.staged"
   rm -rf "$export_dir"
   if ! binary_supports_hold_cas "$live/bin/spawn.staged"; then
-    die "the pending build of $pending_head produced a spawn without the hold CAS flags; the pending deploy is untouched"
+    die "the pending recovery build of checked-out HEAD $stage_head produced a spawn without the hold CAS flags; the pending deploy is untouched"
   fi
-  say "pending CAS binary staged at $live/bin/spawn.staged (build $pending_short)"
+  say "pending CAS binary staged at $live/bin/spawn.staged (build $stage_short from HEAD $stage_head; pending names $pending_head)"
 }
 
 # mission_holds_json: print `spawn mission list` JSON with the live
@@ -1959,8 +1982,15 @@ stopped=0
 completing_at_start=0
 on_exit() {
   local status=$?
-  rm -rf "$export_dir"
-  [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
+  # R6-3: the trap must run every cleanup/restart/release/record step even if
+  # one rm or release fails. Under `set -e` a failing `rm -rf "$export_dir"`
+  # (e.g. a fault-injected or unwritable scratch) would abort the trap before
+  # the stopped integrator is restarted and before the hold is released via
+  # $live/bin/spawn.staged; `set +e` plus per-step `|| true` makes the trap
+  # best-effort end-to-end while the original exit status is preserved.
+  set +e
+  rm -rf "$export_dir" || true
+  [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir" || true
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
     [ "$completing_at_start" = 1 ] || (complete_pending) || printf "deploy: the pending deploy is not complete: %s\n" "$pending" >&2
@@ -1970,12 +2000,13 @@ on_exit() {
       restart || printf "deploy: the restart failed too: systemctl --user status spawn-integrate\n" >&2
     fi
   fi
-  release_hold
+  release_hold || true
   # R5-2: the staged CAS binaries/web must outlive release_hold (the trap's
   # release may exec $live/bin/spawn.staged via hold_bin); remove them only
-  # now, after the hold is released or its hint printed.
-  rm -rf "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
-  record_finished "$status"
+  # now, after the hold is released or its hint printed. R6-3: a failed
+  # removal must not skip record_finished or the mirror publish.
+  rm -rf "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged" || true
+  record_finished "$status" || true
   # "|| true": nothing in it can become the deploy's status.
   [ "$status" -ne 0 ] || publish_mirror || true
 }
@@ -2136,6 +2167,102 @@ drain_supported() {
   LC_ALL=C grep -aqE 'usage: spawn integrate [][a-z<> |-]*--drain' "$live/bin/spawn" 2>/dev/null
 }
 
+# effective_units_stop_secs (R6-2): size the landing-hold window for the strict
+# `units` stop decision from EVERY bound that can stretch the stop or the
+# post-stop tail, instead of the old hardcoded `drain_secs + 600` with a
+# silent clamp to 86400. The effective window is the max of:
+#   1. drain_secs — this deploy's own drain wait (SPAWN_DEPLOY_DRAIN_SECS,
+#      default 3600, already validated 1..85800 by the early bound check);
+#   2. own_window — the running integrator's own SIGTERM/drain bound
+#      (SPAWN_INTEGRATE_DRAIN_SECS from the deploy environment when set, else
+#      the value in $live/spawn.env that the unit's EnvironmentFile reads;
+#      unset/empty/non-numeric -> the integrator default 7200 with a warning)
+#      plus the 60 s systemd stop margin the shipped unit leaves
+#      (TimeoutStopSec=7260 = SPAWN_INTEGRATE_DRAIN_SECS 7200 + 60);
+#   3. unit_timeout — the running unit's actual TimeoutStopUSec, parsed from
+#      systemd's human spans (d/h/min/m/s/ms/us) and rounded UP to whole
+#      seconds via `python3 -I`; an empty value -> the shipped 7260 default.
+# `infinity` and an unparseable span die fail-closed (an unbounded or
+# unreadable stop cannot be covered by the Rust hold's 86400 s cap). The
+# resolved inputs are published in units_size_* globals (and the effective
+# window in units_effective_stop_secs) so the caller's over-cap refusal can
+# name them all. The caller MUST invoke this function directly, never inside
+# $(...): a command substitution runs the body in a subshell and the basis
+# globals would be lost to the caller, aborting under `set -u` (the R6 fast
+# harness caught exactly this at the need_basis expansion).
+# Note the truth in crates/spawn-cli/src/integrate.rs term_drains: in
+# `units` mode (gates in spawn-gate-* units, a user manager answers) SIGTERM
+# is NOT registered as a drain request, so the integrator exits at once and
+# its gate units survive; this sizing is the conservative worst-case bound
+# for the synchronous plain stop plus the migration/install/restart tail the
+# hold must outlive, and the caller refuses (never clips) when eff+600 > 86400.
+effective_units_stop_secs() {
+  local own_raw own_drain own_window raw parsed
+  units_size_own_drain=7200
+  units_size_own_window=7260
+  units_size_timeout_raw=""
+  units_size_timeout_secs=7260
+  if [ "${SPAWN_INTEGRATE_DRAIN_SECS+set}" = set ]; then
+    own_raw=$SPAWN_INTEGRATE_DRAIN_SECS
+  else
+    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS own_raw
+  fi
+  if [[ $own_raw =~ ^[0-9]+$ ]] && [ "$own_raw" -ge 1 ]; then
+    own_drain=$own_raw
+  else
+    say "SPAWN_INTEGRATE_DRAIN_SECS is unset or not a positive integer ('${own_raw:-<empty>}'); sizing the units hold with the integrator default 7200s" >&2
+    own_drain=7200
+  fi
+  units_size_own_drain=$own_drain
+  own_window=$((own_drain + 60))
+  units_size_own_window=$own_window
+  raw=$(systemctl --user show -p TimeoutStopUSec --value spawn-integrate 2>/dev/null) || raw=""
+  raw=$(printf '%s' "$raw" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  units_size_timeout_raw=$raw
+  if [ -z "$raw" ]; then
+    units_size_timeout_secs=7260
+  elif [ "$raw" = "infinity" ]; then
+    die "spawn-integrate's systemd TimeoutStopUSec is 'infinity': a units-mode stop has no bounded window, so the landing hold cannot be sized under the 86400s hold cap; set a finite TimeoutStopSec (the shipped unit uses 7260) and deploy again; the integrator was not touched"
+  else
+    parsed=$(python3 -I - "$raw" <<'PY' 2>/dev/null
+import math, re, sys
+raw = sys.argv[1]
+total_us = 0.0
+seen = False
+for num, unit in re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(d|h|min|m|s|ms|us)(?![A-Za-z])", raw):
+    seen = True
+    v = float(num)
+    if unit == "d":
+        total_us += v * 86400 * 1_000_000
+    elif unit == "h":
+        total_us += v * 3600 * 1_000_000
+    elif unit in ("min", "m"):
+        total_us += v * 60 * 1_000_000
+    elif unit == "s":
+        total_us += v * 1_000_000
+    elif unit == "ms":
+        total_us += v * 1_000
+    elif unit == "us":
+        total_us += v
+if not seen:
+    sys.exit(2)
+print(max(1, math.ceil(total_us / 1_000_000)))
+PY
+) || parsed=""
+    if ! [[ $parsed =~ ^[0-9]+$ ]] || [ "$parsed" -lt 1 ]; then
+      die "could not parse spawn-integrate's TimeoutStopUSec '$raw' as a timespan (expected spans such as '2h 1min 30s' or the single word 'infinity'); fix the unit's TimeoutStopSec and deploy again; the integrator was not touched"
+    fi
+    units_size_timeout_secs=$parsed
+  fi
+  local eff=$drain_secs
+  [ "$own_window" -gt "$eff" ] && eff=$own_window
+  [ "$units_size_timeout_secs" -gt "$eff" ] && eff=$units_size_timeout_secs
+  # Publish in the caller's shell: hold_landings declares
+  # units_effective_stop_secs local and reads it after this direct call; the
+  # units_size_* basis variables are plain globals assigned above.
+  units_effective_stop_secs=$eff
+}
+
 # hold_landings [now]: no task lands on the missions repo while the integrator
 # drains or stops, nor until this deploy ends (header, "Draining"). The stop
 # mode is decided ONCE here (R3 P1-5) and published in deploy_stop_mode
@@ -2161,18 +2288,22 @@ drain_supported() {
 #     wait, die BEFORE stopping the integrator with a stable refusal phrase;
 #     otherwise leave it and log that it survives the deploy.
 # `now` marks the pending-completion path, which stops without a drain and
-# needs only the 600 s margin. The main path — BOTH the `drain` decision and
-# the strict `units` decision — needs drain_secs + 600: an units-mode stop is
-# a plain `systemctl --user stop` (R5-4c), and the unit's KillMode=mixed plus
-# SPAWN_INTEGRATE_TERM=drain makes SIGTERM a graceful drain bounded by the
-# same drain window (TimeoutStopSec is sized above it), so the hold must
-# outlive that drain exactly as on the explicit drain path. The early bound
-# cap (85800) makes drain_secs + 600 at most 86400 with no clipping. Run
+# needs only the 600 s margin. The `drain` decision needs drain_secs + 600
+# (the early 1..85800 bound makes that at most the 86400 s hold cap). The
+# strict `units` decision (R6-2) sizes the need from effective_units_stop_secs:
+# max(drain_secs, SPAWN_INTEGRATE_DRAIN_SECS+60, the unit's actual
+# TimeoutStopUSec ceiling) + 600, and DIES naming every input when that exceeds
+# 86400 instead of the old hardcoded drain_secs+600 with a silent clamp. The
+# semantics are documented truthfully in R6-4: with gates in units of their
+# own the integrator's SIGTERM is its default immediate exit (term_drains is
+# false because it requires !units), while the spawn-gate-* units survive and
+# are adopted; the sizing is the conservative bound for the synchronous plain
+# stop and the migration/install/restart tail the hold must outlive. Run
 # before `stopped=1`: a refusal or a hold that cannot be taken stops the
 # deploy with the integrator untouched.
 hold_landings() {
   hold_landings_ran=1
-  local now_arg="${1-}" now_ms need_secs configured_hold_secs hold_ttl
+  local now_arg="${1-}" now_ms need_secs configured_hold_secs hold_ttl need_basis units_effective_stop_secs
   # R4-3: every hold mutation needs a CAS-capable binary (live or the fresh
   # staged build). Resolve once; the exact refusal phrase is the contract.
   hold_cas_or_die
@@ -2182,19 +2313,26 @@ hold_landings() {
   if [ "$now_arg" = now ]; then
     deploy_stop_mode=now
     need_secs=600
+    need_basis="the pending-completion stop is immediate (SIGKILL-first) and needs only the fixed 600s margin"
   elif deploy_stop_units_pid=$(units_mode_pid 2>/dev/null); then
     deploy_stop_mode=units
-    # R5-4b: the units stop is a graceful TERM-drain under the same
-    # drain_secs bound (see the comment above), not an immediate SIGKILL, so
-    # its hold need matches the drain path.
-    need_secs=$((drain_secs + 600))
-    [ "$need_secs" -le 86400 ] || need_secs=86400
+    # R6-2: every configured stop bound feeds the window; the helper dies
+    # fail-closed on infinity/unparseable TimeoutStopUSec. Direct call (see
+    # the helper's contract comment) so its units_size_* basis globals and
+    # units_effective_stop_secs survive in this shell.
+    effective_units_stop_secs
+    need_secs=$((units_effective_stop_secs + 600))
+    need_basis="units stop window ${units_effective_stop_secs}s = max(SPAWN_DEPLOY_DRAIN_SECS=$drain_secs, SPAWN_INTEGRATE_DRAIN_SECS=$units_size_own_drain plus the 60s unit margin = $units_size_own_window, TimeoutStopUSec '${units_size_timeout_raw:-<empty>}' parsed as ${units_size_timeout_secs}s); plus the 600s post-stop margin"
+    if [ "$need_secs" -gt 86400 ]; then
+      die "the units-mode landing hold needs ${need_secs}s, above the spawn hold cap of 86400s (${need_basis}); lower SPAWN_DEPLOY_DRAIN_SECS and/or SPAWN_INTEGRATE_DRAIN_SECS and set the unit's TimeoutStopSec to a finite value whose window fits the cap, then deploy again; the integrator was not touched"
+    fi
   else
     deploy_stop_mode=drain
     need_secs=$((drain_secs + 600))
-    # The early cap guarantees need_secs <= 86400; the clamp is a
-    # defense-in-depth no-op for any internal caller.
+    # The early bound (SPAWN_DEPLOY_DRAIN_SECS 1..85800) guarantees
+    # need_secs <= 86400; the clamp is a defense-in-depth no-op.
     [ "$need_secs" -le 86400 ] || need_secs=86400
+    need_basis="SPAWN_DEPLOY_DRAIN_SECS=$drain_secs drain wait plus 600s margin (the drain bound is capped at 85800)"
   fi
   configured_hold_secs=${SPAWN_SOURCE_HOLD_SECS-}
   if [ -z "$configured_hold_secs" ] && [ -r "$live/spawn.env" ]; then
@@ -2228,6 +2366,12 @@ hold_landings() {
     [ -n "$deploy_hold_id" ] ||
       die "the hold on $missions was accepted but returned no hold id: $(printf '%s' "$held" | head -c 300 | tr '\n' ' ')"
     say "held landings on $missions until the deploy ends (hold ${deploy_hold_id}, TTL ${hold_ttl}s covers the ${need_secs}s need; stop mode ${deploy_stop_mode})"
+    # R6-4: log the exact sizing derivation on the success path as well. The
+    # same need_basis names every input on the cap/refusal die paths; printing
+    # it here makes the 7860/690/661 rows and the TimeoutStopUSec parse (incl.
+    # the 500ms ceiling) auditable in a successful deploy log. Separate line
+    # so the pinned one-line announcement above stays byte-stable.
+    say "hold sizing basis: ${need_basis}"
     return 0
   fi
 
@@ -2291,7 +2435,7 @@ hold_landings() {
   deploy_hold_id=""
   release_owner_gate_hold=0
   if [ "$rem_secs" -lt "$need_secs" ]; then
-    die "refusing to stop the integrator for a deploy on $missions: the active hold $existing_id is a manual operator hold (reason: ${existing_reason:-<none>}) with only ${rem_secs}s remaining but the deploy needs ${need_secs}s (SPAWN_DEPLOY_DRAIN_SECS=$drain_secs plus 600s margin, capped at 85800); renew it with SPAWN_SOURCE_HOLD_SECS at least $hold_ttl or shorten SPAWN_DEPLOY_DRAIN_SECS, then deploy again; the integrator and the manual hold are untouched"
+    die "refusing to stop the integrator for a deploy on $missions: the active hold $existing_id is a manual operator hold (reason: ${existing_reason:-<none>}) with only ${rem_secs}s remaining but the deploy needs ${need_secs}s (${need_basis}); renew it with SPAWN_SOURCE_HOLD_SECS at least $hold_ttl or shorten the drain/stop bounds named above, then deploy again; the integrator and the manual hold are untouched"
   fi
   say "leaving the pre-existing manual hold $existing_id on $missions (reason: ${existing_reason:-<none>}; ${rem_secs}s remain, the deploy needs ${need_secs}s): this deploy does not own or release it"
 }
@@ -2337,14 +2481,19 @@ stop_integrator() {
       die "the integrator's gate mode changed between the hold decision and the stop (recorded MainPID ${deploy_stop_units_pid:-<none>} units; now ${current_pid:-<no strict units record: the unit may be inactive or its MainPID/marker drifted>}); refusing to stop or drain: check 'systemctl --user status spawn-integrate' and ${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode, then deploy again; the integrator was not touched"
     fi
     say "stopping spawn-integrate: its gates run in systemd units of their own and keep running; the integrator that starts next adopts them and records each once (strict marker match, MainPID $current_pid)"
-    # R5-4c: units mode stops with a PLAIN `systemctl --user stop` only. The
-    # unit is KillMode=mixed and the integrator treats SIGTERM as a drain
-    # (SPAWN_INTEGRATE_TERM=drain) bounded by the drain window the hold was
-    # sized for (drain_secs + 600); systemd waits up to TimeoutStopSec.
+    # R6-4 truth (crates/spawn-cli/src/integrate.rs: term_drains =
+    # on_term==Drain && !units && mode==Loop): in units mode the integrator
+    # registers NO SIGTERM drain handler, so the SIGTERM from a plain
+    # `systemctl --user stop` ends it at once. The plain stop is still the
+    # correct and only stop action here: KillMode=mixed, and systemd waits up
+    # to the unit's TimeoutStopSec (read live by effective_units_stop_secs).
+    # The landing hold is sized for the conservative bound
+    # effective_units_stop_secs + 600 (max of the integrator drain window,
+    # own_drain+60 and the parsed TimeoutStopUSec ceiling, plus 600).
     # NEVER stop_unit_now here: its `kill --kill-whom=main --signal=SIGKILL`
-    # would cut the graceful drain short and is reserved for the now/drain
-    # paths. The spawn-gate-* units live outside the integrator's cgroup and
-    # survive the stop.
+    # is reserved for the now/drain paths and must never cut a units stop.
+    # The spawn-gate-* units are units of their own (outside the integrator's
+    # drain ownership) and survive the stop; the next integrator adopts them.
     systemctl --user stop spawn-integrate
     return 0
   fi

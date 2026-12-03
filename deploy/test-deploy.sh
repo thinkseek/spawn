@@ -43,12 +43,18 @@
 # the stop follows within the unit's restart delay; a binary that cannot is
 # never asked (no --drain, no SIGUSR1); a binary whose gates run in units of
 # their own (gate v2 step 2) is stopped with a plain `systemctl --user stop
-# spawn-integrate` only: the same SIGTERM is the integrator's graceful drain
-# (KillMode=mixed, SPAWN_INTEGRATE_TERM=drain) under a hold sized
-# SPAWN_DEPLOY_DRAIN_SECS+600 (clamped 86400), never SIGKILL-first, and the
+# spawn-integrate` only: in units mode the integrator registers no SIGTERM
+# drain handler (term_drains requires !units), so TERM ends it at once while
+# the spawn-gate-* units survive and are adopted; the hold is sized
+# effective_units_stop_secs+600 = max(SPAWN_DEPLOY_DRAIN_SECS,
+# SPAWN_INTEGRATE_DRAIN_SECS+60, TimeoutStopUSec ceiling)+600 (defaults give
+# 7860s; over 86400 dies naming every input), never SIGKILL-first, and the
 # deploy says its gates keep running; if the strict MainPID/marker read drifts
 # or the unit is inactive at the stop decision the deploy refuses before any
-# stop/kill; a drain past SPAWN_DEPLOY_DRAIN_SECS
+# stop/kill; a pending completion with an old pre-CAS pending name archives
+# the checked-out HEAD (CAS-capable) and builds it into spawn.staged; the
+# exit trap is best-effort (set +e, every cleanup guarded) so a failing rm
+# still restarts the integrator and releases the hold via spawn.staged; a drain past SPAWN_DEPLOY_DRAIN_SECS
 # or one that fails falls back to the stop and the deploy goes on, the
 # owner's hold released; so does a drain that ignores TERM (timeout's
 # --kill-after, status 137); an integrator whose own bound
@@ -1871,11 +1877,48 @@ check "R5-4a units_mode_pid order: MainPID -> regex -> marker read -> exact matc
     [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$3" -lt "$4" ] && [ "$4" -lt "$5" ]' \
   _ "$r5_ump_show" "$r5_ump_regex" "$r5_ump_read" "$r5_ump_match" "$r5_ump_active"
 
-# --- R5-4b: units hold need is drain_secs + 600 (now keeps 600) -------------
-check "R5-4b hold_landings sizes both units and drain needs as drain_secs+600" \
-  bash -c '[ "$(grep -cF "need_secs=\$((drain_secs + 600))" "$1")" -eq 2 ]' _ "$r5_deploy"
+# --- R5-4b / R6-2: hold need sizing by stop mode ---------------------------
+# R6-2: the plain `drain` branch is the ONLY remaining literal
+# drain_secs + 600 sizing; the units branch uses effective_units_stop_secs.
+check "R5-4b drain branch still sizes need as drain_secs+600 (exactly one)" \
+  bash -c '[ "$(grep -cF "need_secs=\$((drain_secs + 600))" "$1")" -eq 1 ]' _ "$r5_deploy"
 check "R5-4b the now path keeps the 600s need" \
   grep -qF 'need_secs=600' "$r5_deploy"
+
+# --- R6-2: effective_units_stop_secs and the units-branch cap die -----------
+check "R6-2 effective_units_stop_secs helper is defined" \
+  grep -qE '^effective_units_stop_secs\(\) \{' "$r5_deploy"
+r5_func_body effective_units_stop_secs "$r5_tmpd/eus.fn"
+check "R6-2 own drain prefers the deploy environment variable" \
+  grep -qF 'if [ "${SPAWN_INTEGRATE_DRAIN_SECS+set}" = set ]; then' "$r5_tmpd/eus.fn"
+check "R6-2 own drain otherwise reads \$live/spawn.env" \
+  grep -qF 'read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS own_raw' "$r5_tmpd/eus.fn"
+check "R6-2 unset/non-numeric own drain warns and falls back to 7200" \
+  bash -c 'grep -qF "sizing the units hold with the integrator default 7200s" "$1" && grep -qF "own_drain=7200" "$1"' _ "$r5_tmpd/eus.fn"
+check "R6-2 own window is own_drain + 60" \
+  grep -qF 'own_window=$((own_drain + 60))' "$r5_tmpd/eus.fn"
+check "R6-2 reads the live TimeoutStopUSec from systemd" \
+  grep -qF 'systemctl --user show -p TimeoutStopUSec --value spawn-integrate' "$r5_tmpd/eus.fn"
+check "R6-2 empty TimeoutStopUSec defaults to 7260" \
+  bash -c 'grep -qF "units_size_timeout_secs=7260" "$1"' _ "$r5_tmpd/eus.fn"
+check "R6-2 infinity fails closed" \
+  grep -qF "TimeoutStopUSec is 'infinity'" "$r5_tmpd/eus.fn"
+check "R6-2 spans are parsed ceiling via python3 -I" \
+  bash -c 'grep -qF "python3 -I - \"\$raw\"" "$1" && grep -qF "math.ceil(total_us / 1_000_000)" "$1"' _ "$r5_tmpd/eus.fn"
+check "R6-2 unparseable span dies" \
+  grep -qF "could not parse spawn-integrate's TimeoutStopUSec" "$r5_tmpd/eus.fn"
+check "R6-2 effective window is max(drain_secs, own_window, timeout)" \
+  bash -c '
+    grep -qF "local eff=\$drain_secs" "$1" &&
+    grep -qF "[ \"\$own_window\" -gt \"\$eff\" ] && eff=\$own_window" "$1" &&
+    grep -qF "[ \"\$units_size_timeout_secs\" -gt \"\$eff\" ] && eff=\$units_size_timeout_secs" "$1"' \
+  _ "$r5_tmpd/eus.fn"
+check "R6-2 units branch sizes need as effective + 600" \
+  grep -qF 'need_secs=$((units_effective_stop_secs + 600))' "$r5_deploy"
+check "R6-2 units over-cap die names the 86400 cap and every input basis" \
+  grep -qF 'the units-mode landing hold needs ${need_secs}s, above the spawn hold cap of 86400s (${need_basis})' "$r5_deploy"
+check "R6-2 Case-3 refusal names the need basis and renewal floor" \
+  grep -qF 'renew it with SPAWN_SOURCE_HOLD_SECS at least $hold_ttl or shorten the drain/stop bounds named above' "$r5_deploy"
 
 # --- R5-4c: stop_integrator units branch re-verifies first, refuses before
 # any action, and uses a plain stop only (never stop_unit_now/SIGKILL) ------
@@ -1912,15 +1955,28 @@ check "R5-3 helper reads the two pending commits" \
   grep -qF 'read -r pending_from pending_head <"$pending"' "$r5_tmpd/stage.fn"
 check "R5-3 helper refuses a dirty tree" \
   grep -qF 'the tree has uncommitted changes' "$r5_tmpd/stage.fn"
-check "R5-3 helper archives the pending head" \
-  grep -qF 'git archive "$pending_head" | tar -x -m -C "$export_dir"' "$r5_tmpd/stage.fn"
+# R6-1: the helper archives the CHECKED-OUT HEAD (a CAS-capable tree), not the
+# pending record's older pre-CAS head; the pending 40-hex names stay for
+# validation/diagnostics only.
+check "R6-1 helper resolves the checked-out HEAD full SHA" \
+  grep -qF 'stage_head=$(git rev-parse HEAD)' "$r5_tmpd/stage.fn"
+check "R6-1 helper abbreviates HEAD to 12 chars for SPAWN_BUILD_SHA" \
+  grep -qF 'stage_short=$(git rev-parse --short=12 "$stage_head")' "$r5_tmpd/stage.fn"
+check "R6-1 helper archives the checked-out HEAD into the export dir" \
+  grep -qF 'git archive "$stage_head" | tar -x -m -C "$export_dir"' "$r5_tmpd/stage.fn"
+check "R6-1 helper never archives the pending record head" \
+  bash -c '! grep -qF "git archive \"\$pending_head\"" "$1"' _ "$r5_tmpd/stage.fn"
+check "R6-1 staging say names both the HEAD and the pending head" \
+  grep -qF 'staging a CAS-capable spawn binary from the checked-out HEAD $stage_head ($stage_short) to complete the pending deploy named $pending_head' "$r5_tmpd/stage.fn"
 check "R5-3 helper runs the host cargo fetch" \
   grep -qF '( cd "$export_dir" && cargo fetch --locked -q )' "$r5_tmpd/stage.fn"
 check "R5-3 helper registers sandbox rw/target and build SHA in a subshell" \
   bash -c '
     grep -qF "sandbox_rw \"\$export_dir\" \"\$target\"" "$1" &&
     grep -qF "sandbox_env CARGO_TARGET_DIR \"\$target\"" "$1" &&
-    grep -qF "sandbox_env SPAWN_BUILD_SHA \"\$pending_short\"" "$1"' _ "$r5_tmpd/stage.fn"
+    grep -qF "sandbox_env SPAWN_BUILD_SHA \"\$stage_short\"" "$1"' _ "$r5_tmpd/stage.fn"
+check "R6-1 CAS-die names the archived HEAD" \
+  grep -qF 'the pending recovery build of checked-out HEAD $stage_head produced a spawn without the hold CAS flags' "$r5_tmpd/stage.fn"
 check "R5-3 helper runs the release build through the sandbox" \
   grep -qF 'sandbox_run "$export_dir" cargo build --release -q' "$r5_tmpd/stage.fn"
 check "R5-3 helper copies the built binary to spawn.staged" \
@@ -1949,22 +2005,64 @@ check "R5-4d README documents the strict units_mode_pid read order" \
   grep -qF 'units_mode_pid' "$r5_readme"
 check "R5-4d README documents one MainPID show query" \
   grep -qF 'systemctl --user show -p MainPID --value spawn-integrate' "$r5_readme"
-check "R5-4d README documents the drain_secs+600 units need" \
-  grep -qF 'SPAWN_DEPLOY_DRAIN_SECS + 600' "$r5_readme"
+# R6-4: the units need is now the effective-window formula, not the old
+# drain_secs+600 claim.
+check "R6-4 README documents the effective_units_stop_secs + 600 units need" \
+  grep -qF '`effective_units_stop_secs + 600`' "$r5_readme"
+check "R6-4 README documents the max() input formula" \
+  grep -qF 'max(SPAWN_DEPLOY_DRAIN_SECS, SPAWN_INTEGRATE_DRAIN_SECS + 60, TimeoutStopUSec ceiling)' "$r5_readme"
+check "R6-4 README states the default need is 7860s with 4200 refused/8000 accepted" \
+  grep -qF 'hold need is
+  **7860 s**; a manual hold of 4200 s is refused and one of 8000 s is
+  accepted' "$r5_readme"
+check "R6-4 README documents the 86000 -> 86660 cap refusal" \
+  grep -qF 'SPAWN_INTEGRATE_DRAIN_SECS=86000` yields eff 86060 and need 86660' "$r5_readme"
+check "R6-4 README states units-mode SIGTERM exits at once (term_drains !units)" \
+  grep -qF 'ends the integrator **at once**' "$r5_readme"
+check "R6-4 README cites the integrate.rs term_drains condition" \
+  grep -qF 'term_drains = (OnTerm == Drain) && !units && (mode == Loop)' "$r5_readme"
 check "R5-4d README documents the plain units stop (no SIGKILL)" \
   grep -qF 'issues only a plain' "$r5_readme"
-check "R5-4d README states the units stop is the graceful TERM drain" \
-  grep -qF 'graceful SIGTERM' "$r5_readme"
+check "R6-4 README no longer claims the units SIGTERM is a graceful drain" \
+  bash -c '! grep -qF "still a graceful drain of the integrator itself" "$1"' _ "$r5_readme"
 check "R5-4d README documents drift/inactive refusal before touching the unit" \
   grep -qF 'issues **no** `systemctl stop`/`kill` at all' "$r5_readme"
+check "R6-1 README documents HEAD-archive pending recovery with old pre-CAS names" \
+  grep -qF 'archives the **checked-out HEAD** (`git archive' "$r5_readme"
 
-# --- The heavy R5 behavioral section is present in this file ----------------
+# --- R6-3: on_exit is best-effort end-to-end under set -e -------------------
+r5_func_body on_exit "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit runs set +e immediately after capturing status" \
+  bash -c '
+    grep -qF "local status=\$?" "$1" &&
+    [ "$(grep -nF "local status=\$?" "$1" | head -1 | cut -d: -f1)" -lt "$(grep -nF "set +e" "$1" | head -1 | cut -d: -f1)" ]' \
+  _ "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit export rm is guarded with || true" \
+  grep -qF 'rm -rf "$export_dir" || true' "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit cutover rm is conditional and guarded" \
+  grep -qF '[ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir" || true' "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit release_hold is guarded" \
+  grep -qF 'release_hold || true' "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit four-artifact staged rm is guarded" \
+  grep -qF 'rm -rf "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged" || true' "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit record_finished is guarded" \
+  grep -qF 'record_finished "$status" || true' "$r5_tmpd/onexit.fn"
+check "R6-3 on_exit still restarts stopped services on failure" \
+  grep -qF 'restarting the services' "$r5_tmpd/onexit.fn"
+
+# --- The heavy R5/R6 behavioral sections are present in this file -----------
 check "R5 test-deploy.sh contains the heavy units stop-only scenario" \
   grep -qF 'r5-heavy-units-stop-only' "$repo/deploy/test-deploy.sh"
 check "R5 test-deploy.sh contains the heavy drift/inactive refusal scenario" \
   grep -qF 'r5-heavy-units-drift' "$repo/deploy/test-deploy.sh"
 check "R5 test-deploy.sh contains the heavy pending-staging scenario" \
   grep -qF 'r5-heavy-pending-stage' "$repo/deploy/test-deploy.sh"
+check "R6 test-deploy.sh contains the old-head pending archive scenario" \
+  grep -qF 'r6-heavy-pending-old-head' "$repo/deploy/test-deploy.sh"
+check "R6 test-deploy.sh contains the units hold sizing scenario" \
+  grep -qF 'r6-heavy-units-hold-sizing' "$repo/deploy/test-deploy.sh"
+check "R6 test-deploy.sh contains the on_exit rm-fault scenario" \
+  grep -qF 'r6-heavy-onexit-rm-fault' "$repo/deploy/test-deploy.sh"
 rm -rf "$r5_tmpd"
 
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL
@@ -2035,6 +2133,12 @@ case "$*" in "--user show -p MainPID --value spawn-integrate")
   else
     [ -z "${FAKE_INTEGRATOR_PID-}" ] || echo "$FAKE_INTEGRATOR_PID"
   fi ;;
+esac
+# R6-2: TimeoutStopUSec span for effective_units_stop_secs. FAKE_TIMEOUT_STOP_USEC
+# drives the parser teeth ("2h 1min", "1min 30s", "500ms", "bogus", "infinity");
+# unset -> empty stdout, which deploy.sh treats as the shipped 7260 default.
+case "$*" in "--user show -p TimeoutStopUSec --value spawn-integrate")
+  printf '%s\n' "${FAKE_TIMEOUT_STOP_USEC-}" ;;
 esac
 case "$*" in "--user is-active --quiet spawn-integrate")
   # R5 heavy inactive beat: FAKE_ACTIVE_SEQ="0 3" plus FAKE_ACTIVE_SEQ_STATE
@@ -3348,11 +3452,13 @@ r5_snapshot() {
 
 # ---------------------------------------------------------------------------
 # r5-heavy-units-stop-only: a strict "<pid> units" record with
-# SPAWN_DEPLOY_DRAIN_SECS=30 sizes the hold need at 630s and stops the
-# integrator with exactly ONE plain `systemctl --user stop` — never the
-# SIGKILL-first stop_unit_now path.
+# SPAWN_DEPLOY_DRAIN_SECS=30. Under R6-2 the units need is the effective
+# window (max(deploy drain 30, integrator own window 7260 from the 7200
+# default, empty TimeoutStopUSec -> 7260) = 7260) + 600 = 7860s; the deploy
+# stops the integrator with exactly ONE plain `systemctl --user stop` — never
+# the SIGKILL-first stop_unit_now path.
 # ---------------------------------------------------------------------------
-echo "-- r5-heavy-units-stop-only: units mode = one plain stop under the 630s need"
+echo "-- r5-heavy-units-stop-only: units mode = one plain stop under the 7860s R6 need"
 git --git-dir="$missions" update-ref refs/heads/main "$base"
 verdict_over "$base"
 spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
@@ -3366,8 +3472,10 @@ deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
   FAKE_SYSTEMD_RUN_LOG="$r5/u-warm.args"
 r5_snapshot u-stop
 check "R5 units: deploy succeeded (status $status)" [ "$status" -eq 0 ]
-check "R5 units: pins the 630s need (drain 30 + 600) and stop mode units" \
-  grep -qF "covers the 630s need; stop mode units" "$out"
+check "R6 units: pins the 7860s need (effective 7260 + 600) and stop mode units" \
+  grep -qF "covers the 7860s need; stop mode units" "$out"
+check "R6 units: the TimeoutStopUSec show was queried for the sizing" \
+  bash -c '[ "$(grep -cx -- "--user show -p TimeoutStopUSec --value spawn-integrate" "$1")" -ge 1 ]' _ "$SYSTEMCTL_LOG"
 check "R5 units: says the gates survive and the next integrator adopts them" \
   grep -qF "its gates run in systemd units of their own and keep running; the integrator that starts next adopts them" "$out"
 check "R5 units: pins the strict marker MainPID 4242" \
@@ -3507,8 +3615,10 @@ deploy PATH="$r5_pf:$r2_warm_path" SPAWN_DEPLOY_TARGET="$r5_pt" \
   SPAWN_GATE_ENV_FILE="$r5/pending-gate-env" FAKE_SYSTEMD_RUN_LOG="$r5/pending-warm.args"
 r5_snapshot p-stage
 check "R5 pending: deploy succeeded (status $status)" [ "$status" -eq 0 ]
-check "R5 pending: helper announced staging from the exact pending head" \
-  grep -qF "staging the pending deploy's CAS-capable spawn binary from $head" "$out"
+check "R6 pending: helper announced staging the checked-out HEAD ($head) for the pending name" \
+  grep -qF "staging a CAS-capable spawn binary from the checked-out HEAD $head (" "$out"
+check "R6 pending: the announcement still names the pending record head" \
+  grep -qF "to complete the pending deploy named $head" "$out"
 check "R5 pending: helper announced the staged binary path" \
   grep -qF "pending CAS binary staged at $live/bin/spawn.staged" "$out"
 check "R5 pending: fake cargo recorded the locked fetch" \
@@ -3526,6 +3636,345 @@ check "R5 pending: the hold is gone" [ -z "$(missions_hold)" ]
 check "R5 pending: main moved to HEAD" [ "$(main)" = "$head" ]
 check "R5 pending: the now/pending path keeps stop_unit_now SIGKILL-first (units-only plain-stop exception)" \
   bash -c '[ "$(grep -Fxc -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$1")" -ge 1 ]' _ "$SYSTEMCTL_LOG"
+
+# ===========================================================================
+# R6 heavy behavioral section: R6-1 old-head HEAD archive, R6-2 units sizing
+# teeth against the fake TimeoutStopUSec seam + real PG hold state machine,
+# R6-3 best-effort exit trap with an injected staged init-db failure and a
+# faulting export rm. The fast harness (pr333-r6-author/scripts/fast-harness-r6.sh)
+# ports the same contracts with the real debug bins and tighter fault seams.
+# ===========================================================================
+echo "== R6: Round 6 CR fixes (HEAD-archive pending, effective units sizing, best-effort on_exit) =="
+r6=$scratch/r6
+mkdir -p "$r6"
+r6_snapshot() {
+  cp "$out" "$r6/$1.out" 2>/dev/null || true
+  cp "$SYSTEMCTL_LOG" "$r6/$1.systemctl.log" 2>/dev/null || true
+}
+# r6_reset_main <sha>: point the missions bare main at an arbitrary chain SHA
+# (the object is reachable in the --shared clone's object store).
+r6_reset_main() { git --git-dir="$missions" update-ref refs/heads/main "$1"; }
+r6_head12=$(git -C "$checkout" rev-parse --short=12 "$head")
+r6_old_from=$(git -C "$repo" rev-parse 5580b267b 2>/dev/null || echo "$base")
+r6_old_to=$(git -C "$repo" rev-parse 32fa3f941 2>/dev/null || echo "$base")
+
+# ---------------------------------------------------------------------------
+# r6-heavy-units-hold-sizing U8a: all defaults -> eff 7260 -> need 7860.
+# A seeded 4200s manual hold is Case 3 and is refused BEFORE any stop; the
+# die names every sizing input and the renewal floor.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8a: default need 7860 refuses a 4200s manual hold"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_u_dir=$r6/size-default-unit
+r2_mode_fixture "$r6_u_dir" 4242 units
+r2_seed_manual_hold 4200 "r6 sizing U8a manual 4200"
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_u_dir/gate-env" SPAWN_SOURCE_HOLD_SECS=7860
+r6_snapshot u8a-4200
+check "R6 U8a: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R6 U8a: names the 7860s need" grep -qF "the deploy needs 7860s" "$out"
+check "R6 U8a: basis names deploy drain 3600 and integrator default 7200/7260" \
+  bash -c 'grep -qF "SPAWN_DEPLOY_DRAIN_SECS=3600" "$1" && grep -qF "SPAWN_INTEGRATE_DRAIN_SECS=7200" "$1" && grep -qF "= 7260" "$1"' _ "$out"
+check "R6 U8a: basis names the empty TimeoutStopUSec -> 7260 default" \
+  grep -qF "TimeoutStopUSec '<empty>' parsed as 7260s" "$out"
+check "R6 U8a: advice floors the manual renewal at 7860" \
+  grep -qF "SPAWN_SOURCE_HOLD_SECS at least 7860" "$out"
+check "R6 U8a: no stop/kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+r6_u8a_reason=$(r2_hold_reason 2>/dev/null || true)
+check "R6 U8a: the 4200s manual hold survived untouched (reason: ${r6_u8a_reason:-<empty>})" \
+  [ "$r6_u8a_reason" = "r6 sizing U8a manual 4200" ]
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# U8b: an 8000s manual hold outlives the 7860 need -> Case 3 leaves it and the
+# deploy completes with exactly one plain units stop.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8b: an 8000s manual hold covers 7860 and the deploy succeeds"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_b_dir=$r6/size-8000-unit
+r2_mode_fixture "$r6_b_dir" 4242 units
+r2_seed_manual_hold 8000 "r6 sizing U8b manual 8000"
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_b_dir/gate-env" SPAWN_SOURCE_HOLD_SECS=7860
+r6_snapshot u8b-8000
+check "R6 U8b: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R6 U8b: leaves the 8000s manual hold (need 7860)" \
+  grep -qF "leaving the pre-existing manual hold" "$out"
+# A seeded manual hold takes Case 3: the L2359 Case-1 "TTL ... covers the
+# need; stop mode units" say never fires; the leave line carries the need.
+check "R6 U8b: the Case-3 leave line pins the 7860s need" \
+  grep -qF "the deploy needs 7860s): this deploy does not own or release it" "$out"
+check "R6 U8b: exactly one plain units stop" \
+  bash -c '[ "$(grep -cx -- "--user stop spawn-integrate" "$1")" -eq 1 ]' _ "$SYSTEMCTL_LOG"
+check "R6 U8b: zero SIGKILL of the integrator" \
+  bash -c '! grep -E "^--user kill .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+r6_u8b_reason=$(r2_hold_reason 2>/dev/null || true)
+check "R6 U8b: the manual hold survived the deploy (reason: ${r6_u8b_reason:-<empty>})" \
+  [ "$r6_u8b_reason" = "r6 sizing U8b manual 8000" ]
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# U8c: TimeoutStopUSec=infinity fails closed inside the sizing helper, before
+# any hold is taken and before any stop.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8c: TimeoutStopUSec infinity dies fail-closed"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_c_dir=$r6/size-inf-unit
+r2_mode_fixture "$r6_c_dir" 4242 units
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_c_dir/gate-env" FAKE_TIMEOUT_STOP_USEC=infinity
+r6_snapshot u8c-infinity
+check "R6 U8c: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R6 U8c: names the infinity TimeoutStopUSec" \
+  grep -qF "TimeoutStopUSec is 'infinity'" "$out"
+check "R6 U8c: no stop/kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R6 U8c: no deploy hold remains" [ -z "$(missions_hold)" ]
+
+# ---------------------------------------------------------------------------
+# U8d: SPAWN_INTEGRATE_DRAIN_SECS=86000 -> eff 86060 -> need 86660 > 86400:
+# the cap die names need, cap and every input.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8d: integrator drain 86000 -> need 86660 over cap refused"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_d_dir=$r6/size-cap-unit
+r2_mode_fixture "$r6_d_dir" 4242 units
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_d_dir/gate-env" SPAWN_INTEGRATE_DRAIN_SECS=86000 \
+  FAKE_TIMEOUT_STOP_USEC=
+r6_snapshot u8d-cap
+check "R6 U8d: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R6 U8d: names need 86660 and the 86400 cap" \
+  bash -c 'grep -qF "needs 86660s, above the spawn hold cap of 86400s" "$1"' _ "$out"
+check "R6 U8d: basis names SPAWN_INTEGRATE_DRAIN_SECS=86000 and window 86060" \
+  bash -c 'grep -qF "SPAWN_INTEGRATE_DRAIN_SECS=86000" "$1" && grep -qF "= 86060" "$1"' _ "$out"
+check "R6 U8d: no stop/kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R6 U8d: no deploy hold remains" [ -z "$(missions_hold)" ]
+
+# ---------------------------------------------------------------------------
+# U8e: span parser teeth end-to-end: SPAWN_INTEGRATE_DRAIN_SECS=1,
+# SPAWN_DEPLOY_DRAIN_SECS=10, TimeoutStopUSec='1min 30s' -> timeout 90 wins,
+# eff 90, need 690; the deploy succeeds and pins the 690s need.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8e: '1min 30s' parses to 90 -> need 690"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_e_dir=$r6/size-span-unit
+r2_mode_fixture "$r6_e_dir" 4242 units
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_e_dir/gate-env" SPAWN_INTEGRATE_DRAIN_SECS=1 \
+  SPAWN_DEPLOY_DRAIN_SECS=10 FAKE_TIMEOUT_STOP_USEC='1min 30s'
+r6_snapshot u8e-span
+check "R6 U8e: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R6 U8e: pins the parsed 690s need (90 + 600)" \
+  grep -qF "covers the 690s need; stop mode units" "$out"
+check "R6 U8e: exactly one plain units stop" \
+  bash -c '[ "$(grep -cx -- "--user stop spawn-integrate" "$1")" -eq 1 ]' _ "$SYSTEMCTL_LOG"
+check "R6 U8e: the deploy hold was released" [ -z "$(missions_hold)" ]
+
+# ---------------------------------------------------------------------------
+# U8f: an unparseable TimeoutStopUSec dies fail-closed.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-units-hold-sizing U8f: bogus TimeoutStopUSec dies"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r6_f_dir=$r6/size-bogus-unit
+r2_mode_fixture "$r6_f_dir" 4242 units
+installed units
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6_f_dir/gate-env" FAKE_TIMEOUT_STOP_USEC=bogus-span
+r6_snapshot u8f-bogus
+check "R6 U8f: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R6 U8f: names the unparseable span" \
+  grep -qF "could not parse spawn-integrate's TimeoutStopUSec 'bogus-span'" "$out"
+check "R6 U8f: no stop/kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+
+# ---------------------------------------------------------------------------
+# r6-heavy-pending-old-head: the pending record names OLD pre-CAS chain SHAs
+# (5580b267b -> 32fa3f941) while the checkout HEAD is the suite's $head.
+# R6-1 must archive the checked-out HEAD (logged via the fake git argv log),
+# stamp its 12-char SHA into the fake cargo build, and complete recovery.
+# The missions main is reset to the pending `from` so complete_pending takes
+# the "never moved main; dropped it" branch (no spawn moved call needed).
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-pending-old-head: old pending names, HEAD archive, CAS recovery completes"
+r6_pf=$r6/pending-fakebin
+r6_pt=$r6/pending-target
+mkdir -p "$r6_pf" "$r6_pt"
+rm -f "$live/bin/spawn.staged" "$r6/pending-cargo.log" "$r6/pending-calls.log" "$r6/git-argv.log"
+installed old
+: >"$SPAWN_CALLS"
+: >"$SYSTEMCTL_LOG"
+r6_reset_main "$r6_old_from"
+verdict_over "$r6_old_from"
+printf '%s %s\n' "$r6_old_from" "$r6_old_to" >"$pending"
+cat >"$r6_pf/cargo" <<R6_CARGO_EOF
+#!/bin/sh
+echo "cargo \$*" >>"$r6/pending-cargo.log"
+echo "SPAWN_BUILD_SHA=\${SPAWN_BUILD_SHA-}" >>"$r6/pending-cargo.log"
+case "\${1-}" in
+  fetch) exit 0 ;;
+  build)
+    out=\${CARGO_TARGET_DIR:-$r6_pt}
+    mkdir -p "\$out/release"
+    cat >"\$out/release/spawn" <<'R6_STAGED_EOF'
+#!/bin/sh
+# CAS probe markers (R6 old-head pending seam):
+# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+# spawn mission release --source <path> [--expect-hold <id>]
+echo "\$*" >>"$r6/pending-calls.log"
+exec "$scratch/real-spawn" "\$@"
+R6_STAGED_EOF
+    chmod 0755 "\$out/release/spawn"
+    # install_build's unconditional staged copies need the other two bins.
+    for b in spawn-hc spawn-node-gateway; do
+      printf '#!/bin/sh\nexit 0\n' >"\$out/release/\$b"
+      chmod 0755 "\$out/release/\$b"
+    done
+    exit 0 ;;
+esac
+exit 0
+R6_CARGO_EOF
+chmod 755 "$r6_pf/cargo"
+deploy PATH="$r6_pf:$r2_warm_path" SPAWN_DEPLOY_TARGET="$r6_pt" \
+  GIT_ARGV_LOG="$r6/git-argv.log" \
+  FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6/pending-gate-env" FAKE_SYSTEMD_RUN_LOG="$r6/pending-warm.args"
+r6_snapshot p-old-head
+check "R6 old-head pending: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R6 old-head pending: announced the checked-out HEAD $head" \
+  grep -qF "staging a CAS-capable spawn binary from the checked-out HEAD $head (" "$out"
+check "R6 old-head pending: announcement names the old pending head $r6_old_to" \
+  grep -qF "to complete the pending deploy named $r6_old_to" "$out"
+check "R6 old-head pending: fake git archived the checked-out HEAD $head" \
+  bash -c 'grep -Fqx "archive '"$head"'" "$1"' _ "$r6/git-argv.log"
+check "R6 old-head pending: fake git NEVER archived the old pending to-head" \
+  bash -c '! grep -F "archive '"$r6_old_to"'" "$1"' _ "$r6/git-argv.log"
+check "R6 old-head pending: cargo build received SPAWN_BUILD_SHA=$r6_head12" \
+  grep -qF "SPAWN_BUILD_SHA=$r6_head12" "$r6/pending-cargo.log"
+check "R6 old-head pending: the pending record was removed" [ ! -e "$pending" ]
+r6_p_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R6 old-head pending: the now-path acquired a hold (hold ${r6_p_hold:-none})" [ -n "$r6_p_hold" ]
+check "R6 old-head pending: the staged CAS shim logged the exact exit release" \
+  grep -Fqx "mission release --source $missions --expect-hold $r6_p_hold" "$r6/pending-calls.log"
+check "R6 old-head pending: the hold is gone" [ -z "$(missions_hold)" ]
+# Restore the standard fixture main for any later suite tail.
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+
+# ---------------------------------------------------------------------------
+# r6-heavy-onexit-rm-fault: the staged binary fails `init-db` after the
+# integrator is stopped (R6-3 injection point), and a sequence-aware fake rm
+# faults the trap's export-dir removal. The R6 hardened trap must still
+# restart the stopped integrator and release the exact hold through the
+# CAS-capable staged binary; the deploy ends non-zero.
+# ---------------------------------------------------------------------------
+echo "-- r6-heavy-onexit-rm-fault: post-stop init-db failure + trap rm fault still restarts and releases"
+r6_of=$r6/onexit-fakebin
+r6_ot=$r6/onexit-target
+mkdir -p "$r6_of" "$r6_ot"
+rm -f "$live/bin/spawn.staged" "$r6/onexit-cargo.log" "$r6/onexit-calls.log" "$r6/rm.log" "$r6/rm.state"
+installed old
+cat >"$r6_of/cargo" <<R6_OE_CARGO_EOF
+#!/bin/sh
+echo "cargo \$*" >>"$r6/onexit-cargo.log"
+case "\${1-}" in
+  fetch) exit 0 ;;
+  build)
+    out=\${CARGO_TARGET_DIR:-$r6_ot}
+    mkdir -p "\$out/release"
+    cat >"\$out/release/spawn" <<'R6_OE_STAGED_EOF'
+#!/bin/sh
+# CAS probe markers (R6 on_exit fault seam):
+# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+# spawn mission release --source <path> [--expect-hold <id>]
+echo "\$*" >>"$r6/onexit-calls.log"
+if [ "\${1-}" = init-db ] && [ -n "\${R6_FAIL_STAGED_INITDB-}" ]; then
+  echo "spawn.staged: injected init-db failure" >&2
+  exit 1
+fi
+exec "$scratch/real-spawn" "\$@"
+R6_OE_STAGED_EOF
+    chmod 0755 "\$out/release/spawn"
+    # The other staged artifacts are empty stand-ins so install_build's
+    # copies do not abort before the init-db injection point is reached.
+    for b in spawn-hc spawn-node-gateway; do
+      printf '#!/bin/sh\nexit 0\n' >"\$out/release/\$b"
+      chmod 0755 "\$out/release/\$b"
+    done
+    mkdir -p "\$out/web-dist"
+    exit 0 ;;
+esac
+exit 0
+R6_OE_CARGO_EOF
+cat >"$r6_of/rm" <<'R6_OE_RM_EOF'
+#!/bin/sh
+echo "rm $*" >>"$R6_RM_LOG"
+case "$*" in
+  *spawn-deploy-export-*)
+    n=0; [ -f "$R6_RM_STATE" ] && n=$(cat "$R6_RM_STATE" 2>/dev/null || echo 0)
+    n=$((n + 1)); echo "$n" >"$R6_RM_STATE"
+    # Fault the LAST export-dir removal of the run (the EXIT trap's guarded
+    # rm). In this main-flow scenario the export dir is removed at the build
+    # reset (ordinal 1, deploy.sh:2754) and then by the trap (ordinal 2).
+    if [ "$n" = "${R6_RM_FAIL_ORDINAL:-2}" ]; then
+      echo "rm: R6 injected export-rm fault (ordinal $n)" >&2
+      exit 1
+    fi ;;
+esac
+exec /bin/rm "$@"
+R6_OE_RM_EOF
+chmod 755 "$r6_of/cargo" "$r6_of/rm"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r6_of:$r2_warm_path" SPAWN_DEPLOY_TARGET="$r6_ot" \
+  R6_FAIL_STAGED_INITDB=1 R6_RM_LOG="$r6/rm.log" R6_RM_STATE="$r6/rm.state" \
+  R6_RM_FAIL_ORDINAL=2 \
+  FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r6/onexit-gate-env" FAKE_SYSTEMD_RUN_LOG="$r6/onexit-warm.args"
+r6_snapshot onexit-rm-fault
+check "R6 U10: the faulted deploy ended non-zero (status $status)" [ "$status" -ne 0 ]
+check "R6 U10: the injected init-db failure is in the output" \
+  grep -qF "injected init-db failure" "$out"
+check "R6 U10: the trap restarted the stopped services" \
+  grep -qE "^  \| deploy: failed .* restarting the services|restarting the services" "$out"
+check "R6 U10: a restart argv reached the fake systemctl" \
+  bash -c 'grep -E "^--user restart (spawn-loop spawn-integrate|spawn-loop spawn-integrate spawn-serve)" "$1" | head -1 | grep -q .' _ "$SYSTEMCTL_LOG"
+r6_oe_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R6 U10: the decision-time hold was acquired (hold ${r6_oe_hold:-none})" [ -n "$r6_oe_hold" ]
+check "R6 U10: the exit release went through the staged CAS shim with the exact id" \
+  grep -Fqx "mission release --source $missions --expect-hold $r6_oe_hold" "$r6/onexit-calls.log"
+check "R6 U10: the hold is gone" [ -z "$(missions_hold)" ]
+check "R6 U10: the injected export-rm fault was observed" \
+  grep -qF "R6 injected export-rm fault" "$out"
+r6_u10_finished=$(finished 2>/dev/null | grep -c "^false " || true)
+check "R6 U10: the trap still reached record_finished (deploy.finished row count=$r6_u10_finished)" \
+  [ "$r6_u10_finished" -ge 1 ]
+
+echo "== R6 heavy scenarios done =="
 
 echo "== R5 heavy scenarios done =="
 
