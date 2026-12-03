@@ -46,6 +46,7 @@ import {
   MONO_CHAR_ADVANCE_RATIO,
   MONO_FONT_STACK,
   fitScreenFontSize,
+  measureCharAdvanceRatio,
   observePassiveKey,
   type ObserveWidthMode,
 } from "./agentConsoleHelpers";
@@ -75,12 +76,7 @@ interface ViewSession {
   readonly tracker: AckCreditTracker;
 }
 
-/**
- * The real browser capabilities the xterm boot needs. The MiniDom rendered
- * harness (web/test/agentsConsoleRendered.test.ts) lacks ResizeObserver and
- * requestAnimationFrame, so the effect returns before touching the dynamic
- * xterm graph; the classic snapshot `<pre>` remains the tested surface there.
- */
+/** The real browser capabilities the xterm boot needs. */
 function observeCapable(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -90,25 +86,6 @@ function observeCapable(): boolean {
     typeof ResizeObserver !== "undefined" &&
     typeof requestAnimationFrame === "function"
   );
-}
-
-/** Refine the monospace cell advance ratio with a 12px canvas measure,
- * mirroring AgentScreenPanel's snapshot measurement. Falls back to the
- * 0.6em stack estimate when canvas is unavailable or the measure is absurd. */
-function measureCharAdvanceRatio(): number {
-  try {
-    const canvas = document.createElement("canvas");
-    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-    if (!ctx) return MONO_CHAR_ADVANCE_RATIO;
-    ctx.font = `12px ${MONO_FONT_STACK}`;
-    const measured = ctx.measureText("0".repeat(100)).width / 100 / 12;
-    if (Number.isFinite(measured) && measured > 0.3 && measured < 1.2) {
-      return measured;
-    }
-  } catch {
-    // Canvas measurement is an enhancement; the ratio estimate suffices.
-  }
-  return MONO_CHAR_ADVANCE_RATIO;
 }
 
 /**

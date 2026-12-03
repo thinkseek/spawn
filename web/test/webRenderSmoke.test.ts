@@ -149,6 +149,8 @@ const { TraceView } = await import("../src/components/trace/TraceView.tsx");
 const { MissionTimeline } = await import("../src/components/missions/MissionTimeline.tsx");
 const { SessionStreamView } = await import("../src/components/trace/SessionStreamView.tsx");
 const { GateChecks } = await import("../src/components/missions/TaskGate.tsx");
+const { TerminalPanel } = await import("../src/components/Terminal.tsx");
+const { AgentDetail } = await import("../src/components/fleet/AgentDetail.tsx");
 const { chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 const { CAUSAL_STATUS_WORDS } = await import("../src/causalTrace.ts");
 
@@ -775,4 +777,197 @@ test("GateChecks renders the bilingual reading state before the store snapshot l
   const en = render(h(GateChecks, { task: 42, settled: true }));
   assert.ok(en.includes("Reading…"));
   assert.ok(!en.includes("data-causal-chain"));
+});
+
+test("TerminalPanel renders responsive Fit/1:1 radiogroup, flex-wrap header, and optional liveLayer without horizontal clipping", () => {
+  setZh();
+  const html = render(
+    h(TerminalPanel, {
+      title: "Screen",
+      tag: "orb/t1",
+      text: "claude: decided line",
+      placeholder: "empty",
+      controls: h("span", { "data-test-control": "live" }, "实时"),
+      liveLayer: h("div", { className: "agent-observe-layer", "data-test-live": "yes" }),
+    }),
+  );
+  assert.ok(html.includes('role="radiogroup"'));
+  assert.ok(html.includes('data-radio-value="fit"') && html.includes('aria-checked="true"'));
+  assert.ok(html.includes('data-radio-value="one-to-one"') && html.includes('aria-checked="false"'));
+  assert.ok(html.includes("flex-wrap"));
+  assert.ok(html.includes("w-max min-w-full whitespace-pre"));
+  assert.ok(html.includes('data-test-control="live"'));
+  assert.ok(html.includes('data-test-live="yes"'));
+
+  setEn();
+  const oneToOne = render(
+    h(TerminalPanel, {
+      title: "Screen",
+      text: "line",
+      placeholder: "empty",
+      widthMode: "one-to-one",
+      onWidthModeChange: noop,
+    }),
+  );
+  assert.ok(oneToOne.includes('data-radio-value="one-to-one"') && oneToOne.includes('aria-checked="true"'));
+  assert.ok(oneToOne.includes("Fit width") || oneToOne.includes("Fit"));
+});
+
+test("AgentDetail SSR renders live screen card and wires matchAgentTerminal + AgentObserveViewport cleanly", () => {
+  setZh();
+  const agentFixture = {
+    label: "supervisor",
+    task_title: null,
+    mission_name: null,
+    session_id: "session_supervisor",
+    agent_id: "supervisor",
+    role: "supervisor",
+    role_rank: 0,
+    engine: "claude",
+    live: true,
+    execution_id: "exec_1",
+    started_at_ms: T0,
+    ended_at_ms: null,
+    state: "WAITING",
+    state_since_ms: T0,
+    attention: false,
+    judged_at_ms: T0,
+    task: null,
+    judgement: null,
+    status: { kind: "idle", since_ms: T0 },
+    delivered_task: null,
+    activity: {
+      current_tool: null,
+      current_tool_summary: null,
+      jobs: [],
+      last_event_name: null,
+      last_event_at_ms: null,
+      turn_open: null,
+      turn_at_ms: null,
+      event_count: null,
+      tool_calls: null,
+      executions: null,
+    },
+  };
+  const html = render(
+    h(AgentDetail, {
+      agent: agentFixture,
+      name: "supervisor",
+      onClose: noop,
+      onOpenTimeline: noop,
+    }),
+  );
+  assert.ok(html.includes("当前屏幕"));
+  assert.ok(html.includes("判断时"));
+  assert.ok(html.includes('data-radio-value="fit"'));
+
+  const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("matchAgentTerminal"), "AgentDetail reuses matchAgentTerminal");
+  assert.ok(source.includes("AgentObserveViewport"), "AgentDetail embeds live @xterm viewport");
+  assert.ok(source.includes('reason: "terminal_exited"'), "AgentDetail stops observe mount on terminal_exited");
+});
+
+test("LiveBadge displays explicit connecting/reconnecting labels even when known=false and separates judged colsHint", async () => {
+  const { LiveBadge } = await import("../src/components/Terminal.tsx");
+  const {
+    applyScopedAttachUpdate,
+    makeInitialStreamScope,
+    retryStreamScope,
+    syncStreamScope,
+  } = await import("../src/components/fleet/AgentDetail.tsx");
+  const { IDLE_ATTACH_STATE } = await import("../src/agentAttach.ts");
+
+  setEn();
+  const connecting = render(
+    h(LiveBadge, { live: false, known: false, label: "Connecting live…" }),
+  );
+  assert.ok(connecting.includes("Connecting live…"));
+
+  const reconnecting = render(
+    h(LiveBadge, { live: false, known: false, label: "Reconnecting…" }),
+  );
+  assert.ok(reconnecting.includes("Reconnecting…"));
+
+  const unknownOmitted = render(h(LiveBadge, { live: false, known: false }));
+  assert.ok(unknownOmitted.includes("…"));
+
+  // Scope disappearance + same-address rediscovery must advance monotonic
+  // attachmentId so replayed callbacks from an earlier attachment cannot
+  // tear down the fresh stream.
+  const scopeA = "session_supervisor\0orb/t1";
+  const scopeEmpty = "session_supervisor\0";
+  let state = makeInitialStreamScope(scopeA);
+  const firstId = state.attachmentId;
+  state = applyScopedAttachUpdate(state, firstId, scopeA, {
+    kind: "live",
+    reason: "live",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(state.attach.kind, "live");
+
+  // Discovery returns 403 / empty -> scope resets cleanly and increments attachmentId.
+  state = syncStreamScope(state, scopeEmpty);
+  assert.equal(state.scopeKey, scopeEmpty);
+  assert.equal(state.attach.kind, "idle");
+  assert.equal(state.preferLive, true);
+  assert.ok(state.attachmentId > firstId);
+
+  // Late callback from old attachmentId cannot poison empty scope.
+  state = applyScopedAttachUpdate(state, firstId, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(state.attach.kind, "idle");
+
+  // Same address orb/t1 is rediscovered -> gets fresh attachmentId & goes live.
+  state = syncStreamScope(state, scopeA);
+  const secondId = state.attachmentId;
+  assert.ok(secondId > firstId + 1);
+  assert.equal(state.attach.kind, "idle");
+  state = applyScopedAttachUpdate(state, secondId, scopeA, {
+    kind: "live",
+    reason: "live",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(state.attach.kind, "live");
+
+  // Replaying instance 1's stale onTerminalExited on the SAME address orb/t1
+  // after reconnect must NOT tear down instance 2.
+  const afterStaleReplay = applyScopedAttachUpdate(state, firstId, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(afterStaleReplay.attach.kind, "live");
+  assert.equal(afterStaleReplay.attachmentId, secondId);
+
+  // Retry bumps attachmentId so instance 2's stale callbacks cannot affect instance 3.
+  const retried = retryStreamScope(afterStaleReplay, scopeA);
+  assert.ok(retried.attachmentId > secondId);
+  assert.equal(retried.attach.kind, "connecting");
+  const afterOldSecond = applyScopedAttachUpdate(retried, secondId, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(afterOldSecond.attach.kind, "connecting");
+  assert.equal(afterOldSecond.attachmentId, retried.attachmentId);
+
+  // AgentScreen passes colsHint only when live view is active.
+  const detailSrc = readFileSync(
+    new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(detailSrc, /colsHint=\{live \? \(matchedTerminal\?\.cols \?\? null\) : null\}/);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { agentRoster, noTerminalPicked, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
+import { agentRoster, matchAgentTerminal, noTerminalPicked, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
 import { reduceDiscovery, classifyAgentHttpError, type AgentDiscoveryState } from "../src/agentRuntime.ts";
 import type { DiscoveredTerminal } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
@@ -273,4 +273,13 @@ test("a refusal after a read hides the list and keeps when it was last read", ()
     discovery = refuse();
     assert.equal((terminalsReadState(discovery, "en") as { lastReadAtMs: number | null }).lastReadAtMs, T);
   }
+});
+
+test("matchAgentTerminal matches remote federated spawn_managed terminals and prefers live over exited", () => {
+  const ext = terminal("orb/ext1", null, true);
+  const exitedSup = { ...terminal("orb/t1", "session_supervisor", false), machine: "orb" };
+  const liveSup = { ...terminal("orb/t2", "session_supervisor", true), machine: "orb" };
+  assert.equal(matchAgentTerminal([ext, exitedSup, liveSup], "session_supervisor"), liveSup);
+  assert.equal(matchAgentTerminal([ext, exitedSup], "session_supervisor"), exitedSup);
+  assert.equal(matchAgentTerminal([ext], "session_supervisor"), null);
 });
