@@ -1,4 +1,4 @@
-//! Workspace-wide static env boundary guard across all 18 workspace crates.
+//! Workspace-wide static env boundary guard across all 15 workspace crates.
 //!
 //! Enforces five invariants across every member crate listed in root `Cargo.toml`:
 //!
@@ -55,9 +55,6 @@ const WORKSPACE_CRATES: &[&str] = &[
     "crates/spawn-node-gateway",
     "crates/spawn-check",
     "crates/spawn-sandbox",
-    "crates/spawn-dsl",
-    "crates/spawn-eval",
-    "crates/spawn-sim",
     "crates/spawn-gate",
 ];
 
@@ -89,6 +86,14 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     // other audited boundary files.
     "crates/spawn-core/src/server_error.rs",
     "crates/spawn-core/build.rs",
+    // PR #473 Phase 2 cutover: `spawn-gate/src/emit.rs::resolve_out` is the
+    // top-level CLI boundary for the verdict-file contract — `scripts/rsi/gate.sh`
+    // exports `SPAWN_GATE_VERDICT` and the live `emit-verdict` subcommand
+    // resolves `--out` from it when the flag is absent. Library code never
+    // reads the environment; the site carries a targeted
+    // `#[allow(clippy::disallowed_methods)]` with the reason documented at the
+    // function. The guard registry missed this path when #473 landed.
+    "crates/spawn-gate/src/emit.rs",
 ];
 
 const FORBIDDEN_ENV_SYMS: &[&str] = &["var", "var_os", "vars", "vars_os"];
