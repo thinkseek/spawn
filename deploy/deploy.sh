@@ -405,10 +405,13 @@ nearest_existing_path() {
   printf '%s' "$dir"
 }
 
-# read_env_var_from_file <file> <key> <out_var>: pure-bash assignment reader
-# (never sources the file and never prints its value; last match wins).
+# read_env_var_from_file <file> <key> <out_var> [found_var]: pure-bash
+# assignment reader (never sources the file and never prints its value; last
+# match wins). The optional 4th out-param is set to 1 when the key is assigned
+# at least once (even to an empty value) and 0 when it is absent; the three-
+# argument callers are unchanged.
 read_env_var_from_file() {
-  local file=$1 key=$2 out_var=$3 val="" line="" found=0
+  local file=$1 key=$2 out_var=$3 found_var=${4-} val="" line="" found_hit=0
   if [ -f "$file" ] && [ -r "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       line=${line%$'\r'}
@@ -435,16 +438,89 @@ read_env_var_from_file() {
             ;;
           esac
         fi
-        found=1
+        found_hit=1
         ;;
       esac
     done <"$file"
   fi
-  if [ "$found" -eq 1 ]; then
+  if [ "$found_hit" -eq 1 ]; then
     printf -v "$out_var" '%s' "$val"
   else
     printf -v "$out_var" '%s' ""
   fi
+  if [ -n "$found_var" ]; then
+    # The internal counter is deliberately not named `found`: `printf -v`
+    # assigns in this scope, and a caller's out-param may itself be called
+    # `found` (the local would otherwise shadow the caller's variable).
+    printf -v "$found_var" '%s' "$found_hit"
+  fi
+}
+
+# trim_ends <text> <out_var>: strip ONLY leading and trailing POSIX
+# whitespace with the parameter-expansion idiom (no pipe, no `tr`). An
+# interior CR or other control byte is deliberately preserved: the strict
+# numeric/span checks must reject `2<CR>h` instead of silently rewriting it
+# to `2h`. A CRLF line-end CR is already removed by the env-file reader; this
+# trims any remaining end whitespace (spaces, tabs, CR, ...).
+trim_ends() {
+  local val=$1 out_var=$2
+  val=${val#"${val%%[![:space:]]*}"}
+  val=${val%"${val##*[![:space:]]}"}
+  printf -v "$out_var" '%s' "$val"
+}
+
+# validate_persisted_integrate_drain_secs [env-file]: R8-1 fail-closed
+# validation of the SPAWN_INTEGRATE_DRAIN_SECS persisted in the live
+# EnvironmentFile — the same key the spawn-integrate unit's EnvironmentFile
+# feeds and crates/spawn-cli/src/integrate.rs::drain_secs bounds to 1..=86400.
+# It is called once right after spawn.env is sourced (before backup/build) and
+# again at the top of hold_landings immediately after hold_cas_or_die (before
+# the mode decision, any MainPID read, hold mutation or stop), so a rewrite of
+# spawn.env during the build is caught before the integrator is touched.
+#
+# Two observations are checked whenever either says the key is present: a fresh
+# read_env_var_from_file of the file (authoritative current bytes — the second
+# call sees a mid-build edit, with the 4th found flag distinguishing an empty
+# assignment from an absent key) and the persisted_integrate_drain_* globals
+# captured while sourcing spawn.env at startup (the pre-build record). Only
+# END whitespace is trimmed via trim_ends; an interior CR/control byte survives
+# and fails the strict decimal check. The caller's invocation value is
+# deliberately NOT validated here: invocation env wins via the capture/restore
+# around the source block, and an invocation-only invalid/zero/empty value
+# keeps the warn + 7200 fallback in effective_units_stop_secs while the
+# persisted file is unset/valid.
+validate_persisted_integrate_drain_secs() {
+  local env_file=$live/spawn.env
+  local file_raw="" file_found=0 cap_raw="" cap_found=0
+  local check_i candidate="" trimmed="" norm=""
+  read_env_var_from_file "$env_file" SPAWN_INTEGRATE_DRAIN_SECS file_raw file_found
+  if [ "${persisted_integrate_drain_set-}" = set ]; then
+    cap_raw=${persisted_integrate_drain_val-}
+    cap_found=1
+  fi
+  if [ "$file_found" -ne 1 ] && [ "$cap_found" -ne 1 ]; then
+    return 0
+  fi
+  # Validate each observed spelling: 1 = the fresh file read (current state),
+  # 2 = the startup source capture. Both must satisfy the persisted bound.
+  for check_i in 1 2; do
+    if [ "$check_i" -eq 1 ]; then
+      [ "$file_found" -eq 1 ] || continue
+      candidate=$file_raw
+    else
+      [ "$cap_found" -eq 1 ] || continue
+      candidate=$cap_raw
+    fi
+    trim_ends "$candidate" trimmed
+    if [[ ! $trimmed =~ ^[0-9]+$ ]]; then
+      die "$env_file: SPAWN_INTEGRATE_DRAIN_SECS='$candidate' is not a valid persisted integrator drain: after trimming only leading/trailing whitespace it must be a base-10 whole number in the 1..86400 range (parity with crates/spawn-cli/src/integrate.rs::drain_secs); refused spellings include 0, 0000, an empty value, non-numeric bytes, an interior carriage return, 86401 and more than 9 digits; no hold was taken and the integrator was not touched"
+    fi
+    norm=${trimmed#"${trimmed%%[!0]*}"}
+    if [ -z "$norm" ] || [ "${#norm}" -gt 9 ] || [ "$norm" -lt 1 ] || [ "$norm" -gt 86400 ]; then
+      die "$env_file: SPAWN_INTEGRATE_DRAIN_SECS='$candidate' is outside the persisted integrator drain bound 1..86400 (parity with crates/spawn-cli/src/integrate.rs::drain_secs); refused spellings include 0, 0000, an empty value, 86401 and more than 9 digits; no hold was taken and the integrator was not touched"
+    fi
+  done
+  return 0
 }
 
 # valid_serve_token <token>: visible ASCII only (no spaces, newlines, or control bytes).
@@ -2076,20 +2152,39 @@ for dir in "${TMPDIR:-/tmp}" "$target"; do
 done
 
 # The mirror (header, "The mirror") and edge mode: the environment's value,
-# an empty one too, before spawn.env's.
+# an empty one too, before spawn.env's. The integrator drain follows the same
+# caller-wins precedence (R8-1): capture the invocation value around sourcing
+# spawn.env, remember what the FILE persisted, then restore the caller value
+# so an operator's `SPAWN_INTEGRATE_DRAIN_SECS=... deploy.sh` overrides the
+# persisted file for hold sizing (exactly like mirror_env/edge_mode_env). The
+# persisted spelling itself is validated fail-closed by
+# validate_persisted_integrate_drain_secs; an invocation-only invalid value
+# never reaches that validator and keeps the warn + 7200 fallback in
+# effective_units_stop_secs.
 mirror_env=${SPAWN_DEPLOY_MIRROR+set} mirror=${SPAWN_DEPLOY_MIRROR-}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
+integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}
+integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
+unset SPAWN_INTEGRATE_DRAIN_SECS
 set -a
 # shellcheck disable=SC1091
 . "$live/spawn.env"
 set +a
+persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}
+persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
 [ -n "$mirror_env" ] || mirror=${SPAWN_DEPLOY_MIRROR-}
 [ -n "$edge_mode_env" ] || edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
+if [ -n "$integrate_drain_env" ]; then
+  export SPAWN_INTEGRATE_DRAIN_SECS=$integrate_drain_env_val
+fi
 validate_edge_mode
 if [ "$edge_mode" = go-uds ]; then
   check_phase2_cutover "${SPAWN_DEPLOY_UNITS_DIR:-$repo/deploy/systemd}" ||
     die "phase2 cutover precheck failed before backup; nothing was deployed and no service was touched"
 fi
+# R8-1: validate the persisted drain BEFORE any backup/build. The second call
+# at the top of hold_landings re-reads the file and catches a mid-build edit.
+validate_persisted_integrate_drain_secs
 
 # mirror_credential <url>: the URL carries a credential (header, "The
 # mirror"): an http(s) URL with any user part, any other <scheme>:// URL
@@ -2190,27 +2285,34 @@ drain_supported() {
 #   1. drain_secs — this deploy's own drain wait (SPAWN_DEPLOY_DRAIN_SECS,
 #      default 3600, already validated 1..85800 by the early bound check);
 #   2. own_window — the running integrator's own SIGTERM/drain bound
-#      (SPAWN_INTEGRATE_DRAIN_SECS from the deploy environment when set, else
-#      the value in $live/spawn.env that the unit's EnvironmentFile reads;
-#      whitespace/CR is trimmed and the value must be base-10 whole digits with
-#      leading zeros stripped by parameter expansion, so '070000' is the
-#      decimal 70000 and '08600' is 8600 rather than a Bash octal error;
-#      all-zero/empty/non-numeric -> the integrator default 7200 with a
-#      warning matching integrate.rs's >=1 rule; more than 9 digits dies
-#      cleanly before any 64-bit arithmetic) plus the 60 s systemd stop margin
-#      the shipped unit leaves (TimeoutStopSec=7260 = 7200 + 60);
+#      (SPAWN_INTEGRATE_DRAIN_SECS from the deploy invocation environment when
+#      set — that value wins over the file via the capture/restore around
+#      sourcing spawn.env — else the value in $live/spawn.env that the unit's
+#      EnvironmentFile reads; the persisted spelling is separately validated
+#      1..=86400 by validate_persisted_integrate_drain_secs before the build
+#      and again at hold_landings). Only leading/trailing whitespace is trimmed
+#      (trim_ends; an interior CR survives and is rejected) and the value must
+#      be base-10 whole digits with leading zeros stripped by parameter
+#      expansion, so '070000' is the decimal 70000 and '08600' is 8600 rather
+#      than a Bash octal error; an invocation-only all-zero/empty/non-numeric
+#      value (the persisted file unset/valid) -> the integrator default 7200
+#      with a warning matching integrate.rs's >=1 rule; more than 9 digits
+#      dies cleanly before any 64-bit arithmetic) plus the 60 s systemd
+#      stop margin the shipped unit leaves (TimeoutStopSec=7260 = 7200 + 60);
 #   3. unit_timeout — the running unit's actual TimeoutStopUSec, read with
 #      `systemctl --user show -p TimeoutStopUSec --value spawn-integrate`.
 #      A nonzero show exit is a real read failure: the function captures the
 #      rc and dies BEFORE touching the integrator; the 7260 default is
 #      reserved for show_rc==0 with empty trimmed stdout. Non-empty spans go
-#      through the R7 strict full-string systemd.time(7) parser (embedded
-#      Python + Decimal, ceiling to whole seconds): ns/nsec, us/usec and the
+#      through the strict full-string systemd.time(7) parser (embedded Python
+#      with exact fractions.Fraction seconds factors and ceiling via
+#      numerator/denominator divmod — no float or precision cap, so a
+#      sub-nanosecond remainder still ceilings up): ns/nsec, us/usec and the
 #      micro signs, ms/msec, s/sec/second(s), m/min/minute(s), h/hr/hour(s),
 #      d/day(s), w/week(s), M/month(s), y/year(s), or a bare decimal whole
 #      string = seconds. The ENTIRE trimmed string must be consumed: unknown
 #      units, trailing junk, a unitless token in a multi-token span and
-#      total_us <= 0 (0 / 0s, which systemd treats as infinity) all fail
+#      total_s <= 0 (0 / 0s, which systemd treats as infinity) all fail
 #      closed; a ceiling with more than 9 digits dies before Bash arithmetic.
 # `infinity` and an unparseable/unreadable span die fail-closed (an unbounded
 # or unreadable stop cannot be covered by the Rust hold's 86400 s cap). The
@@ -2245,7 +2347,10 @@ effective_units_stop_secs() {
   # (integrate.rs rejects drain < 1). More than 9 digits dies before any
   # arithmetic: it is far above the 86400s hold cap and would overflow Bash's
   # 64-bit integers.
-  own_raw=$(printf '%s' "${own_raw-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  # R8-2: end-only trimming via trim_ends (parameter expansion, no `tr -d`).
+  # Leading/trailing whitespace goes; an interior CR/control byte survives and
+  # fails the strict ^[0-9]+$ check below instead of being silently deleted.
+  trim_ends "${own_raw-}" own_raw
   if [[ $own_raw =~ ^[0-9]+$ ]]; then
     own_trimmed=${own_raw#"${own_raw%%[!0]*}"}
     if [ -z "$own_trimmed" ]; then
@@ -2273,48 +2378,48 @@ effective_units_stop_secs() {
   if [ "$show_rc" -ne 0 ]; then
     die "could not read spawn-integrate's TimeoutStopUSec from systemctl --user show (exit $show_rc); refusing to size the units hold with the guessed 7260s default; check the user systemd manager and deploy again; the integrator was not touched"
   fi
-  raw=$(printf '%s' "$raw" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  # R8-2: end-only trim; an interior CR survives into the strict parser and
+  # makes the span fail closed (e.g. '2<CR>h' is not rewritten to '2h').
+  trim_ends "$raw" raw
   units_size_timeout_raw=$raw
   if [ -z "$raw" ]; then
     units_size_timeout_secs=7260
   elif [ "$raw" = "infinity" ]; then
     die "spawn-integrate's systemd TimeoutStopUSec is 'infinity': a units-mode stop has no bounded window, so the landing hold cannot be sized under the 86400s hold cap; set a finite TimeoutStopSec (the shipped unit uses 7260) and deploy again; the integrator was not touched"
   else
-    # R7-1: STRICT full-string systemd.time(7) parser backed by Decimal.
-    # The parser must consume the ENTIRE trimmed string with zero unmatched
+    # R8-3: STRICT full-string systemd.time(7) parser backed by exact
+    # fractions.Fraction arithmetic in SECONDS (R7 used Decimal with a
+    # 60-digit context, which rounded away sub-1e-60 remainders: e.g.
+    # '85800s 0.<63 zeros>1ns' must ceiling to 85801, not 85800). Every unit
+    # maps to an exact Fraction of a second; a decimal number is parsed by
+    # Fraction's exact decimal-string constructor and spans sum exactly. The
+    # parser must consume the ENTIRE trimmed string with zero unmatched
     # tokens/characters: each token is a decimal number (fraction allowed)
     # followed by one official unit (the maximal alphabetic run); a bare
     # decimal alone is seconds (systemd.time's default unit). Unknown units,
-    # trailing junk, a unitless token inside a multi-token span and total_us
+    # trailing junk, a unitless token inside a multi-token span and total_s
     # <= 0 all exit nonzero and the deploy dies fail-closed. Ceiling to whole
-    # seconds uses Decimal divmod (exact, no float rounding). The embedded
-    # Python is ASCII-only; the micro-sign units use \u escapes.
+    # seconds uses Fraction numerator/denominator divmod (exact, no float or
+    # precision cap). The embedded Python is ASCII-only; the micro-sign units
+    # use \u escapes.
     parsed=$(python3 -I - "$raw" <<'PY' 2>/dev/null
 import re
 import sys
-from decimal import Decimal, getcontext
+from fractions import Fraction
 
-getcontext().prec = 60
-
-UNIT_US = {
-    "ns": Decimal("0.001"), "nsec": Decimal("0.001"),
-    "us": Decimal("1"), "usec": Decimal("1"),
-    "\u00b5s": Decimal("1"), "\u03bcs": Decimal("1"),  # U+00B5 micro sign / U+03BC Greek mu; ASCII source escapes
-    "ms": Decimal("1000"), "msec": Decimal("1000"),
-    "s": Decimal("1000000"), "sec": Decimal("1000000"),
-    "second": Decimal("1000000"), "seconds": Decimal("1000000"),
-    "m": Decimal("60000000"), "min": Decimal("60000000"),
-    "minute": Decimal("60000000"), "minutes": Decimal("60000000"),
-    "h": Decimal("3600000000"), "hr": Decimal("3600000000"),
-    "hour": Decimal("3600000000"), "hours": Decimal("3600000000"),
-    "d": Decimal("86400000000"), "day": Decimal("86400000000"),
-    "days": Decimal("86400000000"),
-    "w": Decimal("604800000000"), "week": Decimal("604800000000"),
-    "weeks": Decimal("604800000000"),
-    "M": Decimal("2629800000000"), "month": Decimal("2629800000000"),
-    "months": Decimal("2629800000000"),
-    "y": Decimal("31557600000000"), "year": Decimal("31557600000000"),
-    "years": Decimal("31557600000000"),
+# Exact seconds factor for every systemd.time(7) unit spelling.
+UNIT_S = {
+    "ns": Fraction(1, 1000000000), "nsec": Fraction(1, 1000000000),
+    "us": Fraction(1, 1000000), "usec": Fraction(1, 1000000),
+    "\u00b5s": Fraction(1, 1000000), "\u03bcs": Fraction(1, 1000000),  # U+00B5 micro sign / U+03BC Greek mu; ASCII source escapes
+    "ms": Fraction(1, 1000), "msec": Fraction(1, 1000),
+    "s": Fraction(1), "sec": Fraction(1), "second": Fraction(1), "seconds": Fraction(1),
+    "m": Fraction(60), "min": Fraction(60), "minute": Fraction(60), "minutes": Fraction(60),
+    "h": Fraction(3600), "hr": Fraction(3600), "hour": Fraction(3600), "hours": Fraction(3600),
+    "d": Fraction(86400), "day": Fraction(86400), "days": Fraction(86400),
+    "w": Fraction(604800), "week": Fraction(604800), "weeks": Fraction(604800),
+    "M": Fraction(2629800), "month": Fraction(2629800), "months": Fraction(2629800),
+    "y": Fraction(31557600), "year": Fraction(31557600), "years": Fraction(31557600),
 }
 
 raw = sys.argv[1].strip()
@@ -2325,7 +2430,7 @@ num_re = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 unit_re = re.compile(r"[A-Za-z" + "\u00b5\u03bc" + r"]+")  # micro signs via escapes; source stays ASCII
 
 def parse_span(text):
-    total_us = Decimal(0)
+    total_s = Fraction(0)
     pos = 0
     n = len(text)
     tokens = 0
@@ -2345,26 +2450,26 @@ def parse_span(text):
             return None  # a number without a unit (legal only as the whole string)
         unit = munit.group(0)
         pos = munit.end()
-        factor = UNIT_US.get(unit)
+        factor = UNIT_S.get(unit)
         if factor is None:
             return None  # unknown/unsupported unit
-        total_us += Decimal(mnum.group(0)) * factor
+        total_s += Fraction(mnum.group(0)) * factor
         tokens += 1
-    return total_us if tokens > 0 else None
+    return total_s if tokens > 0 else None
 
 # A bare decimal number as the WHOLE string is seconds (systemd.time default).
 if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
-    total_us = Decimal(raw) * Decimal("1000000")
+    total_s = Fraction(raw)
 else:
-    total_us = parse_span(raw)
-    if total_us is None:
+    total_s = parse_span(raw)
+    if total_s is None:
         sys.exit(2)
 
-if total_us <= 0:
+if total_s <= 0:
     sys.exit(3)  # 0 / 0s: systemd treats TimeoutStopSec=0 as infinity
 
-q, r = divmod(total_us, Decimal("1000000"))
-secs = int(q) + (1 if r > 0 else 0)
+q, r = divmod(total_s.numerator, total_s.denominator)
+secs = q + (1 if r > 0 else 0)
 print(secs)
 PY
 ) || parsed=""
@@ -2432,6 +2537,11 @@ hold_landings() {
   # R4-3: every hold mutation needs a CAS-capable binary (live or the fresh
   # staged build). Resolve once; the exact refusal phrase is the contract.
   hold_cas_or_die
+  # R8-1: re-validate the persisted drain NOW. The backup/build/stage window
+  # may have rewritten $live/spawn.env; this runs before the stop-mode
+  # decision, any MainPID read, hold mutation or systemctl stop, so a poisoned
+  # file (e.g. a mid-build rewrite to 0000) dies with the integrator untouched.
+  validate_persisted_integrate_drain_secs
   now_ms=$(date +%s%3N)
   # --- the single stop-mode decision (P1-5) ---
   deploy_stop_units_pid=""

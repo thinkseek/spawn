@@ -150,18 +150,44 @@ The stop action differs by mode:
   and the `TimeoutStopUSec` span is read with
   `systemctl --user show -p TimeoutStopUSec --value spawn-integrate`; a
   nonzero show exit dies before the integrator is touched, empty stdout with
-  exit 0 → 7260, and a non-empty span is parsed by the strict full-string systemd.time(7) parser.
+  exit 0 → 7260, and a non-empty span is parsed by the strict full-string systemd.time(7) parser embedded in `deploy/deploy.sh`.
   The grammar is systemd.time(7): ns/nsec, us/usec/µs/μs, ms/msec,
   s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s), w/week(s),
-  M/month(s), y/year(s), or a bare decimal whole string = seconds; Decimal
-  ceiling to whole seconds; any unmatched token or trailing junk, `0`/`0s`,
-  `infinity`, or a ceiling over 9 digits fails the deploy closed.
-  `SPAWN_INTEGRATE_DRAIN_SECS` is read from the deploy environment when set
-  and otherwise from `$live/spawn.env`; whitespace/CR is trimmed and leading
-  zeros are stripped as decimal (`070000` → 70000, so a zero-padded value is
-  never read as a Bash octal; `0000`/empty/all-zero/non-numeric falls back to
-  the integrator default 7200 with a warning, matching `integrate.rs`'s
-  `>= 1` rule), and more than 9 digits dies cleanly before arithmetic. With all defaults
+  M/month(s), y/year(s), or a bare decimal whole string = seconds. The
+  parser maps every unit to an exact `fractions.Fraction` of a second and
+  sums spans exactly — no float and no precision cap — then ceilings with
+  `divmod(numerator, denominator)`; a sub-nanosecond remainder still rounds
+  up, so `85800s 0.` followed by 63 zero digits and `1ns` parses to
+  **85801 s** (the earlier precision-capped Decimal parser could round that
+  remainder away and ceiling to 85800). Any unmatched token or trailing
+  junk, an interior CR (such as `2<CR>h`), `0`/`0s`, `infinity`, or a
+  ceiling over 9 digits fails the deploy closed.
+  `SPAWN_INTEGRATE_DRAIN_SECS` is handled in two layers. The value
+  persisted in `$live/spawn.env` is validated fail-closed twice: once right
+  after the file is sourced (before backup/build) and again at the top of
+  `hold_landings` immediately after the CAS hold binary resolves (before the
+  stop-mode decision, any MainPID read, hold mutation or stop), so a rewrite
+  of `spawn.env` during the build is caught before the integrator is touched.
+  After trimming ONLY leading and trailing whitespace with the pure-bash
+  `trim_ends` expansion idiom — a line-end CRLF CR is removed with the line,
+  but an interior CR or control byte is preserved and rejected; the deploy
+  never uses `tr -d '\r'` for this — the persisted assignment must be a
+  base-10 whole number in `1..=86400`, the same bound as
+  `crates/spawn-cli/src/integrate.rs::drain_secs`. `0`, `0000`, an empty
+  value, non-numeric bytes, an interior carriage return, `86401` and more
+  than 9 digits each die naming `$live/spawn.env`,
+  `SPAWN_INTEGRATE_DRAIN_SECS` and the `1..86400` rule, with no hold taken
+  and the integrator untouched. Valid values have leading zeros stripped as
+  decimal (`070000` → 70000, so a zero-padded value is never read as a Bash
+  octal). The invocation environment value
+  (`SPAWN_INTEGRATE_DRAIN_SECS=... deploy/deploy.sh`) is captured before
+  `spawn.env` is sourced and restored afterwards, so caller precedence wins
+  over the persisted file exactly as for `SPAWN_DEPLOY_MIRROR` and
+  `SPAWN_DEPLOY_EDGE_MODE`; an invocation-only zero/empty/non-numeric value
+  while the persisted file is unset or valid keeps the tolerant path: the
+  deploy warns and sizes the hold with the integrator default 7200, matching
+  `integrate.rs`'s `>= 1` rule, and more than 9 digits dies cleanly before
+  arithmetic. With all defaults
   (`SPAWN_DEPLOY_DRAIN_SECS=3600`, integrator drain 7200,
   `TimeoutStopSec=7260`) the effective window is 7260 s and the hold need is
   **7860 s**; a manual hold of 4200 s is refused and one of 8000 s is

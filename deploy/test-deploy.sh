@@ -1925,8 +1925,8 @@ check "R6-2 empty TimeoutStopUSec defaults to 7260" \
   bash -c 'grep -qF "units_size_timeout_secs=7260" "$1"' _ "$r5_tmpd/eus.fn"
 check "R6-2 infinity fails closed" \
   grep -qF "TimeoutStopUSec is 'infinity'" "$r5_tmpd/eus.fn"
-check "R6-2 spans are parsed ceiling via python3 -I" \
-  bash -c 'grep -qF "python3 -I - \"\$raw\"" "$1" && grep -qF "q, r = divmod(total_us, Decimal(\"1000000\"))" "$1" && grep -qF "secs = int(q) + (1 if r > 0 else 0)" "$1"' _ "$r5_tmpd/eus.fn"
+check "R8-3/R6-2 spans are parsed with exact Fraction ceiling via python3 -I" \
+  bash -c 'grep -qF "python3 -I - \"\$raw\"" "$1" && grep -qF "from fractions import Fraction" "$1" && grep -qF "q, r = divmod(total_s.numerator, total_s.denominator)" "$1" && grep -qF "secs = q + (1 if r > 0 else 0)" "$1"' _ "$r5_tmpd/eus.fn"
 check "R6-2 unparseable span dies" \
   grep -qF "could not parse spawn-integrate's TimeoutStopUSec" "$r5_tmpd/eus.fn"
 check "R6-2 effective window is max(drain_secs, own_window, timeout)" \
@@ -2144,11 +2144,17 @@ check "R7-2 pin: nonzero show rc dies with the read-failure message" \
   grep -Fq 'could not read spawn-integrate'"'"'s TimeoutStopUSec from systemctl --user show (exit $show_rc)' "$R7_DEPLOY"
 check "R7-2 pin: the old show-or-empty collapse idiom is removed" \
   bash -c '! grep -Fq "TimeoutStopUSec --value spawn-integrate 2>/dev/null) || raw=\"\"" "$1"' _ "$R7_DEPLOY"
-# R7-1: strict Decimal parser markers and removal of the loose regex.
-check "R7-1 pin: parser uses Decimal with 60-digit precision" \
-  grep -Fq 'getcontext().prec = 60' "$R7_DEPLOY"
-check "R7-1 pin: parser has the full systemd.time unit table (years factor)" \
-  grep -Fq '"years": Decimal("31557600000000")' "$R7_DEPLOY"
+# R8-3: the parser uses exact fractions.Fraction seconds factors (the
+# precision-capped Decimal context that rounded away sub-1e-60 remainders is
+# gone), with the full systemd.time unit table including the years factor.
+check "R8-3 pin: parser uses fractions.Fraction exact rational arithmetic" \
+  grep -Fq 'from fractions import Fraction' "$R7_DEPLOY"
+check "R8-3 pin: the Decimal/prec-60 parser is removed" \
+  bash -c '! grep -Fq "getcontext().prec = 60" "$1" && ! grep -Fq "from decimal import Decimal" "$1"' _ "$R7_DEPLOY"
+check "R8-3 pin: parser has the full systemd.time unit table (years Fraction factor)" \
+  grep -Fq '"years": Fraction(31557600)' "$R7_DEPLOY"
+check "R8-3 pin: ns factor is an exact 1/1e9 Fraction" \
+  grep -Fq '"ns": Fraction(1, 1000000000)' "$R7_DEPLOY"
 check "R7-1 pin: parser guards a >9-digit ceiling" \
   grep -Fq 'if [ "${#parsed}" -gt 9 ]; then' "$R7_DEPLOY"
 check "R7-1 pin: the old loose re.findall span parser is removed" \
@@ -2170,6 +2176,227 @@ check "R7-4 pin: the old false no-SIGUSR1 claim is removed" \
 check "R7-4 pin: README documents the strict systemd.time(7) grammar" \
   grep -Fq 'strict full-string systemd.time(7) parser' "$R7_README"
 echo "== R7 static pins done =="
+
+# ===========================================================================
+# R8 static + behavioral contract (Codex High CR R7: 1 P1 + 3 P2)
+#   R8-1 persisted SPAWN_INTEGRATE_DRAIN_SECS fail-closed validation at two
+#   sites + caller-env capture/restore precedence + read_env found flag;
+#   R8-2 end-only trim_ends replaces both tr -d '\r' | sed pipelines;
+#   R8-3 fractions.Fraction exact ceiling (tiny-ns remainder tooth);
+#   R8-4 README truth.
+# ===========================================================================
+echo "== R8 static pins: persisted drain validator, end-only trim, Fraction parser =="
+r8_deploy="$R7_DEPLOY"
+r8_readme="$R7_README"
+r8_parser="$r5_tmpd/r8-parser.py"
+awk '/python3 -I - "\$raw" <<.PY./{f=1;next} f&&/^PY$/{f=0} f' "$r8_deploy" >"$r8_parser"
+check "R8 pin: the Fraction parser extracts and is valid ASCII Python" \
+  python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="ascii").read())' "$r8_parser"
+r8_parser_expect() { # <span> <expected-seconds|REJECT> [env assignments...]
+  local span=$1 want=$2; shift 2
+  local got rc=0
+  got=$(env "$@" python3 -I "$r8_parser" "$span" 2>/dev/null) || rc=$?
+  if [ "$want" = REJECT ]; then
+    check "R8 parser rejects span [$span] (rc=$rc)" [ "$rc" -ne 0 ]
+  else
+    check "R8 parser span [$span] -> $want (got '${got:-<none>}', rc=$rc)" \
+      bash -c '[ "$1" = 0 ] && [ "$2" = "$3" ]' _ "$rc" "$got" "$want"
+  fi
+}
+# The R8-3 regression tooth: 85800s plus 0.<63 zeros>1ns must ceiling to
+# 85801 under exact Fraction arithmetic; the prec-60 Decimal parser rounded
+# that remainder away and returned 85800.
+r8_tiny_ns=$(printf '0.%063d1' 0)
+check "R8 tooth fixture: tiny-ns decimal is 0. + 63 zeros + 1 (64 frac digits)" \
+  bash -c '[[ "$1" =~ ^0\.[0-9]{64}$ ]]' _ "$r8_tiny_ns"
+r8_parser_expect "85800s ${r8_tiny_ns}ns" 85801
+r8_parser_expect '85800s 1ns' 85801
+r8_parser_expect '0.5s' 1
+r8_parser_expect '0.999s' 1
+r8_parser_expect $'2\rh' REJECT
+r8_parser_expect $'2h\r 1min' REJECT
+r8_parser_expect $'2h\r' 7200
+r8_parser_expect '500µs' 1 LC_ALL=C LANG=C
+
+# Extract the three R8 helper bodies for static pins and the behavioral
+# selftest (deploy.sh returns at the sourced guard before these definitions
+# are reached when sourced, so the bodies are extracted, not sourced whole).
+r5_func_body trim_ends "$r5_tmpd/r8-trim.fn"
+r5_func_body read_env_var_from_file "$r5_tmpd/r8-read.fn"
+r5_func_body validate_persisted_integrate_drain_secs "$r5_tmpd/r8-validate.fn"
+r5_func_body effective_units_stop_secs "$r5_tmpd/eus-r8.fn"
+cat "$r5_tmpd/r8-trim.fn" "$r5_tmpd/r8-read.fn" "$r5_tmpd/r8-validate.fn" >"$r5_tmpd/r8-helpers.fn"
+
+check "R8-2 pin: trim_ends is defined at column 0" \
+  grep -qE '^trim_ends\(\) \{' "$r8_deploy"
+check "R8-2 pin: trim_ends uses the mandated leading-strip expansion idiom" \
+  grep -qF 'val=${val#"${val%%[![:space:]]*}"}' "$r5_tmpd/r8-trim.fn"
+check "R8-2 pin: trim_ends uses the mandated trailing-strip expansion idiom" \
+  grep -qF 'val=${val%"${val##*[![:space:]]}"}' "$r5_tmpd/r8-trim.fn"
+check "R8-1 pin: read_env_var_from_file takes the optional 4th found_var" \
+  grep -qF 'local file=$1 key=$2 out_var=$3 found_var=${4-}' "$r5_tmpd/r8-read.fn"
+check "R8-1 pin: reader writes the found flag out-param" \
+  grep -qF 'printf -v "$found_var"' "$r5_tmpd/r8-read.fn"
+check "R8-1 pin: validate_persisted_integrate_drain_secs is defined" \
+  grep -qE '^validate_persisted_integrate_drain_secs\(\) \{' "$r8_deploy"
+check "R8-1 pin: validator reads the persisted key with file_raw/file_found" \
+  grep -qF 'read_env_var_from_file "$env_file" SPAWN_INTEGRATE_DRAIN_SECS file_raw file_found' "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator also checks the startup capture globals" \
+  bash -c 'grep -qF "persisted_integrate_drain_set" "$1" && grep -qF "persisted_integrate_drain_val" "$1"' _ "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator requires base-10 digits after end trimming" \
+  grep -qF '[[ ! $trimmed =~ ^[0-9]+$ ]]' "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator enforces the 1..86400 bound" \
+  grep -qF '[ "$norm" -lt 1 ] || [ "$norm" -gt 86400 ]' "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator rejects more than 9 digits" \
+  grep -qF '[ "${#norm}" -gt 9 ]' "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator die names the key, the 1..86400 rule and untouched integrator" \
+  bash -c 'grep -qF "SPAWN_INTEGRATE_DRAIN_SECS=" "$1" && grep -qF "1..86400" "$1" && grep -qF "the integrator was not touched" "$1"' _ "$r5_tmpd/r8-validate.fn"
+check "R8-1 pin: validator is called exactly twice as a statement (early + hold_landings)" \
+  bash -c '[ "$(grep -cE "^[[:space:]]*validate_persisted_integrate_drain_secs$" "$1")" -eq 2 ]' _ "$r8_deploy"
+check "R8-1 pin: caller drain env is captured with the +set form" \
+  grep -qF 'integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}' "$r8_deploy"
+check "R8-1 pin: caller drain value is captured with the - default form" \
+  grep -qF 'integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}' "$r8_deploy"
+check "R8-1 pin: caller drain var is unset before sourcing spawn.env" \
+  grep -qF 'unset SPAWN_INTEGRATE_DRAIN_SECS' "$r8_deploy"
+check "R8-1 pin: persisted drain globals are captured right after sourcing" \
+  bash -c 'grep -qF "persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}" "$1" && grep -qF "persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}" "$1"' _ "$r8_deploy"
+check "R8-1 pin: caller drain value is restored after sourcing (caller wins)" \
+  grep -qF 'export SPAWN_INTEGRATE_DRAIN_SECS=$integrate_drain_env_val' "$r8_deploy"
+check "R8-2 pin: own drain now trims via trim_ends" \
+  grep -qF 'trim_ends "${own_raw-}" own_raw' "$r5_tmpd/eus-r8.fn"
+check "R8-2 pin: TimeoutStopUSec now trims via trim_ends" \
+  grep -qF 'trim_ends "$raw" raw' "$r5_tmpd/eus-r8.fn"
+check "R8-2 pin: effective_units_stop_secs contains zero tr -d calls (comments stripped)" \
+  bash -c 'grep -vE "^[[:space:]]*#" "$1" | grep -qF "tr -d" && exit 1 || exit 0' _ "$r5_tmpd/eus-r8.fn"
+check "R8-2 pin: no CR-deleting tr -d pipeline remains anywhere in deploy.sh" \
+  bash -c 'grep -nF "tr -d" "$1" | grep -qF "\\r" && exit 1 || exit 0' _ "$r8_deploy"
+check "R8-4 pin: README documents exact fractions.Fraction ceiling" \
+  grep -qF 'fractions.Fraction' "$r8_readme"
+check "R8-4 pin: README documents the 85800+tiny-ns -> 85801 tooth" \
+  grep -qF '85801 s' "$r8_readme"
+check "R8-4 pin: README documents the persisted 1..=86400 rule" \
+  grep -qF '`1..=86400`' "$r8_readme"
+check "R8-4 pin: README documents the second validation at hold_landings top" \
+  grep -qF 'and again at the top of' "$r8_readme"
+check "R8-4 pin: README documents trim_ends end-only trimming" \
+  grep -qF 'trim_ends' "$r8_readme"
+check "R8-4 pin: README documents interior-CR rejection" \
+  grep -qF 'interior CR' "$r8_readme"
+check "R8-4 pin: README states the deploy never uses the CR-deleting tr pipeline" \
+  grep -qF "never uses \`tr -d" "$r8_readme"
+check "R8-4 pin: README documents invocation-env precedence" \
+  grep -qF 'caller precedence wins' "$r8_readme"
+check "R8-4 pin: README keeps the 86000 -> 86660 refusal example" \
+  grep -qF 'SPAWN_INTEGRATE_DRAIN_SECS=86000` yields eff 86060 and need 86660' "$r8_readme"
+
+# Behavioral selftest of the extracted helpers: real bash execution of
+# trim_ends / read_env_var_from_file / validate_persisted_integrate_drain_secs
+# with a stub die (exit 42 marks the fail-closed path).
+cat >"$r5_tmpd/r8-selftest.sh" <<'R8SELF'
+#!/usr/bin/env bash
+# R8 helper behavioral selftest (generated by deploy/test-deploy.sh).
+set -u
+helpers=$1
+work=$2
+mkdir -p "$work/live"
+# shellcheck disable=SC1090
+. "$helpers"
+die() { printf 'DIE:%s\n' "$*" >&2; exit 42; }
+r8_fail=0
+r8_ok() { printf 'r8selftest ok: %s\n' "$1"; }
+r8_bad() { printf 'r8selftest FAIL: %s\n' "$*" >&2; r8_fail=1; }
+r8_eq() { # <desc> <expected> <actual>
+  if [ "$2" = "$3" ]; then r8_ok "$1"; else r8_bad "$1: expected <$2> got <$3>"; fi
+}
+
+# --- trim_ends: end-only whitespace, interior bytes survive ---------------
+v=$'  hello  \t'; trim_ends "$v" t; r8_eq "trim strips leading/trailing spaces and tabs" hello "$t"
+v=$'2h\r'; trim_ends "$v" t; r8_eq "trim strips a trailing CR" 2h "$t"
+v=$'\r\n  x\r\n'; trim_ends "$v" t; r8_eq "trim strips CR/LF/space ends" x "$t"
+v=$'2\rh'; trim_ends "$v" t; r8_eq "trim preserves an interior CR" $'2\rh' "$t"
+v='   '; trim_ends "$v" t; r8_eq "trim of all whitespace is empty" "" "$t"
+v='no-space'; trim_ends "$v" t; r8_eq "trim leaves plain text unchanged" no-space "$t"
+v=$'\t'; trim_ends "$v" t; r8_eq "trim of a lone tab is empty" "" "$t"
+
+# --- read_env_var_from_file: value + 4th found flag ----------------------
+f="$work/spawn.env"
+printf 'SPAWN_INTEGRATE_DRAIN_SECS=7200\n' >"$f"
+v="INIT"; found="INIT"
+read_env_var_from_file "$f" SPAWN_INTEGRATE_DRAIN_SECS v found
+r8_eq "reader returns the assigned value" 7200 "$v"
+r8_eq "reader found flag is 1 for a present assignment" 1 "$found"
+printf 'SPAWN_INTEGRATE_DRAIN_SECS=\n' >"$f"
+read_env_var_from_file "$f" SPAWN_INTEGRATE_DRAIN_SECS v found
+r8_eq "reader empty assignment yields empty value" "" "$v"
+r8_eq "reader empty assignment still sets found=1" 1 "$found"
+printf 'OTHER_KEY=1\n' >"$f"
+read_env_var_from_file "$f" SPAWN_INTEGRATE_DRAIN_SECS v found
+r8_eq "reader absent key yields empty value" "" "$v"
+r8_eq "reader absent key sets found=0" 0 "$found"
+printf "SPAWN_INTEGRATE_DRAIN_SECS='2\r0'\n" >"$f"
+read_env_var_from_file "$f" SPAWN_INTEGRATE_DRAIN_SECS v found
+r8_eq "reader peels quotes and keeps an interior CR" $'2\r0' "$v"
+r8_eq "reader found the quoted interior-CR value" 1 "$found"
+printf 'SPAWN_INTEGRATE_DRAIN_SECS=7200\nSPAWN_INTEGRATE_DRAIN_SECS=86400\n' >"$f"
+read_env_var_from_file "$f" SPAWN_INTEGRATE_DRAIN_SECS v found
+r8_eq "reader last match wins" 86400 "$v"
+
+# --- validate_persisted_integrate_drain_secs ------------------------------
+r8_expect_die() { # <desc> <file-bytes printf format> [pset] [pval]
+  local desc=$1 fmt=$2 pset=${3-} pval=${4-} rc=0 out
+  printf '%b' "$fmt" >"$work/live/spawn.env"
+  out=$(
+    live="$work/live"
+    persisted_integrate_drain_set="$pset"
+    persisted_integrate_drain_val="$pval"
+    validate_persisted_integrate_drain_secs 2>&1
+  ) || rc=$?
+  if [ "$rc" -eq 42 ] && printf '%s' "$out" | grep -q 'SPAWN_INTEGRATE_DRAIN_SECS' \
+     && printf '%s' "$out" | grep -q '1..86400' \
+     && printf '%s' "$out" | grep -q 'integrator was not touched'; then
+    r8_ok "$desc"
+  else
+    r8_bad "$desc: expected die 42 naming key/1..86400/untouched, got rc=$rc out=$(printf '%s' "$out" | tr '\r' '?')"
+  fi
+}
+r8_expect_ok() { # <desc> <file-bytes printf format> [pset] [pval]
+  local desc=$1 fmt=$2 pset=${3-} pval=${4-} rc=0 out
+  printf '%b' "$fmt" >"$work/live/spawn.env"
+  out=$(
+    live="$work/live"
+    persisted_integrate_drain_set="$pset"
+    persisted_integrate_drain_val="$pval"
+    validate_persisted_integrate_drain_secs 2>&1
+  ) || rc=$?
+  if [ "$rc" -eq 0 ]; then r8_ok "$desc"; else r8_bad "$desc: expected rc0, got rc=$rc out=$out"; fi
+}
+r8_expect_die "validator dies on persisted 0000" 'SPAWN_INTEGRATE_DRAIN_SECS=0000\n'
+r8_expect_die "validator dies on persisted empty assignment" 'SPAWN_INTEGRATE_DRAIN_SECS=\n'
+r8_expect_die "validator dies on persisted bogus" 'SPAWN_INTEGRATE_DRAIN_SECS=bogus\n'
+r8_expect_die "validator dies on persisted 86401" 'SPAWN_INTEGRATE_DRAIN_SECS=86401\n'
+r8_expect_die "validator dies on persisted 10-digit value" 'SPAWN_INTEGRATE_DRAIN_SECS=9999999999\n'
+r8_expect_die "validator dies on persisted interior CR inside quotes" "SPAWN_INTEGRATE_DRAIN_SECS='2\r0'\n"
+r8_expect_die "capture-only 0000 dies when the file lacks the key" 'OTHER=1\n' set 0000
+r8_expect_die "capture 86401 dies alongside a valid fresh file" 'SPAWN_INTEGRATE_DRAIN_SECS=7200\n' set 86401
+r8_expect_ok "validator accepts persisted 7200" 'SPAWN_INTEGRATE_DRAIN_SECS=7200\n'
+r8_expect_ok "validator normalizes persisted 070000 to 70000 and accepts" 'SPAWN_INTEGRATE_DRAIN_SECS=070000\n'
+r8_expect_ok "validator accepts persisted 86400 (upper bound)" 'SPAWN_INTEGRATE_DRAIN_SECS=86400\n'
+r8_expect_ok "validator accepts persisted 1 (lower bound)" 'SPAWN_INTEGRATE_DRAIN_SECS=1\n'
+r8_expect_ok "validator accepts 9-digit zero-padded 000000001 as 1" 'SPAWN_INTEGRATE_DRAIN_SECS=000000001\n'
+r8_expect_ok "validator passes when the key is absent everywhere" 'OTHER=1\n'
+r8_expect_ok "validator passes with an absent file key and valid capture" 'OTHER=1\n' set 7200
+r8_expect_ok "validator passes with valid file and valid capture" 'SPAWN_INTEGRATE_DRAIN_SECS=7200\n' set 7200
+
+if [ "$r8_fail" -ne 0 ]; then
+  echo "r8-selftest: FAILURES above"
+  exit 1
+fi
+echo "r8-selftest: all 32 helper behavioral cases passed"
+R8SELF
+check "R8 behavioral: trim_ends + read_env found-flag + persisted validator selftest (32 cases)" \
+  bash "$r5_tmpd/r8-selftest.sh" "$r5_tmpd/r8-helpers.fn" "$r5_tmpd/r8-work"
+echo "== R8 static pins done =="
 
 rm -rf "$r5_tmpd"
 
