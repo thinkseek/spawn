@@ -1,0 +1,321 @@
+{
+  "schema_version": 1,
+  "name": "spawn-rust-workspace",
+  "version": 1,
+  "trust_floor": {
+    "protected_paths": [
+      "crates/",
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml",
+      "deploy/"
+    ],
+    "min_sandbox": "strict",
+    "require_static_audit": true,
+    "forbid_empty_tests": true,
+    "max_timeout_s": 3600
+  },
+  "plugins": [
+    {
+      "name": "rust-clippy-runner",
+      "kind": "executable",
+      "entrypoint": "rsi/scenarios/check-clippy.sh",
+      "capabilities": [
+        "clippy",
+        "rustfmt",
+        "cargo"
+      ],
+      "sha256": "c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3"
+    },
+    {
+      "name": "rust-queue-gate-spec",
+      "kind": "gate_spec",
+      "entrypoint": "specs/gates/040-queue-core.gate",
+      "capabilities": [
+        "scenario",
+        "queue-core",
+        "blackbox"
+      ],
+      "sha256": "59040917da0279a759ec7f69bcc08c6e6289432487f2db2663a722e7d840f022"
+    }
+  ],
+  "policies": {
+    "rust_audit_policy": [
+      {
+        "kind": "pass_k_of_n",
+        "k": 1,
+        "n": 1
+      }
+    ],
+    "rust_latency_policy": [
+      {
+        "kind": "metric_guard",
+        "metric": "p99_ms",
+        "op": "le_baseline_ratio",
+        "value": 1.1
+      }
+    ],
+    "rust_red_green_policy": [
+      {
+        "kind": "red_before_green"
+      },
+      {
+        "kind": "pass_k_of_n",
+        "k": 1,
+        "n": 1
+      }
+    ],
+    "rust_test_policy": [
+      {
+        "kind": "pass_k_of_n",
+        "k": 3,
+        "n": 3
+      },
+      {
+        "kind": "retry_on_flake",
+        "max_retries": 1
+      },
+      {
+        "kind": "metric_guard",
+        "metric": "rust_test_count",
+        "op": "ge_baseline_ratio",
+        "value": 0.98
+      }
+    ]
+  },
+  "stages": [
+    {
+      "id": "rust-static-audit",
+      "kind": "static_audit",
+      "depends_on": [],
+      "when_changed": [
+        "crates/**/*.rs",
+        "crates/**/Cargo.toml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 900,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates/**/Cargo.toml"
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_TOOLCHAIN": "1.95.0"
+      },
+      "action": {
+        "kind": "plugin",
+        "plugin": "rust-clippy-runner",
+        "args": [
+          "--workspace",
+          "--all-targets"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "rust-build",
+      "kind": "build",
+      "depends_on": [
+        "rust-static-audit"
+      ],
+      "when_changed": [
+        "crates/**/*.rs",
+        "crates/**/Cargo.toml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 1200,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates/**/Cargo.toml"
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_TOOLCHAIN": "1.95.0"
+      },
+      "action": {
+        "kind": "command",
+        "argv": [
+          "cargo",
+          "build",
+          "--workspace",
+          "--offline",
+          "--locked"
+        ]
+      },
+      "policy": []
+    },
+    {
+      "id": "rust-cargo-tests",
+      "kind": "scenario",
+      "depends_on": [
+        "rust-build"
+      ],
+      "when_changed": [
+        "crates/**/*.rs",
+        "crates/**/Cargo.toml",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 1800,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "Cargo.lock",
+        "crates/**/Cargo.toml"
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_TOOLCHAIN": "1.95.0"
+      },
+      "action": {
+        "kind": "command",
+        "argv": [
+          "cargo",
+          "test",
+          "--workspace",
+          "--offline",
+          "--locked",
+          "--",
+          "--test-threads=1"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 3,
+          "n": 3
+        },
+        {
+          "kind": "retry_on_flake",
+          "max_retries": 1
+        },
+        {
+          "kind": "metric_guard",
+          "metric": "rust_test_count",
+          "op": "ge_baseline_ratio",
+          "value": 0.98
+        }
+      ]
+    },
+    {
+      "id": "rust-queue-core",
+      "kind": "scenario",
+      "depends_on": [
+        "rust-cargo-tests"
+      ],
+      "when_changed": [
+        "crates/spawn-core/**/*.rs",
+        "crates/spawn-cli/**/*.rs",
+        "specs/gates/040-queue-core.gate"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 900,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "plugin",
+        "plugin": "rust-queue-gate-spec",
+        "args": [
+          "--queue",
+          "core"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "rust-red-green",
+      "kind": "scenario",
+      "depends_on": [
+        "rust-cargo-tests"
+      ],
+      "when_changed": [
+        "crates/**/*.rs",
+        "scripts/rsi/failed-tests.awk"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 900,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "scenario",
+        "path": "rsi/scenarios/check-tests.sh"
+      },
+      "policy": [
+        {
+          "kind": "red_before_green"
+        },
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "rust-latency-bench",
+      "kind": "benchmark",
+      "depends_on": [
+        "rust-cargo-tests"
+      ],
+      "when_changed": [
+        "crates/spawn-core/**/*.rs",
+        "crates/spawn-dsl/**/*.rs"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 1200,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "Cargo.lock"
+      ],
+      "env": {
+        "RUSTUP_TOOLCHAIN": "1.95.0"
+      },
+      "action": {
+        "kind": "builtin",
+        "name": "rust-workspace-bench"
+      },
+      "policy": [
+        {
+          "kind": "metric_guard",
+          "metric": "p99_ms",
+          "op": "le_baseline_ratio",
+          "value": 1.1
+        }
+      ]
+    }
+  ],
+  "topo_order": [
+    "rust-static-audit",
+    "rust-build",
+    "rust-cargo-tests",
+    "rust-latency-bench",
+    "rust-queue-core",
+    "rust-red-green"
+  ]
+}

@@ -1,4 +1,5 @@
-//! CLI entrypoint for `spawn-dsl` (`FoldSpec` and `GateSpec` compiler & zero-drift checker).
+//! CLI entrypoint for `spawn-dsl` (`FoldSpec`, `GateSpec`, and Pipeline DSL
+//! compiler & zero-drift checker).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -9,6 +10,7 @@ use std::process::ExitCode;
 
 use spawn_dsl::fold::compile_fold_spec;
 use spawn_dsl::gate_spec::compile_gate_spec;
+use spawn_dsl::pipeline::compile_pipeline;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,6 +27,8 @@ fn main() -> ExitCode {
         (Some("fold"), Some("check")) => run_fold(&args[2..], true),
         (Some("gate"), Some("compile")) => run_gate(&args[2..], false),
         (Some("gate"), Some("check")) => run_gate(&args[2..], true),
+        (Some("pipeline"), Some("compile")) => run_pipeline(&args[2..], false),
+        (Some("pipeline"), Some("check")) => run_pipeline(&args[2..], true),
         _ => {
             eprintln!("spawn-dsl: unknown subcommand");
             print_usage();
@@ -40,7 +44,9 @@ Usage:
   spawn-dsl fold compile <spec.fold> --out-dir <dir>
   spawn-dsl fold check <spec.fold> --out-dir <dir>
   spawn-dsl gate compile <spec.gate> --out-dir <dir>
-  spawn-dsl gate check <spec.gate> --out-dir <dir>"
+  spawn-dsl gate check <spec.gate> --out-dir <dir>
+  spawn-dsl pipeline compile <spec.pipeline> --out-dir <dir>
+  spawn-dsl pipeline check <spec.pipeline> --out-dir <dir>"
     );
 }
 
@@ -224,5 +230,45 @@ fn run_gate(args: &[String], check_only: bool) -> ExitCode {
         (out_dir.join(format!("{stem}.ir.json")), ir_json, false),
         (out_dir.join(format!("{stem}.sh")), bundle.posix_sh, true),
     ];
+    emit_or_check(&artifacts, check_only)
+}
+
+fn run_pipeline(args: &[String], check_only: bool) -> ExitCode {
+    let (spec_path, out_dir) = match parse_spec_and_outdir(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("spawn-dsl pipeline: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let stem = match spec_stem(&spec_path) {
+        Ok(stem) => stem,
+        Err(err) => {
+            eprintln!("spawn-dsl pipeline: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let src = match read_spec_source(&spec_path) {
+        Ok(src) => src,
+        Err(err) => {
+            eprintln!("spawn-dsl pipeline: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let bundle = match compile_pipeline(&src) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            eprintln!(
+                "spawn-dsl pipeline: compile error in `{}`: {err}",
+                spec_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let artifacts = [(
+        out_dir.join(format!("{stem}.ir.json")),
+        bundle.ir_json,
+        false,
+    )];
     emit_or_check(&artifacts, check_only)
 }

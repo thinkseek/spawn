@@ -9,11 +9,13 @@
 # absolute path. It must never `cd` via `$0`, because a copied script would
 # resolve the wrong repository root.
 #
-# Every spec under $PWD/specs/folds and $PWD/specs/gates is compiled into a
-# fresh temporary directory with the locked spawn-dsl CLI. The generated
-# artifacts must be byte-for-byte identical to the committed copies under
-# specs/generated (and the FoldSpec TypeScript must additionally match
-# web/src/generated/folds). Generated POSIX shell scripts pass `sh -n` and
+# Every spec under $PWD/specs/folds, $PWD/specs/gates, and
+# $PWD/specs/pipelines is compiled into a fresh temporary directory with the
+# locked spawn-dsl CLI. The generated artifacts must be byte-for-byte identical
+# to the committed copies under specs/generated (and the FoldSpec TypeScript
+# must additionally match web/src/generated/folds). Pipeline IR is additionally
+# verified through the `pipeline check` zero-drift subcommand. Generated POSIX
+# shell scripts and the specs/pipelines/plugins fixtures pass `sh -n` and
 # `shellcheck -S error`. The self-contained JSON assertion/metric gate is
 # executed; the SPAWN_BIN-backed version gate runs only when an executable
 # SPAWN_BIN is provided.
@@ -37,8 +39,9 @@ die() {
 ROOT=$PWD
 if [ ! -f "$ROOT/Cargo.toml" ] \
     || [ ! -d "$ROOT/specs/folds" ] \
-    || [ ! -d "$ROOT/specs/gates" ]; then
-    die "PWD=$ROOT is not a spawn workspace root (need Cargo.toml, specs/folds, specs/gates); invoke check-dsl-drift.sh with the candidate tree as \$PWD"
+    || [ ! -d "$ROOT/specs/gates" ] \
+    || [ ! -d "$ROOT/specs/pipelines" ]; then
+    die "PWD=$ROOT is not a spawn workspace root (need Cargo.toml, specs/folds, specs/gates, specs/pipelines); invoke check-dsl-drift.sh with the candidate tree as \$PWD"
 fi
 
 # Compile one spec with the locked, offline spawn-dsl binary. All arguments
@@ -81,17 +84,40 @@ for spec in "$ROOT"/specs/gates/*.gate; do
     gate_count=$((gate_count + 1))
 done
 
+pipeline_count=0
+for spec in "$ROOT"/specs/pipelines/*.pipeline; do
+    [ -e "$spec" ] || die "no PipelineSpec files found under $ROOT/specs/pipelines"
+    stem=$(basename "$spec" .pipeline)
+    dsl pipeline compile "$spec" --out-dir "$TMP_DIR/pipelines"
+    generated="$TMP_DIR/pipelines/$stem.ir.json"
+    committed="$ROOT/specs/generated/pipelines/$stem.ir.json"
+    if ! cmp -s "$generated" "$committed"; then
+        die "Pipeline IR drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- pipeline compile $spec --out-dir $ROOT/specs/generated/pipelines"
+    fi
+    # The check subcommand must independently agree with the committed golden.
+    dsl pipeline check "$spec" --out-dir "$ROOT/specs/generated/pipelines" >/dev/null \
+        || die "pipeline check reported drift for $spec"
+    pipeline_count=$((pipeline_count + 1))
+done
+
 # Every generated script (committed and freshly compiled) must parse under
 # POSIX sh.
 for script in "$ROOT"/specs/generated/gates/*.sh "$TMP_DIR"/gates/*.sh; do
     sh -n "$script" || die "sh -n failed for $script"
 done
 
+# The pipeline plugin fixtures are POSIX shell entrypoints too.
+for script in "$ROOT"/specs/pipelines/plugins/*.sh; do
+    [ -e "$script" ] || continue
+    sh -n "$script" || die "sh -n failed for pipeline plugin fixture $script"
+done
+
 # ShellCheck error-level sweep when the tool is available in the environment.
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -S error "$ROOT/rsi/scenarios/check-dsl-drift.sh" \
         "$ROOT"/specs/generated/gates/*.sh \
-        || die "shellcheck -S error reported findings in the drift harness or generated gates"
+        "$ROOT"/specs/pipelines/plugins/*.sh \
+        || die "shellcheck -S error reported findings in the drift harness, generated gates, or pipeline plugin fixtures"
 fi
 
 # Execute the self-contained JSON path/metric gate (python3 only).
@@ -105,4 +131,4 @@ if [ -n "${SPAWN_BIN:-}" ] && [ -x "$SPAWN_BIN" ]; then
         || die "generated check-version.sh failed against SPAWN_BIN=$SPAWN_BIN"
 fi
 
-echo "check-dsl-drift: OK — $fold_count FoldSpec(s) and $gate_count GateSpec(s) zero-drift; generated scripts syntax-checked; check-json-metric passed"
+echo "check-dsl-drift: OK — $fold_count FoldSpec(s), $gate_count GateSpec(s), and $pipeline_count PipelineSpec(s) zero-drift; generated scripts and pipeline plugin fixtures syntax-checked; check-json-metric passed"
