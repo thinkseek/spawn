@@ -1558,8 +1558,8 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
 mod tests {
     use serde_json::{Value, json};
     use spawn_core::node_proto::agent::{
-        self, AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, HERDR_VERSION,
-        Ineligible, SANDBOX_LABEL, SANDBOX_POOL,
+        self, AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, CONTEXT_PACK,
+        CONTEXT_PACK_VERSION, HERDR_VERSION, Ineligible, SANDBOX_LABEL, SANDBOX_POOL,
     };
     use spawn_core::node_proto::agent_events::{NodeAgentEventsPush, ledger_payload};
     use spawn_core::node_proto::grant::{
@@ -1609,12 +1609,14 @@ mod tests {
     const JOB: &str = "agent-0123456789abcdef";
     const BASE: &str = "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c";
 
-    /// The versions of a node whose agent probes all passed.
-    const PROBED: [(&str, &str); 4] = [
+    /// The versions of a node whose agent probes all passed, the context
+    /// pack last: `PROBED[..4]` is a node older than Phase 2A.
+    const PROBED: [(&str, &str); 5] = [
         ("spawn-node", "ar5c"),
         (HERDR_VERSION, "0.4.1"),
         (AGENT_RUNTIME, AGENT_RUNTIME_VERSION),
         (AGENT_JAIL, "bwrap 0.9.0"),
+        (CONTEXT_PACK, CONTEXT_PACK_VERSION),
     ];
 
     /// A spec as spawn-node posts it after its probes: `versions`, the
@@ -2102,21 +2104,41 @@ mod tests {
         assert_eq!(ledger.observed(&session).len(), 2);
     }
 
-    /// The Rust and the SQL placement agree, row by row: `agent::eligible`
-    /// is `Ok` exactly when `spawn_node_place` gives a cost, for an
-    /// unattended job and for jobs attended on a node, with room to spare.
+    /// [`agent_job`] carrying a task's context pack (Phase 2A): its
+    /// `inputs.context_digest` and the one `context_pack` artifact of that
+    /// digest, as admission wants them together.
+    fn packed_job(job_id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
+        let pack = format!("sha256:{}", "e".repeat(64));
+        let mut job = agent_job(job_id, attended_on);
+        job.spec["inputs"]["context_digest"] = json!(pack);
+        job.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                            "url": format!("/node/v1/artifacts/{pack}")}]);
+        job
+    }
+
+    /// The Rust and the SQL placement agree, row by row:
+    /// `agent::eligible_for_context` is `Ok` exactly when
+    /// `spawn_node_place` gives a cost, for an unattended job, for jobs
+    /// attended on a node, and for one carrying a context pack (which a
+    /// node older than Phase 2A is refused), with room to spare.
     #[test]
     fn agent_eligible_and_spawn_node_place_agree() {
         let ledger = Ledger::new("remote_agent_parity");
         let jobs = [
-            ("agent-unattended-0001", None),
-            ("agent-on-mac24-00001", Some("mac24")),
-            ("agent-on-n252-000001", Some("n252")),
+            ("agent-unattended-0001", None, false),
+            ("agent-on-mac24-00001", Some("mac24"), false),
+            ("agent-on-n252-000001", Some("n252"), false),
+            ("agent-with-a-pack-01", None, true),
         ];
-        for (job_id, attended_on) in jobs {
+        for (job_id, attended_on, packed) in jobs {
+            let job = if packed {
+                packed_job(job_id, attended_on)
+            } else {
+                agent_job(job_id, attended_on)
+            };
             ledger
                 .store
-                .remote_job_enqueue(&agent_job(job_id, attended_on))
+                .remote_job_enqueue(&job)
                 .expect("enqueue an agent job");
         }
         let linux = [SANDBOX_LABEL, "os:linux"];
@@ -2149,6 +2171,11 @@ mod tests {
             ),
             ("no engine", spec_of("n252", 12, 0, &linux, &PROBED)),
             ("no versions", spec_of("n252", 12, 8, &linux, &[])),
+            // Phase 2A: everything an agent job needs, and no pack.
+            (
+                "no context pack",
+                spec_of("n252", 12, 8, &linux, &PROBED[..4]),
+            ),
         ];
         let avail = json!({"agent_claude": 8, "gate_sandbox": 12,
                            "tmpfs_mb": 1_048_576, "scratch_mb": 0});
@@ -2156,10 +2183,10 @@ mod tests {
         let mut checked = 0;
         for (row, spec) in &rows {
             let spec_json = serde_json::to_value(spec).unwrap();
-            for (job_id, attended_on) in jobs {
+            for (job_id, attended_on, packed) in jobs {
                 let attendance = attended_on
                     .map_or(Attendance::Unattended, |node| Attendance::Attended { node });
-                let rust = agent::eligible(spec, "claude", attendance);
+                let rust = agent::eligible_for_context(spec, "claude", attendance, packed);
                 // The placement, and the 5A filter the beat's scan applies
                 // before its limit.
                 let answer = admin
@@ -2187,6 +2214,37 @@ mod tests {
         assert_eq!(
             agent::eligible(&rows[1].1, "claude", Attendance::Unattended),
             Err(Ineligible::Unisolated)
+        );
+    }
+
+    /// Phase 2A: a node that unpacks no context pack runs every agent job
+    /// that carries none, and no job that carries one; a node that does
+    /// runs both.
+    #[test]
+    fn a_node_older_than_phase_2a_takes_only_the_jobs_with_no_pack() {
+        let linux = [SANDBOX_LABEL, "os:linux"];
+        let older = spec_of("n252", 12, 8, &linux, &PROBED[..4]);
+        let packing = spec_of("n252", 12, 8, &linux, &PROBED);
+        assert!(!agent::supports_context_pack(&older));
+        assert!(agent::supports_context_pack(&packing));
+        for (spec, packed, want) in [
+            (&older, false, Ok(())),
+            (&older, true, Err(Ineligible::NoContextPack)),
+            (&packing, false, Ok(())),
+            (&packing, true, Ok(())),
+        ] {
+            assert_eq!(
+                agent::eligible_for_context(spec, "claude", Attendance::Unattended, packed),
+                want,
+                "{}, pack {packed}",
+                spec.name
+            );
+        }
+        // The pack is asked of nothing else: an older node is refused for
+        // want of the pack only, never for want of the jail.
+        assert_eq!(
+            agent::eligible(&older, "claude", Attendance::Unattended),
+            Ok(())
         );
     }
 

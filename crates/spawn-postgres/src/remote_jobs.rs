@@ -168,6 +168,27 @@ pub struct DeliveryFence<'a> {
     pub session_id: &'a str,
 }
 
+/// What a remote delivery of a task was built from, which the ledger
+/// checks is still so before it queues the job. Each `None` asks nothing
+/// of that one, so a caller fences only what it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteDeliveryFence<'a> {
+    /// The agent's returned-work generation, read before the job's base
+    /// was published ([`PostgresStore::agent_remote_return_gen`]): a
+    /// return recorded since leaves the base behind that work (AR-5C).
+    pub returned_gen: Option<i64>,
+    /// The digest of the task's latest contract when its context pack was
+    /// built (`Some("")` when it read none): a contract revised or
+    /// attached since would leave the pack stale. A contracted task
+    /// delivered without one named at all is refused (22023), so it is
+    /// never delivered unfenced (Phase 2A).
+    pub contract_digest: Option<&'a str>,
+    /// The agent's sealed-handoff generation when its resident memory was
+    /// folded (`spawn_agent_handoff_gen`): a handoff a local sibling
+    /// sealed since would leave that memory stale (Phase 2A).
+    pub handoff_seq: Option<i64>,
+}
+
 /// A node's return of an agent job, as
 /// [`PostgresStore::remote_return_commit`] records it.
 #[derive(Debug)]
@@ -2157,8 +2178,8 @@ impl PostgresStore {
     /// queued, when the task is not `assigned` or `revise`, or is no longer
     /// the task `fence` read (its revision, its worker). A contracted task
     /// is refused (22023): it goes only through
-    /// [`Self::task_delivered_remote_fenced_contract`], which names the
-    /// contract its context pack was built from.
+    /// [`Self::task_delivered_remote_as_built`], which names the contract
+    /// its context pack was built from.
     pub fn task_delivered_remote(
         &self,
         task: i64,
@@ -2171,49 +2192,53 @@ impl PostgresStore {
     /// [`Self::task_delivered_remote`], fenced on the agent's work returned
     /// from a node too (AR-5C): false, with nothing queued, while a
     /// publication of such work of the agent's is reserved, or when
-    /// `expected_remote_gen` (its [`Self::agent_remote_return_gen`] read
-    /// before the job's base was published) is no longer current, since the
-    /// base would be behind that work. `None` asks only the first. A
-    /// contracted task is refused here too (22023).
+    /// `returned_gen` (its [`Self::agent_remote_return_gen`] read before
+    /// the job's base was published) is no longer current, since the base
+    /// would be behind that work. `None` asks only the first. A contracted
+    /// task is refused here too (22023).
     pub fn task_delivered_remote_fenced(
         &self,
         task: i64,
         fence: &DeliveryFence<'_>,
         job: &RemoteJobSpec,
-        expected_remote_gen: Option<i64>,
+        returned_gen: Option<i64>,
     ) -> Result<bool, StoreError> {
-        self.task_delivered_remote_fenced_contract(task, fence, job, expected_remote_gen, None)
+        self.task_delivered_remote_as_built(
+            task,
+            fence,
+            job,
+            &RemoteDeliveryFence {
+                returned_gen,
+                ..RemoteDeliveryFence::default()
+            },
+        )
     }
 
-    /// [`Self::task_delivered_remote_fenced`], fenced on the task's
-    /// contract too (Phase 2A): false, with nothing queued, unless the
-    /// task's latest contract is still `expected_contract_digest` (the one
-    /// its context pack was built from; `Some("")` when the delivery read
-    /// no contract), so a contract revised or attached while the job was
-    /// built never goes with a stale pack. `None` asks nothing of it, and
-    /// is refused for a task that has one (22023): a contracted task is
-    /// never delivered unfenced.
-    pub fn task_delivered_remote_fenced_contract(
+    /// [`Self::task_delivered_remote`] fenced on everything the delivery
+    /// was built from ([`RemoteDeliveryFence`]): false, with nothing
+    /// queued, when any of it has moved since, so a job never goes with a
+    /// stale pack or a stale memory.
+    pub fn task_delivered_remote_as_built(
         &self,
         task: i64,
         fence: &DeliveryFence<'_>,
         job: &RemoteJobSpec,
-        expected_remote_gen: Option<i64>,
-        expected_contract_digest: Option<&str>,
+        built: &RemoteDeliveryFence<'_>,
     ) -> Result<bool, StoreError> {
         let job =
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
             .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7)",
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &task,
                     &fence.revisions,
                     &fence.agent_id,
                     &fence.session_id,
                     &job,
-                    &expected_remote_gen,
-                    &expected_contract_digest,
+                    &built.returned_gen,
+                    &built.contract_digest,
+                    &built.handoff_seq,
                 ],
             )?
             .get(0))

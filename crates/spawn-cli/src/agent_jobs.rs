@@ -684,7 +684,7 @@ fn deliver_remote(
     // not hold refuses the delivery with nothing published or queued.
     let context =
         crate::deliver::remote_context(store, root, &facts.agent_id, task, held.as_ref())?;
-    let footer = Footer::of(context.as_ref());
+    let footer = Footer::of(context.pack.as_ref());
     // Validate the prompt without the main-sync block first: a brief (or
     // review) that cannot fit the inline cap is refused before any mirror
     // merge or baseline publication runs. The final prompt, with the
@@ -700,8 +700,15 @@ fn deliver_remote(
     )?;
     let prompt = task_prompt_with(task, &facts, Some(&base.main_sync), footer)?;
     let mut artifacts = vec![base.baseline.clone()];
-    if let Some(context) = context {
-        let pack = publish_context(root, source, &base.base, held.as_ref(), context, lookup)?;
+    if let Some(packed_context) = context.pack {
+        let pack = publish_context(
+            root,
+            source,
+            &base.base,
+            held.as_ref(),
+            packed_context,
+            lookup,
+        )?;
         artifacts.push(pack);
     }
     let job_id = crate::integrate::agent_job_id(&base.base);
@@ -734,17 +741,18 @@ fn deliver_remote(
             facts.mission_id
         ));
     }
-    // The contract its pack was built from, or none: a contract revised or
-    // attached meanwhile leaves the job unqueued.
+    // What this delivery was built from: the contract its pack came from
+    // (or none), the agent's returned work, and the log its resident
+    // memory was folded from. Any of it moved meanwhile leaves the job
+    // unqueued, for a later pass to build afresh.
     let packed = held.map(|held| held.digest.to_string()).unwrap_or_default();
+    let built = spawn_postgres::RemoteDeliveryFence {
+        returned_gen: Some(expected_gen),
+        contract_digest: Some(packed.as_str()),
+        handoff_seq: Some(context.memory_seq),
+    };
     let delivered = store
-        .task_delivered_remote_fenced_contract(
-            task,
-            &facts.fence(),
-            &spec,
-            Some(expected_gen),
-            Some(packed.as_str()),
-        )
+        .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
         return Err(undelivered(task));

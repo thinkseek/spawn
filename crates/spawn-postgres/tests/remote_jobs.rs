@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
     Committed, DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction,
-    NodeEnroll, NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind,
-    RemoteJobProgress, RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
+    NodeEnroll, NodeReturn, NodeStatus, PostgresStore, Publication, RemoteDeliveryFence,
+    RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState, Reservation, ReturnState,
+    ReturnWriter,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2435,13 +2436,26 @@ fn result_pending_grace_renews_while_live_up_to_bounded_cap() {
 // AR-5C: agent jobs, hardware-aware placement, spill.
 
 /// The spec of a node whose agent probes passed (spawn-hc, agent runtime
-/// 2, the jail) and that its operator labelled namespace-sandboxed.
+/// 2, the context pack, the jail) and that its operator labelled
+/// namespace-sandboxed.
 fn agent_spec(name: &str) -> Value {
     json!({"v": 1, "name": name, "cell_id": "c0", "labels": ["sandbox:namespace"],
            "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
            "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
            "tmpfs_budget_mb": 1_048_576, "holds": {},
-           "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2", "agent-jail": "bwrap 0.9.0"}})
+           "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2", "agent-jail": "bwrap 0.9.0",
+                        "context-pack": "1"}})
+}
+
+/// [`agent_spec`] of a node older than Phase 2A: everything an agent job
+/// needs but the context pack.
+fn agent_spec_without_pack(name: &str) -> Value {
+    let mut spec = agent_spec(name);
+    spec["versions"]
+        .as_object_mut()
+        .expect("its versions")
+        .remove("context-pack");
+    spec
 }
 
 /// Mac24's spec: spawn-hc and agent runtime 2, no jail, no gates.
@@ -5965,16 +5979,102 @@ fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, S
         .to_string();
     assert!(
         store
-            .task_delivered_remote_fenced_contract(
+            .task_delivered_remote_as_built(
                 task,
                 &worker_fence(&worker),
                 &agent,
-                None,
-                Some(digest.as_str()),
+                &RemoteDeliveryFence {
+                    contract_digest: Some(digest.as_str()),
+                    ..RemoteDeliveryFence::default()
+                },
             )
             .expect("delivered with its context")
     );
     (task, worker)
+}
+
+/// Phase 2A: a remote delivery carries its resident's memory, folded from
+/// the handoffs its agent had sealed when the job was built
+/// (`spawn_agent_handoff_gen` over the very rows the fold read). A handoff
+/// a local sibling seals in between leaves that memory stale, so the
+/// delivery answers false and queues nothing, and the task stays as it
+/// was; named as the log stands then, the same job goes.
+#[test]
+fn a_handoff_sealed_since_the_memory_was_read_leaves_the_delivery_unqueued() {
+    use common::coord::{contract, sealed};
+    let (store, schema) = store("rj_memory_fence");
+    let mut client = admin(&schema);
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("memory fence", &json!([source]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "the turn before", "default")
+        .expect("the sibling task");
+    let next = store
+        .task_assign(mission, "resident", "core", "fix it on a node", "default")
+        .expect("the task to deliver");
+    let worker = worker_of(&store, next);
+    let agent = worker.1.clone();
+    let mut handoff_gen = || -> i64 {
+        sql_scalar(
+            &mut client,
+            "the agent's handoff generation",
+            "select spawn_agent_handoff_gen($1)",
+            &[&agent],
+        )
+    };
+    let before = handoff_gen();
+    assert_eq!(before, 0, "its agent has sealed none yet");
+    // The sibling's own turn is sealed here, as a local delivery of it
+    // reports: the agent's memory moves with it.
+    let held = contract(sibling, mission, source, 1, &[]);
+    store.task_contract(&held).expect("contracted");
+    store.task_delivered(sibling, 1).expect("delivered");
+    assert!(
+        store
+            .task_reported_handoff(&sealed(sibling, &held))
+            .expect("the sibling's handoff is sealed")
+    );
+    let after = handoff_gen();
+    assert!(after > before, "the log moved: {after} > {before}");
+    let job = "agent-memory-00000001";
+    let mut spec = agent_job(job, None);
+    spec.task_id = Some(next);
+    spec.mission_id = Some(mission);
+    let fence = worker_fence(&worker);
+    let deliver = |seq: i64| {
+        store
+            .task_delivered_remote_as_built(
+                next,
+                &fence,
+                &spec,
+                &RemoteDeliveryFence {
+                    handoff_seq: Some(seq),
+                    ..RemoteDeliveryFence::default()
+                },
+            )
+            .expect("answered")
+    };
+    assert!(!deliver(before), "the memory the job packed is stale");
+    assert!(
+        store.remote_job(job).expect("the ledger").is_none(),
+        "nothing queued"
+    );
+    let mut state_of = || -> String {
+        sql_scalar(
+            &mut client,
+            "the task's state",
+            "select state from mission_tasks where id = $1",
+            &[&next],
+        )
+    };
+    assert_eq!(state_of(), "assigned", "nothing moved");
+    assert!(deliver(after), "the memory as the log stands now");
+    assert!(store.remote_job(job).expect("the ledger").is_some());
+    assert_eq!(state_of(), "delivered");
 }
 
 /// Phase 2A: a remote delivery goes only under the contract its context
@@ -6005,12 +6105,14 @@ fn a_contract_attached_or_revised_meanwhile_leaves_a_remote_delivery_unqueued() 
                                               "size": 2048,
                                               "url": format!("/node/v1/artifacts/{pack}")}]);
         let delivered = store
-            .task_delivered_remote_fenced_contract(
+            .task_delivered_remote_as_built(
                 task,
                 &worker_fence(&worker),
                 &agent,
-                None,
-                Some(packed),
+                &RemoteDeliveryFence {
+                    contract_digest: Some(packed),
+                    ..RemoteDeliveryFence::default()
+                },
             )
             .expect("answered");
         let queued = store.remote_job(job).expect("the ledger").is_some();
@@ -6054,6 +6156,74 @@ fn a_contract_attached_or_revised_meanwhile_leaves_a_remote_delivery_unqueued() 
     assert!(
         deliver("agent-fence-0003", &latest()),
         "the latest one read"
+    );
+}
+
+/// Phase 2A: a job carrying a task's context pack is placed only on a
+/// node that unpacks one (`versions["context-pack"]`). A node older than
+/// Phase 2A at agent runtime 2 is admitted, placed and granted every job
+/// that carries none, and refused every job that carries a pack: by
+/// `spawn_node_admits`, by `spawn_node_place`, and so by its beat.
+#[test]
+fn a_node_that_unpacks_no_context_pack_is_granted_no_pack_bearing_job() {
+    let (store, schema) = store("rj_context_pack_place");
+    let mut client = admin(&schema);
+    let older = agent_spec_without_pack("n199");
+    let packing = agent_spec("n252");
+    let (plain, packed) = ("agent-plain-00000001", "agent-packed-0000001");
+    let pack = format!("sha256:{}", "e".repeat(64));
+    store
+        .remote_job_enqueue(&agent_job(plain, None))
+        .expect("a job with no pack");
+    let mut bearing = agent_job(packed, None);
+    bearing.spec["inputs"]["context_digest"] = json!(pack);
+    bearing.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                            "url": format!("/node/v1/artifacts/{pack}")}]);
+    store
+        .remote_job_enqueue(&bearing)
+        .expect("a job carrying a pack");
+    let avail = json!({"agent_claude": 8, "gate_sandbox": 12,
+                       "tmpfs_mb": 1_048_576, "scratch_mb": 0});
+    // What the ledger says of one (node, job): admitted at all, and placed
+    // with a cost.
+    let mut takes = |spec: &Value, job: &str| -> (bool, bool) {
+        let name = spec["name"].as_str().expect("its name").to_string();
+        let row = client
+            .query_one(
+                "select spawn_node_admits($1, $2, j), p.o_cost is not null
+                   from spawn_remote_jobs j
+                  cross join lateral spawn_node_place($1, $2, $3, '{}'::text[], 0, j) p
+                  where j.job_id = $4",
+                &[&name, spec, &avail, &job],
+            )
+            .expect("spawn_node_admits");
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(takes(&older, plain), (true, true), "no pack asked of it");
+    assert_eq!(
+        takes(&older, packed),
+        (false, false),
+        "a pack it unpacks not"
+    );
+    assert_eq!(
+        takes(&packing, plain),
+        (true, true),
+        "a packing node, plain"
+    );
+    assert_eq!(takes(&packing, packed), (true, true), "and with its pack");
+    // Its beat says the same: the older node leases the plain job only,
+    // and the node that unpacks a pack takes the one left.
+    let older_id = enroll_with(&store, "n199", 61, &older);
+    let packing_id = enroll_with(&store, "n252", 62, &packing);
+    assert_eq!(
+        grants(&idle_beat(&store, &older_id, 1)),
+        vec![(plain.to_string(), 1)],
+        "the older node leases what carries no pack"
+    );
+    assert_eq!(
+        grants(&idle_beat(&store, &packing_id, 1)),
+        vec![(packed.to_string(), 1)],
+        "and the pack-bearing job waits for a node that unpacks it"
     );
 }
 

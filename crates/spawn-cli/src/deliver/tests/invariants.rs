@@ -35,6 +35,20 @@ impl Sources for FakeSources {
     }
 }
 
+/// What a check reads when the host itself cannot answer: every read is
+/// an error (a damaged record, a mirror that cannot be held).
+struct FailingSources;
+
+impl Sources for FailingSources {
+    fn object(&self, digest: &Sha256) -> Result<Option<Vec<u8>>, String> {
+        Err(format!("the context store holds {digest} damaged"))
+    }
+
+    fn registry(&self) -> Result<Option<Vec<u8>>, String> {
+        Err("the mirror is not held".to_string())
+    }
+}
+
 fn paths(texts: &[&str]) -> BTreeSet<RepoPath> {
     texts
         .iter()
@@ -79,7 +93,7 @@ fn a_task_571_shaped_change_to_a_protected_path_is_refused_before_the_gate() {
     let contract = contract(&[Invariant::ProtectedPathsUntouched { list }]);
     let touched = paths(&["web/public/sw.js", "web/src/app.js", "web/test/app.test.js"]);
     assert_eq!(
-        check(&contract, &touched, &BTreeSet::new(), &sources),
+        check(&contract, &touched, &BTreeSet::new(), &sources).expect("checked"),
         [Violation::Protected {
             list,
             paths: paths(&["web/public/sw.js"]).into_iter().collect(),
@@ -91,7 +105,8 @@ fn a_task_571_shaped_change_to_a_protected_path_is_refused_before_the_gate() {
         &touched,
         &BTreeSet::new(),
         &FakeSources::default(),
-    );
+    )
+    .expect("checked");
     assert!(
         matches!(unread.as_slice(), [Violation::ProtectedListUnreadable { list: named, .. }] if *named == list),
         "a list nobody holds protects nothing, so it refuses: {unread:?}"
@@ -109,7 +124,7 @@ fn a_5e13f115_shaped_unregistered_file_is_refused_before_the_gate() {
         ..FakeSources::default()
     };
     assert_eq!(
-        check(&contract, &touched, &new, &unregistered),
+        check(&contract, &touched, &new, &unregistered).expect("checked"),
         [Violation::Unregistered {
             paths: new.iter().cloned().collect()
         }]
@@ -118,13 +133,19 @@ fn a_5e13f115_shaped_unregistered_file_is_refused_before_the_gate() {
         registry: Some(registry(&[new_file])),
         ..FakeSources::default()
     };
-    assert!(check(&contract, &touched, &new, &registered).is_empty());
+    assert!(
+        check(&contract, &touched, &new, &registered)
+            .expect("checked")
+            .is_empty()
+    );
     let excluded = paths(&["target/debug/build.log"]);
     assert!(
-        check(&contract, &excluded, &excluded, &unregistered).is_empty(),
+        check(&contract, &excluded, &excluded, &unregistered)
+            .expect("checked")
+            .is_empty(),
         "the registry's boundary excludes build output"
     );
-    let missing = check(&contract, &touched, &new, &FakeSources::default());
+    let missing = check(&contract, &touched, &new, &FakeSources::default()).expect("checked");
     assert!(
         matches!(missing.as_slice(), [Violation::RegistryUnreadable { .. }]),
         "{missing:?}"
@@ -136,6 +157,7 @@ fn a_5e13f115_shaped_unregistered_file_is_refused_before_the_gate() {
             &BTreeSet::new(),
             &FakeSources::default()
         )
+        .expect("checked")
         .is_empty(),
         "nothing added: the registry is not read"
     );
@@ -155,7 +177,8 @@ fn a_change_outside_the_tasks_leases_is_refused_before_the_gate() {
             &touched,
             &BTreeSet::new(),
             &FakeSources::default()
-        ),
+        )
+        .expect("checked"),
         [Violation::OutsideLeases {
             paths: paths(&["cratesx/a.rs", "docs/design.md"])
                 .into_iter()
@@ -177,4 +200,32 @@ fn the_added_files_are_those_the_head_holds_and_the_base_does_not() {
     let touched = paths(&["a.rs", "b.rs", "gone.rs"]);
     assert_eq!(added(&touched, &head, &base), Ok(paths(&["b.rs"])));
     assert_eq!(REGISTRY, "docs/feature-map/registry.json");
+}
+
+/// A read the host itself could not make is no violation of the worker's:
+/// the check hands back an error, so the seal waits for a later pass
+/// rather than refuse a draft for want of a list or a registry.
+#[test]
+fn a_source_the_host_cannot_read_is_an_error_not_a_violation() {
+    let list = Sha256::of(PROTECTED);
+    let protected = contract(&[Invariant::ProtectedPathsUntouched { list }]);
+    let touched = paths(&["web/public/sw.js"]);
+    let unread = check(&protected, &touched, &BTreeSet::new(), &FailingSources);
+    assert!(
+        matches!(&unread, Err(why) if why.contains("damaged")),
+        "{unread:?}"
+    );
+    let covers = contract(&[Invariant::RegistryCoversFiles]);
+    let new_file = paths(&["crates/spawn-cli/src/deliver/new_module.rs"]);
+    let unheld = check(&covers, &new_file, &new_file, &FailingSources);
+    assert!(
+        matches!(&unheld, Err(why) if why.contains("not held")),
+        "{unheld:?}"
+    );
+    // A source that answers with nothing is the worker's refusal still.
+    let absent = check(&covers, &new_file, &new_file, &FakeSources::default()).expect("checked");
+    assert!(
+        matches!(absent.as_slice(), [Violation::RegistryUnreadable { .. }]),
+        "{absent:?}"
+    );
 }

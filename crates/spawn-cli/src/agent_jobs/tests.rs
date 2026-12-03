@@ -908,15 +908,15 @@ impl World {
     }
 }
 
-/// Enroll the agent node `n252` (spawn-hc, agent runtime 2, the jail,
-/// namespace-sandboxed); its id.
+/// Enroll the agent node `n252` (spawn-hc, agent runtime 2, the context
+/// pack, the jail, namespace-sandboxed); its id.
 fn enroll(store: &PostgresStore) -> String {
     let spec = json!({"v": 1, "name": "n252", "cell_id": "c0", "labels": ["sandbox:namespace"],
                       "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
                       "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
                       "tmpfs_budget_mb": 1_048_576, "holds": {},
                       "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2",
-                                   "agent-jail": "bwrap 0.9.0"}});
+                                   "agent-jail": "bwrap 0.9.0", "context-pack": "1"}});
     let (token, pubkey) = ([36_u8; 32], [136_u8; 32]);
     store
         .node_enroll_token("n252", None, &token, 600_000)
@@ -1942,6 +1942,81 @@ fn a_return_on_its_base_or_with_no_base_known_is_never_sealed() {
     assert!(
         matches!(&unknown, Err(why) if why.contains("base is not known")),
         "{unknown:?}"
+    );
+}
+
+/// A return that does not descend from the base it was delivered on is
+/// never sealed. The controller's marker-pollution guard hands back a
+/// conflicted merge's first parent as the head when its agent returned the
+/// merge unchanged, and that parent's `.spawn/handoff.json` is an earlier
+/// turn's however its blob differs from the merge's. The normal collection
+/// and a recovery through `settle_reserved` both report through this one
+/// seal, so the refusal holds whichever hands the return over.
+#[test]
+fn a_return_behind_its_delivery_base_is_refused_and_never_sealed() {
+    let world = World::new("contracted_behind_base", "Fix the parser.");
+    let contract = world.contract(&[dir_lease("src")], true);
+    let mirror = world.mirror();
+    // The revision tip its branch already holds, and the controller's
+    // merge over it: each commits a handoff of its own, so the two blobs
+    // differ and only the history tells them apart.
+    let clone = world.dir.0.join("conflicted-work");
+    let path = clone.to_string_lossy().to_string();
+    git(&["clone", "-q", &world.source, &path]);
+    git(&["-C", &path, "checkout", "-q", "-b", "conflicted"]);
+    let wrote = |name: &str, text: &str| {
+        let file = clone.join(name);
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+        std::fs::write(file, text).expect("write");
+    };
+    // The one file a contracted task's agent is told to commit.
+    let handoff = ".spawn/handoff.json";
+    wrote("src/fix.rs", "pub fn fixed() {}\n");
+    wrote(
+        handoff,
+        &handoff_draft(&contract, "The turn before this one."),
+    );
+    commit_in(&path, "the revision tip");
+    let tip = git(&["-C", &path, "rev-parse", "HEAD"]);
+    wrote(
+        handoff,
+        &handoff_draft(&contract, "The controller's own merge."),
+    );
+    commit_in(&path, "the conflicted merge");
+    let merge = git(&["-C", &path, "rev-parse", "HEAD"]);
+    git(&["-C", &path, "push", "-q", &world.source, "conflicted"]);
+    let held = mirror.to_string_lossy().to_string();
+    git(&[
+        "--git-dir",
+        &held,
+        "fetch",
+        "-q",
+        &world.source,
+        "+refs/heads/conflicted:refs/heads/conflicted",
+    ]);
+    let report = |base: &str, head: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        crate::deliver::remote_report(
+            &world.store,
+            &world.root(),
+            &mirror,
+            world.task,
+            Some(base),
+            head,
+            deadline,
+        )
+    };
+    let behind = report(&merge, &tip);
+    assert!(
+        matches!(&behind, Ok(RemoteReport::Refused(why)) if why.contains("does not descend")),
+        "{behind:?}"
+    );
+    assert!(world.records("task.reported").is_empty(), "never sealed");
+    // Not vacuous: the same two commits the right way round are read on.
+    let ahead = report(&tip, &merge);
+    assert!(
+        !matches!(&ahead, Ok(RemoteReport::Refused(why)) if why.contains("does not descend")),
+        "{ahead:?}"
     );
 }
 

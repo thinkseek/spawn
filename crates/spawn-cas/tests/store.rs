@@ -226,6 +226,68 @@ fn a_foreign_directory_is_never_a_store() {
     assert!(scratch.join("missing/deeper").join(CAS_MARKER).is_file());
 }
 
+/// `pin_add` keeps every writer's addition: the pin is read, unioned and
+/// replaced under one hold of the pin lock, so eight threads adding a
+/// digest each to one pin leave all eight named, and a pin that is not
+/// there yet is made by the first of them. A read-then-write of the same
+/// shape (`pin`) is what that replaces.
+#[test]
+fn pin_add_unions_what_every_writer_adds() {
+    let scratch = Scratch::new("pin-add");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open"));
+    let digests: Vec<Digest> = (0..8u8)
+        .map(|n| {
+            store
+                .put_bytes(NS_ARTIFACTS, &[n])
+                .expect("put one of them")
+        })
+        .collect();
+    // Added at once to a pin nobody wrote yet.
+    let threads: Vec<_> = digests
+        .iter()
+        .cloned()
+        .map(|digest| {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                store
+                    .pin_add("context", "task-612", std::slice::from_ref(&digest))
+                    .expect("add one digest");
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("a writer");
+    }
+    let pinned = store.pinned().expect("pinned");
+    for digest in &digests {
+        assert!(pinned.contains(digest), "{digest} survived");
+    }
+    assert_eq!(pinned.len(), digests.len(), "and nothing else is pinned");
+    // Added again: the pin keeps what it had, and names each one once.
+    store
+        .pin_add("context", "task-612", std::slice::from_ref(&digests[0]))
+        .expect("add one again");
+    let text = fs::read_to_string(scratch.join("cas/pins/context/task-612")).expect("the pin");
+    assert_eq!(text.lines().count(), digests.len(), "{text}");
+    assert_eq!(store.pinned().expect("pinned").len(), digests.len());
+    // No temporary is left beside it, and the names are checked as
+    // `pin`'s are.
+    let names: Vec<_> = fs::read_dir(scratch.join("cas/pins/context"))
+        .expect("dir")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(matches!(
+        store.pin_add(".hidden", "x", &digests[..1]),
+        Err(CasError::BadName { .. })
+    ));
+    assert!(matches!(
+        store.pin_add("x", "a/b", &digests[..1]),
+        Err(CasError::BadName { .. })
+    ));
+}
+
 #[test]
 fn pins_are_whole_files_of_prefixed_digests_with_checked_names() {
     let scratch = Scratch::new("pins");
