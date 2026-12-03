@@ -5,9 +5,19 @@
 #   deploy/test-controller.sh
 #
 # Covered: a build is the commit's tree, read-only, with web/node_modules
-# copied in (and refused when installed from another lockfile); the switch
-# is atomic (a reader resolving the symlink in a loop never misses, while
-# the same loop over unlink-then-symlink does); a process holding the previous
+# copied in (and refused when installed from another lockfile); the optional
+# fifth gate-bin argument installs bin/spawn-gate (bytes, exec bit, mode 555
+# after the read-only pass, direct execution; a 5-arg update with an empty
+# modules argument; refusal of a 0644 file, a directory and a missing path
+# before any temp directory is made); a 4-arg build -> activate -> 5-arg
+# build of the SAME commit publishes a fresh read-only
+# <commit>-<gate8> generation while the primary stays 100% intact
+# (content-addressed reuse is idempotent; a second gate publishes a second
+# generation; a taken name falls back to .g<N>; a symlink at the primary
+# gate is never mutated); activate moves the pointer with one atomic swap
+# under a reader that never misses; list/verify/gc handle the generations;
+# the switch is atomic (a reader resolving the symlink in a loop never
+# misses, while the same loop over unlink-then-symlink does); a process holding the previous
 # controller (a running script, a working directory, an open file) keeps
 # reading that commit's files across two switches, and its controller is
 # kept while it runs and removed at the next switch after, also when the
@@ -15,6 +25,37 @@
 # issue #16, item 2); only the current
 # and previous controllers remain otherwise; a leftover half build is
 # removed; build and switch run again change nothing.
+#
+# R4 regressions (Codex R4 P1 #1-#3): build stamps
+# .pins/<generation-basename>.<deploy-pid> markers so a staged generation
+# survives gc while the deploying PID is alive; activate clears the target's
+# markers only after the atomic swap; dead-PID markers are pruned. A fresh
+# publication has every root write bit cleared BEFORE the rename, and reuse
+# requires the root to pass `find -perm /0222` (a writable directory carrying
+# .controller is never reused). Same-commit gate generations survive the
+# primary's GC via the active -> .prev -> newest-matching survivor scan, and
+# switch resolves a commit through primary -> .prev(.controller match) ->
+# current -> newest <name>-<commit>-<gate8> generation, failing closed when
+# nothing survives.
+#
+# R5 regressions (Codex R5 P1 #1-#3): activate clears ONLY its own exact
+# <generation-basename>.<SPAWN_CONTROLLER_PIN_PID> marker (never a "$base".*
+# wildcard that would delete a <base>.g<N>.<other-pid> generation marker or
+# another live owner's <base>.<pid> marker); the survivor/switch newest
+# comparison uses nanosecond mtimes (stat %.9Y concatenated to an integer) so
+# two same-second generations order by sub-second publish time even when the
+# older one has the lexicographically later gate8; and generation_target
+# treats ANY existing path as occupied and only returns a complete read-only
+# gate-matching generation for reuse, so a writable matching plant at the
+# content-addressed name advances allocation to .g2 instead of failing mv -T.
+#
+# R6 regressions (Codex R6 P1 #1 + P2): mtime_ns forces LC_ALL=C on stat so a
+# comma decimal LC_NUMERIC (de_DE/fr_FR/es_ES/it_IT) cannot turn %.9Y into
+# `sec,frac`, defeat the dot parse, and re-tie same-second generations (the
+# ns switch is re-run under a detected comma locale plus a direct mtime_ns
+# harness assertion); and the generation-name suffix search is unbounded, so
+# planting .g2.. .g12 as occupied leaves .g13 free and a real `ctl build`
+# publishes <base>.g13 instead of dying with the old hardcoded cap.
 #
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
@@ -121,6 +162,280 @@ check "a node_modules installed from another lockfile is refused" [ "$status" -n
 check "says so" grep -q "installed from another lockfile" "$scratch/err"
 check "and leaves nothing behind" [ -z "$(find "$dir" -maxdepth 1 -name "*$B*")" ]
 echo "lockfile v1" >"$modules/.pnpm/lock.yaml"
+
+echo "== the packaged gate binary (build's optional fifth argument)"
+# deploy/controller.sh build ... [<web-node-modules>] [<gate-bin>] installs
+# the release spawn-gate as bin/spawn-gate. A fake executable stands in for
+# the cargo-built binary; the real deploy passes $target/release/spawn-gate.
+fake_gate=$scratch/fake-spawn-gate
+cat >"$fake_gate" <<'SH'
+#!/bin/sh
+printf 'fake-spawn-gate-7f3a9c\n'
+exit 0
+SH
+chmod 0755 "$fake_gate"
+gate_commit=$(commit GATE-PACK)
+gate_out=$(ctl build spawn "$git_dir" "$gate_commit" "$modules" "$fake_gate" 2>"$scratch/err-gate")
+check "a build with a gate prints its directory" [ "$gate_out" = "$dir/spawn-$gate_commit" ]
+gate_dst=$dir/spawn-$gate_commit/bin/spawn-gate
+check "the gate is installed at bin/spawn-gate" [ -f "$gate_dst" ]
+check "the installed gate is a regular executable" [ -x "$gate_dst" ]
+check "the installed gate keeps the source bytes" cmp -s "$fake_gate" "$gate_dst"
+# install sets 0755; the tree-wide a-w pass then strips write bits, leaving
+# 0555: read-only like every controller file, execute bits intact.
+check "the installed gate is mode 555 after the read-only pass" \
+  [ "$(stat -c %a "$gate_dst")" = "555" ]
+check "the installed gate runs through its exec bit" \
+  bash -c '"$1" | grep -q fake-spawn-gate-7f3a9c' _ "$gate_dst"
+check "the build says it installed bin/spawn-gate" grep -q "installed bin/spawn-gate" "$scratch/err-gate"
+# The empty fourth argument (no web node_modules) still takes the gate as
+# the fifth, through update + switch on a separate name: the spawn/A state
+# the switch section below expects is left exactly as it was.
+gate_up_commit=$(commit GATE-UPDATE)
+ctl update gatepack "$git_dir" "$gate_up_commit" "" "$fake_gate" 2>"$scratch/err-gate-update" >/dev/null
+check "a 5-arg update with an empty modules argument builds and switches" \
+  [ "$(readlink "$dir/gatepack")" = "gatepack-$gate_up_commit" ]
+check "the updated gatepack controller carries an executable bin/spawn-gate through the symlink" \
+  [ -x "$dir/gatepack/bin/spawn-gate" ] && cmp -s "$fake_gate" "$dir/gatepack/bin/spawn-gate"
+# Refusals, each with a fresh commit: validation is before mktemp, so no
+# controller directory or temp build is left behind.
+fake_noexec=$scratch/fake-spawn-gate-0644
+printf 'not executable\n' >"$fake_noexec"
+chmod 0644 "$fake_noexec"
+gate_bad_mode_commit=$(commit GATE-BAD-MODE)
+set +e
+ctl build spawn "$git_dir" "$gate_bad_mode_commit" "$modules" "$fake_noexec" 2>"$scratch/err-gate-bad-mode"
+gate_bad_mode_status=$?
+set -e
+check "a 0644 regular file passed as the gate is refused" [ "$gate_bad_mode_status" -ne 0 ]
+check "the 0644 refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-bad-mode"
+check "the 0644 refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_bad_mode_commit" ]
+check "the 0644 refusal leaves no temp build directory" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".spawn-$gate_bad_mode_commit.tmp.*" -print -quit)" ]
+gate_dir=$scratch/fake-gate-dir
+mkdir -p "$gate_dir"
+gate_bad_dir_commit=$(commit GATE-BAD-DIR)
+set +e
+ctl build spawn "$git_dir" "$gate_bad_dir_commit" "$modules" "$gate_dir" 2>"$scratch/err-gate-bad-dir"
+gate_bad_dir_status=$?
+set -e
+check "a directory passed as the gate is refused" [ "$gate_bad_dir_status" -ne 0 ]
+check "the directory refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-bad-dir"
+check "the directory refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_bad_dir_commit" ]
+gate_missing_commit=$(commit GATE-MISSING)
+set +e
+ctl build spawn "$git_dir" "$gate_missing_commit" "$modules" "$scratch/does-not-exist-gate" \
+  2>"$scratch/err-gate-missing"
+gate_missing_status=$?
+set -e
+check "a missing gate path is refused" [ "$gate_missing_status" -ne 0 ]
+check "the missing-gate refusal is named the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/err-gate-missing"
+check "the missing-gate refusal leaves no controller directory" [ ! -e "$dir/spawn-$gate_missing_commit" ]
+
+echo "== same-commit gate rebuild: gap-free generations (R3 P1 #2)"
+# A 4-arg build (no gate-bin) of a commit, activated as the current
+# controller, then a 5-arg build of the SAME commit with the gate: the
+# rebuild publishes a fresh read-only <commit>-<gate8> generation and leaves
+# the active primary 100% intact (no rename/removal/mutation of a live
+# tree); activate moves the pointer with one atomic symlink swap.
+gen_commit=$(commit GEN-GATE)
+gen_primary=$dir/gen-$gen_commit
+gen_gate1=$scratch/gen-gate-1
+cat >"$gen_gate1" <<'SH'
+#!/bin/sh
+printf 'gen-gate-bytes-1\n'
+exit 0
+SH
+chmod 0755 "$gen_gate1"
+g18=$(sha256sum "$gen_gate1" | awk '{print substr($1,1,8)}')
+gen_g1=$dir/gen-$gen_commit-$g18
+
+ctl build gen "$git_dir" "$gen_commit" "" >"$scratch/err-gen-4" 2>&1
+check "the 4-arg build prints the primary" \
+  [ -d "$gen_primary" ] && [ "$(cat "$gen_primary/.controller")" = "$gen_commit" ]
+check "the 4-arg primary has no packaged gate" [ ! -e "$gen_primary/bin/spawn-gate" ]
+ctl activate gen "$gen_primary" 2>"$scratch/err-gen-act0"
+check "activate points gen at the primary" [ "$(readlink "$dir/gen")" = "gen-$gen_commit" ]
+# Snapshot the primary's names, modes and mtimes: the rebuild must not touch it.
+gen_primary_snap=$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)
+check "the activated primary is read-only" \
+  bash -c '! echo x 2>/dev/null >"$1/rsi/scenarios/which" && ! touch "$1/new-file" 2>/dev/null' _ "$gen_primary"
+
+gen_out=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate1" 2>"$scratch/err-gen-5a")
+check "the same-commit 5-arg build prints the content-addressed generation, not the primary" \
+  [ "$gen_out" = "$gen_g1" ]
+check "the rebuild says it publishes a fresh generation" \
+  grep -q "publishing fresh generation gen-$gen_commit-$g18" "$scratch/err-gen-5a"
+check "the old in-place rebuild message is gone" \
+  bash -c '! grep -q "rebuilding it atomically" "$1"' _ "$scratch/err-gen-5a"
+check "the primary survived the rebuild (names/modes/mtimes unchanged)" \
+  [ "$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_primary_snap" ]
+check "the primary is still the complete 4-arg tree without a gate" \
+  [ "$(cat "$gen_primary/.controller")" = "$gen_commit" ] && [ ! -e "$gen_primary/bin/spawn-gate" ]
+check "the primary stays read-only after the generation publish" \
+  bash -c '! echo x 2>/dev/null >"$1/rsi/scenarios/which"' _ "$gen_primary"
+check "the new generation names the same commit" [ "$(cat "$gen_g1/.controller")" = "$gen_commit" ]
+check "the new generation carries a regular non-symlink gate" \
+  [ ! -L "$gen_g1/bin/spawn-gate" ] && [ -f "$gen_g1/bin/spawn-gate" ]
+check "the new gate has the supplied bytes" cmp -s "$gen_gate1" "$gen_g1/bin/spawn-gate"
+check "the new gate is mode 555" [ "$(stat -c %a "$gen_g1/bin/spawn-gate")" = "555" ]
+check "the new gate runs through its exec bit" \
+  bash -c '"$1" | grep -q gen-gate-bytes-1' _ "$gen_g1/bin/spawn-gate"
+check "no rebuild backup or temp stage remains" \
+  [ -z "$(find "$dir" -maxdepth 1 \( -name ".gen-$gen_commit.rebuild.tmp.*" -o -name ".gen-$gen_commit.tmp.*" \) -print -quit)" ]
+
+# Re-calling build with the same commit and gate reuses the generation.
+gen_g1_snap=$(find "$gen_g1" -printf '%p %m %T@\n' | LC_ALL=C sort)
+gen_out_reuse=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate1" 2>"$scratch/err-gen-5b")
+check "a matching same-commit gate reuses the generation path" [ "$gen_out_reuse" = "$gen_g1" ]
+check "the reuse says so" \
+  grep -q "already built with the supplied bin/spawn-gate" "$scratch/err-gen-5b"
+check "the matching reuse changes no generation mtimes" \
+  [ "$(find "$gen_g1" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_g1_snap" ]
+
+# read_through <stop-file> <link> <relative-file>: count failed reads of a
+# file reached through the symlink while activates swap the pointer.
+read_through() {
+  local misses=0
+  while [ ! -e "$1" ]; do
+    if ! cat "$2/$3" >/dev/null 2>&1; then misses=$((misses + 1)); fi
+  done
+  echo "$misses"
+}
+# Move the pointer to the gate generation once: the primary becomes gen.prev,
+# so both sides of the alternation below are current/previous and retained by
+# cleanup. Every activate in the loop is then a real atomic swap.
+ctl activate gen "$gen_g1" 2>"$scratch/err-gen-act1"
+check "activate moves the pointer to the gate generation" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g18" ]
+check "the replaced primary becomes gen.prev and stays intact" \
+  [ "$(readlink "$dir/gen.prev")" = "gen-$gen_commit" ] && [ -d "$gen_primary" ]
+read_through "$scratch/stop-gen" "$dir/gen" ".controller" >"$scratch/misses-gen" &
+gen_reader=$!
+for _ in $(seq 100); do
+  ctl activate gen "$gen_primary" 2>/dev/null
+  ctl activate gen "$gen_g1" 2>/dev/null
+done
+touch "$scratch/stop-gen"
+wait "$gen_reader"
+check "200 generation activates under a reader: zero misses (missed $(cat "$scratch/misses-gen"))" \
+  [ "$(cat "$scratch/misses-gen")" = 0 ]
+# Each pair ends on the gate generation (primary, then g1).
+check "the pointer ends on the gate generation" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g18" ]
+ctl verify gen >"$scratch/verify-gen" 2>"$scratch/err-verify-gen"
+check "verify passes on the active generation and names its gate hash" \
+  grep -q "gate-sha256=" "$scratch/verify-gen"
+
+# A second, different gate for the same commit publishes a second generation;
+# the earlier generations are not touched by the new build.
+gen_gate2=$scratch/gen-gate-2
+cat >"$gen_gate2" <<'SH'
+#!/bin/sh
+printf 'gen-gate-bytes-2-different\n'
+exit 0
+SH
+chmod 0755 "$gen_gate2"
+g28=$(sha256sum "$gen_gate2" | awk '{print substr($1,1,8)}')
+gen_g2=$dir/gen-$gen_commit-$g28
+gen_out2=$(ctl build gen "$git_dir" "$gen_commit" "" "$gen_gate2" 2>"$scratch/err-gen-5c")
+check "the second gate prints its own content-addressed generation" [ "$gen_out2" = "$gen_g2" ]
+check "the first generation keeps gate-1 bytes" cmp -s "$gen_gate1" "$gen_g1/bin/spawn-gate"
+check "the primary snapshot is still unchanged" \
+  [ "$(find "$gen_primary" -printf '%p %m %T@\n' | LC_ALL=C sort)" = "$gen_primary_snap" ]
+check "the second generation carries gate-2 bytes and mode 555" \
+  cmp -s "$gen_gate2" "$gen_g2/bin/spawn-gate" && \
+  [ "$(stat -c %a "$gen_g2/bin/spawn-gate")" = "555" ]
+# list enumerates the generations with roles (current is still g1; primary prev).
+gen_list=$(ctl list gen 2>"$scratch/err-list-gen")
+list_current=$(printf '%s\n' "$gen_list" | awk -F '\t' '$1 == "current" { print $2 }')
+list_prev=$(printf '%s\n' "$gen_list" | awk -F '\t' '$1 ~ /(^|,)prev$/ { print $2 }')
+check "list names all three generations" \
+  bash -c 'printf "%s\n" "$1" | grep -qF "gen-$2" && printf "%s\n" "$1" | grep -qF "gen-$2-$3" && printf "%s\n" "$1" | grep -qF "gen-$2-$4"' \
+  _ "$gen_list" "$gen_commit" "$g18" "$g28"
+check "list marks gate1 current" [ "$list_current" = "gen-$gen_commit-$g18" ]
+check "list marks the primary previous" [ "$list_prev" = "gen-$gen_commit" ]
+# Activating g2 rotates the pointers: g2 current, g1 prev; the primary is
+# now two generations back and the generation-aware cleanup prunes it.
+ctl activate gen "$gen_g2" 2>"$scratch/err-gen-act2"
+check "activate gate2 makes g2 current and g1 previous" \
+  [ "$(readlink "$dir/gen")" = "gen-$gen_commit-$g28" ] && \
+  [ "$(readlink "$dir/gen.prev")" = "gen-$gen_commit-$g18" ]
+check "the unreferenced primary is pruned by the generation-aware cleanup" [ ! -e "$gen_primary" ]
+check "the previous gate1 generation is retained" [ -d "$gen_g1" ]
+check "the current gate2 generation is retained" [ -d "$gen_g2" ]
+ctl gc gen 2>"$scratch/err-gen-gc"
+check "gc runs cleanly and keeps the current and previous generations" \
+  [ -d "$gen_g2" ] && [ -d "$gen_g1" ]
+gen_list2=$(ctl list gen 2>/dev/null)
+check "list after gc shows exactly the two gate generations" \
+  [ "$(printf '%s\n' "$gen_list2" | grep -c .)" = "2" ]
+
+# A content-addressed name already occupied by a non-matching generation
+# allocates a free .g<N> name; the occupant is never overwritten.
+col_commit=$(commit GEN-COLLIDE)
+col_primary=$dir/gencol-$col_commit
+col_gate=$scratch/col-gate
+cat >"$col_gate" <<'SH'
+#!/bin/sh
+printf 'col-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$col_gate"
+col8=$(sha256sum "$col_gate" | awk '{print substr($1,1,8)}')
+col_taken=$dir/gencol-$col_commit-$col8
+ctl build gencol "$git_dir" "$col_commit" "" >/dev/null 2>&1
+mkdir -p "$col_taken/bin"
+printf 'tampered occupant\n' >"$col_taken/bin/spawn-gate"
+printf '%s\n' "$col_commit" >"$col_taken/.controller"
+col_out=$(ctl build gencol "$git_dir" "$col_commit" "" "$col_gate" 2>"$scratch/err-col")
+check "a taken content-addressed name falls back to .g2" [ "$col_out" = "$col_taken.g2" ]
+check "the mismatching occupant is untouched" \
+  [ -d "$col_taken" ] && [ "$(cat "$col_taken/bin/spawn-gate")" = "tampered occupant" ]
+check "the .g2 generation carries the real gate" cmp -s "$col_gate" "$col_taken.g2/bin/spawn-gate"
+col_out_reuse=$(ctl build gencol "$git_dir" "$col_commit" "" "$col_gate" 2>"$scratch/err-col2")
+check "the .g2 generation is idempotently reused" [ "$col_out_reuse" = "$col_taken.g2" ]
+ctl activate gencol "$col_taken.g2" 2>"$scratch/err-col-act"
+check "activate accepts the .g<N> generation" \
+  [ "$(readlink "$dir/gencol")" = "gencol-$col_commit-$col8.g2" ]
+ctl verify gencol >"$scratch/verify-col" 2>&1
+check "verify accepts the .g<N> active generation" grep -q "gate-sha256=" "$scratch/verify-col"
+
+# A symlink planted at an existing gated primary's bin/spawn-gate (a linked
+# or corrupted deploy) fails the strict match: the rebuild publishes a
+# generation with a REAL regular gate and leaves the planted symlink in the
+# old primary exactly as it was (no in-place mutation of a live tree).
+sym_commit=$(commit GEN-SYMLINK)
+sym_primary=$dir/gensym-$sym_commit
+sym_gate=$scratch/sym-gate
+cat >"$sym_gate" <<'SH'
+#!/bin/sh
+printf 'sym-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$sym_gate"
+sym_out0=$(ctl build gensym "$git_dir" "$sym_commit" "" "$sym_gate" 2>"$scratch/err-sym-0")
+check "a first 5-arg build of a fresh commit installs the gate in the primary" \
+  [ "$sym_out0" = "$sym_primary" ]
+sym_dst=$sym_primary/bin/spawn-gate
+chmod -R u+w "$sym_primary"
+rm -f "$sym_dst"
+ln -s /etc/hosts "$sym_dst"
+sym8=$(sha256sum "$sym_gate" | awk '{print substr($1,1,8)}')
+sym_gen=$dir/gensym-$sym_commit-$sym8
+sym_out=$(ctl build gensym "$git_dir" "$sym_commit" "" "$sym_gate" 2>"$scratch/err-sym-1")
+check "a symlink at the primary gate makes the rebuild publish a generation" \
+  [ "$sym_out" = "$sym_gen" ]
+check "the planted symlink in the old primary is left exactly as planted" \
+  [ -L "$sym_dst" ] && [ "$(readlink "$sym_dst")" = "/etc/hosts" ]
+check "the new generation has a regular real gate" \
+  [ ! -L "$sym_gen/bin/spawn-gate" ] && cmp -s "$sym_gate" "$sym_gen/bin/spawn-gate"
+ctl activate gensym "$sym_gen" 2>/dev/null
+check "activate moves gensym to the repaired generation" \
+  [ "$(readlink "$dir/gensym")" = "gensym-$sym_commit-$sym8" ]
 
 echo "== switch"
 ctl switch spawn "$A" 2>/dev/null
@@ -277,11 +592,22 @@ check "only the current and the previous remain" \
   [ "$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'spawn-*' | sort | tr '\n' ' ')" = "$(printf './spawn-%s ./spawn-%s ' "$C" "$D" | tr ' ' '\n' | sort | grep . | tr '\n' ' ')" ]
 
 echo "== run again"
-before=$(cd "$dir" && ls -la --time-style=+%s.%N)
+# The internal .pins/ directory (R4 P1 #1) gets a marker created and removed
+# by every build->activate pair, so its mtime churns even on a pure reuse;
+# exclude that one internal entry from the byte-exact directory snapshot.
+snapshot_controllers() {
+  local listing
+  listing=$(cd "$dir" && ls -la --time-style=+%s.%N)
+  # The internal .pins/ directory (R4 P1 #1) gets a marker created and removed
+  # by every build->activate pair, so its mtime churns even on a pure reuse;
+  # exclude that one internal entry from the byte-exact directory snapshot.
+  printf '%s\n' "$listing" | grep -v -E ' \.pins$'
+}
+before=$(snapshot_controllers)
 ctl update spawn "$git_dir" "$C" "$modules" 2>"$scratch/err" >/dev/null
 check "says it is built and current" \
   bash -c 'grep -q "spawn-$2 is already built" "$1" && grep -q "spawn is already spawn-$2" "$1"' _ "$scratch/err" "$C"
-check "nothing changed" [ "$before" = "$(cd "$dir" && ls -la --time-style=+%s.%N)" ]
+check "nothing changed" [ "$before" = "$(snapshot_controllers)" ]
 
 echo "== another name beside it"
 ctl update supply-pa "$git_dir" "$B" 2>/dev/null >/dev/null
@@ -390,6 +716,473 @@ four=$(sha_of "lockfile v4")
 check "a tree pnpm imported as hardlinks is refused" [ "$status" -ne 0 ]
 check "says why" grep -q "hardlinked outside it" "$scratch/err"
 check "and leaves nothing behind" [ ! -e "$deps_dir/supply-pa/$four" ]
+
+echo
+echo "== R4 P1 #1/#2/#3: pin lifecycle, read-only publication, survivor reuse"
+# Isolated R4 scratch repo and controller names: these scenarios must not
+# perturb the shared spawn/supply-pa state machine above. The R4 commits carry
+# no root pnpm-lock.yaml, so build never requires a deps tree.
+r4src=$scratch/r4src
+git init -q "$r4src"
+r4commit() { # r4commit <label> -> full commit sha on stdout
+  mkdir -p "$r4src/rsi/scenarios"
+  echo "$1" >"$r4src/rsi/scenarios/which"
+  git -C "$r4src" add -A
+  git -C "$r4src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r4src" rev-parse HEAD
+}
+R4A=$(r4commit R4-A)
+R4B=$(r4commit R4-B)
+R4D=$(r4commit R4-D)
+r4git=$r4src/.git
+mkdir -p "$dir"
+
+# Three distinct gate byte sets -> three distinct content-addressed gate8.
+r4g0=$scratch/r4-gate-g0
+cat >"$r4g0" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G0-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g0"
+r4g1=$scratch/r4-gate-g1
+cat >"$r4g1" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G1-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g1"
+r4g2=$scratch/r4-gate-g2
+cat >"$r4g2" <<'SH'
+#!/bin/sh
+printf 'r4-gate-G2-bytes\n'
+exit 0
+SH
+chmod 0755 "$r4g2"
+r4g08=$(sha256sum "$r4g0" | awk '{ print substr($1, 1, 8) }')
+r4g18=$(sha256sum "$r4g1" | awk '{ print substr($1, 1, 8) }')
+r4g28=$(sha256sum "$r4g2" | awk '{ print substr($1, 1, 8) }')
+check "R4 fixture gate hashes are distinct" \
+  bash -c '[ "$1" != "$2" ] && [ "$2" != "$3" ] && [ "$1" != "$3" ]' _ "$r4g08" "$r4g18" "$r4g28"
+
+echo "-- R4 P1 #3a: a fresh publication is read-only the instant it appears"
+r4ro_gen=$dir/r4ro-$R4A
+r4ro_out=$(ctl build r4ro "$r4git" "$R4A" "" "$r4g0" 2>"$scratch/r4-ro-err")
+check "R4#3a build prints the primary generation" [ "$r4ro_out" = "$r4ro_gen" ]
+check "R4#3a the root has no write bits (find -perm /0222 count 0)" \
+  [ "$(find "$r4ro_gen" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3a the root refuses a new file even for its owner" \
+  bash -c '! touch "$1/.r4-write-probe" 2>/dev/null' _ "$r4ro_gen"
+check "R4#3a a tracked file has no write bits" \
+  [ "$(find "$r4ro_gen/rsi/scenarios/which" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3a the installed gate is mode 0555" [ "$(stat -c %a -- "$r4ro_gen/bin/spawn-gate")" = "555" ]
+check "R4#3a the installed gate is a regular non-symlink executable" \
+  bash -c '[ ! -L "$1" ] && [ -f "$1" ] && [ -x "$1" ]' _ "$r4ro_gen/bin/spawn-gate"
+check "R4#3a the installed gate runs its own bytes" \
+  [ "$("$r4ro_gen/bin/spawn-gate" 2>/dev/null)" = "r4-gate-G0-bytes" ]
+check "R4#3a the marker names the commit" [ "$(cat "$r4ro_gen/.controller")" = "$R4A" ]
+
+echo "-- R4 P1 #3b: a writable directory carrying .controller is never reused"
+r4rw_primary=$dir/r4rw-$R4B
+mkdir -p "$r4rw_primary/bin"
+printf '%s\n' "$R4B" >"$r4rw_primary/.controller"
+cp -- "$r4g2" "$r4rw_primary/bin/spawn-gate"
+chmod 0755 -- "$r4rw_primary/bin/spawn-gate"
+check "R4#3b fixture primary root is writable" \
+  [ "$(find "$r4rw_primary" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+r4rw_gen=$dir/r4rw-$R4B-$r4g28
+r4rw_out=$(ctl build r4rw "$r4git" "$R4B" "" "$r4g2" 2>"$scratch/r4-rw-err")
+check "R4#3b build prints the read-only content-addressed generation" [ "$r4rw_out" = "$r4rw_gen" ]
+check "R4#3b the new generation root is read-only" \
+  [ "$(find "$r4rw_gen" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R4#3b the writable synthetic primary was not reused or mutated" \
+  bash -c '[ "$(find "$1" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ] && [ "$(cat "$1/.controller")" = "$2" ] && cmp -s "$3" "$1/bin/spawn-gate"' \
+    _ "$r4rw_primary" "$R4B" "$r4g2"
+check "R4#3b the build says it publishes fresh beside the writable primary" \
+  grep -q "publishing fresh generation r4rw-$R4B-$r4g28" "$scratch/r4-rw-err"
+
+echo "-- R4 P1 #1: live pins protect staged generations; activate clears; dead pins prune"
+r4pin_gen=$dir/r4pin-$R4A
+sleep 300 &
+r4pin_owner=$!
+holders+=("$r4pin_owner")
+SPAWN_CONTROLLER_PIN_PID=$r4pin_owner ctl build r4pin "$r4git" "$R4A" "" "$r4g0" \
+  >"$scratch/r4-pin-build-out" 2>"$scratch/r4-pin-build-err"
+r4pin_out=$(cat "$scratch/r4-pin-build-out")
+pin_marker=$dir/.pins/r4pin-$R4A.$r4pin_owner
+check "R4#1 pinned build prints the primary generation" [ "$r4pin_out" = "$r4pin_gen" ]
+check "R4#1 build writes .pins/<generation>.<pin-pid>" [ -f "$pin_marker" ]
+check "R4#1 marker records the owner pid" grep -q "pin-pid=$r4pin_owner" "$pin_marker"
+check "R4#1 marker records the generation basename" grep -q "^generation=r4pin-$R4A$" "$pin_marker"
+ctl gc r4pin 2>"$scratch/r4-pin-gc-live"
+check "R4#1 gc preserves the live-pinned staged generation" [ -d "$r4pin_gen" ]
+check "R4#1 gc preserves the live pin marker" [ -f "$pin_marker" ]
+check "R4#1 gc logs the live-pin keep" \
+  grep -q "kept r4pin-$R4A: a build->activate pin names a live deployment pid" "$scratch/r4-pin-gc-live"
+# R5 P1 #1 narrows clear_pins to the exact <base>.<pin_pid> marker, so the
+# activate must run with the same SPAWN_CONTROLLER_PIN_PID as the pinned build
+# (deploy.sh exports one deploy PID to both build and activate).
+SPAWN_CONTROLLER_PIN_PID=$r4pin_owner ctl activate r4pin "$r4pin_gen" 2>"$scratch/r4-pin-act"
+check "R4#1 activate points r4pin at the pinned generation" \
+  [ "$(readlink "$dir/r4pin")" = "r4pin-$R4A" ]
+check "R4#1 activate clears the target pin marker after the swap" [ ! -e "$pin_marker" ]
+sleep 0.05 &
+r4dead=$!
+wait "$r4dead" 2>/dev/null || true
+r4dead_marker=$dir/.pins/r4pin-deadgen-$R4B.$r4dead
+printf 'pin-pid=%s\ngeneration=r4pin-deadgen-%s\n' "$r4dead" "$R4B" >"$r4dead_marker"
+ctl gc r4pin 2>"$scratch/r4-pin-gc-dead"
+check "R4#1 gc prunes a dead-PID stale pin marker" [ ! -e "$r4dead_marker" ]
+check "R4#1 gc logs the stale pin prune" \
+  grep -q "pruned stale pin r4pin-deadgen-$R4B.$r4dead: owner pid $r4dead is no longer alive" "$scratch/r4-pin-gc-dead"
+kill "$r4pin_owner" 2>/dev/null || true
+
+echo "-- R4 P1 #2: A(G0 primary) -> B(G1) -> C(G2), primary GC, survivor reuse, switch"
+sA=$R4A
+sD=$R4D
+s_primary=$dir/r4surv-$sA
+s_B=$dir/r4surv-$sA-$r4g18
+s_C=$dir/r4surv-$sA-$r4g28
+s_D=$dir/r4surv-$sD
+r4g2_sha=$(sha256sum "$r4g2" | awk '{ print $1 }')
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g0" 2>"$scratch/r4-s-1")
+check "R4#2 step1 G0 build prints primary A" [ "$r4surv_out" = "$s_primary" ]
+ctl activate r4surv "$s_primary" 2>"$scratch/r4-s-actA"
+check "R4#2 step1 activate A: current=A and no prev" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ ! -L "$1/r4surv.prev" ]' _ "$dir" "r4surv-$sA"
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g1" 2>"$scratch/r4-s-2")
+check "R4#2 step2 G1 rebuild prints content-addressed B" [ "$r4surv_out" = "$s_B" ]
+check "R4#2 step2 B carries G1 bytes" cmp -s "$r4g1" "$s_B/bin/spawn-gate"
+ctl activate r4surv "$s_B" 2>"$scratch/r4-s-actB"
+check "R4#2 step2 activate B: current=B, prev=A" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g18" "r4surv-$sA"
+check "R4#2 step2 primary A survives as .prev" [ -d "$s_primary" ]
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g2" 2>"$scratch/r4-s-3")
+check "R4#2 step3 G2 rebuild prints content-addressed C" [ "$r4surv_out" = "$s_C" ]
+check "R4#2 step3 C carries G2 bytes" cmp -s "$r4g2" "$s_C/bin/spawn-gate"
+ctl activate r4surv "$s_C" 2>"$scratch/r4-s-actC"
+check "R4#2 step3 activate C: current=C, prev=B" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g28" "r4surv-$sA-$r4g18"
+check "R4#2 step3 primary A is GCd once C is current and B is prev" [ ! -e "$s_primary" ]
+check "R4#2 step3 B retained as .prev" [ -d "$s_B" ]
+check "R4#2 step3 C retained as current" [ -d "$s_C" ]
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sA" "" "$r4g2" 2>"$scratch/r4-s-4")
+check "R4#2 step4 G2 rebuild after primary GC reuses surviving C" [ "$r4surv_out" = "$s_C" ]
+check "R4#2 step4 reuse is announced" \
+  grep -q "r4surv-$sA-$r4g28 is already built with the supplied bin/spawn-gate" "$scratch/r4-s-4"
+check "R4#2 step4 no primary A is recreated" [ ! -e "$s_primary" ]
+check "R4#2 step4 no .g<N> duplicate of C appears" \
+  [ -z "$(find "$dir" -maxdepth 1 -name "r4surv-$sA-$r4g28.g*" -print -quit 2>/dev/null)" ]
+
+ctl activate r4surv "$s_C" 2>"$scratch/r4-s-actC2"
+check "R4#2 step5 re-activate C leaves .prev=B" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sA-$r4g28" "r4surv-$sA-$r4g18"
+
+r4surv_out=$(ctl build r4surv "$r4git" "$sD" "" 2>"$scratch/r4-s-5")
+check "R4#2 step6 D 4-arg build prints primary D" [ "$r4surv_out" = "$s_D" ]
+ctl activate r4surv "$s_D" 2>"$scratch/r4-s-actD"
+check "R4#2 step6 activate D: current=D, prev=C" \
+  bash -c '[ "$(readlink "$1/r4surv")" = "$2" ] && [ "$(readlink "$1/r4surv.prev")" = "$3" ]' \
+    _ "$dir" "r4surv-$sD" "r4surv-$sA-$r4g28"
+check "R4#2 step6 B is pruned once C is prev and D current" [ ! -e "$s_B" ]
+check "R4#2 step6 C survives as .prev" [ -d "$s_C" ]
+
+ctl switch r4surv "$sA" 2>"$scratch/r4-s-switchA"
+check "R4#2 step7 switch to A resolves via .prev=C" \
+  [ "$(readlink "$dir/r4surv")" = "r4surv-$sA-$r4g28" ]
+check "R4#2 step7 after switch D becomes .prev" \
+  [ "$(readlink "$dir/r4surv.prev")" = "r4surv-$sD" ]
+ctl verify r4surv >"$scratch/r4-s-verify" 2>&1
+check "R4#2 step7 verify names C and commit A" \
+  grep -q "verify r4surv -> r4surv-$sA-$r4g28 commit=$sA gate-sha256=" "$scratch/r4-s-verify"
+check "R4#2 step7 verify hashes the exact G2 bytes" \
+  grep -q "$r4g2_sha" "$scratch/r4-s-verify"
+
+set +e
+ctl switch r4surv "$R4B" 2>"$scratch/r4-s-switchB-bad"
+r4bad_status=$?
+set -e
+check "R4#2 step8 switch to a commit with no surviving generation fails" [ "$r4bad_status" -ne 0 ]
+check "R4#2 step8 failed switch leaves current on C" \
+  [ "$(readlink "$dir/r4surv")" = "r4surv-$sA-$r4g28" ]
+check "R4#2 step8 failure names the missing generation" \
+  grep -q "no built generation of r4surv for commit $R4B" "$scratch/r4-s-switchB-bad"
+
+echo
+echo "== R5 P1 #1/#2/#3: exact pin clearing, ns-mtime switch, occupied-name allocation"
+# Fully isolated R5 scratch repo and controller names; every background owner
+# PID is a live sleep registered in holders so pin protection is real.
+r5src=$scratch/r5src
+git init -q "$r5src"
+r5commit() { # r5commit <label> -> full commit sha on stdout
+  mkdir -p "$r5src/rsi/scenarios"
+  echo "$1" >"$r5src/rsi/scenarios/which"
+  git -C "$r5src" add -A
+  git -C "$r5src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r5src" rev-parse HEAD
+}
+R5A=$(r5commit R5-A)
+r5git=$r5src/.git
+mkdir -p "$dir/.pins"
+
+# Three distinct gate byte sets -> distinct content-addressed gate8.
+r5g0=$scratch/r5-gate-g0
+cat >"$r5g0" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G0-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g0"
+r5g1=$scratch/r5-gate-g1
+cat >"$r5g1" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G1-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g1"
+r5g2=$scratch/r5-gate-g2
+cat >"$r5g2" <<'SH'
+#!/bin/sh
+printf 'r5-gate-G2-bytes\n'
+exit 0
+SH
+chmod 0755 "$r5g2"
+r5g08=$(sha256sum "$r5g0" | awk '{ print substr($1, 1, 8) }')
+r5g18=$(sha256sum "$r5g1" | awk '{ print substr($1, 1, 8) }')
+r5g28=$(sha256sum "$r5g2" | awk '{ print substr($1, 1, 8) }')
+check "R5 fixture gate hashes are distinct" \
+  bash -c '[ "$1" != "$2" ] && [ "$2" != "$3" ] && [ "$1" != "$3" ]' _ "$r5g08" "$r5g18" "$r5g28"
+
+echo "-- R5 P1 #1: activate clears only its own exact <base>.<pid> marker"
+# p1 is the deploying owner whose activate runs (SPAWN_CONTROLLER_PIN_PID).
+# p2 owns the DIFFERENT generation <base>.g2; p3 is a second owner of the
+# exact target <base>. The old "$base".* glob deleted all three markers and
+# could also have removed the .g2 generation's protection.
+sleep 300 &
+r5p1=$!
+holders+=("$r5p1")
+sleep 300 &
+r5p2=$!
+holders+=("$r5p2")
+sleep 300 &
+r5p3=$!
+holders+=("$r5p3")
+r5p1_base=r5pin1-$R5A-$r5g08
+r5p1_g2=$r5p1_base.g2
+mkdir -p "$dir/$r5p1_base/bin" "$dir/$r5p1_g2/bin"
+printf '%s\n' "$R5A" >"$dir/$r5p1_base/.controller"
+printf '%s\n' "$R5A" >"$dir/$r5p1_g2/.controller"
+cp -- "$r5g0" "$dir/$r5p1_base/bin/spawn-gate"
+chmod 0755 -- "$dir/$r5p1_base/bin/spawn-gate"
+cp -- "$r5g2" "$dir/$r5p1_g2/bin/spawn-gate"
+chmod 0755 -- "$dir/$r5p1_g2/bin/spawn-gate"
+chmod -R a-w "$dir/$r5p1_base" "$dir/$r5p1_g2"
+r5m1=$dir/.pins/$r5p1_base.$r5p1
+r5m2=$dir/.pins/$r5p1_g2.$r5p2
+r5m3=$dir/.pins/$r5p1_base.$r5p3
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p1" "$r5p1_base" >"$r5m1"
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p2" "$r5p1_g2" >"$r5m2"
+printf 'pin-pid=%s\ngeneration=%s\n' "$r5p3" "$r5p1_base" >"$r5m3"
+set +e
+SPAWN_CONTROLLER_PIN_PID=$r5p1 ctl activate r5pin1 "$r5p1_base" 2>"$scratch/r5-p1-act"
+r5p1_rc=$?
+set -e
+check "R5#1 activate rc0" [ "$r5p1_rc" -eq 0 ]
+check "R5#1 current link points at the exact target" \
+  [ "$(readlink "$dir/r5pin1" 2>/dev/null)" = "$r5p1_base" ]
+check "R5#1 only owner PID1's exact marker is removed" [ ! -e "$r5m1" ]
+check "R5#1 the .g2 generation's owner-PID2 marker survives" [ -e "$r5m2" ]
+check "R5#1 the second owner PID3 marker on the target survives" [ -e "$r5m3" ]
+check "R5#1 the <base>.g2 generation directory survives cleanup" [ -d "$dir/$r5p1_g2" ]
+check "R5#1 the exact target generation survives as current" [ -d "$dir/$r5p1_base" ]
+check "R5#1 activate logged the pointer switch" \
+  grep -q "r5pin1 -> $r5p1_base" "$scratch/r5-p1-act"
+
+echo "-- R5 P1 #2: switch picks the strictly newer NANOSECOND mtime, not the later name"
+# Two complete read-only same-commit gate generations. The OLDER stamp has the
+# lexicographically LATER gate8 (ffffffff); the NEWER stamp has the earlier
+# name (00000001). Whole-second stat ties them at 1700000000 (the R5 bug);
+# nanosecond precision separates .100000000 from .900000000.
+r5mt_old=r5mt-$R5A-ffffffff
+r5mt_new=r5mt-$R5A-00000001
+mkdir -p "$dir/$r5mt_old" "$dir/$r5mt_new"
+printf '%s\n' "$R5A" >"$dir/$r5mt_old/.controller"
+printf '%s\n' "$R5A" >"$dir/$r5mt_new/.controller"
+touch -d '@1700000000.100000000' -- "$dir/$r5mt_old"
+touch -d '@1700000000.900000000' -- "$dir/$r5mt_new"
+# Read-only AFTER stamping: chmod changes ctime only, never the dir mtime.
+chmod a-w -- "$dir/$r5mt_old" "$dir/$r5mt_new"
+check "R5#2 whole-second mtimes tie (the precision the old code compared)" \
+  bash -c '[ "$(stat -c %Y "$1")" = 1700000000 ] && [ "$(stat -c %Y "$2")" = 1700000000 ]' \
+    _ "$dir/$r5mt_old" "$dir/$r5mt_new"
+check "R5#2 nanosecond mtimes order the older ffffffff below the newer 00000001" \
+  bash -c 'o=$(stat -c "%.9Y" "$1"); n=$(stat -c "%.9Y" "$2"); oo=${o%%.*}${o##*.}; nn=${n%%.*}${n##*.}; [ "$nn" -gt "$oo" ]' \
+    _ "$dir/$r5mt_old" "$dir/$r5mt_new"
+set +e
+ctl switch r5mt "$R5A" 2>"$scratch/r5-p2-switch"
+r5p2sw_rc=$?
+set -e
+check "R5#2 switch rc0" [ "$r5p2sw_rc" -eq 0 ]
+check "R5#2 switch selects the newer ns-mtime generation 00000001" \
+  [ "$(readlink "$dir/r5mt" 2>/dev/null)" = "$r5mt_new" ]
+check "R5#2 switch did not select the lexicographically-later older ffffffff" \
+  bash -c '[ "$(readlink "$1/r5mt" 2>/dev/null)" != "$2" ]' _ "$dir" "$r5mt_old"
+check "R5#2 switch logged the pointer at the newer generation" \
+  grep -q "r5mt -> $r5mt_new" "$scratch/r5-p2-switch"
+
+echo "-- R5 P1 #3: any occupied path is skipped; a matching writable plant allocates .g2"
+r5alloc_primary=$dir/r5alloc-$R5A
+r5alloc_plant=$dir/r5alloc-$R5A-$r5g18
+r5alloc_g2=$r5alloc_plant.g2
+r5alloc_out=$(ctl build r5alloc "$r5git" "$R5A" "" "$r5g0" 2>"$scratch/r5-p3-primary")
+check "R5#3 G0 build prints the plain primary" [ "$r5alloc_out" = "$r5alloc_primary" ]
+check "R5#3 primary carries the G0 bytes" cmp -s "$r5g0" "$r5alloc_primary/bin/spawn-gate"
+# Plant a WRITABLE, nonempty content-addressed path for G1 with exactly the
+# matching gate bytes and .controller naming R5A. The pre-R5 allocator
+# returned this path on its .controller+bytes match (it ignored read-only),
+# after which `mv -T` onto the nonempty directory failed.
+mkdir -p "$r5alloc_plant/bin"
+printf '%s\n' "$R5A" >"$r5alloc_plant/.controller"
+cp -- "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+chmod 0755 -- "$r5alloc_plant/bin/spawn-gate"
+printf 'r5-sentinel-plant-intact\n' >"$r5alloc_plant/SENTINEL"
+chmod -R u+w -- "$r5alloc_plant"
+check "R5#3 the planted G1 path is writable (so it is not a reuse target)" \
+  [ "$(find "$r5alloc_plant" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+check "R5#3 the plant carries exactly the requested G1 bytes" \
+  cmp -s "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+set +e
+r5alloc_out=$(ctl build r5alloc "$r5git" "$R5A" "" "$r5g1" 2>"$scratch/r5-p3-build")
+r5alloc_st=$?
+set -e
+check "R5#3 G1 rebuild over the occupied plant succeeds rc0" [ "$r5alloc_st" -eq 0 ]
+check "R5#3 the allocator publishes the free .g2 name" [ "$r5alloc_out" = "$r5alloc_g2" ]
+check "R5#3 stderr announces the fresh .g2 publication beside the primary" \
+  grep -q "publishing fresh generation r5alloc-$R5A-$r5g18.g2" "$scratch/r5-p3-build"
+check "R5#3 the .g2 root has no write bits" \
+  [ "$(find "$r5alloc_g2" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+check "R5#3 .g2 carries the requested G1 bytes" cmp -s "$r5g1" "$r5alloc_g2/bin/spawn-gate"
+check "R5#3 .g2 names commit R5A" [ "$(cat "$r5alloc_g2/.controller")" = "$R5A" ]
+check "R5#3 the writable plant's sentinel is untouched" \
+  [ "$(cat "$r5alloc_plant/SENTINEL" 2>/dev/null)" = "r5-sentinel-plant-intact" ]
+check "R5#3 the plant still carries the G1 bytes" \
+  cmp -s "$r5g1" "$r5alloc_plant/bin/spawn-gate"
+check "R5#3 the plant remains writable and in place" \
+  [ -d "$r5alloc_plant" ] && \
+  [ "$(find "$r5alloc_plant" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -ge 1 ]
+check "R5#3 no staging tmp directory is left behind" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r5alloc-$R5A.tmp.*" -print -quit 2>/dev/null)" ]
+check "R5#3 the failed-old-behavior mv error is absent from the build log" \
+  bash -c '! grep -qi "Directory not empty\|mv: cannot" "$1" || true' _ "$scratch/r5-p3-build"
+
+echo
+echo "== R6 P1 #1 + P2: comma-locale ns switch; unbounded .g<N> allocation"
+# --- R6 P1 #1: mtime_ns must force LC_ALL=C so a comma LC_NUMERIC cannot
+#     turn stat %.9Y's dot into a comma, defeat the dot parse, and re-tie
+#     same-second generations (the pre-fix code fell back to whole seconds
+#     and the >= tie-keeps-last glob order selected the OLDER ffffffff).
+r6_loc=""
+for cand_loc in de_DE.UTF-8 de_DE.utf8 fr_FR.UTF-8 fr_FR.utf8 es_ES.UTF-8 es_ES.utf8 it_IT.UTF-8 it_IT.utf8; do
+  if LC_NUMERIC="$cand_loc" stat -c '%.9Y' -- "$scratch" 2>/dev/null | grep -q ','; then
+    r6_loc=$cand_loc
+    break
+  fi
+done
+if [ -n "$r6_loc" ]; then
+  check "R6#1 a comma decimal locale is available ($r6_loc) and raw %.9Y uses a comma" \
+    bash -c 'LC_NUMERIC="$1" stat -c "%.9Y" -- "$2" | grep -q ","' _ "$r6_loc" "$scratch"
+
+  r6loc_old=r6loc-$R5A-ffffffff
+  r6loc_new=r6loc-$R5A-00000001
+  mkdir -p "$dir/$r6loc_old" "$dir/$r6loc_new"
+  printf '%s\n' "$R5A" >"$dir/$r6loc_old/.controller"
+  printf '%s\n' "$R5A" >"$dir/$r6loc_new/.controller"
+  touch -d '@1700000000.100000000' -- "$dir/$r6loc_old"
+  touch -d '@1700000000.900000000' -- "$dir/$r6loc_new"
+  # Read-only AFTER stamping: chmod changes ctime only, never the dir mtime.
+  chmod a-w -- "$dir/$r6loc_old" "$dir/$r6loc_new"
+  check "R6#1 raw whole-second stats tie under the comma locale" \
+    bash -c 'LC_NUMERIC="$1" stat -c %Y "$2" | grep -qx 1700000000 && LC_NUMERIC="$1" stat -c %Y "$3" | grep -qx 1700000000' \
+    _ "$r6_loc" "$dir/$r6loc_old" "$dir/$r6loc_new"
+
+  # Directly exercise the REAL mtime_ns function sourced from the controller
+  # under the comma locale. The sourced dispatch reaches `*) usage` -> die ->
+  # `exit 1`; shadow exit with a returning function so sourcing completes and
+  # the assertions run. Save the positional paths BEFORE source because the
+  # controller's dispatch `shift` consumes the wrapper's positional params.
+  check "R6#1 mtime_ns emits concatenated ns integers under LC_NUMERIC=$r6_loc" \
+    env LC_NUMERIC="$r6_loc" bash -c '
+      exit() { return 0; }
+      f_new=$2
+      f_old=$3
+      source "$1" 2>/dev/null
+      [ "$(mtime_ns "$f_new")" = "1700000000900000000" ] &&
+      [ "$(mtime_ns "$f_old")" = "1700000000100000000" ]
+    ' _ "$script" "$dir/$r6loc_new" "$dir/$r6loc_old"
+
+  set +e
+  LC_NUMERIC="$r6_loc" bash "$script" switch r6loc "$R5A" 2>"$scratch/r6-p1-switch"
+  r6loc_rc=$?
+  set -e
+  check "R6#1 comma-locale switch rc0 under $r6_loc" [ "$r6loc_rc" -eq 0 ]
+  check "R6#1 under a comma locale the newer .900000000 generation 00000001 is selected" \
+    [ "$(readlink "$dir/r6loc" 2>/dev/null)" = "$r6loc_new" ]
+  check "R6#1 the comma-locale switch did not select the older ffffffff" \
+    bash -c '[ "$(readlink "$1/r6loc" 2>/dev/null)" != "$2" ]' _ "$dir" "$r6loc_old"
+  check "R6#1 the comma-locale switch logged the newer generation" \
+    grep -q "r6loc -> $r6loc_new" "$scratch/r6-p1-switch"
+else
+  check "R6#1 a comma decimal locale is installed for the locale regression" false
+fi
+
+# --- R6 P2: the .g<N> suffix search is unbounded. Plant the content-addressed
+#     base AND every .g2.. .g12 suffix as occupied non-reusable directories;
+#     the old `for n in 2..12` loop died with "cannot allocate a free
+#     generation name"; the unbounded while allocates .g13 and a real build
+#     publishes it with the requested gate bytes and read-only mode.
+r6g13_commit=$(r5commit R6-G13)
+r6g13_gate=$scratch/r6-g13-gate
+cat >"$r6g13_gate" <<'SH'
+#!/bin/sh
+printf 'r6-g13-gate-bytes\n'
+exit 0
+SH
+chmod 0755 "$r6g13_gate"
+r6g13_g8=$(sha256sum "$r6g13_gate" | awk '{ print substr($1, 1, 8) }')
+r6g13_primary=$dir/r6g13-$r6g13_commit
+r6g13_base=$dir/r6g13-$r6g13_commit-$r6g13_g8
+mkdir -p "$r6g13_primary"
+printf '%s\n' "$r6g13_commit" >"$r6g13_primary/.controller"
+mkdir -p "$r6g13_base"
+for n in $(seq 2 12); do mkdir -p "$r6g13_base.g$n"; done
+check "R6#2 planted base plus .g2.. .g12 are all occupied" \
+  bash -c 'c=$1; [ -d "$c" ] || exit 1; for n in $(seq 2 12); do [ -d "$c.g$n" ] || exit 1; done' \
+    _ "$r6g13_base"
+set +e
+r6g13_out=$(ctl build r6g13 "$r5git" "$r6g13_commit" "" "$r6g13_gate" 2>"$scratch/r6-g13-build")
+r6g13_st=$?
+set -e
+check "R6#2 build with base and .g2.. .g12 occupied succeeds rc0 (unbounded suffix)" \
+  [ "$r6g13_st" -eq 0 ]
+check "R6#2 the allocator publishes the free .g13 name" [ "$r6g13_out" = "$r6g13_base.g13" ]
+check "R6#2 the .g13 generation carries the requested gate bytes" \
+  cmp -s "$r6g13_gate" "$r6g13_base.g13/bin/spawn-gate"
+check "R6#2 the installed gate is executable with mode 0555" \
+  bash -c '[ "$(stat -c %a "$1/bin/spawn-gate")" = 555 ]' _ "$r6g13_base.g13"
+check "R6#2 the .g13 root has no write bits and names the commit" \
+  [ "$(find "$r6g13_base.g13" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ] && \
+  [ "$(cat "$r6g13_base.g13/.controller")" = "$r6g13_commit" ]
+check "R6#2 the planted .g12 occupant is untouched" [ -d "$r6g13_base.g12" ]
+check "R6#2 the planted .g2 occupant is untouched" [ -d "$r6g13_base.g2" ]
+check "R6#2 no allocation-cap failure is logged" \
+  bash -c '! grep -q "cannot allocate a free generation name" "$1"' _ "$scratch/r6-g13-build"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

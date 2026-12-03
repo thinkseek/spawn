@@ -2,7 +2,7 @@
 
 [English README](../README.md) · [中文 README](../README.zh-CN.md) · [技术方案与接口契约](./design.md) · [视图层设计](./view-architecture.md) · [舰队架构](./fleet-architecture.md) · [存储](./storage.md) · [RSI](./rsi.md) · [升级](./upgrading.md)
 
-结论：Spawn 用 17 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`、`spawn-check`、`spawn-sandbox`、`spawn-dsl`、`spawn-eval`、`spawn-sim`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
+结论：Spawn 用 18 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`、`spawn-check`、`spawn-sandbox`、`spawn-dsl`、`spawn-eval`、`spawn-sim`、`spawn-gate`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
 
 ## 1. 能力与边界
 
@@ -58,6 +58,7 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | `spawn-dsl` | `#387` FoldSpec/GateSpec 声明式 DSL 编译器与同名二进制：解析 `specs/folds/*.fold`（协议事件、状态机、`when` 守卫、§14 `require_outcome`/`forbid_unrecorded_transition` 因果不变量）与 `specs/gates/*.gate`（黑盒场景），做类型与因果静态检查，生成 PostgreSQL 幂等枚举 + PL/pgSQL fold 函数/视图、Rust ADT 与纯 reducer（生成文件由 `spawn-core::fold_specs` 以 `include!` 纳入并跑等价性测试）、TypeScript 类型/逐变体运行时校验器/reducer（同步到 `web/src/generated/folds/`）以及带真实 JSON 断言/指标/轮询的 POSIX `sh` 场景脚本与 IR；`fold`/`gate compile|check` 支持零漂移校验；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | serde、serde_json、thiserror |
 | `spawn-eval` | 离线黄金样例回放评测工具（Observer 规则与 Jev System One 契约回归基准，35 个 Observer/Jev 用例、5×5 状态混淆矩阵与 needs_you 精确率/召回率）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-jev、serde、serde_json、thiserror |
 | `spawn-sim` | 确定性跨循环因果不变量混沌模拟器（[design.md §14](./design.md)）：SplitMix64 固定种子驱动 Bridge/Observer/Dispatcher/Integrator/Owner 五角色交错，从事件日志、命令队列、父指针提交 DAG 与在线生产者注册表导出全部五条 §14 不变量（意图≠结果、无跨循环顺序假设、缺失观测≠状态、最新状态≠证据、不等待已退役生产者）；内置六类缺陷注入到 InvariantId 的精确映射、失败种子二分收缩（`--shrink`）与字节一致重放，同名二进制提供 `--json`/`--verify-bug-detection`；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]`，零内部依赖、零网络 | serde、serde_json |
+| `spawn-gate` | 门禁静态检查与判定引擎（#386 的 Rust 重写，独立二进制 `spawn-gate`）：`static-check` 分 paths/build-keys/lints-and-tests 三阶段（NUL 变更路径与 CR/LF 控制字符拒绝、受保护路径策略、TOML 结构化 `build` 键递归解析与畸形/非 UTF-8 清单 fail-closed、`symlink_metadata` 符号链接感知遍历、注释/块注释/字符串/原始串/字符字面量感知的 crate 级 lint 抽取与基线 diff、spawn-check AST  touched-range 测试审计）；`cache-key` 计算 SHA-256 基线缓存键；库内 `run_gate` 状态机实现红-绿基线、候选 3-of-3、回归/flake/validator-defect/host-fault 分类与兼容 `spawn-cli` `decision.rs`/`facts.rs` 的 v1 JSON verdict；`plan-sandbox` 经 `spawn-sandbox` 的 `gate_scenario`/`gate_build` 剖面生成 bwrap 计划。本 PR 把 `scripts/rsi/gate.sh` 的三个预构建静态阶段切到该二进制（硬化解析器：`SPAWN_GATE_BIN` → 槽位 target → 离线锁定构建，无 `command -v` 回退），shell 编排与场景执行保持不变，Rust 判定引擎的中继接线为后续 | spawn-check、spawn-sandbox、serde、serde_json、sha2、thiserror、toml |
 
 ```mermaid
 flowchart LR
@@ -77,6 +78,7 @@ flowchart LR
   sandbox[spawn-sandbox<br/>profiles · MountSpec · bwrap · microVM]
   eval[spawn-eval<br/>golden replay evaluation]
   sim[spawn-sim<br/>causal-invariant chaos simulator]
+  gate[spawn-gate<br/>static checks · verdict engine]
   pg --> core
   pg --> kdf
   jev --> core
@@ -94,11 +96,13 @@ flowchart LR
   gw --> pg
   eval --> core
   eval --> jev
+  gate --> check
+  gate --> sandbox
 ```
 
 `spawn-sim` 是不连任何实现层的独立离线二进制（仅 serde/serde_json），因此 mermaid 图中不画依赖边。
 
-依赖单向：只有 `spawn-cli` 同时依赖 `spawn` 各同步实现层；独立配套二进制 `spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离，因此 `spawn` 不引入 `herdr-core`、`ghostty-vt` 或任何新增异步依赖；实现层之间的依赖为：`spawn-postgres` 用 `spawn-kdf` 派生登录口令，`spawn-host` 的 `D6Workspace` 与 cutover/border 适配器基于 `spawn-cas` 存储内容寻址对象与 Merkle 树，并经 `spawn-sandbox` 使用统一沙箱剖面与挂载/隔离原语；`spawn-sandbox` 是零内部依赖的沙箱剖面、挂载原语与 bwrap/microVM 规划库（仅依赖 serde、serde_json、thiserror）。新增的 `spawn-check` 工具 crate 是零内部依赖的 syn/AST 与策略静态分析库（含同名二进制，承担测试质量审计、lint/清单策略检查与 `move-check` 纯搬运验证，并以薄包装承接 `scripts/move-check.py`），依赖单向、无环，不被既有实现层依赖。`spawn-node-gateway` 是另一个二进制，只依赖 `spawn-node-proto` 与 `spawn-postgres`。新增的 `spawn-eval` 是离线黄金样例回放评测 crate（独立二进制 `spawn-eval`），只依赖 `spawn-core` 与 `spawn-jev` 的纯函数判定/契约接口（`rules`/`narrow`/`attention_reason`、`build_request`/`parse_reply`）及 serde/serde_json/thiserror，不发起网络请求、不依赖 `spawn-postgres`。新增的 `spawn-dsl`（#387）是零内部依赖的 FoldSpec/GateSpec 编译器 crate（仅 serde、serde_json、thiserror），不被任何实现层 crate 依赖；`spawn-core` 通过 `include!` 直接编译 `specs/generated/folds/*.rs` 生成的 Rust reducer，SQL/PL-pgSQL、Rust、TypeScript 三端事件折叠语义的一致性由 `crates/spawn-dsl/tests/dsl_pipeline.rs`、`spawn-core::fold_specs` 测试与 `rsi/scenarios/check-dsl-drift.sh` 零漂移门禁锁定。
+依赖单向：只有 `spawn-cli` 同时依赖 `spawn` 各同步实现层；独立配套二进制 `spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离，因此 `spawn` 不引入 `herdr-core`、`ghostty-vt` 或任何新增异步依赖；实现层之间的依赖为：`spawn-postgres` 用 `spawn-kdf` 派生登录口令，`spawn-host` 的 `D6Workspace` 与 cutover/border 适配器基于 `spawn-cas` 存储内容寻址对象与 Merkle 树，并经 `spawn-sandbox` 使用统一沙箱剖面与挂载/隔离原语；`spawn-sandbox` 是零内部依赖的沙箱剖面、挂载原语与 bwrap/microVM 规划库（仅依赖 serde、serde_json、thiserror）。新增的 `spawn-check` 工具 crate 是零内部依赖的 syn/AST 与策略静态分析库（含同名二进制，承担测试质量审计、lint/清单策略检查与 `move-check` 纯搬运验证，并以薄包装承接 `scripts/move-check.py`），依赖单向、无环，不被既有实现层依赖。`spawn-node-gateway` 是另一个二进制，只依赖 `spawn-node-proto` 与 `spawn-postgres`。新增的 `spawn-eval` 是离线黄金样例回放评测 crate（独立二进制 `spawn-eval`），只依赖 `spawn-core` 与 `spawn-jev` 的纯函数判定/契约接口（`rules`/`narrow`/`attention_reason`、`build_request`/`parse_reply`）及 serde/serde_json/thiserror，不发起网络请求、不依赖 `spawn-postgres`。新增的 `spawn-dsl`（#387）是零内部依赖的 FoldSpec/GateSpec 编译器 crate（仅 serde、serde_json、thiserror），不被任何实现层 crate 依赖；`spawn-core` 通过 `include!` 直接编译 `specs/generated/folds/*.rs` 生成的 Rust reducer，SQL/PL-pgSQL、Rust、TypeScript 三端事件折叠语义的一致性由 `crates/spawn-dsl/tests/dsl_pipeline.rs`、`spawn-core::fold_specs` 测试与 `rsi/scenarios/check-dsl-drift.sh` 零漂移门禁锁定。新增的 `spawn-gate` 是门禁静态检查与判定 crate（独立二进制 `spawn-gate`），只依赖 `spawn-check` 的 AST/清单审计接口、`spawn-sandbox` 的剖面与 bwrap 规划接口，以及 serde/serde_json/sha2/thiserror/toml，不发起网络请求、不依赖 `spawn-core`/`spawn-cli`；本 PR 仅将 `scripts/rsi/gate.sh` 的路径、build-key、lint/测试三个预构建静态阶段切到它，shell 仍承担门禁编排与场景执行，库内 `run_gate` 判定引擎与 `spawn-cli` verdict 契约的中继接线在后续改造中完成。
 
 ## 3. 一次任务的链路
 

@@ -4,17 +4,23 @@
 //! A controller is the tree a mission's live system runs from (the gate,
 //! its scenarios, the backlog, the maintenance script): `git archive` of
 //! one commit of the mission's source, built by deploy/controller.sh as
-//! `$SPAWN_LIVE/controllers/<name>-<commit>`, with the symlinks `<name>`
-//! (current) and `<name>.prev` (the one before it).
+//! `$SPAWN_LIVE/controllers/<name>-<commit>`; a same-commit rebuild with a
+//! different packaged gate publishes the gap-free generation
+//! `<name>-<commit>-<gate8>` (first 8 hex of the gate's SHA-256), with a
+//! `.g<N>` collision fallback, leaving the previous tree intact. The
+//! symlinks `<name>` (current) and `<name>.prev` (the one before it) point
+//! at the active generation; every built tree carries a `.controller` file
+//! naming its full 40-hex commit.
 //!
 //! Which controllers: each open or active mission whose gate lies under
 //! `$SPAWN_LIVE/controllers/<name>/` (`SPAWN_LIVE`, else
 //! `~/.local/share/spawn-rsi`) names controller `<name>`, and its first
 //! source is the live repository the controller was built from. A mission
 //! with no gate, a gate elsewhere, under `<name>.prev` (the previous
-//! controller) or under a built tree (`<name>-<commit>`, not a link) is
-//! skipped and named. Missions that share a controller but name different
-//! sources fail it.
+//! controller) or under a built tree (`<name>-<commit>` or a
+//! `<name>-<commit>-<gate8>[.g<N>]` generation, a real directory rather
+//! than the `<name>` link) is skipped and named. Missions that share a
+//! controller but name different sources fail it.
 //!
 //! LIVE, per controller, its current tree and its previous one (when its
 //! link is there): the live directory, held open while it is read (so a
@@ -65,8 +71,15 @@ use super::{
 use crate::backup::{Settings, sha256_file};
 
 /// What deploy/controller.sh adds to a controller and git does not hold:
-/// never compared (a directory's whole subtree).
-pub(super) const LEFT_OUT: [&str; 3] = [".controller", ".deps", "web/node_modules"];
+/// never compared (a directory's whole subtree). `bin/spawn-gate` is the
+/// generated gate binary installed by `controller.sh build`'s fifth
+/// argument; [`entries`] only skips it when it is the regular non-symlink
+/// file with an execute bit that the installer creates (`install -m 0755`),
+/// so a non-executable regular file, a symlink, another special entry or a
+/// directory at that path is still compared and reported as drift (Codex R3
+/// P2a; the earlier R2 rule only excluded non-regular entries).
+pub(super) const LEFT_OUT: [&str; 4] =
+    [".controller", ".deps", "web/node_modules", "bin/spawn-gate"];
 
 /// `--only`'s value for this drill.
 pub(super) const CONTROLLERS: &str = "controllers";
@@ -373,6 +386,17 @@ fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
             gate.display()
         ));
     }
+    // Dot-prefixed entries directly under `controllers/` are controller
+    // internal state, never a controller tree: `.pins/` holds the R4 P1 #1
+    // GC pin markers (`<generation>.<pin-pid>`) and `.<name>.lock` files are
+    // the per-name flock files. A gate path rooted there must be skipped, not
+    // classified as a built generation or a controller (Codex R4 P2a).
+    if name.starts_with('.') {
+        return Gate::Skipped(format!(
+            "its gate {} is under {name}, controller-internal metadata (for example .pins/), not a controller",
+            gate.display()
+        ));
+    }
     let path = controllers.join(&name);
     let built = match fs::symlink_metadata(&path) {
         Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
@@ -387,10 +411,33 @@ fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
     Gate::Controller(name)
 }
 
-/// `<name>-<commit>`: a built tree's name (deploy/controller.sh).
+/// A built tree's name under `controllers/`, as deploy/controller.sh
+/// publishes it: the primary `<name>-<commit40>`, the content-addressed
+/// generation `<name>-<commit40>-<gate8>` (first 8 hex of the supplied
+/// gate's SHA-256) and its collision fallback
+/// `<name>-<commit40>-<gate8>.g<N>` (`N >= 2`). The commit is always the
+/// full 40-hex id; the suffixes are peeled off before validating it.
 fn is_built_name(name: &str) -> bool {
-    name.rsplit_once('-').is_some_and(|(stem, commit)| {
-        !stem.is_empty() && commit.len() >= 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    let mut rest = name;
+    // Peel the collision fallback `.g<N>` (controller.sh allocates
+    // `.g2`..`.g12`; accept any non-zero decimal run).
+    if let Some((head, suffix)) = rest.rsplit_once(".g")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix != "0"
+    {
+        rest = head;
+    }
+    // Peel the optional 8-hex gate content suffix.
+    if let Some((head, tail)) = rest.rsplit_once('-')
+        && tail.len() == 8
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        rest = head;
+    }
+    // The remainder must be `<non-empty name>-<40 hex commit>`.
+    rest.rsplit_once('-').is_some_and(|(stem, commit)| {
+        !stem.is_empty() && commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
     })
 }
 
@@ -745,7 +792,7 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `path` (relative) is left out of the compare.
+/// Whether `path` (relative) is left out of the compare by path alone.
 fn left_out(path: &str) -> bool {
     LEFT_OUT.iter().any(|left| {
         path == *left
@@ -753,6 +800,24 @@ fn left_out(path: &str) -> bool {
                 .strip_prefix(left)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// The generated `bin/spawn-gate` artifact is allowlisted only when the
+/// live entry is the regular non-symlink **executable** file
+/// `controller.sh` installs (`install -m 0755` always produces a regular
+/// file with an execute bit). A non-executable regular file (for example a
+/// truncated or hand-copied gate), a symlink, FIFO, socket or directory at
+/// that path must still be compared (and therefore reported as drift
+/// against the commit's tree); an unreadable entry is left to the normal
+/// `symlink_metadata` error path.
+fn generated_gate_needs_compare(relative: &str, path: &Path) -> bool {
+    if relative != "bin/spawn-gate" {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => !(meta.file_type().is_file() && executable(&meta)),
+        Err(_) => false,
+    }
 }
 
 /// Every file, symlink and other non-directory under `root`, by its path
@@ -771,14 +836,22 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if left_out(&relative) {
+            let path = item.path();
+            if left_out(&relative) && !generated_gate_needs_compare(&relative, &path) {
                 continue;
             }
-            let path = item.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let kind = meta.file_type();
             let entry = if kind.is_dir() {
+                // A directory exactly at the generated gate path is not the
+                // installed executable artifact: record it as `Other` so the
+                // compare reports drift instead of silently treating the
+                // path as absent. Its contents stay under the LEFT_OUT
+                // prefix and are skipped while walking.
+                if relative == "bin/spawn-gate" {
+                    found.insert(relative.clone(), Entry::Other);
+                }
                 pending.push((path, relative));
                 continue;
             } else if kind.is_symlink() {
@@ -857,7 +930,7 @@ fn differences(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry
 
 #[cfg(test)]
 mod tests {
-    use super::{differences, entries, left_out};
+    use super::{Entry, differences, entries, is_built_name, left_out};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
@@ -875,6 +948,55 @@ mod tests {
         write(root, "a/same.txt", "same\n", 0o644);
         symlink("README.md", root.join("LINK")).expect("symlink");
         symlink("README.md", root.join("kind")).expect("symlink");
+    }
+
+    #[test]
+    fn gate_of_skips_dot_prefixed_pins_metadata_directory() {
+        // Codex R4 P2a (paired with R4 P1 #1): deploy/controller.sh keeps GC
+        // pin markers under `controllers/.pins/<generation>.<pin-pid>`. That
+        // internal metadata directory must be skipped by gate classification
+        // (never read as a controller or a built generation), while a normal
+        // current-controller symlink still classifies as its controller.
+        let base = std::env::temp_dir().join(format!(
+            "spawn-r4-pins-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).expect("random")
+        ));
+        let controllers = base.join("controllers");
+        let pins = controllers.join(".pins");
+        fs::create_dir_all(&pins).expect("mkdir .pins");
+        // One live-pin marker for a read-only generation (empty marker file).
+        write(
+            &pins,
+            "spawn-0123456789abcdef0123456789abcdef01234567.12345",
+            "",
+            0o644,
+        );
+        let gate_under_pins =
+            pins.join("spawn-0123456789abcdef0123456789abcdef01234567.12345/bin/spawn-gate");
+        match super::gate_of(&gate_under_pins, &controllers, None) {
+            super::Gate::Skipped(why) => assert!(
+                why.contains(".pins") || why.contains("metadata"),
+                "unexpected .pins skip reason: {why}"
+            ),
+            super::Gate::Controller(other) => {
+                panic!("expected Skipped for a gate under .pins, got Controller({other:?})")
+            }
+        }
+        // The dot-directory name is not a built generation name either.
+        assert!(!is_built_name(".pins"));
+        // A regular current-controller symlink is still classified normally.
+        symlink(
+            "spawn-0123456789abcdef0123456789abcdef01234567",
+            controllers.join("spawn"),
+        )
+        .expect("controller symlink");
+        let gate = controllers.join("spawn/bin/spawn-gate");
+        assert!(matches!(
+            super::gate_of(&gate, &controllers, None),
+            super::Gate::Controller(name) if name == "spawn"
+        ));
+        fs::remove_dir_all(&base).expect("clean up");
     }
 
     #[test]
@@ -927,5 +1049,144 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn generated_spawn_gate_binary_is_allowlisted_but_a_symlink_is_compared() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-198-gate-allow-{}-{}",
+            std::process::id(),
+            super::super::super::random_hex(4).expect("random")
+        ));
+        let live = base.join("live");
+        let archived = base.join("archived");
+        fs::create_dir_all(&live).expect("live dir");
+        fs::create_dir_all(&archived).expect("archived dir");
+        write(&live, "README.md", "readme\n", 0o644);
+        write(&archived, "README.md", "readme\n", 0o644);
+
+        // The generated controller gate is the regular executable artifact
+        // deploy/controller.sh installs: path-allowlisted and skipped.
+        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o755);
+        assert!(left_out("bin/spawn-gate"));
+        assert!(left_out("bin/spawn-gate/anything"));
+        let live_entries = entries(&live).expect("live entries");
+        assert!(
+            !live_entries.contains_key("bin/spawn-gate"),
+            "the regular generated binary must be left out of the compare"
+        );
+        let archived_entries = entries(&archived).expect("archived entries");
+        assert!(
+            differences(&live_entries, &archived_entries).is_empty(),
+            "the generated binary alone must not be drift"
+        );
+
+        // A symlink (or any non-regular entry) at the same path is NOT the
+        // installed artifact: it stays in the compare and is reported as
+        // drift against the commit's tree (fail-closed).
+        fs::remove_file(live.join("bin/spawn-gate")).expect("remove regular gate");
+        symlink("../../etc/hosts", live.join("bin/spawn-gate")).expect("symlink at bin/spawn-gate");
+        let live_entries = entries(&live).expect("live entries with symlink");
+        assert!(
+            live_entries.contains_key("bin/spawn-gate"),
+            "a symlink at bin/spawn-gate must be compared, not allowlisted"
+        );
+        let differing = differences(&live_entries, &archived_entries);
+        assert!(
+            differing
+                .iter()
+                .any(|line| line == "bin/spawn-gate: not in the commit"),
+            "expected bin/spawn-gate drift, got {differing:?}"
+        );
+
+        // A regular file WITHOUT any execute bit is not the installed
+        // `install -m 0755` artifact either: it stays in the compare and
+        // is reported as drift (R3 P2a).
+        fs::remove_file(live.join("bin/spawn-gate")).expect("remove symlink gate");
+        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o644);
+        let live_entries = entries(&live).expect("live entries with non-executable gate");
+        assert!(
+            matches!(
+                live_entries.get("bin/spawn-gate"),
+                Some(Entry::File {
+                    executable: false,
+                    ..
+                })
+            ),
+            "a 0644 regular gate must be compared as a non-executable file"
+        );
+        let differing = differences(&live_entries, &archived_entries);
+        assert!(
+            differing
+                .iter()
+                .any(|line| line == "bin/spawn-gate: not in the commit"),
+            "a non-executable regular gate must be drift, got {differing:?}"
+        );
+
+        // A directory exactly at bin/spawn-gate is recorded as Other (so it
+        // is drift) while its whole subtree stays LEFT_OUT-skipped.
+        fs::remove_file(live.join("bin/spawn-gate")).expect("remove 0644 gate");
+        fs::create_dir_all(live.join("bin/spawn-gate")).expect("gate directory");
+        write(&live, "bin/spawn-gate/inner", "not a gate\n", 0o644);
+        let live_entries = entries(&live).expect("live entries with gate directory");
+        assert!(
+            matches!(live_entries.get("bin/spawn-gate"), Some(Entry::Other)),
+            "a directory at bin/spawn-gate must be an Other entry, got {:?}",
+            live_entries.get("bin/spawn-gate")
+        );
+        assert!(
+            !live_entries.contains_key("bin/spawn-gate/inner"),
+            "contents under the gate directory stay left out"
+        );
+        let differing = differences(&live_entries, &archived_entries);
+        assert!(
+            differing
+                .iter()
+                .any(|line| line == "bin/spawn-gate: not in the commit"),
+            "a directory at bin/spawn-gate must be drift, got {differing:?}"
+        );
+
+        // The genuine 0755 artifact is allowlisted again after the bad
+        // entries are replaced.
+        fs::remove_dir_all(live.join("bin/spawn-gate")).expect("remove gate directory");
+        write(&live, "bin/spawn-gate", "#!/bin/sh\necho gate\n", 0o755);
+        let live_entries = entries(&live).expect("live entries with real gate");
+        assert!(
+            !live_entries.contains_key("bin/spawn-gate"),
+            "the executable regular generated binary must be left out"
+        );
+        assert!(
+            differences(&live_entries, &archived_entries).is_empty(),
+            "the real generated binary alone must not be drift"
+        );
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn built_name_recognizes_commit_and_generation_suffixes() {
+        let commit = "3baa81022a6393267f1900e61cb67d880f9b5fdb";
+        // Primary `<name>-<commit40>`.
+        assert!(is_built_name(&format!("spawn-{commit}")));
+        // Content-addressed generation `<name>-<commit40>-<gate8>`.
+        assert!(is_built_name(&format!("spawn-{commit}-ed15b14e")));
+        // Collision fallback `.g<N>`, including a multi-digit N and a
+        // multi-dash controller name.
+        assert!(is_built_name(&format!("spawn-{commit}-ed15b14e.g2")));
+        assert!(is_built_name(&format!("supply-pa-{commit}-ab12cd34.g12")));
+        // A bare `.g<N>` after the commit (no gate suffix) still parses.
+        assert!(is_built_name(&format!("spawn-{commit}.g2")));
+
+        // Not built trees.
+        assert!(!is_built_name("spawn-short"));
+        assert!(!is_built_name("spawn-3baa8102"));
+        assert!(!is_built_name(&format!("spawn-{}", "z".repeat(40))));
+        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14")));
+        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14ex")));
+        assert!(!is_built_name(&format!("spawn-{commit}-ed15b14e.g0")));
+        assert!(!is_built_name("spawn-"));
+        assert!(!is_built_name(""));
+        // A controller name containing `.g<digits>` must not be peeled as
+        // a collision suffix when the remainder is not a digit run.
+        assert!(is_built_name(&format!("foo.g2-{commit}")));
     }
 }

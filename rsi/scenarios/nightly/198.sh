@@ -785,10 +785,45 @@ note "(1) checked: the controllers unit drilled each controller, current and pre
 
 # --- (2) what the controller adds is left out ------------------------------------------
 for rec in "$spawn_rec" "$flake_rec"; do
-    [ "$(gotj "$rec" '.left_out | tojson')" = '[".controller",".deps","web/node_modules"]' ] ||
-        fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not .controller, .deps and web/node_modules"
+    [ "$(gotj "$rec" '.left_out | tojson')" = '[".controller",".deps","web/node_modules","bin/spawn-gate"]' ] ||
+        fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not .controller, .deps, web/node_modules and bin/spawn-gate"
 done
-note "(2) checked: .deps and web/node_modules were there and not compared; left_out names them"
+note "(2) checked: .deps, web/node_modules and the generated bin/spawn-gate were there and not compared; left_out names them"
+
+# A deployed controller ships the built gate binary at bin/spawn-gate (the
+# fifth controller.sh build argument). It is a generated artifact git does
+# not hold: planting the regular executable must NOT make the drill fail.
+writable spawn
+live_spawn_link=$(readlink -f "$controllers/spawn")
+mkdir -p "$live_spawn_link/bin"
+printf '#!/bin/sh\necho spawn-gate\n' >"$live_spawn_link/bin/spawn-gate"
+chmod 0755 "$live_spawn_link/bin/spawn-gate"
+readonly_again spawn
+drill_only "$WORK/drill2b.log" --only controllers
+[ "$status" -eq 0 ] || fail "(2b) the drill over a controller with the generated bin/spawn-gate exited $status: $(tail -n 6 "$WORK/drill2b.log" | tr '\n' ' ')"
+rec=$(of spawn)
+[ "$(gotj "$rec" '.ok')" = true ] && [ "$(gotj "$rec" '.current.live.ok')" = true ] ||
+    fail "(2b) spawn's record with bin/spawn-gate is not ok: $(printf '%s' "$rec" | head -c 500)"
+if gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate'; then
+    fail "(2b) the generated bin/spawn-gate was reported as drift: $(gotj "$rec" '.current.live.differing | tojson')"
+fi
+# A symlink at that path is not the installed regular artifact: the drill
+# must compare it and name the drift (fail-closed).
+writable spawn
+rm -f "$live_spawn_link/bin/spawn-gate"
+ln -s ../../../../etc/hosts "$live_spawn_link/bin/spawn-gate"
+readonly_again spawn
+drill_only "$WORK/drill2c.log" --only controllers
+[ "$status" -eq 1 ] || fail "(2c) the drill over a symlinked bin/spawn-gate exited $status, not 1"
+rec=$(of spawn)
+[ "$(gotj "$rec" '.ok')" = false ] || fail "(2c) spawn's record over a symlinked bin/spawn-gate is ok"
+gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate' ||
+    fail "(2c) the symlinked bin/spawn-gate drift was not named: $(gotj "$rec" '.current.live.differing | tojson')"
+# Remove the planted bin directory so later sections see the original tree.
+writable spawn
+rm -rf "$live_spawn_link/bin"
+readonly_again spawn
+note "(2b) checked: the regular generated bin/spawn-gate is allowlisted; a symlink at it is reported as drift"
 
 # --- (3) a deploy -------------------------------------------------------
 printf 'spawn, as deployed third\n' >"$WORK/seed/README.md"
