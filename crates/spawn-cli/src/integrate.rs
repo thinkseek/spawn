@@ -5305,6 +5305,15 @@ pub(super) enum D6SnapshotLookup {
     NotInD6,
 }
 
+/// A judge-pair side's recorded row and CAS completeness. A row whose CAS
+/// envelope or tree content was collected is repairable from the mirror, but
+/// is not treated as an ordinary absent snapshot.
+enum JudgeD6Side {
+    FoundComplete(spawn_host::LedgerSnapshot),
+    NotInD6,
+    MissingCasObject(String),
+}
+
 impl Judge {
     /// The gate's environment for a judging with `scenarios`, given `jobs`:
     /// the test server never the owner's, by identity, asked now (a socket
@@ -5458,6 +5467,94 @@ impl Judge {
                 Some(snap) => D6SnapshotLookup::Found(snap),
                 None => D6SnapshotLookup::NotInD6,
             })
+            .map_err(|error| error.to_string())
+    }
+
+    /// Resolve a judge-pair side and separately identify a recorded row whose
+    /// CAS objects are gone. Ledger/DB errors stay errors; only the typed
+    /// snapshot row plus a missing envelope turns resolution failure into the
+    /// repairable [`JudgeD6Side::MissingCasObject`] state.
+    fn lookup_judge_d6_side<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        rev: &str,
+    ) -> Result<JudgeD6Side, String> {
+        match d6.try_resolve_snapshot(rev) {
+            Ok(None) => Ok(JudgeD6Side::NotInD6),
+            Ok(Some(snap)) => {
+                match d6.store().missing_object(
+                    &snap.id,
+                    &snap.tree,
+                    &mut std::collections::HashSet::new(),
+                ) {
+                    Ok(None) => Ok(JudgeD6Side::FoundComplete(snap)),
+                    Ok(Some(missing)) => Ok(JudgeD6Side::MissingCasObject(format!(
+                        "snapshot {} for {rev} is missing CAS object {missing}",
+                        snap.id
+                    ))),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if let Ok(Some(snap)) = Self::recorded_judge_snapshot(d6, rev)
+                    && !d6.store().cas().has(&snap.id)
+                {
+                    return Ok(JudgeD6Side::MissingCasObject(error));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Resolve the ledger row named by an OID, snapshot digest, or branch,
+    /// without reading its CAS object.
+    fn recorded_judge_snapshot<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        rev: &str,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, String> {
+        use spawn_host::RefLedger as _;
+
+        if let Ok(oid) = spawn_cas::GitOid::parse_hex(rev) {
+            return d6
+                .ledger()
+                .get_snapshot_by_oid(&oid)
+                .map_err(|error| error.to_string());
+        }
+        if let Ok(digest) = spawn_cas::Digest::parse(rev) {
+            return d6
+                .ledger()
+                .get_snapshot(&digest)
+                .map_err(|error| error.to_string());
+        }
+        let branch = rev.strip_prefix("refs/heads/").unwrap_or(rev);
+        if let Some(snap) = Self::recorded_judge_ref_snapshot(d6, branch)? {
+            return Ok(Some(snap));
+        }
+        if branch != rev {
+            return Self::recorded_judge_ref_snapshot(d6, rev);
+        }
+        Ok(None)
+    }
+
+    /// Resolve one project ref name to its snapshot row through the typed
+    /// ledger interface.
+    fn recorded_judge_ref_snapshot<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        name: &str,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, String> {
+        use spawn_host::RefLedger as _;
+
+        let row = d6
+            .ledger()
+            .list_refs(Some(d6.project_name()))
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|reference| reference.name == name);
+        let Some(reference) = row else {
+            return Ok(None);
+        };
+        d6.ledger()
+            .get_snapshot(&reference.snapshot)
             .map_err(|error| error.to_string())
     }
 
@@ -5817,8 +5914,8 @@ impl Judge {
         Ok(out.stdout.len())
     }
 
-    /// Import a missing side of the judged pair when exactly one of `main`
-    /// and the candidate worker head is recorded in D6.
+    /// Import either side of the judged pair that is absent or has missing CAS
+    /// content, so the pair can use the D6 conflict/landing reads.
     ///
     /// An externally advanced `main` may be in the mirror but absent from the
     /// RefLedger while the worker is recorded. Conversely, a remote-returned
@@ -5830,10 +5927,13 @@ impl Judge {
     /// candidate is imported only when a live tracking ref reaches it or a
     /// head/tag contains it; [`GitBorderAdapter::import_bare_commit`] records
     /// its unrecorded ancestors without publishing the private tracking ref as
-    /// a D6 branch. Both sides present or both absent are no-ops, preserving
-    /// the Git-only path. A mirror without `HEAD`, a missing commit, or an
-    /// unpinned/dangling candidate is also left untouched so the caller's D6
-    /// reads fail closed. Real lookup and import errors propagate.
+    /// a D6 branch. Both sides complete or both absent are no-ops, preserving
+    /// the Git-only path. A recorded row with missing CAS content is imported
+    /// again from the mirror; if the mirror has no `HEAD`, or the post-import
+    /// CAS check still fails, that missing-object error is returned. A missing
+    /// commit or an unpinned/dangling candidate is otherwise left untouched so
+    /// the caller's D6 reads fail closed. Real lookup and import errors
+    /// propagate.
     fn sync_judge_main_into_d6<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         mirror: &Path,
@@ -5845,27 +5945,52 @@ impl Judge {
         let Some(branch) = branch else {
             return Ok(());
         };
-        let missing_main = match (
-            Self::lookup_d6_snapshot(d6, main)?,
-            Self::lookup_d6_snapshot(d6, branch)?,
-        ) {
-            (D6SnapshotLookup::NotInD6, D6SnapshotLookup::Found(_)) => true,
-            (D6SnapshotLookup::Found(_), D6SnapshotLookup::NotInD6) => false,
-            (D6SnapshotLookup::Found(_), D6SnapshotLookup::Found(_))
-            | (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => return Ok(()),
-        };
+        let (main_state, branch_state) = (
+            Self::lookup_judge_d6_side(d6, main)?,
+            Self::lookup_judge_d6_side(d6, branch)?,
+        );
+        match (&main_state, &branch_state) {
+            (JudgeD6Side::NotInD6, JudgeD6Side::NotInD6)
+            | (JudgeD6Side::FoundComplete(_), JudgeD6Side::FoundComplete(_)) => return Ok(()),
+            _ => {}
+        }
         if !mirror.join("HEAD").is_file() {
+            if let JudgeD6Side::MissingCasObject(error) = &main_state {
+                return Err(error.clone());
+            }
+            if let JudgeD6Side::MissingCasObject(error) = &branch_state {
+                return Err(error.clone());
+            }
             return Ok(());
         }
-        let missing = if missing_main { main } else { branch };
-        if missing_main {
+        let main_complete = match main_state {
+            JudgeD6Side::FoundComplete(snap) => Some(snap),
+            _ => None,
+        };
+        let branch_complete = match branch_state {
+            JudgeD6Side::FoundComplete(snap) => Some(snap),
+            _ => None,
+        };
+        let need_main = main_complete.is_none();
+        let need_branch = branch_complete.is_none();
+        if need_main {
             Self::import_missing_main(d6, mirror, main)?;
-        } else {
+        }
+        if need_branch {
             Self::import_missing_branch(d6, mirror, branch, tracking_ref)?;
         }
-        // Propagate post-import lookup errors. The conflict/landing reads
-        // retain their fail-closed behavior if the row is still absent.
-        let _ = Self::lookup_d6_snapshot(d6, missing)?;
+        // A still-absent row remains the caller's fail-closed D6 read, but a
+        // recorded row whose CAS is still gone must never be swallowed.
+        if need_main
+            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(d6, main)?
+        {
+            return Err(error);
+        }
+        if need_branch
+            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(d6, branch)?
+        {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -6008,7 +6133,7 @@ impl Judge {
                     || sources::controller_git()
                         .arg("--git-dir")
                         .arg(mirror)
-                        .args(["merge-base", "--is-ancestor", branch, tracking])
+                        .args(["merge-base", "--is-ancestor", branch, &direct_oid])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status()
@@ -6061,9 +6186,9 @@ impl Judge {
         // be absent from the RefLedger while the other side is already in it.
         // Import main from the mirror, or a candidate pinned by this task's
         // private tracking ref/head/tag, so the missing revision resolves on
-        // the D6 conflict/landing paths. Both sides absent/present, a missing
-        // object, or an unpinned candidate is a no-op; `store_conflict_markers`
-        // keeps failing closed for rows that remain missing or corrupt.
+        // the D6 conflict/landing paths. Missing CAS content is rehydrated from
+        // a live Git pin and otherwise fails closed; both absent/complete and
+        // unpinned candidates retain their existing behavior.
         Self::sync_judge_main_into_d6(
             repo.d6_workspace(),
             mirror,
