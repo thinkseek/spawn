@@ -3,10 +3,14 @@
 // - the frame kinds are the server's: every name the log writes and every
 //   control record type, as spawn-core lists them (crates/spawn-core), and
 //   Spawn's own frames (`ready`, `resync`, `restart`, `cost`);
-// - the live polls are found in the source: every `usePoll(..., { live:
-//   [...] })`, the `/api/*` its loader reads (following fetchers, `*Url`
-//   builders and ALL_CAPS URL constants such as homeApi.ts `HOME_URL`), and
-//   what each endpoint reads is written here from its server reader
+// - the live reads are found in the source in two shapes: every `usePoll(...,
+//   { live: [...] })` call (the eight board polls), and every shared
+//   `appStore.register<...>({ url, topics })` ResourceStore entry (the Home
+//   aggregate and the per-task gate detail, Wave 5 / #472), with the
+//   `/api/*` its URL reads (following fetchers, `*Url` builders, ALL_CAPS URL
+//   constants such as homeApi.ts `HOME_URL`, and `${...}` path templates
+//   canonicalized to the route notation `/api/tasks/<n>/gate`), and what each
+//   endpoint reads is written here from its server reader
 //   (crates/spawn-cli/src/serve.rs and serve/*.rs); the engine output a
 //   delivered task's activity reads is the SQL's own list
 //   (crates/spawn-postgres/src/activity.rs `TASK_ACTIVITY`);
@@ -14,14 +18,15 @@
 //   `DOMAIN_BOARDS`), and its exact boards follow from the reads.
 //
 // Main's server-driven Home (#397) replaced the old separate `/api/approvals`
-// and `/api/alerts` polls with one aggregate `GET /api/home` poll whose live
-// list carries the `approvals` and `alerts` topics (plus fleet/attention/
-// missions/nodes). The graph test pins that exact nine-poll graph; the
-// coverage test then checks, per poll, that every domain its endpoint reads
-// is routed by `topicsOf` to at least one topic that poll subscribes to.
+// and `/api/alerts` polls with one aggregate `GET /api/home` read model; Wave
+// 5 Track 5B / #472 moved that read and `GET /api/tasks/<n>/gate` onto the
+// shared ResourceStore singleton, so the graph is now eight pinned live polls
+// plus two pinned resource registrations (ten endpoints total). The coverage
+// test then checks, per reader, that every domain its endpoint reads is
+// routed by `topicsOf` to at least one topic that reader subscribes to.
 // A board that shows a frame's data and is not read again fails here, a
 // name or record type the server gains fails until it is specified and
-// mapped, and so does a live poll the graph does not pin.
+// mapped, and so does a live poll or resource the graph does not pin.
 
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -73,9 +78,10 @@ const TASK_ACTIVITY_NAMES = quoted(
   /'([^']+)'/g,
 );
 
-/** What each LIVE poll's endpoint's server reader reads, by domain
+/** What each LIVE reader's endpoint's server reader reads, by domain
  * (stream.ts `LiveDomain`), with the reads that make it so. These are the
- * nine endpoints the scanned live polls resolve to (see `LIVE_POLLS`). */
+ * ten endpoints the scanned live polls and ResourceStore registrations
+ * resolve to (see `LIVE_POLLS` / `LIVE_RESOURCES`). */
 const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomain[] }> = {
   "/api/overview": {
     reader:
@@ -135,6 +141,16 @@ const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomai
       "the needs' judgements (alerts); its performance, cost and intervention figures are kept a " +
       "minute (core_lines.rs), as its own poll is",
     reads: ["host", "backup", "deploy", "alert"],
+  },
+  "/api/tasks/<n>/gate": {
+    reader:
+      "route table GET /api/tasks/<n>/gate (serve.rs; alias /api/rsi/task/<n>) dispatches to " +
+      "rsi_task(id), which calls objective_task (spawn-postgres missions.rs OBJECTIVE_TASK): the " +
+      "mission_tasks row for <n> (id/kind/session_id/state/revisions/candidate/base/metric/" +
+      "scenario/report/gate_log and timestamps -> work) plus its gates jsonb_agg over " +
+      "spawn_events control.recorded records of type task.gated on session_control " +
+      "(verdict/reason/metric/candidate/log/at_ms -> grading)",
+    reads: ["work", "grading"],
   },
 };
 
@@ -257,6 +273,31 @@ function endpoints(expression: string, depth = 0): Set<string> {
   return found;
 }
 
+/** Like `endpoints`, but keeps template literals whole and canonicalizes
+ * each `${...}` path segment to the route notation `<n>` (e.g.
+ * `` `/api/tasks/${encodeURIComponent(String(task))}/gate` `` ->
+ * `/api/tasks/<n>/gate`), matching the server route table's own spelling. */
+function resourceEndpoints(expression: string, depth = 0): Set<string> {
+  const found = new Set<string>();
+  for (const match of expression.matchAll(/(["'`])((?:\\.|(?!\1)[\s\S])*?)\1/g)) {
+    const body = match[2];
+    if (!body.startsWith("/api/")) continue;
+    if (match[1] === "`" && body.includes("${")) {
+      found.add(body.replace(/\$\{[^}]*\}/g, "<n>"));
+    } else {
+      const literal = /^(\/api\/[a-z-]+(?:\/[a-z-]+)*)/.exec(body);
+      if (literal) found.add(literal[1]);
+    }
+  }
+  if (depth >= 3) return found;
+  for (const [name] of expression.matchAll(
+    /\b(?:fetch[A-Za-z]*|[a-z][A-Za-z]*Url|[A-Z][A-Z0-9_]{2,})\b/g,
+  )) {
+    for (const body of definitions(name)) for (const endpoint of resourceEndpoints(body, depth + 1)) found.add(endpoint);
+  }
+  return found;
+}
+
 /** The top-level arguments of a call's text (including its outer parens),
  * split on depth-zero commas while honoring string/template literals. */
 function callArgs(call: string): string[] {
@@ -330,10 +371,88 @@ function scanLivePolls(): LivePoll[] {
 
 const LIVE_POLLS = scanLivePolls();
 
-/** The exact nine-poll graph the current main tree ships (ADR-003 Finding 3
- * alignment + main #397 Home aggregate + #451/#453 non-live polls are
- * deliberately NOT here: `/api/agents` and `/api/scorecard*` polls carry
- * no `live` array and are pinned by their own view tests). */
+interface LiveResource {
+  file: string;
+  /** The URL expression as written in the register options (`HOME_URL`, or
+   * the shorthand local `url` for the task-gate builder). */
+  key: string;
+  topics: LiveTopic[];
+  endpoints: string[];
+}
+
+/** Every tagged `store.register<...>({ url, topics })` ResourceStore entry
+ * in src (the framework singleton reads that wake on the same live topics).
+ * Unrelated `register` calls — the service-worker registration and the
+ * route-prefetch registries — carry no `url`/`topics` options and are
+ * skipped. This is the scanner half of the resource contract. */
+function scanLiveResources(): LiveResource[] {
+  const resources: LiveResource[] = [];
+  for (const { path, text } of FILES) {
+    for (const match of text.matchAll(/\bregister\s*(?:<[^>(]*>)?\s*\(/g)) {
+      const call = balanced(text, match.index + match[0].length - 1);
+      const options = callArgs(call)[0] ?? "";
+      const urlProp = /\burl\s*:\s*([^,}\n]+)/.exec(options);
+      const shorthandUrl = /\burl\s*[,}]/.test(options);
+      if (!urlProp && !shorthandUrl) continue;
+      const topicsMatch = /\btopics\s*:\s*\[([^\]]*)\]/.exec(options);
+      assert.ok(topicsMatch, `a registered resource without topics: ${call.slice(0, 160)}`);
+      const topics = [...topicsMatch[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1] as LiveTopic);
+      assert.ok(topics.length > 0, `a registered resource with no topics: ${call.slice(0, 160)}`);
+      let urlExpr: string;
+      let key: string;
+      if (urlProp) {
+        urlExpr = urlProp[1].trim();
+        key = normalizeSource(urlExpr);
+      } else {
+        // Shorthand `url,`: resolve the file-local `const url = <builder>`.
+        const local = /\bconst\s+url\s*=\s*([^;]+);/.exec(text);
+        assert.ok(local, `shorthand url without a file-local const in ${path}`);
+        urlExpr = local[1].trim();
+        key = "url";
+      }
+      const read = resourceEndpoints(urlExpr);
+      assert.ok(read.size > 0, `a tagged resource whose endpoint is not found: ${call.slice(0, 160)}`);
+      resources.push({
+        file: path.slice(REPO.length + 1),
+        key,
+        topics,
+        endpoints: [...read].sort(),
+      });
+    }
+  }
+  return resources.sort((a, b) =>
+    a.file === b.file ? a.key.localeCompare(b.key) : a.file.localeCompare(b.file),
+  );
+}
+
+const LIVE_RESOURCES = scanLiveResources();
+
+/** The exact two ResourceStore registrations the current tree ships for
+ * live data (Wave 5 / #472): Home's aggregate read on the page-wide
+ * `appStore` singleton and the per-task gate detail the TaskGate panel
+ * mounts only when its checks are opened. */
+const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [
+  {
+    file: "web/src/appStore.ts",
+    key: "HOME_URL",
+    topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
+    endpoints: ["/api/home"],
+  },
+  {
+    file: "web/src/taskGateResource.ts",
+    key: "url",
+    topics: ["missions"],
+    endpoints: ["/api/tasks/<n>/gate"],
+  },
+];
+
+/** The exact eight-poll graph the current tree ships as `usePoll` calls
+ * with a `live` array (ADR-003 Finding 3 alignment + main #397/#451/#453
+ * non-live polls are deliberately NOT here: `/api/agents`, `/api/scorecard*`
+ * and App's session-tail poll carry no `live` array and are pinned by their
+ * own view tests). Home's aggregate `/api/home` left this list in Wave 5 /
+ * #472: it is now the `appStore.register` resource pinned in
+ * `EXPECTED_LIVE_RESOURCES`. */
 const EXPECTED_LIVE_POLLS: readonly LivePoll[] = [
   {
     file: "web/src/App.tsx",
@@ -348,13 +467,6 @@ const EXPECTED_LIVE_POLLS: readonly LivePoll[] = [
     loader: "fetchFleet",
     topics: ["fleet"],
     endpoints: ["/api/fleet"],
-  },
-  {
-    file: "web/src/App.tsx",
-    key: '"home"',
-    loader: "fetchHome",
-    topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
-    endpoints: ["/api/home"],
   },
   {
     file: "web/src/App.tsx",
@@ -462,30 +574,42 @@ function signalForDomain(domain: LiveDomain): LiveSignal {
 
 const sorted = (topics: readonly LiveTopic[]) => [...topics].sort();
 
-test("the scanner pins the exact nine live-poll graph of the current tree", () => {
+test("the scanner pins the exact eight live-poll graph and the two resource registrations", () => {
   assert.equal(LIVE_POLLS.length, EXPECTED_LIVE_POLLS.length, "every live poll is pinned");
   assert.deepEqual(LIVE_POLLS, EXPECTED_LIVE_POLLS);
+  assert.equal(LIVE_RESOURCES.length, EXPECTED_LIVE_RESOURCES.length, "every tagged resource is pinned");
+  assert.deepEqual(LIVE_RESOURCES, EXPECTED_LIVE_RESOURCES);
 });
 
-test("the live polls' endpoints are exactly the described readers and every topic is subscribed", () => {
-  const endpoints = new Set(LIVE_POLLS.flatMap((poll) => poll.endpoints));
+test("the live readers' endpoints are exactly the described readers and every topic is subscribed", () => {
+  const endpoints = new Set([
+    ...LIVE_POLLS.flatMap((poll) => poll.endpoints),
+    ...LIVE_RESOURCES.flatMap((resource) => resource.endpoints),
+  ]);
   assert.deepEqual([...endpoints].sort(), Object.keys(ENDPOINT_READS).sort());
   for (const endpoint of endpoints) assert.ok(ENDPOINT_READS[endpoint], `${endpoint} has a reader spec`);
-  const subscribedTopics = new Set(LIVE_POLLS.flatMap((poll) => poll.topics));
+  const subscribedTopics = new Set([
+    ...LIVE_POLLS.flatMap((poll) => poll.topics),
+    ...LIVE_RESOURCES.flatMap((resource) => resource.topics),
+  ]);
   assert.deepEqual([...subscribedTopics].sort(), [...ALL_TOPICS].sort());
 });
 
-test("per poll: every domain its endpoint reads is routed to a topic that poll subscribes to", () => {
-  for (const poll of LIVE_POLLS) {
-    for (const endpoint of poll.endpoints) {
+test("per reader: every domain its endpoint reads is routed to a topic that reader subscribes to", () => {
+  const readers: readonly { file: string; key: string; topics: readonly LiveTopic[]; endpoints: readonly string[] }[] = [
+    ...LIVE_POLLS,
+    ...LIVE_RESOURCES,
+  ];
+  for (const reader of readers) {
+    for (const endpoint of reader.endpoints) {
       for (const domain of ENDPOINT_READS[endpoint].reads) {
         const routed = topicsOf(signalForDomain(domain));
-        const covered = routed.some((topic) => poll.topics.includes(topic));
+        const covered = routed.some((topic) => reader.topics.includes(topic));
         assert.ok(
           covered,
-          `${poll.file} poll "${poll.key}" reads ${endpoint} (domain ${domain}), but a ${domain} ` +
-            `frame routes to [${routed.join(", ")}] and the poll subscribes only to ` +
-            `[${poll.topics.join(", ")}]`,
+          `${reader.file} reader "${reader.key}" reads ${endpoint} (domain ${domain}), but a ${domain} ` +
+            `frame routes to [${routed.join(", ")}] and the reader subscribes only to ` +
+            `[${reader.topics.join(", ")}]`,
         );
       }
     }

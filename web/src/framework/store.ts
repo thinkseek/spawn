@@ -113,12 +113,16 @@ interface MutationRecord {
 /** Arbitration result of one read. `ok` carries the normalized answer that
  * was folded into the entry; `superseded` means a newer read for the same
  * entry won the per-entry epoch (this read's controller was aborted);
- * `disposed` means the store was disposed while the read was in flight.
- * Genuine HTTP/network failures are NOT outcomes: they reject the read
- * promise after the error is recorded on the entry. */
+ * `disposed` means the store was disposed while the read was in flight;
+ * `suspended` means a real sign-out epoch put the store in its suspended ADT
+ * state — no read starts while suspended, and an in-flight read settling
+ * after the wipe is reported as `suspended` instead of being folded or
+ * hand-off-looped. Genuine HTTP/network failures are NOT outcomes: they
+ * reject the read promise after the error is recorded on the entry. */
 type ReadOutcome<T> =
   | { kind: "ok"; data: T | null }
   | { kind: "disposed" }
+  | { kind: "suspended" }
   | { kind: "superseded" };
 
 /** The single most recent in-flight (or just-settled) read of an entry, used
@@ -136,9 +140,11 @@ interface Entry {
   readonly url: string;
   readonly normalize: (raw: unknown) => unknown;
   readonly topics: ReadonlySet<LiveTopic>;
-  readonly intervalMs: number;
-  readonly liveIntervalMs: number;
-  readonly hiddenIntervalMs: number;
+  // Cadence is registration default but may be refined at runtime by
+  // configureCadence (a view switching fast/slow).
+  intervalMs: number;
+  liveIntervalMs: number;
+  hiddenIntervalMs: number;
   refcount: number;
   server: unknown;
   hasServer: boolean;
@@ -161,6 +167,10 @@ interface Entry {
    * this is non-null so a max-age tick never cancels an in-flight fresh
    * commit or SSE invalidation read. */
   activeRead: ActiveRead | null;
+  /** A fresh invalidation arrived while a fresh read was already in flight.
+   * The burst is coalesced onto this single flag; the in-flight read's
+   * finally starts exactly one trailing fresh read via a microtask. */
+  pendingInvalidation: boolean;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -192,6 +202,15 @@ export class ResourceStore {
   private mutationSeq = 0;
   private mutationTokenSeq = 0;
   private disposed = false;
+  /** R5 ADT closure: the store is suspended across a real sign-out
+   *  (`resetData({ revalidate: false })`). While suspended EVERY scheduling
+   *  and fetch entry point is a no-op — cancelled `kick()`/`pollTick()`
+   *  settlements cannot re-arm the poll loop, and a `visibilitychange` back
+   *  to visible (or an SSE reconnect) records the new state but starts no
+   *  read. Suspension clears only when a brand-new session mounts
+   *  (`retain` with the total refcount at 0), via `resume()`, or via a
+   *  revalidating epoch (`resetData({ revalidate: true })`). */
+  private suspended = false;
 
   constructor(deps: ResourceStoreDeps = {}) {
     this.reader = deps.reader ?? new Validated(deps.fetch);
@@ -240,6 +259,7 @@ export class ResourceStore {
       readSeq: 0,
       controllers: new Set<AbortController>(),
       activeRead: null,
+      pendingInvalidation: false,
     };
     entry.snapshot = this.buildSnapshot(entry);
     this.entries.set(options.url, entry);
@@ -302,7 +322,17 @@ export class ResourceStore {
   /** Claim a resource for a consumer. */
   retain(url: string): () => void {
     const entry = this.requireEntry(url);
+    // Capture the whole-registry claim total BEFORE this claim: the R5 ADT
+    // suspension is exited only by a genuinely new session mounting (every
+    // signed-out view has already released). A late child retain while the
+    // old signed-out shell is still tearing down sees prevTotal > 0 and
+    // keeps the store suspended, so its first-claim kick is gated to zero
+    // fetches.
+    const prevTotal = this.totalRefcount();
     entry.refcount += 1;
+    if (this.suspended && prevTotal === 0) {
+      this.suspended = false;
+    }
     if (entry.refcount === 1) {
       this.kick(entry, false);
     }
@@ -329,6 +359,10 @@ export class ResourceStore {
    * [`ReadOutcome`] arbitration is consumed here and never leaks. */
   async refresh<T>(url: string, options: { fresh?: boolean } = {}): Promise<T> {
     const entry = this.requireEntry(url);
+    // R5 ADT: while suspended (post-sign-out) a direct refresh must not
+    // issue a network read; return the wiped snapshot's data (null) so a
+    // stale caller cannot repopulate the store through this entry point.
+    if (this.suspended) return entry.snapshot.data as T;
     await this.readEntryOutcome<T>(entry, { fresh: options.fresh ?? false, quiet: false });
     return entry.snapshot.data as T;
   }
@@ -354,10 +388,20 @@ export class ResourceStore {
 
   /** Document visibility changed. Returning visible triggers an immediate
    * fresh revalidation of every active resource and the fast cadence; hiding
-   * reschedules the slow/paused cadence. */
+   * reschedules the slow/paused cadence.
+   *
+   * R5 ADT: the visibility value is ALWAYS recorded (the real tab state
+   * must survive while the signed-out TokenGate is shown), but while
+   * `suspended` the transition returns before touching any entry — the Codex
+   * R4 residual where a hidden tab's `visibilitychange` back to visible
+   * after cross-tab sign-out fired a cookie-authenticated Home kick that
+   * repopulated the wiped snapshot before React released the consumer. */
   setVisibility(visible: boolean): void {
-    if (this.visible === visible || this.disposed) return;
+    if (this.disposed) return;
+    const changed = this.visible !== visible;
     this.visible = visible;
+    if (this.suspended) return;
+    if (!changed) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
       if (visible) this.kick(entry, true);
@@ -365,12 +409,33 @@ export class ResourceStore {
     }
   }
 
-  /** SSE connection state changed. Both transitions recover with an
-   * immediate fresh revalidation (a reconnect may have missed events; a
-   * disconnect means polling must take over); the cadence then follows. */
-  setSseConnected(connected: boolean): void {
-    if (this.sseConnected === connected || this.disposed) return;
+  /** SSE connection state changed. A reconnect (`connected === true`) and a
+   * transient failover (`connecting`/`retrying`, reported disconnected with
+   * the default `kick: true`) recover with an immediate fresh revalidation (a
+   * reconnect may have missed events; a disconnect means polling must take
+   * over); the cadence then follows.
+   *
+   * R3 P1-1: a terminal stop-like state (`paused`/`unauthorized`/`idle` —
+   * sign-out calls `live.stop()`, which emits `idle`) passes
+   * `{ kick: false }`. The flag still updates the poll cadence, but the
+   * transition returns without kicking reads and WITHOUT clearing a pending
+   * `resetData()` 0ms trailing timer. The old unconditional kick cleared that
+   * timer and started a fresh Home read inside the auth-epoch handler, racing
+   * React's release and letting a cookie-authenticated answer repopulate the
+   * wiped snapshot. The next natural poll or retain picks up the new cadence. */
+  setSseConnected(connected: boolean, options?: { kick?: boolean }): void {
+    if (this.disposed) return;
+    const changed = this.sseConnected !== connected;
+    // Always record the connection state (the cadence decision reads it
+    // after recovery), even while suspended.
     this.sseConnected = connected;
+    // R5 ADT: a status transition arriving during the signed-out suspension
+    // (the sign-out `live.stop()` idle frame races the epoch wipe) must not
+    // drive the entry loop. The explicit `kick: false` terminal mapping keeps
+    // its R3 semantics: update cadence state but never kick or clear timers.
+    if (this.suspended || options?.kick === false) return;
+    // Same-value transitions are no-ops (the bridge can re-deliver status).
+    if (!changed) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
       this.kick(entry, true);
@@ -383,6 +448,44 @@ export class ResourceStore {
 
   get isSseConnected(): boolean {
     return this.sseConnected;
+  }
+
+  /** True while the store is closed to all scheduling/fetch entry points
+   *  after a signed-out wipe (see `suspended`). */
+  get isSuspended(): boolean {
+    return this.suspended;
+  }
+
+  /** Adjust one registered resource's polling cadence at runtime (e.g. a
+   * view switches between a fast active tab and a slow settled view).
+   * Omitted fields keep their current values. When the resource is held by
+   * at least one consumer and a poll timer is armed, the timer is re-armed
+   * immediately so the new delay takes effect from now rather than after the
+   * old interval elapses. An unregistered URL is a no-op (registration is
+   * owned by the resource hook). */
+  configureCadence(
+    url: string,
+    cadence: {
+      intervalMs?: number;
+      liveIntervalMs?: number;
+      hiddenIntervalMs?: number;
+    },
+  ): void {
+    const entry = this.entries.get(url);
+    if (!entry || this.disposed) return;
+    if (cadence.intervalMs !== undefined) entry.intervalMs = cadence.intervalMs;
+    if (cadence.liveIntervalMs !== undefined) entry.liveIntervalMs = cadence.liveIntervalMs;
+    if (cadence.hiddenIntervalMs !== undefined) entry.hiddenIntervalMs = cadence.hiddenIntervalMs;
+    // R5 ADT: never re-arm a poll while suspended; the recorded cadence
+    // values take effect on the next resume/retain recovery.
+    if (
+      !this.suspended &&
+      entry.refcount > 0 &&
+      entry.pollTimer !== undefined
+    ) {
+      this.clearPollTimer(entry);
+      this.schedulePoll(entry);
+    }
   }
 
   /** Apply an optimistic overlay to a resource's effective data. The mutator
@@ -446,7 +549,9 @@ export class ResourceStore {
     if (!record) throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
     const { entry, mutation: committed } = record;
 
-    if (this.disposed) {
+    // R6 P1/P2 closure: a commit starting while the store is suspended (a
+    // sign-out epoch) fails fast with AbortError and never issues a read.
+    if (this.disposed || this.suspended) {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
 
@@ -497,8 +602,16 @@ export class ResourceStore {
         return;
       }
 
-      if (outcome.kind === "disposed" || this.disposed) {
-        // Disposal wins: keep the optimistic record and publish nothing.
+      if (
+        outcome.kind === "disposed" ||
+        outcome.kind === "suspended" ||
+        this.disposed ||
+        this.suspended
+      ) {
+        // Disposal or a sign-out suspension wins: keep the optimistic record
+        // and publish nothing. A `suspended` outcome (or the suspended ADT
+        // flag itself) must throw immediately — never loop the hand-off chain
+        // or start a competing read while the store is suspended.
         throw new DOMException("The operation was aborted.", "AbortError");
       }
 
@@ -564,10 +677,99 @@ export class ResourceStore {
     this.disposed = true;
     for (const entry of this.entries.values()) {
       this.clearPollTimer(entry);
+      entry.pendingInvalidation = false;
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
     }
     this.listeners.clear();
+  }
+
+  /** Reset every registered entry to its pristine idle state (sign-out /
+   * auth-epoch change): bump each entry's read epoch so in-flight reads and
+   * their `fail` builders go stale, abort all controllers, drop cached
+   * server data/ETags/errors and every optimistic overlay (plus its
+   * mutation-id index), and publish only entries whose cached state actually
+   * changed. Entries still held by a consumer get one 0-delay trailing fresh
+   * read so the post-sign-in state loads without a page reload; refcount-0
+   * entries stay idle until re-retained.
+   *
+   * `options.revalidate` defaults to `true` (cookie-bind / token-swap epochs
+   * that must refresh mounted views). Pass `false` for a real sign-out
+   * (`AuthEpochReason "signed_out"`): the wipe is identical but the store
+   * enters the explicit `suspended` ADT state — NO 0ms timer and NO kick is
+   * armed even for `refcount > 0` entries, and every scheduling/fetch entry
+   * point (including settlements of the reads this wipe just aborted) is
+   * gated until a fresh session mounts (`retain` at total refcount 0),
+   * `resume()`, or another `revalidate: true` epoch. This permanently
+   * closes the late-cleanup race: the old 0ms tick could fire before React
+   * released the retained consumer and a cookie-authenticated 200 repopulated
+   * the wiped snapshot, and a cancelled `kick()`/`pollTick()` settling or a
+   * hidden-tab `visibilitychange` back to visible could re-arm the 5s poll
+   * and do the same. */
+  resetData(options?: { revalidate?: boolean }): void {
+    const revalidate = options?.revalidate ?? true;
+    // Enter suspension for a real sign-out; a revalidating epoch (token swap /
+    // cookie bind) clears any prior suspension so the trailing read runs.
+    this.suspended = !revalidate;
+    for (const entry of this.entries.values()) {
+      const cachedChanged =
+        entry.hasServer ||
+        entry.error !== null ||
+        entry.status !== "idle" ||
+        entry.etag !== null ||
+        entry.updatedAt !== null ||
+        entry.mutations.length > 0;
+
+      entry.readSeq += 1;
+      for (const controller of entry.controllers) controller.abort();
+      entry.controllers.clear();
+      entry.activeRead = null;
+      entry.pendingInvalidation = false;
+      this.clearPollTimer(entry);
+
+      for (const mutation of entry.mutations) this.mutationsById.delete(mutation.id);
+      entry.mutations = [];
+
+      entry.server = undefined;
+      entry.hasServer = false;
+      entry.etag = null;
+      entry.updatedAt = null;
+      entry.error = null;
+      entry.status = "idle";
+
+      if (cachedChanged) this.bump(entry);
+
+      // Only the revalidating epoch reasons (token swap / cookie bind) arm
+      // the 0ms trailing read. A sign-out wipe (revalidate:false) leaves
+      // the retained entry timer-less and the whole store suspended: a
+      // delayed React cleanup, a settling aborted read, or a visibility
+      // return must not be able to trigger a cookie-authenticated Home read
+      // that repopulates the snapshot after the wipe. The callback re-checks
+      // the ADT state because a later sign-out / dispose may have raced the
+      // deferred tick.
+      if (revalidate && entry.refcount > 0) {
+        entry.pollTimer = this.setTimer(() => {
+          entry.pollTimer = undefined;
+          if (!this.disposed && !this.suspended && entry.refcount > 0) {
+            this.kick(entry, true);
+          }
+        }, 0);
+      }
+    }
+  }
+
+  /** Leave the signed-out `suspended` state and immediately revalidate every
+   * entry still held by a consumer. This is the explicit recovery path for
+   * hosts that know a fresh authenticated session is mounted without going
+   * through a new `retain` (the retain-at-total-zero transition and a
+   * `resetData({ revalidate: true })` clear suspension as well). No-op when
+   * the store is disposed or was never suspended. */
+  resume(): void {
+    if (this.disposed || !this.suspended) return;
+    this.suspended = false;
+    for (const entry of this.entries.values()) {
+      if (entry.refcount > 0) this.kick(entry, true);
+    }
   }
 
   // ---- internals -------------------------------------------------------
@@ -582,8 +784,18 @@ export class ResourceStore {
     return [...this.entries.values()].filter((entry) => entry.refcount > 0);
   }
 
+  /** Sum of every entry's claim count — the registry-wide consumer total
+   * used by the R5 suspended→active retain transition. */
+  private totalRefcount(): number {
+    let total = 0;
+    for (const entry of this.entries.values()) total += entry.refcount;
+    return total;
+  }
+
   private effectiveData(entry: Entry): unknown {
-    let data = entry.server;
+    // `?? null` keeps the reset/idle snapshot's `data` exactly `null` even
+    // though the internal server slot is `undefined` (the reset marker).
+    let data: unknown = entry.server ?? null;
     for (const mutation of entry.mutations) data = mutation.apply(data);
     return data;
   }
@@ -626,7 +838,7 @@ export class ResourceStore {
 
   private schedulePoll(entry: Entry): void {
     this.clearPollTimer(entry);
-    if (this.disposed || entry.refcount <= 0) return;
+    if (this.disposed || this.suspended || entry.refcount <= 0) return;
     const delay = this.pollDelay(entry);
     if (delay === null) return;
     entry.pollTimer = this.setTimer(() => {
@@ -636,39 +848,92 @@ export class ResourceStore {
   }
 
   private async pollTick(entry: Entry): Promise<void> {
-    if (this.disposed || entry.refcount <= 0) return;
+    if (this.disposed || this.suspended || entry.refcount <= 0) return;
     if (entry.activeRead !== null) {
       // A fresh commit or SSE/visibility read is already in flight. Starting
       // a routine max-age poll now would supersede (and abort) that read via
       // the per-entry sequence token — the exact cancelled-reconciliation
       // race. Skip this tick and re-arm the loop for the next cadence.
-      if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
+      if (
+        !this.disposed &&
+        !this.suspended &&
+        entry.refcount > 0 &&
+        entry.pollTimer === undefined
+      ) {
         this.schedulePoll(entry);
       }
       return;
     }
+    let outcome: ReadOutcome<unknown> | null = null;
     try {
-      await this.readEntryOutcome(entry, { fresh: false, quiet: false });
+      outcome = await this.readEntryOutcome(entry, { fresh: false, quiet: false });
     } catch {
-      // The error is recorded on the snapshot; the loop keeps going.
+      // A genuine HTTP/network failure rejects after the error is recorded on
+      // the snapshot; `outcome` stays null so the retry poll loop keeps going.
     }
-    if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
+    // R6 P2-1: the awaited poll may have been cancelled by a sign-out wipe
+    // and settle only AFTER `resume()` has started the recovery fresh read.
+    // Its settlement is then `superseded` (or `suspended`/`disposed`), the
+    // recovery read may still own the active slot, or a coalesced burst flag
+    // may be pending — in every such case re-arming here would install a
+    // COMPETING 5s poll timer. Only a clean `ok` outcome or a thrown genuine
+    // failure (`outcome === null`) re-arms the loop.
+    if (
+      !this.disposed &&
+      !this.suspended &&
+      entry.refcount > 0 &&
+      entry.pollTimer === undefined &&
+      entry.activeRead === null &&
+      !entry.pendingInvalidation &&
+      (outcome === null || outcome.kind === "ok")
+    ) {
       this.schedulePoll(entry);
     }
   }
 
   /** Immediate read for a retain, visibility/SSE transition or topic
-   * invalidation; the polling loop is rescheduled when the read settles. */
+   * invalidation; the polling loop is rescheduled when the read settles.
+   *
+   * Burst coalescing (R2 P1-2): when a fresh invalidation arrives while a
+   * FRESH read is already in flight, the frame sets `pendingInvalidation`
+   * and returns WITHOUT aborting or superseding the active read — a burst of
+   * SSE frames used to cancel the in-flight read on every frame and start a
+   * competing one, starving the queue. The active read's `finally` emits one
+   * trailing fresh read (microtask-deferred so the whole burst collapses
+   * onto the flag). A non-fresh routine poll still in flight is superseded
+   * once via the normal sequence path. */
   private kick(entry: Entry, fresh: boolean): void {
-    if (this.disposed || entry.refcount <= 0) return;
+    if (this.disposed || this.suspended || entry.refcount <= 0) return;
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
       this.bump(entry);
+      // R6 P1 (Codex R5 sole remaining P1): the `"loading"` bump synchronously
+      // notifies every subscriber. A subscriber can re-enter the store and
+      // sign out (`resetData({ revalidate: false })` -> suspended), dispose
+      // the store, or release the last claim DURING that notification. The
+      // post-bump ADT/refcount re-check aborts this kick BEFORE touching
+      // `pendingInvalidation` or calling `readEntryOutcome`, so the re-entrant
+      // sign-out cannot still start the cookie-authenticated Home read.
+      if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    }
+    if (fresh && entry.activeRead !== null && entry.activeRead.fresh) {
+      entry.pendingInvalidation = true;
+      return;
     }
     void this.readEntryOutcome(entry, { fresh, quiet: false })
       .catch(() => undefined)
       .finally(() => {
-        if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
+        // R5 ADT: a kick whose read was cancelled by the sign-out wipe
+        // settles here; the suspended gate prevents its finally from
+        // re-arming the 5s poll (the Codex R4 residual path).
+        if (
+          !this.disposed &&
+          !this.suspended &&
+          entry.refcount > 0 &&
+          entry.pollTimer === undefined &&
+          !entry.pendingInvalidation &&
+          entry.activeRead === null
+        ) {
           this.schedulePoll(entry);
         }
       });
@@ -697,6 +962,9 @@ export class ResourceStore {
     options: { fresh: boolean; quiet: boolean },
   ): Promise<ReadOutcome<T>> {
     if (this.disposed) return Promise.resolve({ kind: "disposed" });
+    // R6: while suspended (post-sign-out) no read may start — do not mutate
+    // `readSeq`, register an `activeRead`, create a controller, or fetch.
+    if (this.suspended) return Promise.resolve({ kind: "suspended" });
     const seq = (entry.readSeq += 1);
     const controller = new AbortController();
     entry.controllers.add(controller);
@@ -706,7 +974,8 @@ export class ResourceStore {
     for (const prior of entry.controllers) {
       if (prior !== controller) prior.abort();
     }
-    const isCurrent = (): boolean => !this.disposed && entry.readSeq === seq;
+    const isCurrent = (): boolean =>
+      !this.disposed && !this.suspended && entry.readSeq === seq;
     const signal = options.fresh ? markFresh(controller.signal) : controller.signal;
 
     const promise = (async (): Promise<ReadOutcome<T>> => {
@@ -714,9 +983,19 @@ export class ResourceStore {
         const data = (await this.reader.read(entry.url, entry.normalize, {
           signal,
           headers: this.headers(),
-          fail: this.fail,
+          fail: (status: number, detail: string) => {
+            // Epoch guard around the injected failure builder too: a reader
+            // that invokes `fail` after this read was superseded or after an
+            // auth-epoch reset must not run the app's 401 side effects.
+            if (!isCurrent()) {
+              throw new DOMException("The operation was aborted.", "AbortError");
+            }
+            return this.fail(status, detail);
+          },
           isCurrent,
         })) as T;
+        if (this.disposed) return { kind: "disposed" };
+        if (this.suspended) return { kind: "suspended" };
         if (!isCurrent()) return { kind: "superseded" };
         const etag = this.reader.etagOf(entry.url);
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
@@ -731,6 +1010,7 @@ export class ResourceStore {
         return { kind: "ok", data };
       } catch (error) {
         if (this.disposed) return { kind: "disposed" };
+        if (this.suspended) return { kind: "suspended" };
         if (!isCurrent() || controller.signal.aborted || isAbortError(error)) {
           // A superseded read: leave the entry (and the reader's ETag map,
           // which Validated already guarded) untouched.
@@ -744,7 +1024,35 @@ export class ResourceStore {
         throw nextError;
       } finally {
         entry.controllers.delete(controller);
-        if (entry.activeRead?.seq === seq) entry.activeRead = null;
+        // R3 P1-2: only the read that still owns the active slot clears it
+        // and may arm the coalesced trailing read. An ALREADY-SUPERSEDED
+        // routine poll settling after the fresh replacement took the slot
+        // (`wasActive === false`) must not touch `pendingInvalidation`: its
+        // microtask used to run while the fresh read was still active and its
+        // else branch unconditionally cleared the burst flag, so the fresh
+        // read finished with no trailing read and the burst was discarded.
+        const wasActive = entry.activeRead?.seq === seq;
+        if (wasActive) entry.activeRead = null;
+        if (wasActive && entry.pendingInvalidation) {
+          // One trailing fresh read for the whole coalesced burst. The
+          // microtask boundary lets every invalidation frame queued in the
+          // same task collapse onto the flag; re-check liveness, the flag
+          // and slot ownership (a newer direct read may have taken over).
+          queueMicrotask(() => {
+            // R5 ADT: a sign-out wipe (suspended) or release/dispose cancels
+            // the coalesced trailing read; drop the burst flag and do not kick.
+            if (this.disposed || this.suspended || entry.refcount <= 0) {
+              entry.pendingInvalidation = false;
+              return;
+            }
+            if (entry.pendingInvalidation && entry.activeRead === null) {
+              entry.pendingInvalidation = false;
+              this.kick(entry, true);
+            }
+            // If a fresh replacement still owns the slot, leave the flag
+            // set: that active read's own finally arms the trailing microtask.
+          });
+        }
       }
     })();
 

@@ -119,9 +119,25 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
 
   assert.equal(appSrc.includes("<OpenAlerts"), false, "global OpenAlerts red bar must be removed");
   assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
-  // Home and its badge read one model, the server's (`GET /api/home`): no
-  // alerts or approvals read of their own, no needs worked out in the page.
-  assert.ok(appSrc.includes('usePoll("home", fetchHome'), "App reads Home's one model");
+  // Home and its badge read one model, the server's (`GET /api/home`).
+  // Wave 5 / #472 adopts that read onto the shared ResourceStore singleton:
+  // App consumes the `useHomePoll` binding (same PollResult shape) instead of
+  // the ad-hoc `usePoll("home", fetchHome)` call, so there is still exactly
+  // one Home read and no alerts/approvals read of their own.
+  assert.ok(
+    appSrc.includes('useHomePoll(view === "fleet" ? 5_000 : 15_000)'),
+    "App reads Home's one model through useHomePoll",
+  );
+  assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding");
+  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
+  const homeResourceSrc = readFileSync(new URL("../src/homeResource.ts", import.meta.url), "utf8");
+  assert.match(homeResourceSrc, /useResource<Home>\(appStore, HOME_URL\)/);
+  const appStoreSrc = readFileSync(new URL("../src/appStore.ts", import.meta.url), "utf8");
+  assert.ok(appStoreSrc.includes("url: HOME_URL"), "appStore registers the /api/home resource");
+  assert.ok(
+    appStoreSrc.includes('topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"]'),
+    "Home resource is woken by its six SSE topics",
+  );
   assert.equal((appSrc.match(/usePoll\("alerts/g) ?? []).length, 0);
   assert.equal((appSrc.match(/usePoll\("approvals"/g) ?? []).length, 0);
   for (const gone of ["needsYou", "actionableHomeNeeds", "mergeActions", "missingAlwaysOn", "fetchAlerts,", "openAlerts", "actionableAlerts", "AlertsView", "StorageTreeView", "RsiView", "CoveragePage"]) {

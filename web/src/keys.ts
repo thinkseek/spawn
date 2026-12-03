@@ -151,3 +151,90 @@ export function focusOf(element: Element | null, page: Pick<Document, "querySele
     modal,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Wave 5 Track 5B / issue #384 Part B: the keyboard-first `needs_you`
+// triage layer over ActionRequired. The pure intent mapping lives here so it
+// is unit-tested with the rest of keys.ts; the state machine and the CLI
+// command live in triage.ts.
+// ---------------------------------------------------------------------------
+
+/** The triage gestures the key layer can produce. */
+export type TriageIntent =
+  | { kind: "next" }
+  | { kind: "prev" }
+  | { kind: "togglePreview" }
+  | { kind: "armRight" }
+  | { kind: "armWrong" }
+  | { kind: "confirm" }
+  | { kind: "cancel" }
+  | null;
+
+/** What `triageKeyIntent` reads of a window keydown. */
+export interface TriagePress {
+  key: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  /** A held key auto-repeat must not move the selection or re-arm. */
+  repeat: boolean;
+  /** Focus is inside an input/textarea/select/contentEditable. */
+  inText: boolean;
+  /** A modal (`[aria-modal="true"]`) is open. */
+  modal: boolean;
+  /** An input-method composition is in progress. */
+  isComposing?: boolean;
+  /** A two-step judgment arm is currently pending on the active card. */
+  armed: boolean;
+}
+
+function normalizedKey(key: string): string {
+  // `KeyboardEvent.key` is "j" or "J" depending on Shift/Caps; the triage
+  // bindings are lowercase letters regardless of Shift (Shift+J is not a
+  // binding and carries no modifier flag in the guard set).
+  return key.length === 1 ? key.toLowerCase() : key;
+}
+
+/** Map one keydown to a triage intent, applying the strict ignore rules:
+ * auto-repeat, IME composition, Ctrl/Alt/Meta, text fields and open modals
+ * all yield `null`. While an arm is pending, Enter/Space confirm and Esc
+ * cancels; `r`/`w` switch the verdict and j/k/arrows move (the reducer
+ * drops the arm on movement). Outside an arm, j/k and the arrow pair move
+ * the roving selection, Enter/Space/`d` toggle the inline preview, and
+ * `r`/`w` arm the right/wrong judgment. */
+export function triageKeyIntent(press: TriagePress): TriageIntent {
+  if (press.repeat || press.isComposing) return null;
+  if (press.ctrlKey || press.altKey || press.metaKey) return null;
+  if (press.inText || press.modal) return null;
+
+  const key = normalizedKey(press.key);
+
+  if (press.armed) {
+    if (key === "Enter" || key === " ") return { kind: "confirm" };
+    if (key === "Escape") return { kind: "cancel" };
+    if (key === "r") return { kind: "armRight" };
+    if (key === "w") return { kind: "armWrong" };
+    if (key === "j" || key === "ArrowDown") return { kind: "next" };
+    if (key === "k" || key === "ArrowUp") return { kind: "prev" };
+    return null;
+  }
+
+  switch (key) {
+    case "j":
+    case "ArrowDown":
+      return { kind: "next" };
+    case "k":
+    case "ArrowUp":
+      return { kind: "prev" };
+    case "Enter":
+    case " ":
+    case "d":
+      return { kind: "togglePreview" };
+    case "r":
+      return { kind: "armRight" };
+    case "w":
+      return { kind: "armWrong" };
+    default:
+      return null;
+  }
+}

@@ -128,6 +128,10 @@ export interface Alert {
   /** A task's or mission's notice that its subject's next one follows:
    * that one's key (objective 151, the notice fold); null otherwise. */
   superseded_by?: string | null;
+  /** The owner's verdict on this alert when already judged
+   * ("right" | "false" | "stale" | "duplicate"); absent/null/blank means
+   * the alert is still open to judgment (R2 P1-5). */
+  verdict?: string | null;
 }
 
 export interface Execution {
@@ -467,7 +471,15 @@ type AuthSyncListener = (event: AuthSyncEvent) => void;
 const authSyncListeners = new Set<AuthSyncListener>();
 
 let authEpoch = 0;
-type AuthEpochListener = (epoch: number) => void;
+/** Why an auth epoch advanced. `"signed_out"` is a real credential/device
+ *  logout (token cleared without `keepLive`, a cross-tab sign-out storage
+ *  event, or a successful `logoutCurrentDevice`): the appStore bridge wipes
+ *  retained snapshots WITHOUT arming the 0ms revalidation timer, so a delayed
+ *  React cleanup cannot let a cookie-authenticated 200 repopulate Home.
+ *  `"updated"` covers token swaps and cookie binds (`keepLive` / bound
+ *  device), where mounted views must still revalidate immediately. */
+export type AuthEpochReason = "updated" | "signed_out";
+type AuthEpochListener = (epoch: number, reason: AuthEpochReason) => void;
 const authEpochListeners = new Set<AuthEpochListener>();
 
 /** Monotonic counter incremented on every same-tab or cross-tab session/token change. */
@@ -481,10 +493,10 @@ export function subscribeAuthEpoch(listener: AuthEpochListener): () => void {
   return () => authEpochListeners.delete(listener);
 }
 
-function advanceAuthEpoch(): void {
+function advanceAuthEpoch(reason: AuthEpochReason = "updated"): void {
   authEpoch += 1;
   reads.clear();
-  for (const listener of authEpochListeners) listener(authEpoch);
+  for (const listener of authEpochListeners) listener(authEpoch, reason);
 }
 
 const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
@@ -524,8 +536,29 @@ export function setServeToken(next: string | null, options?: { keepLive?: boolea
   } catch {
     // Storage disabled: kept in this page only.
   }
-  advanceAuthEpoch();
-  if (normalized === null && !options?.keepLive) live.stop();
+  // R4 P1 (late-cleanup ordering): classify the epoch reason. Clearing the
+  // token without keepLive is a real sign-out and must reach the appStore
+  // bridge as "signed_out", which wipes snapshots with revalidate:false and
+  // arms NO 0ms deferred read. Otherwise that 0ms timer could fire while
+  // React's effect cleanup is still delayed and the Home consumer remains
+  // retained; the cookie may still authenticate the fresh GET /api/home and
+  // its 200 would repopulate the snapshot after the wipe. A cookie-bind
+  // completion clears the bearer with keepLive:true and stays "updated", so
+  // the retained Home revalidates through the new device cookie.
+  const signedOut = normalized === null && !options?.keepLive;
+  if (signedOut) {
+    // R3 P1-1 (double-locked): stop the SSE stream BEFORE advancing the auth
+    // epoch. live.stop() emits a terminal status synchronously; the appStore
+    // bridge maps that stop-like state to setSseConnected(false, { kick: false }),
+    // so the transition neither kicks a read nor interferes with the wipe.
+    // Reversing this order let the paused/idle status kick a fresh Home read
+    // (cookie-authenticated after a cross-tab sign-out) before React released
+    // Home, repopulating the wiped cache.
+    live.stop();
+    advanceAuthEpoch("signed_out");
+  } else {
+    advanceAuthEpoch("updated");
+  }
 }
 
 export type {
@@ -599,14 +632,21 @@ if (typeof window !== "undefined") {
     initialTokenProblem = null;
     if (change.kind === "signed_out") {
       serveToken = null;
-      advanceAuthEpoch();
+      // R3 P1-1: stop SSE before the epoch wipe, mirroring setServeToken.
+      // The terminal status is delivered to the store bridge synchronously
+      // and must not kick a Home read. R4 P1: the "signed_out" reason also
+      // makes the bridge reset with revalidate:false, so no 0ms trailing
+      // revalidation timer is armed for a Home consumer whose React cleanup
+      // has not run yet (the device cookie may still authenticate the read
+      // and repopulate Home after sign-out).
       live.stop();
+      advanceAuthEpoch("signed_out");
       emitAuthSync(change);
       return;
     }
     if (change.kind === "token_updated") {
       serveToken = change.token;
-      advanceAuthEpoch();
+      advanceAuthEpoch("updated");
       emitAuthSync(change);
     }
   });
@@ -670,8 +710,10 @@ function browserSessionStorage(): SnapshotStorageLike | null {
 }
 
 /** The page's last answer at each URL, with its tag (validated.ts), backed by
- * safe same-session storage for allowlisted dashboard boards. */
-const reads = new Validated(sameOriginFetch, {
+ * safe same-session storage for allowlisted dashboard boards. Exported so the
+ * shared ResourceStore singleton (appStore.ts, #472) reads through the same
+ * ETag/persistence instance as every `readApi` poll. */
+export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
     saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
   },
@@ -1192,7 +1234,7 @@ export async function bindDeviceCookieWithToken(
     signal,
   );
   warnOfDeviceLeftActive(res);
-  if (res.kind === "bound") advanceAuthEpoch();
+  if (res.kind === "bound") advanceAuthEpoch("updated");
   return res;
 }
 
@@ -1213,7 +1255,7 @@ export async function bindCurrentDeviceCookie(
   const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
   warnOfDeviceLeftActive(res);
   if (res.kind === "refused") reportUnauthorizedStatus(res.status);
-  if (res.kind === "bound") advanceAuthEpoch();
+  if (res.kind === "bound") advanceAuthEpoch("updated");
   return res;
 }
 
@@ -1239,7 +1281,15 @@ export async function logoutCurrentDevice(
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<LogoutDeviceResponse>> {
   const res = await logoutDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
-  if (res.ok) advanceAuthEpoch();
+  if (res.ok) {
+    // R4 P1: a successful device logout is a real sign-out. Stop the SSE
+    // stream first (synchronous terminal idle status, mapped to a no-kick
+    // disconnect by the appStore bridge) and advance the epoch with the
+    // "signed_out" reason so retained snapshots are wiped without arming the
+    // 0ms revalidation timer that a delayed React cleanup could race.
+    live.stop();
+    advanceAuthEpoch("signed_out");
+  }
   return res;
 }
 

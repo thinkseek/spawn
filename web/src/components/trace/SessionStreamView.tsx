@@ -19,9 +19,11 @@ import type { ReactNode } from "react";
 
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout } from "../../framework/virtualList.ts";
+import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
+import { boundStepWindow, STEP_WINDOW_DEFAULT } from "../../sessionSteps.ts";
 import {
   buildSessionStream,
   filterStreamSteps,
@@ -277,14 +279,24 @@ function TurnSection({
   locale,
   expandedSteps,
   onToggleStep,
+  showAllSteps,
+  onToggleShowAll,
 }: {
   turn: StreamTurn;
   filter: StreamFilter;
   locale: Locale;
   expandedSteps: ReadonlySet<string>;
   onToggleStep: (id: string) => void;
+  /** The reader explicitly expanded this turn's capped step window (#472). */
+  showAllSteps: boolean;
+  onToggleShowAll: (turnId: string) => void;
 }) {
   const visible = useMemo(() => filterStreamSteps(turn.steps, filter), [turn.steps, filter]);
+  const stepWindow = useMemo(
+    () => boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps),
+    [visible, showAllSteps],
+  );
+  const hasMore = visible.length > STEP_WINDOW_DEFAULT;
 
   return (
     <section className="overflow-hidden rounded-card border border-surface-border bg-surface shadow-card">
@@ -361,17 +373,45 @@ function TurnSection({
           </p>
         )
       ) : (
-        <ol>
-          {visible.map((step) => (
-            <StepRow
-              key={step.id}
-              step={step}
-              locale={locale}
-              expanded={expandedSteps.has(step.id)}
-              onToggle={() => onToggleStep(step.id)}
-            />
-          ))}
-        </ol>
+        <>
+          <ol>
+            {stepWindow.shown.map((step) => (
+              <StepRow
+                key={step.id}
+                step={step}
+                locale={locale}
+                expanded={expandedSteps.has(step.id)}
+                onToggle={() => onToggleStep(step.id)}
+              />
+            ))}
+          </ol>
+          {hasMore && (
+            <div className="border-t border-surface-border/70 bg-inset/25 px-3 py-1.5 text-center sm:px-4">
+              <button
+                type="button"
+                onClick={() => onToggleShowAll(turn.id)}
+                aria-expanded={showAllSteps}
+                className={cx(
+                  "inline-flex items-center gap-1 rounded-chip px-2 py-1 text-micro font-medium text-info transition-colors hover:bg-surface-hover",
+                  FOCUS_RING_INSET,
+                )}
+              >
+                <ChevronDown
+                  size={12}
+                  aria-hidden="true"
+                  className={cx("transition-transform", showAllSteps && "rotate-180")}
+                />
+                {showAllSteps
+                  ? tr(locale, "收起步骤", "Show fewer steps")
+                  : tr(
+                      locale,
+                      `显示其余 ${stepWindow.hiddenCount} 步`,
+                      `Show ${stepWindow.hiddenCount} more steps`,
+                    )}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   );
@@ -386,11 +426,14 @@ const TURN_PROMPT_ESTIMATE = 48;
 const STEP_ROW_ESTIMATE = 58;
 const TURN_EMPTY_ESTIMATE = 44;
 
-function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter): number {
+function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter, showAllSteps: boolean): number {
   const visible = filterStreamSteps(turn.steps, filter);
+  const shown = boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps).shown;
   let height = TURN_HEADER_ESTIMATE;
   if (turn.prompt) height += TURN_PROMPT_ESTIMATE;
-  height += visible.length === 0 ? TURN_EMPTY_ESTIMATE : visible.length * STEP_ROW_ESTIMATE;
+  height += shown.length === 0 ? TURN_EMPTY_ESTIMATE : shown.length * STEP_ROW_ESTIMATE;
+  // The cap footer ("Show N more") occupies one compact row when active.
+  if (visible.length > STEP_WINDOW_DEFAULT) height += 30;
   return height;
 }
 
@@ -404,6 +447,8 @@ function TurnCardSlot({
   locale,
   expandedSteps,
   onToggleStep,
+  showAllSteps,
+  onToggleShowAll,
   onMeasure,
 }: {
   turn: StreamTurn;
@@ -412,6 +457,8 @@ function TurnCardSlot({
   locale: Locale;
   expandedSteps: ReadonlySet<string>;
   onToggleStep: (id: string) => void;
+  showAllSteps: boolean;
+  onToggleShowAll: (turnId: string) => void;
   onMeasure: (id: string, height: number) => void;
 }) {
   const slotRef = useRef<HTMLDivElement | null>(null);
@@ -434,6 +481,8 @@ function TurnCardSlot({
         locale={locale}
         expandedSteps={expandedSteps}
         onToggleStep={onToggleStep}
+        showAllSteps={showAllSteps}
+        onToggleShowAll={onToggleShowAll}
       />
     </div>
   );
@@ -481,6 +530,25 @@ export function SessionStreamView({
     });
   }, []);
 
+  // Per-turn "show all steps" opt-in for the bounded step window (#472);
+  // owned by the feed for the same virtual-unmount survival reason.
+  const [showAllTurns, setShowAllTurns] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleShowAll = useCallback((turnId: string) => {
+    setShowAllTurns((current) => {
+      const next = new Set(current);
+      if (next.has(turnId)) next.delete(turnId);
+      else next.add(turnId);
+      return next;
+    });
+  }, []);
+
+  // Stable-key scroll anchor across filter changes, step/turn expansion and
+  // measured-height corrections (#472). The restore effect itself is declared
+  // after `layout` below (its dependency array reads the layout binding).
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const keyAnchor = useKeyScrollAnchor<string>();
+  const turnKeys = useMemo(() => model.turns.map((turn) => turn.id), [model.turns]);
+
   // Measured turn-card heights by turn id; unmeasured turns use the
   // deterministic estimate. The layout stride adds the original 12 px gap
   // between cards (not after the last one).
@@ -496,12 +564,18 @@ export function SessionStreamView({
   const turnHeights = useMemo(
     () =>
       model.turns.map((turn, index) => {
-        const cardHeight = cardHeights.get(turn.id) ?? estimateTurnHeight(turn, filter);
+        const cardHeight =
+          cardHeights.get(turn.id) ??
+          estimateTurnHeight(turn, filter, showAllTurns.has(turn.id));
         return cardHeight + (index < model.turns.length - 1 ? TURN_GAP_PX : 0);
       }),
-    [model.turns, cardHeights, filter],
+    [model.turns, cardHeights, filter, showAllTurns],
   );
   const layout = useMemo(() => VirtualLayout.variable(turnHeights), [turnHeights]);
+
+  useLayoutEffect(() => {
+    keyAnchor.restore(scrollRef.current, turnKeys, layout);
+  }, [keyAnchor, turnKeys, layout]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -581,8 +655,10 @@ export function SessionStreamView({
 
       <VirtualViewport
         layout={layout}
+        scrollRef={scrollRef}
         scrollClassName="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4"
         contentClassName="mx-auto max-w-[1000px]"
+        onScroll={(event) => keyAnchor.handleScroll(event, turnKeys, layout)}
         emptyContent={
           <EmptyState
             title={tr(locale, "暂无步骤", "No steps yet")}
@@ -601,6 +677,8 @@ export function SessionStreamView({
               locale={locale}
               expandedSteps={expandedSteps}
               onToggleStep={toggleStep}
+              showAllSteps={showAllTurns.has(turn.id)}
+              onToggleShowAll={toggleShowAll}
               onMeasure={measureTurn}
             />
           );

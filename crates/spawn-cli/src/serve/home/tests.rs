@@ -985,6 +985,76 @@ fn an_unknown_alert_kind_without_a_command_is_shown_fail_open() {
     assert_eq!(item.capability, ActionCapability::InfoOnly);
 }
 
+/// R2 P1-5: an alert the owner already judged carries the verdict through
+/// the Home answer so the web triage layer can render it evidence-only and
+/// refuse a duplicate judgment.
+#[test]
+fn a_judged_alert_carries_its_verdict_in_the_home_subject() {
+    let alerts = json!([
+        {"key": "drill_failed:4243", "kind": "drill_failed", "subject": "drill",
+         "state": "open", "text": "the restore drill failed: pg_restore exited 1",
+         "fired_at_ms": NOW - 60_000,
+         "verdict": "right",
+         "evidence": {"key": "missions/2026-11-30.dump", "reason": "pg_restore exited 1",
+                      "events": 0, "max_event_id": null, "expected": 4100, "event_id": 4243}}
+    ]);
+    let summary = queue_with_alerts(&alerts);
+    assert_eq!(summary.act_count, 1);
+    let item = &summary.items[0];
+    assert!(matches!(
+        &item.subject,
+        ActionSubject::Alert { verdict, .. } if verdict.as_deref() == Some("right")
+    ));
+    let value = serde_json::to_value(item).expect("serializes");
+    assert_eq!(value["subject"]["verdict"], json!("right"));
+}
+
+/// R2 P1-5: null, empty and whitespace-only verdicts normalize to `None`
+/// and the field is omitted from the serialized subject (the parity
+/// fixture has no verdict key).
+#[test]
+fn a_blank_alert_verdict_is_none_and_omitted_from_json() {
+    for verdict in [Value::Null, json!(""), json!("   ")] {
+        let alerts = json!([
+            {"key": "drill_failed:4244", "kind": "drill_failed", "subject": "drill",
+             "state": "open", "text": "the restore drill failed",
+             "fired_at_ms": NOW - 60_000,
+             "verdict": verdict,
+             "evidence": {"reason": "pg_restore exited 1"}
+            }
+        ]);
+        let summary = queue_with_alerts(&alerts);
+        assert_eq!(summary.items.len(), 1, "one item for verdict {verdict:?}");
+        let item = &summary.items[0];
+        assert!(
+            matches!(&item.subject, ActionSubject::Alert { verdict: None, .. }),
+            "blank verdict {verdict:?} must normalize to None"
+        );
+        let value = serde_json::to_value(item).expect("serializes");
+        assert!(
+            value["subject"].get("verdict").is_none(),
+            "None verdict must be skipped in JSON for {verdict:?}: {}",
+            value["subject"]
+        );
+    }
+
+    // An alert with no verdict key at all is the same unjudged shape.
+    let absent = json!([
+        {"key": "drill_failed:4245", "kind": "drill_failed", "subject": "drill",
+         "state": "open", "text": "the restore drill failed",
+         "fired_at_ms": NOW - 60_000,
+         "evidence": {"reason": "pg_restore exited 1"}}
+    ]);
+    let summary = queue_with_alerts(&absent);
+    let item = &summary.items[0];
+    assert!(matches!(
+        &item.subject,
+        ActionSubject::Alert { verdict: None, .. }
+    ));
+    let value = serde_json::to_value(item).expect("serializes");
+    assert!(value["subject"].get("verdict").is_none());
+}
+
 /// A known command-gated kind without its command stays off Home (the
 /// `with_command` placement); the same kind naming `evidence.command` is
 /// an Act ReadOnly item.

@@ -222,7 +222,7 @@ export type ActionSubject =
   | { kind: "escalation"; why: string; line: string; label: string | null }
   | { kind: "mission_halted"; mission_id: number; mission_name: string; reason: string; gone: string[] }
   | { kind: "source_held"; source: string; waiting: number; reason: string | null; expires_ms: number | null }
-  | { kind: "alert"; alert_key: string; alert_kind: string; subject: string; text: string }
+  | { kind: "alert"; alert_key: string; alert_kind: string; subject: string; text: string; verdict?: string | null }
   | { kind: "prompt"; approval_kind: string; label: string; summary: string | null; excerpt: string }
   | { kind: "agent_waiting"; ask: string | null; text: string | null; label: string };
 
@@ -739,14 +739,25 @@ function subject(value: unknown, path: string): ActionSubject {
         reason: optStr(raw.reason, `${path}.reason`),
         expires_ms: optNum(raw.expires_ms, `${path}.expires_ms`),
       };
-    case "alert":
-      return {
+    case "alert": {
+      const alertSubject: Extract<ActionSubject, { kind: "alert" }> = {
         kind,
         alert_key: str(raw.alert_key, `${path}.alert_key`),
         alert_kind: str(raw.alert_kind, `${path}.alert_kind`),
         subject: str(raw.subject, `${path}.subject`),
         text: str(raw.text, `${path}.text`),
       };
+      // R2 P1-5: the Rust answer skips `verdict` entirely when the alert is
+      // unjudged (`skip_serializing_if`), so attach the normalized field
+      // only when the key is present. An absent verdict stays `undefined`
+      // (judgeable); an explicit null/blank normalizes to `null`. Keeping
+      // the key absent preserves the deep-equal round trip against
+      // web/test/fixtures/home-answer.json.
+      if (raw.verdict !== undefined) {
+        alertSubject.verdict = optStr(raw.verdict, `${path}.verdict`);
+      }
+      return alertSubject;
+    }
     case "prompt":
       return {
         kind,
