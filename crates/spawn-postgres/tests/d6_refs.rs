@@ -1031,3 +1031,50 @@ fn restricted_roles_and_database_identity_obey_least_privilege() {
         assert_eq!(err.as_db_error().map(|db| db.code().code()), Some("42501"));
     }
 }
+
+#[test]
+fn list_d6_projects_unions_snapshot_and_ref_projects_in_order() {
+    let (store, _schema) = store("d6_list_projects");
+    let snapshot_only = sha256_of_hex("a1");
+    let ref_storage = sha256_of_hex("a2");
+    let tree = sha256_of_hex("b1");
+    store
+        .record_snapshot(
+            &snapshot_only,
+            &oid_of_hex("c1"),
+            &tree,
+            &[],
+            "proj-snapshot-only",
+            100,
+        )
+        .expect("record snapshot-only project");
+    store
+        .record_snapshot(
+            &ref_storage,
+            &oid_of_hex("c2"),
+            &tree,
+            &[],
+            "proj-ref-storage",
+            101,
+        )
+        .expect("record ref storage snapshot");
+    store
+        .cas_ref(
+            "proj-ref-only",
+            "feat/list-projects",
+            RefKind::Branch,
+            None,
+            &ref_storage,
+            "list projects regression",
+        )
+        .expect("publish cross-project ref under its own project");
+
+    assert_eq!(
+        store.list_d6_projects().expect("list D6 projects"),
+        vec![
+            "proj-ref-only".to_string(),
+            "proj-ref-storage".to_string(),
+            "proj-snapshot-only".to_string(),
+        ]
+    );
+}

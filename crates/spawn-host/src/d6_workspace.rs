@@ -53,6 +53,7 @@ use crate::cas_merkle::{
     BUILD_OUTPUT as D6_BUILD_OUTPUT, CasMerkleStore, D6RefKind, D6StoreError, LedgerRef,
     LedgerSnapshot, PublishCommitV2Request, PublishRequest, PublishedSnapshot, RefLedger,
     RefsJournalLock, ScannedEntry, ScannedKind, SnapshotRecord, TrackedSetPolicy,
+    VerifiedCasObjects,
 };
 use crate::d6_layer0::{
     ExistingDestPolicy, Layer0MaterializeReport, Layer0Options, materialize_layer0,
@@ -550,6 +551,10 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
         (**self).list_refs(project)
     }
 
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        (**self).list_projects()
+    }
+
     fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
         (**self).list_extra_gc_roots()
     }
@@ -962,10 +967,10 @@ impl<L: RefLedger> D6Workspace<L> {
         Ok(false)
     }
 
-    /// The commits named by the project mirror's refs, read from the bare
-    /// repository's `refs/` tree and `packed-refs` (child processes are
-    /// forbidden in this module; the mirror is only ever written by the Git
-    /// border, whose ref backend is the files backend).
+    /// The commits named by the project mirror's refs, enumerated by the
+    /// shared mirror helper with native loose-over-packed shadowing and
+    /// annotated-tag peeling. Child processes stay behind that helper; this
+    /// module only resolves the returned OIDs to ledger rows.
     fn mirror_ref_oids(&self) -> Result<HashSet<GitOid>, WorkspaceError> {
         crate::cas_merkle::mirror_ref_oids(Path::new(self.project.as_str())).map_err(map_store_err)
     }
@@ -1001,7 +1006,7 @@ impl<L: RefLedger> D6Workspace<L> {
     ) -> Result<(), WorkspaceError> {
         match self
             .store
-            .missing_object(&snap.id, &snap.tree, &mut HashSet::new())
+            .missing_object(&snap.id, &snap.tree, &mut VerifiedCasObjects::default())
             .map_err(map_store_err)?
         {
             None => Ok(()),

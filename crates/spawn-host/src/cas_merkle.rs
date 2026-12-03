@@ -362,6 +362,20 @@ pub trait RefLedger {
     /// List live refs, optionally scoped to `project`.
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError>;
 
+    /// List every project with a live ref or a recorded snapshot.
+    ///
+    /// GC must inspect mirror refs for snapshot-only projects as well as
+    /// projects that currently own a D6 ref. Ledgers with a snapshot table
+    /// override this to include those rows.
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        let projects: BTreeSet<String> = self
+            .list_refs(None)?
+            .into_iter()
+            .map(|reference| reference.project)
+            .collect();
+        Ok(projects.into_iter().collect())
+    }
+
     /// Extra content roots pinned by ledger-specific durable records that are
     /// not themselves `spawn_refs` snapshots.
     ///
@@ -777,6 +791,25 @@ impl RefLedger for InMemoryRefLedger {
             .collect())
     }
 
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let projects: BTreeSet<String> = guard
+            .refs
+            .values()
+            .map(|reference| reference.project.clone())
+            .chain(
+                guard
+                    .snapshots
+                    .values()
+                    .map(|snapshot| snapshot.project.clone()),
+            )
+            .collect();
+        Ok(projects.into_iter().collect())
+    }
+
     fn retire_project_refs(&self, project: &str, _reason: &str) -> Result<usize, D6StoreError> {
         if project.trim().is_empty() {
             return Err(D6StoreError::Ledger(
@@ -1014,6 +1047,16 @@ struct RefAdvanceMeta<'a> {
     landing_task_id: Option<i64>,
 }
 
+/// Trees and blobs already verified during a sequence of content checks.
+///
+/// Separate sets keep a tree digest from suppressing verification of a blob
+/// with the same digest.
+#[derive(Debug, Default)]
+pub struct VerifiedCasObjects {
+    trees: HashSet<Digest>,
+    blobs: HashSet<Digest>,
+}
+
 impl CasMerkleStore {
     /// Open or initialize a `CasMerkleStore` at `cas_root`.
     pub fn open(cas_root: impl Into<PathBuf>) -> Result<Self, D6StoreError> {
@@ -1073,15 +1116,15 @@ impl CasMerkleStore {
     /// of them, so a snapshot whose envelope and root tree survive is still
     /// unusable when a deeper object is gone. A damaged tree (one that does
     /// not hash to its digest) is removed by its read and counts as absent.
-    /// `complete` remembers the objects found whole (a tree with everything
-    /// under it): one import's commits share most of their subtrees, so a
-    /// caller that checks many snapshots passes the same set and reads each
-    /// tree once.
+    /// `complete` remembers trees and blobs found whole, separately by
+    /// object kind: one import's commits share most of their subtrees, so a
+    /// caller that checks many snapshots passes the same cache and reads each
+    /// object once.
     pub fn missing_object(
         &self,
         snapshot: &Digest,
         tree: &Digest,
-        complete: &mut HashSet<Digest>,
+        complete: &mut VerifiedCasObjects,
     ) -> Result<Option<Digest>, D6StoreError> {
         match self.cas.get_commit_object(snapshot) {
             Ok(_) => {}
@@ -1096,10 +1139,10 @@ impl CasMerkleStore {
     fn missing_in_tree(
         &self,
         tree: &Digest,
-        complete: &mut HashSet<Digest>,
+        complete: &mut VerifiedCasObjects,
     ) -> Result<Option<Digest>, D6StoreError> {
         // The empty tree needs no object ([`Self::read_tree_cached`]).
-        if complete.contains(tree) || *tree == empty_tree_digest() {
+        if complete.trees.contains(tree) || *tree == empty_tree_digest() {
             return Ok(None);
         }
         match self.cas.open_object(tree) {
@@ -1132,7 +1175,7 @@ impl CasMerkleStore {
                 return Ok(missing);
             }
         }
-        complete.insert(tree.clone());
+        complete.trees.insert(tree.clone());
         Ok(None)
     }
 
@@ -1141,9 +1184,9 @@ impl CasMerkleStore {
     fn missing_blob(
         &self,
         blob: &Digest,
-        complete: &mut HashSet<Digest>,
+        complete: &mut VerifiedCasObjects,
     ) -> Result<Option<Digest>, D6StoreError> {
-        if complete.contains(blob) {
+        if complete.blobs.contains(blob) {
             return Ok(None);
         }
         match self.cas.open_object(blob) {
@@ -1155,26 +1198,28 @@ impl CasMerkleStore {
                 Err(error) => return Err(error.into()),
             },
             Err(error) if error.is_not_found() => {
-                let index = match self.cas.read_chunk_index(blob) {
-                    Ok(index) => index,
-                    Err(error) if error.is_not_found() || error.is_mismatch() => {
+                // `open_object` looks for the whole-object path. A chunked
+                // blob has only its index there, so verify the index and the
+                // complete chunk closure rather than assuming absence.
+                match self.cas.verify_stored_chunk_index(blob) {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.is_not_found()
+                            || error.is_mismatch()
+                            || matches!(
+                                &error,
+                                CasError::CorruptIndex { .. } | CasError::BadFormat(_)
+                            ) =>
+                    {
                         return Ok(Some(blob.clone()));
                     }
                     Err(error) => return Err(error.into()),
-                };
-                for chunk in &index.chunks {
-                    match self.cas.read_with(&chunk.id, OnDamage::Remove) {
-                        Ok(_) => {}
-                        Err(error) if error.is_not_found() || error.is_mismatch() => {
-                            return Ok(Some(chunk.id.clone()));
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
                 }
             }
+            Err(error) if error.is_mismatch() => return Ok(Some(blob.clone())),
             Err(error) => return Err(error.into()),
         }
-        complete.insert(blob.clone());
+        complete.blobs.insert(blob.clone());
         Ok(None)
     }
 
@@ -3041,94 +3086,103 @@ fn read_mirror_text(path: &Path) -> Result<Option<String>, D6StoreError> {
     }
 }
 
-/// Collect loose ref tips below `dir`, never following symlinks. Concurrent
-/// ref packing can remove a directory or entry between enumeration and open.
-fn collect_mirror_ref_oids(dir: &Path, oids: &mut HashSet<GitOid>) -> Result<(), D6StoreError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let name = entry.file_name();
-        if name.as_bytes().ends_with(b".lock") {
-            continue;
-        }
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let path = entry.path();
-        if kind.is_dir() {
-            collect_mirror_ref_oids(&path, oids)?;
-        } else if kind.is_file()
-            && let Some(text) = read_mirror_text(&path)?
-        {
-            let text = text.trim();
-            if !text.starts_with("ref:")
-                && let Ok(oid) = GitOid::parse_hex(text)
-            {
-                oids.insert(oid);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The commit OIDs pinned by a live bare mirror's loose refs, packed refs, and
-/// detached `HEAD`. A non-mirror project path yields no roots; real failures
-/// are propagated so GC cannot silently drop a live source-history root.
-pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreError> {
-    let mut oids = HashSet::new();
-    match fs::symlink_metadata(mirror.join("HEAD")) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(oids),
+/// Return whether `path` has the expected non-symlink file type. Missing
+/// control entries and a project path that is not a directory mean this is
+/// not a logical mirror; other I/O errors must fail closed.
+fn mirror_control_entry_matches(path: &Path, expect_directory: bool) -> Result<bool, D6StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(if expect_directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        }),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(oids);
+            Ok(false)
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn mirror_git_failure(command: &str, output: &std::process::Output) -> D6StoreError {
+    D6StoreError::GitBorder {
+        command: command.to_string(),
+        detail: format!(
+            "status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+/// The commit OIDs pinned by a live bare mirror's refs and detached `HEAD`.
+/// A non-mirror project path yields no roots; real failures are propagated so
+/// GC and authorization cannot silently drop live source-history roots.
+///
+/// Native `for-each-ref` performs loose-over-packed shadowing and recursive
+/// annotated-tag peeling, avoiding stale packed peeled OIDs and nested tags.
+pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreError> {
+    let head_is_file = mirror_control_entry_matches(&mirror.join("HEAD"), false)?;
+    let objects_is_dir = mirror_control_entry_matches(&mirror.join("objects"), true)?;
+    if !head_is_file || !objects_is_dir {
+        return Ok(HashSet::new());
     }
 
-    collect_mirror_ref_oids(&mirror.join("refs"), &mut oids)?;
+    let output = crate::git_process::git_command("git")
+        .arg("--git-dir")
+        .arg(mirror)
+        .args([
+            "for-each-ref",
+            "--format=%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(mirror_git_failure("for-each-ref", &output));
+    }
 
-    match fs::symlink_metadata(mirror.join("packed-refs")) {
-        Ok(meta) if meta.is_file() => {
-            if let Some(text) = read_mirror_text(&mirror.join("packed-refs"))? {
-                for line in text.lines() {
-                    let line = line.trim_end();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let hex = line.strip_prefix('^').unwrap_or(line);
-                    let hex = hex.split(' ').next().unwrap_or(hex);
-                    if let Ok(oid) = GitOid::parse_hex(hex) {
-                        oids.insert(oid);
-                    }
-                }
-            }
+    let stdout = String::from_utf8(output.stdout).map_err(|error| {
+        D6StoreError::InvalidInput(format!("for-each-ref returned non-UTF-8 fields: {error}"))
+    })?;
+    let mut oids = HashSet::new();
+    for record in stdout.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<&str> = record.split('\0').collect();
+        let [object_type, object_name, peeled_type, peeled_name] = fields.as_slice() else {
+            return Err(D6StoreError::GitBorder {
+                command: "for-each-ref".to_string(),
+                detail: "malformed NUL-delimited ref record".to_string(),
+            });
+        };
+        if *object_type == "commit" {
+            oids.insert(GitOid::parse_hex(object_name.trim())?);
+        } else if *peeled_type == "commit" {
+            oids.insert(GitOid::parse_hex(peeled_name.trim())?);
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
 
     if let Some(text) = read_mirror_text(&mirror.join("HEAD"))? {
         let text = text.trim();
-        if !text.starts_with("ref:")
-            && let Ok(oid) = GitOid::parse_hex(text)
-        {
-            oids.insert(oid);
+        if !text.starts_with("ref:") {
+            let output = crate::git_process::git_command("git")
+                .arg("--git-dir")
+                .arg(mirror)
+                .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+                .output()?;
+            match output.status.code() {
+                Some(0) => {
+                    let oid = String::from_utf8(output.stdout).map_err(|error| {
+                        D6StoreError::InvalidInput(format!(
+                            "rev-parse returned non-UTF-8 OID: {error}"
+                        ))
+                    })?;
+                    oids.insert(GitOid::parse_hex(oid.trim())?);
+                }
+                Some(1) => {}
+                _ => return Err(mirror_git_failure("rev-parse HEAD^{commit}", &output)),
+            }
         }
     }
     Ok(oids)
@@ -3155,14 +3209,15 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     let mut project_names = BTreeSet::new();
     for r in &all_refs {
         unique_roots.insert(r.snapshot.clone());
-        project_names.insert(r.project.as_str());
+        project_names.insert(r.project.clone());
     }
+    project_names.extend(ledger.list_projects()?);
     // A live mirror ref is an authorization root and a GC root even when the
     // corresponding private tracking/external-main commit was never published
     // as a D6 ref. Only rows whose envelopes exist can contribute; unimported
     // mirror OIDs are ignored, while real filesystem/CAS errors fail closed.
     for project in project_names {
-        let oids = mirror_ref_oids(Path::new(project))?;
+        let oids = mirror_ref_oids(Path::new(&project))?;
         if oids.is_empty() {
             continue;
         }
@@ -3256,6 +3311,10 @@ mod tests {
 
         fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
             self.0.list_refs(project)
+        }
+
+        fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+            self.0.list_projects()
         }
     }
 
@@ -3398,5 +3457,142 @@ mod tests {
         assert_eq!(extract_spawn_task_trailer(body), Some(42));
         let none = b"author a 1 +0000\ncommitter b 2 +0000\n\nplain commit\n";
         assert_eq!(extract_spawn_task_trailer(none), None);
+    }
+
+    #[test]
+    fn mirror_ref_oids_prefers_loose_tag_over_stale_packed_peel() {
+        let scratch = Scratch::new("mirror-packed-tag");
+        let work = scratch.join("work");
+        let init = crate::git_process::git_command("git")
+            .args(["init", "-q", "--initial-branch=main"])
+            .arg(&work)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "{init:?}");
+
+        let run = |args: &[&str]| {
+            let output = crate::git_process::git_command("git")
+                .current_dir(&work)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).expect("UTF-8 git output")
+        };
+        run(&["config", "user.name", "Mirror Test"]);
+        run(&["config", "user.email", "mirror@example.invalid"]);
+        fs::write(work.join("file.txt"), b"first\n").expect("first file");
+        run(&["add", "file.txt"]);
+        run(&["commit", "--no-gpg-sign", "-qm", "first"]);
+        let ancestor = run(&["rev-parse", "HEAD"]).trim().to_string();
+        run(&["tag", "-a", "moving", "-m", "first", "HEAD"]);
+        run(&["pack-refs", "--all"]);
+
+        fs::write(work.join("file.txt"), b"second\n").expect("second file");
+        run(&["add", "file.txt"]);
+        run(&["commit", "--no-gpg-sign", "-qm", "second"]);
+        let tip = run(&["rev-parse", "HEAD"]).trim().to_string();
+        run(&["tag", "-f", "-a", "moving", "-m", "second", "HEAD"]);
+
+        let git_dir = work.join(".git");
+        let packed = fs::read_to_string(git_dir.join("packed-refs")).expect("read packed refs");
+        assert!(
+            packed.contains(&format!("^{ancestor}")),
+            "setup must retain the stale packed peeled OID: {packed}"
+        );
+        let ancestor_oid = GitOid::parse_hex(&ancestor).expect("ancestor OID");
+        let tip_oid = GitOid::parse_hex(&tip).expect("tip OID");
+        let oids = mirror_ref_oids(&git_dir).expect("enumerate native mirror refs");
+        assert!(
+            !oids.contains(&ancestor_oid),
+            "the stale packed peel must not survive loose-ref shadowing: {oids:?}"
+        );
+        assert_eq!(oids, HashSet::from([tip_oid]));
+    }
+
+    #[test]
+    fn missing_blob_verifies_reordered_and_wrong_length_chunk_indexes() {
+        let scratch = Scratch::new("missing-chunk-index");
+        let store = CasMerkleStore::open(scratch.join("cas")).expect("open CAS");
+        let mut bytes = vec![0_u8; 5 * 1024 * 1024 + 123];
+        let mut random = 0x5eed_c0de_f00d_beef_u64;
+        for byte in &mut bytes {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            *byte = random.to_le_bytes()[0];
+        }
+        let (blob, size) = store.put_bytes_blob(&bytes).expect("store chunked blob");
+        assert!(size > 4 * 1024 * 1024);
+        let index = store
+            .cas()
+            .read_chunk_index(&blob)
+            .expect("read valid chunk index");
+        assert!(index.chunks.len() >= 2, "test data must span chunks");
+        let valid = index.encode().expect("encode valid index");
+
+        let mut reordered = index.clone();
+        reordered.chunks.reverse();
+        let mut wrong_lengths = index.clone();
+        let expand = wrong_lengths
+            .chunks
+            .iter()
+            .position(|chunk| chunk.len < 4 * 1024 * 1024)
+            .expect("a chunk below the maximum length");
+        let shrink = (0..wrong_lengths.chunks.len())
+            .find(|&idx| idx != expand && wrong_lengths.chunks[idx].len > 1)
+            .expect("another shrinkable chunk");
+        wrong_lengths.chunks[expand].len += 1;
+        wrong_lengths.chunks[shrink].len -= 1;
+        assert!(wrong_lengths.chunks[shrink].len > 0);
+        let mut bad_format = valid.clone();
+        bad_format.truncate(20);
+
+        let cases = [
+            ("reordered", reordered.encode().expect("encode reordered")),
+            (
+                "wrong-length",
+                wrong_lengths.encode().expect("encode wrong lengths"),
+            ),
+            ("bad-format", bad_format),
+        ];
+        for (label, encoded) in cases {
+            let path = store.cas().chunk_index_path(&blob);
+            fs::remove_file(&path).expect("remove read-only valid index");
+            fs::write(&path, encoded).expect("plant damaged index");
+            assert!(
+                store.cas().verify_stored_chunk_index(&blob).is_err(),
+                "{label} index must fail verification"
+            );
+
+            // A digest inserted as a *tree* must not suppress blob checks.
+            let mut complete = VerifiedCasObjects::default();
+            complete.trees.insert(blob.clone());
+            let missing = store
+                .missing_blob(&blob, &mut complete)
+                .unwrap_or_else(|error| panic!("{label}: damage is repairable, got {error}"));
+            assert_eq!(
+                missing.as_ref(),
+                Some(&blob),
+                "{label}: expected the damaged index to be reported missing"
+            );
+            assert!(
+                !complete.blobs.contains(&blob),
+                "failed verification must not cache the blob"
+            );
+        }
+
+        let path = store.cas().chunk_index_path(&blob);
+        fs::remove_file(&path).expect("remove damaged index");
+        fs::write(&path, valid).expect("restore valid index");
+        let mut complete = VerifiedCasObjects::default();
+        complete.trees.insert(blob.clone());
+        assert_eq!(
+            store
+                .missing_blob(&blob, &mut complete)
+                .expect("repaired index"),
+            None
+        );
+        assert!(complete.blobs.contains(&blob));
     }
 }
