@@ -16,47 +16,19 @@ test("the four modes, each explained", () => {
   assert.deepEqual(MASTER_MODES, ["auto", "steer", "queue", "restart"]);
   for (const mode of MASTER_MODES) {
     for (const locale of ["zh", "en"] as const) {
-      assert.ok(MODE_TEXT[mode][locale].label.length > 0);
-      assert.ok(MODE_TEXT[mode][locale].hint.length > 0);
+      assert.ok(MODE_TEXT[mode][locale].label.length > 0); assert.ok(MODE_TEXT[mode][locale].hint.length > 0);
     }
   }
   // Localized labels, never the raw wire value.
-  assert.deepEqual(
-    MASTER_MODES.map((mode) => modeText(mode, "zh").label),
-    ["智能", "插话", "排队", "重启"],
-  );
-  assert.deepEqual(
-    MASTER_MODES.map((mode) => modeText(mode, "en").label),
-    ["Auto", "Interrupt", "Queue", "Restart"],
-  );
-  assert.ok(isMode("steer"));
-  assert.ok(!isMode("STEER"));
-  assert.ok(!isMode(null));
-  assert.deepEqual(masterBody("hi", "queue", "k"), { text: "hi", mode: "queue", key: "k" });
+  assert.deepEqual( MASTER_MODES.map((mode) => modeText(mode, "zh").label), ["智能", "插话", "排队", "重启"], ); assert.deepEqual( MASTER_MODES.map((mode) => modeText(mode, "en").label), ["Auto", "Interrupt", "Queue", "Restart"], );
+  assert.ok(isMode("steer")); assert.ok(!isMode("STEER")); assert.ok(!isMode(null)); assert.deepEqual(masterBody("hi", "queue", "k"), { text: "hi", mode: "queue", key: "k" });
 });
 
 test("a message's answer: sent (first time or replayed), kept for a retry, or refused for good", () => {
-  assert.deepEqual(masterVerdict(202, { command_id: 9, woke: true, replayed: false }), {
-    state: "sent",
-    command_id: 9,
-    woke: true,
-    replayed: false,
-  });
-  assert.deepEqual(masterVerdict(202, { command_id: 9, replayed: true }), {
-    state: "sent",
-    command_id: 9,
-    woke: false,
-    replayed: true,
-  });
-  assert.equal(masterVerdict(null, null).state, "retry");
-  assert.equal(masterVerdict(502, null).state, "retry");
-  assert.equal(masterVerdict(429, null).state, "retry");
-  assert.deepEqual(masterVerdict(409, { error: "the key was used" }), {
-    state: "refused",
-    error: "the key was used",
-    status: 409,
-  });
-  assert.equal(masterVerdict(400, {}).state, "refused");
+  assert.deepEqual(masterVerdict(202, { command_id: 9, woke: true, replayed: false }), { state: "sent", command_id: 9, woke: true, replayed: false, });
+  assert.deepEqual(masterVerdict(202, { command_id: 9, replayed: true }), { state: "sent", command_id: 9, woke: false, replayed: true, }); assert.equal(masterVerdict(null, null).state, "retry");
+  assert.equal(masterVerdict(502, null).state, "retry"); assert.equal(masterVerdict(429, null).state, "retry");
+  assert.deepEqual(masterVerdict(409, { error: "the key was used" }), { state: "refused", error: "the key was used", status: 409, }); assert.equal(masterVerdict(400, {}).state, "refused");
   assert.equal(masterVerdict(403, {}).state, "refused");
 });
 
@@ -79,8 +51,7 @@ test("a message is sent only on 202 with a command id", () => {
 test("a queued steer or restart expires after five minutes; auto and queue never do", () => {
   assert.equal(INTERRUPT_EXPIRY_MS, 300_000);
   for (const mode of ["steer", "restart"]) {
-    assert.equal(expired(mode, 0, INTERRUPT_EXPIRY_MS), false, mode);
-    assert.equal(expired(mode, 0, INTERRUPT_EXPIRY_MS + 1), true, mode);
+    assert.equal(expired(mode, 0, INTERRUPT_EXPIRY_MS), false, mode); assert.equal(expired(mode, 0, INTERRUPT_EXPIRY_MS + 1), true, mode);
   }
   for (const mode of ["auto", "queue"]) assert.equal(expired(mode, 0, 10 * INTERRUPT_EXPIRY_MS), false, mode);
 });

@@ -36,24 +36,11 @@ test("a message the network dropped is kept and replayed with the same key until
     return { state: "sent" };
   };
   const down = await box.flush(send);
-  assert.deepEqual(down.sent, []);
-  assert.deepEqual(
-    down.kept.map((entry) => entry.key),
-    ["key-1", "key-2"],
-  );
-  assert.equal(down.kept[0].attempts, 1);
-  assert.equal(down.kept[0].last_error, "Cannot reach the server");
+  assert.deepEqual(down.sent, []); assert.deepEqual( down.kept.map((entry) => entry.key), ["key-1", "key-2"], ); assert.equal(down.kept[0].attempts, 1); assert.equal(down.kept[0].last_error, "Cannot reach the server");
   assert.deepEqual(seen, ["key-1"], "the first failure stops the flush");
   online = true;
   const up = await box.flush(send);
-  assert.deepEqual(
-    up.sent.map((entry) => [entry.key, entry.text, entry.mode]),
-    [
-      ["key-1", "first", "auto"],
-      ["key-2", "second", "steer"],
-    ],
-  );
-  assert.deepEqual(await box.pending(), []);
+  assert.deepEqual( up.sent.map((entry) => [entry.key, entry.text, entry.mode]), [ ["key-1", "first", "auto"], ["key-2", "second", "steer"], ], ); assert.deepEqual(await box.pending(), []);
   assert.deepEqual(seen, ["key-1", "key-1", "key-2"], "each replay carries its own key");
 });
 
@@ -61,17 +48,13 @@ test("a refused message leaves the outbox with its reason; a throw is a retry", 
   const box = new Outbox(new MemoryOutboxStore(), counter());
   await box.add("a", "bad", "auto");
   await box.add("b", "good", "auto");
-  const result = await box.flush(async (entry) =>
-    entry.key === "a" ? { state: "refused", error: "the key was used" } : { state: "sent" },
-  );
-  assert.deepEqual(result.refused.map(({ entry, error }) => [entry.key, error]), [["a", "the key was used"]]);
-  assert.deepEqual(result.sent.map((entry) => entry.key), ["b"]);
+  const result = await box.flush(async (entry) => entry.key === "a" ? { state: "refused", error: "the key was used" } : { state: "sent" }, );
+  assert.deepEqual(result.refused.map(({ entry, error }) => [entry.key, error]), [["a", "the key was used"]]); assert.deepEqual(result.sent.map((entry) => entry.key), ["b"]);
   await box.add("c", "thrown", "auto");
   const thrown = await box.flush(async () => {
     throw new Error("TypeError: Failed to fetch");
   });
-  assert.equal(thrown.kept[0].key, "c");
-  assert.equal(thrown.kept[0].last_error, "TypeError: Failed to fetch");
+  assert.equal(thrown.kept[0].key, "c"); assert.equal(thrown.kept[0].last_error, "TypeError: Failed to fetch");
 });
 
 test("flushes never overlap, and one asked meanwhile picks up a message added since", async () => {
@@ -96,10 +79,7 @@ test("flushes never overlap, and one asked meanwhile picks up a message added si
   assert.equal(first, second, "the same flush");
   gate();
   const result = await first;
-  assert.equal(most, 1);
-  assert.deepEqual(sent, ["one", "two"], "each sent once, in order");
-  assert.deepEqual(result.sent.map((entry) => entry.key), ["one", "two"]);
-  assert.deepEqual(await box.pending(), []);
+  assert.equal(most, 1); assert.deepEqual(sent, ["one", "two"], "each sent once, in order"); assert.deepEqual(result.sent.map((entry) => entry.key), ["one", "two"]); assert.deepEqual(await box.pending(), []);
 });
 
 /** An IndexedDB of one object store, in memory, as the outbox uses it:
@@ -127,11 +107,7 @@ function fakeIdb(options: { hang?: boolean; abortWrites?: () => boolean } = {}):
         }, 0);
         return request;
       };
-      transaction.objectStore = () => ({
-        getAll: () => finish({}, [...rows.values()], () => undefined),
-        put: (entry: { key: string }) => finish({}, entry.key, () => rows.set(entry.key, structuredClone(entry))),
-        delete: (key: string) => finish({}, undefined, () => rows.delete(key)),
-      });
+      transaction.objectStore = () => ({ getAll: () => finish({}, [...rows.values()], () => undefined), put: (entry: { key: string }) => finish({}, entry.key, () => rows.set(entry.key, structuredClone(entry))), delete: (key: string) => finish({}, undefined, () => rows.delete(key)), });
       return transaction;
     },
   };
@@ -178,13 +154,7 @@ test("a write IndexedDB aborts moves the outbox to memory with the message", asy
   await box.add("before", "first", "auto");
   failing = true;
   await box.add("after", "second", "queue");
-  assert.equal(box.store.durable, false);
-  assert.match(box.degraded ?? "", /QuotaExceededError/);
-  assert.deepEqual(
-    (await box.pending()).map((entry) => entry.key),
-    ["before", "after"],
-    "what IndexedDB held and the new message",
-  );
+  assert.equal(box.store.durable, false); assert.match(box.degraded ?? "", /QuotaExceededError/); assert.deepEqual( (await box.pending()).map((entry) => entry.key), ["before", "after"], "what IndexedDB held and the new message", );
   // A memory store that fails has nowhere to go: the error is the caller's.
   const broken = new Outbox(
     {
@@ -211,9 +181,7 @@ test("a message too old to send by itself is held; the person discards it or sen
     return { state: "sent" };
   };
   const result = await box.flush(send, (entry) => entry.key === "old-steer" && entry.created_at_ms < 10);
-  assert.deepEqual(sent, ["note"]);
-  assert.deepEqual(result.held.map((entry) => entry.key), ["old-steer"]);
-  assert.deepEqual((await box.pending()).map((entry) => entry.key), ["old-steer"]);
+  assert.deepEqual(sent, ["note"]); assert.deepEqual(result.held.map((entry) => entry.key), ["old-steer"]); assert.deepEqual((await box.pending()).map((entry) => entry.key), ["old-steer"]);
   // Sent anyway: as if written now, with its key.
   now = 100;
   await box.renew("old-steer");

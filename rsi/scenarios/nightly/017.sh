@@ -1,190 +1,95 @@
 #!/bin/sh
-# Black box: `spawn scorecard` measures the fleet on every dimension at once,
-# from the record alone, and says "not enough data" rather than a number
-# below its minimum n.
-#
-# The scenario seeds a fresh database with a known history and no loop at
-# all: control records (`control.recorded` events of session_control, written
-# straight into spawn_events with the times chosen here, then folded by
-# `spawn_control_refold()`), command rows (spawn_commands) and archived
-# transcripts (`$SPAWN_WORKSPACE_ROOT/.transcripts/<agent>/<native>[.<n>].jsonl`).
-# Nothing else exists: no hand-kept counter could hold the answer.
-#
-# The window is [2026-10-02T00:00Z, 2026-10-04T00:00Z) (48 h); the previous
-# window is the 48 h before it. Times below are hours from the window's
-# start (T0).
-#
-# Mission 1 (gate, accept = gate), mission 2 (no gate, review).
-#   previous window, mission 1, resident r1:
-#     task 1 (objective 1): assigned -40, delivered -40, reported -38, gated
-#       accepted -37 (gate 900 s), landed -37.
-#     task 2 (objective 2): assigned -30, rejected -28 (gate 300 s), accepted
-#       -26 (gate 900 s), landed -26.
-#     task 3 (objective 3): assigned -20, accepted -15 (gate 1500 s), landed -15.
-#   window, mission 1:
-#     task 4 (objective 11, r1): assigned 1, rejected 4 (gate 300 s),
-#       accepted 7 (gate 600 s), landed 7.
-#     task 5 (objective 12, ephemeral): assigned 2, conflict 8 (no gate run),
-#       accepted 10 (gate 900 s), landed 10.
-#     task 6 (objective 13, ephemeral): assigned 20; its delivery fails four
-#       times (deliver-6-0 and three retries, a host error, nothing typed):
-#       spent. Cancelled 24 (by nobody named: a person).
-#     task 7 (objective 13, ephemeral): assigned 24 (the re-issue), accepted
-#       27 (gate 600 s), landed 27.
-#     task 8 (objective 14, r1): assigned 30, one delivery refused (pane
-#       busy) then delivered, gate aborted 32, mission halted 32.2 and resumed
-#       32.5, no_room 33, accepted 34 (gate 1200 s), landed 34.
-#     task 9 (objective 15, r1): assigned 40, delivered 40, open; one stall
-#       digest for it (tag `stall-9-activity-1`, sent twice).
-#   window, mission 2:
-#     task 10 (ephemeral, created by human): assigned 12, sent back 15,
-#       accepted 17.
-#     task 11 (ephemeral, created by the supervisor): assigned 18, accepted 20.
-#     task 12 (ephemeral, created by human): assigned 46, open.
-#   commands: human input to r1 at 5; `spawn` (the CLI's principal) stop to
-#   task 6's session at 21, failed; human input to the supervisor at 22.
-#   transcripts: one assistant message per line group, deduplicated by
-#   message id (a message split over two lines, a copy file repeating one).
-#
-# Checked, every number exactly, for the fleet and for each mission, over the
-# window and, for the fleet, per UTC day: each of the eight dimensions'
-# value, n, enough, better, previous and trend, and its parts (see EXPECTED
-# below, worked out by hand from the history above). Then: `--mission 2`
-# gives mission 2 alone; the text form says "not enough data"; and the web
-# server's read-only `/api/scorecard` answers the same JSON as the CLI.
-#
-# Exit status: 0 every check passed; 1 an assertion failed (the behaviour is
-# missing or wrong); 2 a harness or infrastructure failure. Any unexpected
-# error exits 2, never 1.
-#
-# Fails with 1 at (1) on the live main (06cc205, the deployed binary built
-# from it): `spawn scorecard` is an unknown command. It passes once `spawn
-# scorecard [--mission N] [--since <time>] [--until <time>] [--json]`
-# computes the eight dimensions as objective 017 defines them, from the
-# event log, the mission records, the command rows and the archived
-# transcripts, and `spawn serve` answers `/api/scorecard` with the same JSON.
-# Runs inside the gate's sandbox (scripts/rsi/gate.sh): needs SPAWN_BIN and
-# SPAWN_TEST_DATABASE_URL, creates and drops its own database, no tmux, no
-# network but loopback. Every wait is bounded in time.
 set -eu
-
 asserted=""
-harness() {
-    echo "017: harness: $*" >&2
-    exit 2
+harness(){
+echo "017: harness: $*" >&2
+exit 2
 }
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql jq od curl sed grep; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
+[ -n "${SPAWN_BIN-}" ]&&[ -x "$SPAWN_BIN" ]||harness "SPAWN_BIN is not an executable"
+[ -n "${SPAWN_TEST_DATABASE_URL-}" ]||harness "SPAWN_TEST_DATABASE_URL is required"
+controller=$(cd "$(dirname "$0")/../.."&&pwd)
+[ -f "$controller/scripts/blackbox/assertions.sh" ]||harness "no $controller/scripts/blackbox/assertions.sh"
+for tool in psql jq od curl sed grep;do
+command -v "$tool" >/dev/null 2>&1||harness "$tool is not installed"
 done
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
+WORK=$(mktemp -d)||harness "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+real_home=$(getent passwd "$(id -u)"|cut -d: -f6)
 HOME=$WORK/home
 mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
+[ -z "$real_home" ]||case $HOME/ in "$real_home"/*)harness "HOME $HOME is in the real home $real_home";esac
 export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
 real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
+if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ]&&[ -S "$real_runtime/bus" ];then
+DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
+export DBUS_SESSION_BUS_ADDRESS
 fi
 XDG_RUNTIME_DIR=$WORK/runtime
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export XDG_RUNTIME_DIR
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+run="$$_$(od -An -N4 -tu4 /dev/urandom|tr -d ' ')"
 SPAWN_DB_NAME="bb_017_scorecard_$run"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# shellcheck source=scripts/pg-url.sh
 . "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
+pg_url_export "$SPAWN_TEST_DATABASE_URL"||harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
 server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
-
 database_made=""
 serve_pid=""
-cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
-    if [ -n "$database_made" ]; then
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
-    rm -rf "$WORK"
+cleanup(){
+if [ -n "$serve_pid" ];then
+kill "$serve_pid" 2>/dev/null||true
+wait "$serve_pid" 2>/dev/null||true
+fi
+if [ -n "$database_made" ];then
+sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1||true
+fi
+rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ] && [ -s "$WORK/card.json" ]; then
-        echo "017: the scorecard's answer (first 60 lines):" >&2
-        head -n 60 "$WORK/card.json" >&2
-    fi
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "017: harness: unexpected exit $rc" >&2
-    exit 2
+finish(){
+rc=$?
+trap - EXIT
+set +e
+if [ "$rc" -ne 0 ]&&[ -s "$WORK/card.json" ];then
+echo "017: the scorecard's answer (first 60 lines):" >&2
+head -n 60 "$WORK/card.json" >&2
+fi
+cleanup
+if [ "$rc" -eq 0 ];then exit 0;fi
+if [ "$rc" -eq 1 ]&&[ -n "$asserted" ];then exit 1;fi
+[ "$rc" -eq 2 ]||echo "017: harness: unexpected exit $rc" >&2
+exit 2
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
-
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
+sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1||true
+psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1||harness "cannot create the scenario database"
 database_made=1
-
 . "$controller/scripts/blackbox/assertions.sh"
-
-fail() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
+fail(){
+if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1;then
+harness "the database is unreachable (while checking: $*)"
+fi
+asserted=1
+echo "blackbox: $*" >&2
+exit 1
 }
-
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
-    SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL; do
-    unset "$name" 2>/dev/null || true
+SPAWN_DISPATCH SPAWN_SUPERVISOR CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL;do
+unset "$name" 2>/dev/null||true
 done
 SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
 SPAWN_WORKSPACE_ROOT=$WORK/ws
 export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
 mkdir -p "$SPAWN_WORKSPACE_ROOT"
-
 tries=0
-while :; do
-    capture "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
+while :;do
+capture "$SPAWN_BIN" init-db
+[ "$status" -eq 0 ]&&break
+tries=$((tries+1))
+[ "$tries" -lt 5 ]||harness "init-db failed $tries times: $(err)"
+sleep 1
 done
-
-# --- the history ----------------------------------------------------------------
-
 cat >"$WORK/seed.sql" <<'SQL'
 \set ON_ERROR_STOP 1
 begin;
@@ -339,70 +244,56 @@ select pg_temp.cmd('spawn-dispatch', 'dispatch-digest-2-b', 'agent_supervisor', 
 commit;
 SQL
 capture psql -d "$SPAWN_DB_NAME" -q -f "$WORK/seed.sql"
-[ "$status" -eq 0 ] || harness "seeding the history failed: $(err)"
+[ "$status" -eq 0 ]||harness "seeding the history failed: $(err)"
 [ "$(scalar "select string_agg(id || ':' || state, ' ' order by id) from mission_tasks")" = \
-    "1:landed 2:landed 3:landed 4:landed 5:landed 6:cancelled 7:landed 8:landed 9:delivered 10:accepted 11:accepted 12:assigned" ] ||
-    harness "the seeded history folds to unexpected tasks: $(scalar "select string_agg(id || ':' || state, ' ' order by id) from mission_tasks")"
-
-# The transcripts. One assistant message may span several lines (one per
-# content block, each repeating the usage), and a copy file may repeat a line:
-# a message counts once, by its id.
+"1:landed 2:landed 3:landed 4:landed 5:landed 6:cancelled 7:landed 8:landed 9:delivered 10:accepted 11:accepted 12:assigned" ]||harness "the seeded history folds to unexpected tasks: $(scalar "select string_agg(id || ':' || state, ' ' order by id) from mission_tasks")"
 tr_dir=$SPAWN_WORKSPACE_ROOT/.transcripts
-msg() { # <iso time> <message id> <model> <input> <cache creation> <cache read> <output>
-    printf '{"type":"assistant","timestamp":"%s","sessionId":"s","message":{"id":"%s","model":"%s","role":"assistant","usage":{"input_tokens":%s,"cache_creation_input_tokens":%s,"cache_read_input_tokens":%s,"output_tokens":%s}}}\n' \
-        "$@"
+msg(){
+printf '{"type":"assistant","timestamp":"%s","sessionId":"s","message":{"id":"%s","model":"%s","role":"assistant","usage":{"input_tokens":%s,"cache_creation_input_tokens":%s,"cache_read_input_tokens":%s,"output_tokens":%s}}}\n' \
+"$@"
 }
-user_line() { printf '{"type":"user","timestamp":"%s","sessionId":"s","message":{"role":"user","content":"go"}}\n' "$1"; }
+user_line(){ printf '{"type":"user","timestamp":"%s","sessionId":"s","message":{"role":"user","content":"go"}}\n' "$1";}
 mkdir -p "$tr_dir/agent_resident_r1" "$tr_dir/agent_worker_b_5" "$tr_dir/agent_worker_c_7" \
-    "$tr_dir/agent_worker_g_10" "$tr_dir/agent_worker_h_11" "$tr_dir/agent_supervisor"
+"$tr_dir/agent_worker_g_10" "$tr_dir/agent_worker_h_11" "$tr_dir/agent_supervisor"
 native=0a0a0a0a-0000-4000-8000-000000000001
 {
-    msg 2026-09-30T09:00:00.000Z msg_p1 claude-opus-5-5 0 0 0 3000
-    user_line 2026-10-02T01:30:00.000Z
-    msg 2026-10-02T02:00:00.000Z msg_a1 claude-opus-5-5 100 1000 5000 400
-    msg 2026-10-02T02:00:01.000Z msg_a1 claude-opus-5-5 100 1000 5000 400
-    msg 2026-10-03T07:00:00.000Z msg_e1 claude-sonnet-5-5 10 0 2000 90
-    msg 2026-10-03T14:00:00.000Z msg_x1 claude-opus-5-5 0 0 0 1000
+msg 2026-09-30T09:00:00.000Z msg_p1 claude-opus-5-5 0 0 0 3000
+user_line 2026-10-02T01:30:00.000Z
+msg 2026-10-02T02:00:00.000Z msg_a1 claude-opus-5-5 100 1000 5000 400
+msg 2026-10-02T02:00:01.000Z msg_a1 claude-opus-5-5 100 1000 5000 400
+msg 2026-10-03T07:00:00.000Z msg_e1 claude-sonnet-5-5 10 0 2000 90
+msg 2026-10-03T14:00:00.000Z msg_x1 claude-opus-5-5 0 0 0 1000
 } >"$tr_dir/agent_resident_r1/$native.jsonl"
 {
-    msg 2026-10-03T07:00:00.000Z msg_e1 claude-sonnet-5-5 10 0 2000 90
-    msg 2026-10-03T17:00:00.000Z msg_f1 claude-opus-5-5 50 0 1000 50
+msg 2026-10-03T07:00:00.000Z msg_e1 claude-sonnet-5-5 10 0 2000 90
+msg 2026-10-03T17:00:00.000Z msg_f1 claude-opus-5-5 50 0 1000 50
 } >"$tr_dir/agent_resident_r1/$native.1.jsonl"
-msg 2026-10-02T03:00:00.000Z msg_b1 claude-opus-5-5 200 0 3000 300 \
-    >"$tr_dir/agent_worker_b_5/0a0a0a0a-0000-4000-8000-000000000002.jsonl"
-msg 2026-10-03T01:00:00.000Z msg_d1 claude-sonnet-5-5 20 500 1000 80 \
-    >"$tr_dir/agent_worker_c_7/0a0a0a0a-0000-4000-8000-000000000003.jsonl"
-msg 2026-10-02T13:00:00.000Z msg_g1 claude-sonnet-5-5 30 0 0 70 \
-    >"$tr_dir/agent_worker_g_10/0a0a0a0a-0000-4000-8000-000000000004.jsonl"
-msg 2026-10-02T19:00:00.000Z msg_h1 claude-haiku-5-5 5 0 0 15 \
-    >"$tr_dir/agent_worker_h_11/0a0a0a0a-0000-4000-8000-000000000005.jsonl"
+msg 2026-10-02T03:00:00.000Z msg_b1 claude-opus-5-5 200 0 3000 300 > \
+"$tr_dir/agent_worker_b_5/0a0a0a0a-0000-4000-8000-000000000002.jsonl"
+msg 2026-10-03T01:00:00.000Z msg_d1 claude-sonnet-5-5 20 500 1000 80 > \
+"$tr_dir/agent_worker_c_7/0a0a0a0a-0000-4000-8000-000000000003.jsonl"
+msg 2026-10-02T13:00:00.000Z msg_g1 claude-sonnet-5-5 30 0 0 70 > \
+"$tr_dir/agent_worker_g_10/0a0a0a0a-0000-4000-8000-000000000004.jsonl"
+msg 2026-10-02T19:00:00.000Z msg_h1 claude-haiku-5-5 5 0 0 15 > \
+"$tr_dir/agent_worker_h_11/0a0a0a0a-0000-4000-8000-000000000005.jsonl"
 {
-    msg 2026-10-02T22:00:00.000Z msg_s1 claude-opus-5-5 10 0 0 90
-    printf '{"type":"assistant","timestamp":"2026-10-02T22:00:02.000Z","sessionId":"s","message":{"id":"msg_s2","model":"<synthetic>","role":"assistant","content":[]}}\n'
-    msg 2026-10-04T02:00:00.000Z msg_s3 claude-opus-5-5 0 0 0 99999
+msg 2026-10-02T22:00:00.000Z msg_s1 claude-opus-5-5 10 0 0 90
+printf '{"type":"assistant","timestamp":"2026-10-02T22:00:02.000Z","sessionId":"s","message":{"id":"msg_s2","model":"<synthetic>","role":"assistant","content":[]}}\n'
+msg 2026-10-04T02:00:00.000Z msg_s3 claude-opus-5-5 0 0 0 99999
 } >"$tr_dir/agent_supervisor/0a0a0a0a-0000-4000-8000-000000000006.jsonl"
-
-# --- (1) the scorecard answers --------------------------------------------------
-
 SINCE=2026-10-02T00:00:00Z
 UNTIL=2026-10-04T00:00:00Z
 capture "$SPAWN_BIN" scorecard --since "$SINCE" --until "$UNTIL" --json
 cp "$WORK/out.txt" "$WORK/card.json"
-[ "$status" -eq 0 ] ||
-    fail "(1) \`spawn scorecard --since $SINCE --until $UNTIL --json\` exited $status: $(err | head -c 400)"
-jq -e . "$WORK/card.json" >/dev/null 2>&1 || fail "(1) the scorecard's answer is not JSON: $(head -c 400 "$WORK/card.json")"
-
-# check <file> <jq path> <expected JSON value> <what>: the path must give
-# exactly one value, compared as a JSON value (1 equals 1.0; a missing field
-# is not null).
-check() {
-    got=$(jq -c "[ $2 ]" "$1" 2>/dev/null) || got="(no such path)"
-    case "$got" in
-    "[]" | "(no such path)") fail "$4: $2 is missing, expected $3" ;;
-    esac
-    jq -e -n --argjson got "$got" --argjson want "$3" \
-        '($got | length) == 1 and $got[0] == $want' >/dev/null 2>&1 ||
-        fail "$4: $2 is ${got#[}, expected $3"
+[ "$status" -eq 0 ]||fail "(1) \`spawn scorecard --since $SINCE --until $UNTIL --json\` exited $status: $(err|head -c 400)"
+jq -e . "$WORK/card.json" >/dev/null 2>&1||fail "(1) the scorecard's answer is not JSON: $(head -c 400 "$WORK/card.json")"
+check(){
+got=$(jq -c "[ $2 ]" "$1" 2>/dev/null)||got="(no such path)"
+case "$got" in
+"[]"|"(no such path)")fail "$4: $2 is missing, expected $3"
+esac
+jq -e -n --argjson got "$got" --argjson want "$3" \
+'($got | length) == 1 and $got[0] == $want' >/dev/null 2>&1||fail "$4: $2 is ${got#[}, expected $3"
 }
 card=$WORK/card.json
 check "$card" '.min_n' 3 "(1) the minimum n"
@@ -410,42 +301,6 @@ check "$card" '.since_ms' "$(scalar "select (extract(epoch from timestamptz '202
 check "$card" '.until_ms' "$(scalar "select (extract(epoch from timestamptz '2026-10-04 00:00:00+00') * 1000)::bigint")" "(1) the window's end"
 check "$card" '.previous_since_ms' "$(scalar "select (extract(epoch from timestamptz '2026-09-30 00:00:00+00') * 1000)::bigint")" "(1) the previous window's start"
 check "$card" '[.scopes[] | [.scope, .mission]]' '[["fleet",null],["mission",1],["mission",2]]' "(1) the scopes"
-
-# --- (2) every number, over the window -------------------------------------------
-#
-# EXPECTED, one line per field: <scope> <dimension> <field> <JSON value>.
-# scope: fleet, m1, m2; day1, day2 are the fleet's two days.
-# Worked out by hand (hours from T0):
-#   landings: fleet 6 (tasks 4@7 5@10 10@17 11@20 7@27 8@34), m1 4, m2 2;
-#     previous: 3 (tasks 1 2 3), all mission 1.
-#   open hours (a task is open from its assignment to its landing, final
-#     acceptance or cancellation; the union, clipped to the window): fleet
-#     [1,10]+[12,17]+[18,27]+[30,34]+[40,48] = 35; m1 [1,10]+[20,27]+[30,34]+
-#     [40,48] = 28; m2 [12,17]+[18,20]+[46,48] = 9; previous 3+4+5 = 12.
-#   lead times (h; task 7 from task 6's assignment, the objective's first
-#     try): fleet 2 4 5 6 7 8 -> median (nearest rank) 5, p90 8; m1 4 6 7 8
-#     -> 6, 8; previous 3 4 5 -> 4.
-#   send-backs: tasks 4 (rejected@4), 5 (conflict@8), 10 (sent back@15);
-#     previous 1. First pass: tasks 11 7 8 of the fleet's 6, 7 8 of m1's 4;
-#     previous 2 of 3.
-#   interventions: human input@5 (task 4's session: m1), `spawn` stop@21
-#     (task 6's: m1), human input to the supervisor@22 (fleet only), owner
-#     tasks 10@12 and 12@46 (m2, a review mission), cancel-and-reassign
-#     6->7@24 (m1), resume@32.5 (m1): fleet 7, m1 4, m2 2; previous 0.
-#   reliability: failed commands deliver-6-0 and its 3 retries, the `spawn`
-#     stop, deliver-8-0 (6); spent deliveries deliver-6-0 (1); stalls
-#     stall-9-activity-1 (1, sent twice); infrastructure gate outcomes
-#     aborted@32, no_room@33 (2): fleet 10, all of them m1's; previous 0.
-#   tokens (input + cache creation + cache read + output, one per message
-#     id, by line time; a mission's are its tasks' agents' between the task's
-#     first delivery and its close): r1 6500@2 (task 4) 2100@31 (task 8)
-#     1000@38 (no task) 1100@41 (task 9); b_5 3500@3; c_7 1600@25; g_10
-#     100@13; h_11 20@19; supervisor 100@22 (fleet only); 99999@50 is after
-#     the window. Fleet 16020 (opus 12200, sonnet 3800, haiku 20), m1 14800
-#     (opus 11100, sonnet 3700), m2 120; previous 3000.
-#   gate runs (the log's `stage gate <result> <ms>ms total`): 300000@4
-#     600000@7 900000@10 600000@27 1200000@34 -> median 600000, machine time
-#     3600000; previous 900000 300000 900000 1500000 -> median 900000.
 cat >"$WORK/expected" <<'EOF'
 fleet throughput value 0.171
 fleet throughput n 6
@@ -606,72 +461,61 @@ day2 gate_time value null
 day2 gate_time n 2
 day2 gate_time enough false
 EOF
-
-path_of() { # <scope> <dimension>: the jq path of that dimension
-    case "$1" in
-    fleet) echo ".scopes[] | select(.scope == \"fleet\") | .dimensions.$2" ;;
-    m1) echo ".scopes[] | select(.scope == \"mission\" and .mission == 1) | .dimensions.$2" ;;
-    m2) echo ".scopes[] | select(.scope == \"mission\" and .mission == 2) | .dimensions.$2" ;;
-    day1) echo ".scopes[] | select(.scope == \"fleet\") | .days[] | select(.day == \"2026-10-02\") | .dimensions.$2" ;;
-    day2) echo ".scopes[] | select(.scope == \"fleet\") | .days[] | select(.day == \"2026-10-03\") | .dimensions.$2" ;;
-    *) harness "unknown scope $1" ;;
-    esac
+path_of(){
+case "$1" in
+fleet)echo ".scopes[] | select(.scope == \"fleet\") | .dimensions.$2";;
+m1)echo ".scopes[] | select(.scope == \"mission\" and .mission == 1) | .dimensions.$2";;
+m2)echo ".scopes[] | select(.scope == \"mission\" and .mission == 2) | .dimensions.$2";;
+day1)echo ".scopes[] | select(.scope == \"fleet\") | .days[] | select(.day == \"2026-10-02\") | .dimensions.$2";;
+day2)echo ".scopes[] | select(.scope == \"fleet\") | .days[] | select(.day == \"2026-10-03\") | .dimensions.$2";;
+*)harness "unknown scope $1"
+esac
 }
 check "$card" '[.scopes[] | select(.scope == "fleet") | .days[].day]' '["2026-10-02","2026-10-03"]' \
-    "(2) the fleet's days"
-while read -r scope dimension field want; do
-    [ -n "$scope" ] || continue
-    # The field is there (a null is written, not left out), then its value.
-    check "$card" "$(path_of "$scope" "$dimension") | has(\"$field\")" true \
-        "(2) $scope $dimension has a field $field"
-    check "$card" "$(path_of "$scope" "$dimension") | .$field" "$want" "(2) $scope $dimension $field"
+"(2) the fleet's days"
+while read -r scope dimension field want;do
+[ -n "$scope" ]||continue
+check "$card" "$(path_of "$scope" "$dimension") | has(\"$field\")" true \
+"(2) $scope $dimension has a field $field"
+check "$card" "$(path_of "$scope" "$dimension") | .$field" "$want" "(2) $scope $dimension $field"
 done <"$WORK/expected"
-
-# --- (3) one mission alone, and the words "not enough data" ------------------------
-
 capture "$SPAWN_BIN" scorecard --mission 2 --since "$SINCE" --until "$UNTIL" --json
-[ "$status" -eq 0 ] || fail "(3) \`spawn scorecard --mission 2 ... --json\` exited $status: $(err | head -c 300)"
+[ "$status" -eq 0 ]||fail "(3) \`spawn scorecard --mission 2 ... --json\` exited $status: $(err|head -c 300)"
 cp "$WORK/out.txt" "$WORK/m2.json"
 check "$WORK/m2.json" '[.scopes[] | [.scope, .mission]]' '[["mission",2]]' "(3) the scopes of --mission 2"
 check "$WORK/m2.json" '.scopes[0].dimensions.cost.tokens' 120 "(3) mission 2's tokens, asked alone"
 capture "$SPAWN_BIN" scorecard --mission 2 --since "$SINCE" --until "$UNTIL"
-[ "$status" -eq 0 ] || fail "(3) \`spawn scorecard --mission 2\` (text) exited $status: $(err | head -c 300)"
+[ "$status" -eq 0 ]||fail "(3) \`spawn scorecard --mission 2\` (text) exited $status: $(err|head -c 300)"
 assert_contains "$(out)" "not enough data" "(3) the text scorecard of mission 2 (2 landings, under the minimum n of 3)"
-if out | grep -E 'lead' | grep -qE '[0-9]+(\.[0-9]+)? ?(h|ms|min)'; then
-    fail "(3) the text scorecard of mission 2 shows a lead time below the minimum n: $(out | grep -E 'lead')"
+if out|grep -E 'lead'|grep -qE '[0-9]+(\.[0-9]+)? ?(h|ms|min)';then
+fail "(3) the text scorecard of mission 2 shows a lead time below the minimum n: $(out|grep -E 'lead')"
 fi
-
-# --- (4) the dashboard's Scorecard reads the same numbers ---------------------------
-
 web=$WORK/web
 mkdir -p "$web"
 printf '<!doctype html><title>spawn</title>\n' >"$web/index.html"
-"$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$web" >"$WORK/serve.log" 2>&1 &
+"$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$web" >"$WORK/serve.log" 2>&1&
 serve_pid=$!
 port=""
 i=0
-while [ "$i" -lt 100 ]; do
-    i=$((i + 1))
-    port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-    [ -n "$port" ] && break
-    sleep 0.1
+while [ "$i" -lt 100 ];do
+i=$((i+1))
+port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null|head -n 1)
+[ -n "$port" ]&&break
+sleep 0.1
 done
-[ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
+[ -n "$port" ]||harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
 code=""
 i=0
-while [ "$i" -lt 50 ]; do
-    i=$((i + 1))
-    code=$(curl -s -o "$WORK/api.json" -w '%{http_code}' \
-        "http://127.0.0.1:$port/api/scorecard?since=$SINCE&until=$UNTIL" 2>/dev/null) || code=""
-    [ -n "$code" ] && [ "$code" != 000 ] && break
-    sleep 0.1
+while [ "$i" -lt 50 ];do
+i=$((i+1))
+code=$(curl -s -o "$WORK/api.json" -w '%{http_code}' \
+"http://127.0.0.1:$port/api/scorecard?since=$SINCE&until=$UNTIL" 2>/dev/null)||code=""
+[ -n "$code" ]&&[ "$code" != 000 ]&&break
+sleep 0.1
 done
-[ "$code" = 200 ] || fail "(4) GET /api/scorecard answered $code: $(head -c 300 "$WORK/api.json" 2>/dev/null)"
-jq -S . "$WORK/api.json" >"$WORK/api.sorted" 2>/dev/null ||
-    fail "(4) /api/scorecard is not JSON: $(head -c 300 "$WORK/api.json")"
+[ "$code" = 200 ]||fail "(4) GET /api/scorecard answered $code: $(head -c 300 "$WORK/api.json" 2>/dev/null)"
+jq -S . "$WORK/api.json" >"$WORK/api.sorted" 2>/dev/null||fail "(4) /api/scorecard is not JSON: $(head -c 300 "$WORK/api.json")"
 jq -S . "$card" >"$WORK/card.sorted"
-cmp -s "$WORK/api.sorted" "$WORK/card.sorted" ||
-    fail "(4) /api/scorecard differs from \`spawn scorecard --json\` for the same window: $(diff "$WORK/card.sorted" "$WORK/api.sorted" | head -n 12 | tr '\n' ' ')"
-
+cmp -s "$WORK/api.sorted" "$WORK/card.sorted"||fail "(4) /api/scorecard differs from \`spawn scorecard --json\` for the same window: $(diff "$WORK/card.sorted" "$WORK/api.sorted"|head -n 12|tr '\n' ' ')"
 echo "017: the scorecard measured every dimension for the fleet, each mission and each day, from the record alone, said 'not enough data' under the minimum n, and the dashboard read the same numbers"
 exit 0

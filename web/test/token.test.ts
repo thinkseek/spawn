@@ -44,44 +44,24 @@ test("every token chosen fits an Authorization header", () => {
 });
 
 test("a #token= fragment is read and leaves the address", () => {
-  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=sd1.dev_1.sec%2B2%2F3"), {
-    token: "sd1.dev_1.sec+2/3",
-    href: "https://spawn.example.com/",
-  });
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=sd1.dev_1.sec%2B2%2F3"), { token: "sd1.dev_1.sec+2/3", href: "https://spawn.example.com/", });
   // The rest of the address is kept.
-  assert.deepEqual(takeUrlToken("http://127.0.0.1:8787/?present=1#token=abc"), {
-    token: "abc",
-    href: "http://127.0.0.1:8787/?present=1",
-  });
+  assert.deepEqual(takeUrlToken("http://127.0.0.1:8787/?present=1#token=abc"), { token: "abc", href: "http://127.0.0.1:8787/?present=1", });
   // An empty one is still taken out; chooseToken refuses it.
-  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token="), {
-    token: "",
-    href: "https://spawn.example.com/",
-  });
-  assert.match(chooseToken("", null).problem ?? "", /not a token/);
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token="), { token: "", href: "https://spawn.example.com/", }); assert.match(chooseToken("", null).problem ?? "", /not a token/);
   // Not percent-encoded text: taken out as it stands (the server refuses it).
-  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=%E0%A4%A"), {
-    token: "%E0%A4%A",
-    href: "https://spawn.example.com/",
-  });
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=%E0%A4%A"), { token: "%E0%A4%A", href: "https://spawn.example.com/", });
   // Decoded to something no header can carry: out of the address, never sent.
   const unusable = takeUrlToken("https://spawn.example.com/#token=a%0Ab");
-  assert.equal(unusable.href, "https://spawn.example.com/");
-  assert.equal(chooseToken(unusable.token, "kept").token, "kept");
+  assert.equal(unusable.href, "https://spawn.example.com/"); assert.equal(chooseToken(unusable.token, "kept").token, "kept");
 });
 
 test("a ?token= query is still read, and leaves the address", () => {
-  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=master-1&x=1#/fleet"), {
-    token: "master-1",
-    href: "https://spawn.example.com/?x=1#/fleet",
-  });
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=master-1&x=1#/fleet"), { token: "master-1", href: "https://spawn.example.com/?x=1#/fleet", });
 });
 
 test("the fragment wins over the query, and both leave the address", () => {
-  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=from-query#token=from-fragment"), {
-    token: "from-fragment",
-    href: "https://spawn.example.com/",
-  });
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=from-query#token=from-fragment"), { token: "from-fragment", href: "https://spawn.example.com/", });
 });
 
 test("an address with no token is left as it is, its route fragment kept", () => {
@@ -102,31 +82,21 @@ test("a good ?token= is saved and sent", () => {
 
 test("a bad ?token= is neither saved nor sent, and the saved one stays", () => {
   const choice = chooseToken("a\nb", "kept");
-  assert.equal(choice.token, "kept");
-  assert.equal(choice.save, null);
-  assert.equal(choice.clear, false);
-  assert.match(choice.problem ?? "", /not a token/);
+  assert.equal(choice.token, "kept"); assert.equal(choice.save, null); assert.equal(choice.clear, false); assert.match(choice.problem ?? "", /not a token/);
 });
 
 test("a bad saved value is removed with a message", () => {
   const choice = chooseToken(null, "a\u0000b");
-  assert.equal(choice.token, null);
-  assert.equal(choice.clear, true);
-  assert.match(choice.problem ?? "", /saved token .* removed/);
+  assert.equal(choice.token, null); assert.equal(choice.clear, true); assert.match(choice.problem ?? "", /saved token .* removed/);
 });
 
 test("a good ?token= replaces a bad saved value", () => {
   const choice = chooseToken("good", "b\nad");
-  assert.equal(choice.token, "good");
-  assert.equal(choice.save, "good");
-  assert.match(choice.problem ?? "", /saved token/);
+  assert.equal(choice.token, "good"); assert.equal(choice.save, "good"); assert.match(choice.problem ?? "", /saved token/);
 });
 
 test("validateSubmittedToken trims valid credentials and rejects empty or invalid input", () => {
-  assert.deepEqual(validateSubmittedToken("  spw_test_123  "), {
-    ok: true,
-    token: "spw_test_123",
-  });
+  assert.deepEqual(validateSubmittedToken("  spw_test_123  "), { ok: true, token: "spw_test_123", });
   for (const empty of ["", "   \n\t "]) {
     const res = validateSubmittedToken(empty);
     assert.equal(res.ok, false);
@@ -138,38 +108,20 @@ test("validateSubmittedToken trims valid credentials and rejects empty or invali
 });
 
 test("unauthorizedReason maps closed reasons for missing, invalid, and rejected tokens", () => {
-  assert.equal(unauthorizedReason(true), "rejected_token");
-  assert.equal(unauthorizedReason(true, "bad url"), "rejected_token");
-  assert.equal(unauthorizedReason(false, "bad saved"), "invalid_token");
+  assert.equal(unauthorizedReason(true), "rejected_token"); assert.equal(unauthorizedReason(true, "bad url"), "rejected_token"); assert.equal(unauthorizedReason(false, "bad saved"), "invalid_token");
   assert.equal(unauthorizedReason(false, null), "missing_token");
 });
 
 test("probeAuthWithFetch maps 401 -> needs_token, 403 -> forbidden, 500/HTML/network -> unreachable, and 200 JSON -> authenticated", async () => {
   const headers = { Accept: "application/json" };
 
-  assert.deepEqual(
-    await probeAuthWithFetch(async () => new Response(JSON.stringify({ sessions: [] }), { status: 200 }), headers),
-    { kind: "authenticated" },
-  );
-  assert.deepEqual(
-    await probeAuthWithFetch(async () => new Response(null, { status: 304 }), headers),
-    { kind: "authenticated" },
-  );
-  assert.deepEqual(
-    await probeAuthWithFetch(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }), headers),
-    { kind: "needs_token" },
-  );
+  assert.deepEqual( await probeAuthWithFetch(async () => new Response(JSON.stringify({ sessions: [] }), { status: 200 }), headers), { kind: "authenticated" }, );
+  assert.deepEqual( await probeAuthWithFetch(async () => new Response(null, { status: 304 }), headers), { kind: "authenticated" }, );
+  assert.deepEqual( await probeAuthWithFetch(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }), headers), { kind: "needs_token" }, );
 
   // GET 403 originates from Host/Origin checks and must map to explicit forbidden state, never needs_token or unreachable.
-  const forbiddenOut = await probeAuthWithFetch(
-    async () => new Response(JSON.stringify({ error: "forbidden host or origin" }), { status: 403 }),
-    headers,
-  );
-  assert.deepEqual(forbiddenOut, {
-    kind: "forbidden",
-    message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
-  });
-  assert.ok(!forbiddenOut.message.includes("只读"));
+  const forbiddenOut = await probeAuthWithFetch( async () => new Response(JSON.stringify({ error: "forbidden host or origin" }), { status: 403 }), headers, );
+  assert.deepEqual(forbiddenOut, { kind: "forbidden", message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE, }); assert.ok(!forbiddenOut.message.includes("只读"));
 
   // 500, HTML captive portal, malformed JSON, JSON array, and network failure MUST enter unreachable.
   for (const res of [
@@ -194,8 +146,7 @@ test("probeAuthWithFetch maps 401 -> needs_token, 403 -> forbidden, 500/HTML/net
     }, headers),
     (err: unknown) => isAbortError(err),
   );
-  assert.equal(isAbortError(new DOMException("aborted", "AbortError")), true);
-  assert.equal(isAbortError(new TypeError("Failed to fetch")), false);
+  assert.equal(isAbortError(new DOMException("aborted", "AbortError")), true); assert.equal(isAbortError(new TypeError("Failed to fetch")), false);
 });
 
 test("verifyTokenWithFetch saves valid token on 200 JSON and avoids hardcoded HTTP 401 on 401/403", async () => {
@@ -209,9 +160,7 @@ test("verifyTokenWithFetch saves valid token on 200 JSON and avoids hardcoded HT
     fetched += 1;
     return new Response("{}", { status: 200 });
   }, save);
-  assert.equal(invalid.ok, false);
-  assert.equal(fetched, 0);
-  assert.equal(stored, null);
+  assert.equal(invalid.ok, false); assert.equal(fetched, 0); assert.equal(stored, null);
 
   const rejected401 = await verifyTokenWithFetch("spw_wrong", async () => {
     return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
@@ -225,65 +174,35 @@ test("verifyTokenWithFetch saves valid token on 200 JSON and avoids hardcoded HT
   }, save);
   assert.equal(refused403.ok, false);
   if (!refused403.ok) {
-    assert.match(refused403.message, /403/);
-    assert.match(refused403.message, /Host|Origin/);
-    assert.ok(!refused403.message.includes("只读"));
+    assert.match(refused403.message, /403/); assert.match(refused403.message, /Host|Origin/); assert.ok(!refused403.message.includes("只读"));
   }
   assert.equal(stored, null);
 
   const html200 = await verifyTokenWithFetch("spw_ok", async () => {
     return new Response("<html>proxy error</html>", { status: 200 });
   }, save);
-  assert.equal(html200.ok, false);
-  assert.equal(stored, null);
+  assert.equal(html200.ok, false); assert.equal(stored, null);
 
   const accepted = await verifyTokenWithFetch("  spw_ok_123  ", async (_url, init) => {
     const auth = (init.headers as Record<string, string>).Authorization;
     assert.equal(auth, "Bearer spw_ok_123");
     return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
   }, save);
-  assert.deepEqual(accepted, { ok: true });
-  assert.equal(stored, "spw_ok_123");
+  assert.deepEqual(accepted, { ok: true }); assert.equal(stored, "spw_ok_123");
 });
 
 test("auth state machine handles stale-token escape hatch, unreachable errors, and cross-tab storage sync", async () => {
   // Stale stored token rejected (401) -> clear -> loopback no-token host returns 200 -> authenticated(hasStoredToken=false)
-  assert.deepEqual(authStateFromProbe({ kind: "needs_token" }, true, null), {
-    kind: "needs_token",
-    reason: "rejected_token",
-    problem: null,
-    hasStoredToken: true,
-  });
-  assert.deepEqual(authStateFromProbe({ kind: "authenticated" }, false, null), {
-    kind: "authenticated",
-    hasStoredToken: false,
-  });
-  assert.deepEqual(authStateFromProbe({ kind: "forbidden", message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE }, true, null), {
-    kind: "forbidden",
-    message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
-    hasStoredToken: true,
-  });
-  assert.deepEqual(authStateFromProbe({ kind: "unreachable", message: "HTTP 500" }, true, null), {
-    kind: "unreachable",
-    message: "HTTP 500",
-    hasStoredToken: true,
-  });
-  assert.deepEqual(authStateOnUnauthorized(true, null), {
-    kind: "needs_token",
-    reason: "rejected_token",
-    problem: null,
-    hasStoredToken: true,
-  });
+  assert.deepEqual(authStateFromProbe({ kind: "needs_token" }, true, null), { kind: "needs_token", reason: "rejected_token", problem: null, hasStoredToken: true, });
+  assert.deepEqual(authStateFromProbe({ kind: "authenticated" }, false, null), { kind: "authenticated", hasStoredToken: false, });
+  assert.deepEqual(authStateFromProbe({ kind: "forbidden", message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE }, true, null), { kind: "forbidden", message: FORBIDDEN_HOST_OR_ORIGIN_MESSAGE, hasStoredToken: true, });
+  assert.deepEqual(authStateFromProbe({ kind: "unreachable", message: "HTTP 500" }, true, null), { kind: "unreachable", message: "HTTP 500", hasStoredToken: true, });
+  assert.deepEqual(authStateOnUnauthorized(true, null), { kind: "needs_token", reason: "rejected_token", problem: null, hasStoredToken: true, });
 
   // Cross-tab storage sync uses unified AuthSyncEvent: sign-out affects tabs with a token, ignores unrelated keys or tokenless loopback tabs
   const signedOut: AuthSyncEvent | null = classifyStorageTokenEvent(TOKEN_KEY, null, "old-tok");
-  assert.deepEqual(signedOut, { kind: "signed_out" });
-  assert.deepEqual(classifyStorageTokenEvent(null, null, "old-tok"), { kind: "signed_out" });
-  assert.equal(classifyStorageTokenEvent(TOKEN_KEY, null, null), null);
+  assert.deepEqual(signedOut, { kind: "signed_out" }); assert.deepEqual(classifyStorageTokenEvent(null, null, "old-tok"), { kind: "signed_out" }); assert.equal(classifyStorageTokenEvent(TOKEN_KEY, null, null), null);
   assert.equal(classifyStorageTokenEvent("other.key", null, "old-tok"), null);
   const updated: AuthSyncEvent | null = classifyStorageTokenEvent(TOKEN_KEY, "new-tok", "old-tok");
-  assert.deepEqual(updated, {
-    kind: "token_updated",
-    token: "new-tok",
-  });
+  assert.deepEqual(updated, { kind: "token_updated", token: "new-tok", });
 });

@@ -166,12 +166,7 @@ class ControlledFetch {
 }
 
 function makeStore(cf: ControlledFetch, clock: ManualClock): ResourceStore {
-  return new ResourceStore({
-    fetch: cf.fetcher,
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    now: () => clock.now,
-  });
+  return new ResourceStore({ fetch: cf.fetcher, setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: () => clock.now, });
 }
 
 const norm = (raw: unknown): { n: number } => ({ n: (raw as { n: number }).n });
@@ -193,8 +188,7 @@ test("delayed stale AbortError after a newer SSE 503 settle keeps the 503 snapsh
   assert.equal(cf.calls.length, 2);
   // An SSE topic invalidation starts a fresh read (call 2) and aborts call 1.
   store.invalidateTopics("work");
-  assert.equal(cf.calls.length, 3);
-  assert.equal(cf.calls[1].signal.aborted, true);
+  assert.equal(cf.calls.length, 3); assert.equal(cf.calls[1].signal.aborted, true);
 
   // The newer read settles first with HTTP 503.
   cf.resolve(2, new FakeResponse(503, { error: "sse down" }));
@@ -211,9 +205,7 @@ test("delayed stale AbortError after a newer SSE 503 settle keeps the 503 snapsh
   await flush();
 
   const after = handle.snapshot();
-  assert.equal(after.error?.message, "HTTP 503: sse down", "delayed abort must not clobber settled 503");
-  assert.deepEqual(after.data, { n: 1 });
-  assert.equal(after.revision, settledRevision, "stale abort emits no snapshot bump");
+  assert.equal(after.error?.message, "HTTP 503: sse down", "delayed abort must not clobber settled 503"); assert.deepEqual(after.data, { n: 1 }); assert.equal(after.revision, settledRevision, "stale abort emits no snapshot bump");
 
   release();
   store.dispose();
@@ -233,8 +225,7 @@ test("dispose() synchronously inside an error listener preserves the error and c
   await flush();
   await flush();
 
-  assert.equal(handle.snapshot().error?.message, "HTTP 500: boom");
-  assert.equal(clock.pendingTimers, 0, "dispose must clear the poll loop");
+  assert.equal(handle.snapshot().error?.message, "HTTP 500: boom"); assert.equal(clock.pendingTimers, 0, "dispose must clear the poll loop");
   // dispose is idempotent.
   assert.doesNotThrow(() => store.dispose());
   release();
@@ -256,8 +247,7 @@ test("dispose() inside a success listener leaves the settled data and no timers"
   await flush();
   await flush();
 
-  assert.equal(handle.snapshot().data?.n, 1);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(handle.snapshot().data?.n, 1); assert.equal(clock.pendingTimers, 0);
   release();
 });
 
@@ -308,8 +298,7 @@ test("dispose in the first of two error listeners still notifies the sibling lis
   await flush();
   await flush();
 
-  assert.equal(handle.snapshot().error?.message, "HTTP 502: bad gateway");
-  assert.equal(secondCalls, 1, "the in-flight notification copy still reaches sibling listeners");
+  assert.equal(handle.snapshot().error?.message, "HTTP 502: bad gateway"); assert.equal(secondCalls, 1, "the in-flight notification copy still reaches sibling listeners");
   unsubscribeSecond();
   release();
 });
@@ -324,8 +313,7 @@ test("configureCadence re-arms a pending poll with the new interval", async () =
   cf.resolve(0, new FakeResponse(200, { n: 1 }));
   await flush();
   await flush();
-  assert.equal(cf.calls.length, 1);
-  assert.equal(clock.pendingTimers, 1, "routine poll armed at the 1000ms cadence");
+  assert.equal(cf.calls.length, 1); assert.equal(clock.pendingTimers, 1, "routine poll armed at the 1000ms cadence");
 
   // Before the old interval elapses, switch to a 5000ms cadence.
   clock.advance(999);
@@ -350,12 +338,7 @@ test("configureCadence switches the live cadence after SSE connects", async () =
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(cf, clock);
-  const handle = store.register<{ n: number }>({
-    url: "/api/live",
-    normalize: norm,
-    intervalMs: 1000,
-    liveIntervalMs: 4000,
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/live", normalize: norm, intervalMs: 1000, liveIntervalMs: 4000, });
   const release = handle.retain();
 
   cf.resolve(0, new FakeResponse(200, { n: 1 }));
@@ -403,8 +386,7 @@ test("configureCadence is a safe no-op for unknown URLs, unretained entries and 
   const store = makeStore(cf, clock);
   store.register<{ n: number }>({ url: "/api/idle", normalize: norm, intervalMs: 1000 });
 
-  assert.doesNotThrow(() => store.configureCadence("/api/missing", { intervalMs: 1 }));
-  assert.doesNotThrow(() => store.configureCadence("/api/idle", { intervalMs: 1 }));
+  assert.doesNotThrow(() => store.configureCadence("/api/missing", { intervalMs: 1 })); assert.doesNotThrow(() => store.configureCadence("/api/idle", { intervalMs: 1 }));
   assert.equal(clock.pendingTimers, 0, "an unretained entry arms no timer");
 
   store.dispose();
@@ -423,8 +405,7 @@ test("P1-1a resetData clears cached Home and a released task-gate's data and ove
   cf.resolve(0, new FakeResponse(200, { n: 11 }, { ETag: "etag-home" }));
   await flush();
   await flush();
-  assert.deepEqual(home.snapshot().data, { n: 11 });
-  assert.equal(home.snapshot().etag, "etag-home");
+  assert.deepEqual(home.snapshot().data, { n: 11 }); assert.equal(home.snapshot().etag, "etag-home");
 
   // A task-gate resource that was claimed, loaded, optimistically overlaid
   // and then released (refcount 0): reset must still wipe its cache and the
@@ -434,34 +415,19 @@ test("P1-1a resetData clears cached Home and a released task-gate's data and ove
   cf.resolve(1, new FakeResponse(200, { n: 5 }, { ETag: "etag-gate" }));
   await flush();
   await flush();
-  const mutId = store.applyOptimistic(
-    "/api/tasks/42/gate",
-    (data) => ({ n: data.n + 100 }),
-    { id: "gate-opt-reset" },
-  );
-  assert.equal(gate.snapshot().optimistic, true);
-  assert.deepEqual(gate.snapshot().data, { n: 105 });
+  const mutId = store.applyOptimistic( "/api/tasks/42/gate", (data) => ({ n: data.n + 100 }), { id: "gate-opt-reset" }, );
+  assert.equal(gate.snapshot().optimistic, true); assert.deepEqual(gate.snapshot().data, { n: 105 });
   releaseGate();
 
   store.resetData();
 
   const homeSnap = home.snapshot();
-  assert.equal(homeSnap.data, null);
-  assert.equal(homeSnap.serverData, null);
-  assert.equal(homeSnap.status, "idle");
-  assert.equal(homeSnap.error, null);
-  assert.equal(homeSnap.etag, null);
-  assert.equal(homeSnap.updatedAt, null);
-  assert.equal(homeSnap.optimistic, false);
+  assert.equal(homeSnap.data, null); assert.equal(homeSnap.serverData, null); assert.equal(homeSnap.status, "idle"); assert.equal(homeSnap.error, null); assert.equal(homeSnap.etag, null);
+  assert.equal(homeSnap.updatedAt, null); assert.equal(homeSnap.optimistic, false);
 
   const gateSnap = gate.snapshot();
-  assert.equal(gateSnap.data, null);
-  assert.equal(gateSnap.serverData, null);
-  assert.equal(gateSnap.status, "idle");
-  assert.equal(gateSnap.error, null);
-  assert.equal(gateSnap.etag, null);
-  assert.equal(gateSnap.updatedAt, null);
-  assert.equal(gateSnap.optimistic, false);
+  assert.equal(gateSnap.data, null); assert.equal(gateSnap.serverData, null); assert.equal(gateSnap.status, "idle"); assert.equal(gateSnap.error, null); assert.equal(gateSnap.etag, null);
+  assert.equal(gateSnap.updatedAt, null); assert.equal(gateSnap.optimistic, false);
 
   // The overlay record and its id index are gone: the old id is unknown.
   await assert.rejects(store.commitMutation(mutId), /unknown optimistic mutation/);
@@ -486,21 +452,17 @@ test("P1-1b the reset trailing tick's 503 leaves data null and records the HTTP 
   assert.deepEqual(home.snapshot().data, { n: 1 });
 
   store.resetData();
-  assert.equal(home.snapshot().data, null);
-  assert.equal(cf.calls.length, 1, "reset itself starts no fetch; the 0ms tick does");
+  assert.equal(home.snapshot().data, null); assert.equal(cf.calls.length, 1, "reset itself starts no fetch; the 0ms tick does");
 
   clock.advance(0);
-  assert.equal(cf.calls.length, 2, "the reset 0ms timer fires one trailing fresh read");
-  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+  assert.equal(cf.calls.length, 2, "the reset 0ms timer fires one trailing fresh read"); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
 
   cf.resolve(1, new FakeResponse(503, { error: "reset downstream" }));
   await flush();
   await flush();
 
   const snap = home.snapshot();
-  assert.equal(snap.data, null, "a failed reset reload must not resurrect cached data");
-  assert.equal(snap.status, "error");
-  assert.equal(snap.error?.message, "HTTP 503: reset downstream");
+  assert.equal(snap.data, null, "a failed reset reload must not resurrect cached data"); assert.equal(snap.status, "error"); assert.equal(snap.error?.message, "HTTP 503: reset downstream");
 
   release();
   store.dispose();
@@ -541,15 +503,12 @@ test("P1-1d the reset trailing read is fresh no-cache while the initial retain r
 
   store.resetData();
   clock.advance(0);
-  assert.equal(cf.calls.length, 2);
-  assert.equal(cf.calls[1].headers["cache-control"], "no-cache", "the reset re-kick is fresh");
-  assert.equal(cf.calls[1].headers["if-none-match"], undefined, "reset dropped the entry ETag");
+  assert.equal(cf.calls.length, 2); assert.equal(cf.calls[1].headers["cache-control"], "no-cache", "the reset re-kick is fresh"); assert.equal(cf.calls[1].headers["if-none-match"], undefined, "reset dropped the entry ETag");
 
   cf.resolve(1, new FakeResponse(200, { n: 2 }, { ETag: "e2" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(handle.snapshot().etag, "e2");
 
   release();
   store.dispose();
@@ -591,11 +550,7 @@ test("P1-1e a reader invoking fail after reset gets AbortError and the injected 
   assert.ok(capturedFail, "the injected reader received the wrapped fail callback");
   store.resetData();
 
-  assert.throws(
-    () => capturedFail?.(401, "unauthorized"),
-    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
-  );
-  assert.equal(injectedFailCalls, 0, "the epoch guard blocks the app fail/401 side effects");
+  assert.throws( () => capturedFail?.(401, "unauthorized"), (error: unknown) => error instanceof DOMException && error.name === "AbortError", ); assert.equal(injectedFailCalls, 0, "the epoch guard blocks the app fail/401 side effects");
 
   release();
   store.dispose();
@@ -611,11 +566,7 @@ test("R3 P1-1 setSseConnected(false, { kick: false }) preserves the reset timer 
     const clock = new ManualClock();
     const cf = new ControlledFetch();
     const store = makeStore(cf, clock);
-    const handle = store.register<{ n: number }>({
-      url: "/api/r3-kick-option",
-      normalize: norm,
-      topics: ["work"],
-    });
+    const handle = store.register<{ n: number }>({ url: "/api/r3-kick-option", normalize: norm, topics: ["work"], });
     const release = handle.retain();
 
     assert.equal(cf.calls.length, 1);
@@ -625,25 +576,20 @@ test("R3 P1-1 setSseConnected(false, { kick: false }) preserves the reset timer 
     assert.deepEqual(handle.snapshot().data, { n: 1 });
 
     store.setSseConnected(true);
-    assert.equal(cf.calls.length, 2);
-    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+    assert.equal(cf.calls.length, 2); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
     cf.resolve(1, new FakeResponse(200, { n: 2 }, { ETag: "e2" }));
     await flush();
     await flush();
     assert.deepEqual(handle.snapshot().data, { n: 2 });
 
     store.resetData();
-    assert.equal(handle.snapshot().data, null);
-    assert.equal(clock.pendingTimers, 1, "reset arms one 0ms trailing timer");
+    assert.equal(handle.snapshot().data, null); assert.equal(clock.pendingTimers, 1, "reset arms one 0ms trailing timer");
 
     store.setSseConnected(false, { kick: false });
-    assert.equal(store.isSseConnected, false);
-    assert.equal(clock.pendingTimers, 1, "kick:false must not clear the reset timer");
-    assert.equal(cf.calls.length, 2, "kick:false must not start a read");
+    assert.equal(store.isSseConnected, false); assert.equal(clock.pendingTimers, 1, "kick:false must not clear the reset timer"); assert.equal(cf.calls.length, 2, "kick:false must not start a read");
 
     clock.advance(0);
-    assert.equal(cf.calls.length, 3, "the preserved reset tick still starts the trailing read");
-    assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+    assert.equal(cf.calls.length, 3, "the preserved reset tick still starts the trailing read"); assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
     cf.resolve(2, new FakeResponse(200, { n: 3 }, { ETag: "e3" }));
     await flush();
     await flush();
@@ -678,9 +624,7 @@ test("R3 P1-1 setSseConnected(false, { kick: false }) preserves the reset timer 
     assert.equal(clock.pendingTimers, 1);
 
     store.setSseConnected(false);
-    assert.equal(store.isSseConnected, false);
-    assert.equal(clock.pendingTimers, 0, "the default disconnect clears the reset timer");
-    assert.equal(cf.calls.length, 3, "the default disconnect kicks an immediate fresh read");
+    assert.equal(store.isSseConnected, false); assert.equal(clock.pendingTimers, 0, "the default disconnect clears the reset timer"); assert.equal(cf.calls.length, 3, "the default disconnect kicks an immediate fresh read");
     assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
 
     cf.resolve(2, new FakeResponse(200, { n: 9 }, { ETag: "e9" }));
@@ -697,11 +641,7 @@ test("R3 P1-2 an aborted superseded routine poll must not clear a coalesced SSE 
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(cf, clock);
-  const handle = store.register<{ n: number }>({
-    url: "/api/r3-burst",
-    normalize: norm,
-    topics: ["work"],
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/r3-burst", normalize: norm, topics: ["work"], });
   const release = handle.retain();
 
   // Call 0: the initial retain read, settled before the burst scenario.
@@ -713,17 +653,13 @@ test("R3 P1-2 an aborted superseded routine poll must not clear a coalesced SSE 
 
   // Call 1: a routine (non-fresh) poll started by the view poll loop.
   const routinePoll = handle.refresh();
-  assert.equal(cf.calls.length, 2);
-  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
+  assert.equal(cf.calls.length, 2); assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
 
   // Seven SSE invalidation frames in one burst. Frame 1 supersedes the
   // routine poll with a fresh read (call 2); frames 2..7 coalesce onto the
   // pendingInvalidation flag and must not start more reads.
   for (let i = 0; i < 7; i += 1) store.invalidateTopics("work");
-  assert.equal(cf.calls.length, 3);
-  assert.equal(cf.calls[1].signal.aborted, true, "frame 1 aborts the routine poll");
-  assert.equal(cf.calls[2].signal.aborted, false);
-  assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+  assert.equal(cf.calls.length, 3); assert.equal(cf.calls[1].signal.aborted, true, "frame 1 aborts the routine poll"); assert.equal(cf.calls[2].signal.aborted, false); assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
 
   // The superseded routine poll settles with AbortError; its finally and
   // queued microtasks drain BEFORE the fresh replacement resolves.
@@ -743,8 +679,7 @@ test("R3 P1-2 an aborted superseded routine poll must not clear a coalesced SSE 
   await flush();
   await flush();
   await flush();
-  assert.equal(cf.calls.length, 4, "the burst converges to exactly one trailing fresh read");
-  assert.equal(cf.calls[3].headers["cache-control"], "no-cache");
+  assert.equal(cf.calls.length, 4, "the burst converges to exactly one trailing fresh read"); assert.equal(cf.calls[3].headers["cache-control"], "no-cache");
 
   cf.resolve(3, new FakeResponse(200, { n: 300 }, { ETag: "e3" }));
   await flush();
@@ -816,9 +751,7 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
     const localStorage = new R3MemoryStorage();
     const sessionStorage = new R3MemoryStorage();
     const win = new EventTarget();
-    (win as unknown as { location: { href: string } }).location = {
-      href: "http://127.0.0.1:8787/",
-    };
+    (win as unknown as { location: { href: string } }).location = { href: "http://127.0.0.1:8787/", };
     (win as unknown as { history: { replaceState: () => void } }).history = {
       replaceState() {},
     };
@@ -831,15 +764,12 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
     // connects directly to the fetch router below.
     (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
 
-    const homeFixture = JSON.parse(
-      readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"),
-    ) as unknown;
+    const homeFixture = JSON.parse( readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"), ) as unknown;
 
     const homeCalls: R3HomeCall[] = [];
     const logoutCalls: R3AuthCall[] = [];
     const encoder = new TextEncoder();
-    const readyFrame =
-      'event: ready\ndata: {"latest_event_id": 101, "replayed": 0}\n\n';
+    const readyFrame = 'event: ready\ndata: {"latest_event_id": 101, "replayed": 0}\n\n';
 
     globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
       const u = String(url);
@@ -871,11 +801,7 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
         return new FakeResponse(200, { signed_out: true, revoked: true }) as unknown as Response;
       }
       if (u.startsWith("/api/home")) {
-        homeCalls.push({
-          url: u,
-          auth: headers.authorization ?? null,
-          cacheControl: headers["cache-control"] ?? null,
-        });
+        homeCalls.push({ url: u, auth: headers.authorization ?? null, cacheControl: headers["cache-control"] ?? null, });
         return new FakeResponse(200, homeFixture, { ETag: "r3-home-etag" }) as unknown as Response;
       }
       return new FakeResponse(404, { error: `R3 harness unexpected URL ${u}` }) as unknown as Response;
@@ -887,8 +813,7 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
     const { appStore } = await import("../src/appStore.ts");
     const { HOME_URL } = await import("../src/homeApi.ts");
 
-    const realWait = (ms: number): Promise<void> =>
-      new Promise((resolve) => setTimeout(resolve, ms));
+    const realWait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
     const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> => {
       const deadline = Date.now() + timeoutMs;
@@ -935,9 +860,7 @@ test("R3 P1-1 cross-tab signed_out storage event starts no Home read before the 
     await realWait(60); // let the live-status kick and the ready-frame burst settle
 
     const homeBefore = env.homeCalls.length;
-    assert.ok(homeBefore >= 1, "the retained Home must have fetched at least once");
-    assert.equal(appStore.isSseConnected, true);
-    assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
+    assert.ok(homeBefore >= 1, "the retained Home must have fetched at least once"); assert.equal(appStore.isSseConnected, true); assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
 
     // Exact cross-tab sign-out event the browser delivers to this tab.
     const event = new Event("storage");
@@ -946,8 +869,7 @@ test("R3 P1-1 cross-tab signed_out storage event starts no Home read before the 
     Object.defineProperty(event, "oldValue", { value: "r3-cross-tab-token" });
     env.win.dispatchEvent(event);
 
-    assert.equal(api.live.status.state, "idle", "live.stop() emits the terminal idle status");
-    assert.equal(appStore.isSseConnected, false);
+    assert.equal(api.live.status.state, "idle", "live.stop() emits the terminal idle status"); assert.equal(appStore.isSseConnected, false);
     // The fixed ordering + kick:false mapping must not start a Home read
     // synchronously inside the storage handler.
     assert.equal(env.homeCalls.length, homeBefore, "sign-out dispatch must not kick a Home read");
@@ -958,12 +880,7 @@ test("R3 P1-1 cross-tab signed_out storage event starts no Home read before the 
     await flush();
     await realWait(60);
 
-    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur");
-    assert.equal(
-      appStore.getSnapshot(HOME_URL).data,
-      null,
-      "the auth-epoch wipe must stay null (no cookie-200 repopulation)",
-    );
+    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur"); assert.equal( appStore.getSnapshot(HOME_URL).data, null, "the auth-epoch wipe must stay null (no cookie-200 repopulation)", );
   } finally {
     releaseHome();
     api.live.stop();
@@ -990,23 +907,18 @@ test("R3 P1-1 same-tab setServeToken(null) while live is live starts no Home rea
     await realWait(60);
 
     const homeBefore = env.homeCalls.length;
-    assert.ok(homeBefore >= 1);
-    assert.equal(appStore.isSseConnected, true);
-    assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
+    assert.ok(homeBefore >= 1); assert.equal(appStore.isSseConnected, true); assert.ok(appStore.getSnapshot(HOME_URL).data !== null);
 
     // The exact same-tab sign-out path (sign-out button -> setServeToken).
     api.setServeToken(null);
 
-    assert.equal(api.live.status.state, "idle");
-    assert.equal(appStore.isSseConnected, false);
-    assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) must not kick a Home read");
+    assert.equal(api.live.status.state, "idle"); assert.equal(appStore.isSseConnected, false); assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) must not kick a Home read");
 
     releaseHome();
     await flush();
     await realWait(60);
 
-    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur");
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null);
+    assert.equal(env.homeCalls.length, homeBefore, "no post-sign-out Home fetch may occur"); assert.equal(appStore.getSnapshot(HOME_URL).data, null);
   } finally {
     releaseHome();
     api.live.stop();
@@ -1045,8 +957,7 @@ async function setupR4RetainedLiveHome(
   await env.waitForLive();
   await realWait(60); // let the live-status kick and the ready-frame burst settle
   await realWait(20); // drain any trailing microtask/poll re-arm
-  assert.equal(appStore.isSseConnected, true, "setup reaches the live SSE bridge state");
-  assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "Home stays populated before the trigger");
+  assert.equal(appStore.isSseConnected, true, "setup reaches the live SSE bridge state"); assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "Home stays populated before the trigger");
   const homeBefore = env.homeCalls.length;
   assert.ok(homeBefore >= 1, "the retained Home must have fetched at least once");
   return { releaseHome, homeBefore };
@@ -1068,30 +979,17 @@ async function assertR4LateCleanupNoRepopulation(
   // React's effect cleanup is delayed: Home is still retained here. A 100ms
   // real-timer drain is far longer than the old resetData() 0ms tick.
   await realWait(100);
-  assert.equal(
-    env.homeCalls.length,
-    homeBefore,
-    `${scenario}: zero post-wipe Home fetches while Home is still retained`,
+  assert.equal( env.homeCalls.length, homeBefore, `${scenario}: zero post-wipe Home fetches while Home is still retained`,
   );
-  assert.equal(
-    appStore.getSnapshot(HOME_URL).data,
-    null,
-    `${scenario}: snapshot.data must stay null before the late release`,
+  assert.equal( appStore.getSnapshot(HOME_URL).data, null, `${scenario}: snapshot.data must stay null before the late release`,
   );
 
   // Only now does React unmount and release the Home consumer.
   releaseHome();
   await flush();
   await realWait(60);
-  assert.equal(
-    env.homeCalls.length,
-    homeBefore,
-    `${scenario}: zero Home fetches after the late release`,
-  );
-  assert.equal(
-    appStore.getSnapshot(HOME_URL).data,
-    null,
-    `${scenario}: snapshot.data must stay null after the late release`,
+  assert.equal( env.homeCalls.length, homeBefore, `${scenario}: zero Home fetches after the late release`,
+  ); assert.equal( appStore.getSnapshot(HOME_URL).data, null, `${scenario}: snapshot.data must stay null after the late release`,
   );
 }
 
@@ -1107,9 +1005,7 @@ test("R4 P1 late-cleanup cross-tab signed_out: retained Home drains real timers 
     Object.defineProperty(event, "oldValue", { value: "r4-cross-tab-token" });
     win.dispatchEvent(event);
 
-    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first");
-    assert.equal(env.appStore.isSseConnected, false);
-    assert.equal(env.homeCalls.length, homeBefore, "the dispatch itself starts no Home read");
+    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first"); assert.equal(env.appStore.isSseConnected, false); assert.equal(env.homeCalls.length, homeBefore, "the dispatch itself starts no Home read");
     assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
 
     await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "cross-tab signed_out");
@@ -1128,10 +1024,8 @@ test("R4 P1 late-cleanup same-tab setServeToken(null): retained Home drains real
     // The exact same-tab sign-out path (sign-out button -> setServeToken).
     api.setServeToken(null);
 
-    assert.equal(api.live.status.state, "idle", "setServeToken(null) stops SSE before the epoch");
-    assert.equal(env.appStore.isSseConnected, false);
-    assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) itself starts no Home read");
-    assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
+    assert.equal(api.live.status.state, "idle", "setServeToken(null) stops SSE before the epoch"); assert.equal(env.appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) itself starts no Home read"); assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
 
     await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "same-tab setServeToken(null)");
   } finally {
@@ -1148,12 +1042,9 @@ test("R4 P1 late-cleanup logoutCurrentDevice() 200: retained Home drains real ti
   try {
     const logoutBefore = env.logoutCalls.length;
     const result = await api.logoutCurrentDevice();
-    assert.equal(result.ok, true, "the mock /api/auth/logout answers signed_out+revoked 200");
-    assert.equal(env.logoutCalls.length, logoutBefore + 1, "logoutCurrentDevice issued exactly one POST");
-    assert.equal(api.live.status.state, "idle", "a successful logout stops SSE before the epoch");
-    assert.equal(env.appStore.isSseConnected, false);
-    assert.equal(env.homeCalls.length, homeBefore, "the logout epoch starts no Home read synchronously");
-    assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
+    assert.equal(result.ok, true, "the mock /api/auth/logout answers signed_out+revoked 200"); assert.equal(env.logoutCalls.length, logoutBefore + 1, "logoutCurrentDevice issued exactly one POST");
+    assert.equal(api.live.status.state, "idle", "a successful logout stops SSE before the epoch"); assert.equal(env.appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "the logout epoch starts no Home read synchronously"); assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
 
     await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "logoutCurrentDevice");
   } finally {
@@ -1173,18 +1064,15 @@ test("R4 positive control setServeToken(null, { keepLive: true }) still revalida
     // epoch reason stays "updated" and the live stream is kept.
     api.setServeToken(null, { keepLive: true });
 
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the updated epoch still wipes first");
-    assert.equal(env.homeCalls.length, homeBefore, "the trigger itself starts no synchronous read");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the updated epoch still wipes first"); assert.equal(env.homeCalls.length, homeBefore, "the trigger itself starts no synchronous read");
 
     // The default revalidate:true path arms the 0ms trailing fresh read,
     // which must execute and fold the cookie-200 Home fixture back in.
     await env.waitForHomeData();
     await realWait(30);
-    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after the keepLive epoch");
-    assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after the keepLive epoch"); assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
     const trailing = env.homeCalls[env.homeCalls.length - 1];
-    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache");
-    assert.equal(trailing.auth, null, "the cleared bearer is absent; the mock 200 stands in for the device cookie");
+    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache"); assert.equal(trailing.auth, null, "the cleared bearer is absent; the mock 200 stands in for the device cookie");
   } finally {
     releaseHome();
     api.live.stop();
@@ -1205,16 +1093,13 @@ test("R4 positive control cross-tab token_updated still revalidates retained Hom
     Object.defineProperty(event, "oldValue", { value: oldToken });
     win.dispatchEvent(event);
 
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the token_updated epoch wipes first");
-    assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no synchronous read");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the token_updated epoch wipes first"); assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no synchronous read");
 
     await env.waitForHomeData();
     await realWait(30);
-    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after token_updated");
-    assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after token_updated"); assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
     const trailing = env.homeCalls[env.homeCalls.length - 1];
-    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache");
-    assert.equal(trailing.auth, `Bearer ${newToken}`, "the revalidation carries the NEW token");
+    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache"); assert.equal(trailing.auth, `Bearer ${newToken}`, "the revalidation carries the NEW token");
   } finally {
     releaseHome();
     api.live.stop();
@@ -1234,28 +1119,22 @@ test("R4 ResourceStore.resetData({ revalidate: false }) arms no timer and starts
   cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r4-unit-etag" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(clock.pendingTimers, 1, "the settled retain read armed the routine poll");
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1, "the settled retain read armed the routine poll");
 
   // Sign-out wipe with revalidate:false while the consumer is STILL retained
   // (refcount > 0): the routine timer is cleared and no 0ms tick is armed.
   store.resetData({ revalidate: false });
-  assert.equal(handle.snapshot().data, null);
-  assert.equal(handle.snapshot().serverData, null);
-  assert.equal(handle.snapshot().status, "idle");
-  assert.equal(handle.snapshot().etag, null);
+  assert.equal(handle.snapshot().data, null); assert.equal(handle.snapshot().serverData, null); assert.equal(handle.snapshot().status, "idle"); assert.equal(handle.snapshot().etag, null);
   assert.equal(clock.pendingTimers, 0, "revalidate:false arms zero timers even with refcount > 0");
 
   // Advancing the manual clock far past every cadence triggers no read.
   clock.advance(100_000);
-  assert.equal(cf.calls.length, 1, "the signed-out retained entry starts no revalidation fetch");
-  assert.equal(handle.snapshot().data, null);
+  assert.equal(cf.calls.length, 1, "the signed-out retained entry starts no revalidation fetch"); assert.equal(handle.snapshot().data, null);
 
   // A late release likewise arms nothing.
   release();
   clock.advance(100_000);
-  assert.equal(cf.calls.length, 1);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(cf.calls.length, 1); assert.equal(clock.pendingTimers, 0);
   store.dispose();
 });
 
@@ -1279,12 +1158,7 @@ test("R5 ADT: an in-flight kick() cancelled by sign-out settles without re-armin
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(cf, clock);
-  const handle = store.register<{ n: number }>({
-    url: "/api/r5-kick-cancel",
-    normalize: norm,
-    topics: ["work"],
-    intervalMs: 2_000,
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/r5-kick-cancel", normalize: norm, topics: ["work"], intervalMs: 2_000, });
   const release = handle.retain();
 
   // The initial retain read loads and its settled kick arms the routine 2s
@@ -1293,18 +1167,14 @@ test("R5 ADT: an in-flight kick() cancelled by sign-out settles without re-armin
   cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-k-e1" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(clock.pendingTimers, 1);
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1);
 
   // A fresh SSE-driven kick is in flight (call 1) when sign-out wipes.
   store.invalidateTopics("work");
-  assert.equal(cf.calls.length, 2);
-  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+  assert.equal(cf.calls.length, 2); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
 
   store.resetData({ revalidate: false });
-  assert.equal(store.isSuspended, true);
-  assert.equal(handle.snapshot().data, null);
-  assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll and arms no tick");
+  assert.equal(store.isSuspended, true); assert.equal(handle.snapshot().data, null); assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll and arms no tick");
   assert.equal(cf.calls[1].signal.aborted, true, "the in-flight kick read is aborted");
 
   // The aborted kick's fetch settles with AbortError; its `.finally` must
@@ -1318,9 +1188,7 @@ test("R5 ADT: an in-flight kick() cancelled by sign-out settles without re-armin
   // Far past the 2s cadence (and the production 5s fast poll): zero new
   // fetches and the wiped data stays null.
   clock.advance(60_000);
-  assert.equal(cf.calls.length, 2, "no poll/kick is re-armed after the cancelled kick settles");
-  assert.equal(handle.snapshot().data, null);
-  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(cf.calls.length, 2, "no poll/kick is re-armed after the cancelled kick settles"); assert.equal(handle.snapshot().data, null); assert.equal(handle.snapshot().status, "idle");
 
   release();
   store.dispose();
@@ -1330,31 +1198,21 @@ test("R5 ADT: an in-flight pollTick() cancelled by sign-out settles without re-a
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(cf, clock);
-  const handle = store.register<{ n: number }>({
-    url: "/api/r5-poll-cancel",
-    normalize: norm,
-    intervalMs: 2_000,
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/r5-poll-cancel", normalize: norm, intervalMs: 2_000, });
   const release = handle.retain();
 
   assert.equal(cf.calls.length, 1);
   cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-p-e1" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(clock.pendingTimers, 1, "the settled retain read armed the 2s poll");
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1, "the settled retain read armed the 2s poll");
 
   // Fire the routine poll timer: pollTick starts call 1 and leaves it pending.
   clock.advance(2_000);
-  assert.equal(cf.calls.length, 2, "the cadence timer invokes pollTick");
-  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
-  assert.equal(clock.pendingTimers, 0, "the fired timer cleared its slot; the poll is in flight");
+  assert.equal(cf.calls.length, 2, "the cadence timer invokes pollTick"); assert.equal(cf.calls[1].headers["cache-control"], "max-age=1"); assert.equal(clock.pendingTimers, 0, "the fired timer cleared its slot; the poll is in flight");
 
   store.resetData({ revalidate: false });
-  assert.equal(store.isSuspended, true);
-  assert.equal(handle.snapshot().data, null);
-  assert.equal(cf.calls[1].signal.aborted, true);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.isSuspended, true); assert.equal(handle.snapshot().data, null); assert.equal(cf.calls[1].signal.aborted, true); assert.equal(clock.pendingTimers, 0);
 
   // The aborted poll settles; pollTick's post-await re-arm is gated by the
   // suspended state.
@@ -1365,8 +1223,7 @@ test("R5 ADT: an in-flight pollTick() cancelled by sign-out settles without re-a
   assert.equal(clock.pendingTimers, 0, "the cancelled pollTick post-await re-arm is gated");
 
   clock.advance(60_000);
-  assert.equal(cf.calls.length, 2, "advancing past every cadence starts no new poll");
-  assert.equal(handle.snapshot().data, null);
+  assert.equal(cf.calls.length, 2, "advancing past every cadence starts no new poll"); assert.equal(handle.snapshot().data, null);
 
   release();
   store.dispose();
@@ -1376,16 +1233,8 @@ test("R5 ADT: suspended retain boundary — late child retain stays silent; rele
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(cf, clock);
-  const home = store.register<{ n: number }>({
-    url: "/api/r5-boundary-home",
-    normalize: norm,
-    intervalMs: 1_000,
-  });
-  const gate = store.register<{ n: number }>({
-    url: "/api/r5-boundary-gate",
-    normalize: norm,
-    intervalMs: 1_000,
-  });
+  const home = store.register<{ n: number }>({ url: "/api/r5-boundary-home", normalize: norm, intervalMs: 1_000, });
+  const gate = store.register<{ n: number }>({ url: "/api/r5-boundary-gate", normalize: norm, intervalMs: 1_000, });
 
   // Home mounts and loads; its settled kick arms the 1s fast poll.
   const releaseHome = home.retain();
@@ -1393,14 +1242,11 @@ test("R5 ADT: suspended retain boundary — late child retain stays silent; rele
   cf.resolve(0, new FakeResponse(200, { n: 11 }, { ETag: "r5-h-e1" }));
   await flush();
   await flush();
-  assert.deepEqual(home.snapshot().data, { n: 11 });
-  assert.equal(clock.pendingTimers, 1);
+  assert.deepEqual(home.snapshot().data, { n: 11 }); assert.equal(clock.pendingTimers, 1);
 
   // Sign-out wipe while Home stays retained: the store enters suspension.
   store.resetData({ revalidate: false });
-  assert.equal(store.isSuspended, true);
-  assert.equal(home.snapshot().data, null);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.isSuspended, true); assert.equal(home.snapshot().data, null); assert.equal(clock.pendingTimers, 0);
 
   // Visibility and SSE transitions while suspended only RECORD state; they
   // must not kick reads or arm cadence.
@@ -1412,21 +1258,17 @@ test("R5 ADT: suspended retain boundary — late child retain stays silent; rele
   assert.equal(store.isSseConnected, true, "the SSE state is recorded while suspended");
   store.setSseConnected(false);
   store.configureCadence("/api/r5-boundary-home", { intervalMs: 1_000 });
-  assert.equal(clock.pendingTimers, 0, "configureCadence does not re-arm while suspended");
-  assert.equal(cf.calls.length, 1, "the suspended SSE reconnect starts no fetch");
+  assert.equal(clock.pendingTimers, 0, "configureCadence does not re-arm while suspended"); assert.equal(cf.calls.length, 1, "the suspended SSE reconnect starts no fetch");
 
   const suspendedRefresh = await home.refresh();
-  assert.equal(suspendedRefresh, null, "refresh() while suspended returns the wiped data");
-  assert.equal(cf.calls.length, 1, "suspended refresh issues no network read");
+  assert.equal(suspendedRefresh, null, "refresh() while suspended returns the wiped data"); assert.equal(cf.calls.length, 1, "suspended refresh issues no network read");
 
   // Mid-unmount: the old signed-out shell still holds Home (refcount 1,
   // registry total 1 > 0). A late child view retaining the second URL must
   // keep the store suspended and its first-claim kick must be gated to zero
   // fetches.
   const releaseGate = gate.retain();
-  assert.equal(store.isSuspended, true, "prevTotal > 0 keeps suspension for the late child retain");
-  assert.equal(cf.calls.length, 1, "the late child retain's first kick issues zero fetches");
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.isSuspended, true, "prevTotal > 0 keeps suspension for the late child retain"); assert.equal(cf.calls.length, 1, "the late child retain's first kick issues zero fetches"); assert.equal(clock.pendingTimers, 0);
   assert.equal(gate.snapshot().data, null);
 
   // React finishes unmounting the whole signed-out shell: every claim drops.
@@ -1438,17 +1280,13 @@ test("R5 ADT: suspended retain boundary — late child retain stays silent; rele
   // re-login): the first retain with registry totalRefcount === 0 clears
   // suspension and the first-claim kick fetches fresh data.
   const releaseHome2 = home.retain();
-  assert.equal(store.isSuspended, false, "retain at total refcount 0 exits suspension");
-  assert.equal(store.isVisible, true, "recovery honors the visibility recorded while suspended");
-  assert.equal(cf.calls.length, 2, "the fresh-session retain starts exactly one fetch");
-  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1", "the retain kick is a routine read");
+  assert.equal(store.isSuspended, false, "retain at total refcount 0 exits suspension"); assert.equal(store.isVisible, true, "recovery honors the visibility recorded while suspended");
+  assert.equal(cf.calls.length, 2, "the fresh-session retain starts exactly one fetch"); assert.equal(cf.calls[1].headers["cache-control"], "max-age=1", "the retain kick is a routine read");
 
   cf.resolve(1, new FakeResponse(200, { n: 22 }, { ETag: "r5-h-e2" }));
   await flush();
   await flush();
-  assert.deepEqual(home.snapshot().data, { n: 22 });
-  assert.equal(home.snapshot().etag, "r5-h-e2");
-  assert.equal(clock.pendingTimers, 1, "the settled recovery read re-arms the poll loop");
+  assert.deepEqual(home.snapshot().data, { n: 22 }); assert.equal(home.snapshot().etag, "r5-h-e2"); assert.equal(clock.pendingTimers, 1, "the settled recovery read re-arms the poll loop");
 
   // The recorded isVisible === true (and SSE disconnected) selects the fast
   // 1s cadence rather than the 60s hidden cadence.
@@ -1472,36 +1310,25 @@ test("R5 ADT: resume() and resetData({ revalidate: true }) clear suspension and 
     const clock = new ManualClock();
     const cf = new ControlledFetch();
     const store = makeStore(cf, clock);
-    const handle = store.register<{ n: number }>({
-      url: "/api/r5-resume",
-      normalize: norm,
-      intervalMs: 1_000,
-    });
+    const handle = store.register<{ n: number }>({ url: "/api/r5-resume", normalize: norm, intervalMs: 1_000, });
     const release = handle.retain();
 
     cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-resume-e1" }));
     await flush();
     await flush();
-    assert.deepEqual(handle.snapshot().data, { n: 1 });
-    assert.equal(clock.pendingTimers, 1);
+    assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1);
 
     store.resetData({ revalidate: false });
-    assert.equal(store.isSuspended, true);
-    assert.equal(clock.pendingTimers, 0);
-    assert.equal(cf.calls.length, 1);
+    assert.equal(store.isSuspended, true); assert.equal(clock.pendingTimers, 0); assert.equal(cf.calls.length, 1);
 
     // resume() clears suspension and immediately fresh-kicks every held entry.
     store.resume();
-    assert.equal(store.isSuspended, false);
-    assert.equal(cf.calls.length, 2, "resume() starts one fresh revalidation");
-    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+    assert.equal(store.isSuspended, false); assert.equal(cf.calls.length, 2, "resume() starts one fresh revalidation"); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
 
     cf.resolve(1, new FakeResponse(200, { n: 7 }, { ETag: "r5-resume-e7" }));
     await flush();
     await flush();
-    assert.deepEqual(handle.snapshot().data, { n: 7 });
-    assert.equal(handle.snapshot().etag, "r5-resume-e7");
-    assert.equal(clock.pendingTimers, 1, "the resumed read re-arms the poll loop");
+    assert.deepEqual(handle.snapshot().data, { n: 7 }); assert.equal(handle.snapshot().etag, "r5-resume-e7"); assert.equal(clock.pendingTimers, 1, "the resumed read re-arms the poll loop");
 
     // resume() is a no-op once active (no duplicate kick).
     store.resume();
@@ -1517,37 +1344,27 @@ test("R5 ADT: resume() and resetData({ revalidate: true }) clear suspension and 
     const clock = new ManualClock();
     const cf = new ControlledFetch();
     const store = makeStore(cf, clock);
-    const handle = store.register<{ n: number }>({
-      url: "/api/r5-revalidate-true",
-      normalize: norm,
-      intervalMs: 1_000,
-    });
+    const handle = store.register<{ n: number }>({ url: "/api/r5-revalidate-true", normalize: norm, intervalMs: 1_000, });
     const release = handle.retain();
 
     cf.resolve(0, new FakeResponse(200, { n: 1 }));
     await flush();
     await flush();
-    assert.deepEqual(handle.snapshot().data, { n: 1 });
-    assert.equal(clock.pendingTimers, 1);
+    assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1);
 
     store.resetData({ revalidate: false });
-    assert.equal(store.isSuspended, true);
-    assert.equal(clock.pendingTimers, 0);
+    assert.equal(store.isSuspended, true); assert.equal(clock.pendingTimers, 0);
 
     store.resetData({ revalidate: true });
-    assert.equal(store.isSuspended, false, "a revalidating epoch exits suspension");
-    assert.equal(clock.pendingTimers, 1, "the revalidating epoch arms exactly one 0ms timer");
-    assert.equal(cf.calls.length, 1, "reset itself starts no fetch");
+    assert.equal(store.isSuspended, false, "a revalidating epoch exits suspension"); assert.equal(clock.pendingTimers, 1, "the revalidating epoch arms exactly one 0ms timer"); assert.equal(cf.calls.length, 1, "reset itself starts no fetch");
 
     clock.advance(0);
-    assert.equal(cf.calls.length, 2, "the 0ms tick fires the trailing fresh read");
-    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+    assert.equal(cf.calls.length, 2, "the 0ms tick fires the trailing fresh read"); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
 
     cf.resolve(1, new FakeResponse(200, { n: 9 }));
     await flush();
     await flush();
-    assert.deepEqual(handle.snapshot().data, { n: 9 });
-    assert.equal(clock.pendingTimers, 1);
+    assert.deepEqual(handle.snapshot().data, { n: 9 }); assert.equal(clock.pendingTimers, 1);
 
     release();
     store.dispose();
@@ -1573,11 +1390,7 @@ interface R5VisibilityEnv {
 async function getR5VisibilityEnv(): Promise<R5VisibilityEnv> {
   const env = await getR3IntegrationEnv();
   const doc = new EventTarget() as EventTarget & { visibilityState: string };
-  Object.defineProperty(doc, "visibilityState", {
-    value: "visible",
-    configurable: true,
-    writable: true,
-  });
+  Object.defineProperty(doc, "visibilityState", { value: "visible", configurable: true, writable: true, });
   (globalThis as Record<string, unknown>).document = doc;
   const appStoreUrl = new URL("../src/appStore.ts", import.meta.url);
   appStoreUrl.searchParams.set("r5", "visibility");
@@ -1623,45 +1436,29 @@ test("R5 ADT E2E: hidden tab -> cross-tab signed_out -> visibility visible befor
     Object.defineProperty(event, "oldValue", { value: "r5-vis-cross-tab-token" });
     win.dispatchEvent(event);
 
-    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first");
-    assert.equal(appStore.isSuspended, true, "the signed_out epoch suspends the real appStore");
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the signed-out wipe is synchronous");
-    assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no Home read");
+    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first"); assert.equal(appStore.isSuspended, true, "the signed_out epoch suspends the real appStore");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the signed-out wipe is synchronous"); assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no Home read");
 
     // THE Codex R4 residual trigger: the user returns to the tab BEFORE
     // React releases Home. The real bridge must record visible but the
     // suspended ADT must suppress the immediate fresh kick.
     doc.visibilityState = "visible";
     doc.dispatchEvent(new Event("visibilitychange"));
-    assert.equal(appStore.isVisible, true, "real tab visibility is preserved on the TokenGate");
-    assert.equal(appStore.isSuspended, true, "visibility return does not exit suspension");
+    assert.equal(appStore.isVisible, true, "real tab visibility is preserved on the TokenGate"); assert.equal(appStore.isSuspended, true, "visibility return does not exit suspension");
 
     // Drain real timers and microtasks well past any immediate kick; the
     // forbidden visibility kick would have issued its /api/home fetch
     // synchronously inside the dispatch and repopulated after settling.
     await flush();
     await realWait(250);
-    assert.equal(
-      env.homeCalls.length,
-      homeBefore,
-      "zero post-wipe Home fetches after visibility returns to visible",
-    );
-    assert.equal(
-      appStore.getSnapshot(HOME_URL).data,
-      null,
-      "Home snapshot stays null while still retained after the visibility return",
-    );
+    assert.equal( env.homeCalls.length, homeBefore, "zero post-wipe Home fetches after visibility returns to visible", );
+    assert.equal( appStore.getSnapshot(HOME_URL).data, null, "Home snapshot stays null while still retained after the visibility return", );
 
     // Only now does React unmount and release the Home consumer.
     releaseHome();
     await flush();
     await realWait(120);
-    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after the late release");
-    assert.equal(
-      appStore.getSnapshot(HOME_URL).data,
-      null,
-      "Home snapshot stays null after the late release",
-    );
+    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after the late release"); assert.equal( appStore.getSnapshot(HOME_URL).data, null, "Home snapshot stays null after the late release", );
     assert.equal(appStore.isSuspended, true, "a plain release does not clear suspension");
   } finally {
     releaseHome();
@@ -1724,20 +1521,15 @@ test("R6 P1 unit: resetData({ revalidate: false }) inside the loading bump abort
   });
   const { clock, cf, store, handle } = env;
 
-  assert.equal(env.reentered(), true, "the loading-bump subscriber ran synchronously inside retain()");
-  assert.equal(cf.calls.length, 0, "kick must abort right after the loading bump: zero reads issued");
-  assert.equal(clock.pendingTimers, 0, "no poll timer is armed by the aborted kick");
-  assert.equal(store.isSuspended, true, "the re-entrant sign-out enters the suspended ADT");
-  assert.equal(handle.snapshot().data, null, "the re-entrant wipe leaves data null");
-  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(env.reentered(), true, "the loading-bump subscriber ran synchronously inside retain()"); assert.equal(cf.calls.length, 0, "kick must abort right after the loading bump: zero reads issued");
+  assert.equal(clock.pendingTimers, 0, "no poll timer is armed by the aborted kick"); assert.equal(store.isSuspended, true, "the re-entrant sign-out enters the suspended ADT");
+  assert.equal(handle.snapshot().data, null, "the re-entrant wipe leaves data null"); assert.equal(handle.snapshot().status, "idle");
 
   // Drain microtasks and advance far past the 5s cadence: no read ever starts.
   await flush();
   await flush();
   clock.advance(60_000);
-  assert.equal(cf.calls.length, 0, "no read is started after the re-entrant sign-out");
-  assert.equal(clock.pendingTimers, 0);
-  assert.equal(handle.snapshot().data, null);
+  assert.equal(cf.calls.length, 0, "no read is started after the re-entrant sign-out"); assert.equal(clock.pendingTimers, 0); assert.equal(handle.snapshot().data, null);
 
   env.unsubscribe();
   env.release();
@@ -1750,9 +1542,7 @@ test("R6 P1 unit: dispose() inside the loading bump aborts kick with zero fetche
   });
   const { clock, cf, store } = env;
 
-  assert.equal(env.reentered(), true);
-  assert.equal(cf.calls.length, 0, "dispose during the loading notification prevents the kick read");
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(env.reentered(), true); assert.equal(cf.calls.length, 0, "dispose during the loading notification prevents the kick read"); assert.equal(clock.pendingTimers, 0);
   assert.doesNotThrow(() => store.dispose(), "dispose is idempotent");
 
   env.unsubscribe();
@@ -1765,15 +1555,11 @@ test("R6 P1 unit: release() of the last claim inside the loading bump aborts kic
   });
   const { clock, cf, store, handle } = env;
 
-  assert.equal(env.reentered(), true);
-  assert.equal(cf.calls.length, 0, "releasing the last claim during the loading notification prevents the kick read");
-  assert.equal(clock.pendingTimers, 0);
-  assert.equal(handle.snapshot().data, null);
+  assert.equal(env.reentered(), true); assert.equal(cf.calls.length, 0, "releasing the last claim during the loading notification prevents the kick read"); assert.equal(clock.pendingTimers, 0); assert.equal(handle.snapshot().data, null);
 
   await flush();
   clock.advance(60_000);
-  assert.equal(cf.calls.length, 0, "a refcount-zero entry never starts the aborted kick read");
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(cf.calls.length, 0, "a refcount-zero entry never starts the aborted kick read"); assert.equal(clock.pendingTimers, 0);
 
   env.unsubscribe();
   env.release();
@@ -1793,33 +1579,21 @@ test("R6 commit: commitMutation suspended mid-read rejects AbortError and starts
   cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r6-c-e1" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(clock.pendingTimers, 1);
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1);
 
   // A pending optimistic overlay and its fresh quiet reconciliation read.
-  const id = store.applyOptimistic(
-    url,
-    (data) => ({ n: (data as { n: number }).n + 10 }),
-    { id: "r6-commit-op" },
-  );
-  assert.equal(id, "r6-commit-op");
-  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  const id = store.applyOptimistic( url, (data) => ({ n: (data as { n: number }).n + 10 }), { id: "r6-commit-op" }, );
+  assert.equal(id, "r6-commit-op"); assert.deepEqual(handle.snapshot().data, { n: 11 });
 
   const commit = store.commitMutation(id);
-  assert.equal(cf.calls.length, 2, "the commit starts exactly one fresh read");
-  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+  assert.equal(cf.calls.length, 2, "the commit starts exactly one fresh read"); assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
 
   // Attach the rejection expectation before the controlled read settles.
-  const commitRejects = assert.rejects(
-    commit,
-    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
-  );
+  const commitRejects = assert.rejects( commit, (error: unknown) => error instanceof DOMException && error.name === "AbortError", );
 
   // The sign-out wipe suspends the store and aborts the commit read mid-flight.
   store.resetData({ revalidate: false });
-  assert.equal(store.isSuspended, true);
-  assert.equal(cf.calls[1].signal.aborted, true, "the wipe aborts the commit controller");
-  assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll");
+  assert.equal(store.isSuspended, true); assert.equal(cf.calls[1].signal.aborted, true, "the wipe aborts the commit controller"); assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll");
 
   // The cancelled commit read settles with AbortError; the new `suspended`
   // outcome must drive the hand-off loop to an immediate AbortError throw
@@ -1830,11 +1604,8 @@ test("R6 commit: commitMutation suspended mid-read rejects AbortError and starts
   await flush();
   await flush();
 
-  assert.equal(cf.calls.length, 2, "the suspended hand-off starts no replacement read");
-  assert.equal(clock.pendingTimers, 0);
-  assert.equal(handle.snapshot().data, null, "the wipe removed the overlay and server data");
-  assert.equal(handle.snapshot().optimistic, false);
-  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(cf.calls.length, 2, "the suspended hand-off starts no replacement read"); assert.equal(clock.pendingTimers, 0); assert.equal(handle.snapshot().data, null, "the wipe removed the overlay and server data");
+  assert.equal(handle.snapshot().optimistic, false); assert.equal(handle.snapshot().status, "idle");
 
   release();
   store.dispose();
@@ -1853,28 +1624,21 @@ test("R6 P2-1: cancelled pollTick settling after resume recovery read arms no co
   cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r6-p2-e1" }));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(clock.pendingTimers, 1);
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(clock.pendingTimers, 1);
 
   // Fire the 5s poll: pollTick starts the routine max-age read (call 1), left
   // pending; the fired timer cleared its slot.
   clock.advance(5_000);
-  assert.equal(cf.calls.length, 2);
-  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(cf.calls.length, 2); assert.equal(cf.calls[1].headers["cache-control"], "max-age=1"); assert.equal(clock.pendingTimers, 0);
 
   // Sign-out cancels the poll and enters suspension.
   store.resetData({ revalidate: false });
-  assert.equal(store.isSuspended, true);
-  assert.equal(cf.calls[1].signal.aborted, true);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.isSuspended, true); assert.equal(cf.calls[1].signal.aborted, true); assert.equal(clock.pendingTimers, 0);
 
   // A fresh session resumes BEFORE the cancelled poll settles: resume() starts
   // the recovery fresh read (call 2), still pending.
   store.resume();
-  assert.equal(store.isSuspended, false);
-  assert.equal(cf.calls.length, 3, "resume() starts exactly one recovery read");
-  assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+  assert.equal(store.isSuspended, false); assert.equal(cf.calls.length, 3, "resume() starts exactly one recovery read"); assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
   assert.equal(clock.pendingTimers, 0, "the recovery read is pending: no poll timer yet");
 
   // The cancelled poll's late settlement arrives only now (a 200 that wins
@@ -1886,8 +1650,7 @@ test("R6 P2-1: cancelled pollTick settling after resume recovery read arms no co
   await flush();
   await flush();
 
-  assert.equal(clock.pendingTimers, 0, "the stale pollTick settlement arms no competing timer while recovery is pending");
-  assert.equal(cf.calls.length, 3, "the stale poll settlement starts no new read");
+  assert.equal(clock.pendingTimers, 0, "the stale pollTick settlement arms no competing timer while recovery is pending"); assert.equal(cf.calls.length, 3, "the stale poll settlement starts no new read");
   assert.equal(handle.snapshot().data, null, "the stale poll answer must not fold over the wiped snapshot");
 
   // The recovery read completes and its settle path arms the single legitimate
@@ -1896,17 +1659,14 @@ test("R6 P2-1: cancelled pollTick settling after resume recovery read arms no co
   await flush();
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 7 });
-  assert.equal(handle.snapshot().etag, "r6-p2-e7");
-  assert.equal(clock.pendingTimers, 1, "recovery completion arms the one legitimate 5s poll");
+  assert.deepEqual(handle.snapshot().data, { n: 7 }); assert.equal(handle.snapshot().etag, "r6-p2-e7"); assert.equal(clock.pendingTimers, 1, "recovery completion arms the one legitimate 5s poll");
 
   // The armed timer follows the 5s cadence: no fire at 4999ms, one poll at
   // 5000ms.
   clock.advance(4_999);
   assert.equal(cf.calls.length, 3);
   clock.advance(1);
-  assert.equal(cf.calls.length, 4, "the legitimate poll fires at the 5s cadence");
-  assert.equal(cf.calls[3].headers["cache-control"], "max-age=1");
+  assert.equal(cf.calls.length, 4, "the legitimate poll fires at the 5s cadence"); assert.equal(cf.calls[3].headers["cache-control"], "max-age=1");
   cf.resolve(3, new FakeResponse(200, { n: 8 }));
   await flush();
   await flush();
@@ -1923,11 +1683,7 @@ test("R6 P1 E2E: real appStore loading subscriber dispatches cross-tab signed_ou
   // its own ResourceStore singleton + bridge, sharing the cached api.ts /
   // `reads` Validated / cookie-200 /api/home fetch router.
   const doc = new EventTarget() as EventTarget & { visibilityState: string };
-  Object.defineProperty(doc, "visibilityState", {
-    value: "visible",
-    configurable: true,
-    writable: true,
-  });
+  Object.defineProperty(doc, "visibilityState", { value: "visible", configurable: true, writable: true, });
   (globalThis as Record<string, unknown>).document = doc;
 
   // A non-null token advances an "updated" epoch, which clears the shared
@@ -1963,22 +1719,15 @@ test("R6 P1 E2E: real appStore loading subscriber dispatches cross-tab signed_ou
   const homeBefore = env.homeCalls.length;
   const releaseHome = appStore.retain(HOME_URL);
   try {
-    assert.equal(signOutDispatched, true, "the loading subscriber fired and dispatched sign-out re-entrantly");
-    assert.equal(appStore.isSuspended, true, "the re-entrant signed_out epoch suspends the real appStore");
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the wiped Home snapshot stays null");
-    assert.equal(
-      env.homeCalls.length,
-      homeBefore,
-      "ZERO /api/home requests: kick aborts immediately after the loading bump",
-    );
+    assert.equal(signOutDispatched, true, "the loading subscriber fired and dispatched sign-out re-entrantly"); assert.equal(appStore.isSuspended, true, "the re-entrant signed_out epoch suspends the real appStore");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the wiped Home snapshot stays null"); assert.equal( env.homeCalls.length, homeBefore, "ZERO /api/home requests: kick aborts immediately after the loading bump", );
 
     // Drain real microtasks and timers well past any 0ms tick. The forbidden
     // read in the unfixed code is issued synchronously inside retain() and
     // would already have incremented homeCalls above.
     await flush();
     await realWait(300);
-    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after draining real timers");
-    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "Home snapshot stays null after the timer drain");
+    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after draining real timers"); assert.equal(appStore.getSnapshot(HOME_URL).data, null, "Home snapshot stays null after the timer drain");
     assert.equal(appStore.isSuspended, true, "the store remains suspended with the Home consumer retained");
   } finally {
     unsubscribe();

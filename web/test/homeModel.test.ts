@@ -27,136 +27,20 @@ const NOW = 1_800_000_000_000;
 
 /** A whole answer as serve/home.rs sends it. */
 function answer(): Record<string, unknown> {
-  return {
-    generated_at_ms: NOW,
-    freshness: { generated_at_ms: NOW, stale_after_ms: 180_000, frozen_after_ms: 600_000, incomplete: [] },
-    system_status: {
-      tone: "attention",
-      reasons: [{ kind: "resident_missing", residents: ["Supply PA"] }],
-      host_resources: {
-        memory: { available_bytes: 8 * 1024 ** 3, total_bytes: 16 * 1024 ** 3, low: false },
-        disk: { label: "workspace", available_bytes: 90 * 1024 ** 3, total_bytes: 200 * 1024 ** 3, low: false },
-      },
-    },
-    cluster: {
-      topology: {
-        kind: "cluster",
-        control_plane_online: true,
-        workers_online: 2,
-        workers_degraded: 0,
-        workers_offline: 1,
-        total_nodes: 4,
-      },
-      nodes: [
-        { name: "control-plane", kind: "control_plane", state: "live", last_seen_ms: NOW },
-        { name: "n199", kind: "worker", state: "live", last_seen_ms: NOW - 5_000 },
-        { name: "n252", kind: "worker", state: "live", last_seen_ms: NOW - 4_000 },
-        { name: "old", kind: "worker", state: "lost", last_seen_ms: null },
-      ],
-    },
-    supervisor: {
-      state: {
-        kind: "active",
-        session_id: "session_supervisor",
-        agent_id: "agent_supervisor",
-        host: "control-plane",
-        last_seen_ms: NOW - 1_000,
-        since_ms: NOW - 9_000,
-        task_label: "supervisor · reviewing the report of task 162",
-        summary: "Bash · cargo test",
-      },
-      latest_notes: [{ text: "deploy ffc9fe7", at_ms: NOW - 60_000, standing: "current", tasks: [{ id: 198, state: "accepted" }] }],
-      all_notes: [{ text: "deploy ffc9fe7", at_ms: NOW - 60_000, standing: "current", tasks: [{ id: 198, state: "accepted" }] }],
-      all_notes_count: 1,
-    },
-    always_on: {
-      running: 1,
-      expected: 2,
-      restarts_24h: 0,
-      missing: [{ id: "session_res_pa", role: "resident", name: "Supply PA", reason: "unreachable" }],
-    },
-    agents: {
-      running: 1,
-      idle: 0,
-      waiting_human: 0,
-      unreachable: 0,
-      total: 1,
-      items: [
-        {
-          session_id: "session_w1",
-          agent_id: "agent_w1",
-          role: { kind: "worker" },
-          bucket: "running",
-          since_ms: NOW - 3_000,
-          task: { mission_id: 4, mission_name: "Spawn RSI", task_id: 21, title: "Fix the gate", state_label: "in work" },
-          doing: { kind: "tool", tool: "Bash", summary: "cargo test" },
-          label: null,
-        },
-      ],
-    },
-    missions: {
-      active: 1,
-      halted: 0,
-      paused: 0,
-      idle: 0,
-      completed: 2,
-      total: 3,
-      tasks: { total: 4, completed: 1, in_flight: 2, blocked: 0, landed_today: 1, completion_pct: 25 },
-      items: [
-        {
-          id: 4,
-          name: "Spawn RSI",
-          status: { kind: "active" },
-          total_tasks: 4,
-          completed_tasks: 1,
-          in_flight_tasks: 2,
-          blocked_tasks: 0,
-          completion_pct: 25,
-          landed_today: 1,
-          in_flight: [{ task_id: 21, title: "Fix the gate", state_label: "in work", since_ms: NOW, conflicts: 0, earlier_conflicts: 0 }],
-          last_rejection: null,
-        },
-      ],
-    },
-    action_required: {
-      act_count: 1,
-      know_count: 0,
-      items: [
-        {
-          key: "approval:p1",
-          tone: "act",
-          since_ms: NOW - 50,
-          session_id: "session_w1",
-          agent_id: "agent_w1",
-          subject: { kind: "prompt", approval_kind: "permission", label: "Bash", summary: "rm -rf target", excerpt: "..." },
-          capability: {
-            kind: "choices",
-            approval_id: "p1",
-            session_id: "session_w1",
-            options: [{ id: "1", label: "Yes", action: "allow", keys: ["1"], danger: false }],
-          },
-        },
-      ],
-    },
-  };
+  return { generated_at_ms: NOW, freshness: { generated_at_ms: NOW, stale_after_ms: 180_000, frozen_after_ms: 600_000, incomplete: [] }, system_status: { tone: "attention", reasons: [{ kind: "resident_missing", residents: ["Supply PA"] }], host_resources: { memory: { available_bytes: 8 * 1024 ** 3, total_bytes: 16 * 1024 ** 3, low: false }, disk: { label: "workspace", available_bytes: 90 * 1024 ** 3, total_bytes: 200 * 1024 ** 3, low: false }, }, }, cluster: { topology: { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 1, total_nodes: 4, }, nodes: [ { name: "control-plane", kind: "control_plane", state: "live", last_seen_ms: NOW }, { name: "n199", kind: "worker", state: "live", last_seen_ms: NOW - 5_000 }, { name: "n252", kind: "worker", state: "live", last_seen_ms: NOW - 4_000 }, { name: "old", kind: "worker", state: "lost", last_seen_ms: null }, ], }, supervisor: { state: { kind: "active", session_id: "session_supervisor", agent_id: "agent_supervisor", host: "control-plane", last_seen_ms: NOW - 1_000, since_ms: NOW - 9_000, task_label: "supervisor · reviewing the report of task 162", summary: "Bash · cargo test", }, latest_notes: [{ text: "deploy ffc9fe7", at_ms: NOW - 60_000, standing: "current", tasks: [{ id: 198, state: "accepted" }] }], all_notes: [{ text: "deploy ffc9fe7", at_ms: NOW - 60_000, standing: "current", tasks: [{ id: 198, state: "accepted" }] }], all_notes_count: 1, }, always_on: { running: 1, expected: 2, restarts_24h: 0, missing: [{ id: "session_res_pa", role: "resident", name: "Supply PA", reason: "unreachable" }], }, agents: { running: 1, idle: 0, waiting_human: 0, unreachable: 0, total: 1, items: [ { session_id: "session_w1", agent_id: "agent_w1", role: { kind: "worker" }, bucket: "running", since_ms: NOW - 3_000, task: { mission_id: 4, mission_name: "Spawn RSI", task_id: 21, title: "Fix the gate", state_label: "in work" }, doing: { kind: "tool", tool: "Bash", summary: "cargo test" }, label: null, }, ], }, missions: { active: 1, halted: 0, paused: 0, idle: 0, completed: 2, total: 3, tasks: { total: 4, completed: 1, in_flight: 2, blocked: 0, landed_today: 1, completion_pct: 25 }, items: [ { id: 4, name: "Spawn RSI", status: { kind: "active" }, total_tasks: 4, completed_tasks: 1, in_flight_tasks: 2, blocked_tasks: 0, completion_pct: 25, landed_today: 1, in_flight: [{ task_id: 21, title: "Fix the gate", state_label: "in work", since_ms: NOW, conflicts: 0, earlier_conflicts: 0 }], last_rejection: null, }, ], }, action_required: { act_count: 1, know_count: 0, items: [ { key: "approval:p1", tone: "act", since_ms: NOW - 50, session_id: "session_w1", agent_id: "agent_w1", subject: { kind: "prompt", approval_kind: "permission", label: "Bash", summary: "rm -rf target", excerpt: "..." }, capability: { kind: "choices", approval_id: "p1", session_id: "session_w1", options: [{ id: "1", label: "Yes", action: "allow", keys: ["1"], danger: false }], }, }, ], }, };
 }
 
 test("the page reads the server's answer as its ADT says", () => {
   const home = normalizeHome(answer());
-  assert.equal(home.cluster.topology.kind, "cluster");
-  assert.equal(home.supervisor.state.kind, "active");
-  assert.equal(home.action_required.items[0].capability.kind, "choices");
-  assert.deepEqual(home.system_status.reasons, [{ kind: "resident_missing", residents: ["Supply PA"] }]);
-  assert.equal(home.system_status.host_resources.disk?.label, "workspace");
+  assert.equal(home.cluster.topology.kind, "cluster"); assert.equal(home.supervisor.state.kind, "active"); assert.equal(home.action_required.items[0].capability.kind, "choices");
+  assert.deepEqual(home.system_status.reasons, [{ kind: "resident_missing", residents: ["Supply PA"] }]); assert.equal(home.system_status.host_resources.disk?.label, "workspace");
 });
 
 test("the server's own answer (serve/home/tests.rs writes the same JSON) reads whole and is said", () => {
   const raw = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
   const home = normalizeHome(raw);
-  assert.deepEqual(home, raw, "the strict reader keeps every field the server sends");
-  assert.equal(clusterWords(home.cluster.topology, "zh").line, "控制面 + 1/2 工作节点在线 · 1 离线");
-  assert.equal(supervisorBadge(home.supervisor.state, "zh").label.length > 0, true);
-  assert.equal(home.action_required.act_count, home.action_required.items.filter((item) => item.tone === "act").length);
+  assert.deepEqual(home, raw, "the strict reader keeps every field the server sends"); assert.equal(clusterWords(home.cluster.topology, "zh").line, "控制面 + 1/2 工作节点在线 · 1 离线");
+  assert.equal(supervisorBadge(home.supervisor.state, "zh").label.length > 0, true); assert.equal(home.action_required.act_count, home.action_required.items.filter((item) => item.tone === "act").length);
   const agents = home.agents;
   assert.equal(agents.running + agents.idle + agents.waiting_human + agents.unreachable, agents.total);
   for (const reason of home.system_status.reasons) {
@@ -181,139 +65,53 @@ test("a tag outside its closed set, or a field of the wrong type, is refused at 
   const badCapability = answer();
   const item = (badCapability.action_required as { items: Array<Record<string, unknown>> }).items[0];
   item.capability = { kind: "teleport" };
-  assert.throws(() => normalizeHome(badCapability), /capability\.kind/);
-  assert.throws(() => normalizeHome(null), /home is not an object/);
+  assert.throws(() => normalizeHome(badCapability), /capability\.kind/); assert.throws(() => normalizeHome(null), /home is not an object/);
 });
 
 test("the Nodes tile says the server's topology: single host only when it says so", () => {
   assert.deepEqual(clusterWords({ kind: "single_host" }, "zh"), { figure: "1", line: "单机控制面", warn: false });
-  const cluster = clusterWords(
-    { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 1, total_nodes: 4 },
-    "zh",
-  );
-  assert.equal(cluster.figure, "2/3");
-  assert.equal(cluster.line, "控制面 + 2/3 工作节点在线 · 1 离线");
-  assert.equal(cluster.warn, true);
-  const allUp = clusterWords(
-    { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 0, total_nodes: 3 },
-    "en",
-  );
-  assert.equal(allUp.line, "Control plane + 2 workers online");
-  assert.ok(!allUp.line.includes("Single host"));
-  assert.equal(clusterWords({ kind: "unknown" }, "en").figure, "—");
+  const cluster = clusterWords( { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 1, total_nodes: 4 }, "zh", );
+  assert.equal(cluster.figure, "2/3"); assert.equal(cluster.line, "控制面 + 2/3 工作节点在线 · 1 离线"); assert.equal(cluster.warn, true);
+  const allUp = clusterWords( { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 0, total_nodes: 3 }, "en", );
+  assert.equal(allUp.line, "Control plane + 2 workers online"); assert.ok(!allUp.line.includes("Single host")); assert.equal(clusterWords({ kind: "unknown" }, "en").figure, "—");
 });
 
 test("every reason is said in words, with its own tone", () => {
-  const reasons: HealthReason[] = [
-    { kind: "outage_alert", alerts: [{ key: "j", kind: "judge_down", subject: "judge" }] },
-    { kind: "node_offline", nodes: ["n252"] },
-    { kind: "mission_halted", missions: [{ id: 4, name: "Spawn RSI" }] },
-    { kind: "supervisor_down", cause: "unreachable" },
-    { kind: "disk_full", label: "tmpdir", free_bytes: 1024 ** 3, floor_bytes: 2 * 1024 ** 3 },
-    { kind: "resident_missing", residents: ["Supply PA"] },
-    { kind: "node_degraded", nodes: ["n199"] },
-    { kind: "agents_unreachable", count: 2 },
-    { kind: "human_action_needed", count: 3 },
-    { kind: "low_memory", available_bytes: 1024 ** 3, warn_bytes: 2 * 1024 ** 3 },
-    { kind: "low_disk", label: "workspace", free_bytes: 5 * 1024 ** 3, warn_bytes: 10 * 1024 ** 3 },
-    { kind: "freshness_stale", sources: ["approvals", "nodes"] },
-  ];
+  const reasons: HealthReason[] = [ { kind: "outage_alert", alerts: [{ key: "j", kind: "judge_down", subject: "judge" }] }, { kind: "node_offline", nodes: ["n252"] }, { kind: "mission_halted", missions: [{ id: 4, name: "Spawn RSI" }] }, { kind: "supervisor_down", cause: "unreachable" }, { kind: "disk_full", label: "tmpdir", free_bytes: 1024 ** 3, floor_bytes: 2 * 1024 ** 3 }, { kind: "resident_missing", residents: ["Supply PA"] }, { kind: "node_degraded", nodes: ["n199"] }, { kind: "agents_unreachable", count: 2 }, { kind: "human_action_needed", count: 3 }, { kind: "low_memory", available_bytes: 1024 ** 3, warn_bytes: 2 * 1024 ** 3 }, { kind: "low_disk", label: "workspace", free_bytes: 5 * 1024 ** 3, warn_bytes: 10 * 1024 ** 3 }, { kind: "freshness_stale", sources: ["approvals", "nodes"] }, ];
   const zh = reasons.map((reason) => reasonWords(reason, "zh").text);
-  assert.deepEqual(zh, [
-    "基础设施告警：模型评审无响应 · judge",
-    "节点离线：n252",
-    "任务阻断：#4 Spawn RSI",
-    "主控失联",
-    "磁盘 tmpdir 将满 · 剩 1.0 GiB，已停止新执行",
-    "常驻未运行：Supply PA",
-    "节点降级：n199",
-    "2 个执行者失联",
-    "3 项待你处理",
-    "内存不足 · 剩 1.0 GiB",
-    "磁盘 workspace 不足 · 剩 5.0 GiB",
-    "部分数据未读到：待回答提示、节点",
-  ]);
-  assert.deepEqual(
-    reasons.map(reasonTone),
-    ["degraded", "degraded", "degraded", "degraded", "degraded", ...Array(7).fill("attention")],
-  );
+  assert.deepEqual(zh, [ "基础设施告警：模型评审无响应 · judge", "节点离线：n252", "任务阻断：#4 Spawn RSI", "主控失联", "磁盘 tmpdir 将满 · 剩 1.0 GiB，已停止新执行", "常驻未运行：Supply PA", "节点降级：n199", "2 个执行者失联", "3 项待你处理", "内存不足 · 剩 1.0 GiB", "磁盘 workspace 不足 · 剩 5.0 GiB", "部分数据未读到：待回答提示、节点", ]);
+  assert.deepEqual( reasons.map(reasonTone), ["degraded", "degraded", "degraded", "degraded", "degraded", ...Array(7).fill("attention")], );
   assert.equal(reasonWords({ kind: "node_offline", nodes: ["a", "b", "c", "d"] }, "en").text, "Node offline: a, b, c +1");
 });
 
 test("the supervisor's five states each have a badge and a line", () => {
   const seen = { session_id: "s", agent_id: "a", host: "control-plane", last_seen_ms: NOW };
-  const states: SupervisorState[] = [
-    { ...seen, kind: "active", since_ms: NOW, task_label: "t", summary: "Bash · cargo test" },
-    { ...seen, kind: "idle", since_ms: NOW, summary: null },
-    { ...seen, kind: "needs_human", since_ms: NOW, reason_code: "question", question: "Deploy?", summary: null },
-    { ...seen, kind: "unreachable", reason: "not_watched" },
-    { kind: "not_started", reason: { kind: "ended", how: "exited", at_ms: NOW - 3 * 3_600_000 } },
-  ];
-  assert.deepEqual(
-    states.map((state) => supervisorBadge(state, "zh").label),
-    ["运行中", "空闲", "等待人工", "失联", "未启动"],
-  );
-  assert.equal(supervisorLine(states[0], "en", NOW), "Bash · cargo test");
-  assert.equal(supervisorLine(states[2], "zh", NOW), "向你提问：Deploy?");
-  assert.equal(supervisorLine(states[4], "en", NOW), "Its session ended (exited), 3 h ago");
-  assert.equal(supervisorBadge({ kind: "not_started", reason: { kind: "not_configured" } }, "en").tone, "neutral");
-  assert.equal(supervisorBadge({ kind: "not_started", reason: { kind: "no_session" } }, "en").tone, "danger");
+  const states: SupervisorState[] = [ { ...seen, kind: "active", since_ms: NOW, task_label: "t", summary: "Bash · cargo test" }, { ...seen, kind: "idle", since_ms: NOW, summary: null }, { ...seen, kind: "needs_human", since_ms: NOW, reason_code: "question", question: "Deploy?", summary: null }, { ...seen, kind: "unreachable", reason: "not_watched" }, { kind: "not_started", reason: { kind: "ended", how: "exited", at_ms: NOW - 3 * 3_600_000 } }, ];
+  assert.deepEqual( states.map((state) => supervisorBadge(state, "zh").label), ["运行中", "空闲", "等待人工", "失联", "未启动"], ); assert.equal(supervisorLine(states[0], "en", NOW), "Bash · cargo test");
+  assert.equal(supervisorLine(states[2], "zh", NOW), "向你提问：Deploy?"); assert.equal(supervisorLine(states[4], "en", NOW), "Its session ended (exited), 3 h ago");
+  assert.equal(supervisorBadge({ kind: "not_started", reason: { kind: "not_configured" } }, "en").tone, "neutral"); assert.equal(supervisorBadge({ kind: "not_started", reason: { kind: "no_session" } }, "en").tone, "danger");
 });
 
 test("an agent is named by its role and task; what it does is its doing, else its bucket", () => {
   const home = normalizeHome(answer());
   const worker = home.agents.items[0];
-  assert.equal(homeAgentName(worker, "en"), "worker · Spawn RSI T21");
-  assert.equal(homeAgentName({ ...worker, role: { kind: "resident", name: "pa" }, task: null }, "zh"), "常驻 · pa");
-  assert.equal(homeAgentName({ ...worker, role: { kind: "supervisor" } }, "zh"), "主控");
-  assert.equal(doingText(worker, "en"), "running Bash · cargo test");
-  assert.equal(doingText({ ...worker, doing: { kind: "status" }, bucket: "idle" }, "zh"), "空闲");
-  assert.equal(doingText({ ...worker, doing: { kind: "task_step", state_label: "gating" } }, "zh"), "门禁中");
+  assert.equal(homeAgentName(worker, "en"), "worker · Spawn RSI T21"); assert.equal(homeAgentName({ ...worker, role: { kind: "resident", name: "pa" }, task: null }, "zh"), "常驻 · pa");
+  assert.equal(homeAgentName({ ...worker, role: { kind: "supervisor" } }, "zh"), "主控"); assert.equal(doingText(worker, "en"), "running Bash · cargo test");
+  assert.equal(doingText({ ...worker, doing: { kind: "status" }, bucket: "idle" }, "zh"), "空闲"); assert.equal(doingText({ ...worker, doing: { kind: "task_step", state_label: "gating" } }, "zh"), "门禁中");
 });
 
 test("an action item's words come from its subject", () => {
-  const halted = subjectWords(
-    {
-      tone: "act",
-      agent_id: null,
-      session_id: null,
-      subject: { kind: "mission_halted", mission_id: 4, mission_name: "Spawn RSI", reason: "a validator failed", gone: [] },
-    },
-    "en",
-    NOW,
-  );
-  assert.equal(halted.title, "Mission #4 Spawn RSI is halted");
-  assert.equal(halted.detail, "a validator failed");
-  const told = subjectWords(
-    {
-      tone: "know",
-      agent_id: null,
-      session_id: null,
-      subject: { kind: "escalation", why: "stalled", line: "task #221 (mission #6) has not moved from step judgement for 1h31m (bound 1h00m): next", label: null },
-    },
-    "en",
-    NOW,
-  );
+  const halted = subjectWords( { tone: "act", agent_id: null, session_id: null, subject: { kind: "mission_halted", mission_id: 4, mission_name: "Spawn RSI", reason: "a validator failed", gone: [] }, }, "en", NOW, );
+  assert.equal(halted.title, "Mission #4 Spawn RSI is halted"); assert.equal(halted.detail, "a validator failed");
+  const told = subjectWords( { tone: "know", agent_id: null, session_id: null, subject: { kind: "escalation", why: "stalled", line: "task #221 (mission #6) has not moved from step judgement for 1h31m (bound 1h00m): next", label: null }, }, "en", NOW, );
   assert.equal(told.detail, "T221 waiting for its judgement 1h31m (bound 1h) · the supervisor was told");
-  const hold = subjectWords(
-    {
-      tone: "act",
-      agent_id: null,
-      session_id: null,
-      subject: { kind: "source_held", source: "spawn", waiting: 2, reason: "deploy", expires_ms: NOW + 10 * 60_000 },
-    },
-    "en",
-    NOW,
-  );
-  assert.equal(hold.title, "Source held, expires in 10 min");
-  assert.equal(hold.detail, "spawn · 2 tasks waiting · deploy");
+  const hold = subjectWords( { tone: "act", agent_id: null, session_id: null, subject: { kind: "source_held", source: "spawn", waiting: 2, reason: "deploy", expires_ms: NOW + 10 * 60_000 }, }, "en", NOW, );
+  assert.equal(hold.title, "Source held, expires in 10 min"); assert.equal(hold.detail, "spawn · 2 tasks waiting · deploy");
 });
 
 test("a copy's freshness is its age against the server's own thresholds", () => {
   const freshness = { generated_at_ms: NOW, stale_after_ms: 180_000, frozen_after_ms: 600_000 };
-  assert.equal(copyFreshness(freshness, NOW, NOW + 60_000).level, "fresh");
-  assert.equal(copyFreshness(freshness, NOW, NOW + 180_000).level, "aging");
-  assert.equal(copyFreshness(freshness, NOW, NOW + 600_000).level, "frozen");
+  assert.equal(copyFreshness(freshness, NOW, NOW + 60_000).level, "fresh"); assert.equal(copyFreshness(freshness, NOW, NOW + 180_000).level, "aging"); assert.equal(copyFreshness(freshness, NOW, NOW + 600_000).level, "frozen");
   assert.equal(copyFreshness(freshness, null, NOW + 700_000).level, "frozen", "never read: its own age");
 });
 
@@ -326,32 +124,14 @@ test("Home computes nothing: no page module joins the raw reads Home's model rep
     }
   }
   const home = read("components/home/Home.tsx");
-  assert.ok(home.includes("export function SupervisorCard"), "the supervisor's card is always drawn");
-  assert.ok(!/if \(supervisor[^)]*\) return null/.test(home), "never hidden");
+  assert.ok(home.includes("export function SupervisorCard"), "the supervisor's card is always drawn"); assert.ok(!/if \(supervisor[^)]*\) return null/.test(home), "never hidden");
   assert.match(home, /data-testid="system-reasons"/, "the reasons sit beside the tone");
 });
 
 test("an approval's label is said in words: a judge's reason code never shows raw", () => {
-  const waiting = (label: string, ask: "question" | null = null, text: string | null = null) =>
-    subjectWords(
-      { tone: "act", agent_id: "agent_supervisor", session_id: "session_supervisor", subject: { kind: "agent_waiting", ask, text, label } },
-      "zh",
-      NOW,
-    );
-  assert.equal(waiting("WAITING_FOR_USER_INPUT").detail, "等待你回复");
-  assert.equal(waiting("WAITING_FOR_SOMETHING_NEW").detail, "它在等你处理");
-  assert.equal(waiting("Asks whether to open the PR").detail, "Asks whether to open the PR");
-  assert.equal(waiting("", "question").detail, "它在等你回复");
-  assert.equal(waiting("WAITING_FOR_USER_INPUT", "question", "Open the PR now?").detail, "Open the PR now?");
-  const prompt = subjectWords(
-    {
-      tone: "act",
-      agent_id: null,
-      session_id: null,
-      subject: { kind: "prompt", approval_kind: "attention", label: "WAITING_FOR_USER_INPUT", summary: null, excerpt: "" },
-    },
-    "zh",
-    NOW,
-  );
+  const waiting = (label: string, ask: "question" | null = null, text: string | null = null) => subjectWords( { tone: "act", agent_id: "agent_supervisor", session_id: "session_supervisor", subject: { kind: "agent_waiting", ask, text, label } }, "zh", NOW, );
+  assert.equal(waiting("WAITING_FOR_USER_INPUT").detail, "等待你回复"); assert.equal(waiting("WAITING_FOR_SOMETHING_NEW").detail, "它在等你处理"); assert.equal(waiting("Asks whether to open the PR").detail, "Asks whether to open the PR");
+  assert.equal(waiting("", "question").detail, "它在等你回复"); assert.equal(waiting("WAITING_FOR_USER_INPUT", "question", "Open the PR now?").detail, "Open the PR now?");
+  const prompt = subjectWords( { tone: "act", agent_id: null, session_id: null, subject: { kind: "prompt", approval_kind: "attention", label: "WAITING_FOR_USER_INPUT", summary: null, excerpt: "" }, }, "zh", NOW, );
   assert.ok(!JSON.stringify(prompt).includes("WAITING_FOR"), JSON.stringify(prompt));
 });

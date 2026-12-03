@@ -96,12 +96,7 @@ class ControlledFetch {
       resolve = res;
       reject = rej;
     });
-    this.calls.push({
-      request,
-      signal,
-      resolve: (response) => resolve(response),
-      reject: (error) => reject(error),
-    });
+    this.calls.push({ request, signal, resolve: (response) => resolve(response), reject: (error) => reject(error), });
     return promise as unknown as Response;
   };
   resolve(index: number, response: FakeResponse): void {
@@ -133,9 +128,7 @@ class ManualClock {
   /** Advance the clock, firing every timer due by the target in due order. */
   advance(ms: number): void {
     const target = this.now + ms;
-    const due = [...this.timers.values()]
-      .filter((timer) => timer.at <= target)
-      .sort((a, b) => a.at - b.at || a.id - b.id);
+    const due = [...this.timers.values()] .filter((timer) => timer.at <= target) .sort((a, b) => a.at - b.at || a.id - b.id);
     for (const timer of due) {
       if (!this.timers.has(timer.id)) continue;
       this.timers.delete(timer.id);
@@ -151,13 +144,7 @@ function jsonOk(body: unknown, etag?: string): FakeResponse {
 }
 
 function makeStore(clock: ManualClock, fetch: FetchLike, extra: Parameters<typeof ResourceStore>[0] = {}) {
-  return new ResourceStore({
-    fetch,
-    setTimer: clock.setTimer,
-    clearTimer: clock.clearTimer,
-    now: () => clock.now,
-    ...extra,
-  });
+  return new ResourceStore({ fetch, setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: () => clock.now, ...extra, });
 }
 
 const normalizeNumber = (raw: unknown): { n: number } => ({ n: (raw as { n: number }).n });
@@ -172,30 +159,20 @@ test("retain starts one read with max-age=1 and no ETag; snapshots advance only 
 
   const revisions: number[] = [];
   const unsubscribe = store.subscribe(() => revisions.push(handle.snapshot().revision));
-  assert.equal(handle.snapshot().status, "idle");
-  assert.equal(handle.snapshot().revision, 0);
+  assert.equal(handle.snapshot().status, "idle"); assert.equal(handle.snapshot().revision, 0);
 
   const release = handle.retain();
   // The read is dispatched synchronously up to the fetch call.
   assert.equal(sf.requests.length, 1);
   const first = sf.requests[0];
-  assert.equal(first.url, "/api/thing");
-  assert.equal(first.headers["Cache-Control"], "max-age=1");
-  assert.equal(first.headers["Authorization"], "Bearer token");
-  assert.equal(first.headers["If-None-Match"], undefined);
+  assert.equal(first.url, "/api/thing"); assert.equal(first.headers["Cache-Control"], "max-age=1"); assert.equal(first.headers["Authorization"], "Bearer token"); assert.equal(first.headers["If-None-Match"], undefined);
   // The loading bump published revision 1.
-  assert.equal(handle.snapshot().status, "loading");
-  assert.equal(handle.snapshot().revision, 1);
+  assert.equal(handle.snapshot().status, "loading"); assert.equal(handle.snapshot().revision, 1);
 
   await flush();
   const ready = handle.snapshot();
-  assert.equal(ready.status, "ready");
-  assert.deepEqual(ready.data, { n: 1 });
-  assert.equal(ready.etag, "v1");
-  assert.equal(ready.revision, 2);
-  assert.equal(ready.error, null);
-  assert.ok(ready.updatedAt !== null);
-  assert.deepEqual(revisions, [1, 2]);
+  assert.equal(ready.status, "ready"); assert.deepEqual(ready.data, { n: 1 }); assert.equal(ready.etag, "v1"); assert.equal(ready.revision, 2); assert.equal(ready.error, null);
+  assert.ok(ready.updatedAt !== null); assert.deepEqual(revisions, [1, 2]);
 
   // A second retain is a second claim, not a second read; the release is
   // idempotent and the last release stops the poll timer.
@@ -234,23 +211,14 @@ test("a 304 returns the same normalized reference and emits no snapshot change",
 
   // Non-fresh revalidation carries the ETag and accepts 304.
   const refreshed = await handle.refresh();
-  assert.deepEqual(refreshed, { n: 42 });
-  assert.equal(sf.requests[1].headers["If-None-Match"], "etag-1");
-  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
-  assert.equal(handle.snapshot().data, firstData, "304 keeps the same normalized object");
-  assert.equal(handle.snapshot().serverData, firstServer);
-  assert.equal(handle.snapshot().revision, revisionAfterFirst, "304 must not bump");
+  assert.deepEqual(refreshed, { n: 42 }); assert.equal(sf.requests[1].headers["If-None-Match"], "etag-1"); assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
+  assert.equal(handle.snapshot().data, firstData, "304 keeps the same normalized object"); assert.equal(handle.snapshot().serverData, firstServer); assert.equal(handle.snapshot().revision, revisionAfterFirst, "304 must not bump");
   assert.equal(emits, 0, "no listener notification on a structural 304");
 
   // A real new answer changes the data and publishes exactly once.
   const next = await handle.refresh({ fresh: true });
-  assert.deepEqual(next, { n: 43 });
-  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
-  assert.equal(sf.requests[2].headers["If-None-Match"], "etag-1");
-  assert.deepEqual(handle.snapshot().data, { n: 43 });
-  assert.equal(handle.snapshot().etag, "etag-2");
-  assert.equal(handle.snapshot().revision, revisionAfterFirst + 1);
-  assert.equal(emits, 1);
+  assert.deepEqual(next, { n: 43 }); assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache"); assert.equal(sf.requests[2].headers["If-None-Match"], "etag-1"); assert.deepEqual(handle.snapshot().data, { n: 43 });
+  assert.equal(handle.snapshot().etag, "etag-2"); assert.equal(handle.snapshot().revision, revisionAfterFirst + 1); assert.equal(emits, 1);
 
   release();
   store.dispose();
@@ -259,8 +227,7 @@ test("a 304 returns the same normalized reference and emits no snapshot change",
 test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; signals map via topicsOf", async () => {
   const clock = new ManualClock();
   const sf = new ScriptedFetch((req) => {
-    const etag =
-      req.url === "/api/missions" ? "et-m" : req.url === "/api/nodes" ? "et-n" : req.url === "/api/overview" ? "et-o" : "et-p";
+    const etag = req.url === "/api/missions" ? "et-m" : req.url === "/api/nodes" ? "et-n" : req.url === "/api/overview" ? "et-o" : "et-p";
     return jsonOk({ url: req.url }, etag);
   });
   const store = makeStore(clock, sf.fetcher);
@@ -271,11 +238,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   // Registration is idempotent per URL: a second definition (even naming
   // other topics and a different normalizer) returns the existing handle
   // and does not retag the URL.
-  const missionsAgain = store.register({
-    url: "/api/missions",
-    normalize: (r: unknown) => ({ ...(r as object), duplicate: true }),
-    topics: ["nodes", "overview"],
-  });
+  const missionsAgain = store.register({ url: "/api/missions", normalize: (r: unknown) => ({ ...(r as object), duplicate: true }), topics: ["nodes", "overview"], });
   assert.equal(missionsAgain.url, "/api/missions");
 
   const relM = missions.retain();
@@ -285,9 +248,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   assert.equal(sf.requests.length, 4);
   await flush();
 
-  assert.deepEqual(store.urlsForTopic("missions"), ["/api/missions"]);
-  assert.deepEqual(store.urlsForTopic("nodes"), ["/api/nodes"]);
-  assert.deepEqual(store.urlsForTopic("overview"), ["/api/overview"]);
+  assert.deepEqual(store.urlsForTopic("missions"), ["/api/missions"]); assert.deepEqual(store.urlsForTopic("nodes"), ["/api/nodes"]); assert.deepEqual(store.urlsForTopic("overview"), ["/api/overview"]);
 
   // Release overview: topic invalidation must skip inactive resources.
   relO();
@@ -298,9 +259,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   store.invalidateTopics("missions");
   assert.equal(sf.requests.length, before + 1);
   const missionInvalidation = sf.requests.at(-1)!;
-  assert.equal(missionInvalidation.url, "/api/missions");
-  assert.equal(missionInvalidation.headers["Cache-Control"], "no-cache");
-  assert.equal(missionInvalidation.headers["If-None-Match"], "et-m");
+  assert.equal(missionInvalidation.url, "/api/missions"); assert.equal(missionInvalidation.headers["Cache-Control"], "no-cache"); assert.equal(missionInvalidation.headers["If-None-Match"], "et-m");
   await flush();
 
   // A union of topics kicks every active member once per URL.
@@ -309,8 +268,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   const unionUrls = sf.requests.slice(countBeforeUnion).map((req) => req.url).sort();
   assert.deepEqual(unionUrls, ["/api/missions", "/api/nodes"]);
   for (const req of sf.requests.slice(countBeforeUnion)) {
-    assert.equal(req.headers["Cache-Control"], "no-cache");
-    assert.ok(req.headers["If-None-Match"]);
+    assert.equal(req.headers["Cache-Control"], "no-cache"); assert.ok(req.headers["If-None-Match"]);
   }
   await flush();
 
@@ -325,10 +283,7 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
 
   // A status signal maps to no topics.
   const countBeforeStatus = sf.requests.length;
-  const status: LiveSignal = {
-    kind: "status",
-    status: { state: "live", retry_at_ms: null, error: null, leader: true, last_event_id: 12 },
-  };
+  const status: LiveSignal = { kind: "status", status: { state: "live", retry_at_ms: null, error: null, leader: true, last_event_id: 12 }, };
   store.invalidateSignal(status);
   assert.equal(sf.requests.length, countBeforeStatus);
 
@@ -342,8 +297,7 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
   const clock = new ManualClock();
   const sf = new ScriptedFetch(() => jsonOk({ n: 1 }, "v1"));
   const store = makeStore(clock, sf.fetcher); // visible + SSE down defaults
-  assert.equal(store.isVisible, true);
-  assert.equal(store.isSseConnected, false);
+  assert.equal(store.isVisible, true); assert.equal(store.isSseConnected, false);
   const handle = store.register<{ n: number }>({ url: "/api/poll", normalize: normalizeNumber });
   const release = handle.retain();
 
@@ -356,16 +310,13 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
   assert.equal(sf.requests.length, 1);
   clock.advance(1);
   assert.equal(sf.requests.length, 2); // 2 s poll
-  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
-  assert.equal(sf.requests[1].headers["If-None-Match"], "v1");
+  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1"); assert.equal(sf.requests[1].headers["If-None-Match"], "v1");
   await flush();
   assert.equal(clock.pendingTimers, 1);
 
   // SSE healthy: immediate fresh recovery read, then the 4× backstop.
   store.setSseConnected(true);
-  assert.equal(store.isSseConnected, true);
-  assert.equal(sf.requests.length, 3);
-  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
+  assert.equal(store.isSseConnected, true); assert.equal(sf.requests.length, 3); assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
   await flush();
 
   clock.advance(7_999);
@@ -377,15 +328,13 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
 
   // Hidden + SSE healthy: polling pauses entirely.
   store.setVisibility(false);
-  assert.equal(store.isVisible, false);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(store.isVisible, false); assert.equal(clock.pendingTimers, 0);
   clock.advance(120_000);
   assert.equal(sf.requests.length, 4);
 
   // SSE drops while hidden: immediate fresh read, then the 60 s slow cadence.
   store.setSseConnected(false);
-  assert.equal(sf.requests.length, 5);
-  assert.equal(sf.requests[4].headers["Cache-Control"], "no-cache");
+  assert.equal(sf.requests.length, 5); assert.equal(sf.requests[4].headers["Cache-Control"], "no-cache");
   await flush();
 
   clock.advance(59_999);
@@ -397,9 +346,7 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
 
   // Return to visible: immediate fresh revalidation, then the 2 s fast loop.
   store.setVisibility(true);
-  assert.equal(store.isVisible, true);
-  assert.equal(sf.requests.length, 7);
-  assert.equal(sf.requests[6].headers["Cache-Control"], "no-cache");
+  assert.equal(store.isVisible, true); assert.equal(sf.requests.length, 7); assert.equal(sf.requests[6].headers["Cache-Control"], "no-cache");
   await flush();
 
   clock.advance(1_999);
@@ -412,8 +359,7 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
   const timersBefore = clock.pendingTimers;
   store.setVisibility(true);
   store.setSseConnected(false);
-  assert.equal(clock.pendingTimers, timersBefore);
-  assert.equal(sf.requests.length, 8);
+  assert.equal(clock.pendingTimers, timersBefore); assert.equal(sf.requests.length, 8);
 
   release();
   store.dispose();
@@ -421,29 +367,20 @@ test("visibility/SSE-aware scheduler cadence and immediate recovery transitions"
 
 test("a failed first read records the error and the poll loop recovers", async () => {
   const clock = new ManualClock();
-  const sf = new ScriptedFetch((_req, index) =>
-    index === 0 ? new FakeResponse(500, { error: "boom" }) : jsonOk({ n: 7 }, "e7"),
-  );
+  const sf = new ScriptedFetch((_req, index) => index === 0 ? new FakeResponse(500, { error: "boom" }) : jsonOk({ n: 7 }, "e7"), );
   const store = makeStore(clock, sf.fetcher);
   const handle = store.register<{ n: number }>({ url: "/api/flaky", normalize: normalizeNumber });
   const release = handle.retain();
   await flush();
 
   const failed = handle.snapshot();
-  assert.equal(failed.status, "error");
-  assert.ok(failed.error instanceof Error);
-  assert.equal(failed.error?.message, "HTTP 500: boom");
-  assert.equal(failed.data, null);
-  assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
+  assert.equal(failed.status, "error"); assert.ok(failed.error instanceof Error); assert.equal(failed.error?.message, "HTTP 500: boom"); assert.equal(failed.data, null); assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
   assert.equal(clock.pendingTimers, 1, "the loop keeps scheduling after failure");
 
   clock.advance(2_000);
   await flush();
   const recovered = handle.snapshot();
-  assert.equal(recovered.status, "ready");
-  assert.equal(recovered.error, null);
-  assert.deepEqual(recovered.data, { n: 7 });
-  assert.equal(recovered.etag, "e7");
+  assert.equal(recovered.status, "ready"); assert.equal(recovered.error, null); assert.deepEqual(recovered.data, { n: 7 }); assert.equal(recovered.etag, "e7");
 
   release();
   store.dispose();
@@ -451,17 +388,13 @@ test("a failed first read records the error and the poll loop recovers", async (
 
 test("optimistic overlays stack, reconcile atomically on commit and roll back deterministically", async () => {
   const clock = new ManualClock();
-  const sf = new ScriptedFetch((_req, index) =>
-    index === 0 ? jsonOk({ n: 1 }, "e1") : jsonOk({ n: 100 }, "e2"),
-  );
+  const sf = new ScriptedFetch((_req, index) => index === 0 ? jsonOk({ n: 1 }, "e1") : jsonOk({ n: 100 }, "e2"), );
   const store = makeStore(clock, sf.fetcher);
   const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
   const seed = store.register<{ n: number }>({ url: "/api/seed", normalize: normalizeNumber, initial: { n: 0 } });
 
   // A seeded resource is ready before any fetch and can take an overlay.
-  assert.equal(seed.snapshot().status, "ready");
-  assert.deepEqual(seed.snapshot().data, { n: 0 });
-  assert.equal(sf.requests.length, 0);
+  assert.equal(seed.snapshot().status, "ready"); assert.deepEqual(seed.snapshot().data, { n: 0 }); assert.equal(sf.requests.length, 0);
 
   const release = handle.retain();
   await flush();
@@ -476,21 +409,16 @@ test("optimistic overlays stack, reconcile atomically on commit and roll back de
 
   // Overlays compose in application order.
   const id1 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n + 1 }));
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(handle.snapshot().optimistic, true);
-  assert.equal(emits, 1);
+  assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(handle.snapshot().optimistic, true); assert.equal(emits, 1);
 
   const id2 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n * 10 }));
-  assert.deepEqual(handle.snapshot().data, { n: 20 });
-  assert.equal(emits, 2);
+  assert.deepEqual(handle.snapshot().data, { n: 20 }); assert.equal(emits, 2);
 
   // An identity mutator still records the overlay and republishes the
   // overlay-set change (the `optimistic` flag); the chain is recomputed
   // deterministically from server truth, so the composed value is unchanged.
   const id3 = store.applyOptimistic("/api/counter", (d) => d);
-  assert.deepEqual(handle.snapshot().data, { n: 20 });
-  assert.equal(handle.snapshot().optimistic, true);
-  assert.equal(emits, 3);
+  assert.deepEqual(handle.snapshot().data, { n: 20 }); assert.equal(handle.snapshot().optimistic, true); assert.equal(emits, 3);
 
   // The cached snapshot object is stable until a bump.
   const stableSnapshot: ResourceSnapshot<{ n: number }> = handle.snapshot();
@@ -503,9 +431,7 @@ test("optimistic overlays stack, reconcile atomically on commit and roll back de
 
   // Seeded resource overlay works without a read.
   store.applyOptimistic("/api/seed", (d) => ({ n: d.n + 1 }), { id: "seed-1" });
-  assert.deepEqual(seed.snapshot().data, { n: 1 });
-  assert.equal(emits, 4);
-  assert.equal(sf.requests.length, 1, "seeded URL still has no fetch");
+  assert.deepEqual(seed.snapshot().data, { n: 1 }); assert.equal(emits, 4); assert.equal(sf.requests.length, 1, "seeded URL still has no fetch");
 
   // Commit id2: a quiet fresh revalidation replaces server truth, then the
   // one mutation is removed and a single snapshot is published.
@@ -513,28 +439,18 @@ test("optimistic overlays stack, reconcile atomically on commit and roll back de
   await store.commitMutation(id2);
   assert.equal(sf.requests.length, commitRequestCount + 1);
   const commitReq = sf.requests.at(-1)!;
-  assert.equal(commitReq.headers["Cache-Control"], "no-cache");
-  assert.equal(commitReq.headers["If-None-Match"], "e1");
+  assert.equal(commitReq.headers["Cache-Control"], "no-cache"); assert.equal(commitReq.headers["If-None-Match"], "e1");
   // Remaining overlays id1 (+1) and id3 (identity) compose over server 100.
-  assert.deepEqual(handle.snapshot().serverData, { n: 100 });
-  assert.equal(handle.snapshot().etag, "e2");
-  assert.deepEqual(handle.snapshot().data, { n: 101 });
-  assert.equal(handle.snapshot().optimistic, true);
-  assert.equal(emits, 5, "the quiet read does not emit; the reconcile bump emits once");
-  assert.ok(handle.snapshot().revision > revisionAtReady);
+  assert.deepEqual(handle.snapshot().serverData, { n: 100 }); assert.equal(handle.snapshot().etag, "e2"); assert.deepEqual(handle.snapshot().data, { n: 101 }); assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 5, "the quiet read does not emit; the reconcile bump emits once"); assert.ok(handle.snapshot().revision > revisionAtReady);
 
   // Roll back id1: id3 (identity) still overlays, so data is server truth.
   store.rollbackMutation(id1);
-  assert.deepEqual(handle.snapshot().data, { n: 100 });
-  assert.equal(handle.snapshot().optimistic, true);
-  assert.equal(emits, 6);
-  assert.equal(handle.snapshot().data, handle.snapshot().serverData);
+  assert.deepEqual(handle.snapshot().data, { n: 100 }); assert.equal(handle.snapshot().optimistic, true); assert.equal(emits, 6); assert.equal(handle.snapshot().data, handle.snapshot().serverData);
 
   // Rolling back the last overlay clears the optimistic flag.
   store.rollbackMutation(id3);
-  assert.deepEqual(handle.snapshot().data, { n: 100 });
-  assert.equal(handle.snapshot().optimistic, false);
-  assert.equal(emits, 7);
+  assert.deepEqual(handle.snapshot().data, { n: 100 }); assert.equal(handle.snapshot().optimistic, false); assert.equal(emits, 7);
 
   // Unknown rollback ids are idempotent no-ops.
   store.rollbackMutation(id1);
@@ -543,9 +459,7 @@ test("optimistic overlays stack, reconcile atomically on commit and roll back de
 
   // rollbackAll targets one URL.
   store.rollbackAll("/api/seed");
-  assert.equal(seed.snapshot().optimistic, false);
-  assert.deepEqual(seed.snapshot().data, { n: 0 });
-  assert.equal(emits, 8);
+  assert.equal(seed.snapshot().optimistic, false); assert.deepEqual(seed.snapshot().data, { n: 0 }); assert.equal(emits, 8);
   store.rollbackAll(); // nothing pending anywhere → no emit
   assert.equal(emits, 8);
 
@@ -556,9 +470,7 @@ test("optimistic overlays stack, reconcile atomically on commit and roll back de
 
 test("a failed commit keeps the overlay and rejects; rollback restores server data", async () => {
   const clock = new ManualClock();
-  const sf = new ScriptedFetch((_req, index) =>
-    index === 0 ? jsonOk({ n: 1 }, "e1") : new FakeResponse(500, { error: "reconcile failed" }),
-  );
+  const sf = new ScriptedFetch((_req, index) => index === 0 ? jsonOk({ n: 1 }, "e1") : new FakeResponse(500, { error: "reconcile failed" }), );
   const store = makeStore(clock, sf.fetcher);
   const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
   const release = handle.retain();
@@ -569,22 +481,17 @@ test("a failed commit keeps the overlay and rejects; rollback restores server da
 
   await assert.rejects(store.commitMutation(id), /HTTP 500: reconcile failed/);
   const afterFailure = handle.snapshot();
-  assert.deepEqual(afterFailure.data, { n: 11 }, "overlay survives a failed reconciliation");
-  assert.equal(afterFailure.optimistic, true);
-  assert.equal(afterFailure.status, "ready", "previously loaded resource stays ready");
+  assert.deepEqual(afterFailure.data, { n: 11 }, "overlay survives a failed reconciliation"); assert.equal(afterFailure.optimistic, true); assert.equal(afterFailure.status, "ready", "previously loaded resource stays ready");
   assert.equal(afterFailure.error?.message, "HTTP 500: reconcile failed");
 
   // The mutation is still pending and can be rolled back.
   store.rollbackMutation(id);
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(handle.snapshot().optimistic, false);
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(handle.snapshot().optimistic, false);
 
   // A later successful refresh clears the recorded error.
   sf.handler = () => jsonOk({ n: 2 }, "e2");
   const data = await handle.refresh({ fresh: true });
-  assert.deepEqual(data, { n: 2 });
-  assert.equal(handle.snapshot().error, null);
-  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(data, { n: 2 }); assert.equal(handle.snapshot().error, null); assert.equal(handle.snapshot().etag, "e2");
 
   release();
   store.dispose();
@@ -594,11 +501,7 @@ test("getSnapshot for an unregistered URL returns one stable idle snapshot", () 
   const store = new ResourceStore();
   const a = store.getSnapshot("/api/ghost");
   const b = store.getSnapshot("/api/ghost");
-  assert.equal(a, b);
-  assert.equal(a.status, "idle");
-  assert.equal(a.data, null);
-  assert.equal(a.optimistic, false);
-  assert.notEqual(store.getSnapshot("/api/other"), a);
+  assert.equal(a, b); assert.equal(a.status, "idle"); assert.equal(a.data, null); assert.equal(a.optimistic, false); assert.notEqual(store.getSnapshot("/api/other"), a);
   store.dispose();
 });
 
@@ -615,13 +518,10 @@ test("dispose clears timers and aborts an in-flight read; no work is scheduled a
   const store = makeStore(clock, pendingFetch);
   const handle = store.register({ url: "/api/inflight", normalize: (raw: unknown) => raw });
   const release = handle.retain();
-  assert.ok(capturedSignal);
-  assert.equal(capturedSignal?.aborted, false);
-  assert.equal(clock.pendingTimers, 0); // read still in flight
+  assert.ok(capturedSignal); assert.equal(capturedSignal?.aborted, false); assert.equal(clock.pendingTimers, 0); // read still in flight
 
   store.dispose();
-  assert.equal(capturedSignal?.aborted, true);
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(capturedSignal?.aborted, true); assert.equal(clock.pendingTimers, 0);
 
   // Resolving the abandoned read must not resurrect scheduling or throw.
   resolveRead?.(jsonOk({ ok: true }, "z"));
@@ -651,31 +551,23 @@ test("a stale overlapping read resolving after a fresh one never overwrites snap
   assert.equal(cf.requests.length, 1);
   cf.resolve(0, jsonOk({ n: 1 }, "e1"));
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 1 });
-  assert.equal(handle.snapshot().etag, "e1");
-  assert.equal(store.validated.etagOf("/api/race"), "e1");
+  assert.deepEqual(handle.snapshot().data, { n: 1 }); assert.equal(handle.snapshot().etag, "e1"); assert.equal(store.validated.etagOf("/api/race"), "e1");
 
   // Read 1: an older poll/refresh that stays in flight (carries If-None-Match
   // e1). It is the slow old response.
   const oldRead = handle.refresh();
-  assert.equal(cf.requests.length, 2);
-  assert.equal(cf.calls[1].request.headers["If-None-Match"], "e1");
-  assert.equal(cf.calls[1].signal.aborted, false);
+  assert.equal(cf.requests.length, 2); assert.equal(cf.calls[1].request.headers["If-None-Match"], "e1"); assert.equal(cf.calls[1].signal.aborted, false);
 
   // Read 2: a newer SSE/fresh revalidation that starts after it and resolves
   // first with e2. Starting it supersedes (aborts) the older read.
   const newRead = handle.refresh({ fresh: true });
-  assert.equal(cf.requests.length, 3);
-  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
-  assert.equal(cf.calls[1].signal.aborted, true, "the prior controller is aborted on supersession");
+  assert.equal(cf.requests.length, 3); assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache"); assert.equal(cf.calls[1].signal.aborted, true, "the prior controller is aborted on supersession");
 
   cf.resolve(2, jsonOk({ n: 2 }, "e2"));
   await flush();
   await newRead;
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(handle.snapshot().etag, "e2");
-  assert.equal(store.validated.etagOf("/api/race"), "e2", "the fresh ETag is kept");
+  assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(handle.snapshot().etag, "e2"); assert.equal(store.validated.etagOf("/api/race"), "e2", "the fresh ETag is kept");
 
   const revisionAfterFresh = handle.snapshot().revision;
   let lateEmits = 0;
@@ -691,11 +583,8 @@ test("a stale overlapping read resolving after a fresh one never overwrites snap
   await oldRead;
   await flush();
 
-  assert.deepEqual(handle.snapshot().data, { n: 2 }, "stale data must not fold");
-  assert.equal(handle.snapshot().etag, "e2", "stale ETag must not restore the snapshot");
-  assert.equal(store.validated.etagOf("/api/race"), "e2", "Validated kept ETag stays fresh (e2, not e1)");
-  assert.equal(handle.snapshot().revision, revisionAfterFresh, "the stale read emits no snapshot change");
-  assert.equal(lateEmits, 0);
+  assert.deepEqual(handle.snapshot().data, { n: 2 }, "stale data must not fold"); assert.equal(handle.snapshot().etag, "e2", "stale ETag must not restore the snapshot");
+  assert.equal(store.validated.etagOf("/api/race"), "e2", "Validated kept ETag stays fresh (e2, not e1)"); assert.equal(handle.snapshot().revision, revisionAfterFresh, "the stale read emits no snapshot change"); assert.equal(lateEmits, 0);
 
   release();
   store.dispose();
@@ -723,9 +612,7 @@ test("a stale overlapping 304 after a fresh answer is rejected by the isCurrent 
   await oldRead;
   await flush();
 
-  assert.equal(handle.snapshot().etag, "e2");
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(store.validated.etagOf("/api/race304"), "e2");
+  assert.equal(handle.snapshot().etag, "e2"); assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(store.validated.etagOf("/api/race304"), "e2");
 
   release();
   store.dispose();
@@ -766,9 +653,7 @@ test("dispose aborts every overlapping read controller and emits nothing after d
   await Promise.allSettled([read1, read2]);
   await flush();
 
-  assert.equal(postDisposeEmits, 0, "no snapshot emissions after dispose");
-  assert.equal(handle.snapshot().revision, revisionAtDispose, "no revision after dispose");
-  assert.equal(clock.pendingTimers, 0);
+  assert.equal(postDisposeEmits, 0, "no snapshot emissions after dispose"); assert.equal(handle.snapshot().revision, revisionAtDispose, "no revision after dispose"); assert.equal(clock.pendingTimers, 0);
 
   release();
 });
@@ -784,31 +669,19 @@ test("a stale commit after rollback and same-id retry keeps the retry overlay ac
   assert.deepEqual(handle.snapshot().data, { n: 1 });
 
   // First optimistic update with external id "op-1".
-  const firstId = store.applyOptimistic(
-    "/api/counter",
-    (d) => ({ n: d.n + 10 }),
-    { id: "op-1" },
-  );
-  assert.equal(firstId, "op-1");
-  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  const firstId = store.applyOptimistic( "/api/counter", (d) => ({ n: d.n + 10 }), { id: "op-1" }, );
+  assert.equal(firstId, "op-1"); assert.deepEqual(handle.snapshot().data, { n: 11 });
 
   // Its commit starts a quiet fresh read that stays in flight.
   const commit = store.commitMutation("op-1");
-  assert.equal(cf.requests.length, 2);
-  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.requests.length, 2); assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
 
   // The caller rolls the first update back mid-flight and retries with the
   // SAME external id: a brand-new record/token.
   store.rollbackMutation("op-1");
   assert.deepEqual(handle.snapshot().data, { n: 1 }, "rollback drops the first overlay");
-  const retryId = store.applyOptimistic(
-    "/api/counter",
-    (d) => ({ n: d.n + 100 }),
-    { id: "op-1" },
-  );
-  assert.equal(retryId, "op-1");
-  assert.deepEqual(handle.snapshot().data, { n: 101 }, "retry overlay composes over server 1");
-  assert.equal(handle.snapshot().optimistic, true);
+  const retryId = store.applyOptimistic( "/api/counter", (d) => ({ n: d.n + 100 }), { id: "op-1" }, );
+  assert.equal(retryId, "op-1"); assert.deepEqual(handle.snapshot().data, { n: 101 }, "retry overlay composes over server 1"); assert.equal(handle.snapshot().optimistic, true);
 
   // The stale first commit's reconciliation read settles with fresh server
   // truth e2 ({n:100}). The stale commit must reconcile server state but must
@@ -819,16 +692,13 @@ test("a stale commit after rollback and same-id retry keeps the retry overlay ac
   await flush();
 
   const settled = handle.snapshot();
-  assert.deepEqual(settled.serverData, { n: 100 }, "the commit's fresh server truth folds");
-  assert.equal(settled.etag, "e2");
-  assert.equal(settled.optimistic, true, "the retry overlay survives the stale commit");
+  assert.deepEqual(settled.serverData, { n: 100 }, "the commit's fresh server truth folds"); assert.equal(settled.etag, "e2"); assert.equal(settled.optimistic, true, "the retry overlay survives the stale commit");
   assert.deepEqual(settled.data, { n: 200 }, "retry overlay (+100) recomposes over reconciled server 100");
 
   // The id map now points at the retry record: rolling back the id removes
   // exactly the retry overlay and returns to server truth.
   store.rollbackMutation("op-1");
-  assert.deepEqual(handle.snapshot().data, { n: 100 });
-  assert.equal(handle.snapshot().optimistic, false);
+  assert.deepEqual(handle.snapshot().data, { n: 100 }); assert.equal(handle.snapshot().optimistic, false);
   await assert.rejects(store.commitMutation("op-1"), /unknown optimistic mutation/);
 
   release();
@@ -850,11 +720,7 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(clock, cf.fetcher);
-  const handle = store.register<{ n: number }>({
-    url: "/api/topics-r3-1",
-    normalize: normalizeNumber,
-    topics: ["topics-r3"],
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/topics-r3-1", normalize: normalizeNumber, topics: ["topics-r3"], });
   const release = handle.retain();
   cf.resolve(0, jsonOk({ n: 1 }, "e1"));
   await flush();
@@ -867,20 +733,12 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
     seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
   });
 
-  const id = store.applyOptimistic(
-    "/api/topics-r3-1",
-    (d) => ({ n: d.n + 10 }),
-    { id: "op-r3-1" },
-  );
-  assert.equal(id, "op-r3-1");
-  assert.deepEqual(handle.snapshot().data, { n: 11 });
-  assert.deepEqual(seen, [11]);
+  const id = store.applyOptimistic( "/api/topics-r3-1", (d) => ({ n: d.n + 10 }), { id: "op-r3-1" }, );
+  assert.equal(id, "op-r3-1"); assert.deepEqual(handle.snapshot().data, { n: 11 }); assert.deepEqual(seen, [11]);
 
   // Call 1: the commit's quiet fresh (no-cache) reconciliation read.
   const commit = store.commitMutation("op-r3-1");
-  assert.equal(cf.requests.length, 2);
-  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
-  assert.equal(cf.calls[1].signal.aborted, false);
+  assert.equal(cf.requests.length, 2); assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache"); assert.equal(cf.calls[1].signal.aborted, false);
 
   // Call 2: a fresh replacement read driven by an explicit fresh refresh.
   // Under the R2 P1-2 coalescing rule a topic invalidation while a fresh read
@@ -890,9 +748,7 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
   // aborts the commit's read (call 1).
   const replacement = handle.refresh({ fresh: true });
   replacement.catch(() => undefined);
-  assert.equal(cf.requests.length, 3);
-  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
-  assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
+  assert.equal(cf.requests.length, 3); assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache"); assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
 
   // The aborted commit read settles as a supersession (a real fetch rejects
   // with AbortError once its signal aborts; the controlled harness settles
@@ -907,10 +763,8 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
   await flush();
 
   const failed = handle.snapshot();
-  assert.equal(failed.status, "ready", "the previously loaded resource stays ready");
-  assert.equal(failed.error?.message, "HTTP 503: upstream unavailable");
-  assert.equal(failed.optimistic, true, "the optimistic overlay survives the replacement 503");
-  assert.deepEqual(failed.data, { n: 11 }, "snapshot must not revert to the stale cached server {n:1}");
+  assert.equal(failed.status, "ready", "the previously loaded resource stays ready"); assert.equal(failed.error?.message, "HTTP 503: upstream unavailable");
+  assert.equal(failed.optimistic, true, "the optimistic overlay survives the replacement 503"); assert.deepEqual(failed.data, { n: 11 }, "snapshot must not revert to the stale cached server {n:1}");
   assert.deepEqual(failed.serverData, { n: 1 });
   // apply publish (11) + the 503 error publish recomposing the overlay (11).
   assert.deepEqual(seen, [11, 11]);
@@ -925,12 +779,8 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
   await flush();
 
   const recovered = handle.snapshot();
-  assert.deepEqual(recovered.serverData, { n: 50 });
-  assert.equal(recovered.etag, "e3");
-  assert.equal(recovered.error, null);
-  assert.equal(recovered.optimistic, false, "the overlay is removed by the successful retry");
-  assert.deepEqual(recovered.data, { n: 50 });
-  assert.deepEqual(seen, [11, 11, 50]);
+  assert.deepEqual(recovered.serverData, { n: 50 }); assert.equal(recovered.etag, "e3"); assert.equal(recovered.error, null); assert.equal(recovered.optimistic, false, "the overlay is removed by the successful retry");
+  assert.deepEqual(recovered.data, { n: 50 }); assert.deepEqual(seen, [11, 11, 50]);
 
   release();
   store.dispose();
@@ -940,11 +790,7 @@ test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(clock, cf.fetcher);
-  const handle = store.register<{ n: number }>({
-    url: "/api/topics-r3-2",
-    normalize: normalizeNumber,
-    topics: ["topics-r3-2"],
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/topics-r3-2", normalize: normalizeNumber, topics: ["topics-r3-2"], });
   const release = handle.retain();
   cf.resolve(0, jsonOk({ n: 1 }, "e1"));
   await flush();
@@ -954,11 +800,7 @@ test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server
     seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
   });
 
-  const id = store.applyOptimistic(
-    "/api/topics-r3-2",
-    (d) => ({ n: d.n + 10 }),
-    { id: "op-r3-2" },
-  );
+  const id = store.applyOptimistic( "/api/topics-r3-2", (d) => ({ n: d.n + 10 }), { id: "op-r3-2" }, );
   assert.equal(id, "op-r3-2");
 
   const commit = store.commitMutation("op-r3-2");
@@ -968,8 +810,7 @@ test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server
   // read instead of going through the P1-2 burst-coalescing kick path.
   const replacement = handle.refresh({ fresh: true });
   replacement.catch(() => undefined);
-  assert.equal(cf.requests.length, 3);
-  assert.equal(cf.calls[1].signal.aborted, true);
+  assert.equal(cf.requests.length, 3); assert.equal(cf.calls[1].signal.aborted, true);
 
   cf.reject(1, abortError());
   await flush();
@@ -980,9 +821,7 @@ test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server
   await flush();
 
   const settled = handle.snapshot();
-  assert.deepEqual(settled.serverData, { n: 200 }, "the replacement server truth folds");
-  assert.equal(settled.etag, "e3");
-  assert.equal(settled.optimistic, false, "the captured overlay is removed after reconciliation");
+  assert.deepEqual(settled.serverData, { n: 200 }, "the replacement server truth folds"); assert.equal(settled.etag, "e3"); assert.equal(settled.optimistic, false, "the captured overlay is removed after reconciliation");
   assert.deepEqual(settled.data, { n: 200 });
   // apply publish → 11; the replacement fold publishes with the overlay
   // STILL present over the new server → 210 (never the stale revert to 1);
@@ -1000,39 +839,26 @@ test("R3-3: dispose during an in-flight commit rejects AbortError, keeps the ove
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(clock, cf.fetcher);
-  const handle = store.register<{ n: number }>({
-    url: "/api/dispose-r3",
-    normalize: normalizeNumber,
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/dispose-r3", normalize: normalizeNumber, });
   const release = handle.retain();
   cf.resolve(0, jsonOk({ n: 1 }, "e1"));
   await flush();
   assert.deepEqual(handle.snapshot().data, { n: 1 });
 
-  const id = store.applyOptimistic(
-    "/api/dispose-r3",
-    (d) => ({ n: d.n + 10 }),
-    { id: "op-r3-dispose" },
-  );
-  assert.equal(id, "op-r3-dispose");
-  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  const id = store.applyOptimistic( "/api/dispose-r3", (d) => ({ n: d.n + 10 }), { id: "op-r3-dispose" }, );
+  assert.equal(id, "op-r3-dispose"); assert.deepEqual(handle.snapshot().data, { n: 11 });
 
   const commit = store.commitMutation("op-r3-dispose");
-  assert.equal(cf.requests.length, 2);
-  assert.equal(cf.calls[1].signal.aborted, false);
+  assert.equal(cf.requests.length, 2); assert.equal(cf.calls[1].signal.aborted, false);
 
   // Attach the rejection expectation before the read settles so the rejected
   // commit promise is always handled (the rejection only propagates after
   // the controlled read is settled below).
-  const commitRejects = assert.rejects(
-    commit,
-    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
-  );
+  const commitRejects = assert.rejects( commit, (error: unknown) => error instanceof DOMException && error.name === "AbortError", );
 
   const revisionAtDispose = handle.snapshot().revision;
   store.dispose();
-  assert.equal(cf.calls[1].signal.aborted, true, "dispose aborts the commit read controller");
-  assert.equal(clock.pendingTimers, 0, "dispose clears the poll timer");
+  assert.equal(cf.calls[1].signal.aborted, true, "dispose aborts the commit read controller"); assert.equal(clock.pendingTimers, 0, "dispose clears the poll timer");
 
   // A listener attached after disposal must never be called by the settling
   // cancelled commit or its promise chain.
@@ -1047,20 +873,13 @@ test("R3-3: dispose during an in-flight commit rejects AbortError, keeps the ove
   await flush();
 
   const snapshot = handle.snapshot();
-  assert.equal(snapshot.revision, revisionAtDispose, "no revision increment after disposal");
-  assert.equal(snapshot.optimistic, true, "the optimistic record is untouched");
-  assert.deepEqual(snapshot.data, { n: 11 });
+  assert.equal(snapshot.revision, revisionAtDispose, "no revision increment after disposal"); assert.equal(snapshot.optimistic, true, "the optimistic record is untouched"); assert.deepEqual(snapshot.data, { n: 11 });
   assert.equal(postDisposeEmits, 0, "zero listener emissions after dispose");
 
   // A commit started after disposal fails fast with AbortError and still
   // changes neither the overlay nor the revision.
-  await assert.rejects(
-    store.commitMutation("op-r3-dispose"),
-    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
-  );
-  assert.equal(postDisposeEmits, 0);
-  assert.equal(handle.snapshot().revision, revisionAtDispose);
-  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  await assert.rejects( store.commitMutation("op-r3-dispose"), (error: unknown) => error instanceof DOMException && error.name === "AbortError", );
+  assert.equal(postDisposeEmits, 0); assert.equal(handle.snapshot().revision, revisionAtDispose); assert.deepEqual(handle.snapshot().data, { n: 11 });
 
   release();
 });
@@ -1069,10 +888,7 @@ test("R3-4: a periodic max-age poll skips its tick while a fresh commit read is 
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(clock, cf.fetcher);
-  const handle = store.register<{ n: number }>({
-    url: "/api/poll-guard-r3",
-    normalize: normalizeNumber,
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/poll-guard-r3", normalize: normalizeNumber, });
   const release = handle.retain();
   cf.resolve(0, jsonOk({ n: 1 }, "e1"));
   await flush();
@@ -1084,24 +900,17 @@ test("R3-4: a periodic max-age poll skips its tick while a fresh commit read is 
 
   // Advance through the 2 s poll deadline while the commit read is pending.
   clock.advance(2_000);
-  assert.equal(
-    cf.requests.length,
-    2,
-    "the poll tick must skip instead of starting a max-age read that supersedes the commit",
-  );
-  assert.equal(clock.pendingTimers, 1, "the skipped tick reschedules the poll loop");
+  assert.equal( cf.requests.length, 2, "the poll tick must skip instead of starting a max-age read that supersedes the commit", ); assert.equal(clock.pendingTimers, 1, "the skipped tick reschedules the poll loop");
 
   // The commit read settles successfully and reconciles.
   cf.resolve(1, jsonOk({ n: 2 }, "e2"));
   await commit;
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(handle.snapshot().optimistic, false);
+  assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(handle.snapshot().optimistic, false);
 
   // The rescheduled poll fires on its next deadline as a normal max-age read.
   clock.advance(2_000);
-  assert.equal(cf.requests.length, 3);
-  assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
+  assert.equal(cf.requests.length, 3); assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
   cf.resolve(2, jsonOk({ n: 2 }, "e2"));
   await flush();
 
@@ -1113,11 +922,7 @@ test("R3-5/P1-2: six invalidation frames during a fresh read coalesce to one tra
   const clock = new ManualClock();
   const cf = new ControlledFetch();
   const store = makeStore(clock, cf.fetcher);
-  const handle = store.register<{ n: number }>({
-    url: "/api/burst-r3",
-    normalize: normalizeNumber,
-    topics: ["alerts"],
-  });
+  const handle = store.register<{ n: number }>({ url: "/api/burst-r3", normalize: normalizeNumber, topics: ["alerts"], });
   const release = handle.retain();
 
   // Call 0: the initial routine (max-age) read.
@@ -1133,15 +938,12 @@ test("R3-5/P1-2: six invalidation frames during a fresh read coalesce to one tra
 
   // Call 1: a pending FRESH read standing in for the first invalidation.
   const first = handle.refresh({ fresh: true });
-  assert.equal(cf.requests.length, 2);
-  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
-  assert.equal(cf.calls[1].signal.aborted, false);
+  assert.equal(cf.requests.length, 2); assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache"); assert.equal(cf.calls[1].signal.aborted, false);
 
   // Six more invalidation frames while call 1 is in flight. Under P1-2 each
   // only sets the coalescing flag: zero new requests, zero aborted reads.
   for (let i = 0; i < 6; i += 1) store.invalidateTopics("alerts");
-  assert.equal(cf.requests.length, 2, "the whole burst coalesces onto the pending fresh read");
-  assert.equal(cf.calls[1].signal.aborted, false, "the in-flight fresh read is not cancelled");
+  assert.equal(cf.requests.length, 2, "the whole burst coalesces onto the pending fresh read"); assert.equal(cf.calls[1].signal.aborted, false, "the in-flight fresh read is not cancelled");
 
   // Call 1 publishes; its finally microtask schedules exactly one trailing
   // fresh read (call 2).
@@ -1150,20 +952,14 @@ test("R3-5/P1-2: six invalidation frames during a fresh read coalesce to one tra
   await flush();
   await flush();
 
-  assert.equal(cf.requests.length, 3, "exactly one trailing fresh read follows the burst");
-  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
-  assert.equal(cf.calls[2].signal.aborted, false);
-  assert.deepEqual(handle.snapshot().data, { n: 2 });
-  assert.equal(handle.snapshot().etag, "e2");
-  assert.deepEqual(seen, [2], "call 1's non-quiet fold publishes n=2 exactly once");
+  assert.equal(cf.requests.length, 3, "exactly one trailing fresh read follows the burst"); assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache"); assert.equal(cf.calls[2].signal.aborted, false);
+  assert.deepEqual(handle.snapshot().data, { n: 2 }); assert.equal(handle.snapshot().etag, "e2"); assert.deepEqual(seen, [2], "call 1's non-quiet fold publishes n=2 exactly once");
 
   // The trailing read converges to the latest server state.
   cf.resolve(2, jsonOk({ n: 3 }, "e3"));
   await flush();
   await flush();
-  assert.deepEqual(handle.snapshot().data, { n: 3 });
-  assert.equal(handle.snapshot().etag, "e3");
-  assert.deepEqual(seen, [2, 3]);
+  assert.deepEqual(handle.snapshot().data, { n: 3 }); assert.equal(handle.snapshot().etag, "e3"); assert.deepEqual(seen, [2, 3]);
 
   // Settling the converging read must not spawn yet another trailing read.
   await flush();

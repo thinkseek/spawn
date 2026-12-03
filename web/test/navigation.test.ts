@@ -17,46 +17,30 @@ import {
 import { agentGroupLabel } from "../src/ordering.ts";
 
 test("side-tab taxonomy: four core views, Cost and Hardware, two diagnostics", () => {
-  assert.deepEqual(PRIMARY_VIEWS, ["fleet", "missions", "agents", "features"]);
-  assert.deepEqual(SECONDARY_VIEWS, ["cost", "hardware"]);
-  assert.deepEqual(DIAGNOSTIC_VIEWS, ["scorecard", "grading"]);
+  assert.deepEqual(PRIMARY_VIEWS, ["fleet", "missions", "agents", "features"]); assert.deepEqual(SECONDARY_VIEWS, ["cost", "hardware"]); assert.deepEqual(DIAGNOSTIC_VIEWS, ["scorecard", "grading"]);
 
   const combined = [...PRIMARY_VIEWS, ...SECONDARY_VIEWS, ...DIAGNOSTIC_VIEWS];
-  assert.equal(new Set(combined).size, combined.length, "no duplicate view ids across tiers");
-  assert.deepEqual(NAV_ENTRIES.map((entry) => entry.id), combined);
+  assert.equal(new Set(combined).size, combined.length, "no duplicate view ids across tiers"); assert.deepEqual(NAV_ENTRIES.map((entry) => entry.id), combined);
   // Sessions has its own entry; Show is never listed.
   for (const unlisted of ["sessions", "show"] as const) {
     assert.equal(combined.includes(unlisted), false, unlisted);
   }
 
-  assert.equal(isDiagnosticView("fleet"), false);
-  assert.equal(isDiagnosticView("cost"), false);
-  assert.equal(isDiagnosticView("scorecard"), true);
-  assert.equal(isDiagnosticView("grading"), true);
+  assert.equal(isDiagnosticView("fleet"), false); assert.equal(isDiagnosticView("cost"), false); assert.equal(isDiagnosticView("scorecard"), true); assert.equal(isDiagnosticView("grading"), true);
 
-  assert.equal(shouldExpandDiagnostics("closed", "fleet"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "missions"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "grading"), true);
-  assert.equal(shouldExpandDiagnostics("closed", "scorecard"), true);
-  assert.equal(shouldExpandDiagnostics("open", "fleet"), true);
+  assert.equal(shouldExpandDiagnostics("closed", "fleet"), false); assert.equal(shouldExpandDiagnostics("closed", "missions"), false); assert.equal(shouldExpandDiagnostics("closed", "grading"), true);
+  assert.equal(shouldExpandDiagnostics("closed", "scorecard"), true); assert.equal(shouldExpandDiagnostics("open", "fleet"), true);
   // Explicit user toggle overrides diagnostic-route auto-expand
-  assert.equal(shouldExpandDiagnostics("closed", "grading", "closed"), false);
-  assert.equal(shouldExpandDiagnostics("open", "grading", "closed"), false);
-  assert.equal(shouldExpandDiagnostics("closed", "fleet", "open"), true);
+  assert.equal(shouldExpandDiagnostics("closed", "grading", "closed"), false); assert.equal(shouldExpandDiagnostics("open", "grading", "closed"), false); assert.equal(shouldExpandDiagnostics("closed", "fleet", "open"), true);
 });
 
 test("retired routes land on their successors; live routes round-trip through the hash", () => {
-  assert.deepEqual(routeFromHash("#/rsi"), { view: "missions", detail: null });
-  assert.deepEqual(routeFromHash("#/coverage"), { view: "features", detail: "coverage" });
-  assert.deepEqual(routeFromHash("#/coverage?mission=4"), { view: "features", detail: "coverage" });
-  assert.deepEqual(routeFromHash("#/alerts"), { view: "fleet", detail: null });
-  assert.deepEqual(routeFromHash("#/storage"), { view: "hardware", detail: null });
-  assert.equal(retiredRoute("#/rsix"), null, "only the exact retired path");
+  assert.deepEqual(routeFromHash("#/rsi"), { view: "missions", detail: null }); assert.deepEqual(routeFromHash("#/coverage"), { view: "features", detail: "coverage" });
+  assert.deepEqual(routeFromHash("#/coverage?mission=4"), { view: "features", detail: "coverage" }); assert.deepEqual(routeFromHash("#/alerts"), { view: "fleet", detail: null });
+  assert.deepEqual(routeFromHash("#/storage"), { view: "hardware", detail: null }); assert.equal(retiredRoute("#/rsix"), null, "only the exact retired path");
   assert.deepEqual(RETIRED_ROUTES.map((entry) => entry.hash), ["#/rsi", "#/coverage", "#/alerts", "#/storage"]);
   // The redirect is written back as the successor's own hash.
-  assert.equal(hashFor(routeFromHash("#/coverage")), "#/features/coverage");
-  assert.equal(hashFor(routeFromHash("#/rsi")), "#/missions");
-  assert.equal(hashFor(routeFromHash("#/storage")), "#/hardware");
+  assert.equal(hashFor(routeFromHash("#/coverage")), "#/features/coverage"); assert.equal(hashFor(routeFromHash("#/rsi")), "#/missions"); assert.equal(hashFor(routeFromHash("#/storage")), "#/hardware");
   assert.equal(hashFor(routeFromHash("#/alerts")), "#/fleet");
 
   for (const hash of [
@@ -74,31 +58,23 @@ test("retired routes land on their successors; live routes round-trip through th
     assert.equal(hashFor(routeFromHash(hash)), hash, hash);
   }
   const agent = routeFromHash("#/fleet/session%2Fa");
-  assert.deepEqual(agent, { view: "fleet", detail: "session/a" });
-  assert.equal(hashFor(agent), "#/fleet/session%2Fa");
-  assert.deepEqual(routeFromHash("#/agents/host%3Aw1"), { view: "agents", detail: "host:w1" });
+  assert.deepEqual(agent, { view: "fleet", detail: "session/a" }); assert.equal(hashFor(agent), "#/fleet/session%2Fa"); assert.deepEqual(routeFromHash("#/agents/host%3Aw1"), { view: "agents", detail: "host:w1" });
   // A session link (Grading's episode rows) keeps its session through the hash.
   const session = routeFromHash("#/sessions/sess%2F42");
-  assert.deepEqual(session, { view: "sessions", detail: "sess/42" });
-  assert.equal(hashFor(session), "#/sessions/sess%2F42");
+  assert.deepEqual(session, { view: "sessions", detail: "sess/42" }); assert.equal(hashFor(session), "#/sessions/sess%2F42");
   // Show keeps its own options and stays reachable unlisted.
-  assert.deepEqual(routeFromHash("#/show?present"), { view: "show", detail: null });
-  assert.equal(hashFor({ view: "show", detail: null }, "#/show?present"), "#/show?present");
-  assert.deepEqual(routeFromHash("#/nowhere"), { view: "fleet", detail: null });
-  assert.deepEqual(routeFromHash(""), { view: "fleet", detail: null });
+  assert.deepEqual(routeFromHash("#/show?present"), { view: "show", detail: null }); assert.equal(hashFor({ view: "show", detail: null }, "#/show?present"), "#/show?present");
+  assert.deepEqual(routeFromHash("#/nowhere"), { view: "fleet", detail: null }); assert.deepEqual(routeFromHash(""), { view: "fleet", detail: null });
 });
 
 test("#/sessions deep links: every detail is URI-encoded on the way out and decoded on the way in", () => {
-  assert.deepEqual(routeFromHash("#/sessions"), { view: "sessions", detail: null });
-  assert.equal(hashFor({ view: "sessions", detail: null }), "#/sessions");
+  assert.deepEqual(routeFromHash("#/sessions"), { view: "sessions", detail: null }); assert.equal(hashFor({ view: "sessions", detail: null }), "#/sessions");
   for (const id of ["sess_42", "sess/42", "host:w1 #3", "会话-甲", "a?b=c&d", "100%"]) {
     const hash = hashFor({ view: "sessions", detail: id });
-    assert.equal(hash, `#/sessions/${encodeURIComponent(id)}`, id);
-    assert.deepEqual(routeFromHash(hash), { view: "sessions", detail: id }, id);
+    assert.equal(hash, `#/sessions/${encodeURIComponent(id)}`, id); assert.deepEqual(routeFromHash(hash), { view: "sessions", detail: id }, id);
   }
   // The same holds for every view with a sub-path.
-  assert.deepEqual(routeFromHash(hashFor({ view: "fleet", detail: "s 1/2" })), { view: "fleet", detail: "s 1/2" });
-  assert.deepEqual(routeFromHash(hashFor({ view: "agents", detail: "node:w#1" })), { view: "agents", detail: "node:w#1" });
+  assert.deepEqual(routeFromHash(hashFor({ view: "fleet", detail: "s 1/2" })), { view: "fleet", detail: "s 1/2" }); assert.deepEqual(routeFromHash(hashFor({ view: "agents", detail: "node:w#1" })), { view: "agents", detail: "node:w#1" });
   assert.equal(hashFor({ view: "features", detail: "coverage" }), "#/features/coverage");
   // A sub-path that does not decode is dropped, never thrown.
   assert.deepEqual(routeFromHash("#/sessions/%E0%A4%A"), { view: "sessions", detail: null });
@@ -117,58 +93,33 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   const uiSrc = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
   const prefetchSrc = readFileSync(new URL("../src/routePrefetch.ts", import.meta.url), "utf8");
 
-  assert.equal(appSrc.includes("<OpenAlerts"), false, "global OpenAlerts red bar must be removed");
-  assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
+  assert.equal(appSrc.includes("<OpenAlerts"), false, "global OpenAlerts red bar must be removed"); assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
   // Home and its badge read one model, the server's (`GET /api/home`).
   // Wave 5 / #472 adopts that read onto the shared ResourceStore singleton:
   // App consumes the `useHomePoll` binding (same PollResult shape) instead of
   // the ad-hoc `usePoll("home", fetchHome)` call, so there is still exactly
   // one Home read and no alerts/approvals read of their own.
-  assert.ok(
-    appSrc.includes('useHomePoll(view === "fleet" ? 5_000 : 15_000)'),
-    "App reads Home's one model through useHomePoll",
-  );
-  assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding");
-  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
+  assert.ok( appSrc.includes('useHomePoll(view === "fleet" ? 5_000 : 15_000)'), "App reads Home's one model through useHomePoll", );
+  assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding"); assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
   const homeResourceSrc = readFileSync(new URL("../src/homeResource.ts", import.meta.url), "utf8");
   assert.match(homeResourceSrc, /useResource<Home>\(appStore, HOME_URL\)/);
   const appStoreSrc = readFileSync(new URL("../src/appStore.ts", import.meta.url), "utf8");
   assert.ok(appStoreSrc.includes("url: HOME_URL"), "appStore registers the /api/home resource");
-  assert.ok(
-    appStoreSrc.includes('topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"]'),
-    "Home resource is woken by its six SSE topics",
-  );
-  assert.equal((appSrc.match(/usePoll\("alerts/g) ?? []).length, 0);
+  assert.ok( appStoreSrc.includes('topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"]'), "Home resource is woken by its six SSE topics", ); assert.equal((appSrc.match(/usePoll\("alerts/g) ?? []).length, 0);
   assert.equal((appSrc.match(/usePoll\("approvals"/g) ?? []).length, 0);
   for (const gone of ["needsYou", "actionableHomeNeeds", "mergeActions", "missingAlwaysOn", "fetchAlerts,", "openAlerts", "actionableAlerts", "AlertsView", "StorageTreeView", "RsiView", "CoveragePage"]) {
     assert.equal(appSrc.includes(gone), false, `App drops ${gone}`);
   }
   // Show is reachable but never warmed or listed.
-  assert.equal(/show: loadShowView/.test(appSrc), false);
-  assert.equal(prefetchSrc.includes('"show"'), false);
+  assert.equal(/show: loadShowView/.test(appSrc), false); assert.equal(prefetchSrc.includes('"show"'), false);
 
   for (const gone of ["GroupedSessions", "SessionRow", "window.location.host", "rsiPhase", "phaseStyle", "openAlerts", "DIAGNOSTIC_VIEWS.length", "rsi/Phase"]) {
     assert.equal(sidebarSrc.includes(gone), false, `Sidebar drops ${gone}`);
   }
-  assert.ok(sidebarSrc.includes('item("sessions")'), "Sessions keeps its own nav entry");
-  assert.ok(sidebarSrc.includes("LocaleSwitch"), "Sidebar and MobileNav expose 1-click locale switcher");
-  assert.equal(
-    sidebarSrc.includes("overflow-x-auto"),
-    false,
-    "MobileNav must not use a horizontal scrolling tab bar",
-  );
-  assert.ok(
-    sidebarSrc.includes('aria-modal="true"') &&
-      sidebarSrc.includes("closeBtnRef") &&
-      sidebarSrc.includes("triggerRef"),
-    "MobileNav renders an accessible drawer with open/close focus management",
-  );
-  assert.ok(
-    sidebarSrc.includes("compactBadge") &&
-      sidebarSrc.includes("<ThemeSwitch compact") &&
-      sidebarSrc.includes("iconOnly"),
-    "Collapsed rail preserves Home badge, ThemeSwitch, and SignOut controls",
-  );
+  assert.ok(sidebarSrc.includes('item("sessions")'), "Sessions keeps its own nav entry"); assert.ok(sidebarSrc.includes("LocaleSwitch"), "Sidebar and MobileNav expose 1-click locale switcher");
+  assert.equal( sidebarSrc.includes("overflow-x-auto"), false, "MobileNav must not use a horizontal scrolling tab bar", );
+  assert.ok( sidebarSrc.includes('aria-modal="true"') && sidebarSrc.includes("closeBtnRef") && sidebarSrc.includes("triggerRef"), "MobileNav renders an accessible drawer with open/close focus management", );
+  assert.ok( sidebarSrc.includes("compactBadge") && sidebarSrc.includes("<ThemeSwitch compact") && sidebarSrc.includes("iconOnly"), "Collapsed rail preserves Home badge, ThemeSwitch, and SignOut controls", );
   // The mobile header holds the drawer trigger, the title and Master only;
   // locale, theme and sign-out live at the drawer's foot.
   const mobile = sidebarSrc.slice(sidebarSrc.indexOf("export const MobileNav"), sidebarSrc.indexOf("export function LocaleSwitch"));
@@ -184,8 +135,7 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   assert.match(uiSrc, /export function useNow\(intervalMs = 1_000\): number/);
   for (const file of ["components/fleet/FleetView.tsx", "components/scorecard/ScorecardView.tsx", "components/missions/MissionsView.tsx"]) {
     const src = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
-    assert.match(src, /import \{[^}]*\buseNow\b[^}]*\} from "\.\.\/ui";/, `${file} takes useNow from ../ui`);
-    assert.equal(src.includes("rsi/Phase"), false, `${file} has no rsi/Phase import`);
+    assert.match(src, /import \{[^}]*\buseNow\b[^}]*\} from "\.\.\/ui";/, `${file} takes useNow from ../ui`); assert.equal(src.includes("rsi/Phase"), false, `${file} has no rsi/Phase import`);
   }
 });
 
@@ -202,26 +152,20 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
   for (const gone of ["FleetDetailsSection", "MasterComposer", "actionItems.length", "ApprovalsQueue"]) {
     assert.ok(!fleetView.includes(gone), `FleetView drops ${gone}`);
   }
-  assert.ok(!homeView.includes("MasterComposer") && !homeView.includes("NeedsYou"));
-  assert.equal((homeView.match(/<ActionRequired/g) ?? []).length, 1, "one Action Required card");
+  assert.ok(!homeView.includes("MasterComposer") && !homeView.includes("NeedsYou")); assert.equal((homeView.match(/<ActionRequired/g) ?? []).length, 1, "one Action Required card");
   assert.ok(!fleetView.includes("<ActionRequired"), "drawn once, by HomeView");
   // The card shows the server's one folded queue, and the sidebar badge is
   // that queue's own count.
-  assert.match(homeView, /items=\{home\.action_required\.items\}/);
-  assert.match(homeView, /actCount=\{home\.action_required\.act_count\}/);
+  assert.match(homeView, /items=\{home\.action_required\.items\}/); assert.match(homeView, /actCount=\{home\.action_required\.act_count\}/);
   const app = read("App.tsx");
-  assert.match(app, /count: home\.data\?\.action_required\.act_count \?\? 0/);
-  assert.ok(!action.includes("mergeActions"), "nothing is folded in the page");
+  assert.match(app, /count: home\.data\?\.action_required\.act_count \?\? 0/); assert.ok(!action.includes("mergeActions"), "nothing is folded in the page");
   for (const gone of ["KeyCap", "showJudgeHint", "`presses ", "No prompt on its pane", "the queue is read again"]) {
     assert.ok(!action.includes(gone), `ActionRequired drops ${gone}`);
   }
   // A web Resume replaces its CLI twin.
-  assert.match(action, /capability\.kind === "resume_mission" && \(\s*<ResumeButton/);
-  assert.match(action, /capability\.kind === "read_only" && <CopyCommand/);
+  assert.match(action, /capability\.kind === "resume_mission" && \(\s*<ResumeButton/); assert.match(action, /capability\.kind === "read_only" && <CopyCommand/);
   // Hero tiles open the page that answers them.
-  assert.match(home, /<a href="#\/hardware" className=\{cx\(TILE/);
-  assert.ok(!home.includes("nodesTotal"), "the node count is the server's topology");
-  assert.ok(!home.includes('"Feature Map"'), "Mission card has no Feature Map button");
+  assert.match(home, /<a href="#\/hardware" className=\{cx\(TILE/); assert.ok(!home.includes("nodesTotal"), "the node count is the server's topology"); assert.ok(!home.includes('"Feature Map"'), "Mission card has no Feature Map button");
   // One Master entry: the drawer, without its manual, and no mobile-drawer twin.
   for (const gone of ["IndexedDB", "• 消息通过", "Modes: auto", "(Master Control)"]) {
     assert.ok(!drawer.includes(gone), `MasterDrawer drops ${gone}`);
@@ -229,8 +173,6 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
   for (const gone of ["可直达主控", "幂等去重已接收", "#${verdict.command_id}"]) {
     assert.ok(!composer.includes(gone), `MasterComposer drops ${gone}`);
   }
-  assert.match(composer, /modeText\(option, locale\)\.label/);
-  assert.match(composer, /"已送达", "Delivered"/);
-  assert.match(composer, /"离线待发送", "Offline, will send"/);
+  assert.match(composer, /modeText\(option, locale\)\.label/); assert.match(composer, /"已送达", "Delivered"/); assert.match(composer, /"离线待发送", "Offline, will send"/);
   assert.equal((sidebar.match(/"发消息给主控", "Message Master"\)\}<\/span>/g) ?? []).length, 1, "only the desktop rail's labelled Master button");
 });
