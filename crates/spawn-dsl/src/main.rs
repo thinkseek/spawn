@@ -1,0 +1,228 @@
+//! CLI entrypoint for `spawn-dsl` (`FoldSpec` and `GateSpec` compiler & zero-drift checker).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use spawn_dsl::fold::compile_fold_spec;
+use spawn_dsl::gate_spec::compile_gate_spec;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("fold"), Some("compile")) => run_fold(&args[2..], false),
+        (Some("fold"), Some("check")) => run_fold(&args[2..], true),
+        (Some("gate"), Some("compile")) => run_gate(&args[2..], false),
+        (Some("gate"), Some("check")) => run_gate(&args[2..], true),
+        _ => {
+            eprintln!("spawn-dsl: unknown subcommand");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+Usage:
+  spawn-dsl fold compile <spec.fold> --out-dir <dir>
+  spawn-dsl fold check <spec.fold> --out-dir <dir>
+  spawn-dsl gate compile <spec.gate> --out-dir <dir>
+  spawn-dsl gate check <spec.gate> --out-dir <dir>"
+    );
+}
+
+fn parse_spec_and_outdir(args: &[String]) -> Result<(PathBuf, PathBuf), String> {
+    let mut spec_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--out-dir" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("--out-dir requires a directory path".to_string());
+            };
+            out_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}`"));
+        } else if spec_path.is_none() {
+            spec_path = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(format!("unexpected positional argument `{arg}`"));
+        }
+    }
+    let spec = spec_path.ok_or_else(|| "missing spec path".to_string())?;
+    let out = out_dir.ok_or_else(|| "missing --out-dir <dir>".to_string())?;
+    Ok((spec, out))
+}
+
+fn spec_stem(path: &Path) -> Result<String, String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("cannot determine file stem for `{}`", path.display()))
+}
+
+fn read_spec_source(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| format!("failed to read `{}`: {err}", path.display()))
+}
+
+fn write_artifact(path: &Path, content: &str, executable: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+    }
+    fs::write(path, content)
+        .map_err(|err| format!("failed to write `{}`: {err}", path.display()))?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)
+            .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)
+            .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok(())
+}
+
+fn check_artifact(path: &Path, expected: &str) -> Result<(), String> {
+    let actual = fs::read_to_string(path)
+        .map_err(|err| format!("drift: missing or unreadable `{}` ({err})", path.display()))?;
+    if actual != expected {
+        return Err(format!(
+            "drift: `{}` differs from compiled spec output",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn emit_or_check(artifacts: &[(PathBuf, String, bool)], check_only: bool) -> ExitCode {
+    if check_only {
+        for (path, expected, _) in artifacts {
+            if let Err(err) = check_artifact(path, expected) {
+                eprintln!("spawn-dsl: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    for (path, content, executable) in artifacts {
+        if let Err(err) = write_artifact(path, content, *executable) {
+            eprintln!("spawn-dsl: {err}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_fold(args: &[String], check_only: bool) -> ExitCode {
+    let (spec_path, out_dir) = match parse_spec_and_outdir(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("spawn-dsl fold: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let stem = match spec_stem(&spec_path) {
+        Ok(stem) => stem,
+        Err(err) => {
+            eprintln!("spawn-dsl fold: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let src = match read_spec_source(&spec_path) {
+        Ok(src) => src,
+        Err(err) => {
+            eprintln!("spawn-dsl fold: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let compiled = match compile_fold_spec(&src) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            eprintln!(
+                "spawn-dsl fold: compile error in `{}`: {err}",
+                spec_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let artifacts = [
+        (out_dir.join(format!("{stem}.sql")), compiled.sql, false),
+        (out_dir.join(format!("{stem}.rs")), compiled.rust, false),
+        (
+            out_dir.join(format!("{stem}.ts")),
+            compiled.typescript,
+            false,
+        ),
+    ];
+    emit_or_check(&artifacts, check_only)
+}
+
+fn run_gate(args: &[String], check_only: bool) -> ExitCode {
+    let (spec_path, out_dir) = match parse_spec_and_outdir(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("spawn-dsl gate: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let stem = match spec_stem(&spec_path) {
+        Ok(stem) => stem,
+        Err(err) => {
+            eprintln!("spawn-dsl gate: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let src = match read_spec_source(&spec_path) {
+        Ok(src) => src,
+        Err(err) => {
+            eprintln!("spawn-dsl gate: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let bundle = match compile_gate_spec(&src) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            eprintln!(
+                "spawn-dsl gate: compile error in `{}`: {err}",
+                spec_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let mut ir_json = match serde_json::to_string_pretty(&bundle.ir) {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            eprintln!("spawn-dsl gate: serialize IR failed: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    ir_json.push('\n');
+    let artifacts = [
+        (out_dir.join(format!("{stem}.ir.json")), ir_json, false),
+        (out_dir.join(format!("{stem}.sh")), bundle.posix_sh, true),
+    ];
+    emit_or_check(&artifacts, check_only)
+}

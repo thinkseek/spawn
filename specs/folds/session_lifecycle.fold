@@ -1,0 +1,72 @@
+protocol SessionLifecycle version 1 {
+    enum SessionPhase { Idle, Working, Stopping, Stopped }
+
+    enum StopOutcome { Succeeded, Failed }
+
+    event turn_started {
+        session_id: String;
+        turn: Int;
+        at_ms: TimestampMs;
+    }
+
+    event turn_completed {
+        session_id: String;
+        turn: Int;
+        at_ms: TimestampMs;
+    }
+
+    event stop_requested effect {
+        session_id: String;
+        command_id: String;
+        at_ms: TimestampMs;
+    }
+
+    event stop_confirmed outcome_of(stop_requested) {
+        session_id: String;
+        command_id: String;
+        outcome: StopOutcome;
+        at_ms: TimestampMs;
+    }
+
+    state SessionView {
+        phase: SessionPhase = SessionPhase.Idle;
+        active_turn: Int = 0;
+        last_stop_command_id: Option<String> = null;
+        last_stop_outcome: Option<StopOutcome> = null;
+        updated_at_ms: TimestampMs = 0;
+    }
+
+    fold on turn_started {
+        set phase = SessionPhase.Working;
+        set active_turn = event.turn;
+        set updated_at_ms = event.at_ms;
+    }
+
+    fold on turn_completed {
+        when state.phase == SessionPhase.Working;
+        set phase = SessionPhase.Idle;
+        set updated_at_ms = event.at_ms;
+    }
+
+    fold on stop_requested {
+        set phase = SessionPhase.Stopping;
+        set last_stop_command_id = event.command_id;
+        set updated_at_ms = event.at_ms;
+    }
+
+    fold on stop_confirmed {
+        when event.outcome == StopOutcome.Succeeded;
+        set phase = SessionPhase.Stopped;
+        set last_stop_command_id = event.command_id;
+        set last_stop_outcome = event.outcome;
+        set updated_at_ms = event.at_ms;
+    }
+
+    invariant require_stop_outcome {
+        require_outcome stop_requested -> stop_confirmed;
+    }
+
+    invariant no_phantom_stop {
+        forbid_unrecorded_transition phase == SessionPhase.Stopped without stop_confirmed;
+    }
+}

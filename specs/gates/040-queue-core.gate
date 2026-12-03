@@ -1,0 +1,11 @@
+scenario "040-queue-core" {
+    env SPAWN_LOG = "off";
+
+    step "enqueue user prompt" {
+        submit agent="agent_040_queue_core" session="session_040_queue_core" action="{\"type\":\"input\",\"text\":\"check queue\"}";
+        tick_until session="session_040_queue_core" state="working" timeout_s=10;
+        run "$SPAWN_BIN" "version";
+        assert_exit 0;
+        assert_stdout_contains "spawn ";
+    }
+}

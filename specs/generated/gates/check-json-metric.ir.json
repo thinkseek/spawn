@@ -1,0 +1,204 @@
+{
+  "name": "check-json-metric",
+  "flags": {
+    "ratchet": false,
+    "task_only": false
+  },
+  "env": [],
+  "steps": [
+    {
+      "label": "json assertions and metric extraction",
+      "stmts": [
+        {
+          "op": "run",
+          "argv": [
+            "python3",
+            "-c",
+            "import json; print(json.dumps({'verdict':'accepted','ok':True,'score':42,'ratio':1.5,'items':[{'id':7,'name':'alpha'}],'code':'42','flag':'true','nothing':None,'nums':[1,2],'obj':{'a':1}}))"
+          ],
+          "span": {
+            "line": 3,
+            "col": 9,
+            "start": 90,
+            "end": 93
+          }
+        },
+        {
+          "op": "assert_exit",
+          "code": 0,
+          "span": {
+            "line": 4,
+            "col": 9,
+            "start": 310,
+            "end": 321
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.verdict",
+          "expected": "accepted",
+          "span": {
+            "line": 5,
+            "col": 9,
+            "start": 333,
+            "end": 347
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.ok",
+          "expected": "true",
+          "span": {
+            "line": 6,
+            "col": 9,
+            "start": 380,
+            "end": 394
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.score",
+          "expected": "42",
+          "span": {
+            "line": 7,
+            "col": 9,
+            "start": 418,
+            "end": 432
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.ratio",
+          "expected": "1.5",
+          "span": {
+            "line": 8,
+            "col": 9,
+            "start": 457,
+            "end": 471
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.items[0].id",
+          "expected": "7",
+          "span": {
+            "line": 9,
+            "col": 9,
+            "start": 497,
+            "end": 511
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.items[0].name",
+          "expected": "alpha",
+          "span": {
+            "line": 10,
+            "col": 9,
+            "start": 541,
+            "end": 555
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.code",
+          "expected": "\"42\"",
+          "span": {
+            "line": 11,
+            "col": 9,
+            "start": 591,
+            "end": 605
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.flag",
+          "expected": "\"true\"",
+          "span": {
+            "line": 12,
+            "col": 9,
+            "start": 633,
+            "end": 647
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.nothing",
+          "expected": "null",
+          "span": {
+            "line": 13,
+            "col": 9,
+            "start": 677,
+            "end": 691
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.nums",
+          "expected": "[1,2]",
+          "span": {
+            "line": 14,
+            "col": 9,
+            "start": 720,
+            "end": 734
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.obj",
+          "expected": "{\"a\":1}",
+          "span": {
+            "line": 15,
+            "col": 9,
+            "start": 761,
+            "end": 775
+          }
+        },
+        {
+          "op": "assert_json_eq",
+          "json_path": "$.obj.a",
+          "expected": "1",
+          "span": {
+            "line": 16,
+            "col": 9,
+            "start": 805,
+            "end": 819
+          }
+        },
+        {
+          "op": "metric",
+          "name": "json_score",
+          "from_json": "$.score",
+          "span": {
+            "line": 17,
+            "col": 9,
+            "start": 843,
+            "end": 849
+          }
+        },
+        {
+          "op": "metric",
+          "name": "json_item_id",
+          "from_json": "$.items[0].id",
+          "span": {
+            "line": 18,
+            "col": 9,
+            "start": 892,
+            "end": 898
+          }
+        },
+        {
+          "op": "metric",
+          "name": "json_obj_a",
+          "from_json": "$.obj.a",
+          "span": {
+            "line": 19,
+            "col": 9,
+            "start": 949,
+            "end": 955
+          }
+        }
+      ]
+    }
+  ]
+}

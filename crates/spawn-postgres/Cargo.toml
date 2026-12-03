@@ -9,6 +9,9 @@ repository.workspace = true
 
 [dependencies]
 spawn-core.workspace = true
+# PR#399 R3 F2a: typed ExtraGcRoots classification of the five
+# spawn_remote_checkpoints digest columns for persistent GC.
+spawn-cas.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 postgres.workspace = true

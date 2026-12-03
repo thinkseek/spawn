@@ -110,6 +110,8 @@ const ALERT_TITLES: Record<string, string> = {
   message_not_taken: "A message was not taken",
   owner_request_waiting: "An owner's landing waits for its verdict",
   guardrail_out_of_range: "A guardrail is out of its range",
+  drill_failed: "A restore drill failed",
+  server_error: "A server error was recorded",
 };
 
 const ALERT_TITLES_ZH: Record<string, string> = {
@@ -131,6 +133,8 @@ const ALERT_TITLES_ZH: Record<string, string> = {
   message_not_taken: "消息未被 Agent 接收",
   owner_request_waiting: "Owner 合入请求等待裁决",
   guardrail_out_of_range: "护栏指标超出阈值",
+  drill_failed: "恢复演练失败",
+  server_error: "已记录服务器错误",
 };
 
 /** A message not taken whose evidence says Spawn has read no line of the

@@ -114,6 +114,12 @@ pub struct WatermarkStatus {
 /// The channel `spawn_append_trusted` notifies on every append.
 const CHANNEL: &str = "spawn_events";
 
+/// The channel a cost fold that changed the cost record notifies, its
+/// payload the schema of that record (`spawn_cost_record`,
+/// `spawn_cost_archive_record`; [`PostgresStore::cost_record_schema`]). A
+/// hint like [`CHANNEL`]'s, never a record.
+pub const COST_CHANNEL: &str = "spawn_cost";
+
 impl PostgresStore {
     /// Authoritative committed event frontier (`WATERMARK`), typed as
     /// [`CommittedWatermark`].
@@ -152,7 +158,14 @@ impl PostgresStore {
     /// Listen for this database's event notifications on a connection of
     /// its own ([`Listener`]).
     pub fn listen(&self) -> Result<Listener, StoreError> {
-        self.listen_channel(CHANNEL)
+        self.listen_channels(&[CHANNEL])
+    }
+
+    /// [`Self::listen`], and on the same connection for the cost record's
+    /// changes ([`COST_CHANNEL`]): what `spawn serve`'s stream tells its
+    /// pages. Read with [`Listener::heard`].
+    pub fn listen_with_cost(&self) -> Result<Listener, StoreError> {
+        self.listen_channels(&[CHANNEL, COST_CHANNEL])
     }
 
     /// Listen on a caller-chosen PostgreSQL channel on a connection of its own.
@@ -177,10 +190,10 @@ impl PostgresStore {
                 "channel name {channel:?} is not a lowercase bare identifier of at most 63 bytes"
             )));
         }
-        self.listen_channel(channel)
+        self.listen_channels(&[channel])
     }
 
-    fn listen_channel(&self, channel: &str) -> Result<Listener, StoreError> {
+    fn listen_channels(&self, channels: &[&str]) -> Result<Listener, StoreError> {
         // `listen()` opens 1 private `LISTEN` connection outside any `RoleConnPool`:
         // `spawn serve`'s single shared hub in `ServePools` therefore holds 1 pooled
         // events connection + 1 private connection, staying within the default
@@ -189,10 +202,49 @@ impl PostgresStore {
             crate::passfile::config(self.url.expose_secret(), self.options.passfile.as_deref())
                 .map_err(|error| crate::passfile_store_error(&error))?;
         let mut client = config.connect(NoTls).map_err(|error| backend(&error))?;
-        client
-            .batch_execute(&format!("listen {channel}"))
-            .map_err(|error| backend(&error))?;
+        for channel in channels {
+            client
+                .batch_execute(&format!("listen {channel}"))
+                .map_err(|error| backend(&error))?;
+        }
         Ok(Listener { client })
+    }
+}
+
+/// Maximum notifications [`Listener::hear`] processes in one pass. A burst
+/// larger than this is drained across consecutive passes instead of cloning
+/// the whole queue into a vector under one call (ADR-003 Finding 5).
+pub const HEAR_BATCH_MAX: usize = 256;
+
+/// Outcome of one bounded [`Listener::hear`] pass.
+///
+/// Notifications are classified by reference while they are popped; their
+/// channel/payload strings are never cloned. A whole burst of matching cost
+/// notices collapses to the single [`Hear::cost_changed`] flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hear {
+    /// Notifications consumed from the connection this pass (at most
+    /// [`HEAR_BATCH_MAX`]; a full batch may leave more buffered for the next
+    /// pass).
+    pub drained: usize,
+    /// At least one `spawn_events` notification was consumed: the log may
+    /// have grown and the caller should page the authoritative watermark.
+    pub event_wake: bool,
+    /// At least one `spawn_cost` notification whose payload is exactly the
+    /// schema the caller reads: the cost record changed. Any number of such
+    /// notices in the pass sets this flag once.
+    pub cost_changed: bool,
+}
+
+/// Classify one consumed notification by its borrowed channel/payload,
+/// counting it in [`Hear::drained`]. Notifications from other channels or
+/// other schemas are consumed (so the queue stays bounded) but set no flag.
+fn classify(channel: &str, payload: &str, cost_schema: &str, hear: &mut Hear) {
+    hear.drained += 1;
+    if channel == CHANNEL {
+        hear.event_wake = true;
+    } else if channel == COST_CHANNEL && payload == cost_schema {
+        hear.cost_changed = true;
     }
 }
 
@@ -230,6 +282,62 @@ impl Listener {
         Ok(received)
     }
 
+    /// One bounded hearing pass for the `spawn serve` stream.
+    ///
+    /// First consumes notifications already buffered on the connection, up
+    /// to [`HEAR_BATCH_MAX`]; when the buffer is empty and `timeout` is
+    /// nonzero, waits up to `timeout` for the first notification and then
+    /// drains the ones behind it within the same bound. Each notification is
+    /// classified in place (see [`Hear`]): `spawn_events` sets
+    /// [`Hear::event_wake`], a `spawn_cost` notice carrying exactly
+    /// `cost_schema` sets [`Hear::cost_changed`] (collapsed to one flag no
+    /// matter how many folds burst), and every other notice is counted only.
+    /// A pass that fills the batch cap leaves the remainder buffered for the
+    /// next call. A connection failure is an error: a caller acting on what
+    /// it hears must know that it can hear nothing more.
+    pub fn hear(&mut self, timeout: Duration, cost_schema: &str) -> Result<Hear, StoreError> {
+        let mut hear = Hear::default();
+        self.drain_buffered(cost_schema, &mut hear)?;
+        if hear.drained == 0 && !timeout.is_zero() {
+            let first = {
+                use fallible_iterator::FallibleIterator;
+                let mut notifications = self.client.notifications();
+                let mut waiting = notifications.timeout_iter(timeout);
+                waiting.next().map_err(|error| backend(&error))?
+            };
+            if let Some(notification) = first {
+                classify(
+                    notification.channel(),
+                    notification.payload(),
+                    cost_schema,
+                    &mut hear,
+                );
+                self.drain_buffered(cost_schema, &mut hear)?;
+            }
+        }
+        Ok(hear)
+    }
+
+    /// Consume currently buffered notifications until the batch cap or the
+    /// queue is empty, classifying each by reference.
+    fn drain_buffered(&mut self, cost_schema: &str, hear: &mut Hear) -> Result<(), StoreError> {
+        use fallible_iterator::FallibleIterator;
+        let mut notifications = self.client.notifications();
+        let mut buffered = notifications.iter();
+        while hear.drained < HEAR_BATCH_MAX {
+            let Some(notification) = buffered.next().map_err(|error| backend(&error))? else {
+                break;
+            };
+            classify(
+                notification.channel(),
+                notification.payload(),
+                cost_schema,
+                hear,
+            );
+        }
+        Ok(())
+    }
+
     /// Every notification already buffered on the connection.
     fn drain(&mut self) -> usize {
         use fallible_iterator::FallibleIterator;
@@ -248,6 +356,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use std::time::{Duration, Instant};
 
+    use super::{CHANNEL, COST_CHANNEL, HEAR_BATCH_MAX, Hear};
     use crate::PostgresStore;
 
     /// A notification ends the wait at once, another connection's append is
@@ -601,5 +710,137 @@ mod tests {
             .map(|r| i64::try_from(r.position.0).expect("i64"))
             .collect();
         assert_eq!(replayed_ids, vec![id_c, id_a]);
+    }
+
+    /// Classification is by borrowed channel/payload and collapses any number
+    /// of matching cost notices to one flag; foreign schemas and channels are
+    /// counted but set no wake flag (ADR-003 Finding 5).
+    #[test]
+    fn classify_collapses_matching_cost_and_ignores_foreign_notices() {
+        let schema = "schema_pr313";
+
+        // A whole burst of this schema's cost folds: one collapsed flag,
+        // every notice still counted.
+        let mut ours = Hear::default();
+        for _ in 0..10 {
+            super::classify(COST_CHANNEL, schema, schema, &mut ours);
+        }
+        assert_eq!(
+            ours,
+            Hear {
+                drained: 10,
+                event_wake: false,
+                cost_changed: true,
+            }
+        );
+
+        // Another schema's cost notices and unrelated channels are consumed
+        // (drained counts them) but wake neither the log nor the cost fold.
+        let mut foreign = Hear::default();
+        super::classify(COST_CHANNEL, "some_other_schema", schema, &mut foreign);
+        super::classify("spawn_other", schema, schema, &mut foreign);
+        super::classify(COST_CHANNEL, "", schema, &mut foreign);
+        assert_eq!(
+            foreign,
+            Hear {
+                drained: 3,
+                event_wake: false,
+                cost_changed: false,
+            }
+        );
+
+        // The event channel wakes the log regardless of its payload.
+        let mut events = Hear::default();
+        super::classify(CHANNEL, "42", schema, &mut events);
+        assert_eq!(
+            events,
+            Hear {
+                drained: 1,
+                event_wake: true,
+                cost_changed: false,
+            }
+        );
+
+        // A cost notice on the right channel but a different payload is a
+        // foreign schema's fold, not ours.
+        let mut wrong_payload = Hear::default();
+        super::classify(
+            COST_CHANNEL,
+            "schema_pr313_extra",
+            schema,
+            &mut wrong_payload,
+        );
+        assert!(!wrong_payload.cost_changed);
+        assert_eq!(wrong_payload.drained, 1);
+    }
+
+    /// A burst larger than [`HEAR_BATCH_MAX`] is split into bounded passes:
+    /// no pass ever reports more than the cap, the cap is actually reached,
+    /// and every notification on the listener's isolated channel is consumed
+    /// exactly once. Needs `SPAWN_TEST_DATABASE_URL`.
+    #[test]
+    fn hear_bounds_a_large_burst_to_the_batch_max() {
+        const BURST: usize = HEAR_BATCH_MAX * 2 + 144;
+        use postgres::NoTls;
+
+        let url = std::env::var(crate::testing::TEST_DATABASE_URL)
+            .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database");
+        let schema = crate::testing::TestSchema::new("wake_hear_burst");
+        let store = PostgresStore::connect_in_schema_with_options(
+            &url,
+            &schema,
+            &crate::testing::test_connect_options(),
+        )
+        .expect("migrate");
+        // The schema-unique channel isolates this burst from every parallel
+        // test sharing the database-wide spawn channels.
+        let mut listener = store.listen_on(schema.name()).expect("listen_on");
+
+        let mut notify = crate::passfile::config(&url, None)
+            .expect("config")
+            .connect(NoTls)
+            .expect("notify client");
+        // `generate_series(1, $2)` resolves to the int4 overload because the
+        // literal `1` is integer, so the bound must bind as i32. Payloads are
+        // distinct on purpose: PostgreSQL coalesces identical (channel,
+        // payload) notices produced by one transaction into a single
+        // notification, which would hide the batch splitting this test pins.
+        let burst_i32 = i32::try_from(BURST).expect("burst count fits i32");
+        notify
+            .execute(
+                "select pg_notify($1, 'burst-' || g::text) \
+                 from generate_series(1, $2) as g",
+                &[&schema.name(), &burst_i32],
+            )
+            .expect("fire the burst");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut total = 0usize;
+        let mut max_pass = 0usize;
+        while total < BURST && Instant::now() < deadline {
+            let wake = listener
+                .hear(Duration::from_millis(100), schema.name())
+                .expect("hear");
+            assert!(
+                wake.drained <= HEAR_BATCH_MAX,
+                "one pass must never process more than the batch bound"
+            );
+            max_pass = max_pass.max(wake.drained);
+            total += wake.drained;
+        }
+        assert_eq!(total, BURST, "every burst notification is consumed once");
+        assert_eq!(
+            max_pass, HEAR_BATCH_MAX,
+            "the burst must be split at the {HEAR_BATCH_MAX}-notice cap"
+        );
+
+        // The queue is now empty: a bounded wait times out with a zero pass.
+        let quiet = listener
+            .hear(Duration::from_millis(100), schema.name())
+            .expect("quiet hear");
+        assert_eq!(quiet, Hear::default());
+        drop(listener);
+        drop(notify);
+        drop(store);
     }
 }

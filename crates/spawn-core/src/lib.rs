@@ -22,6 +22,7 @@ pub mod driver_codex;
 pub mod event;
 pub mod feature_coverage;
 pub mod feature_deps;
+pub mod fold_specs;
 pub mod follow_up;
 pub mod grading;
 pub mod id;

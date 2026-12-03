@@ -54,6 +54,8 @@ pub const ENV_LISTEN: &str = "SPAWN_NODE_GATEWAY_LISTEN";
 pub const ENV_ARTIFACTS: &str = "SPAWN_NODE_ARTIFACTS";
 /// Environment variable holding the job result directory.
 pub const ENV_RESULTS: &str = "SPAWN_NODE_RESULTS";
+/// Optional D6 CAS root directory for cross-host sync (`SPAWN_NODE_GATEWAY_CAS_DIR`).
+pub const ENV_CAS_DIR: &str = "SPAWN_NODE_GATEWAY_CAS_DIR";
 /// Environment variable listing the comma-separated cell names served by this gateway.
 pub const ENV_CELLS: &str = "SPAWN_NODE_GATEWAY_CELLS";
 /// Environment variable setting an optional reverse-proxy URL path prefix.
@@ -109,6 +111,8 @@ pub struct Config {
     pub artifacts: PathBuf,
     /// Directory storing execution log and metadata files.
     pub results: PathBuf,
+    /// Optional D6 CAS root directory enabling cross-host CAS sync and checkpoints.
+    pub cas_dir: Option<PathBuf>,
     /// Cell identifiers served by this gateway instance.
     pub cells: Vec<String>,
     /// Empty, or `/` and path characters without a trailing `/`.
@@ -135,6 +139,7 @@ impl std::fmt::Debug for Config {
             .field("listen", &self.listen)
             .field("artifacts", &self.artifacts)
             .field("results", &self.results)
+            .field("cas_dir", &self.cas_dir)
             .field("cells", &self.cells)
             .field("public_prefix", &self.public_prefix)
             .field("workers", &self.workers)
@@ -195,6 +200,9 @@ impl Config {
             None => required(ENV_DATABASE_URL)?,
         };
         let mut public_prefix = env(ENV_PUBLIC_PREFIX).unwrap_or_default();
+        let mut cas_dir = env(ENV_CAS_DIR)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if let Some(value) = arg.strip_prefix("--public-prefix=") {
@@ -203,8 +211,15 @@ impl Config {
                 rest.next()
                     .ok_or("--public-prefix needs a value")?
                     .clone_into(&mut public_prefix);
+            } else if let Some(value) = arg.strip_prefix("--cas-dir=") {
+                cas_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+            } else if arg == "--cas-dir" {
+                let value = rest.next().ok_or("--cas-dir needs a value")?;
+                cas_dir = (!value.is_empty()).then(|| PathBuf::from(value));
             } else {
-                return Err(format!("unknown argument {arg:?} (only --public-prefix)"));
+                return Err(format!(
+                    "unknown argument {arg:?} (only --public-prefix, --cas-dir)"
+                ));
             }
         }
         let listen = env(ENV_LISTEN)
@@ -257,6 +272,7 @@ impl Config {
             listen,
             artifacts,
             results: required(ENV_RESULTS)?.into(),
+            cas_dir,
             cells,
             public_prefix: normalize_prefix(&public_prefix)?,
             workers,
@@ -281,6 +297,7 @@ impl Config {
             (ENV_LISTEN, self.listen != next.listen),
             (ENV_ARTIFACTS, self.artifacts != next.artifacts),
             (ENV_RESULTS, self.results != next.results),
+            (ENV_CAS_DIR, self.cas_dir != next.cas_dir),
             (ENV_CELLS, self.cells != next.cells),
             (ENV_PUBLIC_PREFIX, self.public_prefix != next.public_prefix),
             (ENV_WORKERS, self.workers != next.workers),
@@ -510,6 +527,7 @@ mod tests {
         assert_eq!(config.listen, DEFAULT_LISTEN.parse().unwrap());
         assert_eq!(config.cells, ["c0"]);
         assert_eq!(config.public_prefix, "");
+        assert_eq!(config.cas_dir, None);
         assert_eq!(config.workers, DEFAULT_WORKERS);
         assert_eq!(DEFAULT_WORKERS, 6);
         assert!(
@@ -521,14 +539,36 @@ mod tests {
         pairs.push(("PGPASSFILE", "/run/secrets/pgpass"));
         pairs.push((ENV_CELLS, "c0, c1"));
         pairs.push((ENV_PUBLIC_PREFIX, "/env"));
+        pairs.push((ENV_CAS_DIR, "/var/lib/spawn/cas-env"));
         pairs.push((ENV_LISTEN, "0.0.0.0:9"));
         pairs.push((ENV_WORKERS, " 12 "));
-        let args = ["--public-prefix".to_string(), "/gw/".to_string()];
+        let args = [
+            "--public-prefix".to_string(),
+            "/gw/".to_string(),
+            "--cas-dir".to_string(),
+            "/var/lib/spawn/cas-flag".to_string(),
+        ];
         let config = Config::from_env(env(&pairs), &args).unwrap();
         assert_eq!(config.cells, ["c0", "c1"]);
         assert_eq!(config.public_prefix, "/gw");
+        assert_eq!(
+            config.cas_dir.as_deref(),
+            Some(Path::new("/var/lib/spawn/cas-flag"))
+        );
         assert_eq!(config.listen.port(), 9);
         assert_eq!(config.workers, 12);
+
+        let flag_eq_args = ["--cas-dir=/var/lib/spawn/cas-eq".to_string()];
+        let eq_cfg = Config::from_env(env(&pairs), &flag_eq_args).unwrap();
+        assert_eq!(
+            eq_cfg.cas_dir.as_deref(),
+            Some(Path::new("/var/lib/spawn/cas-eq"))
+        );
+        let env_only_cfg = Config::from_env(env(&pairs), &[]).unwrap();
+        assert_eq!(
+            env_only_cfg.cas_dir.as_deref(),
+            Some(Path::new("/var/lib/spawn/cas-env"))
+        );
         assert_eq!(
             config.passfile.as_deref(),
             Some(Path::new("/run/secrets/pgpass"))

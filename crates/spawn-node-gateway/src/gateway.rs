@@ -34,7 +34,7 @@ use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_
 use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
-use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef};
+use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef, Release};
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
     HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG, RefusalBody, RequestId, sign_response,
@@ -48,6 +48,7 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
+use crate::cas_sync::{JobGrants, StagingBudget};
 use crate::http::{self, Request, Response};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
@@ -81,6 +82,10 @@ pub struct Settings {
     pub artifacts: PathBuf,
     /// Directory where job logs and metadata are persisted.
     pub results: PathBuf,
+    /// Optional D6 CAS root directory for cross-host sync (`SPAWN_NODE_GATEWAY_CAS_DIR`).
+    pub cas_dir: Option<PathBuf>,
+    /// Per-job/global staging byte caps and idle TTL for CAS upload accounting.
+    pub staging_limits: crate::cas_sync::StagingLimits,
     /// Monotonic/wall clock source used for timestamps and signatures.
     pub clock: Clock,
     /// Factory opening a synchronous PostgreSQL store connection per worker.
@@ -94,9 +99,13 @@ pub struct Gateway {
     public_prefix: String,
     artifacts: PathBuf,
     results: PathBuf,
+    pub(crate) cas: Option<Arc<spawn_cas::Store>>,
+    pub(crate) cas_staging: Arc<StagingBudget>,
+    /// Process-local job-scoped CAS read/write grants (ledger roots + uploads).
+    pub(crate) cas_grants: Arc<JobGrants>,
     clock: Clock,
     connector: Connector,
-    keys: KeyCache,
+    pub(crate) keys: KeyCache,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
@@ -148,7 +157,7 @@ impl Rid {
 
 /// Why a request gets no success answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
+pub(crate) enum Answer {
     Refuse(Refusal),
     /// No such artifact: a signed `404 not_found`.
     NotFound,
@@ -160,7 +169,7 @@ impl From<Refusal> for Answer {
     }
 }
 
-type Flow = Result<Response, Answer>;
+pub(crate) type Flow = Result<Response, Answer>;
 
 /// A checked request, the time it is answered at and what the answer binds.
 #[derive(Clone, Copy)]
@@ -170,7 +179,7 @@ struct Call<'c, 'a> {
     rid: &'c Rid,
 }
 
-const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
+pub(crate) const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
 
 /// `POST /node/v1/spec`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +240,25 @@ struct JobSpec {
     artifact_urls: Option<Vec<ArtifactUrl>>,
 }
 
+/// Extract and validate the optional `release` offer from the ledger's
+/// heartbeat answer (issue #350). The ledger builds the object with an extra
+/// `updated_at_ms`; the protocol [`Release`] ignores unknown fields. A missing
+/// or null key means no offer. Validation uses the same grammar the node
+/// applies, so a malformed ledger answer fails the beat instead of reaching a
+/// node as a release it would refuse.
+fn release_from_answer(answer: &Value) -> Result<Option<Release>, String> {
+    let release = serde_json::from_value::<Option<Release>>(
+        answer.get("release").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|error| format!("release: {error}"))?;
+    if let Some(release) = &release {
+        release
+            .validate()
+            .map_err(|error| format!("release: {error:?}"))?;
+    }
+    Ok(release)
+}
+
 impl Gateway {
     /// Constructs a new [`Gateway`] instance from validated [`Settings`],
     /// once it holds its results spool ([`results::Spool::open`]): an
@@ -239,12 +267,19 @@ impl Gateway {
         // No upload of this process runs yet: under the spool's lock, the
         // spool sweeps what an earlier process left.
         let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES)?;
+        let cas = settings.cas_dir.and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            spawn_cas::Store::open(dir).ok().map(Arc::new)
+        });
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
             public_prefix: settings.public_prefix,
             artifacts: settings.artifacts,
             results: settings.results,
+            cas,
+            cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
+            cas_grants: Arc::new(JobGrants::new()),
             clock: settings.clock,
             connector: settings.connector,
             keys: KeyCache::default(),
@@ -366,14 +401,18 @@ impl Gateway {
         let len = content_length(request, method)?;
         if len > verb.body_cap() as u64 {
             return Err(match verb {
-                Verb::Result { .. } => Refusal::TooLarge.into(),
+                Verb::Result { .. } | Verb::CasObjectPut { .. } => Refusal::TooLarge.into(),
                 _ => BAD,
             });
         }
 
         // 2. Pacing.
         let class = match verb {
-            Verb::Artifact(_) | Verb::RegistryManifest => Class::Artifact,
+            Verb::Artifact(_)
+            | Verb::RegistryManifest
+            | Verb::CasHave
+            | Verb::CasObjectGet { .. }
+            | Verb::CasObjectPut { .. } => Class::Artifact,
             _ => Class::Api,
         };
         if !self
@@ -408,12 +447,22 @@ impl Gateway {
             }
             Verb::Artifact(_) => self.artifact(request, &checked),
             Verb::RegistryManifest => self.manifest(&checked, now, rid),
+            Verb::CasHave => self.handle_cas_have(store, &checked, now, rid),
+            Verb::CasObjectGet { digest, query } => {
+                self.handle_cas_object_get(store, &checked, digest, query, now)
+            }
+            Verb::CasObjectPut { digest, query } => {
+                self.handle_cas_object_put(store, &checked, digest, query, now, rid)
+            }
+            Verb::Checkpoint { job_id } => {
+                self.handle_checkpoint(store, &checked, job_id, now, rid)
+            }
         }
     }
 
     /// Step 5: a cache hit verifies now; a miss is verified against the
     /// ledger's key (verify-then-commit).
-    fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
+    pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
         match self.keys.get(&checked.envelope.node_id) {
             Some(cached) => checked
                 .verify(&cached.key)
@@ -441,7 +490,7 @@ impl Gateway {
 
     /// One ledger call on the worker's connection (made when absent); an
     /// error drops the connection and is `503 busy`.
-    fn ledger<T, E: std::fmt::Display>(
+    pub(crate) fn ledger<T, E: std::fmt::Display>(
         &self,
         store: &mut Option<PostgresStore>,
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
@@ -469,7 +518,12 @@ impl Gateway {
 
     /// The refusal a ledger answer means. `verified`: the request's
     /// signature verified against the key the answer returned.
-    fn refused(&self, answer: &Value, verified: bool, node_id: &str) -> Result<(), Answer> {
+    pub(crate) fn refused(
+        &self,
+        answer: &Value,
+        verified: bool,
+        node_id: &str,
+    ) -> Result<(), Answer> {
         if answer["ok"] == true {
             return if verified {
                 Ok(())
@@ -494,7 +548,13 @@ impl Gateway {
             "stale_boot" => Refusal::StaleBoot,
             "replay" => Refusal::Replay,
             "beat_first" => Refusal::BeatFirst,
+            "lease_fenced" => Refusal::LeaseFenced,
+            // `bad_request` is the generic payload rejection (signed 400).
             "bad_request" => Refusal::BadRequest,
+            // P1#6/R3 F6: a checkpoint idempotency key reused with drifted
+            // metadata is a distinct signed 409 `idempotency_conflict`; the
+            // node logs and must not resend the same bytes.
+            "idempotency_conflict" => Refusal::IdempotencyConflict,
             _ => Refusal::Unavailable,
         };
         Err(refusal.into())
@@ -637,6 +697,9 @@ impl Gateway {
                 }
             })
             .collect();
+        // The ledger's offer (issue #350) is copied verbatim into the Ack;
+        // a missing key is `Null` and means no offer.
+        let release = release_from_answer(answer)?;
         let ack = Ack {
             v: VERSION,
             server_time_ms: now,
@@ -653,6 +716,7 @@ impl Gateway {
                 .map_err(|error| format!("acked_results: {error}"))?,
             grants,
             drain: answer["drain"] == true,
+            release,
         };
         Ok(ack.to_bytes())
     }
@@ -1026,7 +1090,7 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
 
 /// The node's key in a ledger answer (standard base64, PostgreSQL's
 /// `encode(…, 'base64')`).
-fn ledger_key(answer: &Value) -> Option<PublicKey> {
+pub(crate) fn ledger_key(answer: &Value) -> Option<PublicKey> {
     let text: String = answer["pubkey"]
         .as_str()?
         .chars()
@@ -1264,5 +1328,110 @@ mod tests {
         let mut odd = lease(None);
         odd["kind"] = "mystery".into();
         assert!(build_grant(&odd, &node, 9).is_err());
+    }
+
+    fn ledger_release() -> Value {
+        json!({
+            "seq": 1,
+            "tag": "v0.7.0",
+            "build_sha": "0123456789abcdef0123456789abcdef01234567",
+            "assets": {
+                "linux/amd64": format!("sha256:{}", "a".repeat(64)),
+                "linux/arm64": format!("sha256:{}", "b".repeat(64)),
+            },
+            "updated_at_ms": 1_796_233_000_000i64
+        })
+    }
+
+    #[test]
+    fn the_ledger_release_offer_is_parsed_validated_and_order_preserved() {
+        let answer =
+            json!({"next_beat_ms": 30000, "lease_ttl_s": 300, "release": ledger_release()});
+        let release = release_from_answer(&answer)
+            .expect("valid offer")
+            .expect("release present");
+        assert_eq!(release.seq, 1);
+        assert_eq!(release.tag, "v0.7.0");
+        assert_eq!(release.build_sha.len(), 40);
+        assert_eq!(
+            release
+                .assets
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec!["linux/amd64", "linux/arm64"]
+        );
+        // The extra ledger timestamp is ignored by the protocol ADT.
+        assert!(release.validate().is_ok());
+
+        // Composed into the Ack wire shape exactly as `Gateway::ack` does:
+        // the key is present, ordered, and the node-side parser accepts it.
+        let ack = Ack {
+            v: VERSION,
+            server_time_ms: 1,
+            next_beat_ms: 30000,
+            lease_ttl_s: 300,
+            need_spec: false,
+            need_sync: Holds::default(),
+            renewed: vec![],
+            fenced: vec![],
+            acked_results: vec![],
+            grants: vec![],
+            drain: false,
+            release: Some(release),
+        };
+        let bytes = ack.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""release":{"seq":1,"tag":"v0.7.0""#));
+        let parsed = Ack::parse(&bytes).unwrap();
+        assert_eq!(parsed.release.unwrap().tag, "v0.7.0");
+    }
+
+    #[test]
+    fn a_missing_or_null_release_means_no_offer() {
+        let absent = json!({"next_beat_ms": 30000});
+        assert_eq!(release_from_answer(&absent).unwrap(), None);
+        let nulled = json!({"release": Value::Null});
+        assert_eq!(release_from_answer(&nulled).unwrap(), None);
+
+        // And an Ack without a release stays byte-stable-ish: the key is
+        // skipped, which keeps the golden heartbeat response shape.
+        let ack = Ack {
+            v: VERSION,
+            server_time_ms: 1,
+            next_beat_ms: 30000,
+            lease_ttl_s: 300,
+            need_spec: false,
+            need_sync: Holds::default(),
+            renewed: vec![],
+            fenced: vec![],
+            acked_results: vec![],
+            grants: vec![],
+            drain: false,
+            release: None,
+        };
+        let text = String::from_utf8(ack.to_bytes()).unwrap();
+        assert!(!text.contains("release"));
+        Ack::parse(ack.to_bytes().as_slice()).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_ledger_release_is_rejected() {
+        let mut bad_seq = json!({"release": ledger_release()});
+        bad_seq["release"]["seq"] = 0.into();
+        assert!(release_from_answer(&bad_seq).is_err());
+
+        let mut bad_digest = json!({"release": ledger_release()});
+        bad_digest["release"]["assets"]["linux/amd64"] = "sha256:short".into();
+        assert!(release_from_answer(&bad_digest).is_err());
+
+        let mut bad_asset_platform = json!({"release": ledger_release()});
+        bad_asset_platform["release"]["assets"] =
+            json!({"linux": format!("sha256:{}", "a".repeat(64))});
+        assert!(release_from_answer(&bad_asset_platform).is_err());
+
+        let not_object = json!({"release": "nope"});
+        assert!(release_from_answer(&not_object).is_err());
     }
 }

@@ -9,9 +9,18 @@ use crate::Flags;
 use crate::config::open_store;
 
 /// The usage of `spawn status`, the only copy (main's help reads it).
-pub(crate) const STATUS_USAGE: &str = "usage: spawn status [--json]\n      \
+///
+/// R5 P2 wording: the `live` flag is a field of every JSON session row
+/// (true for live sessions, false for ended ones); the human table is the
+/// default view and its heading summarizes the LIVE session count; `--all`
+/// additionally lists ended sessions. The usage line itself stays pinned by
+/// `crates/spawn-cli/tests/help.rs`.
+pub(crate) const STATUS_USAGE: &str = "usage: spawn status [--json] [--all]\n      \
                                        (single-command overview of active fleet sessions, open tasks, and\n       \
-                                       uncleared alerts; human table by default, stable JSON with --json)";
+                                       uncleared alerts; the human table is the default and its heading\n       \
+                                       summarizes the live session count, while stable JSON is selected with\n       \
+                                       --json and every JSON session row carries its true `live` bool;\n       \
+                                       --all also lists ended sessions, each with `live: false`)";
 
 /// The usage of `spawn fleet`, the only copy (main's help reads it).
 pub(crate) const FLEET_USAGE: &str = "usage: spawn fleet\n      \
@@ -31,13 +40,17 @@ pub(crate) fn status(flags: &Flags) -> Result<i32, String> {
         return Err(format!("unknown flag --{unknown}\n{STATUS_USAGE}"));
     }
     let json_output = flags.switch("json");
+    // `--all` includes ended (live=false) sessions in the projected list with
+    // their real `live` value; the default view stays live-only so the stable
+    // JSON contract and the human overview never regress.
+    let include_ended = flags.switch("all");
     let store = open_store()?;
     let fleet = store.fleet_json().map_err(|error| error.to_string())?;
     let missions = store.mission_board(50).map_err(|error| error.to_string())?;
     let alerts = store.alerts(i64::MAX).map_err(|error| error.to_string())?;
     let generated_at_ms = store.now_ms().map_err(|error| error.to_string())?;
 
-    let report = build_status_report(&fleet, &missions, &alerts, generated_at_ms);
+    let report = build_status_report(&fleet, &missions, &alerts, generated_at_ms, include_ended);
     if json_output {
         println!(
             "{}",
@@ -108,20 +121,34 @@ fn extract_task_title(brief: Option<&str>) -> String {
     collapse_single_line(first_line, MAX_TASK_TITLE_CHARS)
 }
 
-fn collect_live_sessions(fleet: &Value) -> (u64, u64, Vec<Value>) {
+/// Project fleet session rows for the status report.
+///
+/// By default only live sessions (`live == true`) are returned, preserving the
+/// stable overview contract. With `include_ended` (`spawn status --all`) every
+/// session row is returned and each projected `live` field carries the row's
+/// real boolean (ended sessions project `false`). The attention count always
+/// covers live sessions only, so `summary.sessions_attention` keeps its
+/// historical meaning regardless of `--all`.
+fn collect_sessions(fleet: &Value, include_ended: bool) -> (u64, u64, u64, Vec<Value>) {
     let rows = fleet.as_array().map_or(&[][..], Vec::as_slice);
     let sessions_total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
     let mut attention_count = 0_u64;
-    let mut live_rows: Vec<(String, String, Value)> = Vec::new();
+    let mut live_count = 0_u64;
+    let mut projected_rows: Vec<(String, String, Value)> = Vec::new();
 
     for row in rows {
-        if row["live"].as_bool() != Some(true) {
+        let live = row["live"].as_bool().unwrap_or(false);
+        if live {
+            live_count = live_count.saturating_add(1);
+            let attention = row["attention"].as_bool().unwrap_or(false);
+            if attention {
+                attention_count = attention_count.saturating_add(1);
+            }
+        }
+        if !include_ended && !live {
             continue;
         }
         let attention = row["attention"].as_bool().unwrap_or(false);
-        if attention {
-            attention_count = attention_count.saturating_add(1);
-        }
         let agent_id = row["agent_id"].as_str().unwrap_or("").to_string();
         let session_id = row["session_id"].as_str().unwrap_or("").to_string();
         let state = row["state"].as_str().unwrap_or("UNKNOWN");
@@ -129,17 +156,20 @@ fn collect_live_sessions(fleet: &Value) -> (u64, u64, Vec<Value>) {
             "session_id": session_id,
             "agent_id": agent_id,
             "state": state,
-            "live": true,
+            "live": live,
             "engine": row.get("engine").and_then(Value::as_str),
             "attention": attention,
             "last_event_at_ms": row.get("last_event_at_ms").and_then(Value::as_i64),
         });
-        live_rows.push((agent_id, session_id, projected));
+        projected_rows.push((agent_id, session_id, projected));
     }
 
-    live_rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    let sessions = live_rows.into_iter().map(|(_, _, item)| item).collect();
-    (sessions_total, attention_count, sessions)
+    projected_rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let sessions = projected_rows
+        .into_iter()
+        .map(|(_, _, item)| item)
+        .collect();
+    (sessions_total, attention_count, live_count, sessions)
 }
 
 fn collect_open_tasks(missions: &Value) -> Vec<Value> {
@@ -213,17 +243,24 @@ fn collect_open_alerts(alerts: &Value) -> Vec<Value> {
 }
 
 /// Build the secret-free, deterministic `spawn status --json` payload from raw store reads.
+///
+/// `include_ended` selects the `--all` projection (ended sessions included with
+/// their true `live` flag); the default is live-only. The summary's
+/// `sessions_live` always counts rows with `live == true`, independent of how
+/// many session rows the `sessions` array carries.
 pub(crate) fn build_status_report(
     fleet: &Value,
     missions: &Value,
     alerts: &Value,
     generated_at_ms: i64,
+    include_ended: bool,
 ) -> Value {
-    let (sessions_total, sessions_attention, sessions) = collect_live_sessions(fleet);
+    let (sessions_total, sessions_attention, live_count, sessions) =
+        collect_sessions(fleet, include_ended);
     let tasks = collect_open_tasks(missions);
     let open_alerts = collect_open_alerts(alerts);
 
-    let sessions_live = u64::try_from(sessions.len()).unwrap_or(u64::MAX);
+    let sessions_live = live_count;
     let open_tasks = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
     let open_alert_count = u64::try_from(open_alerts.len()).unwrap_or(u64::MAX);
 
@@ -349,7 +386,8 @@ mod tests {
 
     #[test]
     fn empty_status_report_has_stable_schema_and_renders_none_sections() {
-        let report = build_status_report(&json!([]), &json!({"missions": []}), &json!([]), 42);
+        let report =
+            build_status_report(&json!([]), &json!({"missions": []}), &json!([]), 42, false);
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["generated_at_ms"], 42);
         assert_eq!(
@@ -505,7 +543,7 @@ mod tests {
         let missions = sample_missions();
         let alerts = sample_alerts();
 
-        let report = build_status_report(&fleet, &missions, &alerts, 1_234_567);
+        let report = build_status_report(&fleet, &missions, &alerts, 1_234_567, false);
         assert_eq!(report["summary"]["sessions_total"], 3);
         assert_eq!(report["summary"]["sessions_live"], 2);
         assert_eq!(report["summary"]["sessions_attention"], 1);
@@ -516,6 +554,10 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0]["agent_id"], "agent_supervisor");
         assert_eq!(sessions[1]["agent_id"], "agent_worker_b");
+        // The default projection hard-reports the true live flag for every row
+        // it keeps (all of which are live here).
+        assert_eq!(sessions[0]["live"], true);
+        assert_eq!(sessions[1]["live"], true);
         assert!(sessions[0].get("launch").is_none());
         assert!(sessions[0].get("judgement").is_none());
 
@@ -536,5 +578,84 @@ mod tests {
         assert!(table.contains("First line title"), "{table}");
         assert!(table.contains("controller_behind"), "{table}");
         assert!(!table.contains("must-not-appear"), "{table}");
+        // The ended session stays out of the default human overview too.
+        assert!(!table.contains("session_stopped"), "{table}");
+    }
+
+    #[test]
+    fn status_report_all_includes_ended_sessions_with_true_live_bool() {
+        let fleet = sample_fleet();
+        let missions = sample_missions();
+        let alerts = sample_alerts();
+
+        // Default (live-only) contract is unchanged.
+        let default_report = build_status_report(&fleet, &missions, &alerts, 7, false);
+        let default_sessions = default_report["sessions"].as_array().expect("sessions");
+        assert_eq!(default_sessions.len(), 2);
+        assert!(
+            default_sessions.iter().all(|s| s["live"] == true),
+            "default projection must only carry live rows with live=true"
+        );
+        assert!(
+            default_sessions
+                .iter()
+                .all(|s| s["session_id"] != "session_stopped"),
+            "ended session must be excluded by default"
+        );
+
+        // `--all`: every session is projected with its REAL live value.
+        let all_report = build_status_report(&fleet, &missions, &alerts, 7, true);
+        assert_eq!(all_report["summary"]["sessions_total"], 3);
+        // sessions_live counts live rows, not the length of the all-sessions array.
+        assert_eq!(all_report["summary"]["sessions_live"], 2);
+        // Attention stays live-only: the stopped row's attention=true is not
+        // counted (only agent_worker_b's live attention).
+        assert_eq!(all_report["summary"]["sessions_attention"], 1);
+
+        let sessions = all_report["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 3, "--all must include the ended session");
+        // Sorted by (agent_id, session_id): agent_supervisor, agent_worker_1,
+        // agent_worker_b.
+        assert_eq!(sessions[0]["session_id"], "session_sup_live");
+        assert_eq!(sessions[0]["live"], true);
+        assert_eq!(sessions[1]["session_id"], "session_stopped");
+        assert_eq!(sessions[1]["agent_id"], "agent_worker_1");
+        assert_eq!(sessions[1]["state"], "WAITING");
+        assert_eq!(
+            sessions[1]["live"], false,
+            "ended row must project live=false"
+        );
+        assert_eq!(sessions[1]["attention"], true);
+        assert_eq!(sessions[2]["session_id"], "session_worker_b");
+        assert_eq!(sessions[2]["live"], true);
+
+        // The human table in --all mode lists the ended session while the
+        // header still reports the live count.
+        let table = format_status_table(&all_report);
+        assert!(table.contains("session_stopped"), "{table}");
+        assert!(table.contains("SESSIONS (2 live)"), "{table}");
+        assert!(table.contains("2 live (3 total, 1 attention)"), "{table}");
+    }
+
+    #[test]
+    fn status_accepts_all_switch_in_flag_parser() {
+        // The dispatch table allows `--all` alongside `--json`; the status
+        // handler reads both through `Flags::switch`.
+        let flags = Flags::parse_with_switches(
+            &["--json".to_string(), "--all".to_string()],
+            &["json", "all"],
+        )
+        .expect("flags");
+        assert!(flags.switch("json"));
+        assert!(flags.switch("all"));
+        assert!(!flags.switch("bogus"));
+
+        // `--all` is not a value-taking option: a bare positional after it is
+        // refused by the same parser the dispatch table uses.
+        let bad = Flags::parse_with_switches(
+            &["--all".to_string(), "stray".to_string()],
+            &["json", "all"],
+        );
+        assert!(bad.is_err(), "{bad:?}");
     }
 }

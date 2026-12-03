@@ -381,7 +381,23 @@ impl std::ops::Deref for CheckedOutConn {
     }
 }
 
+/// A database URL as a key that names it (`RoleConnPool::target`): equal
+/// URLs give equal keys, and the key gives nothing of the URL back.
+pub(crate) fn target_of(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl RoleConnPool {
+    /// The database this pool connects to, as a key ([`target_of`] its URL):
+    /// what the server keeps of one database's reads is never another's
+    /// (serve/input_cache.rs).
+    pub(crate) fn target(&self) -> u64 {
+        target_of(&self.url)
+    }
+
     pub(crate) fn new(
         name: &'static str,
         url: Zeroizing<String>,

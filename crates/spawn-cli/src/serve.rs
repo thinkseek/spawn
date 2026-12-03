@@ -174,6 +174,7 @@ pub(crate) mod feature_map;
 mod gzip;
 mod hardware;
 mod home;
+mod input_cache;
 mod ipc;
 mod labels;
 mod prov;
@@ -210,6 +211,7 @@ use crate::objectives::{
     overruns,
 };
 use crate::{Flags, env_or, env_value};
+use input_cache::{Freshness, TtlCache};
 
 /// Prefix of an error that answers 400.
 pub(super) const BAD_REQUEST: &str = "bad request: ";
@@ -1433,9 +1435,36 @@ const SHED_DROP_GRACE: Duration = Duration::from_millis(200);
 /// One lazy shed bundle plus the abort handle its enqueue decision used. The
 /// abort is carried so a later purge can drop entries whose bridge has since
 /// reached Severed (their `EqualReader` drain then sees immediate EOF).
+///
+/// R11 Polish A: the guarded request is `Option` so every consumption path
+/// funnels through [`ShedItem::reap`] (or the [`Drop`] fallback). If an item
+/// is ever dropped while still holding its request — for example a queue
+/// torn down with zero reaper threads under the test `fail_spawn` seam — the
+/// fallback still extracts the raw writer instead of letting
+/// `Request::drop` run tiny_http's synthesized blocking 500 path.
 struct ShedItem {
-    guarded: GuardedRequest,
+    guarded: Option<GuardedRequest>,
     abort: transport::TransportAbort,
+}
+
+impl ShedItem {
+    /// Consume the bundle and release the request's raw writer (and with it
+    /// the lazy body reader) through [`GuardedRequest::handle`], so the
+    /// in-flight guard decrements only after the writer is gone. The abort
+    /// handle drops with the rest of `self`.
+    fn reap(mut self) {
+        if let Some(guarded) = self.guarded.take() {
+            guarded.handle(|request| drop(request.into_writer()));
+        }
+    }
+}
+
+impl Drop for ShedItem {
+    fn drop(&mut self) {
+        if let Some(guarded) = self.guarded.take() {
+            guarded.handle(|request| drop(request.into_writer()));
+        }
+    }
 }
 
 struct ShedState {
@@ -1610,17 +1639,6 @@ impl ShedReaper {
         evicted
     }
 
-    /// Pop the newest queued item (used only after a spawn failure for an
-    /// already-severed bundle the caller may safely drop inline).
-    fn pop_back(&mut self) -> Option<ShedItem> {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.waiting.pop_back()
-    }
-
     /// Current queued length (the severed-branch cap decision and tests).
     fn queue_len(&self) -> usize {
         self.shared
@@ -1654,7 +1672,7 @@ impl ShedReaper {
         // safely can before the emptiness check.
         let purged = self.purge_severed();
         for item in purged {
-            item.guarded.handle(|request| drop(request.into_writer()));
+            item.reap();
         }
         if self.threads.is_empty() {
             let state = self
@@ -1718,11 +1736,11 @@ impl ShedShared {
             let _active = ShedActiveGuard {
                 shared: Arc::clone(self),
             };
-            // `handle` releases the extracted writer (and thus the lazy body
-            // reader) before the in-flight guard decrements; a blocked drain
-            // here only occupies this one reaper thread.
-            item.guarded.handle(|request| drop(request.into_writer()));
-            drop(item.abort);
+            // `reap` releases the extracted writer (and thus the lazy body
+            // reader) via `GuardedRequest::handle` before the in-flight guard
+            // decrements; a blocked drain here only occupies this one reaper
+            // thread. The abort handle drops with the consumed item.
+            item.reap();
         }
     }
 }
@@ -1895,30 +1913,29 @@ impl BusyRefusals {
         // outside the reaper mutex.
         let purged = self.shed_reaper.purge_severed();
         for item in purged {
-            item.guarded.handle(|request| drop(request.into_writer()));
+            item.reap();
         }
         let item = ShedItem {
-            guarded,
+            guarded: Some(guarded),
             abort: abort.clone(),
         };
         if severed {
-            // Step (b), severed: queue under the strict cap and scale. If
-            // the queue is full the NEW severed item is dropped inline (its
-            // drain is immediate). If no reaper thread exists after the
-            // spawn attempt (spawn failure), take the just-parked severed
-            // item back and drop it inline — safe because the gate is already
-            // Severed.
-            if self.shed_reaper.queue_len() >= MAX_SHED_QUEUE {
-                item.guarded.handle(|request| drop(request.into_writer()));
+            // R11 Polish B (severed arm): attempt to scale BEFORE the
+            // cap/empty decision so a spawn is tried for the incoming item.
+            // If no worker exists afterwards (a real spawn failure or the
+            // test `fail_spawn` seam) or the queue is already at the strict
+            // cap, reap the NEW item inline — its bridge is already Severed
+            // so the drain is immediate and `ShedItem::reap` is drop-safe.
+            // Otherwise park it and scale once more for the enlarged queue.
+            // There is no push-then-pop-back ambiguity.
+            self.shed_reaper.ensure_reaper_capacity();
+            if self.shed_reaper.threads.is_empty() || self.shed_reaper.queue_len() >= MAX_SHED_QUEUE
+            {
+                item.reap();
                 return;
             }
             self.shed_reaper.push_back(item);
             self.shed_reaper.ensure_reaper_capacity();
-            if self.shed_reaper.threads.is_empty()
-                && let Some(item) = self.shed_reaper.pop_back()
-            {
-                item.guarded.handle(|request| drop(request.into_writer()));
-            }
             return;
         }
         // Step (b), unsevered: push first under the cap and attempt spawn.
@@ -1933,9 +1950,7 @@ impl BusyRefusals {
                 "serve: busy refusal ({context}) shed queue at {MAX_SHED_QUEUE}; \
                  evicting the oldest lazy cleanup (its drain ends at bridge EOF)"
             );
-            evicted
-                .guarded
-                .handle(|request| drop(request.into_writer()));
+            evicted.reap();
         }
     }
 }
@@ -2528,6 +2543,20 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
         .map(|header| header.value.as_str())
 }
 
+/// Every value of `request`'s header `name`, its field lines joined as one
+/// list (`a, b`), as HTTP reads a field sent on several lines (RFC 9110
+/// §5.3), or `None` without one: `Cache-Control: max-age=1` and a later
+/// `Cache-Control: no-cache` say both.
+fn header_list(request: &Request, name: &'static str) -> Option<String> {
+    let values: Vec<&str> = request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
 /// Extract an explicitly presented credential (`Authorization: Bearer` takes priority over `?token=`).
 fn presented_token<'a>(request: &'a Request, query: &'a str) -> Option<&'a str> {
     let bearer = header(request, "Authorization").and_then(|value| {
@@ -2713,6 +2742,30 @@ pub(super) fn with_reader_url<T>(url: &str, f: impl FnOnce() -> T) -> T {
     });
     let _reset = Reset(prev);
     f()
+}
+
+/// Which database this thread's reads go to, as a key: its pool's target
+/// (a hash of its URL), the test's URL's, or 0 for the process's own
+/// (`SPAWN_DATABASE_URL`). input_cache.rs keeps each input per target.
+pub(super) fn reader_target() -> u64 {
+    READER_CONTEXT.with(|cell| match cell.borrow().as_ref() {
+        Some(ReaderContext::Pooled { pool, .. }) => pool.target(),
+        #[cfg(test)]
+        Some(ReaderContext::UrlOverride(url)) => ipc::target_of(url),
+        None => 0,
+    })
+}
+
+/// Give the reader connection this thread keeps for its request (one not in
+/// use: [`PooledStore`] parks it on drop) back to its pool. A read that
+/// waits for another's load of a kept input (input_cache.rs) holds no
+/// connection while it waits; the request's next read takes one again.
+pub(super) fn give_back_reader() {
+    READER_CONTEXT.with(|cell| {
+        if let Some(ReaderContext::Pooled { parked, .. }) = cell.borrow_mut().as_mut() {
+            drop(parked.take());
+        }
+    });
 }
 
 /// The dashboard's connection: checked out from the active unified
@@ -3367,13 +3420,19 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
     };
     // The common tail owns the Request inside `GuardedRequest::handle`; the
     // guard releases only after the answer (and its writer) is gone.
+    // origin/main #313 freshness/cache-control logic is kept verbatim inside
+    // the R10 guarded wrap (R11 main-sync conflict resolution).
     guarded.handle(|request| {
         // The PWA shell is the binary's own (serve/pwa.rs), whatever the
         // built directory holds.
         if let Some(asset) = pwa::asset(path) {
             return pwa::respond(request, asset, &shared.web);
         }
-        if reader(path, query).is_none() {
+        // How old a shared answer the request accepts, and so how old a kept
+        // input of its read may be (input_cache.rs).
+        let accepted = answers::accepted_age(header_list(&request, "Cache-Control").as_deref());
+        let freshness = Freshness::of(accepted);
+        if reader(path, query, freshness).is_none() {
             return static_file(request, &shared.web, path);
         }
         // A board's answer may be one computed for another page this second
@@ -3384,7 +3443,7 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
             with_shared_reader(
                 shared,
                 || {
-                    let read = reader(path, query).expect("checked");
+                    let read = reader(path, query, freshness).expect("checked");
                     answers::answer(path, read(), BAD_REQUEST)
                 },
                 |a| a.status == 500,
@@ -3392,11 +3451,7 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
             )
         };
         let answer = if answers::shared(path) {
-            answers::ANSWERS.get(
-                &answers::key(path, query),
-                answers::accepted_age(header(&request, "Cache-Control")),
-                compute,
-            )
+            answers::ANSWERS.get(&answers::key(path, query), accepted, compute)
         } else {
             Arc::new(compute())
         };
@@ -4120,9 +4175,14 @@ fn respond_agent_queue_item_post(
 /// One API read, not run yet.
 type Read<'a> = Box<dyn FnOnce() -> Result<Value, String> + 'a>;
 
-/// The read at canonical `path` with `query`, or `None` when `path` is no
-/// API read (a static file, or a 404).
-pub(super) fn reader<'a>(path: &'a str, query: &'a str) -> Option<Read<'a>> {
+/// The read at canonical `path` with `query`, its kept inputs as `freshness`
+/// accepts them (serve/input_cache.rs), or `None` when `path` is no API read (a
+/// static file, or a 404).
+pub(in crate::serve) fn reader<'a>(
+    path: &'a str,
+    query: &'a str,
+    freshness: Freshness,
+) -> Option<Read<'a>> {
     let (method, pattern, values) = route(path)?;
     if method != "GET" {
         return None;
@@ -4136,9 +4196,9 @@ pub(super) fn reader<'a>(path: &'a str, query: &'a str) -> Option<Read<'a>> {
             let rest = path.strip_prefix("/api/objectives/").unwrap_or_default();
             Box::new(move || rsi_objective(rest))
         }
-        "/api/home" => Box::new(home::home),
-        "/api/fleet" => Box::new(fleet),
-        "/api/attention" => Box::new(attention::attention),
+        "/api/home" => Box::new(move || home::home(freshness)),
+        "/api/fleet" => Box::new(move || fleet(freshness)),
+        "/api/attention" => Box::new(move || attention::attention(freshness)),
         "/api/missions" => Box::new(move || missions(query)),
         "/api/events" => Box::new(move || events(query)),
         "/api/scorecard" => Box::new(move || scorecard(query)),
@@ -5830,7 +5890,12 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) ->
     state
 }
 
-fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
+fn v1_node_json(
+    node: &spawn_postgres::NodeV1,
+    now: i64,
+    lost_after_ms: i64,
+    release: Option<&spawn_postgres::NodeRelease>,
+) -> Value {
     let hw = hardware::project_v1_hardware(node);
     let heartbeat = node.last_beat_ms.map(|at_ms| {
         json!({
@@ -5843,6 +5908,7 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
             "power": node.power,
         })
     });
+    let rollout = crate::nodes::rollout::rollout_for(node, release);
     json!({
         "name": node.name,
         "proto": "node-v1",
@@ -5860,6 +5926,8 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
         "power": node.power,
         "build_sha": node.build_sha,
         "node_version": node.node_version,
+        "upgrade": node.upgrade,
+        "rollout": crate::nodes::rollout::rollout_json(rollout.as_ref()),
         "arch": hw.arch,
         "os": hw.os,
         "labels": hw.labels,
@@ -5882,6 +5950,7 @@ fn merge_nodes_with_v1(
     now: i64,
     threshold: u8,
     lost_after_ms: i64,
+    release: Option<&spawn_postgres::NodeRelease>,
 ) -> Value {
     crate::nodes::power::with_soft_drain(&mut p1, threshold);
     let mut all = match p1 {
@@ -5898,7 +5967,7 @@ fn merge_nodes_with_v1(
             v1.iter()
                 .zip(&originals)
                 .map(|(node, original_state)| {
-                    let mut obj = v1_node_json(node, now, lost_after_ms);
+                    let mut obj = v1_node_json(node, now, lost_after_ms, release);
                     let mapped = if node.drained {
                         "drained"
                     } else if node.status == spawn_postgres::NodeStatus::Active
@@ -5978,12 +6047,23 @@ fn merged_nodes(store: &spawn_postgres::PostgresStore) -> Result<Value, String> 
     } else {
         node_v1_lost_after_ms(store)?
     };
+    // Issue #350: the active release drives each node's `rollout` verdict.
+    // A missing ledger (older schema) or a read error degrades to null
+    // rollouts rather than failing the whole nodes API.
+    let release = match store.node_release() {
+        Ok(release) => release,
+        Err(error) => {
+            eprintln!("/api/nodes: active node release not read: {error}");
+            None
+        }
+    };
     Ok(merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
         lost_ms,
+        release.as_ref(),
     ))
 }
 
@@ -7630,7 +7710,13 @@ fn rsi_pane(query: &str) -> Result<Value, String> {
 /// Its `backups` are the newest database copy and bundle (objective 82,
 /// [`backups`]). Its `nodes` are `/api/nodes`' ([`merged_nodes`]): every
 /// enrolled node, so a page that reads the board knows the cluster too.
-fn fleet() -> Result<Value, String> {
+fn fleet(freshness: Freshness) -> Result<Value, String> {
+    // The kept inputs first, before this request takes a connection of its
+    // own: a read that waits for another's load of one holds none
+    // (input_cache.rs).
+    let disk = host_disk(freshness)?;
+    let backups = backups(freshness)?;
+    let context = label_context(freshness)?;
     let store = open_store()?;
     let mut health = store.fleet_health().map_err(err)?;
     let until = health["generated_at_ms"].as_i64().unwrap_or_else(now_ms);
@@ -7643,12 +7729,12 @@ fn fleet() -> Result<Value, String> {
     ) {
         add_queue_posts(&mut health, posts.len());
     }
-    health["disk"] = crate::disk::report(&store.host_disk().map_err(err)?);
+    health["disk"] = crate::disk::report(&disk);
     health["memory"] = crate::memory::report();
     health["storage"] = storage::report(&store, now_ms())?;
-    health["backups"] = backups(&store)?;
+    health["backups"] = Value::clone(&backups);
     let mut agents = store.fleet_board().map_err(err)?;
-    labels::label_fleet(&mut agents, &label_context(&store)?);
+    labels::label_fleet(&mut agents, &context);
     agent_status::with_status(&mut agents);
     Ok(json!({
         "generated_at_ms": until,
@@ -7656,6 +7742,35 @@ fn fleet() -> Result<Value, String> {
         "health": health,
         "nodes": merged_nodes(&store)?,
     }))
+}
+
+/// How long `/api/fleet`'s and `/api/attention`'s timed polls may take
+/// a kept input (serve/input_cache.rs): the newest backups, the host's disk
+/// records, the agents' label facts.
+const BACKUPS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const HOST_DISK_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const LABEL_FACTS_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+static BACKUPS: TtlCache<Value> = TtlCache::new(
+    BACKUPS_TTL,
+    input_cache::KEPT_BYTES_MAX,
+    input_cache::json_bytes_capped,
+);
+static HOST_DISK: TtlCache<Value> = TtlCache::new(
+    HOST_DISK_TTL,
+    input_cache::KEPT_BYTES_MAX,
+    input_cache::json_bytes_capped,
+);
+static LABEL_FACTS: TtlCache<Value> = TtlCache::new(
+    LABEL_FACTS_TTL,
+    input_cache::KEPT_BYTES_MAX,
+    input_cache::json_bytes_capped,
+);
+
+/// The latest `host.disk` record of every path, as `freshness` accepts it;
+/// a load reads through a connection of its own ([`open_store`]).
+fn host_disk(freshness: Freshness) -> Result<Arc<Value>, String> {
+    HOST_DISK.get(freshness, || open_store()?.host_disk().map_err(err))
 }
 
 /// The owner's `posts` posts in the queue over the strip's day (objective
@@ -7680,14 +7795,15 @@ fn add_queue_posts(health: &mut Value, posts: usize) {
 /// The health's `backups`: `{dump, bundle}`, each the newest `backup.dumped`
 /// or `backup.bundled` record as `{at_ms, key, bytes}`, or null when there
 /// is none.
-fn backups(store: &spawn_postgres::PostgresStore) -> Result<Value, String> {
-    store.newest_backups().map_err(err)
+fn backups(freshness: Freshness) -> Result<Arc<Value>, String> {
+    BACKUPS.get(freshness, || open_store()?.newest_backups().map_err(err))
 }
 
 /// What the fleet board and the attention queue label their agents with
-/// ([`labels`]): the missions, their tasks and the residents.
-fn label_context(store: &spawn_postgres::PostgresStore) -> Result<labels::Context, String> {
-    let facts = store.label_facts().map_err(err)?;
+/// ([`labels`]): the missions, their tasks and the residents, their facts
+/// as `freshness` accepts them.
+fn label_context(freshness: Freshness) -> Result<labels::Context, String> {
+    let facts = LABEL_FACTS.get(freshness, || open_store()?.label_facts().map_err(err))?;
     Ok(labels::Context::from_board(&facts, &labels::Titles::new()))
 }
 
@@ -9440,8 +9556,14 @@ mod tests {
     #[test]
     fn the_health_carries_the_newest_dump_and_bundle() {
         in_test_schema(|owner, store| {
+            let backups = || {
+                serde_json::Value::clone(
+                    &super::with_reader_url(owner, || backups(super::Freshness::Now))
+                        .expect("backups"),
+                )
+            };
             assert_eq!(
-                backups(store).expect("backups"),
+                backups(),
                 json!({"dump": null, "bundle": null}),
                 "no upload yet"
             );
@@ -9460,7 +9582,7 @@ mod tests {
             };
             upload("backup.dumped", "postgres/hourly/a.dump.gpg", 900, 1_000);
             assert_eq!(
-                backups(store).expect("backups"),
+                backups(),
                 json!({"dump": {"at_ms": 1_000, "key": "postgres/hourly/a.dump.gpg", "bytes": 900},
                        "bundle": null}),
                 "a dump and no bundle"
@@ -9471,12 +9593,158 @@ mod tests {
                 .backup_record(&json!({"type": "backup.verified", "ok": true}))
                 .expect("a drill record");
             assert_eq!(
-                backups(store).expect("backups"),
+                backups(),
                 json!({"dump": {"at_ms": 3_000, "key": "postgres/hourly/c.dump.gpg", "bytes": 940},
                        "bundle": {"at_ms": 2_000, "key": "bundles/full/b.tar.zst.gpg", "bytes": 50}}),
                 "the newest of each kind"
             );
         });
+    }
+
+    /// PR #313 round 3, over TCP: a page's timed poll (`max-age=1`) takes
+    /// the kept newest backups; a read that says `no-cache` (the live
+    /// stream's, after a `backup.*` record) reads the store and keeps what it
+    /// read; and `Cache-Control` sent on two lines is read whole, so
+    /// `max-age=1` then `no-cache` is a fresh read. Each read has a query of
+    /// its own (`tcp-<n>`: whole answers are shared by path and query in the
+    /// process, answers.rs), so only a kept input could make it stale. The
+    /// kept inputs' times to live are pinned.
+    #[test]
+    fn a_timed_poll_takes_the_kept_backups_and_a_no_cache_read_the_stores_over_tcp() {
+        use std::time::Duration;
+        assert_eq!(
+            (
+                super::BACKUPS_TTL,
+                super::HOST_DISK_TTL,
+                super::LABEL_FACTS_TTL
+            ),
+            (
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                Duration::from_secs(3)
+            )
+        );
+        in_test_schema(|owner, store| {
+            let read = |probe: u32, cache_control: &str| {
+                let answer = exchange(
+                    None,
+                    "",
+                    Some(owner.to_string()),
+                    &format!(
+                        "GET /api/fleet?probe=tcp-{probe} HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
+                         {cache_control}Connection: close\r\n\r\n"
+                    ),
+                );
+                assert_eq!(answer.status, 200, "{answer:?}");
+                answer.body["health"]["backups"]["dump"]["key"].clone()
+            };
+            let timed = "Cache-Control: max-age=1\r\n";
+            assert_eq!(read(1, timed), json!(null), "no copy yet, and that is kept");
+            store
+                .backup_record(&json!({"type": "backup.dumped",
+                                       "keys": ["postgres/hourly/route.dump.gpg"], "bytes": 7}))
+                .expect("a database copy");
+            assert_eq!(
+                read(2, timed),
+                json!(null),
+                "a timed poll takes the kept input"
+            );
+            assert_eq!(
+                read(3, "Cache-Control: max-age=1\r\nCache-Control: no-cache\r\n"),
+                json!("postgres/hourly/route.dump.gpg"),
+                "no-cache on a second line makes the read fresh"
+            );
+            assert_eq!(
+                read(4, timed),
+                json!("postgres/hourly/route.dump.gpg"),
+                "and the timed polls after it take what it read"
+            );
+            store
+                .backup_record(&json!({"type": "backup.dumped",
+                                       "keys": ["postgres/hourly/later.dump.gpg"], "bytes": 8}))
+                .expect("a later copy");
+            assert_eq!(
+                read(5, "Cache-Control: no-cache\r\n"),
+                json!("postgres/hourly/later.dump.gpg"),
+                "the live stream's read is never the kept one"
+            );
+        });
+    }
+
+    /// PR #313 ADR-003 Fix 1, over TCP: a burst of concurrent identical
+    /// same-query timed reads (`Cache-Control: max-age=1`) coalesces onto
+    /// ONE whole-response computation in the process-global `ANSWERS`
+    /// slot. Every connection gets the same 200 body and the slot takes
+    /// exactly one lead; the other requests wait on the leader's flight or
+    /// take the young kept answer (and hold no reader lease while they
+    /// wait — the lease is acquired inside the leader's lock-free compute).
+    /// The generation-ordering half of the contract is pinned at the engine
+    /// level in answers.rs (`a_late_older_generation_never_republishes_a_newer_answer`);
+    /// this is the transport wiring teeth.
+    #[test]
+    fn concurrent_same_query_tcp_reads_coalesce_to_one_answer() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const N: usize = 8;
+        static PROBE: AtomicU64 = AtomicU64::new(0);
+        in_test_schema(|owner, _store| {
+            let probe = format!(
+                "coalesce-tcp-{}-{}",
+                std::process::id(),
+                PROBE.fetch_add(1, Ordering::SeqCst)
+            );
+            let query = format!("probe={probe}");
+            let key = super::answers::key("/api/fleet", &query);
+            let raw = format!(
+                "GET /api/fleet?{query} HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
+                 Cache-Control: max-age=1\r\nConnection: close\r\n\r\n"
+            );
+            let barrier = std::sync::Arc::new(Barrier::new(N));
+            let mut handles = Vec::new();
+            for _ in 0..N {
+                let owner = owner.to_string();
+                let raw = raw.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    exchange(None, "", Some(owner), &raw)
+                }));
+            }
+            let answers: Vec<Answer> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a TCP reader thread"))
+                .collect();
+            for answer in &answers {
+                assert_eq!(answer.status, 200, "{answer:?}");
+                assert!(
+                    answer.body.get("health").is_some(),
+                    "a fleet answer carries its health: {answer:?}"
+                );
+            }
+            let first = &answers[0].body;
+            for answer in &answers[1..] {
+                assert_eq!(
+                    &answer.body, first,
+                    "coalesced same-query TCP reads receive one answer"
+                );
+            }
+            assert_eq!(
+                super::answers::ANSWERS.lead_count(&key),
+                1,
+                "eight same-query TCP reads lead exactly one whole-response computation"
+            );
+        });
+    }
+
+    /// Kept inputs are kept per database: the reads of one reader's
+    /// database never take another's, and outside a request there is none.
+    #[test]
+    fn each_readers_database_keeps_its_own_inputs() {
+        let target = |url: &str| super::with_reader_url(url, super::reader_target);
+        let one = target("postgres://spawn_reader@db:5432/one");
+        assert_ne!(one, target("postgres://spawn_reader@db:5432/two"));
+        assert_eq!(one, target("postgres://spawn_reader@db:5432/one"));
+        assert_eq!(super::reader_target(), 0, "no reader outside a request");
     }
 
     /// The per-part timing, through the real store: a reading says how
@@ -13753,7 +14021,14 @@ mod tests {
         state
             .waiting
             .iter()
-            .map(|item| item.guarded.request().url().to_owned())
+            .map(|item| {
+                item.guarded
+                    .as_ref()
+                    .expect("queued ShedItem owns its GuardedRequest")
+                    .request()
+                    .url()
+                    .to_owned()
+            })
             .collect()
     }
 
@@ -13947,7 +14222,7 @@ mod tests {
         // EqualReader drain and occupies reaper 0.
         let (client_a, request_a, abort_a_live) = r10_lazy_request(&server, port, "/api/r10-t2-a");
         let item_a = ShedItem {
-            guarded: GuardedRequest::test_wrap_tracked(request_a, &tracker, ID_A),
+            guarded: Some(GuardedRequest::test_wrap_tracked(request_a, &tracker, ID_A)),
             abort: abort_a_live.clone(),
         };
         reaper.push_back(item_a);
@@ -13984,7 +14259,7 @@ mod tests {
             "r10-t2-b bridge severs before queueing"
         );
         let item_b = ShedItem {
-            guarded: GuardedRequest::test_wrap_tracked(request_b, &tracker, ID_B),
+            guarded: Some(GuardedRequest::test_wrap_tracked(request_b, &tracker, ID_B)),
             abort: abort_b,
         };
         reaper.push_back(item_b);
@@ -14069,7 +14344,11 @@ mod tests {
             clients.push(client);
             aborts.push(abort.clone());
             items.push(ShedItem {
-                guarded: GuardedRequest::test_wrap_tracked(request, &tracker, ID_BASE + i),
+                guarded: Some(GuardedRequest::test_wrap_tracked(
+                    request,
+                    &tracker,
+                    ID_BASE + i,
+                )),
                 abort,
             });
         }
@@ -14089,9 +14368,17 @@ mod tests {
         );
         let purged = reaper.purge_severed();
         assert_eq!(purged.len(), 1, "only the newly-severed entry is purged");
-        assert_eq!(purged[0].guarded.request().url(), urls[0]);
+        assert_eq!(
+            purged[0]
+                .guarded
+                .as_ref()
+                .expect("purged ShedItem owns its GuardedRequest")
+                .request()
+                .url(),
+            urls[0]
+        );
         for item in purged {
-            item.guarded.handle(|request| drop(request.into_writer()));
+            item.reap();
         }
         assert_eq!(tracker.count(ID_BASE), 0);
         assert_eq!(r10_shed_queue_urls(&reaper), urls[1..64].to_vec());
@@ -14110,14 +14397,20 @@ mod tests {
         let evicted = reaper
             .push_back_evicting_oldest(item65)
             .expect("a full queue returns the oldest evicted item");
-        assert_eq!(evicted.guarded.request().url(), urls[1]);
+        assert_eq!(
+            evicted
+                .guarded
+                .as_ref()
+                .expect("evicted ShedItem owns its GuardedRequest")
+                .request()
+                .url(),
+            urls[1]
+        );
         assert!(
             aborts[1].abort_within(Duration::from_secs(5)),
             "the evicted oldest (entry 1) severs before its out-of-lock reap"
         );
-        evicted
-            .guarded
-            .handle(|request| drop(request.into_writer()));
+        evicted.reap();
         assert_eq!(tracker.count(ID_BASE + 1), 0);
         let queued = r10_shed_queue_urls(&reaper);
         assert_eq!(queued.len(), MAX_SHED_QUEUE);
@@ -15923,6 +16216,7 @@ mod tests {
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 
@@ -15934,9 +16228,13 @@ mod tests {
     fn the_fleet_and_home_carry_the_enrolled_nodes() {
         in_test_schema(|owner, store| {
             super::with_reader_url(owner, || {
-                let home = super::home::home().expect("/api/home before any node");
+                let home =
+                    super::home::home(super::Freshness::Now).expect("/api/home before any node");
                 assert_eq!(home["cluster"]["topology"], json!({"kind": "single_host"}));
-                assert_eq!(super::fleet().expect("/api/fleet")["nodes"], json!([]));
+                assert_eq!(
+                    super::fleet(super::Freshness::Now).expect("/api/fleet")["nodes"],
+                    json!([])
+                );
             });
             store
                 .node_record(&json!({"type": "node.joined", "name": "p1-runner",
@@ -15957,11 +16255,11 @@ mod tests {
                     .collect();
                 assert!(names.contains(&"p1-runner"), "{listed}");
                 assert_eq!(
-                    super::fleet().expect("/api/fleet")["nodes"],
+                    super::fleet(super::Freshness::Now).expect("/api/fleet")["nodes"],
                     listed,
                     "the fleet's nodes are /api/nodes' list"
                 );
-                let home = super::home::home().expect("/api/home with nodes");
+                let home = super::home::home(super::Freshness::Now).expect("/api/home with nodes");
                 let topology = &home["cluster"]["topology"];
                 assert_eq!(topology["kind"], "cluster", "{home:#}");
                 assert_eq!(
@@ -15988,6 +16286,49 @@ mod tests {
                 );
                 assert!(home["supervisor"]["state"]["kind"].is_string(), "{home:#}");
             });
+        });
+    }
+
+    /// R2-1 (PR #313 Part-1 CR P1): with a reader pool of size 1 a cold
+    /// `/api/home` must succeed. `home::read` used to take the request's own
+    /// store first and then call `label_context`, whose cold label-facts load
+    /// opens a SECOND lease on the same size-1 pool; the nested acquire waits
+    /// out the busy timeout and the whole home read fails (HTTP 503 under
+    /// `SPAWN_SERVE_READS_POOL=1`). The label facts are now loaded (and their
+    /// lease released/parked) before the request store is taken.
+    #[test]
+    fn cold_home_succeeds_under_a_size_one_reader_pool() {
+        use std::time::Duration;
+        in_test_schema(|owner, _store| {
+            // A unique pool target per schema URL, so no ambient cache slot or
+            // other test's pool can mask the nested-lease ordering.
+            let pool = super::ipc::RoleConnPool::new(
+                "reads-r2-home",
+                zeroize::Zeroizing::new(owner.to_string()),
+                1,
+                Duration::from_millis(750),
+            );
+            let home = super::run_with_reader_pool_status(
+                &pool,
+                false,
+                || super::home::home(super::Freshness::Now),
+                |result: &Result<serde_json::Value, String>| result.is_err(),
+                |error: super::ipc::PoolError| -> Result<serde_json::Value, String> {
+                    Err(error.to_string())
+                },
+            );
+            let home = home.expect(
+                "cold /api/home read succeeds with a size-1 reader pool (R2-1: \
+                 label facts must load before the request store)",
+            );
+            assert!(home["system_status"].is_object(), "{home:#}");
+            assert_eq!(
+                home["cluster"]["topology"]["kind"], "single_host",
+                "{home:#}"
+            );
+            assert!(home["supervisor"]["state"]["kind"].is_string(), "{home:#}");
+            // The single slot must be back in the pool with no leaked lease.
+            assert_eq!(pool.stats().0, 0, "no reader connection left in use");
         });
     }
 
@@ -16044,6 +16385,7 @@ mod tests {
             now,
             20,
             spawn_postgres::DEFAULT_NODE_LOST_MS,
+            None,
         );
         let rows = merged.as_array().expect("merged array");
         assert_eq!(rows.len(), 6);
@@ -16118,6 +16460,7 @@ mod tests {
             now,
             20,
             spawn_postgres::DEFAULT_NODE_LOST_MS,
+            None,
         );
         let row = &merged.as_array().expect("merged array")[0];
         assert_eq!(row["arch"], "x86_64");
@@ -16164,10 +16507,10 @@ mod tests {
         // Default 30s: 20s silent stays active, 35s silent becomes lost.
         let default_ms = super::node_v1_lost_after_ms(&reader).expect("default policy via reader");
         assert_eq!(default_ms, 30_000);
-        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms);
+        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms, None);
         assert_eq!(at_20s[0]["state"], "active");
         assert_eq!(at_20s[0]["lost"], false);
-        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms);
+        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms, None);
         assert_eq!(at_35s[0]["state"], "lost");
         assert_eq!(at_35s[0]["lost"], true);
 
@@ -16177,7 +16520,8 @@ mod tests {
             .unwrap();
         let tuned_15s = super::node_v1_lost_after_ms(&reader).expect("15s policy via reader");
         assert_eq!(tuned_15s, 15_000);
-        let at_20s_short = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s);
+        let at_20s_short =
+            super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s, None);
         assert_eq!(at_20s_short[0]["state"], "lost");
         assert_eq!(at_20s_short[0]["lost"], true);
 
@@ -16187,7 +16531,8 @@ mod tests {
             .unwrap();
         let tuned_120s = super::node_v1_lost_after_ms(&reader).expect("120s policy via reader");
         assert_eq!(tuned_120s, 120_000);
-        let at_50s_long = super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s);
+        let at_50s_long =
+            super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s, None);
         assert_eq!(at_50s_long[0]["state"], "active");
         assert_eq!(at_50s_long[0]["lost"], false);
     }

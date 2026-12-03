@@ -102,6 +102,7 @@ fn v1_node(name: &str) -> spawn_postgres::NodeV1 {
         scratch_total_mb: None,
         ephemeral_ram_budget_bytes: None,
         disks: Vec::new(),
+        upgrade: None,
     }
 }
 
@@ -109,7 +110,7 @@ fn v1_node(name: &str) -> spawn_postgres::NodeV1 {
 /// a node; the merged list `/api/nodes` answers is what the cluster counts.
 #[test]
 fn the_topology_is_single_host_only_with_no_enrolled_worker() {
-    let none = super::super::merge_nodes_with_v1(json!([]), &[], 1_000_000, 0, 30_000);
+    let none = super::super::merge_nodes_with_v1(json!([]), &[], 1_000_000, 0, 30_000, None);
     let cluster = super::fleet::cluster(Some(&none), NOW);
     assert_eq!(cluster.topology, ClusterTopology::SingleHost);
     assert_eq!(cluster.nodes.len(), 1);
@@ -135,6 +136,7 @@ fn the_topology_is_single_host_only_with_no_enrolled_worker() {
         1_000_000,
         0,
         spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
     );
     let cluster = super::fleet::cluster(Some(&merged), NOW);
     assert_eq!(
@@ -868,6 +870,7 @@ fn rich_inputs() -> Inputs {
         1_000_000,
         0,
         spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
     ));
     let mut board = board();
     board["missions"].as_array_mut().unwrap().push(
@@ -919,4 +922,125 @@ fn the_answer_is_the_pages_fixture() {
         "web/test/fixtures/home-answer.json is not this answer; it is:\n{}",
         serde_json::to_string_pretty(&answer).unwrap()
     );
+}
+
+fn queue_with_alerts(alerts: &Value) -> super::actions::ActionRequiredSummary {
+    super::actions::action_required(&super::actions::Sources {
+        rows: &[],
+        attention: None,
+        board: None,
+        alerts: Some(alerts),
+        approvals: None,
+        now: NOW,
+    })
+}
+
+/// A command-less `drill_failed` alert (alerts/operations.rs
+/// `verified_record`: a failed restore drill carries no command) reaches
+/// the Home action queue as an Act item with InfoOnly capability: the
+/// owner has to read the drill reason.
+#[test]
+fn a_command_less_drill_failed_alert_reaches_home_as_an_action() {
+    let alerts = json!([
+        {"key": "drill_failed:4242", "kind": "drill_failed", "subject": "drill",
+         "state": "open", "text": "the restore drill failed: pg_restore exited 1",
+         "fired_at_ms": NOW - 60_000,
+         "evidence": {"key": "missions/2026-11-30.dump", "reason": "pg_restore exited 1",
+                      "events": 0, "max_event_id": null, "expected": 4100, "event_id": 4242}}
+    ]);
+    let summary = queue_with_alerts(&alerts);
+    assert_eq!((summary.act_count, summary.know_count), (1, 0));
+    let item = &summary.items[0];
+    assert_eq!(item.key, "alert:drill_failed:4242");
+    assert_eq!(item.tone, ActionTone::Act);
+    assert!(matches!(
+        &item.subject,
+        ActionSubject::Alert {
+            alert_kind,
+            subject,
+            text,
+            ..
+        } if alert_kind == "drill_failed"
+            && subject == "drill"
+            && text.contains("pg_restore exited 1")
+    ));
+    assert_eq!(item.capability, ActionCapability::InfoOnly);
+}
+
+/// A kind the Home placement universe does not list (one a newer server
+/// raises) is shown fail-open even with no command: no alert is hidden
+/// before Home is taught its placement.
+#[test]
+fn an_unknown_alert_kind_without_a_command_is_shown_fail_open() {
+    let alerts = json!([
+        {"key": "future:1", "kind": "some_future_kind", "subject": "host",
+         "state": "open", "text": "a kind this Home does not know",
+         "fired_at_ms": NOW - 1_000, "evidence": {}}
+    ]);
+    let summary = queue_with_alerts(&alerts);
+    assert_eq!(summary.items.len(), 1);
+    let item = &summary.items[0];
+    assert_eq!(item.key, "alert:future:1");
+    assert_eq!(item.tone, ActionTone::Act);
+    assert_eq!(item.capability, ActionCapability::InfoOnly);
+}
+
+/// A known command-gated kind without its command stays off Home (the
+/// `with_command` placement); the same kind naming `evidence.command` is
+/// an Act ReadOnly item.
+#[test]
+fn a_known_command_gated_kind_needs_its_command_to_reach_home() {
+    let without_command = json!([
+        {"key": "postgres_crash:1", "kind": "postgres_crash", "subject": "live",
+         "state": "open", "text": "the server crashed", "fired_at_ms": NOW - 1_000,
+         "evidence": {}}
+    ]);
+    assert!(
+        queue_with_alerts(&without_command).items.is_empty(),
+        "a command-less postgres_crash is not actionable on Home"
+    );
+
+    let with_command = json!([
+        {"key": "postgres_crash:2", "kind": "postgres_crash", "subject": "live",
+         "state": "open", "text": "the server crashed", "fired_at_ms": NOW - 900,
+         "evidence": {"command": "spawn postgres doctor"}}
+    ]);
+    let summary = queue_with_alerts(&with_command);
+    assert_eq!(summary.items.len(), 1);
+    assert_eq!(summary.items[0].key, "alert:postgres_crash:2");
+    assert_eq!(
+        summary.items[0].capability,
+        ActionCapability::ReadOnly {
+            command: "spawn postgres doctor".to_string()
+        }
+    );
+}
+
+/// The placement lists stay a consistent partition of the known
+/// universe: every always-action and noisy kind is in
+/// `ALL_ALERT_KINDS`, and the two lists are disjoint. The web contract
+/// test parses the same const and the title maps.
+#[test]
+fn the_alert_placement_lists_are_consistent() {
+    for kind in &super::actions::CRITICAL_ALERT_KINDS {
+        assert!(
+            super::actions::ALL_ALERT_KINDS.contains(kind),
+            "critical kind {kind} must be in ALL_ALERT_KINDS"
+        );
+    }
+    for kind in &super::actions::NOISY_ALERT_KINDS {
+        assert!(
+            super::actions::ALL_ALERT_KINDS.contains(kind),
+            "noisy kind {kind} must be in ALL_ALERT_KINDS"
+        );
+    }
+    for critical in &super::actions::CRITICAL_ALERT_KINDS {
+        assert!(
+            !super::actions::NOISY_ALERT_KINDS.contains(critical),
+            "{critical} cannot be both always-action and noisy"
+        );
+    }
+    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 36);
+    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 13);
+    assert_eq!(super::actions::NOISY_ALERT_KINDS.len(), 7);
 }

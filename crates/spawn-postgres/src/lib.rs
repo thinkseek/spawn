@@ -320,8 +320,9 @@ pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, HeldReturn, MAX_NODE_FAILOVER_MS,
     MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeDisk, NodeDiskRole,
-    NodeEnroll, NodeFailoverPolicy, NodeReturn, NodeStatus, NodeV1, Publication,
-    RemoteAgentCompleted, RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult,
+    NodeEnroll, NodeFailoverPolicy, NodeRelease, NodeReturn, NodeStatus, NodeUpgrade,
+    NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
+    RemoteCheckpointRow, RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult,
     RemoteJobSpec, RemoteJobState, Reservation, ResultPreflight, ReturnState, ReturnWriter,
     SweepOutcome,
 };
@@ -331,7 +332,7 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
-pub use wake::{CommittedWatermark, Listener, WatermarkStatus};
+pub use wake::{COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, WatermarkStatus};
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");
@@ -374,10 +375,14 @@ pub(crate) fn passfile_store_error(error: &passfile::PassfileConfigError) -> Sto
 fn backend(error: &postgres::Error) -> StoreError {
     if let Some(db) = error.as_db_error() {
         return match db.code() {
-            // Not allowed, or a second active execution of one session.
+            // Not allowed, or a second active execution of one session. The
+            // SQLSTATE is embedded in the message so callers that must
+            // distinguish a privilege rejection (42501, a file that must be
+            // retained for a later pass, issue #442) from other verdicts can
+            // classify the same `StoreError::Rejected` variant.
             &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
             | &postgres::error::SqlState::EXCLUSION_VIOLATION => {
-                StoreError::Rejected(db.message().to_string())
+                StoreError::Rejected(format!("{} ({})", db.message(), db.code().code()))
             }
             // The server is going away, or coming back (a restart: an
             // administrator's shutdown, a crash's, a server that cannot

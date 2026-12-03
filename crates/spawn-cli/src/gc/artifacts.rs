@@ -5,11 +5,11 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use spawn_postgres::ActiveRemoteJobRefs;
+use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
 
 use super::blobs::{
-    ArtifactSweepCtx, protect_registry_manifest, prune_artifact_blobs,
-    sweep_artifacts_cache_and_tmp,
+    ArtifactSweepCtx, RELEASE_GC_LOCK_FILE, protect_node_release, protect_registry_manifest,
+    prune_artifact_blobs, sweep_artifacts_cache_and_tmp,
 };
 use super::paths::{
     age_exceeds, max_dir_mtime_no_follow, remove_verified_entry, verified_child_path,
@@ -76,6 +76,7 @@ fn prune_node_results(
 fn prune_node_artifacts(
     ctx: &ArtifactSweepCtx<'_>,
     artifacts_dir: &Path,
+    release: Option<&NodeRelease>,
     out: &mut ArtifactGcOutcome,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -97,6 +98,9 @@ fn prune_node_artifacts(
         out.skipped_reason = Some("corrupt_registry_manifest".to_string());
         return Ok(());
     }
+    if let Some(release) = release {
+        protect_node_release(release, &mut protected);
+    }
 
     sweep_artifacts_cache_and_tmp(
         ctx,
@@ -106,7 +110,15 @@ fn prune_node_artifacts(
         out,
         warnings,
     )?;
-    prune_artifact_blobs(ctx, &art_canon, artifacts_dir, &protected, out, warnings)?;
+    prune_artifact_blobs(
+        ctx,
+        &art_canon,
+        artifacts_dir,
+        &protected,
+        release,
+        out,
+        warnings,
+    )?;
 
     // Also clean any non-CAS job-keyed top-level entries under node-artifacts/ outside reserved names.
     for entry in fs::read_dir(artifacts_dir)
@@ -121,7 +133,7 @@ fn prune_node_artifacts(
         if name.starts_with('.')
             || matches!(
                 name.as_str(),
-                "registry-manifest.json" | "sha256" | "blake3"
+                "registry-manifest.json" | "sha256" | "blake3" | RELEASE_GC_LOCK_FILE
             )
             || meta.file_type().is_symlink()
         {
@@ -141,12 +153,14 @@ fn prune_node_artifacts(
     Ok(())
 }
 
-pub(super) fn sweep_artifacts(
+#[allow(clippy::too_many_arguments)] // sweep inputs are independent and passed positionally by the GC orchestrator/tests
+pub(crate) fn sweep_artifacts(
     artifacts_dir: &Path,
     results_dir: &Path,
     artifact_retention_days: u64,
     apply: bool,
     active_refs: Option<&ActiveRemoteJobRefs>,
+    release: Option<&NodeRelease>,
     now: SystemTime,
     warnings: &mut Vec<String>,
 ) -> Result<ArtifactGcOutcome, String> {
@@ -164,7 +178,7 @@ pub(super) fn sweep_artifacts(
     };
     let mut out = ArtifactGcOutcome::default();
     prune_node_results(&ctx, results_dir, &mut out, warnings)?;
-    prune_node_artifacts(&ctx, artifacts_dir, &mut out, warnings)?;
+    prune_node_artifacts(&ctx, artifacts_dir, release, &mut out, warnings)?;
     out.pruned_results.sort();
     out.pruned_artifacts.sort();
     Ok(out)

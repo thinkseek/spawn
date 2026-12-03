@@ -27,6 +27,9 @@ pub enum Refusal {
     RateLimited,
     /// 503 `busy`: PostgreSQL unreachable.
     Unavailable,
+    /// 409: a checkpoint idempotency key was reused with metadata that
+    /// drifts from the committed submission (PR#399 R3 F6).
+    IdempotencyConflict,
 }
 
 /// What the daemon does on a (signed) refusal.
@@ -57,7 +60,7 @@ pub const REVOKED_EXIT_CODE: i32 = 78;
 
 impl Refusal {
     /// Every refusal variant.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::BadRequest,
         Self::BadSignature,
         Self::UnknownNode,
@@ -70,6 +73,7 @@ impl Refusal {
         Self::TooLarge,
         Self::RateLimited,
         Self::Unavailable,
+        Self::IdempotencyConflict,
     ];
 
     /// HTTP status code.
@@ -81,7 +85,8 @@ impl Refusal {
             | Self::Replay
             | Self::StaleBoot
             | Self::BeatFirst
-            | Self::LeaseFenced => 409,
+            | Self::LeaseFenced
+            | Self::IdempotencyConflict => 409,
             Self::TooLarge => 413,
             Self::RateLimited => 429,
             Self::Unavailable => 503,
@@ -101,6 +106,7 @@ impl Refusal {
             Self::BeatFirst => "beat_first",
             Self::LeaseFenced => "lease_fenced",
             Self::TooLarge => "too_large",
+            Self::IdempotencyConflict => "idempotency_conflict",
             Self::RateLimited | Self::Unavailable => "busy",
         }
     }
@@ -116,7 +122,7 @@ impl Refusal {
     /// Daemon reaction required for this refusal.
     pub fn reaction(self) -> Reaction {
         match self {
-            Self::BadRequest => Reaction::DropRequest,
+            Self::BadRequest | Self::IdempotencyConflict => Reaction::DropRequest,
             Self::BadSignature | Self::UnknownNode | Self::RateLimited | Self::Unavailable => {
                 Reaction::Backoff
             }
@@ -144,6 +150,10 @@ mod tests {
             );
         }
         assert_eq!(Refusal::from_wire(409, "bad_request"), None);
+        assert_eq!(
+            Refusal::from_wire(409, "idempotency_conflict"),
+            Some(Refusal::IdempotencyConflict)
+        );
         assert_eq!(Refusal::from_wire(200, "busy"), None);
     }
 }

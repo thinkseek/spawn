@@ -1353,6 +1353,7 @@ work.",
             scratch_total_mb: None,
             ephemeral_ram_budget_bytes: None,
             disks: Vec::new(),
+            upgrade: None,
         }
     }
 
