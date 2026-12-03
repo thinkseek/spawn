@@ -19,6 +19,5 @@ test("while a new window loads, the last answer stays on screen, marked refreshi
 });
 
 test("a failed read of the new window never shows the previous window's answer", () => {
-  assert.deepEqual(keptAnswer(null, "502 Bad Gateway", week), { shown: null, refreshing: false });
-  assert.deepEqual(keptAnswer(null, "502 Bad Gateway", null), { shown: null, refreshing: false });
+  assert.deepEqual(keptAnswer(null, "502 Bad Gateway", week), { shown: null, refreshing: false }); assert.deepEqual(keptAnswer(null, "502 Bad Gateway", null), { shown: null, refreshing: false });
 });

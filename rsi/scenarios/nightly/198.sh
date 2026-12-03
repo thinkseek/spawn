@@ -1,204 +1,118 @@
 #!/bin/sh
-# Objective 198 [recoverability], the controllers' drill, LIVE (drill 2 of
-# the owner's four, 2026-11-14 18:43: restores passed 6 of 6; split from
-# BUNDLE->X, objective 199): `spawn backup restore-drill --only controllers`
-# checks, for each controller an active mission's gate names
-# ($SPAWN_LIVE/controllers/<name>/), current and previous, read only, that
-# the live directory is `git archive` of its .controller commit from the live
-# source (.controller, .deps and web/node_modules left out). One
-# backup.drilled.controllers per controller; exit 0 only when all pass.
-# deploy/systemd/spawn-backup-restore-drill-controllers.{service,timer} run it
-# daily with the bundle unit's environment.
-#
-# Black box, on its own database, scratch HOME and GNUPGHOME (186.sh's
-# harness). A bundle is made first by the bundle unit, against 104's local R2
-# stand-in: 198 does not read it, but 199 does, so 198.sh stays a valid kept
-# scenario once 199 lands. Controllers are built by the checkout's
-# deploy/controller.sh under the scratch SPAWN_LIVE.
-#   (1) The controllers unit runs `restore-drill --only controllers`, and its
-#       timer names it with an OnCalendar. Its run passes (exit 0), says
-#       "--only controllers" and skips (and names) a mission whose gate is
-#       outside the controllers; records exactly one backup.drilled.controllers
-#       per controller and no other drill record: spawn {ok, missions [its
-#       mission], current a2 live ok, prev a1 live ok}, flake {ok, current b1
-#       live ok, prev null}; leaves no scratch directory; changes nothing live
-#       (the controllers and every source, by path, size, sha256).
-#   (2) .deps and web/node_modules in the live controller are not compared
-#       (spawn passed in (1) with both there), and each record's left_out
-#       names .controller, .deps and web/node_modules.
-#   (3) A deploy (spawn moved to a3): the drill passes; spawn's current is a3,
-#       its prev a2, both live ok.
-#   (4) The live controller changed (other bytes, the executable bit, a file
-#       the commit lacks), each in turn: the drill fails (exit 1), spawn's
-#       record ok false naming the path, flake's ok.
-#   (5) --only repos, controller or an empty value (never transcripts,
-#       which objective 200 takes): exit 2, nothing recorded; no secret (the backup passphrase, the R2 secret key) is in
-#       any record or output.
-#   (6) Which missions name a controller: an active one under the current
-#       link only. A closed (done) mission under spawn is not among spawn's
-#       missions; a mission gated under spawn.prev and one under the built
-#       tree spawn.prev points at are each skipped and named (the previous
-#       controller; a built tree), and neither gets a record of its own.
-#   (7) Two sources name one controller (a second mission, of spawn's
-#       source, gated under flake): the drill fails (exit 1), flake's record
-#       ok false saying its missions name 2 sources; spawn's ok.
-#   (8) A mission gated under a controller whose current link is not there
-#       (controllers/gone/): the drill fails (exit 1), gone's record ok false
-#       saying the link is not there; spawn's and flake's ok.
-#
-# Exit status: 0 every check passed; 1 an assertion failed (the behaviour is
-# missing or wrong); 2 a harness or infrastructure failure. Any unexpected
-# exit is reported as 2.
-
 set -eu
-
 asserted=""
-harness() {
-    echo "198: harness: $*" >&2
-    exit 2
+harness(){
+echo "198: harness: $*" >&2
+exit 2
 }
-
-[ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
-[ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
-
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-[ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-    harness "no $controller/scripts/blackbox/assertions.sh"
-for tool in psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
+[ -n "${SPAWN_BIN-}" ]&&[ -x "$SPAWN_BIN" ]||harness "SPAWN_BIN is not an executable"
+[ -n "${SPAWN_TEST_DATABASE_URL-}" ]||harness "SPAWN_TEST_DATABASE_URL is required"
+controller=$(cd "$(dirname "$0")/../.."&&pwd)
+[ -f "$controller/scripts/blackbox/assertions.sh" ]||harness "no $controller/scripts/blackbox/assertions.sh"
+for tool in psql pg_dump pg_restore gpg git jq od sha256sum python3 tar gzip awk sed cmp;do
+command -v "$tool" >/dev/null 2>&1||harness "$tool is not installed"
 done
-
-WORK=$(mktemp -d) || harness "mktemp failed"
-# Gone again if a check below refuses, before the cleanup is set.
+WORK=$(mktemp -d)||harness "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
-# A scratch HOME in WORK: nothing here reads or writes the real home, nor
-# is left outside it (cc-rules (a), 2026-11-12).
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+real_home=$(getent passwd "$(id -u)"|cut -d: -f6)
 HOME=$WORK/home
 mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
+[ -z "$real_home" ]||case $HOME/ in "$real_home"/*)harness "HOME $HOME is in the real home $real_home";esac
 export HOME
-# The runtime directory too (backlog S20): what Spawn keeps there (a
-# launch's environment file, its terminals' leaders) stays in WORK, never
-# in the real one. systemd's user manager stays reachable by its bus.
 real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
+if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ]&&[ -S "$real_runtime/bus" ];then
+DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
+export DBUS_SESSION_BUS_ADDRESS
 fi
 XDG_RUNTIME_DIR=$WORK/runtime
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export XDG_RUNTIME_DIR
-# Not $$ alone: the gate's PID namespace makes it the same small number.
-run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+run="$$_$(od -An -N4 -tu4 /dev/urandom|tr -d ' ')"
 SPAWN_DB_NAME="bb_198_drill_$run"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
-
-# shellcheck source=scripts/pg-url.sh
 . "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
+pg_url_export "$SPAWN_TEST_DATABASE_URL"||harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
 server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
 db_password=${PGPASSWORD-}
-
 database_made=""
 r2_pid=""
 serve_pid=""
 R2=$WORK/r2
 GNUPGHOME=$WORK/gnupg
 export GNUPGHOME
-cleanup() {
-    if [ -n "$serve_pid" ]; then
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-    fi
-    if [ -n "$r2_pid" ]; then
-        kill "$r2_pid" 2>/dev/null || true
-        wait "$r2_pid" 2>/dev/null || true
-    fi
-    if command -v gpgconf >/dev/null 2>&1 && [ -d "$GNUPGHOME" ]; then
-        gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
-        # gpg puts a scratch home's agent sockets in /run/user/<uid>/gnupg/d.*
-        # whatever XDG_RUNTIME_DIR says (S20): that directory goes too.
-        gpgconf --homedir "$GNUPGHOME" --remove-socketdir >/dev/null 2>&1 || true
-    fi
-    if [ -n "$database_made" ]; then
-        # A scratch database a drill named and left behind goes too, but only
-        # a name of this run's (it contains this run's id): candidate code may
-        # name any database in a backup.verified record, and a database a
-        # parallel gate is using is not this run's to drop.
-        for left in $(psql -d "$SPAWN_DB_NAME" -tA -c "select distinct e.kind -> 'detail' -> 'record' ->> 'database'
+cleanup(){
+if [ -n "$serve_pid" ];then
+kill "$serve_pid" 2>/dev/null||true
+wait "$serve_pid" 2>/dev/null||true
+fi
+if [ -n "$r2_pid" ];then
+kill "$r2_pid" 2>/dev/null||true
+wait "$r2_pid" 2>/dev/null||true
+fi
+if command -v gpgconf >/dev/null 2>&1&&[ -d "$GNUPGHOME" ];then
+gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1||true
+gpgconf --homedir "$GNUPGHOME" --remove-socketdir >/dev/null 2>&1||true
+fi
+if [ -n "$database_made" ];then
+for left in $(psql -d "$SPAWN_DB_NAME" -tA -c "select distinct e.kind -> 'detail' -> 'record' ->> 'database'
                 from spawn_events e where e.session_id = 'session_control'
-                 and e.kind -> 'detail' -> 'record' ->> 'type' = 'backup.verified'" 2>/dev/null); do
-            case "$left" in
-            *"$run"*) sh "$controller/scripts/blackbox/scenario-db.sh" drop "$left" >/dev/null 2>&1 || true ;;
-            esac
-        done
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+                 and e.kind -> 'detail' -> 'record' ->> 'type' = 'backup.verified'" 2>/dev/null);do
+case "$left" in
+*"$run"*)sh "$controller/scripts/blackbox/scenario-db.sh" drop "$left" >/dev/null 2>&1||true
+esac
+done
+sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1||true
+fi
+chmod -R u+rwX "$WORK" 2>/dev/null||true
+rm -rf "$WORK"
 }
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    if [ "$rc" -ne 0 ]; then
-        if [ -s "$R2/requests.log" ]; then
-            echo "198: the stand-in's last requests:" >&2
-            tail -n 12 "$R2/requests.log" >&2
-        fi
-        if [ -s "$R2/err" ]; then
-            echo "198: the stand-in's errors:" >&2
-            tail -n 8 "$R2/err" >&2
-        fi
-        if [ -n "$database_made" ]; then
-            echo "198: the backup records:" >&2
-            psql -d "$SPAWN_DB_NAME" -tA -c "select e.id, left((e.kind -> 'detail' -> 'record')::text, 300)
+finish(){
+rc=$?
+trap - EXIT
+set +e
+if [ "$rc" -ne 0 ];then
+if [ -s "$R2/requests.log" ];then
+echo "198: the stand-in's last requests:" >&2
+tail -n 12 "$R2/requests.log" >&2
+fi
+if [ -s "$R2/err" ];then
+echo "198: the stand-in's errors:" >&2
+tail -n 8 "$R2/err" >&2
+fi
+if [ -n "$database_made" ];then
+echo "198: the backup records:" >&2
+psql -d "$SPAWN_DB_NAME" -tA -c "select e.id, left((e.kind -> 'detail' -> 'record')::text, 300)
                 from spawn_events e where e.session_id = 'session_control'
-                 and e.kind -> 'detail' -> 'record' ->> 'type' like 'backup.%' order by e.id" >&2 2>/dev/null || true
-        fi
-    fi
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "198: harness: unexpected exit $rc" >&2
-    exit 2
+                 and e.kind -> 'detail' -> 'record' ->> 'type' like 'backup.%' order by e.id" >&2 2>/dev/null||true
+fi
+fi
+cleanup
+if [ "$rc" -eq 0 ];then exit 0;fi
+if [ "$rc" -eq 1 ]&&[ -n "$asserted" ];then exit 1;fi
+[ "$rc" -eq 2 ]||echo "198: harness: unexpected exit $rc" >&2
+exit 2
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
-
-# Logins of this scenario's databases that a run killed before its cleanup
-# left behind (scripts/blackbox/scenario-db.sh): this prefix only.
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
+sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1||true
+psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1||harness "cannot create the scenario database"
 database_made=1
-
 . "$controller/scripts/blackbox/assertions.sh"
-
-# An assertion exits 1, unless the database is gone: then nothing the
-# scenario read can be trusted, and that is the harness's failure.
-fail() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
+fail(){
+if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1;then
+harness "the database is unreachable (while checking: $*)"
+fi
+asserted=1
+echo "blackbox: $*" >&2
+exit 1
 }
-# --- the world ----------------------------------------------------------------
-
-# Nothing of the owner's: no R2 or backup setting from outside, HOME and
-# git's config in the scratch.
 for name in SPAWN_R2_ENDPOINT SPAWN_R2_BUCKET SPAWN_R2_ACCESS_KEY_ID SPAWN_R2_SECRET_ACCESS_KEY \
-    SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE SPAWN_BACKUP_DRILL_DATABASE_URL SPAWN_BACKUP_R2_BUDGET_MB \
-    SPAWN_BACKUP_R2_ALERT_MB SPAWN_BACKUP_R2_LIMIT_MB SPAWN_BACKUP_TRANSCRIPT_DAYS \
-    SPAWN_BACKUP_PG_BIN SPAWN_BACKUP_DUMP_COMPRESS SPAWN_ENV_FILE SPAWN_BACKUP_DIR XDG_CONFIG_HOME \
-    SPAWN_WORKSPACE_ROOT SPAWN_GIT_REPO; do
-    unset "$name" 2>/dev/null || true
+SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE SPAWN_BACKUP_DRILL_DATABASE_URL SPAWN_BACKUP_R2_BUDGET_MB \
+SPAWN_BACKUP_R2_ALERT_MB SPAWN_BACKUP_R2_LIMIT_MB SPAWN_BACKUP_TRANSCRIPT_DAYS \
+SPAWN_BACKUP_PG_BIN SPAWN_BACKUP_DUMP_COMPRESS SPAWN_ENV_FILE SPAWN_BACKUP_DIR XDG_CONFIG_HOME \
+SPAWN_WORKSPACE_ROOT SPAWN_GIT_REPO;do
+unset "$name" 2>/dev/null||true
 done
 HOME=$WORK/home
 mkdir -p "$HOME/.config/spawn"
@@ -215,17 +129,14 @@ EOF
 GIT_CONFIG_GLOBAL=$WORK/gitconfig
 export GIT_CONFIG_GLOBAL
 mkdir -m 700 "$GNUPGHOME"
-
 umask 077
-od -An -N32 -tx1 /dev/urandom | tr -d ' \n' >"$WORK/backup.key"
+od -An -N32 -tx1 /dev/urandom|tr -d ' \n' >"$WORK/backup.key"
 passphrase=$(cat "$WORK/backup.key")
-r2_secret=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
+r2_secret=$(od -An -N20 -tx1 /dev/urandom|tr -d ' \n')
 printf '%s' "$r2_secret" >"$WORK/r2.secret"
-access_key="bb198$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+access_key="bb198$(od -An -N6 -tx1 /dev/urandom|tr -d ' \n')"
 bucket=spawn-bb
 umask 022
-
-# The stand-in for R2 (its header says what it answers).
 mkdir -p "$R2"
 cat >"$WORK/r2.py" <<'PY'
 """A local stand-in for Cloudflare R2's S3 API, for one scenario.
@@ -454,14 +365,14 @@ os.replace(os.path.join(root, "port.part"), os.path.join(root, "port"))
 server.serve_forever()
 PY
 : >"$R2/requests.log"
-python3 -I "$WORK/r2.py" "$R2" "$bucket" "$access_key" "$WORK/r2.secret" 2>"$R2/err" &
+python3 -I "$WORK/r2.py" "$R2" "$bucket" "$access_key" "$WORK/r2.secret" 2>"$R2/err"&
 r2_pid=$!
 tries=0
-while [ ! -s "$R2/port" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 100 ] || harness "the R2 stand-in did not start within 10 s: $(cat "$R2/err")"
-    kill -0 "$r2_pid" 2>/dev/null || harness "the R2 stand-in exited: $(cat "$R2/err")"
-    sleep 0.1
+while [ ! -s "$R2/port" ];do
+tries=$((tries+1))
+[ "$tries" -lt 100 ]||harness "the R2 stand-in did not start within 10 s: $(cat "$R2/err")"
+kill -0 "$r2_pid" 2>/dev/null||harness "the R2 stand-in exited: $(cat "$R2/err")"
+sleep 0.1
 done
 r2_endpoint="http://127.0.0.1:$(cat "$R2/port")"
 umask 077
@@ -472,10 +383,6 @@ SPAWN_R2_ACCESS_KEY_ID=$access_key
 SPAWN_R2_SECRET_ACCESS_KEY=$r2_secret
 EOF
 umask 022
-
-# Two mission sources whose trees become controllers. spawn: a1 (an
-# executable script, a symlink, a file), then a2 (the file changed). flake:
-# b1.
 src_a=$WORK/spawn.git
 src_b=$WORK/flake.git
 git init -q --initial-branch=main "$WORK/seed"
@@ -501,83 +408,69 @@ git -C "$WORK/seed2" commit -qm b1
 b1=$(git -C "$WORK/seed2" rev-parse HEAD)
 git init -q --bare --initial-branch=main "$src_b"
 git -C "$WORK/seed2" push -q "$src_b" main:main
-# The transcript archive, as the Bridge keeps it beside the workspaces.
-# Where the units put it: %h/.local/share/spawn-rsi/ws, under the scratch HOME.
 live_dir=$HOME/.local/share/spawn-rsi
 SPAWN_WORKSPACE_ROOT=$live_dir/ws
 archive=$SPAWN_WORKSPACE_ROOT/.transcripts
 mkdir -p "$archive/agent_supervisor" "$archive/agent_worker_objective_7"
 awk 'BEGIN { for (i = 1; i <= 1500; i++)
-    printf "{\"type\":\"assistant\",\"uuid\":\"s-%d\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"step %d: I read the fleet and the missions, and nothing needs a person\"}]}}\n", i, i }' \
-    >"$archive/agent_supervisor/0b7e3c52-5d1e-4c1a-9a36-1f0c6f2d0001.jsonl"
+    printf "{\"type\":\"assistant\",\"uuid\":\"s-%d\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"step %d: I read the fleet and the missions, and nothing needs a person\"}]}}\n", i, i }' > \
+"$archive/agent_supervisor/0b7e3c52-5d1e-4c1a-9a36-1f0c6f2d0001.jsonl"
 awk 'BEGIN { for (i = 1; i <= 400; i++)
-    printf "{\"type\":\"user\",\"uuid\":\"w-%d\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_%d\",\"content\":\"ok %d\"}]}}\n", i, i, i * 7 }' \
-    >"$archive/agent_worker_objective_7/5f2a9e10-7c44-4b8e-8f00-2a4e9d3c0002.jsonl"
-
-# A third agent's transcript, last written 20 days ago: outside the
-# bundles' 14-day window (SPAWN_BACKUP_TRANSCRIPT_DAYS).
+    printf "{\"type\":\"user\",\"uuid\":\"w-%d\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_%d\",\"content\":\"ok %d\"}]}}\n", i, i, i * 7 }' > \
+"$archive/agent_worker_objective_7/5f2a9e10-7c44-4b8e-8f00-2a4e9d3c0002.jsonl"
 old_transcript=agent_worker_objective_3/3e8b1f20-4a6c-4d2e-9b70-6c1a2f8e0004.jsonl
 mkdir -p "$archive/agent_worker_objective_3"
 awk 'BEGIN { for (i = 1; i <= 50; i++)
-    printf "{\"type\":\"user\",\"uuid\":\"o-%d\",\"message\":{\"role\":\"user\",\"content\":\"an old session, line %d\"}}\n", i, i }' \
-    >"$archive/$old_transcript"
+    printf "{\"type\":\"user\",\"uuid\":\"o-%d\",\"message\":{\"role\":\"user\",\"content\":\"an old session, line %d\"}}\n", i, i }' > \
+"$archive/$old_transcript"
 touch -d '20 days ago' "$archive/$old_transcript"
-
 SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
 SPAWN_R2_ENV_FILE=$WORK/r2.env
 SPAWN_BACKUP_KEY_FILE=$WORK/backup.key
 DRILL_URL="$server_url/postgres"
 export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT SPAWN_R2_ENV_FILE SPAWN_BACKUP_KEY_FILE
-
 tries=0
-while :; do
-    capture "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
+while :;do
+capture "$SPAWN_BIN" init-db
+[ "$status" -eq 0 ]&&break
+tries=$((tries+1))
+[ "$tries" -lt 5 ]||harness "init-db failed $tries times: $(err)"
+sleep 1
 done
-
-# --- helpers ----------------------------------------------------------------
-
-q() { scalar "$1"; }
-now_ms() { echo $(($(date +%s%N) / 1000000)); }
-# The backup records of a type, `<event id>|<record>`, oldest first.
-records() {
-    sql "select e.id || '|' || (e.kind -> 'detail' -> 'record')::text from spawn_events e
+q(){ scalar "$1";}
+now_ms(){ echo $(($(date +%s%N)/1000000));}
+records(){
+sql "select e.id || '|' || (e.kind -> 'detail' -> 'record')::text from spawn_events e
           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
             and e.kind -> 'detail' -> 'record' ->> 'type' = '$1' order by e.id"
 }
-newest() { records "$1" | tail -n 1; }
-count_records() { records "$1" | grep -c . || true; }
-field() { printf '%s' "$1" | cut -d'|' -f2- | jq -r "$2"; }
-event_of() { printf '%s' "$1" | cut -d'|' -f1; }
-# The events of the source that are not backup records: what a drill must
-# leave alone.
-others() {
-    q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events
+newest(){ records "$1"|tail -n 1;}
+count_records(){ records "$1"|grep -c .||true;}
+field(){ printf '%s' "$1"|cut -d'|' -f2-|jq -r "$2";}
+event_of(){ printf '%s' "$1"|cut -d'|' -f1;}
+others(){
+q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events
         where coalesce(kind -> 'detail' -> 'record' ->> 'type', '') not like 'backup.%'"
 }
-events_now() { q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events"; }
-hexkey() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
-object() { echo "$R2/objects/$(hexkey "$1")"; }
-has_object() { [ -f "$(object "$1").json" ]; }
-meta() { jq -r --arg h "$2" '.meta[$h] // empty' "$(object "$1").json"; }
-held() {
-    set -- "$R2"/objects/*.json
-    if [ -f "$1" ]; then jq -s 'map(.size) | add' "$@"; else echo 0; fi
+events_now(){ q "select count(*) || ' ' || coalesce(max(id), 0) from spawn_events";}
+hexkey(){ printf '%s' "$1"|od -An -tx1|tr -d ' \n';}
+object(){ echo "$R2/objects/$(hexkey "$1")";}
+has_object(){ [ -f "$(object "$1").json" ];}
+meta(){ jq -r --arg h "$2" '.meta[$h] // empty' "$(object "$1").json";}
+held(){
+set -- "$R2"/objects/*.json
+if [ -f "$1" ];then jq -s 'map(.size) | add' "$@";else echo 0;fi
 }
-log_lines() { wc -l <"$R2/requests.log" | tr -d ' '; }
-requests_since() { tail -n "+$(($1 + 1))" "$R2/requests.log"; }
-decrypt() { # decrypt <file> <out>
-    gpg --batch --quiet --no-tty --pinentry-mode loopback --no-symkey-cache \
-        --passphrase-file "$SPAWN_BACKUP_KEY_FILE" -o "$2" -d "$1" 2>"$WORK/gpg.err"
+log_lines(){ wc -l <"$R2/requests.log"|tr -d ' ';}
+requests_since(){ tail -n "+$(($1+1))" "$R2/requests.log";}
+decrypt(){
+gpg --batch --quiet --no-tty --pinentry-mode loopback --no-symkey-cache \
+--passphrase-file "$SPAWN_BACKUP_KEY_FILE" -o "$2" -d "$1" 2>"$WORK/gpg.err"
 }
-sha() { sha256sum <"$1" | cut -d' ' -f1; }
-size() { wc -c <"$1" | tr -d ' '; }
-# The events and the highest event id in a pg_dump archive.
-dump_events() {
-    pg_restore -a -t spawn_events -f - "$1" | awk '
+sha(){ sha256sum <"$1"|cut -d' ' -f1;}
+size(){ wc -c <"$1"|tr -d ' ';}
+dump_events(){
+pg_restore -a -t spawn_events -f - "$1"|awk '
         /^COPY [a-z_."]*spawn_events / {
             on = 1; col = 0
             line = $0; sub(/^[^(]*\(/, "", line); sub(/\).*$/, "", line)
@@ -589,45 +482,37 @@ dump_events() {
         on { rows++; split($0, f, "\t"); if (f[col] + 0 > max) max = f[col] + 0 }
         END { print rows + 0, max + 0 }'
 }
-# The run in a subshell whose environment holds the NAME=value settings it
-# is given: never on a command line (`env VAR=value`), which every local
-# user reads in /proc. The drill's database URL is one of them.
-backup_env() { # backup_env <verb> [NAME=value ...]
-    bv_verb=$1
-    shift
-    (
-        for bv_setting in "$@"; do export "$bv_setting"; done
-        exec "$SPAWN_BIN" backup "$bv_verb"
-    )
+backup_env(){
+bv_verb=$1
+shift
+(for bv_setting in "$@"
+do export "$bv_setting";done
+exec "$SPAWN_BIN" backup "$bv_verb")
 }
-backup() { # backup <verb> [NAME=value ...]: run `spawn backup <verb>`, timed
-    verb=$1
-    shift
-    started=$(now_ms)
-    capture backup_env "$verb" "$@"
-    took=$(($(now_ms) - started))
-    cat "$WORK/out.txt" "$WORK/err.txt" >>"$WORK/backup.log"
+backup(){
+verb=$1
+shift
+started=$(now_ms)
+capture backup_env "$verb" "$@"
+took=$(($(now_ms)-started))
+cat "$WORK/out.txt" "$WORK/err.txt" >>"$WORK/backup.log"
 }
-secrets_leaked() { # where a secret shows: the output or the database
-    for secret in "$passphrase" "$r2_secret"; do
-        if grep -qF -- "$secret" "$WORK/backup.log" 2>/dev/null; then echo "the command's output"; return; fi
-        if [ "$(q "select count(*) from spawn_events where kind::text like '%$secret%'")" != 0 ] ||
-            [ "$(q "select count(*) from spawn_commands where action::text like '%$secret%'")" != 0 ]; then
-            echo "the database"
-            return
-        fi
-    done
+secrets_leaked(){
+for secret in "$passphrase" "$r2_secret";do
+if grep -qF -- "$secret" "$WORK/backup.log" 2>/dev/null;then
+echo "the command's output"
+return
+fi
+if [ "$(q "select count(*) from spawn_events where kind::text like '%$secret%'")" != 0 ]||[ "$(q "select count(*) from spawn_commands where action::text like '%$secret%'")" != 0 ];then
+echo "the database"
+return
+fi
+done
 }
-db_exists() { [ "$(psql -d postgres -tA -c "select count(*) from pg_database where datname = '$1'")" != 0 ]; }
-
-
-# --- the units, as systemd runs them --------------------------------------------
-# The checkout under test is the working directory (the gate runs scenarios
-# from the candidate's tree); the units are its deploy/systemd files.
+db_exists(){ [ "$(psql -d postgres -tA -c "select count(*) from pg_database where datname = '$1'")" != 0 ];}
 tree=$(pwd)
 units=$tree/deploy/systemd
-[ -f "$units/spawn-backup-bundle.service" ] ||
-    harness "no deploy/systemd/spawn-backup-bundle.service under $tree: run from the checkout"
+[ -f "$units/spawn-backup-bundle.service" ]||harness "no deploy/systemd/spawn-backup-bundle.service under $tree: run from the checkout"
 mkdir -p "$live_dir/bin"
 ln -s "$SPAWN_BIN" "$live_dir/bin/spawn"
 umask 077
@@ -637,162 +522,122 @@ SPAWN_R2_ENV_FILE=$SPAWN_R2_ENV_FILE
 SPAWN_BACKUP_KEY_FILE=$SPAWN_BACKUP_KEY_FILE
 ENV
 umask 022
-# unit_run <unit file> [arg ...]: the unit's ExecStart (%h the scratch HOME)
-# in an environment of its EnvironmentFile and Environment lines only: every
-# SPAWN_*, PG* and git setting of this script's is unset first. Exit 3: the
-# unit names no ExecStart or EnvironmentFile.
-unit_run() {
-    ur_file=$1
-    shift
-    ur_exec=$(sed -n 's/^ExecStart=//p' "$ur_file" | head -n 1 | sed "s#%h#$HOME#g")
-    ur_envfile=$(sed -n 's/^EnvironmentFile=//p' "$ur_file" | head -n 1 | sed "s#%h#$HOME#g")
-    [ -n "$ur_exec" ] && [ -n "$ur_envfile" ] || return 3
-    # The bundle unit's notes folder (objective 216) is the live one: left
-    # out here, as nothing live is read; 216.sh runs it on a scratch folder.
-    sed -n 's/^Environment=//p' "$ur_file" | sed "s#%h#$HOME#g" |
-        sed '/^SPAWN_BACKUP_SYNC_DIR=/d' >"$WORK/unit.environment"
-    (
-        for ur_name in $(env | sed -n 's/^\(SPAWN_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(PG[A-Z]*\)=.*/\1/p'); do
-            unset "$ur_name"
-        done
-        unset GIT_CONFIG_GLOBAL
-        set -a
-        . "$ur_envfile"
-        set +a
-        while read -r ur_line; do
-            for ur_setting in $ur_line; do export "$ur_setting"; done
-        done <"$WORK/unit.environment"
-        # shellcheck disable=SC2086 # ExecStart is a command line, split as systemd does
-        exec $ur_exec "$@"
-    )
+unit_run(){
+ur_file=$1
+shift
+ur_exec=$(sed -n 's/^ExecStart=//p' "$ur_file"|head -n 1|sed "s#%h#$HOME#g")
+ur_envfile=$(sed -n 's/^EnvironmentFile=//p' "$ur_file"|head -n 1|sed "s#%h#$HOME#g")
+[ -n "$ur_exec" ]&&[ -n "$ur_envfile" ]||return 3
+sed -n 's/^Environment=//p' "$ur_file"|sed "s#%h#$HOME#g"|sed '/^SPAWN_BACKUP_SYNC_DIR=/d' >"$WORK/unit.environment"
+(for ur_name in $(env|sed -n 's/^\(SPAWN_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(PG[A-Z]*\)=.*/\1/p')
+do
+unset "$ur_name"
+done
+unset GIT_CONFIG_GLOBAL
+set -a
+. "$ur_envfile"
+set +a
+while read -r ur_line;do
+for ur_setting in $ur_line;do export "$ur_setting";done
+done <"$WORK/unit.environment"
+exec $ur_exec "$@")
 }
-# Every file of the live archive, the sources and the controllers: path, size, sha256.
-snapshot() {
-    for root in "$archive" "$src_a" "$src_b" "$live_dir/controllers"; do
-        find "$root" -type f | LC_ALL=C sort | while read -r file; do
-            printf '%s %s %s\n' "$file" "$(size "$file")" "$(sha "$file")"
-        done
-    done
+snapshot(){
+for root in "$archive" "$src_a" "$src_b" "$live_dir/controllers";do
+find "$root" -type f|LC_ALL=C sort|while read -r file;do
+printf '%s %s %s\n' "$file" "$(size "$file")" "$(sha "$file")"
+done
+done
 }
-note() { echo "198: $*" >&2; }
-
-# --- the controllers, as deploy/controller.sh builds them -------------------------
+note(){ echo "198: $*" >&2;}
 ctl=$tree/deploy/controller.sh
-[ -f "$ctl" ] || harness "no deploy/controller.sh under $tree"
+[ -f "$ctl" ]||harness "no deploy/controller.sh under $tree"
 controllers=$live_dir/controllers
-controller() { # controller <name> <git-dir> <commit>: built and made current
-    SPAWN_LIVE=$live_dir bash "$ctl" update "$1" "$2" "$3" >>"$WORK/controller.log" 2>&1 ||
-        harness "deploy/controller.sh update $1 $3 failed: $(tail -n 3 "$WORK/controller.log" | tr '\n' ' ')"
+controller(){
+SPAWN_LIVE=$live_dir bash "$ctl" update "$1" "$2" "$3" >>"$WORK/controller.log" 2>&1||harness "deploy/controller.sh update $1 $3 failed: $(tail -n 3 "$WORK/controller.log"|tr '\n' ' ')"
 }
-writable() { chmod -R u+w "$(readlink -f "$controllers/$1")"; }
-readonly_again() { chmod -R a-w "$(readlink -f "$controllers/$1")"; }
+writable(){ chmod -R u+w "$(readlink -f "$controllers/$1")";}
+readonly_again(){ chmod -R a-w "$(readlink -f "$controllers/$1")";}
 controller spawn "$src_a" "$a1"
 controller spawn "$src_a" "$a2"
 controller flake "$src_b" "$b1"
-[ "$(cat "$controllers/spawn/.controller")" = "$a2" ] && [ "$(cat "$controllers/spawn.prev/.controller")" = "$a1" ] ||
-    harness "the spawn controller is not a2 with a1 before it"
-# What deploy/controller.sh adds and git does not hold: a deps file and
-# installed packages.
+[ "$(cat "$controllers/spawn/.controller")" = "$a2" ]&&[ "$(cat "$controllers/spawn.prev/.controller")" = "$a1" ]||harness "the spawn controller is not a2 with a1 before it"
 writable spawn
 printf '%064d\n' 0 >"$controllers/spawn/.deps"
 mkdir -p "$controllers/spawn/web/node_modules/left"
 printf 'installed\n' >"$controllers/spawn/web/node_modules/left/index.js"
 readonly_again spawn
-
-# The missions: one per controller, gated by it; one with no gate; one
-# whose gate is outside the controllers.
-mission_with() { # mission_with <source> [<gate>]: the new mission's id
-    capture "$SPAWN_BIN" mission add --source "$1" \
-        --text "198 mission: rebuild every controller from the backup and prove what runs is what was deployed"
-    [ "$status" -eq 0 ] || harness "mission add failed: $(err)"
-    mw_id=$(jq -r .mission "$WORK/out.txt")
-    [ -n "$mw_id" ] && [ "$mw_id" != null ] || harness "mission add printed no id: $(out)"
-    if [ -n "${2-}" ]; then
-        capture "$SPAWN_BIN" mission configure --id "$mw_id" --gate "$2" --accept gate
-        [ "$status" -eq 0 ] || harness "mission configure --gate $2 exited $status: $(err)"
-    fi
-    echo "$mw_id"
+mission_with(){
+capture "$SPAWN_BIN" mission add --source "$1" \
+--text "198 mission: rebuild every controller from the backup and prove what runs is what was deployed"
+[ "$status" -eq 0 ]||harness "mission add failed: $(err)"
+mw_id=$(jq -r .mission "$WORK/out.txt")
+[ -n "$mw_id" ]&&[ "$mw_id" != null ]||harness "mission add printed no id: $(out)"
+if [ -n "${2-}" ];then
+capture "$SPAWN_BIN" mission configure --id "$mw_id" --gate "$2" --accept gate
+[ "$status" -eq 0 ]||harness "mission configure --gate $2 exited $status: $(err)"
+fi
+echo "$mw_id"
 }
 m_spawn=$(mission_with "$src_a" "$controllers/spawn/rsi/scenarios")
 m_flake=$(mission_with "$src_b" "$controllers/flake/gate")
 mission_with "$src_a" >/dev/null
 mkdir -p "$WORK/elsewhere/gate"
 m_outside=$(mission_with "$src_a" "$WORK/elsewhere/gate")
-
 controllers_unit=$units/spawn-backup-restore-drill-controllers.service
 controllers_timer=$units/spawn-backup-restore-drill-controllers.timer
-drill_only() { # drill_only <log> [arg ...]: the drill with the given arguments, into the scratch parent
-    do_log=$1
-    shift
-    mkdir -p "$WORK/drills"
-    capture "$SPAWN_BIN" backup restore-drill --into "$WORK/drills" "$@"
-    cat "$WORK/out.txt" "$WORK/err.txt" >"$do_log"
-    cat "$do_log" >>"$WORK/backup.log"
+drill_only(){
+do_log=$1
+shift
+mkdir -p "$WORK/drills"
+capture "$SPAWN_BIN" backup restore-drill --into "$WORK/drills" "$@"
+cat "$WORK/out.txt" "$WORK/err.txt" >"$do_log"
+cat "$do_log" >>"$WORK/backup.log"
 }
-backup_records() { q "select count(*) from spawn_events where session_id = 'session_control'
-    and kind -> 'detail' -> 'record' ->> 'type' like 'backup.drilled.%'"; }
-# The newest run's controllers records, one JSON line each, by controller.
-run_records() {
-    records backup.drilled.controllers | cut -d'|' -f2- | jq -sc '
+backup_records(){ q "select count(*) from spawn_events where session_id = 'session_control'
+    and kind -> 'detail' -> 'record' ->> 'type' like 'backup.drilled.%'";}
+run_records(){
+records backup.drilled.controllers|cut -d'|' -f2-|jq -sc '
         (map(.run // 0) | max) as $run | map(select((.run // 0) == $run)) | sort_by(.controller) | .[]'
 }
-of() { run_records | jq -c --arg c "$1" 'select(.controller == $c)'; }
-gotj() { printf '%s' "$1" | jq -r "$2"; }
-
-# --- setup: a bundle, as the bundle unit makes it -----------------------------------
-# Not read by this drill; there so a drill that also reads the backup (199)
-# runs this contract as it is.
+of(){ run_records|jq -c --arg c "$1" 'select(.controller == $c)';}
+gotj(){ printf '%s' "$1"|jq -r "$2";}
 capture unit_run "$units/spawn-backup-bundle.service"
 cat "$WORK/out.txt" "$WORK/err.txt" >>"$WORK/backup.log"
-[ "$status" -eq 0 ] || harness "the bundle unit's ExecStart exited $status: $(err | tail -n 2 | tr '\n' ' ')"
-[ -n "$(newest backup.bundled)" ] || harness "the bundle unit's run recorded no backup.bundled"
-
-# --- (1) the controllers drill unit ---------------------------------------------------
-[ -f "$controllers_unit" ] || fail "(1) the checkout has no deploy/systemd/spawn-backup-restore-drill-controllers.service"
-[ -f "$controllers_timer" ] || fail "(1) the checkout has no deploy/systemd/spawn-backup-restore-drill-controllers.timer"
-grep -qE '^ExecStart=.* backup restore-drill --only controllers( |$)' "$controllers_unit" ||
-    fail "(1) the controllers unit's ExecStart is not 'spawn backup restore-drill --only controllers': $(grep '^ExecStart=' "$controllers_unit")"
-grep -qE '^OnCalendar=.' "$controllers_timer" || fail "(1) the controllers timer names no OnCalendar"
+[ "$status" -eq 0 ]||harness "the bundle unit's ExecStart exited $status: $(err|tail -n 2|tr '\n' ' ')"
+[ -n "$(newest backup.bundled)" ]||harness "the bundle unit's run recorded no backup.bundled"
+[ -f "$controllers_unit" ]||fail "(1) the checkout has no deploy/systemd/spawn-backup-restore-drill-controllers.service"
+[ -f "$controllers_timer" ]||fail "(1) the checkout has no deploy/systemd/spawn-backup-restore-drill-controllers.timer"
+grep -qE '^ExecStart=.* backup restore-drill --only controllers( |$)' "$controllers_unit"||fail "(1) the controllers unit's ExecStart is not 'spawn backup restore-drill --only controllers': $(grep '^ExecStart=' "$controllers_unit")"
+grep -qE '^OnCalendar=.' "$controllers_timer"||fail "(1) the controllers timer names no OnCalendar"
 mkdir -p "$WORK/drills"
 snapshot >"$WORK/live-before.txt"
 capture unit_run "$controllers_unit" --into "$WORK/drills"
-case $status in 3) fail "(1) the controllers unit names no ExecStart or EnvironmentFile" ;; esac
+case $status in 3)fail "(1) the controllers unit names no ExecStart or EnvironmentFile";esac
 cat "$WORK/out.txt" "$WORK/err.txt" >"$WORK/drill1.log"
 cat "$WORK/drill1.log" >>"$WORK/backup.log"
-[ "$status" -eq 0 ] || fail "(1) the controllers unit's run exited $status: $(tail -n 6 "$WORK/drill1.log" | tr '\n' ' ')"
-grep -q -- '--only controllers' "$WORK/drill1.log" ||
-    fail "(1) the drill does not say it drills the controllers: $(head -n 4 "$WORK/drill1.log" | tr '\n' ' ')"
-grep -q "mission $m_outside" "$WORK/drill1.log" ||
-    fail "(1) the drill does not name mission $m_outside, whose gate is outside the controllers"
-[ "$(count_records backup.drilled.controllers)" = 2 ] ||
-    fail "(1) the run left $(count_records backup.drilled.controllers) backup.drilled.controllers record(s), not 2 (one per controller)"
-[ "$(count_records backup.drilled.missions)" = 0 ] && [ "$(count_records backup.drilled.transcripts)" = 0 ] ||
-    fail "(1) a controllers drill recorded another drill's record"
+[ "$status" -eq 0 ]||fail "(1) the controllers unit's run exited $status: $(tail -n 6 "$WORK/drill1.log"|tr '\n' ' ')"
+grep -q -- '--only controllers' "$WORK/drill1.log"||fail "(1) the drill does not say it drills the controllers: $(head -n 4 "$WORK/drill1.log"|tr '\n' ' ')"
+grep -q "mission $m_outside" "$WORK/drill1.log"||fail "(1) the drill does not name mission $m_outside, whose gate is outside the controllers"
+[ "$(count_records backup.drilled.controllers)" = 2 ]||fail "(1) the run left $(count_records backup.drilled.controllers) backup.drilled.controllers record(s), not 2 (one per controller)"
+[ "$(count_records backup.drilled.missions)" = 0 ]&&[ "$(count_records backup.drilled.transcripts)" = 0 ]||fail "(1) a controllers drill recorded another drill's record"
 spawn_rec=$(of spawn)
 got=$(gotj "$spawn_rec" '[.ok, .reason, .missions, .current.commit, .current.live.ok, .prev.commit, .prev.live.ok] | tojson')
 want="[true,\"\",[$m_spawn],\"$a2\",true,\"$a1\",true]"
-[ "$got" = "$want" ] || fail "(1) spawn's record: expected $want, got $got"
+[ "$got" = "$want" ]||fail "(1) spawn's record: expected $want, got $got"
 flake_rec=$(of flake)
 got=$(gotj "$flake_rec" '[.ok, .missions, .current.commit, .current.live.ok, .prev] | tojson')
 want="[true,[$m_flake],\"$b1\",true,null]"
-[ "$got" = "$want" ] || fail "(1) flake's record: expected $want, got $got"
-left=$(find "$WORK/drills" -mindepth 1 -maxdepth 1 | head -n 3)
-[ -z "$left" ] || fail "(1) the drill left its scratch: $left"
+[ "$got" = "$want" ]||fail "(1) flake's record: expected $want, got $got"
+left=$(find "$WORK/drills" -mindepth 1 -maxdepth 1|head -n 3)
+[ -z "$left" ]||fail "(1) the drill left its scratch: $left"
 snapshot >"$WORK/live-after.txt"
-cmp -s "$WORK/live-before.txt" "$WORK/live-after.txt" ||
-    fail "(1) the drill changed live: $(diff "$WORK/live-before.txt" "$WORK/live-after.txt" | head -n 4 | tr '\n' ' ')"
+cmp -s "$WORK/live-before.txt" "$WORK/live-after.txt"||fail "(1) the drill changed live: $(diff "$WORK/live-before.txt" "$WORK/live-after.txt"|head -n 4|tr '\n' ' ')"
 note "(1) checked: the controllers unit drilled each controller, current and previous, and recorded one record each"
-
-# --- (2) what the controller adds is left out ------------------------------------------
-for rec in "$spawn_rec" "$flake_rec"; do
-    [ "$(gotj "$rec" '.left_out | tojson')" = '[".controller",".deps","web/node_modules","bin/spawn-gate"]' ] ||
-        fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not .controller, .deps, web/node_modules and bin/spawn-gate"
+for rec in "$spawn_rec" "$flake_rec";do
+[ "$(gotj "$rec" '.left_out | tojson')" = '[".controller",".deps","web/node_modules","bin/spawn-gate"]' ]||fail "(2) a record's left_out is $(gotj "$rec" '.left_out | tojson'), not .controller, .deps, web/node_modules and bin/spawn-gate"
 done
 note "(2) checked: .deps, web/node_modules and the generated bin/spawn-gate were there and not compared; left_out names them"
-
-# A deployed controller ships the built gate binary at bin/spawn-gate (the
-# fifth controller.sh build argument). It is a generated artifact git does
-# not hold: planting the regular executable must NOT make the drill fail.
 writable spawn
 live_spawn_link=$(readlink -f "$controllers/spawn")
 mkdir -p "$live_spawn_link/bin"
@@ -800,32 +645,25 @@ printf '#!/bin/sh\necho spawn-gate\n' >"$live_spawn_link/bin/spawn-gate"
 chmod 0755 "$live_spawn_link/bin/spawn-gate"
 readonly_again spawn
 drill_only "$WORK/drill2b.log" --only controllers
-[ "$status" -eq 0 ] || fail "(2b) the drill over a controller with the generated bin/spawn-gate exited $status: $(tail -n 6 "$WORK/drill2b.log" | tr '\n' ' ')"
+[ "$status" -eq 0 ]||fail "(2b) the drill over a controller with the generated bin/spawn-gate exited $status: $(tail -n 6 "$WORK/drill2b.log"|tr '\n' ' ')"
 rec=$(of spawn)
-[ "$(gotj "$rec" '.ok')" = true ] && [ "$(gotj "$rec" '.current.live.ok')" = true ] ||
-    fail "(2b) spawn's record with bin/spawn-gate is not ok: $(printf '%s' "$rec" | head -c 500)"
-if gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate'; then
-    fail "(2b) the generated bin/spawn-gate was reported as drift: $(gotj "$rec" '.current.live.differing | tojson')"
+[ "$(gotj "$rec" '.ok')" = true ]&&[ "$(gotj "$rec" '.current.live.ok')" = true ]||fail "(2b) spawn's record with bin/spawn-gate is not ok: $(printf '%s' "$rec"|head -c 500)"
+if gotj "$rec" '.current.live.differing[]'|grep -qF 'bin/spawn-gate';then
+fail "(2b) the generated bin/spawn-gate was reported as drift: $(gotj "$rec" '.current.live.differing | tojson')"
 fi
-# A symlink at that path is not the installed regular artifact: the drill
-# must compare it and name the drift (fail-closed).
 writable spawn
 rm -f "$live_spawn_link/bin/spawn-gate"
 ln -s ../../../../etc/hosts "$live_spawn_link/bin/spawn-gate"
 readonly_again spawn
 drill_only "$WORK/drill2c.log" --only controllers
-[ "$status" -eq 1 ] || fail "(2c) the drill over a symlinked bin/spawn-gate exited $status, not 1"
+[ "$status" -eq 1 ]||fail "(2c) the drill over a symlinked bin/spawn-gate exited $status, not 1"
 rec=$(of spawn)
-[ "$(gotj "$rec" '.ok')" = false ] || fail "(2c) spawn's record over a symlinked bin/spawn-gate is ok"
-gotj "$rec" '.current.live.differing[]' | grep -qF 'bin/spawn-gate' ||
-    fail "(2c) the symlinked bin/spawn-gate drift was not named: $(gotj "$rec" '.current.live.differing | tojson')"
-# Remove the planted bin directory so later sections see the original tree.
+[ "$(gotj "$rec" '.ok')" = false ]||fail "(2c) spawn's record over a symlinked bin/spawn-gate is ok"
+gotj "$rec" '.current.live.differing[]'|grep -qF 'bin/spawn-gate'||fail "(2c) the symlinked bin/spawn-gate drift was not named: $(gotj "$rec" '.current.live.differing | tojson')"
 writable spawn
 rm -rf "$live_spawn_link/bin"
 readonly_again spawn
 note "(2b) checked: the regular generated bin/spawn-gate is allowlisted; a symlink at it is reported as drift"
-
-# --- (3) a deploy -------------------------------------------------------
 printf 'spawn, as deployed third\n' >"$WORK/seed/README.md"
 git -C "$WORK/seed" add -A
 GIT_COMMITTER_DATE='2026-11-15T05:00:30+00:00' git -C "$WORK/seed" commit -qm a3
@@ -833,23 +671,19 @@ a3=$(git -C "$WORK/seed" rev-parse HEAD)
 git -C "$WORK/seed" push -q "$src_a" main:main
 controller spawn "$src_a" "$a3"
 drill_only "$WORK/drill2.log" --only controllers
-[ "$status" -eq 0 ] || fail "(3) the drill after a deploy exited $status: $(tail -n 6 "$WORK/drill2.log" | tr '\n' ' ')"
+[ "$status" -eq 0 ]||fail "(3) the drill after a deploy exited $status: $(tail -n 6 "$WORK/drill2.log"|tr '\n' ' ')"
 got=$(gotj "$(of spawn)" '[.ok, .current.commit, .current.live.ok, .prev.commit, .prev.live.ok] | tojson')
 want="[true,\"$a3\",true,\"$a2\",true]"
-[ "$got" = "$want" ] || fail "(3) spawn's record after a deploy: expected $want, got $got"
+[ "$got" = "$want" ]||fail "(3) spawn's record after a deploy: expected $want, got $got"
 note "(3) checked: after a deploy the drill reads the new current controller and the one before it"
-
-# --- (4) the live controller changed --------------------------------------------------
 live_spawn=$(readlink -f "$controllers/spawn")
-changed() { # changed <what> <path text>: the drill fails on spawn alone, naming it
-    drill_only "$WORK/drill3.log" --only controllers
-    [ "$status" -eq 1 ] || fail "(4) the drill over a live controller with $1 exited $status, not 1"
-    rec=$(of spawn)
-    [ "$(gotj "$rec" '.ok')" = false ] && [ "$(gotj "$rec" '.current.live.ok')" = false ] ||
-        fail "(4) spawn's record over $1: $(printf '%s' "$rec" | head -c 400)"
-    gotj "$rec" '.current.live.differing[]' | grep -qF "$2" ||
-        fail "(4) spawn's record over $1 does not name [$2]: $(gotj "$rec" '.current.live.differing | tojson')"
-    [ "$(gotj "$(of flake)" '.ok')" = true ] || fail "(4) flake's record failed when only spawn changed"
+changed(){
+drill_only "$WORK/drill3.log" --only controllers
+[ "$status" -eq 1 ]||fail "(4) the drill over a live controller with $1 exited $status, not 1"
+rec=$(of spawn)
+[ "$(gotj "$rec" '.ok')" = false ]&&[ "$(gotj "$rec" '.current.live.ok')" = false ]||fail "(4) spawn's record over $1: $(printf '%s' "$rec"|head -c 400)"
+gotj "$rec" '.current.live.differing[]'|grep -qF "$2"||fail "(4) spawn's record over $1 does not name [$2]: $(gotj "$rec" '.current.live.differing | tojson')"
+[ "$(gotj "$(of flake)" '.ok')" = true ]||fail "(4) flake's record failed when only spawn changed"
 }
 writable spawn
 cp "$live_spawn/README.md" "$WORK/readme.keep"
@@ -864,69 +698,52 @@ changed "a file the commit lacks" "extra.txt: not in the commit"
 rm -f "$live_spawn/extra.txt"
 readonly_again spawn
 drill_only "$WORK/drill4.log" --only controllers
-[ "$status" -eq 0 ] || harness "the controllers drill does not pass again after the live tree was put back: $(tail -n 4 "$WORK/drill4.log" | tr '\n' ' ')"
+[ "$status" -eq 0 ]||harness "the controllers drill does not pass again after the live tree was put back: $(tail -n 4 "$WORK/drill4.log"|tr '\n' ' ')"
 note "(4) checked: other bytes, the executable bit and an extra file in a live controller each fail its record alone"
-
-# --- (5) --only's values; no secret -------------------------------------------------
 before=$(backup_records)
-for value in repos controller ""; do
-    drill_only "$WORK/drill6.log" --only "$value"
-    [ "$status" -eq 2 ] || fail "(5) --only '$value' exited $status, not 2: $(tail -n 2 "$WORK/drill6.log" | tr '\n' ' ')"
+for value in repos controller "";do
+drill_only "$WORK/drill6.log" --only "$value"
+[ "$status" -eq 2 ]||fail "(5) --only '$value' exited $status, not 2: $(tail -n 2 "$WORK/drill6.log"|tr '\n' ' ')"
 done
-[ "$(backup_records)" = "$before" ] || fail "(5) a refused --only recorded a drill ($before before, $(backup_records) after)"
+[ "$(backup_records)" = "$before" ]||fail "(5) a refused --only recorded a drill ($before before, $(backup_records) after)"
 leak=$(secrets_leaked)
-[ -z "$leak" ] || fail "(5) a secret (the passphrase or the R2 secret key) shows in $leak"
+[ -z "$leak" ]||fail "(5) a secret (the passphrase or the R2 secret key) shows in $leak"
 note "(5) checked: --only refuses repos, controller and an empty value; no secret in a record or the output"
-
-# --- (6) which missions name a controller ---------------------------------------------
-close_mission() { # close_mission <id> <state>
-    capture "$SPAWN_BIN" mission close --id "$1" --state "$2" --summary "198: the controller's drill no longer reads this one"
-    [ "$status" -eq 0 ] || harness "mission close --id $1 --state $2 exited $status: $(err)"
+close_mission(){
+capture "$SPAWN_BIN" mission close --id "$1" --state "$2" --summary "198: the controller's drill no longer reads this one"
+[ "$status" -eq 0 ]||harness "mission close --id $1 --state $2 exited $status: $(err)"
 }
 m_closed=$(mission_with "$src_a" "$controllers/spawn/rsi/scenarios")
 close_mission "$m_closed" done
 built=$(basename "$(readlink -f "$controllers/spawn.prev")")
-[ -d "$controllers/$built" ] && [ ! -L "$controllers/$built" ] && [ "$built" != spawn.prev ] ||
-    harness "spawn.prev does not point at a built tree under the controllers: $built"
+[ -d "$controllers/$built" ]&&[ ! -L "$controllers/$built" ]&&[ "$built" != spawn.prev ]||harness "spawn.prev does not point at a built tree under the controllers: $built"
 m_prev=$(mission_with "$src_a" "$controllers/spawn.prev/rsi/scenarios")
 m_built=$(mission_with "$src_a" "$controllers/$built/rsi/scenarios")
 drill_only "$WORK/drill7.log" --only controllers
-[ "$status" -eq 0 ] || fail "(6) the drill with a closed, a previous-gated and a built-gated mission exited $status: $(tail -n 6 "$WORK/drill7.log" | tr '\n' ' ')"
-[ "$(run_records | jq -r .controller | tr '\n' ' ')" = "flake spawn " ] ||
-    fail "(6) the run recorded controllers [$(run_records | jq -r .controller | tr '\n' ' ')], not flake and spawn alone"
-[ "$(gotj "$(of spawn)" '.missions | tojson')" = "[$m_spawn]" ] ||
-    fail "(6) spawn's missions are $(gotj "$(of spawn)" '.missions | tojson'), not [$m_spawn] (mission $m_closed is closed)"
-grep -q "skipped mission $m_prev: .*the previous controller" "$WORK/drill7.log" ||
-    fail "(6) the drill does not skip and name mission $m_prev, gated under spawn.prev: $(grep skipped "$WORK/drill7.log" | tr '\n' ' ')"
-grep -q "skipped mission $m_built: .*a built tree" "$WORK/drill7.log" ||
-    fail "(6) the drill does not skip and name mission $m_built, gated under the built $built: $(grep skipped "$WORK/drill7.log" | tr '\n' ' ')"
+[ "$status" -eq 0 ]||fail "(6) the drill with a closed, a previous-gated and a built-gated mission exited $status: $(tail -n 6 "$WORK/drill7.log"|tr '\n' ' ')"
+[ "$(run_records|jq -r .controller|tr '\n' ' ')" = "flake spawn " ]||fail "(6) the run recorded controllers [$(run_records|jq -r .controller|tr '\n' ' ')], not flake and spawn alone"
+[ "$(gotj "$(of spawn)" '.missions | tojson')" = "[$m_spawn]" ]||fail "(6) spawn's missions are $(gotj "$(of spawn)" '.missions | tojson'), not [$m_spawn] (mission $m_closed is closed)"
+grep -q "skipped mission $m_prev: .*the previous controller" "$WORK/drill7.log"||fail "(6) the drill does not skip and name mission $m_prev, gated under spawn.prev: $(grep skipped "$WORK/drill7.log"|tr '\n' ' ')"
+grep -q "skipped mission $m_built: .*a built tree" "$WORK/drill7.log"||fail "(6) the drill does not skip and name mission $m_built, gated under the built $built: $(grep skipped "$WORK/drill7.log"|tr '\n' ' ')"
 note "(6) checked: only active missions under a current link name a controller; spawn.prev and a built tree are skipped and named"
-
-# --- (7) two sources name one controller ------------------------------------------------
 m_two=$(mission_with "$src_a" "$controllers/flake/gate")
 drill_only "$WORK/drill8.log" --only controllers
-[ "$status" -eq 1 ] || fail "(7) the drill with two sources under flake exited $status, not 1"
+[ "$status" -eq 1 ]||fail "(7) the drill with two sources under flake exited $status, not 1"
 rec=$(of flake)
-[ "$(gotj "$rec" '.ok')" = false ] && gotj "$rec" '.reason' | grep -q 'name 2 sources, not one' ||
-    fail "(7) flake's record with two sources: $(printf '%s' "$rec" | head -c 400)"
-[ "$(gotj "$(of spawn)" '.ok')" = true ] || fail "(7) spawn's record failed when only flake had two sources"
+[ "$(gotj "$rec" '.ok')" = false ]&&gotj "$rec" '.reason'|grep -q 'name 2 sources, not one'||fail "(7) flake's record with two sources: $(printf '%s' "$rec"|head -c 400)"
+[ "$(gotj "$(of spawn)" '.ok')" = true ]||fail "(7) spawn's record failed when only flake had two sources"
 close_mission "$m_two" dropped
 note "(7) checked: a controller its missions name by two sources fails its record alone"
-
-# --- (8) a controller whose current link is not there ------------------------------------
 mkdir -p "$WORK/gone-target/gate"
 ln -s "$WORK/gone-target" "$controllers/gone"
 m_gone=$(mission_with "$src_a" "$controllers/gone/gate")
 rm "$controllers/gone"
 drill_only "$WORK/drill9.log" --only controllers
-[ "$status" -eq 1 ] || fail "(8) the drill with controllers/gone missing exited $status, not 1"
+[ "$status" -eq 1 ]||fail "(8) the drill with controllers/gone missing exited $status, not 1"
 rec=$(of gone)
-[ "$(gotj "$rec" '.ok')" = false ] && gotj "$rec" '.reason' | grep -q 'gone is not there' ||
-    fail "(8) gone's record: $(printf '%s' "$rec" | head -c 400)"
-[ "$(gotj "$(of spawn)" '.ok')" = true ] && [ "$(gotj "$(of flake)" '.ok')" = true ] ||
-    fail "(8) spawn's or flake's record failed when only gone's link was missing"
+[ "$(gotj "$rec" '.ok')" = false ]&&gotj "$rec" '.reason'|grep -q 'gone is not there'||fail "(8) gone's record: $(printf '%s' "$rec"|head -c 400)"
+[ "$(gotj "$(of spawn)" '.ok')" = true ]&&[ "$(gotj "$(of flake)" '.ok')" = true ]||fail "(8) spawn's or flake's record failed when only gone's link was missing"
 close_mission "$m_gone" dropped
 note "(8) checked: a named controller with no current link fails its record"
-
 echo "198: each live controller is its own commit's tree, what deploy/controller.sh adds left out"
 exit 0

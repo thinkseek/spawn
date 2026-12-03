@@ -22,14 +22,11 @@ function sources(dir: string): string[] {
 const read = (relative: string) => readFileSync(join(SRC, relative), "utf8");
 
 /** The legacy spellings of docs/api.md's alias table. */
-const LEGACY: [RegExp, string][] = [
-  [/\/api\/session\//, "/api/session/<id>"],
-  [/\/api\/fleet\/(?!["`'])/, "/api/fleet/<id>/commands|judgements"],
-  [/\/api\/pane\//, "/api/pane/<id>"],
+const LEGACY: [RegExp, string][] = [ [/\/api\/session\//, "/api/session/<id>"],
+  [/\/api\/fleet\/(?!["`'])/, "/api/fleet/<id>/commands|judgements"], [/\/api\/pane\//, "/api/pane/<id>"],
   [/\/api\/mission\//, "/api/mission/<id>/resume"],
   [/\/api\/missions\/task\//, "/api/missions/task/<n>"],
-  [/\/api\/rsi(?![\w-])/, "/api/rsi"],
-];
+  [/\/api\/rsi(?![\w-])/, "/api/rsi"], ];
 
 test("no page source names a legacy API path", () => {
   const files = sources(SRC);
@@ -43,19 +40,7 @@ test("no page source names a legacy API path", () => {
 });
 
 test("each renamed read and write is fetched at its canonical path", () => {
-  const expected: [string, string][] = [
-    ["api.ts", "`/api/sessions/${encodeURIComponent(id)}?after=0&limit=300`"],
-    ["api.ts", "`/api/sessions/${encodeURIComponent(sessionId)}/${path}`"],
-    ["api.ts", "`/api/missions/${encodeURIComponent(String(mission))}/resume`"],
-    ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/judgements?limit=${limit}`"],
-    ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/commands?limit=${limit}`"],
-    ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/pane`"],
-    ["missions.ts", "`/api/tasks/${task}`"],
-    ["rsi.ts", "`/api/tasks/${task}/gate`"],
-    ["rsi.ts", 'readApi("/api/objectives",'],
-    ["rsi.ts", "`/api/objectives/pane${query}`"],
-    ["rsi.ts", "`/api/objectives/${mission}/${objective}`"],
-  ];
+  const expected: [string, string][] = [ ["api.ts", "`/api/sessions/${encodeURIComponent(id)}?after=0&limit=300`"], ["api.ts", "`/api/sessions/${encodeURIComponent(sessionId)}/${path}`"], ["api.ts", "`/api/missions/${encodeURIComponent(String(mission))}/resume`"], ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/judgements?limit=${limit}`"], ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/commands?limit=${limit}`"], ["fleet.ts", "`/api/sessions/${sessionPath(sessionId)}/pane`"], ["missions.ts", "`/api/tasks/${task}`"], ["rsi.ts", "`/api/tasks/${task}/gate`"], ["rsi.ts", 'readApi("/api/objectives",'], ["rsi.ts", "`/api/objectives/pane${query}`"], ["rsi.ts", "`/api/objectives/${mission}/${objective}`"], ];
   for (const [file, path] of expected) {
     assert.ok(read(file).includes(path), `${file} fetches ${path}`);
   }
@@ -63,8 +48,7 @@ test("each renamed read and write is fetched at its canonical path", () => {
 
 test("live terminal screen capture UI names Herdr rather than tmux", () => {
   const agentDetail = read("components/fleet/AgentDetail.tsx");
-  assert.ok(agentDetail.includes("`herdr ${data.terminal}`"), "live tab tooltip names herdr");
-  assert.equal(agentDetail.includes("herdr capture, not stored"), false, "no internal capture jargon on the live screen");
+  assert.ok(agentDetail.includes("`herdr ${data.terminal}`"), "live tab tooltip names herdr"); assert.equal(agentDetail.includes("herdr capture, not stored"), false, "no internal capture jargon on the live screen");
   for (const file of sources(SRC)) {
     const text = readFileSync(file, "utf8");
     assert.doesNotMatch(text, /\btmux\b/i, `${file} must not reintroduce tmux UI copy or references`);

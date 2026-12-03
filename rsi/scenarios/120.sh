@@ -1,105 +1,50 @@
 #!/bin/sh
-# Objective 120 [feature]: Home in affectUI. Home is rebuilt on the kit's
-# components with the same data, wording, behaviour and routes, and its
-# markup comes from one component that takes its data as props
-# (components/home/HomeView.tsx: HomeView(props: HomeData)), so what a user
-# sees can be rendered and read without a browser.
-#
-# Black box over the tree under test (the working directory):
-#   (1) The UI builds (`npm run build`: tsc, then vite) into a directory of
-#       the scenario's own, and every web test passes (`node --test`).
-#   (2) A server-side render (react-dom/server, through `vite build --ssr`
-#       of an entry the scenario writes; a bare window: an address, empty
-#       storage, a fetch that fails) of HomeView with made-up data, the
-#       models made by Spawn's own pure modules' types and functions:
-#       - "full": two Needs-you items (one to act on with a command to copy
-#         and a Resume, one to know with an Open and a judge command), a
-#         mission with work in flight and a send-back, a quiet mission and 3
-#         closed, an agent working and one idle, a supervisor note, both
-#         intervention windows with interventions, and core lines with a
-#         north star in range with 7 days of trend, a north star "measuring
-#         since", a guardrail "not collected yet", and two drills ("never
-#         passed", "no drill");
-#       - "empty": no Needs-you item, no mission work, interventions that
-#         failed to read, core lines still loading.
-#       Every text the prompt keeps word for word is in the rendered text:
-#       each item's title and detail, "Should not have been raised?" with
-#       its command, the command to copy, the summary (needsSummary),
-#       "Nothing needs you.", the missions' rows and their "Nothing open:"
-#       and "<n> closed" line, noWorkText, the agents' names, the note, each
-#       interventions figure and count as interventionsView words them,
-#       "Could not read the interventions: <reason>", and each core line's
-#       north star value, name and range, each guardrail's value and each
-#       drill's text as coreLinesView words them.
-#   (3) Each north star is drawn by the kit's KPI chart: an element labelled
-#       "<north star name> chart" per north star.
-#   (4) No rendered text or attribute says "undefined", "NaN" or
-#       "[object Object]".
-#   (5) Rendered under data-theme="dark" and "light": every --aui-* name
-#       the rendered markup reads is declared by Spawn's styles for that
-#       theme and resolves through them to a value (119's tokens).
-#
-# Needs node and the controller's web/node_modules (as check-web).
-# Exit status: 0 every check passed; 1 an assertion failed (the behaviour is
-# missing or wrong); 2 a harness or infrastructure failure. Any unexpected
-# exit is reported as 2.
-# needs: controller:web/node_modules/
-
 set -eu
-
 asserted=""
-harness() {
-    echo "120: harness: $*" >&2
-    exit 2
+harness(){
+echo "120: harness: $*" >&2
+exit 2
 }
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# The tree under test is the working directory: the controller's copy holds
-# main's web/src, never the candidate's.
+controller=$(cd "$(dirname "$0")/../.."&&pwd)
 tree=$(pwd)
-[ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
-    harness "run from the tree under test: no web/src under $tree"
-[ -d "$controller/web/node_modules" ] || harness "no node_modules in $controller/web"
-for tool in node npm find sed; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
+[ -f "$tree/web/package.json" ]&&[ -d "$tree/web/src" ]||harness "run from the tree under test: no web/src under $tree"
+[ -d "$controller/web/node_modules" ]||harness "no node_modules in $controller/web"
+for tool in node npm find sed;do
+command -v "$tool" >/dev/null 2>&1||harness "$tool is not installed"
 done
-WORK=$(mktemp -d) || harness "mktemp failed"
+WORK=$(mktemp -d)||harness "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    rm -rf "$WORK"
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "120: harness: unexpected exit $rc" >&2
-    exit 2
+finish(){
+rc=$?
+trap - EXIT
+set +e
+rm -rf "$WORK"
+if [ "$rc" -eq 0 ];then exit 0;fi
+if [ "$rc" -eq 1 ]&&[ -n "$asserted" ];then exit 1;fi
+[ "$rc" -eq 2 ]||echo "120: harness: unexpected exit $rc" >&2
+exit 2
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 : >"$WORK/failures"
-check_failed() {
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
+check_failed(){
+echo "blackbox: $*" >&2
+echo "$*" >>"$WORK/failures"
 }
 export TZ=UTC
-
 cp -a "$tree/web" "$WORK/web"
 rm -rf "$WORK/web/node_modules" "$WORK/web/dist"
 ln -s "$controller/web/node_modules" "$WORK/web/node_modules"
-
-# --- (1) the build and the web tests ----------------------------------------------------------
-if (cd "$WORK/web" && npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1; then
-    echo "120: (1) checked: the UI builds" >&2
+if (cd "$WORK/web"&&npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1;then
+echo "120: (1) checked: the UI builds" >&2
 else
-    check_failed "(1) the UI does not build: $(grep -E 'error|Error' "$WORK/build.out" | head -n 5 | tr '\n' ' ' | head -c 500)"
+check_failed "(1) the UI does not build: $(grep -E 'error|Error' "$WORK/build.out"|head -n 5|tr '\n' ' '|head -c 500)"
 fi
-if (cd "$WORK/web" && node --test) >"$WORK/test.out" 2>&1; then
-    echo "120: (1) checked: $(sed -n 's/^. pass //p' "$WORK/test.out" | tail -n 1) web tests pass" >&2
+if (cd "$WORK/web"&&node --test) >"$WORK/test.out" 2>&1;then
+echo "120: (1) checked: $(sed -n 's/^. pass //p' "$WORK/test.out"|tail -n 1) web tests pass" >&2
 else
-    check_failed "(1) a web test fails: $(grep -E '^. fail|not ok' "$WORK/test.out" | head -n 3 | tr '\n' ' ')"
+check_failed "(1) a web test fails: $(grep -E '^. fail|not ok' "$WORK/test.out"|head -n 3|tr '\n' ' ')"
 fi
-
-# --- (2)-(5) the server-side render --------------------------------------------------------------
 mkdir -p "$WORK/web/ssr"
 cat >"$WORK/web/ssr/entry.tsx" <<'TSX'
 import { writeFileSync } from "node:fs";
@@ -228,15 +173,12 @@ writeFileSync(
   }),
 );
 TSX
-if ! (cd "$WORK/web" && npx --no-install vite build --configLoader runner --ssr ssr/entry.tsx --outDir ssr-out) >"$WORK/ssr-build.out" 2>&1; then
-    # The candidate has no HomeView taking its data as props, or it does not build.
-    check_failed "(2) the server-side render of HomeView does not build: $(grep -E 'error|Error|not exported|Could not resolve' "$WORK/ssr-build.out" | sed 's/\x1b\[[0-9;]*m//g' | head -n 3 | tr '\n' ' ' | head -c 400)"
+if ! (cd "$WORK/web"&&npx --no-install vite build --configLoader runner --ssr ssr/entry.tsx --outDir ssr-out) >"$WORK/ssr-build.out" 2>&1;then
+check_failed "(2) the server-side render of HomeView does not build: $(grep -E 'error|Error|not exported|Could not resolve' "$WORK/ssr-build.out"|sed 's/\x1b\[[0-9;]*m//g'|head -n 3|tr '\n' ' '|head -c 400)"
 else
-    entry=$(find "$WORK/web/ssr-out" -name 'entry.*js' | head -n 1)
-    [ -n "$entry" ] || harness "the SSR build wrote no entry: $(ls "$WORK/web/ssr-out" | tr '\n' ' ')"
-    # A bare window for modules that read the page's address or storage at
-    # load (api.ts reads ?token=): nothing is fetched, nothing is stored.
-    cat >"$WORK/window.mjs" <<'JS'
+entry=$(find "$WORK/web/ssr-out" -name 'entry.*js'|head -n 1)
+[ -n "$entry" ]||harness "the SSR build wrote no entry: $(ls "$WORK/web/ssr-out"|tr '\n' ' ')"
+cat >"$WORK/window.mjs" <<'JS'
 const store = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
 globalThis.window = globalThis;
 globalThis.location = new URL("http://127.0.0.1/");
@@ -244,10 +186,10 @@ globalThis.localStorage = store();
 globalThis.sessionStorage = store();
 globalThis.fetch = () => Promise.reject(new Error("no fetch in the render"));
 JS
-    if ! (cd "$WORK/web" && node --import "$WORK/window.mjs" "$entry" "$WORK/renders.json") >"$WORK/ssr-run.out" 2>&1; then
-        check_failed "(2) the server-side render of HomeView fails: $(grep -m 3 -E 'Error|at ' "$WORK/ssr-run.out" | tr '\n' ' ' | head -c 400)"
-    else
-        cat >"$WORK/check.mjs" <<'JS'
+if ! (cd "$WORK/web"&&node --import "$WORK/window.mjs" "$entry" "$WORK/renders.json") >"$WORK/ssr-run.out" 2>&1;then
+check_failed "(2) the server-side render of HomeView fails: $(grep -m 3 -E 'Error|at ' "$WORK/ssr-run.out"|tr '\n' ' '|head -c 400)"
+else
+cat >"$WORK/check.mjs" <<'JS'
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 const [renders, web] = process.argv.slice(2);
@@ -306,18 +248,16 @@ for (const r of list) {
   console.log(`OK ${at} ${r.expect.length} texts, ${r.charts.length} charts, ${names.size} --aui- names`);
 }
 JS
-        node "$WORK/check.mjs" "$WORK/renders.json" "$WORK/web" >"$WORK/check.out" 2>&1 ||
-            harness "the render check did not run: $(head -c 300 "$WORK/check.out")"
-        grep '^FAIL ' "$WORK/check.out" | sed 's/^FAIL //' | while IFS= read -r line; do check_failed "$line"; done
-        [ "$(grep -c '^OK ' "$WORK/check.out")" -eq 3 ] || harness "the render check read $(grep -c '^OK ' "$WORK/check.out") renders, not 3"
-        sed -n 's/^OK /120: (2)-(5) checked: /p' "$WORK/check.out" >&2
-    fi
+node "$WORK/check.mjs" "$WORK/renders.json" "$WORK/web" >"$WORK/check.out" 2>&1||harness "the render check did not run: $(head -c 300 "$WORK/check.out")"
+grep '^FAIL ' "$WORK/check.out"|sed 's/^FAIL //'|while IFS= read -r line;do check_failed "$line";done
+[ "$(grep -c '^OK ' "$WORK/check.out")" -eq 3 ]||harness "the render check read $(grep -c '^OK ' "$WORK/check.out") renders, not 3"
+sed -n 's/^OK /120: (2)-(5) checked: /p' "$WORK/check.out" >&2
 fi
-
-if [ -s "$WORK/failures" ]; then
-    asserted=1
-    echo "120: $(wc -l <"$WORK/failures" | tr -d ' ') check(s) failed" >&2
-    exit 1
+fi
+if [ -s "$WORK/failures" ];then
+asserted=1
+echo "120: $(wc -l <"$WORK/failures"|tr -d ' ') check(s) failed" >&2
+exit 1
 fi
 echo "120: Home renders from its data on the kit, every kept text word for word, in both themes"
 exit 0

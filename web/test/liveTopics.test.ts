@@ -56,103 +56,19 @@ function quoted(text: string, from: string, to: string, pattern = /"([^"]+)"/g):
 }
 
 /** spawn-core's `ACTIVE_EVENT_NAMES`: every name the log writes. */
-const RUST_EVENT_NAMES = quoted(
-  rust("crates/spawn-core/src/event.rs"),
-  "pub const ACTIVE_EVENT_NAMES: &[&str] = &[",
-  "];",
-);
+const RUST_EVENT_NAMES = quoted( rust("crates/spawn-core/src/event.rs"), "pub const ACTIVE_EVENT_NAMES: &[&str] = &[", "];", );
 
 /** spawn-core's `ControlRecordKind::as_str`: every control record type. */
-const RUST_CONTROL_TYPES = quoted(
-  rust("crates/spawn-core/src/control/kind.rs"),
-  "pub const fn as_str(self) -> &'static str {",
-  "\n    }\n",
-  /=> "([^"]+)"/g,
-);
+const RUST_CONTROL_TYPES = quoted( rust("crates/spawn-core/src/control/kind.rs"), "pub const fn as_str(self) -> &'static str {", "\n    }\n", /=> "([^"]+)"/g, );
 
 /** The engine output a delivered task's activity reads (`TASK_ACTIVITY`). */
-const TASK_ACTIVITY_NAMES = quoted(
-  rust("crates/spawn-postgres/src/activity.rs"),
-  "unnest(array[",
-  "])",
-  /'([^']+)'/g,
-);
+const TASK_ACTIVITY_NAMES = quoted( rust("crates/spawn-postgres/src/activity.rs"), "unnest(array[", "])", /'([^']+)'/g, );
 
 /** What each LIVE reader's endpoint's server reader reads, by domain
  * (stream.ts `LiveDomain`), with the reads that make it so. These are the
  * ten endpoints the scanned live polls and ResourceStore registrations
  * resolve to (see `LIVE_POLLS` / `LIVE_RESOURCES`). */
-const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomain[] }> = {
-  "/api/overview": {
-    reader:
-      "overview(): store.states() (each session's judgement and newest event: any event of the " +
-      "session, its engine's output and its commands too), objective_missions -> rsi_summary (work)",
-    reads: ["session", "engine_output", "command", "work"],
-  },
-  "/api/home": {
-    reader:
-      "home::home() is main #397's one server-driven read model for Home and the sidebar badge: " +
-      "compute() joins fleet_board/fleet_health (sessions, spawn_commands, tasks, tool and " +
-      "judgement events), label_context (work), attention::attention (dispatch/stall facts, " +
-      "alerts, host_disk escalations), missions(summary=1) (work plus each task tier's grading " +
-      "presets), alerts(active=1), approvals::approvals (session panes/judgements, the mission " +
-      "board tiers, resolver commands), nodes()/merged_nodes (node heartbeats) and disk/memory " +
-      "(host)",
-    reads: ["session", "engine_output", "command", "work", "grading", "alert", "host", "node"],
-  },
-  "/api/fleet": {
-    reader:
-      "fleet(): fleet_health (tool events, judgements, interventions, mission_missions), " +
-      "fleet_board (sessions, spawn_commands, tasks), label_facts (work), host_disk + storage (host), " +
-      "newest_backups (backup); no nodes",
-    reads: ["session", "engine_output", "command", "work", "host", "backup"],
-  },
-  "/api/attention": {
-    reader:
-      "attention::attention(): dispatch_facts (sessions, executions, commands), stall_facts (tasks, " +
-      "alerts, commands), record_items (gate/objective/hold records, alert_rows), host_disk " +
-      "escalations, source_holds, labels",
-    reads: ["session", "engine_output", "command", "work", "alert", "host"],
-  },
-  "/api/missions": {
-    reader:
-      "missions(): mission_board (tasks, residents, holds; each task's tier: grading_presets), " +
-      "last_gates, task_activity (TASK_ACTIVITY: a delivered task's engine output); " +
-      "?summary=1 is the same board without the heavy per-task detail",
-    reads: ["engine_output", "work", "grading"],
-  },
-  "/api/objectives": { reader: "rsi_overview(): objective_missions", reads: ["work"] },
-  "/api/features": {
-    reader:
-      "feature_map: docs/feature-map/registry.json landings with coverage snapshots and the " +
-      "mission/objective/source/integrator/follow-up facts the map's states are derived from",
-    reads: ["work"],
-  },
-  "/api/hardware": {
-    reader:
-      "hardware::hardware_answer(): nodes, nodes_v, node_heartbeat_history, token_trend " +
-      "(spawn_cost_messages: the cost record)",
-    reads: ["node", "cost"],
-  },
-  "/api/core-lines": {
-    reader:
-      "core_lines(): newest_backups and drills (drill_of_type: backup.verified, backup.drilled.*), " +
-      "host_core_lines (trends) and the storage readings (host), first_deploy_finished_ms (deploy), " +
-      "the needs' judgements (alerts); its performance, cost and intervention figures are kept a " +
-      "minute (core_lines.rs), as its own poll is",
-    reads: ["host", "backup", "deploy", "alert"],
-  },
-  "/api/tasks/<n>/gate": {
-    reader:
-      "route table GET /api/tasks/<n>/gate (serve.rs; alias /api/rsi/task/<n>) dispatches to " +
-      "rsi_task(id), which calls objective_task (spawn-postgres missions.rs OBJECTIVE_TASK): the " +
-      "mission_tasks row for <n> (id/kind/session_id/state/revisions/candidate/base/metric/" +
-      "scenario/report/gate_log and timestamps -> work) plus its gates jsonb_agg over " +
-      "spawn_events control.recorded records of type task.gated on session_control " +
-      "(verdict/reason/metric/candidate/log/at_ms -> grading)",
-    reads: ["work", "grading"],
-  },
-};
+const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomain[] }> = { "/api/overview": { reader: "overview(): store.states() (each session's judgement and newest event: any event of the " + "session, its engine's output and its commands too), objective_missions -> rsi_summary (work)", reads: ["session", "engine_output", "command", "work"], }, "/api/home": { reader: "home::home() is main #397's one server-driven read model for Home and the sidebar badge: " + "compute() joins fleet_board/fleet_health (sessions, spawn_commands, tasks, tool and " + "judgement events), label_context (work), attention::attention (dispatch/stall facts, " + "alerts, host_disk escalations), missions(summary=1) (work plus each task tier's grading " + "presets), alerts(active=1), approvals::approvals (session panes/judgements, the mission " + "board tiers, resolver commands), nodes()/merged_nodes (node heartbeats) and disk/memory " + "(host)", reads: ["session", "engine_output", "command", "work", "grading", "alert", "host", "node"], }, "/api/fleet": { reader: "fleet(): fleet_health (tool events, judgements, interventions, mission_missions), " + "fleet_board (sessions, spawn_commands, tasks), label_facts (work), host_disk + storage (host), " + "newest_backups (backup); no nodes", reads: ["session", "engine_output", "command", "work", "host", "backup"], }, "/api/attention": { reader: "attention::attention(): dispatch_facts (sessions, executions, commands), stall_facts (tasks, " + "alerts, commands), record_items (gate/objective/hold records, alert_rows), host_disk " + "escalations, source_holds, labels", reads: ["session", "engine_output", "command", "work", "alert", "host"], }, "/api/missions": { reader: "missions(): mission_board (tasks, residents, holds; each task's tier: grading_presets), " + "last_gates, task_activity (TASK_ACTIVITY: a delivered task's engine output); " + "?summary=1 is the same board without the heavy per-task detail", reads: ["engine_output", "work", "grading"], }, "/api/objectives": { reader: "rsi_overview(): objective_missions", reads: ["work"] }, "/api/features": { reader: "feature_map: docs/feature-map/registry.json landings with coverage snapshots and the " + "mission/objective/source/integrator/follow-up facts the map's states are derived from", reads: ["work"], }, "/api/hardware": { reader: "hardware::hardware_answer(): nodes, nodes_v, node_heartbeat_history, token_trend " + "(spawn_cost_messages: the cost record)", reads: ["node", "cost"], }, "/api/core-lines": { reader: "core_lines(): newest_backups and drills (drill_of_type: backup.verified, backup.drilled.*), " + "host_core_lines (trends) and the storage readings (host), first_deploy_finished_ms (deploy), " + "the needs' judgements (alerts); its performance, cost and intervention figures are kept a " + "minute (core_lines.rs), as its own poll is", reads: ["host", "backup", "deploy", "alert"], }, "/api/tasks/<n>/gate": { reader: "route table GET /api/tasks/<n>/gate (serve.rs; alias /api/rsi/task/<n>) dispatches to " + "rsi_task(id), which calls objective_task (spawn-postgres missions.rs OBJECTIVE_TASK): the " + "mission_tasks row for <n> (id/kind/session_id/state/revisions/candidate/base/metric/" + "scenario/report/gate_log and timestamps -> work) plus its gates jsonb_agg over " + "spawn_events control.recorded records of type task.gated on session_control " + "(verdict/reason/metric/candidate/log/at_ms -> grading)", reads: ["work", "grading"], }, };
 
 /** Independent spec: the topics that must refetch when a frame changes `D`.
  * Authored from the endpoint-reader evidence above (the same evidence the
@@ -160,60 +76,15 @@ const ENDPOINT_READS: Record<string, { reader: string; reads: readonly LiveDomai
  * stream.ts's BOARD_READS; the exhaustive frame tests pin `topicsOf` to
  * exactly this table. Order follows ALL_TOPICS so a direct deepEqual is
  * meaningful. */
-const DOMAIN_BOARDS: Record<LiveDomain, readonly LiveTopic[]> = {
-  session: ["fleet", "overview", "attention", "approvals"],
-  engine_output: ["fleet", "overview", "attention", "missions", "approvals"],
-  command: ["fleet", "overview", "attention", "approvals"],
-  work: ["fleet", "overview", "attention", "missions", "approvals"],
-  grading: ["missions", "approvals"],
-  alert: ["attention", "alerts", "core_lines"],
-  node: ["nodes"],
-  host: ["fleet", "attention", "core_lines"],
-  backup: ["fleet", "core_lines"],
-  deploy: ["core_lines"],
-  cost: ["nodes"],
-};
+const DOMAIN_BOARDS: Record<LiveDomain, readonly LiveTopic[]> = { session: ["fleet", "overview", "attention", "approvals"], engine_output: ["fleet", "overview", "attention", "missions", "approvals"], command: ["fleet", "overview", "attention", "approvals"], work: ["fleet", "overview", "attention", "missions", "approvals"], grading: ["missions", "approvals"], alert: ["attention", "alerts", "core_lines"], node: ["nodes"], host: ["fleet", "attention", "core_lines"], backup: ["fleet", "core_lines"], deploy: ["core_lines"], cost: ["nodes"], };
 
 /** What every frame kind changes, by the store data it writes: each event
  * name by its family (`tool` of `tool.started`), each control record type
  * by its family. A name or type of a family not here fails the
  * exhaustiveness tests below. */
-const EVENT_FAMILIES: Record<string, LiveDomain | "by_record"> = {
-  session: "session",
-  message: "session",
-  execution: "session",
-  artifact: "session",
-  merge: "session",
-  archive: "session",
-  screen: "session",
-  observation: "session",
-  agent: "session",
-  tool: "engine_output",
-  turn: "engine_output",
-  model: "engine_output",
-  job: "engine_output",
-  command: "command",
-  node: "node",
-  grading: "grading",
-  control: "by_record",
-};
+const EVENT_FAMILIES: Record<string, LiveDomain | "by_record"> = { session: "session", message: "session", execution: "session", artifact: "session", merge: "session", archive: "session", screen: "session", observation: "session", agent: "session", tool: "engine_output", turn: "engine_output", model: "engine_output", job: "engine_output", command: "command", node: "node", grading: "grading", control: "by_record", };
 
-const RECORD_FAMILIES: Record<string, LiveDomain> = {
-  mission: "work",
-  task: "work",
-  decision: "work",
-  resident: "work",
-  objective: "work",
-  source: "work",
-  integrator: "work",
-  legacy: "work",
-  follow_up: "work",
-  execution: "session",
-  host: "host",
-  alert: "alert",
-  deploy: "deploy",
-  backup: "backup",
-};
+const RECORD_FAMILIES: Record<string, LiveDomain> = { mission: "work", task: "work", decision: "work", resident: "work", objective: "work", source: "work", integrator: "work", legacy: "work", follow_up: "work", execution: "session", host: "host", alert: "alert", deploy: "deploy", backup: "backup", };
 
 const family = (name: string) => name.slice(0, name.indexOf("."));
 
@@ -355,18 +226,10 @@ function scanLivePolls(): LivePoll[] {
       assert.ok(read.size > 0, `a live poll whose endpoint is not found: ${call.slice(0, 160)}`);
       const topics = [...live[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1] as LiveTopic);
       assert.ok(topics.length > 0, `a live poll with no topics: ${call.slice(0, 160)}`);
-      polls.push({
-        file: path.slice(REPO.length + 1),
-        key: normalizeSource(args[0] ?? ""),
-        loader: normalizeSource(args[1] ?? ""),
-        topics,
-        endpoints: [...read].sort(),
-      });
+      polls.push({ file: path.slice(REPO.length + 1), key: normalizeSource(args[0] ?? ""), loader: normalizeSource(args[1] ?? ""), topics, endpoints: [...read].sort(), });
     }
   }
-  return polls.sort((a, b) =>
-    a.file === b.file ? a.key.localeCompare(b.key) : a.file.localeCompare(b.file),
-  );
+  return polls.sort((a, b) => a.file === b.file ? a.key.localeCompare(b.key) : a.file.localeCompare(b.file), );
 }
 
 const LIVE_POLLS = scanLivePolls();
@@ -412,17 +275,10 @@ function scanLiveResources(): LiveResource[] {
       }
       const read = resourceEndpoints(urlExpr);
       assert.ok(read.size > 0, `a tagged resource whose endpoint is not found: ${call.slice(0, 160)}`);
-      resources.push({
-        file: path.slice(REPO.length + 1),
-        key,
-        topics,
-        endpoints: [...read].sort(),
-      });
+      resources.push({ file: path.slice(REPO.length + 1), key, topics, endpoints: [...read].sort(), });
     }
   }
-  return resources.sort((a, b) =>
-    a.file === b.file ? a.key.localeCompare(b.key) : a.file.localeCompare(b.file),
-  );
+  return resources.sort((a, b) => a.file === b.file ? a.key.localeCompare(b.key) : a.file.localeCompare(b.file), );
 }
 
 const LIVE_RESOURCES = scanLiveResources();
@@ -431,20 +287,7 @@ const LIVE_RESOURCES = scanLiveResources();
  * live data (Wave 5 / #472): Home's aggregate read on the page-wide
  * `appStore` singleton and the per-task gate detail the TaskGate panel
  * mounts only when its checks are opened. */
-const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [
-  {
-    file: "web/src/appStore.ts",
-    key: "HOME_URL",
-    topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
-    endpoints: ["/api/home"],
-  },
-  {
-    file: "web/src/taskGateResource.ts",
-    key: "url",
-    topics: ["missions"],
-    endpoints: ["/api/tasks/<n>/gate"],
-  },
-];
+const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [ { file: "web/src/appStore.ts", key: "HOME_URL", topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"], endpoints: ["/api/home"], }, { file: "web/src/taskGateResource.ts", key: "url", topics: ["missions"], endpoints: ["/api/tasks/<n>/gate"], }, ];
 
 /** The exact eight-poll graph the current tree ships as `usePoll` calls
  * with a `live` array (ADR-003 Finding 3 alignment + main #397/#451/#453
@@ -453,93 +296,17 @@ const EXPECTED_LIVE_RESOURCES: readonly LiveResource[] = [
  * own view tests). Home's aggregate `/api/home` left this list in Wave 5 /
  * #472: it is now the `appStore.register` resource pinned in
  * `EXPECTED_LIVE_RESOURCES`. */
-const EXPECTED_LIVE_POLLS: readonly LivePoll[] = [
-  {
-    file: "web/src/App.tsx",
-    key: '"attention"',
-    loader: "fetchAttention",
-    topics: ["attention"],
-    endpoints: ["/api/attention"],
-  },
-  {
-    file: "web/src/App.tsx",
-    key: '"fleet"',
-    loader: "fetchFleet",
-    topics: ["fleet"],
-    endpoints: ["/api/fleet"],
-  },
-  {
-    file: "web/src/App.tsx",
-    key: '"overview"',
-    loader: "fetchOverview",
-    topics: ["overview"],
-    endpoints: ["/api/overview"],
-  },
-  {
-    file: "web/src/App.tsx",
-    key: "missionsKey",
-    loader: "fetchMissionsForView",
-    topics: ["missions"],
-    endpoints: ["/api/missions"],
-  },
-  {
-    file: "web/src/components/features/FeatureMapView.tsx",
-    key: '"features"',
-    loader: "fetchFeatureMap",
-    topics: ["missions"],
-    endpoints: ["/api/features"],
-  },
-  {
-    file: "web/src/components/hardware/HardwareView.tsx",
-    key: '`hardware:${windowSpan}:${selectedNode ?? "all"}`',
-    loader:
-      "(signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware)",
-    topics: ["nodes"],
-    endpoints: ["/api/hardware"],
-  },
-  {
-    file: "web/src/components/missions/MissionsView.tsx",
-    key: '"objectives"',
-    loader: "fetchDashboard",
-    topics: ["missions"],
-    endpoints: ["/api/objectives"],
-  },
-  {
-    file: "web/src/components/scorecard/CoreLines.tsx",
-    key: '"core-lines"',
-    loader: "fetchCoreLines",
-    topics: ["core_lines"],
-    endpoints: ["/api/core-lines"],
-  },
-];
+const EXPECTED_LIVE_POLLS: readonly LivePoll[] = [ { file: "web/src/App.tsx", key: '"attention"', loader: "fetchAttention", topics: ["attention"], endpoints: ["/api/attention"], }, { file: "web/src/App.tsx", key: '"fleet"', loader: "fetchFleet", topics: ["fleet"], endpoints: ["/api/fleet"], }, { file: "web/src/App.tsx", key: '"overview"', loader: "fetchOverview", topics: ["overview"], endpoints: ["/api/overview"], }, { file: "web/src/App.tsx", key: "missionsKey", loader: "fetchMissionsForView", topics: ["missions"], endpoints: ["/api/missions"], }, { file: "web/src/components/features/FeatureMapView.tsx", key: '"features"', loader: "fetchFeatureMap", topics: ["missions"], endpoints: ["/api/features"], }, { file: "web/src/components/hardware/HardwareView.tsx", key: '`hardware:${windowSpan}:${selectedNode ?? "all"}`', loader: "(signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware)", topics: ["nodes"], endpoints: ["/api/hardware"], }, { file: "web/src/components/missions/MissionsView.tsx", key: '"objectives"', loader: "fetchDashboard", topics: ["missions"], endpoints: ["/api/objectives"], }, { file: "web/src/components/scorecard/CoreLines.tsx", key: '"core-lines"', loader: "fetchCoreLines", topics: ["core_lines"], endpoints: ["/api/core-lines"], }, ];
 
 /** An event frame as `/api/stream` sends it: the `/api/events` row. */
 function framed(name: string, detail: unknown, id = 91): LiveSignal {
-  const { signal } = frameSignal(
-    {
-      event: name,
-      id: String(id),
-      retry: null,
-      data: JSON.stringify({
-        id,
-        agent_id: "agent_worker_w1_7",
-        session_id: "session_worker_w1_7",
-        execution_id: "exec_cmd_12",
-        source: "claude",
-        event_name: name,
-        detail,
-        recorded_at_ms: 1_700_000_000_000,
-      }),
-    },
-    id - 1,
-  );
+  const { signal } = frameSignal( { event: name, id: String(id), retry: null, data: JSON.stringify({ id, agent_id: "agent_worker_w1_7", session_id: "session_worker_w1_7", execution_id: "exec_cmd_12", source: "claude", event_name: name, detail, recorded_at_ms: 1_700_000_000_000, }), }, id - 1, );
   assert.ok(signal && signal.kind === "event", name);
   return signal;
 }
 
 /** A `control.recorded` frame: its `detail.record` the control record. */
-const recorded = (type: string | null, fields: Record<string, unknown> = {}) =>
-  framed("control.recorded", type === null ? {} : { record: { type, ...fields } });
+const recorded = (type: string | null, fields: Record<string, unknown> = {}) => framed("control.recorded", type === null ? {} : { record: { type, ...fields } });
 
 /** A concrete frame that changes `domain`, for the per-poll coverage check. */
 function signalForDomain(domain: LiveDomain): LiveSignal {
@@ -575,39 +342,26 @@ function signalForDomain(domain: LiveDomain): LiveSignal {
 const sorted = (topics: readonly LiveTopic[]) => [...topics].sort();
 
 test("the scanner pins the exact eight live-poll graph and the two resource registrations", () => {
-  assert.equal(LIVE_POLLS.length, EXPECTED_LIVE_POLLS.length, "every live poll is pinned");
-  assert.deepEqual(LIVE_POLLS, EXPECTED_LIVE_POLLS);
-  assert.equal(LIVE_RESOURCES.length, EXPECTED_LIVE_RESOURCES.length, "every tagged resource is pinned");
-  assert.deepEqual(LIVE_RESOURCES, EXPECTED_LIVE_RESOURCES);
+  assert.equal(LIVE_POLLS.length, EXPECTED_LIVE_POLLS.length, "every live poll is pinned"); assert.deepEqual(LIVE_POLLS, EXPECTED_LIVE_POLLS);
+  assert.equal(LIVE_RESOURCES.length, EXPECTED_LIVE_RESOURCES.length, "every tagged resource is pinned"); assert.deepEqual(LIVE_RESOURCES, EXPECTED_LIVE_RESOURCES);
 });
 
 test("the live readers' endpoints are exactly the described readers and every topic is subscribed", () => {
-  const endpoints = new Set([
-    ...LIVE_POLLS.flatMap((poll) => poll.endpoints),
-    ...LIVE_RESOURCES.flatMap((resource) => resource.endpoints),
-  ]);
+  const endpoints = new Set([ ...LIVE_POLLS.flatMap((poll) => poll.endpoints), ...LIVE_RESOURCES.flatMap((resource) => resource.endpoints), ]);
   assert.deepEqual([...endpoints].sort(), Object.keys(ENDPOINT_READS).sort());
   for (const endpoint of endpoints) assert.ok(ENDPOINT_READS[endpoint], `${endpoint} has a reader spec`);
-  const subscribedTopics = new Set([
-    ...LIVE_POLLS.flatMap((poll) => poll.topics),
-    ...LIVE_RESOURCES.flatMap((resource) => resource.topics),
-  ]);
+  const subscribedTopics = new Set([ ...LIVE_POLLS.flatMap((poll) => poll.topics), ...LIVE_RESOURCES.flatMap((resource) => resource.topics), ]);
   assert.deepEqual([...subscribedTopics].sort(), [...ALL_TOPICS].sort());
 });
 
 test("per reader: every domain its endpoint reads is routed to a topic that reader subscribes to", () => {
-  const readers: readonly { file: string; key: string; topics: readonly LiveTopic[]; endpoints: readonly string[] }[] = [
-    ...LIVE_POLLS,
-    ...LIVE_RESOURCES,
-  ];
+  const readers: readonly { file: string; key: string; topics: readonly LiveTopic[]; endpoints: readonly string[] }[] = [ ...LIVE_POLLS, ...LIVE_RESOURCES, ];
   for (const reader of readers) {
     for (const endpoint of reader.endpoints) {
       for (const domain of ENDPOINT_READS[endpoint].reads) {
         const routed = topicsOf(signalForDomain(domain));
         const covered = routed.some((topic) => reader.topics.includes(topic));
-        assert.ok(
-          covered,
-          `${reader.file} reader "${reader.key}" reads ${endpoint} (domain ${domain}), but a ${domain} ` +
+        assert.ok( covered, `${reader.file} reader "${reader.key}" reads ${endpoint} (domain ${domain}), but a ${domain} ` +
             `frame routes to [${routed.join(", ")}] and the reader subscribes only to ` +
             `[${reader.topics.join(", ")}]`,
         );
@@ -617,8 +371,7 @@ test("per reader: every domain its endpoint reads is routed to a topic that read
 });
 
 test("the page knows every name the log writes and every control record type, as spawn-core lists them", () => {
-  assert.ok(RUST_EVENT_NAMES.length >= 35 && RUST_CONTROL_TYPES.length >= 74, "read from the Rust source");
-  assert.deepEqual([...EVENT_NAMES].sort(), [...RUST_EVENT_NAMES].sort());
+  assert.ok(RUST_EVENT_NAMES.length >= 35 && RUST_CONTROL_TYPES.length >= 74, "read from the Rust source"); assert.deepEqual([...EVENT_NAMES].sort(), [...RUST_EVENT_NAMES].sort());
   assert.deepEqual([...CONTROL_RECORD_TYPES].sort(), [...RUST_CONTROL_TYPES].sort());
 });
 
@@ -634,16 +387,12 @@ test("every event name reads again exactly the boards that show what it changes"
 test("every control record type reads again exactly the boards that show what it changes", () => {
   for (const type of CONTROL_RECORD_TYPES) {
     const spec = RECORD_FAMILIES[family(type)];
-    assert.ok(spec !== undefined, `${type}: say what its family changes (RECORD_FAMILIES)`);
-    assert.deepEqual(sorted(topicsOf(recorded(type))), sorted(DOMAIN_BOARDS[spec]), type);
+    assert.ok(spec !== undefined, `${type}: say what its family changes (RECORD_FAMILIES)`); assert.deepEqual(sorted(topicsOf(recorded(type))), sorted(DOMAIN_BOARDS[spec]), type);
   }
 });
 
 test("a delivered task's activity: every engine output its SQL reads reads the missions board again", () => {
-  assert.deepEqual(
-    [...TASK_ACTIVITY_NAMES].sort(),
-    ["job.ended", "job.started", "model.usage", "tool.completed", "tool.failed", "tool.started", "turn.failed", "turn.stopped"],
-  );
+  assert.deepEqual( [...TASK_ACTIVITY_NAMES].sort(), ["job.ended", "job.started", "model.usage", "tool.completed", "tool.failed", "tool.started", "turn.failed", "turn.stopped"], );
   for (const name of TASK_ACTIVITY_NAMES) {
     const topics = topicsOf(framed(name, {}));
     assert.ok(topics.includes("missions"), `${name} leaves a delivered task's activity stale`);
@@ -668,11 +417,7 @@ test("a grading record reads again the boards that show a task's tier", () => {
 test("the cost frame after a fold reads Hardware again, and moves no cursor", () => {
   // The server's frame has no `id:` line; the parser hands on the last id.
   const { signal, cursor } = frameSignal({ event: "cost", id: "91", retry: null, data: "{}" }, 91);
-  assert.deepEqual(signal, { kind: "cost" });
-  assert.equal(cursor, 91);
-  assert.ok(signal);
-  assert.deepEqual(topicsOf(signal), ["nodes"]);
-  assert.deepEqual(DOMAIN_BOARDS.cost, ["nodes"]);
+  assert.deepEqual(signal, { kind: "cost" }); assert.equal(cursor, 91); assert.ok(signal); assert.deepEqual(topicsOf(signal), ["nodes"]); assert.deepEqual(DOMAIN_BOARDS.cost, ["nodes"]);
   // The Hardware poll is the one whose `/api/hardware` reader reads the cost
   // record (ENDPOINT_READS), and it subscribes to `nodes`.
   const hardwarePoll = LIVE_POLLS.find((poll) => poll.endpoints.includes("/api/hardware"));
@@ -693,40 +438,26 @@ test("a restore drill's verdict and a backup read Core Lines again, and the flee
     const drill = recorded(type, { ok: false, reason: "pg_restore exited 1" });
     assert.deepEqual(sorted(topicsOf(drill)), sorted(["core_lines", "fleet"]), type);
   }
-  assert.ok(topicsOf(recorded("backup.dumped")).includes("core_lines"));
-  assert.ok(topicsOf(recorded("host.core_lines")).includes("core_lines"));
-  assert.ok(topicsOf(recorded("alert.fired", { kind: "drill_failed" })).includes("alerts"));
+  assert.ok(topicsOf(recorded("backup.dumped")).includes("core_lines")); assert.ok(topicsOf(recorded("host.core_lines")).includes("core_lines")); assert.ok(topicsOf(recorded("alert.fired", { kind: "drill_failed" })).includes("alerts"));
 });
 
 test("node, alert, command and host frames read again exactly their boards", () => {
-  assert.deepEqual(topicsOf(framed("node.recorded", { record: { type: "node.heartbeat" } })), ["nodes"]);
-  assert.deepEqual(
-    sorted(topicsOf(recorded("alert.fired"))),
-    sorted(["attention", "alerts", "core_lines"]),
-  );
-  assert.deepEqual(
-    sorted(topicsOf(framed("command.accepted", { command_id: 3 }))),
-    sorted(["fleet", "overview", "attention", "approvals"]),
-  );
-  assert.deepEqual(sorted(topicsOf(recorded("host.disk"))), sorted(["fleet", "attention", "core_lines"]));
-  assert.deepEqual(sorted(topicsOf(recorded("deploy.finished"))), ["core_lines"]);
+  assert.deepEqual(topicsOf(framed("node.recorded", { record: { type: "node.heartbeat" } })), ["nodes"]); assert.deepEqual( sorted(topicsOf(recorded("alert.fired"))), sorted(["attention", "alerts", "core_lines"]), );
+  assert.deepEqual( sorted(topicsOf(framed("command.accepted", { command_id: 3 }))), sorted(["fleet", "overview", "attention", "approvals"]), );
+  assert.deepEqual(sorted(topicsOf(recorded("host.disk"))), sorted(["fleet", "attention", "core_lines"])); assert.deepEqual(sorted(topicsOf(recorded("deploy.finished"))), ["core_lines"]);
 });
 
 test("Spawn's own frames: a catch-up or a resync reads every board; a ready with no replay reads nodes only; a restart none", () => {
-  const own = (event: string, data: unknown, cursor: number | null = 90) =>
-    frameSignal({ event, id: cursor === null ? null : String(cursor), retry: null, data: JSON.stringify(data) }, cursor);
+  const own = (event: string, data: unknown, cursor: number | null = 90) => frameSignal({ event, id: cursor === null ? null : String(cursor), retry: null, data: JSON.stringify(data) }, cursor);
   // A returning browser with replayed === 0 missed no log events, but cost
   // folds are non-log `cost` frames outside the replay window: force the
   // Hardware board once (ADR-003 Finding 3).
   const readyEmpty = own("ready", { latest_event_id: 90, replayed: 0 }).signal;
-  assert.ok(readyEmpty);
-  assert.deepEqual(topicsOf(readyEmpty), ["nodes"]);
+  assert.ok(readyEmpty); assert.deepEqual(topicsOf(readyEmpty), ["nodes"]);
   const caughtUp = own("ready", { latest_event_id: 95, replayed: 5 }).signal;
-  assert.ok(caughtUp);
-  assert.deepEqual(topicsOf(caughtUp), ALL_TOPICS);
+  assert.ok(caughtUp); assert.deepEqual(topicsOf(caughtUp), ALL_TOPICS);
   const resync = own("resync", { reason: "behind", latest_event_id: 900, after_event_id: 90 }).signal;
-  assert.ok(resync);
-  assert.deepEqual(topicsOf(resync), ALL_TOPICS);
+  assert.ok(resync); assert.deepEqual(topicsOf(resync), ALL_TOPICS);
   // A restart ends the stream; the reconnect's catch-up reads what changed.
   assert.equal(own("restart", { after_event_id: 90 }).signal, null);
 });

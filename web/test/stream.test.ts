@@ -19,16 +19,8 @@ import {
 
 test("the parser follows the event-stream rules: fields, comments, ids, retry", () => {
   const parser = new SseParser();
-  const frames = parser.feed(
-    "retry: 3000\n\n: keepalive\n\nevent: ready\ndata: {\"latest_event_id\":7,\"replayed\":0}\n\n" +
-      "id: 8\nevent: session.linked\ndata: {\"a\":1}\n\nid: 9\ndata: line one\ndata: line two\n\n",
-  );
-  assert.deepEqual(frames, [
-    { event: "", data: "", id: null, retry: 3000 },
-    { event: "ready", data: '{"latest_event_id":7,"replayed":0}', id: null, retry: null },
-    { event: "session.linked", data: '{"a":1}', id: "8", retry: null },
-    { event: "message", data: "line one\nline two", id: "9", retry: null },
-  ]);
+  const frames = parser.feed( "retry: 3000\n\n: keepalive\n\nevent: ready\ndata: {\"latest_event_id\":7,\"replayed\":0}\n\n" + "id: 8\nevent: session.linked\ndata: {\"a\":1}\n\nid: 9\ndata: line one\ndata: line two\n\n", );
+  assert.deepEqual(frames, [ { event: "", data: "", id: null, retry: 3000 }, { event: "ready", data: '{"latest_event_id":7,"replayed":0}', id: null, retry: null }, { event: "session.linked", data: '{"a":1}', id: "8", retry: null }, { event: "message", data: "line one\nline two", id: "9", retry: null }, ]);
   assert.equal(parser.lastEventId, "9");
 });
 
@@ -37,13 +29,7 @@ test("the parser joins frames split anywhere, CRLF and CR included, and drops a 
   for (let split = 0; split <= whole.length; split += 1) {
     const parser = new SseParser();
     const frames = [...parser.feed(whole.slice(0, split)), ...parser.feed(whole.slice(split))];
-    assert.deepEqual(
-      frames.map((frame) => [frame.id, frame.event, frame.data]),
-      [
-        ["1", "a", "x"],
-        ["2", "b", "y"],
-      ],
-      `split at ${split}`,
+    assert.deepEqual( frames.map((frame) => [frame.id, frame.event, frame.data]), [ ["1", "a", "x"], ["2", "b", "y"], ], `split at ${split}`,
     );
   }
   // One character at a time.
@@ -56,19 +42,13 @@ test("a field without a colon, an id with a NUL and a bad retry are handled as t
   const parser = new SseParser();
   const frames = parser.feed("id: 4\n\ndata\n\nid: 5\u0000x\nretry: 1s\ndata: z\n\n");
   // `data` alone is an empty data line: a frame with "" as data.
-  assert.deepEqual(frames, [
-    { event: "message", data: "", id: "4", retry: null },
-    { event: "message", data: "z", id: "4", retry: null },
-  ]);
+  assert.deepEqual(frames, [ { event: "message", data: "", id: "4", retry: null }, { event: "message", data: "z", id: "4", retry: null }, ]);
 });
 
 test("frames become signals and move the cursor; nothing is shown twice", () => {
   const frame = (event: string, data: string, id: string | null = null) => ({ event, data, id, retry: null });
   // Ready with no cursor: the stream starts live at latest_event_id.
-  assert.deepEqual(frameSignal(frame("ready", '{"latest_event_id":40,"replayed":0}'), null), {
-    signal: { kind: "ready", latest_event_id: 40, replayed: 0 },
-    cursor: 40,
-  });
+  assert.deepEqual(frameSignal(frame("ready", '{"latest_event_id":40,"replayed":0}'), null), { signal: { kind: "ready", latest_event_id: 40, replayed: 0 }, cursor: 40, });
   // Ready while catching up keeps the cursor: the replayed frames move it.
   assert.equal(frameSignal(frame("ready", '{"latest_event_id":40,"replayed":3}'), 37).cursor, 37);
   const event = frameSignal(frame("task.done", '{"id":41}', "41"), 40);
@@ -81,16 +61,11 @@ test("frames become signals and move the cursor; nothing is shown twice", () => 
   const slow = frameSignal(frame("resync", '{"reason":"slow_consumer","after_event_id":50,"latest_event_id":null}'), 50);
   assert.equal(slow.cursor, 50);
   // A retry-only frame or an id that is no number is no signal.
-  assert.equal(frameSignal(frame("", ""), 1).signal, null);
-  assert.equal(frameSignal(frame("x", "{}", "abc"), 1).signal, null);
+  assert.equal(frameSignal(frame("", ""), 1).signal, null); assert.equal(frameSignal(frame("x", "{}", "abc"), 1).signal, null);
 });
 
 test("the backoff doubles from the minimum to the cap, jittered between half and all", () => {
-  assert.equal(backoffMs(0, 0), 500);
-  assert.equal(backoffMs(0, 0.999999), 1000);
-  assert.equal(backoffMs(3, 1), 8000);
-  assert.equal(backoffMs(20, 1), BACKOFF_MAX_MS);
-  assert.equal(backoffMs(20, 0), BACKOFF_MAX_MS / 2);
+  assert.equal(backoffMs(0, 0), 500); assert.equal(backoffMs(0, 0.999999), 1000); assert.equal(backoffMs(3, 1), 8000); assert.equal(backoffMs(20, 1), BACKOFF_MAX_MS); assert.equal(backoffMs(20, 0), BACKOFF_MAX_MS / 2);
   // The server's retry: raises the floor.
   assert.equal(backoffMs(0, 1, 3000), 3000);
   for (let attempt = 0; attempt < 12; attempt += 1) {
@@ -99,26 +74,16 @@ test("the backoff doubles from the minimum to the cap, jittered between half and
 });
 
 test("a resume carries the cursor as Last-Event-ID and ?after=, never a token in the URL", () => {
-  assert.equal(streamUrl("/api/stream", null), "/api/stream");
-  assert.equal(streamUrl("/api/stream", 42), "/api/stream?after=42");
-  assert.equal(streamUrl("/api/stream?x=1", 0), "/api/stream?x=1&after=0");
+  assert.equal(streamUrl("/api/stream", null), "/api/stream"); assert.equal(streamUrl("/api/stream", 42), "/api/stream?after=42"); assert.equal(streamUrl("/api/stream?x=1", 0), "/api/stream?x=1&after=0");
   const headers = streamHeaders({ Accept: "application/json", Authorization: "Bearer t0k" }, 42);
-  assert.deepEqual(headers, {
-    Accept: "text/event-stream",
-    Authorization: "Bearer t0k",
-    "Cache-Control": "no-cache",
-    "Last-Event-ID": "42",
-  });
-  assert.ok(!("Last-Event-ID" in streamHeaders({}, null)));
+  assert.deepEqual(headers, { Accept: "text/event-stream", Authorization: "Bearer t0k", "Cache-Control": "no-cache", "Last-Event-ID": "42", }); assert.ok(!("Last-Event-ID" in streamHeaders({}, null)));
 });
 
 test("signals name the views they make stale", () => {
   // Each event domain's exact boards: liveTopics.test.ts.
   const event = (name: string): LiveSignal => ({ kind: "event", id: 1, name, data: null });
-  assert.ok(topicsOf(event("task.verdict")).includes("missions"));
-  assert.deepEqual(topicsOf({ kind: "resync", reason: "behind", latest_event_id: 1 }), ALL_TOPICS);
-  assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 0 }), ["nodes"]);
-  assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 2 }), ALL_TOPICS);
+  assert.ok(topicsOf(event("task.verdict")).includes("missions")); assert.deepEqual(topicsOf({ kind: "resync", reason: "behind", latest_event_id: 1 }), ALL_TOPICS);
+  assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 0 }), ["nodes"]); assert.deepEqual(topicsOf({ kind: "ready", latest_event_id: 1, replayed: 2 }), ALL_TOPICS);
 });
 
 /** A response whose body yields `chunks`, then ends (or hangs: `hang`). */
@@ -176,25 +141,13 @@ function clock() {
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function deps(overrides: Partial<LiveDeps>, time = clock()): LiveDeps {
-  return {
-    fetch: async () => response(200, [], true),
-    headers: () => ({ Authorization: "Bearer t0k" }),
-    random: () => 1,
-    now: time.now,
-    setTimer: time.setTimer,
-    clearTimer: time.clearTimer,
-    ...overrides,
-  };
+  return { fetch: async () => response(200, [], true), headers: () => ({ Authorization: "Bearer t0k" }), random: () => 1, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer, ...overrides, };
 }
 
 test("the client reads events, then reconnects with backoff resuming after the last id", async () => {
   const time = clock();
   const calls: { url: string; headers: Record<string, string> }[] = [];
-  const answers = [
-    response(200, ["retry: 2000\n\nevent: ready\ndata: {\"latest_event_id\":10,\"replayed\":0}\n\n", "id: 11\nevent: task.done\ndata: {}\n\n"]),
-    response(503, []),
-    response(200, ["event: ready\ndata: {\"latest_event_id\":12,\"replayed\":1}\n\nid: 12\nevent: node.heartbeat\ndata: {}\n\n"], true),
-  ];
+  const answers = [ response(200, ["retry: 2000\n\nevent: ready\ndata: {\"latest_event_id\":10,\"replayed\":0}\n\n", "id: 11\nevent: task.done\ndata: {}\n\n"]), response(503, []), response(200, ["event: ready\ndata: {\"latest_event_id\":12,\"replayed\":1}\n\nid: 12\nevent: node.heartbeat\ndata: {}\n\n"], true), ];
   const stream = new LiveStream(
     deps(
       {
@@ -211,25 +164,20 @@ test("the client reads events, then reconnects with backoff resuming after the l
   stream.start();
   await tick();
   await tick();
-  assert.equal(calls[0].url, "/api/stream");
-  assert.equal(calls[0].headers.Authorization, "Bearer t0k");
-  assert.ok(!calls[0].url.includes("t0k"), "the token is never in the URL");
-  assert.equal(stream.lastEventId, 11);
+  assert.equal(calls[0].url, "/api/stream"); assert.equal(calls[0].headers.Authorization, "Bearer t0k"); assert.ok(!calls[0].url.includes("t0k"), "the token is never in the URL"); assert.equal(stream.lastEventId, 11);
   assert.equal(stream.status.state, "retrying");
   // The server's retry: 2000 is the floor of the first pause.
   assert.deepEqual(time.pending(), [2000]);
   time.advance(2000);
   await tick();
   await tick();
-  assert.equal(calls[1].url, "/api/stream?after=11");
-  assert.equal(calls[1].headers["Last-Event-ID"], "11");
+  assert.equal(calls[1].url, "/api/stream?after=11"); assert.equal(calls[1].headers["Last-Event-ID"], "11");
   // A 503 doubles the pause.
   assert.deepEqual(time.pending(), [4000]);
   time.advance(4000);
   await tick();
   await tick();
-  assert.equal(stream.status.state, "live");
-  assert.equal(stream.lastEventId, 12);
+  assert.equal(stream.status.state, "live"); assert.equal(stream.lastEventId, 12);
   const events = seen.filter((signal) => signal.kind === "event").map((signal) => signal.kind === "event" && signal.id);
   assert.deepEqual(events, [11, 12]);
 });
@@ -253,16 +201,14 @@ test("a 401 waits long, and a page shown again connects at once", async () => {
   );
   stream.start();
   await tick();
-  assert.equal(stream.status.state, "unauthorized");
-  assert.deepEqual(time.pending(), [UNAUTHORIZED_RETRY_MS]);
+  assert.equal(stream.status.state, "unauthorized"); assert.deepEqual(time.pending(), [UNAUTHORIZED_RETRY_MS]);
   // Hidden then shown again: no wait for the minute's pause.
   page.visibilityState = "hidden";
   listener!();
   page.visibilityState = "visible";
   listener!();
   await tick();
-  assert.equal(calls, 2, "connected at once, not after the pause");
-  assert.equal(stream.status.state, "connecting");
+  assert.equal(calls, 2, "connected at once, not after the pause"); assert.equal(stream.status.state, "connecting");
 });
 
 test("a stream silent past the keepalive is dropped and made again", async () => {
@@ -286,8 +232,7 @@ test("a stream silent past the keepalive is dropped and made again", async () =>
   time.advance(40_000);
   await tick();
   await tick();
-  assert.equal(stream.status.state, "retrying");
-  assert.match(stream.status.error ?? "", /quiet/);
+  assert.equal(stream.status.state, "retrying"); assert.match(stream.status.error ?? "", /quiet/);
   time.advance(1_000);
   await tick();
   assert.equal(calls, 2);
@@ -337,11 +282,7 @@ test("tabs share one stream: the lock's holder reads it, the others hear it over
         locks,
         fetch: async () => {
           fetches += 1;
-          return response(
-            200,
-            ['event: ready\ndata: {"latest_event_id":5,"replayed":0}\n\n', "id: 6\nevent: mission.halted\ndata: {}\n\n"],
-            true,
-          );
+          return response( 200, ['event: ready\ndata: {"latest_event_id":5,"replayed":0}\n\n', "id: 6\nevent: mission.halted\ndata: {}\n\n"], true, );
         },
       }),
     );
@@ -354,12 +295,8 @@ test("tabs share one stream: the lock's holder reads it, the others hear it over
   leader.start();
   await tick();
   await tick();
-  assert.equal(fetches, 1, "one stream for both tabs");
-  assert.equal(follower.status.leader, true);
-  assert.equal(leader.status.leader, false);
-  assert.equal(leader.status.state, "live", "the follower shows the leader's state");
-  assert.equal(leader.lastEventId, 6, "the follower keeps the cursor for when it leads");
-  assert.ok(heard.some((signal) => signal.kind === "event" && signal.id === 6));
+  assert.equal(fetches, 1, "one stream for both tabs"); assert.equal(follower.status.leader, true); assert.equal(leader.status.leader, false); assert.equal(leader.status.state, "live", "the follower shows the leader's state");
+  assert.equal(leader.lastEventId, 6, "the follower keeps the cursor for when it leads"); assert.ok(heard.some((signal) => signal.kind === "event" && signal.id === 6));
 });
 
 test("without BroadcastChannel or Web Locks each tab reads its own stream", async () => {
@@ -385,21 +322,7 @@ test("without BroadcastChannel or Web Locks each tab reads its own stream", asyn
  * row (crates/spawn-cli/src/serve/stream.rs), whose `detail` holds the
  * control record (schema.sql `spawn_control_record`). */
 function controlFrame(id: number, record: Record<string, unknown> | null) {
-  return {
-    event: "control.recorded",
-    id: String(id),
-    retry: null,
-    data: JSON.stringify({
-      id,
-      agent_id: "agent_control",
-      session_id: "session_control",
-      execution_id: null,
-      source: "control",
-      event_name: "control.recorded",
-      detail: record === null ? {} : { record },
-      recorded_at_ms: 1_700_000_000_000,
-    }),
-  };
+  return { event: "control.recorded", id: String(id), retry: null, data: JSON.stringify({ id, agent_id: "agent_control", session_id: "session_control", execution_id: null, source: "control", event_name: "control.recorded", detail: record === null ? {} : { record }, recorded_at_ms: 1_700_000_000_000, }), };
 }
 
 test("control.recorded frames make the boards of their record's type stale", () => {
@@ -409,12 +332,8 @@ test("control.recorded frames make the boards of their record's type stale", () 
     assert.ok(signal && signal.kind === "event");
     return topicsOf(signal);
   };
-  assert.ok(topics({ type: "task.gated", id: 7 }).includes("missions"));
-  assert.ok(!topics({ type: "alert.fired", key: "agent_stuck:s" }).includes("missions"));
-  assert.deepEqual(topics(null), ALL_TOPICS);
-  assert.equal(recordType({ detail: { record: { type: "task.gated" } } }), "task.gated");
-  assert.equal(recordType({ detail: { record: { type: "" } } }), null);
-  assert.equal(recordType(null), null);
+  assert.ok(topics({ type: "task.gated", id: 7 }).includes("missions")); assert.ok(!topics({ type: "alert.fired", key: "agent_stuck:s" }).includes("missions")); assert.deepEqual(topics(null), ALL_TOPICS);
+  assert.equal(recordType({ detail: { record: { type: "task.gated" } } }), "task.gated"); assert.equal(recordType({ detail: { record: { type: "" } } }), null); assert.equal(recordType(null), null);
 });
 
 test("a server that never sends its headers is a quiet stream, dropped and made again", async () => {
@@ -426,9 +345,7 @@ test("a server that never sends its headers is a quiet stream, dropped and made 
         fetch: async (_url, init) => {
           calls += 1;
           // Never answers; rejects only when aborted, as fetch does.
-          return new Promise((_, reject) =>
-            init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
-          );
+          return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))), );
         },
       },
       time,
@@ -440,9 +357,7 @@ test("a server that never sends its headers is a quiet stream, dropped and made 
   time.advance(STALE_MS);
   await tick();
   await tick();
-  assert.equal(stream.status.state, "retrying");
-  assert.match(stream.status.error ?? "", /quiet/);
-  assert.equal(calls, 1);
+  assert.equal(stream.status.state, "retrying"); assert.match(stream.status.error ?? "", /quiet/); assert.equal(calls, 1);
 });
 
 test("a page shown again makes a stale stream again at once, with no pause", async () => {
@@ -474,8 +389,7 @@ test("a page shown again makes a stale stream again at once, with no pause", asy
   listener!();
   await tick();
   await tick();
-  assert.equal(calls, 2, "made again at once");
-  assert.equal(stream.status.state, "live");
+  assert.equal(calls, 2, "made again at once"); assert.equal(stream.status.state, "live");
 });
 
 test("tabs that cannot share a stream close it while hidden and resume from the cursor", async () => {
@@ -488,11 +402,7 @@ test("tabs that cannot share a stream close it while hidden and resume from the 
       {
         fetch: async (url) => {
           urls.push(url);
-          return response(
-            200,
-            ['event: ready\ndata: {"latest_event_id":20,"replayed":0}\n\n', "id: 21\nevent: task.done\ndata: {}\n\n"],
-            true,
-          );
+          return response( 200, ['event: ready\ndata: {"latest_event_id":20,"replayed":0}\n\n', "id: 21\nevent: task.done\ndata: {}\n\n"], true, );
         },
         document: page,
         channel: channels(),
@@ -508,8 +418,7 @@ test("tabs that cannot share a stream close it while hidden and resume from the 
   page.visibilityState = "hidden";
   listener!();
   await tick();
-  assert.equal(stream.status.state, "paused");
-  assert.deepEqual(time.pending().filter((ms) => ms < STALE_MS), [], "no reconnect while hidden");
+  assert.equal(stream.status.state, "paused"); assert.deepEqual(time.pending().filter((ms) => ms < STALE_MS), [], "no reconnect while hidden");
   page.visibilityState = "visible";
   listener!();
   await tick();
@@ -517,13 +426,10 @@ test("tabs that cannot share a stream close it while hidden and resume from the 
   // A lone tab that starts hidden does not connect until shown.
   const hidden = { visibilityState: "hidden", addEventListener: () => undefined };
   let fetched = 0;
-  const later = new LiveStream(
-    deps({ fetch: async () => (fetched++, response(200, [], true)), document: hidden, locks: null }),
-  );
+  const later = new LiveStream( deps({ fetch: async () => (fetched++, response(200, [], true)), document: hidden, locks: null }), );
   later.start();
   await tick();
-  assert.equal(fetched, 0);
-  assert.equal(later.status.state, "paused");
+  assert.equal(fetched, 0); assert.equal(later.status.state, "paused");
 });
 
 test("stop halts reconnects and start resumes with fresh headers", async () => {
@@ -548,8 +454,7 @@ test("stop halts reconnects and start resumes with fresh headers", async () => {
   stream.start();
   await tick();
   await tick();
-  assert.equal(stream.status.state, "live");
-  assert.deepEqual(seenAuth, ["Bearer first"]);
+  assert.equal(stream.status.state, "live"); assert.deepEqual(seenAuth, ["Bearer first"]);
 
   stream.stop();
   await tick();
@@ -563,24 +468,15 @@ test("stop halts reconnects and start resumes with fresh headers", async () => {
   stream.start();
   await tick();
   await tick();
-  assert.equal(stream.status.state, "live");
-  assert.deepEqual(seenAuth, ["Bearer first", "Bearer second"]);
+  assert.equal(stream.status.state, "live"); assert.deepEqual(seenAuth, ["Bearer first", "Bearer second"]);
 });
 
 test("a 403 stream refusal retries without marking unauthorized, and stop() releases the Web Lock to a waiting follower", async () => {
   const time = clock();
-  const blocked = new LiveStream(
-    deps(
-      {
-        fetch: async () => response(403, []),
-      },
-      time,
-    ),
-  );
+  const blocked = new LiveStream( deps( { fetch: async () => response(403, []), }, time, ), );
   blocked.start();
   await tick();
-  assert.equal(blocked.status.state, "retrying");
-  assert.equal(blocked.status.error, "HTTP 403");
+  assert.equal(blocked.status.state, "retrying"); assert.equal(blocked.status.error, "HTTP 403");
   blocked.stop();
 
   // Real FIFO Web Lock queue that waits until callback's promise settles
@@ -631,19 +527,13 @@ test("a 403 stream refusal retries without marking unauthorized, and stop() rele
   tabB.start();
   await tick();
   await tick();
-  assert.equal(tabA.status.leader, true);
-  assert.equal(tabB.status.leader, false);
-  assert.deepEqual(startedUrls, ["A:/api/stream"]);
+  assert.equal(tabA.status.leader, true); assert.equal(tabB.status.leader, false); assert.deepEqual(startedUrls, ["A:/api/stream"]);
 
   // Stopping tabA (e.g. sign-out) releases its Web Lock so tabB becomes leader immediately
   tabA.stop();
   await tick();
   await tick();
-  assert.equal(tabA.status.state, "idle");
-  assert.equal(tabA.status.leader, false);
-  assert.equal(tabB.status.leader, true);
-  assert.equal(tabB.status.state, "live");
-  assert.deepEqual(startedUrls, ["A:/api/stream", "B:/api/stream?after=1"]);
+  assert.equal(tabA.status.state, "idle"); assert.equal(tabA.status.leader, false); assert.equal(tabB.status.leader, true); assert.equal(tabB.status.state, "live"); assert.deepEqual(startedUrls, ["A:/api/stream", "B:/api/stream?after=1"]);
   tabB.stop();
 });
 
@@ -690,8 +580,7 @@ test("stop() followed after 0ms or 1ms by start() before async Web Lock teardown
       }
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    assert.fail(
-      `timed out waiting for leader+live (leader=${stream.status.leader}, state=${stream.status.state}, fetches=${fetches}, want=${wantFetches})`,
+    assert.fail( `timed out waiting for leader+live (leader=${stream.status.leader}, state=${stream.status.state}, fetches=${fetches}, want=${wantFetches})`,
     );
   };
 

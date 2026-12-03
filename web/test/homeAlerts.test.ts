@@ -39,9 +39,7 @@ function serverAlertKinds(): { raised: Set<string>; documented: Set<string> } {
     }
   }
   const doc = readFileSync(new URL("mod.rs", ALERTS_DIR), "utf8");
-  const documented = new Set(
-    [...doc.matchAll(/^\/\/! - `([a-z_]+)`/gm)].map((match) => match[1]),
-  );
+  const documented = new Set( [...doc.matchAll(/^\/\/! - `([a-z_]+)`/gm)].map((match) => match[1]), );
   return { raised, documented };
 }
 
@@ -87,28 +85,20 @@ test("the Rust placement universe covers every kind the alert steps raise", () =
   }
   // The one kind no step raises any more is the retired `node_lost`: open
   // rows raised before its raiser was retired are still read and titled.
-  assert.deepEqual(
-    ALL_KINDS.filter((kind) => !raised.has(kind)),
-    ["node_lost"],
-    "only the retired node_lost is not raised today",
-  );
-  assert.ok(documented.has("node_lost"), "the module doc still lists node_lost");
+  assert.deepEqual( ALL_KINDS.filter((kind) => !raised.has(kind)), ["node_lost"], "only the retired node_lost is not raised today", ); assert.ok(documented.has("node_lost"), "the module doc still lists node_lost");
   for (const kind of documented) {
     assert.ok(all.has(kind), `documented alert kind ${kind} is in the universe`);
   }
 });
 
 test("the Home placement lists are a disjoint partition of the universe", () => {
-  assert.equal(CRITICAL_KINDS.length, 13);
-  assert.equal(NOISY_KINDS.length, 7);
+  assert.equal(CRITICAL_KINDS.length, 13); assert.equal(NOISY_KINDS.length, 7);
   const all = new Set(ALL_KINDS);
   for (const kind of CRITICAL_KINDS) {
-    assert.ok(all.has(kind), `critical ${kind} is in ALL_ALERT_KINDS`);
-    assert.ok(!NOISY_KINDS.includes(kind), `${kind} cannot be critical and noisy`);
+    assert.ok(all.has(kind), `critical ${kind} is in ALL_ALERT_KINDS`); assert.ok(!NOISY_KINDS.includes(kind), `${kind} cannot be critical and noisy`);
   }
   for (const kind of NOISY_KINDS) {
-    assert.ok(all.has(kind), `noisy ${kind} is in ALL_ALERT_KINDS`);
-    assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} cannot be noisy and critical`);
+    assert.ok(all.has(kind), `noisy ${kind} is in ALL_ALERT_KINDS`); assert.ok(!CRITICAL_KINDS.includes(kind), `${kind} cannot be noisy and critical`);
   }
   // Every remaining universe kind is command-gated in the Rust filter.
   const placed = new Set([...CRITICAL_KINDS, ...NOISY_KINDS]);
@@ -117,50 +107,25 @@ test("the Home placement lists are a disjoint partition of the universe", () => 
 
 test("every always-action alert kind has explicit English and Chinese titles", () => {
   for (const kind of CRITICAL_KINDS) {
-    assert.ok(EN_TITLES.has(kind), `ALERT_TITLES has an English title for ${kind}`);
-    assert.ok(ZH_TITLES.has(kind), `ALERT_TITLES_ZH has a Chinese title for ${kind}`);
+    assert.ok(EN_TITLES.has(kind), `ALERT_TITLES has an English title for ${kind}`); assert.ok(ZH_TITLES.has(kind), `ALERT_TITLES_ZH has a Chinese title for ${kind}`);
     const en = alertTitle({ kind, subject: "probe" }, null, "en");
-    assert.notEqual(
-      en,
-      `${kind.replaceAll("_", " ")} · probe`,
+    assert.notEqual( en, `${kind.replaceAll("_", " ")} · probe`,
       `${kind} must use its authored English title, not the humanized fallback`,
     );
     const zh = alertTitle({ kind, subject: "probe" }, null, "zh");
-    assert.notEqual(
-      zh,
-      `${kind.replaceAll("_", " ")} · probe`,
+    assert.notEqual( zh, `${kind.replaceAll("_", " ")} · probe`,
       `${kind} must use its authored Chinese title, not the humanized fallback`,
     );
   }
 });
 
 test("the ported drill and server-error titles pin the ADR-003 contract", () => {
-  assert.equal(
-    alertTitle({ kind: "drill_failed", subject: "drill" }, null, "en"),
-    "A restore drill failed · drill",
-  );
-  assert.equal(
-    alertTitle({ kind: "drill_failed", subject: "drill" }, null, "zh"),
-    "恢复演练失败 · drill",
-  );
-  assert.equal(
-    alertTitle({ kind: "server_error", subject: "edge" }, null, "en"),
-    "A server error was recorded · edge",
-  );
-  assert.equal(
-    alertTitle({ kind: "server_error", subject: "edge" }, null, "zh"),
-    "已记录服务器错误 · edge",
-  );
+  assert.equal( alertTitle({ kind: "drill_failed", subject: "drill" }, null, "en"), "A restore drill failed · drill", ); assert.equal( alertTitle({ kind: "drill_failed", subject: "drill" }, null, "zh"), "恢复演练失败 · drill", );
+  assert.equal( alertTitle({ kind: "server_error", subject: "edge" }, null, "en"), "A server error was recorded · edge", ); assert.equal( alertTitle({ kind: "server_error", subject: "edge" }, null, "zh"), "已记录服务器错误 · edge", );
 });
 
 test("a kind the title maps do not know humanizes instead of dropping the alert", () => {
-  assert.equal(
-    alertTitle({ kind: "some_future_kind", subject: "host" }, null, "en"),
-    "some future kind · host",
-  );
+  assert.equal( alertTitle({ kind: "some_future_kind", subject: "host" }, null, "en"), "some future kind · host", );
   // Chinese locale falls back to the English map, then the humanized kind.
-  assert.equal(
-    alertTitle({ kind: "some_future_kind", subject: "host" }, null, "zh"),
-    "some future kind · host",
-  );
+  assert.equal( alertTitle({ kind: "some_future_kind", subject: "host" }, null, "zh"), "some future kind · host", );
 });

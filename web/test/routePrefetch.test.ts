@@ -11,13 +11,8 @@ import {
 } from "../src/routePrefetch.ts";
 
 test("prefetchPlan warms primary routes excluding the active landing view", () => {
-  assert.deepEqual(prefetchPlan("fleet"), [...PRIMARY_PREFETCH_ORDER]);
-  assert.deepEqual(prefetchPlan("missions"), [
-    "agents", "features", "hardware", "devices", "cost", "sessions", "grading", "scorecard", "master",
-  ]);
-  assert.deepEqual(prefetchPlan("cost"), [
-    "missions", "agents", "features", "hardware", "devices", "sessions", "grading", "scorecard", "master",
-  ]);
+  assert.deepEqual(prefetchPlan("fleet"), [...PRIMARY_PREFETCH_ORDER]); assert.deepEqual(prefetchPlan("missions"), [ "agents", "features", "hardware", "devices", "cost", "sessions", "grading", "scorecard", "master", ]);
+  assert.deepEqual(prefetchPlan("cost"), [ "missions", "agents", "features", "hardware", "devices", "sessions", "grading", "scorecard", "master", ]);
 });
 
 test("every secondary view and both overlays are warmed in idle time", () => {
@@ -56,12 +51,8 @@ test("createDataWarmer reads once per window, retries after a failure, ignores u
 });
 
 test("shouldSkipIdlePrefetch respects Save-Data and 2G connections", () => {
-  assert.equal(shouldSkipIdlePrefetch(undefined), false);
-  assert.equal(shouldSkipIdlePrefetch(null), false);
-  assert.equal(shouldSkipIdlePrefetch({ effectiveType: "4g", saveData: false }), false);
-  assert.equal(shouldSkipIdlePrefetch({ effectiveType: "4g", saveData: true }), true);
-  assert.equal(shouldSkipIdlePrefetch({ effectiveType: "slow-2g" }), true);
-  assert.equal(shouldSkipIdlePrefetch({ effectiveType: "2g" }), true);
+  assert.equal(shouldSkipIdlePrefetch(undefined), false); assert.equal(shouldSkipIdlePrefetch(null), false); assert.equal(shouldSkipIdlePrefetch({ effectiveType: "4g", saveData: false }), false);
+  assert.equal(shouldSkipIdlePrefetch({ effectiveType: "4g", saveData: true }), true); assert.equal(shouldSkipIdlePrefetch({ effectiveType: "slow-2g" }), true); assert.equal(shouldSkipIdlePrefetch({ effectiveType: "2g" }), true);
   assert.equal(shouldSkipIdlePrefetch({ effectiveType: "3g" }), false);
 });
 

@@ -1,89 +1,36 @@
 #!/bin/sh
-# Objective 119 [feature]: affectUI's primitives wear Spawn's theme. The
-# foundation of the affectUI series (the owner via lead-mac, 11-13 14:02).
-#
-# The owner's push a9cf34c1 put affectUI's 20 free primitives under
-# web/src/components/ui/<name>.tsx byte for byte; the lead's kit commit
-# (the owner's kit, 11-13 15:00) replaces six of them with the kit's -clean
-# variants at the same paths (badge, button, card, empty-state, skeleton,
-# tooltip) and adds kpi-chart: 21 files, with
-# web/src/components/ui/affectui.sha256. Nothing imports them yet, and each reads its
-# colours, radii, shadows and fonts from `--aui-*` custom properties that
-# nothing defines, so each would fall back to affectUI's own palette, not
-# Spawn's.
-#
-# Required: the 21 files stay byte-identical, alone in their directory;
-# every `--aui-*` name they read is set by Spawn's own stylesheet from the
-# theme roles of web/src/styles/spawn.css, for light and dark alike, with no
-# literal colour; and that stylesheet is in the built app. Spawn's own
-# wrappers live outside components/ui/ and import each file by its full path.
-#
-# Black box over the tree under test (the working directory) and its build:
-#   (1) web/src/components/ui/ holds exactly the 21 files below, each with
-#       the sha256 below, and affectui.sha256: nothing changed, nothing
-#       added (no 21st file, no index file).
-#   (2) Every `--aui-<name>` the 21 files read is declared in
-#       web/src/styles/aui.css in a rule whose selectors name both
-#       [data-theme="light"] and [data-theme="dark"]; each value has no
-#       literal colour (no #, rgb, hsl, oklch, lab, color-mix), and every
-#       custom property it uses is declared by Spawn's styles
-#       (web/src/styles/*.css other than aui.css, or web/src/index.css).
-#   (3) The UI builds (`npm run build`, tsc then vite, into a directory of
-#       the scenario's own) and the built CSS declares every one of those
-#       names.
-#   (4) The radii, by what reads them: --aui-radius-sm (the chips) resolves
-#       to spawn.css's --radius-chip, --aui-radius (the controls) to
-#       --radius-control, --aui-radius-lg (cards, overlays) to --radius-card.
-#   (5) Contrast, in each theme: every hue or status name the files may set
-#       as text (ink, muted, info, success, warning, danger, blue, orange,
-#       teal, red, green, purple), resolved through aui.css and Spawn's
-#       roles, is at least 4.5:1 on --aui-surface and on --aui-subtle
-#       (WCAG 2.2 AA for text, as Spawn's scripts/contrast.mjs computes it).
-#
-# Needs node and the controller's web/node_modules (as check-web).
-# Exit status: 0 every check passed; 1 an assertion failed (the behaviour is
-# missing or wrong); 2 a harness or infrastructure failure. Any unexpected
-# exit is reported as 2.
-# needs: controller:web/node_modules/
-
 set -eu
-
 asserted=""
-harness() {
-    echo "119: harness: $*" >&2
-    exit 2
+harness(){
+echo "119: harness: $*" >&2
+exit 2
 }
-controller=$(cd "$(dirname "$0")/../.." && pwd)
-# The tree under test is the working directory: the controller's copy holds
-# main's web/src, never the candidate's.
+controller=$(cd "$(dirname "$0")/../.."&&pwd)
 tree=$(pwd)
-[ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
-    harness "run from the tree under test: no web/src under $tree"
-[ -d "$controller/web/node_modules" ] || harness "no node_modules in $controller/web"
-for tool in node npm sha256sum find sort; do
-    command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
+[ -f "$tree/web/package.json" ]&&[ -d "$tree/web/src" ]||harness "run from the tree under test: no web/src under $tree"
+[ -d "$controller/web/node_modules" ]||harness "no node_modules in $controller/web"
+for tool in node npm sha256sum find sort;do
+command -v "$tool" >/dev/null 2>&1||harness "$tool is not installed"
 done
-WORK=$(mktemp -d) || harness "mktemp failed"
+WORK=$(mktemp -d)||harness "mktemp failed"
 trap 'rm -rf "$WORK"' EXIT
-finish() {
-    rc=$?
-    trap - EXIT
-    set +e
-    rm -rf "$WORK"
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "119: harness: unexpected exit $rc" >&2
-    exit 2
+finish(){
+rc=$?
+trap - EXIT
+set +e
+rm -rf "$WORK"
+if [ "$rc" -eq 0 ];then exit 0;fi
+if [ "$rc" -eq 1 ]&&[ -n "$asserted" ];then exit 1;fi
+[ "$rc" -eq 2 ]||echo "119: harness: unexpected exit $rc" >&2
+exit 2
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 : >"$WORK/failures"
-check_failed() {
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
+check_failed(){
+echo "blackbox: $*" >&2
+echo "$*" >>"$WORK/failures"
 }
-
-# The 21 files as the owner's kit commit lands them, by sha256.
 cat >"$WORK/pinned" <<'PIN'
 d5e6309addea4d8a9d65e4c58abd1075ed85bef43f6e65812e55a9918d3b234f  badge.tsx
 686046d5fbe47b1d2234980c05d4fc56d2ad69ee3a084de8583c82759a7d4acb  button.tsx
@@ -108,20 +55,18 @@ d2f2d32c2ef7f08834de472162f2c4a4ab04c94b26e54b8491fd516ffdf406df  progress-track
 248d67efb0b588fb949990c6427fc9d7aea734056eadddca564a3da7269a44f1  tooltip.tsx
 PIN
 ui=$tree/web/src/components/ui
-[ -d "$ui" ] || harness "no web/src/components/ui in the tree"
-
-# --- (1) the 21 files, unchanged and alone ----------------------------------------------
-(cd "$ui" && sha256sum -c --quiet "$WORK/pinned") >"$WORK/sum.out" 2>&1 ||
-    check_failed "(1) affectUI's files differ from the pinned sha256: $(head -c 400 "$WORK/sum.out" | tr '\n' ' ')"
-{ awk '{print $2}' "$WORK/pinned"; echo affectui.sha256; } | sort >"$WORK/expected"
-(cd "$ui" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##' | sort) >"$WORK/present"
-extra=$(comm -13 "$WORK/expected" "$WORK/present" | tr '\n' ' ')
-missing=$(comm -23 "$WORK/expected" "$WORK/present" | tr '\n' ' ')
-[ -z "$extra" ] || check_failed "(1) web/src/components/ui holds files that are not affectUI's 21: $extra"
-[ -z "$missing" ] || check_failed "(1) web/src/components/ui lacks: $missing"
+[ -d "$ui" ]||harness "no web/src/components/ui in the tree"
+(cd "$ui"&&sha256sum -c --quiet "$WORK/pinned") >"$WORK/sum.out" 2>&1||check_failed "(1) affectUI's files differ from the pinned sha256: $(head -c 400 "$WORK/sum.out"|tr '\n' ' ')"
+{
+awk '{print $2}' "$WORK/pinned"
+echo affectui.sha256
+}|sort >"$WORK/expected"
+(cd "$ui"&&find . -mindepth 1 -maxdepth 1|sed 's#^\./##'|sort) >"$WORK/present"
+extra=$(comm -13 "$WORK/expected" "$WORK/present"|tr '\n' ' ')
+missing=$(comm -23 "$WORK/expected" "$WORK/present"|tr '\n' ' ')
+[ -z "$extra" ]||check_failed "(1) web/src/components/ui holds files that are not affectUI's 21: $extra"
+[ -z "$missing" ]||check_failed "(1) web/src/components/ui lacks: $missing"
 echo "119: (1) checked: the 21 files, unchanged and alone" >&2
-
-# --- (2) every --aui- name set from Spawn's roles, for both themes -------------------------
 cat >"$WORK/tokens.mjs" <<'JS'
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -240,34 +185,30 @@ for (const theme of ["light", "dark"]) {
   }
 }
 JS
-node "$WORK/tokens.mjs" "$tree/web" >"$WORK/tokens.out" 2>&1 || harness "the token check did not run: $(head -c 300 "$WORK/tokens.out")"
-! grep -q '^HARNESS ' "$WORK/tokens.out" || harness "$(sed -n 's/^HARNESS //p' "$WORK/tokens.out" | head -n 3)"
-grep '^FAIL ' "$WORK/tokens.out" | sed 's/^FAIL //' | while IFS= read -r line; do check_failed "$line"; done
-[ "$(grep -c '^OK (5) ' "$WORK/tokens.out")" -ge 4 ] || grep -q '^FAIL ' "$WORK/tokens.out" ||
-    harness "(5) measured no pair: $(head -c 300 "$WORK/tokens.out")"
+node "$WORK/tokens.mjs" "$tree/web" >"$WORK/tokens.out" 2>&1||harness "the token check did not run: $(head -c 300 "$WORK/tokens.out")"
+! grep -q '^HARNESS ' "$WORK/tokens.out"||harness "$(sed -n 's/^HARNESS //p' "$WORK/tokens.out"|head -n 3)"
+grep '^FAIL ' "$WORK/tokens.out"|sed 's/^FAIL //'|while IFS= read -r line;do check_failed "$line";done
+[ "$(grep -c '^OK (5) ' "$WORK/tokens.out")" -ge 4 ]||grep -q '^FAIL ' "$WORK/tokens.out"||harness "(5) measured no pair: $(head -c 300 "$WORK/tokens.out")"
 used=$(sed -n 's/^USED //p' "$WORK/tokens.out")
-[ -n "$used" ] || harness "the files read no --aui- name: $(head -c 300 "$WORK/tokens.out")"
-echo "119: (2) checked: $(echo "$used" | wc -w | tr -d ' ') --aui- names" >&2
+[ -n "$used" ]||harness "the files read no --aui- name: $(head -c 300 "$WORK/tokens.out")"
+echo "119: (2) checked: $(echo "$used"|wc -w|tr -d ' ') --aui- names" >&2
 echo "119: (4) checked: the radii; (5) checked: $(grep -c '^OK (5) ' "$WORK/tokens.out") text pairs at 4.5:1 or more" >&2
-
-# --- (3) the build, and the names in its CSS ------------------------------------------------
 cp -a "$tree/web" "$WORK/web"
 rm -rf "$WORK/web/node_modules" "$WORK/web/dist"
 ln -s "$controller/web/node_modules" "$WORK/web/node_modules"
-if (cd "$WORK/web" && npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1; then
-    cat "$WORK/dist"/assets/*.css >"$WORK/built.css" 2>/dev/null || harness "the build wrote no CSS"
-    for name in $used; do
-        grep -q -- "$name:" "$WORK/built.css" || check_failed "(3) the built CSS does not declare $name"
-    done
-    echo "119: (3) checked: the UI builds and its CSS declares them" >&2
+if (cd "$WORK/web"&&npm run build -- --configLoader runner --outDir "$WORK/dist") >"$WORK/build.out" 2>&1;then
+cat "$WORK/dist"/assets/*.css >"$WORK/built.css" 2>/dev/null||harness "the build wrote no CSS"
+for name in $used;do
+grep -q -- "$name:" "$WORK/built.css"||check_failed "(3) the built CSS does not declare $name"
+done
+echo "119: (3) checked: the UI builds and its CSS declares them" >&2
 else
-    check_failed "(3) the UI does not build: $(grep -E 'error|Error' "$WORK/build.out" | head -n 5 | tr '\n' ' ' | head -c 500)"
+check_failed "(3) the UI does not build: $(grep -E 'error|Error' "$WORK/build.out"|head -n 5|tr '\n' ' '|head -c 500)"
 fi
-
-if [ -s "$WORK/failures" ]; then
-    asserted=1
-    echo "119: $(wc -l <"$WORK/failures" | tr -d ' ') check(s) failed" >&2
-    exit 1
+if [ -s "$WORK/failures" ];then
+asserted=1
+echo "119: $(wc -l <"$WORK/failures"|tr -d ' ') check(s) failed" >&2
+exit 1
 fi
 echo "119: affectUI's 21 files are unchanged and alone, and wear Spawn's theme in both modes"
 exit 0

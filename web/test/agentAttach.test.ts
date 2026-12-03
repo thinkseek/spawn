@@ -172,13 +172,7 @@ function makeHarness(overrides: Partial<AgentAttachPorts> = {}): Harness {
     const n = tickets.length + 1;
     const ticket = `ticket-${n}`;
     tickets.push({ address, signal, ticket });
-    return {
-      ticket,
-      subprotocol: ATTACH_WS_PROTOCOL,
-      protocol: "spawn-attach-ticket",
-      mode: "observe",
-      expires_in_secs: 30,
-    };
+    return { ticket, subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, };
   };
 
   const ports: AgentAttachPorts = {
@@ -259,23 +253,11 @@ function readyFrame(address = "t1", cols = 80, rows = 24): string {
 // ---------------------------------------------------------------------------
 
 test("attach URL and protocol helpers match the backend route grammar", () => {
-  assert.equal(attachTicketPath("t1"), "/api/agents/t1/attach-ticket");
-  assert.equal(attachStreamPath("t1"), "/api/agents/t1/attach");
-  assert.equal(
-    attachWebSocketUrl({ protocol: "http:", host: "console.test:8080" }, "t1"),
-    "ws://console.test:8080/api/agents/t1/attach",
-  );
-  assert.equal(
-    attachWebSocketUrl({ protocol: "https:", host: "edge.example" }, "agent-7"),
-    "wss://edge.example/api/agents/agent-7/attach",
-  );
-  assert.deepEqual(attachSubprotocols("abc123"), [
-    ATTACH_WS_PROTOCOL,
-    "spawn-attach-ticket-abc123",
-  ]);
-  assert.throws(() => attachTicketPath("../etc"), /invalid terminal address/);
-  assert.throws(() => attachStreamPath(""), /invalid terminal address/);
-  assert.throws(() => attachSubprotocols(""), /non-empty/);
+  assert.equal(attachTicketPath("t1"), "/api/agents/t1/attach-ticket"); assert.equal(attachStreamPath("t1"), "/api/agents/t1/attach");
+  assert.equal( attachWebSocketUrl({ protocol: "http:", host: "console.test:8080" }, "t1"), "ws://console.test:8080/api/agents/t1/attach", );
+  assert.equal( attachWebSocketUrl({ protocol: "https:", host: "edge.example" }, "agent-7"), "wss://edge.example/api/agents/agent-7/attach", );
+  assert.deepEqual(attachSubprotocols("abc123"), [ ATTACH_WS_PROTOCOL, "spawn-attach-ticket-abc123", ]); assert.throws(() => attachTicketPath("../etc"), /invalid terminal address/);
+  assert.throws(() => attachStreamPath(""), /invalid terminal address/); assert.throws(() => attachSubprotocols(""), /non-empty/);
 });
 
 // ---------------------------------------------------------------------------
@@ -283,13 +265,7 @@ test("attach URL and protocol helpers match the backend route grammar", () => {
 // ---------------------------------------------------------------------------
 
 test("ready/size parsers accept only strict positive-integer frames", () => {
-  assert.deepEqual(parseReadyMessage({ type: "ready", mode: "observe", address: "t1", cols: 120, rows: 40 }), {
-    type: "ready",
-    mode: "observe",
-    address: "t1",
-    cols: 120,
-    rows: 40,
-  });
+  assert.deepEqual(parseReadyMessage({ type: "ready", mode: "observe", address: "t1", cols: 120, rows: 40 }), { type: "ready", mode: "observe", address: "t1", cols: 120, rows: 40, });
   for (const bad of [
     null,
     undefined,
@@ -305,11 +281,7 @@ test("ready/size parsers accept only strict positive-integer frames", () => {
     assert.equal(parseReadyMessage(bad), null, `ready should reject ${JSON.stringify(bad)}`);
   }
 
-  assert.deepEqual(parseSizeMessage({ type: "size", cols: 100, rows: 30 }), {
-    type: "size",
-    cols: 100,
-    rows: 30,
-  });
+  assert.deepEqual(parseSizeMessage({ type: "size", cols: 100, rows: 30 }), { type: "size", cols: 100, rows: 30, });
   for (const bad of [
     { type: "size", cols: 0, rows: 30 },
     { type: "size", cols: 100, rows: 0 },
@@ -319,19 +291,8 @@ test("ready/size parsers accept only strict positive-integer frames", () => {
     assert.equal(parseSizeMessage(bad), null, `size should reject ${JSON.stringify(bad)}`);
   }
 
-  assert.deepEqual(parseAttachTextMessage(readyFrame("t1", 90, 25)), {
-    type: "ready",
-    mode: "observe",
-    address: "t1",
-    cols: 90,
-    rows: 25,
-  });
-  assert.deepEqual(parseAttachTextMessage(JSON.stringify({ type: "size", cols: 1, rows: 2 })), {
-    type: "size",
-    cols: 1,
-    rows: 2,
-  });
-  assert.equal(parseAttachTextMessage("not json{"), null);
+  assert.deepEqual(parseAttachTextMessage(readyFrame("t1", 90, 25)), { type: "ready", mode: "observe", address: "t1", cols: 90, rows: 25, });
+  assert.deepEqual(parseAttachTextMessage(JSON.stringify({ type: "size", cols: 1, rows: 2 })), { type: "size", cols: 1, rows: 2, }); assert.equal(parseAttachTextMessage("not json{"), null);
   assert.equal(parseAttachTextMessage(JSON.stringify({ type: "ping" })), null);
 });
 
@@ -352,10 +313,7 @@ test("AckCreditTracker coalesces completed chunks and never over-acks", () => {
 
   tracker.receive(64);
   tracker.writeCompleted(64);
-  assert.deepEqual(tracker.collectAck(), { type: "ack", bytes: 64 });
-  assert.deepEqual(tracker.totals, { received: 64, acked: 64, framesSent: 1 });
-  assert.equal(tracker.outstandingCredit, 0);
-  assert.equal(tracker.coalescedBytes, 0);
+  assert.deepEqual(tracker.collectAck(), { type: "ack", bytes: 64 }); assert.deepEqual(tracker.totals, { received: 64, acked: 64, framesSent: 1 }); assert.equal(tracker.outstandingCredit, 0); assert.equal(tracker.coalescedBytes, 0);
   assert.equal(tracker.collectAck(), null);
 
   // Coalescing across two frames into one ack.
@@ -363,8 +321,7 @@ test("AckCreditTracker coalesces completed chunks and never over-acks", () => {
   tracker.receive(50);
   tracker.writeCompleted(100);
   tracker.writeCompleted(50);
-  assert.deepEqual(tracker.collectAck(), { type: "ack", bytes: 150 });
-  assert.deepEqual(tracker.totals, { received: 214, acked: 214, framesSent: 2 });
+  assert.deepEqual(tracker.collectAck(), { type: "ack", bytes: 150 }); assert.deepEqual(tracker.totals, { received: 214, acked: 214, framesSent: 2 });
 
   // Callback ordering: partial completion flushes partial acks.
   tracker.receive(100);
@@ -378,8 +335,7 @@ test("AckCreditTracker coalesces completed chunks and never over-acks", () => {
   const weird = new AckCreditTracker();
   weird.receive(10);
   weird.writeCompleted(100);
-  assert.deepEqual(weird.collectAck(), { type: "ack", bytes: 10 });
-  assert.equal(weird.collectAck(), null);
+  assert.deepEqual(weird.collectAck(), { type: "ack", bytes: 10 }); assert.equal(weird.collectAck(), null);
   weird.receive(5);
   assert.deepEqual(weird.collectAck(), { type: "ack", bytes: 5 });
 
@@ -400,73 +356,41 @@ test("AckCreditTracker coalesces completed chunks and never over-acks", () => {
 // ---------------------------------------------------------------------------
 
 test("close-code classification table matches the coordinator contract", () => {
-  assert.deepEqual(classifyCloseCode(1000), {
-    reason: "terminal_exited",
-    canRetry: true,
-    autoReconnect: false,
-  });
-  assert.deepEqual(classifyCloseCode(1008), {
-    reason: "policy_closed",
-    canRetry: true,
-    autoReconnect: false,
-  });
+  assert.deepEqual(classifyCloseCode(1000), { reason: "terminal_exited", canRetry: true, autoReconnect: false, }); assert.deepEqual(classifyCloseCode(1008), { reason: "policy_closed", canRetry: true, autoReconnect: false, });
   for (const code of [1002, 1007, 1009]) {
-    assert.equal(classifyCloseCode(code).reason, "protocol_error", code);
-    assert.equal(classifyCloseCode(code).autoReconnect, false, code);
-    assert.equal(classifyCloseCode(code).canRetry, true, code);
+    assert.equal(classifyCloseCode(code).reason, "protocol_error", code); assert.equal(classifyCloseCode(code).autoReconnect, false, code); assert.equal(classifyCloseCode(code).canRetry, true, code);
   }
   for (const code of [1001, 1011, 1012, 1013, 1014, 1006, 1005, 1015, 9999, undefined, null]) {
     const c = classifyCloseCode(code);
-    assert.equal(c.autoReconnect, true, `code ${String(code)} should auto-reconnect`);
-    assert.equal(c.canRetry, true, `code ${String(code)} should be manually retryable`);
+    assert.equal(c.autoReconnect, true, `code ${String(code)} should auto-reconnect`); assert.equal(c.canRetry, true, `code ${String(code)} should be manually retryable`);
   }
-  assert.equal(classifyCloseCode(1012).reason, "drain");
-  assert.equal(classifyCloseCode(1013).reason, "service_restart");
-  assert.equal(classifyCloseCode(1014).reason, "bad_gateway");
-  assert.equal(classifyCloseCode(1011).reason, "internal_error");
-  assert.equal(classifyCloseCode(1001).reason, "going_away");
-  assert.equal(classifyCloseCode(1006).reason, "abnormal_closure");
+  assert.equal(classifyCloseCode(1012).reason, "drain"); assert.equal(classifyCloseCode(1013).reason, "service_restart"); assert.equal(classifyCloseCode(1014).reason, "bad_gateway");
+  assert.equal(classifyCloseCode(1011).reason, "internal_error"); assert.equal(classifyCloseCode(1001).reason, "going_away"); assert.equal(classifyCloseCode(1006).reason, "abnormal_closure");
 });
 
 test("ticket HTTP status classification drives retry/auth behavior", () => {
   const unauth = classifyTicketStatus(401);
-  assert.equal(unauth.reason, "ticket_unauthorized");
-  assert.equal(unauth.canRetry, false);
-  assert.equal(unauth.autoReconnect, false);
-  assert.equal(unauth.unauthorized, true);
+  assert.equal(unauth.reason, "ticket_unauthorized"); assert.equal(unauth.canRetry, false); assert.equal(unauth.autoReconnect, false); assert.equal(unauth.unauthorized, true);
 
   const forbidden = classifyTicketStatus(403);
-  assert.equal(forbidden.reason, "ticket_forbidden");
-  assert.equal(forbidden.canRetry, false);
-  assert.equal(forbidden.unauthorized, undefined);
+  assert.equal(forbidden.reason, "ticket_forbidden"); assert.equal(forbidden.canRetry, false); assert.equal(forbidden.unauthorized, undefined);
 
   const notFound = classifyTicketStatus(404);
-  assert.equal(notFound.reason, "ticket_not_found");
-  assert.equal(notFound.canRetry, true);
-  assert.equal(notFound.autoReconnect, false);
+  assert.equal(notFound.reason, "ticket_not_found"); assert.equal(notFound.canRetry, true); assert.equal(notFound.autoReconnect, false);
 
   for (const status of [429, 500, 502, 503, 504]) {
     const c = classifyTicketStatus(status);
-    assert.equal(c.autoReconnect, true, `status ${status}`);
-    assert.equal(c.canRetry, true, `status ${status}`);
+    assert.equal(c.autoReconnect, true, `status ${status}`); assert.equal(c.canRetry, true, `status ${status}`);
   }
-  assert.equal(classifyTicketStatus(400).canRetry, false);
-  assert.equal(classifyTicketError(new AttachTicketHttpError(403, "nope")).reason, "ticket_forbidden");
+  assert.equal(classifyTicketStatus(400).canRetry, false); assert.equal(classifyTicketError(new AttachTicketHttpError(403, "nope")).reason, "ticket_forbidden");
   assert.equal(classifyTicketError(new TypeError("Failed to fetch")).reason, "network_error");
 });
 
 test("reconnectDelayMs is bounded exponential with injectable jitter", () => {
   const zero = () => 0;
-  assert.equal(reconnectDelayMs(1, zero), 250);
-  assert.equal(reconnectDelayMs(2, zero), 500);
-  assert.equal(reconnectDelayMs(3, zero), 1_000);
-  assert.equal(reconnectDelayMs(4, zero), 2_000);
-  assert.equal(reconnectDelayMs(5, zero), 4_000);
-  assert.equal(reconnectDelayMs(6, zero), 8_000);
-  assert.equal(reconnectDelayMs(7, zero), 8_000, "cap at 8s");
-  assert.equal(reconnectDelayMs(0, zero), 250, "non-positive attempt clamps to 1");
-  assert.equal(reconnectDelayMs(1, () => 0.5), 250 + 125);
-  assert.equal(reconnectDelayMs(1, () => 1), 250 + 250);
+  assert.equal(reconnectDelayMs(1, zero), 250); assert.equal(reconnectDelayMs(2, zero), 500); assert.equal(reconnectDelayMs(3, zero), 1_000); assert.equal(reconnectDelayMs(4, zero), 2_000); assert.equal(reconnectDelayMs(5, zero), 4_000);
+  assert.equal(reconnectDelayMs(6, zero), 8_000); assert.equal(reconnectDelayMs(7, zero), 8_000, "cap at 8s"); assert.equal(reconnectDelayMs(0, zero), 250, "non-positive attempt clamps to 1");
+  assert.equal(reconnectDelayMs(1, () => 0.5), 250 + 125); assert.equal(reconnectDelayMs(1, () => 1), 250 + 250);
 });
 
 // ---------------------------------------------------------------------------
@@ -477,37 +401,23 @@ test("controller mints ticket, opens subprotocols, reaches live and sends acks",
   const h = makeHarness();
   const ws = await startAndOpen(h, "t1");
 
-  assert.equal(h.tickets.length, 1);
-  assert.equal(h.tickets[0].address, "t1");
-  assert.ok(h.tickets[0].signal instanceof AbortSignal);
-  assert.equal(ws.url, "ws://console.test/api/agents/t1/attach");
-  assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-1"]);
-  assert.equal(ws.binaryType, "arraybuffer");
+  assert.equal(h.tickets.length, 1); assert.equal(h.tickets[0].address, "t1"); assert.ok(h.tickets[0].signal instanceof AbortSignal); assert.equal(ws.url, "ws://console.test/api/agents/t1/attach");
+  assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-1"]); assert.equal(ws.binaryType, "arraybuffer");
 
   ws.receiveText(readyFrame("t1", 80, 24));
-  assert.equal(lastState(h).kind, "live");
-  assert.equal(lastState(h).cols, 80);
-  assert.equal(lastState(h).rows, 24);
-  assert.deepEqual(h.readyMessages, [{ type: "ready", mode: "observe", address: "t1", cols: 80, rows: 24 }]);
+  assert.equal(lastState(h).kind, "live"); assert.equal(lastState(h).cols, 80); assert.equal(lastState(h).rows, 24); assert.deepEqual(h.readyMessages, [{ type: "ready", mode: "observe", address: "t1", cols: 80, rows: 24 }]);
 
   // Size frame updates grid without a new ready.
   ws.receiveText(JSON.stringify({ type: "size", cols: 120, rows: 40 }));
-  assert.deepEqual(h.sizeMessages, [{ type: "size", cols: 120, rows: 40 }]);
-  assert.equal(lastState(h).cols, 120);
-  assert.equal(lastState(h).rows, 40);
+  assert.deepEqual(h.sizeMessages, [{ type: "size", cols: 120, rows: 40 }]); assert.equal(lastState(h).cols, 120); assert.equal(lastState(h).rows, 40);
 
   // Binary is normalized and forwarded.
   const payload = new Uint8Array([0xe4, 0xb8, 0xad]); // 中 in UTF-8
   ws.receiveBinary(payload);
-  assert.equal(h.binaries.length, 1);
-  assert.equal(h.binaries[0].byteLength, 3);
-  assert.deepEqual(new Uint8Array(h.binaries[0]), payload);
+  assert.equal(h.binaries.length, 1); assert.equal(h.binaries[0].byteLength, 3); assert.deepEqual(new Uint8Array(h.binaries[0]), payload);
 
   // Ack only goes out while open and only with positive integers.
-  assert.equal(h.controller.sendAck(64), true);
-  assert.deepEqual(ws.sent, [JSON.stringify({ type: "ack", bytes: 64 })]);
-  assert.equal(h.controller.sendAck(0), false);
-  assert.equal(h.controller.sendAck(-1), false);
+  assert.equal(h.controller.sendAck(64), true); assert.deepEqual(ws.sent, [JSON.stringify({ type: "ack", bytes: 64 })]); assert.equal(h.controller.sendAck(0), false); assert.equal(h.controller.sendAck(-1), false);
 });
 
 test("controller ignores malformed ready frames and unknown text", async () => {
@@ -519,58 +429,39 @@ test("controller ignores malformed ready frames and unknown text", async () => {
   ws.receiveText("not json");
   ws.receiveText(JSON.stringify({ type: "nope" }));
 
-  assert.equal(h.states.length, statesBefore, "malformed frames must not emit state");
-  assert.equal(h.readyMessages.length, 0);
-  assert.equal(lastState(h).kind, "connecting");
+  assert.equal(h.states.length, statesBefore, "malformed frames must not emit state"); assert.equal(h.readyMessages.length, 0); assert.equal(lastState(h).kind, "connecting");
 });
 
 test("protocol mismatch on open -> close 1000 unexpected subprotocol + fallback protocol_error, no auto retry", async () => {
   const h = makeHarness();
   const ws = await startAndOpen(h, "t1", "spawn-attach-ticket-ticket-1"); // server must echo only v1
 
-  assert.equal(lastState(h).kind, "fallback");
-  assert.equal(lastState(h).reason, "protocol_error");
-  assert.equal(lastState(h).canRetry, true);
-  assert.match(lastState(h).detail ?? "", /negotiated protocol "spawn-attach-ticket-ticket-1"/);
+  assert.equal(lastState(h).kind, "fallback"); assert.equal(lastState(h).reason, "protocol_error"); assert.equal(lastState(h).canRetry, true); assert.match(lastState(h).detail ?? "", /negotiated protocol "spawn-attach-ticket-ticket-1"/);
   assert.equal(h.timers.pending.size, 0, "protocol errors are manual-only");
   // WHATWG grammar: the client-side close must use 1000 (1008 would make a
   // real browser throw InvalidAccessError and never close the socket).
-  assert.deepEqual(ws.closed.at(-1), { code: 1000, reason: "unexpected subprotocol" });
-  assert.equal(ws.readyState, 3);
-  assert.equal(h.tickets.length, 1);
+  assert.deepEqual(ws.closed.at(-1), { code: 1000, reason: "unexpected subprotocol" }); assert.equal(ws.readyState, 3); assert.equal(h.tickets.length, 1);
 
   // A later close event from the already-detached socket must not schedule a
   // reconnect or emit another state.
   const statesBefore = h.states.length;
   ws.closeWith(1008, "policy");
   await flushMicrotasks();
-  assert.equal(h.states.length, statesBefore);
-  assert.equal(h.timers.pending.size, 0);
+  assert.equal(h.states.length, statesBefore); assert.equal(h.timers.pending.size, 0);
 });
 
 test("FakeWebSocket.close enforces the WHATWG close-code grammar", () => {
   const ws = new FakeWebSocket("ws://x", [ATTACH_WS_PROTOCOL]);
-  assert.doesNotThrow(() => ws.close());
-  assert.deepEqual(ws.closed.at(-1), { code: undefined, reason: undefined });
+  assert.doesNotThrow(() => ws.close()); assert.deepEqual(ws.closed.at(-1), { code: undefined, reason: undefined });
 
   const ok = new FakeWebSocket("ws://x", []);
-  assert.doesNotThrow(() => ok.close(1000, "normal"));
-  assert.doesNotThrow(() => ok.close(3000));
-  assert.doesNotThrow(() => ok.close(4999, "app"));
-  assert.deepEqual(ok.closed.map((c) => c.code), [1000, 3000, 4999]);
+  assert.doesNotThrow(() => ok.close(1000, "normal")); assert.doesNotThrow(() => ok.close(3000)); assert.doesNotThrow(() => ok.close(4999, "app")); assert.deepEqual(ok.closed.map((c) => c.code), [1000, 3000, 4999]);
 
   for (const badCode of [1001, 1007, 1008, 1009, 1011, 1012, 2999, 5000, -1, 1.5]) {
     const bad = new FakeWebSocket("ws://x", []);
-    assert.throws(
-      () => bad.close(badCode),
-      (error: unknown) =>
-        error instanceof DOMException &&
-        error.name === "InvalidAccessError" &&
-        /Invalid close code/.test(error.message),
-      `code ${String(badCode)} must be rejected`,
+    assert.throws( () => bad.close(badCode), (error: unknown) => error instanceof DOMException && error.name === "InvalidAccessError" && /Invalid close code/.test(error.message), `code ${String(badCode)} must be rejected`,
     );
-    assert.equal(bad.closed.length, 0, "rejected close must not record");
-    assert.equal(bad.readyState, 0, "rejected close must not flip readyState");
+    assert.equal(bad.closed.length, 0, "rejected close must not record"); assert.equal(bad.readyState, 0, "rejected close must not flip readyState");
   }
 });
 
@@ -588,13 +479,9 @@ test("address switch bumps epoch: old socket closed 1000 and late events ignored
   await flushMicrotasks();
 
   // Old socket is detached + normal-closed; a fresh ticket/socket for t2.
-  assert.deepEqual(ws1.closed.at(-1), { code: 1000, reason: "viewport switch" });
-  assert.equal(h.tickets.length, 2);
-  assert.equal(h.tickets[1].address, "t2");
+  assert.deepEqual(ws1.closed.at(-1), { code: 1000, reason: "viewport switch" }); assert.equal(h.tickets.length, 2); assert.equal(h.tickets[1].address, "t2");
   const ws2 = FakeWebSocket.instances.at(-1);
-  assert.ok(ws2 && ws2 !== ws1);
-  assert.equal(ws2.url, "ws://console.test/api/agents/t2/attach");
-  assert.deepEqual([...ws2.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-2"]);
+  assert.ok(ws2 && ws2 !== ws1); assert.equal(ws2.url, "ws://console.test/api/agents/t2/attach"); assert.deepEqual([...ws2.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-2"]);
 
   // Late events from the stale epoch must not move the state machine. The
   // new epoch's own connecting emission is already counted below.
@@ -602,15 +489,12 @@ test("address switch bumps epoch: old socket closed 1000 and late events ignored
   ws1.receiveText(readyFrame("t1", 1, 1));
   ws1.receiveBinary(new ArrayBuffer(8));
   ws1.closeWith(1012, "late drain");
-  assert.equal(h.states.length, statesBeforeStaleEvents, "stale epoch events ignored");
-  assert.equal(h.binaries.length, 0, "stale binary not forwarded");
+  assert.equal(h.states.length, statesBeforeStaleEvents, "stale epoch events ignored"); assert.equal(h.binaries.length, 0, "stale binary not forwarded");
 
   // New epoch reaches live for t2.
   ws2.open();
   ws2.receiveText(readyFrame("t2", 100, 30));
-  assert.equal(lastState(h).kind, "live");
-  assert.equal(lastState(h).cols, 100);
-  assert.deepEqual(h.readyMessages.map((m) => m.address), ["t1", "t2"]);
+  assert.equal(lastState(h).kind, "live"); assert.equal(lastState(h).cols, 100); assert.deepEqual(h.readyMessages.map((m) => m.address), ["t1", "t2"]);
 });
 
 test("stop() closes the socket 1000, emits canceled, and rejects later retry", async () => {
@@ -618,9 +502,7 @@ test("stop() closes the socket 1000, emits canceled, and rejects later retry", a
   const ws = await startAndOpen(h, "t1");
 
   h.controller.stop();
-  assert.deepEqual(ws.closed.at(-1), { code: 1000, reason: "viewport unmount" });
-  assert.equal(lastState(h).kind, "idle");
-  assert.equal(lastState(h).reason, "canceled");
+  assert.deepEqual(ws.closed.at(-1), { code: 1000, reason: "viewport unmount" }); assert.equal(lastState(h).kind, "idle"); assert.equal(lastState(h).reason, "canceled");
 
   const ticketsBefore = h.tickets.length;
   h.controller.retry();
@@ -631,11 +513,7 @@ test("stop() closes the socket 1000, emits canceled, and rejects later retry", a
 test("invalid address emits a non-retryable fallback without touching ports", () => {
   const h = makeHarness();
   h.controller.start("../bad");
-  assert.equal(lastState(h).kind, "fallback");
-  assert.equal(lastState(h).reason, "ticket_bad_request");
-  assert.equal(lastState(h).canRetry, false);
-  assert.equal(h.tickets.length, 0);
-  assert.equal(FakeWebSocket.instances.length, 0);
+  assert.equal(lastState(h).kind, "fallback"); assert.equal(lastState(h).reason, "ticket_bad_request"); assert.equal(lastState(h).canRetry, false); assert.equal(h.tickets.length, 0); assert.equal(FakeWebSocket.instances.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -650,41 +528,29 @@ test("1012 close schedules bounded reconnect with a fresh ticket and resets budg
 
   ws1.closeWith(1012, "service draining");
   const reconnectState = lastState(h);
-  assert.equal(reconnectState.kind, "reconnecting");
-  assert.equal(reconnectState.reason, "drain");
-  assert.equal(reconnectState.canRetry, true);
-  assert.equal(reconnectState.delayMs, 250, "first failure uses base backoff with jitter=0");
-  assert.equal(reconnectState.attempt, 1);
-  assert.equal(h.timers.pending.size, 1);
+  assert.equal(reconnectState.kind, "reconnecting"); assert.equal(reconnectState.reason, "drain"); assert.equal(reconnectState.canRetry, true); assert.equal(reconnectState.delayMs, 250, "first failure uses base backoff with jitter=0");
+  assert.equal(reconnectState.attempt, 1); assert.equal(h.timers.pending.size, 1);
 
   await h.timers.fireOnly();
   assert.equal(h.tickets.length, 2, "reconnect mints a FRESH ticket");
   const ws2 = FakeWebSocket.instances.at(-1);
-  assert.ok(ws2 && ws2 !== ws1);
-  assert.deepEqual([...ws2.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-2"]);
-  assert.equal(ws1.closed.length, 0, "server-initiated close is not echoed by the controller");
+  assert.ok(ws2 && ws2 !== ws1); assert.deepEqual([...ws2.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-ticket-2"]); assert.equal(ws1.closed.length, 0, "server-initiated close is not echoed by the controller");
 
   ws2.open();
   ws2.receiveText(readyFrame("t1", 100, 30));
-  assert.equal(lastState(h).kind, "live");
-  assert.equal(lastState(h).cols, 100);
-  assert.equal(h.readyMessages.length, 2);
+  assert.equal(lastState(h).kind, "live"); assert.equal(lastState(h).cols, 100); assert.equal(h.readyMessages.length, 2);
 
   // A later drop after ready gets a fresh budget: the scheduled attempt is 1
   // again rather than 2.
   ws2.closeWith(1012);
-  assert.equal(lastState(h).kind, "reconnecting");
-  assert.equal(lastState(h).attempt, 1, "attempt budget reset by ready");
-  assert.equal(lastState(h).delayMs, 250);
+  assert.equal(lastState(h).kind, "reconnecting"); assert.equal(lastState(h).attempt, 1, "attempt budget reset by ready"); assert.equal(lastState(h).delayMs, 250);
 });
 
 test("manual retry from a manual-only fallback mints a fresh session", async () => {
   const h = makeHarness();
   const ws1 = await startAndOpen(h, "t1");
   ws1.closeWith(1008, "only ack accepted");
-  assert.equal(lastState(h).reason, "policy_closed");
-  assert.equal(h.timers.pending.size, 0);
-  assert.equal(h.tickets.length, 1);
+  assert.equal(lastState(h).reason, "policy_closed"); assert.equal(h.timers.pending.size, 0); assert.equal(h.tickets.length, 1);
 
   h.controller.retry();
   await flushMicrotasks();
@@ -705,11 +571,7 @@ test("1008 policy close reaches fallback policy_closed with retry offered", asyn
   const ws = await startAndOpen(h, "t1");
   ws.closeWith(1008, "binary frames are not accepted on an observe session");
   const state = lastState(h);
-  assert.equal(state.kind, "fallback");
-  assert.equal(state.reason, "policy_closed");
-  assert.equal(state.canRetry, true);
-  assert.match(state.detail ?? "", /1008/);
-  assert.equal(h.timers.pending.size, 0);
+  assert.equal(state.kind, "fallback"); assert.equal(state.reason, "policy_closed"); assert.equal(state.canRetry, true); assert.match(state.detail ?? "", /1008/); assert.equal(h.timers.pending.size, 0);
 });
 
 test("1000 terminal exit reaches fallback and signals snapshot refresh", async () => {
@@ -718,10 +580,7 @@ test("1000 terminal exit reaches fallback and signals snapshot refresh", async (
   ws.receiveText(readyFrame("t1"));
   ws.closeWith(1000, "terminal connection closed");
   const state = lastState(h);
-  assert.equal(state.kind, "fallback");
-  assert.equal(state.reason, "terminal_exited");
-  assert.equal(state.canRetry, true);
-  assert.equal(h.exitedCalls, 1, "onTerminalExited fires for the console snapshot refresh");
+  assert.equal(state.kind, "fallback"); assert.equal(state.reason, "terminal_exited"); assert.equal(state.canRetry, true); assert.equal(h.exitedCalls, 1, "onTerminalExited fires for the console snapshot refresh");
   assert.equal(h.timers.pending.size, 0, "terminal exit is not auto-reconnected");
 });
 
@@ -734,11 +593,7 @@ test("401 ticket rejection -> unauthorized fallback, global auth gate, no retry"
   h.controller.start("t1");
   await flushMicrotasks();
   const state = lastState(h);
-  assert.equal(state.kind, "fallback");
-  assert.equal(state.reason, "ticket_unauthorized");
-  assert.equal(state.canRetry, false);
-  assert.equal(h.unauthorizedCalls, 1);
-  assert.equal(h.timers.pending.size, 0);
+  assert.equal(state.kind, "fallback"); assert.equal(state.reason, "ticket_unauthorized"); assert.equal(state.canRetry, false); assert.equal(h.unauthorizedCalls, 1); assert.equal(h.timers.pending.size, 0);
   assert.equal(FakeWebSocket.instances.length, 0);
 });
 
@@ -751,10 +606,7 @@ test("403 ticket rejection -> forbidden fallback, no auth gate, no retry", async
   h.controller.start("t1");
   await flushMicrotasks();
   const state = lastState(h);
-  assert.equal(state.kind, "fallback");
-  assert.equal(state.reason, "ticket_forbidden");
-  assert.equal(state.canRetry, false);
-  assert.equal(h.unauthorizedCalls, 0);
+  assert.equal(state.kind, "fallback"); assert.equal(state.reason, "ticket_forbidden"); assert.equal(state.canRetry, false); assert.equal(h.unauthorizedCalls, 0);
 });
 
 test("404 ticket rejection -> not_found fallback with manual retry", async () => {
@@ -765,9 +617,7 @@ test("404 ticket rejection -> not_found fallback with manual retry", async () =>
   });
   h.controller.start("t1");
   await flushMicrotasks();
-  assert.equal(lastState(h).reason, "ticket_not_found");
-  assert.equal(lastState(h).canRetry, true);
-  assert.equal(h.timers.pending.size, 0);
+  assert.equal(lastState(h).reason, "ticket_not_found"); assert.equal(lastState(h).canRetry, true); assert.equal(h.timers.pending.size, 0);
 });
 
 test("network rejection of the ticket is auto-retried with backoff", async () => {
@@ -780,14 +630,10 @@ test("network rejection of the ticket is auto-retried with backoff", async () =>
   });
   h.controller.start("t1");
   await flushMicrotasks();
-  assert.equal(lastState(h).kind, "reconnecting");
-  assert.equal(lastState(h).reason, "network_error");
-  assert.equal(lastState(h).delayMs, 250);
-  assert.equal(calls, 1);
+  assert.equal(lastState(h).kind, "reconnecting"); assert.equal(lastState(h).reason, "network_error"); assert.equal(lastState(h).delayMs, 250); assert.equal(calls, 1);
 
   await h.timers.fireOnly();
-  assert.equal(calls, 2);
-  assert.equal(lastState(h).kind, "reconnecting");
+  assert.equal(calls, 2); assert.equal(lastState(h).kind, "reconnecting");
 });
 
 test("six consecutive transient failures exhaust the budget into retryable fallback", async () => {
@@ -805,25 +651,15 @@ test("six consecutive transient failures exhaust the budget into retryable fallb
   }
   // The sixth failure is classified as exhaustion.
   const final = lastState(h);
-  assert.equal(final.kind, "fallback");
-  assert.equal(final.reason, "retries_exhausted");
-  assert.equal(final.canRetry, true);
-  assert.equal(h.timers.pending.size, 0);
+  assert.equal(final.kind, "fallback"); assert.equal(final.reason, "retries_exhausted"); assert.equal(final.canRetry, true); assert.equal(h.timers.pending.size, 0);
 
   // Manual retry opens a fresh budget and succeeds once the ticket port
   // recovers (the controller holds the same ports object).
-  h.ports.mintTicket = async (_address: string, _signal: AbortSignal) => ({
-    ticket: "recovery-ticket",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe" as const,
-    expires_in_secs: 30,
-  });
+  h.ports.mintTicket = async (_address: string, _signal: AbortSignal) => ({ ticket: "recovery-ticket", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe" as const, expires_in_secs: 30, });
   h.controller.retry();
   await flushMicrotasks();
   const ws = FakeWebSocket.instances.at(-1);
-  assert.ok(ws);
-  assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-recovery-ticket"]);
+  assert.ok(ws); assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-recovery-ticket"]);
   ws.open();
   ws.receiveText(readyFrame("t1"));
   assert.equal(lastState(h).kind, "live");
@@ -841,10 +677,7 @@ test("reconnect while hidden pauses; visibility resume connects immediately", as
   h.hidden.value = true;
   ws1.closeWith(1012);
   const paused = lastState(h);
-  assert.equal(paused.kind, "reconnecting");
-  assert.equal(paused.pausedHidden, true);
-  assert.equal(h.timers.pending.size, 0, "hidden reconnect does not arm a timer");
-  assert.equal(h.tickets.length, 1);
+  assert.equal(paused.kind, "reconnecting"); assert.equal(paused.pausedHidden, true); assert.equal(h.timers.pending.size, 0, "hidden reconnect does not arm a timer"); assert.equal(h.tickets.length, 1);
   assert.ok(typeof h.visibilityHandler === "function");
 
   h.hidden.value = false;
@@ -867,8 +700,7 @@ test("backoff timer firing while hidden re-pauses instead of connecting", async 
   h.hidden.value = true;
   // Fire the timer callback directly (FakeTimers.fireOnly drains microtasks).
   await h.timers.fireOnly();
-  assert.equal(h.tickets.length, 1, "timer callback while hidden must not connect");
-  assert.equal(lastState(h).pausedHidden, true);
+  assert.equal(h.tickets.length, 1, "timer callback while hidden must not connect"); assert.equal(lastState(h).pausedHidden, true);
 
   h.hidden.value = false;
   h.visibilityHandler?.();
@@ -902,30 +734,17 @@ test("start switch discards a late resolution of the stale ticket fetch", async 
 
   // Resolve the STALE first ticket late: its continuation must be discarded
   // by the epoch guard before the strict response parser runs.
-  resolvers[0]({
-    ticket: "stale-ticket",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe",
-    expires_in_secs: 30,
-  });
+  resolvers[0]({ ticket: "stale-ticket", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, });
   await flushMicrotasks();
   assert.equal(FakeWebSocket.instances.length, 0, "stale ticket resolution creates no socket");
 
   // Resolve the current ticket with the exact strict body the Rust endpoint
   // emits: the shared parser must accept it and open the socket.
-  resolvers[1]({
-    ticket: "current-ticket",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe",
-    expires_in_secs: 30,
-  });
+  resolvers[1]({ ticket: "current-ticket", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, });
   await flushMicrotasks();
   assert.equal(FakeWebSocket.instances.length, 1);
   const ws = FakeWebSocket.instances[0];
-  assert.equal(ws.url, "ws://console.test/api/agents/t2/attach");
-  assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-current-ticket"]);
+  assert.equal(ws.url, "ws://console.test/api/agents/t2/attach"); assert.deepEqual([...ws.protocols], [ATTACH_WS_PROTOCOL, "spawn-attach-ticket-current-ticket"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -933,172 +752,64 @@ test("start switch discards a late resolution of the stale ticket fetch", async 
 // ---------------------------------------------------------------------------
 
 test("parseAttachTicketResponse accepts the exact Rust ticket body shape", () => {
-  const good: AttachTicketResponse = {
-    ticket: "0123456789abcdef0123456789abcdef",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe",
-    expires_in_secs: 30,
-  };
+  const good: AttachTicketResponse = { ticket: "0123456789abcdef0123456789abcdef", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, };
   assert.deepEqual(parseAttachTicketResponse(good), good);
   // R3 P2-3: the TTL is an integer second count; positive integers pass,
   // fractional TTLs fail closed (see the dedicated R3 contract test).
-  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1 })?.expires_in_secs, 1);
-  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 30 })?.expires_in_secs, 30);
-  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 0.5 }), null);
-  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }), null);
+  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1 })?.expires_in_secs, 1); assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 30 })?.expires_in_secs, 30);
+  assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 0.5 }), null); assert.equal(parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }), null);
 });
 
 test("R3 P2-3: ticket must be one RFC 7230 token and TTL a positive integer", () => {
-  const good = {
-    ticket: "fixture-ticket-452-0-0123456789abcdef",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe",
-    expires_in_secs: 30,
-  };
+  const good = { ticket: "fixture-ticket-452-0-0123456789abcdef", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, };
   // The two mandated teeth from the Author R3 brief: a slash-bearing ticket
   // (path/separator injection into the Sec-WebSocket-Protocol entry) and a
   // fractional TTL are both rejected.
-  assert.equal(parseAttachTicketResponse({ ...good, ticket: "abc/def" }), null, "slash ticket rejected");
-  assert.equal(
-    parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }),
-    null,
-    "fractional TTL rejected",
-  );
+  assert.equal(parseAttachTicketResponse({ ...good, ticket: "abc/def" }), null, "slash ticket rejected"); assert.equal( parseAttachTicketResponse({ ...good, expires_in_secs: 1.5 }), null, "fractional TTL rejected", );
 
   // Every RFC 7230 token character class the regex allows is accepted,
   // including the punctuation that also appears in real fixture tokens.
   const allowedToken = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-  assert.equal(
-    parseAttachTicketResponse({ ...good, ticket: allowedToken })?.ticket,
-    allowedToken,
-    "full RFC 7230 token class accepted",
-  );
+  assert.equal( parseAttachTicketResponse({ ...good, ticket: allowedToken })?.ticket, allowedToken, "full RFC 7230 token class accepted", );
   // The Rust minter emits 43-char unpadded URL-safe base64; that exact shape
   // must remain a strict subset of the grammar.
   const rustShape = "A".repeat(43);
-  assert.equal(
-    parseAttachTicketResponse({ ...good, ticket: rustShape })?.ticket,
-    rustShape,
-    "Rust 43-char URL-safe base64 ticket accepted",
-  );
+  assert.equal( parseAttachTicketResponse({ ...good, ticket: rustShape })?.ticket, rustShape, "Rust 43-char URL-safe base64 ticket accepted", );
   const rustUrlSafe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
-  assert.equal(rustUrlSafe.length, 64);
-  assert.equal(
-    parseAttachTicketResponse({ ...good, ticket: rustUrlSafe })?.ticket,
-    rustUrlSafe,
-    "URL-safe base64 alphabet accepted",
-  );
+  assert.equal(rustUrlSafe.length, 64); assert.equal( parseAttachTicketResponse({ ...good, ticket: rustUrlSafe })?.ticket, rustUrlSafe, "URL-safe base64 alphabet accepted", );
 
   // Separator / delimiter characters that would break the single
   // Sec-WebSocket-Protocol token entry are rejected, one by one.
-  const separatorTickets = [
-    "a/b",
-    "a=b",
-    "a:b",
-    "a;b",
-    "a,b",
-    "a?b",
-    "a@b",
-    "a(b)",
-    "a[b]",
-    "a{b}",
-    'a"b',
-    "a\\b",
-    "a b",
-    "a\tb",
-    "a\nb",
-    "a\x00b",
-    "a\x7fb",
-    "aé b",
-  ];
+  const separatorTickets = [ "a/b", "a=b", "a:b", "a;b", "a,b", "a?b", "a@b", "a(b)", "a[b]", "a{b}", 'a"b', "a\\b", "a b", "a\tb", "a\nb", "a\x00b", "a\x7fb", "aé b", ];
   for (const ticket of separatorTickets) {
-    assert.equal(
-      parseAttachTicketResponse({ ...good, ticket }),
-      null,
-      `separator/non-token ticket must be rejected: ${JSON.stringify(ticket)}`,
+    assert.equal( parseAttachTicketResponse({ ...good, ticket }), null, `separator/non-token ticket must be rejected: ${JSON.stringify(ticket)}`,
     );
   }
 
   // Integer TTL discipline: zero/negative/non-integer/non-number all fail.
   for (const ttl of [0, -1, 0.1, 0.999, 1.0001, 1.5, 2.25, Number.NaN, Number.POSITIVE_INFINITY, "30", null, undefined]) {
-    assert.equal(
-      parseAttachTicketResponse({ ...good, expires_in_secs: ttl as number }),
-      null,
-      `non-positive-integer TTL must be rejected: ${JSON.stringify(ttl)}`,
+    assert.equal( parseAttachTicketResponse({ ...good, expires_in_secs: ttl as number }), null, `non-positive-integer TTL must be rejected: ${JSON.stringify(ttl)}`,
     );
   }
   // Boundary positive integers pass.
   for (const ttl of [1, 2, 30, 3600]) {
-    assert.equal(
-      parseAttachTicketResponse({ ...good, expires_in_secs: ttl })?.expires_in_secs,
-      ttl,
-      `positive integer TTL accepted: ${ttl}`,
+    assert.equal( parseAttachTicketResponse({ ...good, expires_in_secs: ttl })?.expires_in_secs, ttl, `positive integer TTL accepted: ${ttl}`,
     );
   }
 });
 
 test("parseAttachTicketResponse fails closed on every contract drift", () => {
-  const good = {
-    ticket: "ticket-abc_123",
-    subprotocol: ATTACH_WS_PROTOCOL,
-    protocol: "spawn-attach-ticket",
-    mode: "observe",
-    expires_in_secs: 30,
-  };
-  const bad: unknown[] = [
-    null,
-    undefined,
-    "spawn-attach-ticket",
-    42,
-    [],
-    {},
-    { ...good, ticket: "" },
-    { ...good, ticket: "has space" },
-    { ...good, ticket: "has\ttab" },
-    { ...good, ticket: "has\nnewline" },
-    { ...good, ticket: "a,b" },
-    { ...good, ticket: "a,b c" },
+  const good = { ticket: "ticket-abc_123", subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, };
+  const bad: unknown[] = [ null, undefined, "spawn-attach-ticket", 42, [], {}, { ...good, ticket: "" }, { ...good, ticket: "has space" }, { ...good, ticket: "has\ttab" }, { ...good, ticket: "has\nnewline" }, { ...good, ticket: "a,b" }, { ...good, ticket: "a,b c" },
     // R3 P2-3: full RFC 7230 token grammar — slash and other separators.
-    { ...good, ticket: "a/b" },
-    { ...good, ticket: "a=b" },
-    { ...good, ticket: "a:b" },
-    { ...good, ticket: "a;b" },
-    { ...good, ticket: "a?b" },
-    { ...good, ticket: "a@b" },
-    { ...good, ticket: "a(b)" },
-    { ...good, ticket: "a[b]" },
-    { ...good, ticket: "a{b}" },
-    { ...good, ticket: 'a"b' },
-    { ...good, ticket: "a\\b" },
-    { ...good, subprotocol: "spawn-terminal.v2" },
-    { ...good, subprotocol: "" },
-    { ...good, subprotocol: "spawn-attach-ticket" },
-    { ...good, protocol: "spawn-attach" },
-    { ...good, protocol: "spawn-terminal.v1" },
-    { ...good, protocol: undefined },
-    { ...good, mode: "interactive" },
-    { ...good, mode: "snapshot" },
-    { ...good, mode: undefined },
-    { ...good, expires_in_secs: 0 },
-    { ...good, expires_in_secs: -30 },
+    { ...good, ticket: "a/b" }, { ...good, ticket: "a=b" }, { ...good, ticket: "a:b" }, { ...good, ticket: "a;b" }, { ...good, ticket: "a?b" }, { ...good, ticket: "a@b" }, { ...good, ticket: "a(b)" }, { ...good, ticket: "a[b]" }, { ...good, ticket: "a{b}" }, { ...good, ticket: 'a"b' }, { ...good, ticket: "a\\b" }, { ...good, subprotocol: "spawn-terminal.v2" }, { ...good, subprotocol: "" }, { ...good, subprotocol: "spawn-attach-ticket" }, { ...good, protocol: "spawn-attach" }, { ...good, protocol: "spawn-terminal.v1" }, { ...good, protocol: undefined }, { ...good, mode: "interactive" }, { ...good, mode: "snapshot" }, { ...good, mode: undefined }, { ...good, expires_in_secs: 0 }, { ...good, expires_in_secs: -30 },
     // R3 P2-3: TTL must be an integer second count.
-    { ...good, expires_in_secs: 0.5 },
-    { ...good, expires_in_secs: 1.5 },
-    { ...good, expires_in_secs: 2.25 },
-    { ...good, expires_in_secs: Number.NaN },
-    { ...good, expires_in_secs: Number.POSITIVE_INFINITY },
-    { ...good, expires_in_secs: "30" },
-    { ...good, expires_in_secs: undefined },
+    { ...good, expires_in_secs: 0.5 }, { ...good, expires_in_secs: 1.5 }, { ...good, expires_in_secs: 2.25 }, { ...good, expires_in_secs: Number.NaN }, { ...good, expires_in_secs: Number.POSITIVE_INFINITY }, { ...good, expires_in_secs: "30" }, { ...good, expires_in_secs: undefined },
     // Extra fields are tolerated (forward-compatible), but the required
     // discriminators above are not.
   ];
   for (const candidate of bad) {
-    assert.equal(
-      parseAttachTicketResponse(candidate),
-      null,
-      `ticket body must be rejected: ${JSON.stringify(candidate)}`,
+    assert.equal( parseAttachTicketResponse(candidate), null, `ticket body must be rejected: ${JSON.stringify(candidate)}`,
     );
   }
   assert.ok(parseAttachTicketResponse({ ...good, extraFutureField: 1 }), "unknown fields tolerated");
@@ -1109,33 +820,21 @@ test("controller rejects a minted ticket that fails the shared strict parser and
   const h = makeHarness({
     mintTicket: async () => {
       mints += 1;
-      return {
-        ticket: "loose ticket", // whitespace-bearing token
-        subprotocol: ATTACH_WS_PROTOCOL,
-        protocol: "spawn-attach-ticket",
-        mode: "observe",
-        expires_in_secs: 30,
-      } as AttachTicketResponse;
+      return { ticket: "loose ticket", // whitespace-bearing token
+        subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30, } as AttachTicketResponse;
     },
   });
   h.controller.start("t1");
   await flushMicrotasks();
   const state = lastState(h);
-  assert.equal(state.kind, "reconnecting");
-  assert.equal(state.reason, "protocol_error");
-  assert.match(state.detail ?? "", /strict validation/);
-  assert.equal(state.delayMs, 250, "first backoff with injected zero jitter");
-  assert.equal(FakeWebSocket.instances.length, 0, "no socket is opened from an invalid ticket");
-  assert.equal(h.timers.pending.size, 1, "parse failure schedules the bounded reconnect");
-  assert.equal(mints, 1);
+  assert.equal(state.kind, "reconnecting"); assert.equal(state.reason, "protocol_error"); assert.match(state.detail ?? "", /strict validation/); assert.equal(state.delayMs, 250, "first backoff with injected zero jitter");
+  assert.equal(FakeWebSocket.instances.length, 0, "no socket is opened from an invalid ticket"); assert.equal(h.timers.pending.size, 1, "parse failure schedules the bounded reconnect"); assert.equal(mints, 1);
 
   // Firing the backoff re-mints; the strict parser runs again and the same
   // drift keeps the session on the reconnect path (budget exhaustion is
   // covered by the 503 table test).
   await h.timers.fireOnly();
-  assert.equal(mints, 2);
-  assert.equal(FakeWebSocket.instances.length, 0);
-  assert.equal(lastState(h).reason, "protocol_error");
+  assert.equal(mints, 2); assert.equal(FakeWebSocket.instances.length, 0); assert.equal(lastState(h).reason, "protocol_error");
 });
 
 // ---------------------------------------------------------------------------
@@ -1143,61 +842,26 @@ test("controller rejects a minted ticket that fails the shared strict parser and
 // ---------------------------------------------------------------------------
 
 test("effectiveAttachState gates the live state on scope, mode, visibility and direct kbd", () => {
-  const live: AttachConnectionState = {
-    kind: "live",
-    reason: "ready",
-    canRetry: false,
-    attempt: 0,
-    maxAttempts: ATTACH_MAX_ATTEMPTS,
-    cols: 160,
-    rows: 32,
-  };
-  const base: AttachScopeInput = {
-    scopeAddress: "observe-452",
-    selectedAddress: "observe-452",
-    viewMode: "live",
-    observeVisible: true,
-    directKeyboard: false,
-    state: live,
-  };
+  const live: AttachConnectionState = { kind: "live", reason: "ready", canRetry: false, attempt: 0, maxAttempts: ATTACH_MAX_ATTEMPTS, cols: 160, rows: 32, };
+  const base: AttachScopeInput = { scopeAddress: "observe-452", selectedAddress: "observe-452", viewMode: "live", observeVisible: true, directKeyboard: false, state: live, };
   // Every gate open -> the controller state passes through by reference.
   assert.equal(effectiveAttachState(base), live);
 
   // P1-3 core: the viewport is scoped to {address, generation}; while the
   // selection is a different agent (e.g. 403 agent A -> live B switch), the
   // scoped controller state must not drive the strip/poll cadence.
-  const closedPatches: Array<Partial<AttachScopeInput>> = [
-    { scopeAddress: "observe-ext-403", selectedAddress: "observe-452" },
-    { scopeAddress: "observe-452", selectedAddress: "observe-ext-403" },
-    { selectedAddress: null },
-    { viewMode: "snapshot" },
-    { observeVisible: false },
-    { directKeyboard: true },
-  ];
+  const closedPatches: Array<Partial<AttachScopeInput>> = [ { scopeAddress: "observe-ext-403", selectedAddress: "observe-452" }, { scopeAddress: "observe-452", selectedAddress: "observe-ext-403" }, { selectedAddress: null }, { viewMode: "snapshot" }, { observeVisible: false }, { directKeyboard: true }, ];
   for (const patch of closedPatches) {
     const out = effectiveAttachState({ ...base, ...patch });
-    assert.equal(out, IDLE_ATTACH_STATE, `gate closed by ${JSON.stringify(patch)} yields idle sentinel`);
-    assert.equal(out.kind, "idle");
-    assert.equal(out.reason, "idle");
-    assert.equal(out.canRetry, false);
+    assert.equal(out, IDLE_ATTACH_STATE, `gate closed by ${JSON.stringify(patch)} yields idle sentinel`); assert.equal(out.kind, "idle"); assert.equal(out.reason, "idle"); assert.equal(out.canRetry, false);
   }
 
   // A real fallback state passes through while the layer is live-visible so
   // the compact notice strip can offer Retry.
-  const fallback: AttachConnectionState = {
-    kind: "fallback",
-    reason: "ticket_forbidden",
-    canRetry: false,
-    attempt: 1,
-    maxAttempts: ATTACH_MAX_ATTEMPTS,
-    detail: "403",
-  };
+  const fallback: AttachConnectionState = { kind: "fallback", reason: "ticket_forbidden", canRetry: false, attempt: 1, maxAttempts: ATTACH_MAX_ATTEMPTS, detail: "403", };
   assert.equal(effectiveAttachState({ ...base, state: fallback }), fallback);
   // ...but Direct Keyboard suppresses the live strip entirely.
-  assert.equal(
-    effectiveAttachState({ ...base, state: fallback, directKeyboard: true }),
-    IDLE_ATTACH_STATE,
-  );
+  assert.equal( effectiveAttachState({ ...base, state: fallback, directKeyboard: true }), IDLE_ATTACH_STATE, );
 });
 
 // ---------------------------------------------------------------------------
@@ -1240,22 +904,14 @@ test("OrderedTerminalWriter orders write(A) -> resize(132x36) -> write(B) with a
   );
 
   await flushMicrotasks(4);
-  assert.deepEqual(order, ["write:A"], "resize/B stay queued behind the pending A write");
-  assert.equal(writer.pending, 3, "all three tasks are still unsettled");
-  assert.equal(typeof releaseA, "function");
+  assert.deepEqual(order, ["write:A"], "resize/B stay queued behind the pending A write"); assert.equal(writer.pending, 3, "all three tasks are still unsettled"); assert.equal(typeof releaseA, "function");
 
   // A's late callback fires (e.g. after a slow xterm parse across a frame).
   releaseA?.();
   await flushMicrotasks(10);
 
-  assert.deepEqual(
-    order.filter((entry) => entry.startsWith("write:") || entry.startsWith("resize:")),
-    ["write:A", "resize:132x36", "write:B"],
-    "wire/adapter call order is strictly FIFO",
-  );
-  assert.deepEqual(order, ["write:A", "done:A", "resize:132x36", "write:B", "done:B"]);
-  assert.deepEqual(doneCounts, { A: 1, B: 1 }, "each completion callback runs exactly once");
-  assert.equal(writer.pending, 0);
+  assert.deepEqual( order.filter((entry) => entry.startsWith("write:") || entry.startsWith("resize:")), ["write:A", "resize:132x36", "write:B"], "wire/adapter call order is strictly FIFO", );
+  assert.deepEqual(order, ["write:A", "done:A", "resize:132x36", "write:B", "done:B"]); assert.deepEqual(doneCounts, { A: 1, B: 1 }, "each completion callback runs exactly once"); assert.equal(writer.pending, 0);
 });
 
 test("OrderedTerminalWriter survives a synchronous write throw and drops on dispose", async () => {
@@ -1290,8 +946,7 @@ test("OrderedTerminalWriter survives a synchronous write throw and drops on disp
   writer2.dispose();
   writer2.enqueueSize(1, 1, () => order.push("resize-after-dispose"));
   await flushMicrotasks(6);
-  assert.equal(released, false, "disposed writer never runs the completion");
-  assert.deepEqual(order, ["done-throw", "resize-after-throw"], "post-dispose tasks are dropped");
+  assert.equal(released, false, "disposed writer never runs the completion"); assert.deepEqual(order, ["done-throw", "resize-after-throw"], "post-dispose tasks are dropped");
 });
 
 // ---------------------------------------------------------------------------
@@ -1307,10 +962,7 @@ test("binary contexts carry monotonic connIds and ack only on their exact socket
   await flushMicrotasks();
   assert.equal(h.binaryCtxs.length, 1);
   const ctx1 = h.binaryCtxs[0];
-  assert.equal(ctx1.connId, 1, "first socket gets connId 1");
-  assert.equal(ctx1.isActive(), true);
-  assert.equal(ctx1.ack(4), true);
-  assert.deepEqual(ws1.sent, [JSON.stringify({ type: "ack", bytes: 4 })]);
+  assert.equal(ctx1.connId, 1, "first socket gets connId 1"); assert.equal(ctx1.isActive(), true); assert.equal(ctx1.ack(4), true); assert.deepEqual(ws1.sent, [JSON.stringify({ type: "ack", bytes: 4 })]);
 
   // 1012 drain -> deterministic backoff (random injected 0 -> 250ms) ->
   // a fresh ticket and socket2.
@@ -1322,25 +974,18 @@ test("binary contexts carry monotonic connIds and ack only on their exact socket
   ws2.open();
   ws2.receiveText(readyFrame("t1", 160, 32));
 
-  assert.equal(ctx1.isActive(), false, "socket1 context is stale after reconnect");
-  assert.equal(ctx1.ack(4), false, "stale context ack is dropped, never written to ws2");
-  assert.deepEqual(ws2.sent, [], "socket2 has no frames from the stale context");
-  assert.deepEqual(ws1.sent, [JSON.stringify({ type: "ack", bytes: 4 })], "ws1 keeps only its own ack");
+  assert.equal(ctx1.isActive(), false, "socket1 context is stale after reconnect"); assert.equal(ctx1.ack(4), false, "stale context ack is dropped, never written to ws2");
+  assert.deepEqual(ws2.sent, [], "socket2 has no frames from the stale context"); assert.deepEqual(ws1.sent, [JSON.stringify({ type: "ack", bytes: 4 })], "ws1 keeps only its own ack");
 
   // A binary frame on socket2 gets connId 2 and a live context bound to ws2.
   ws2.receiveBinary(Uint8Array.of(0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42));
   await flushMicrotasks();
   assert.equal(h.binaryCtxs.length, 2);
   const ctx2 = h.binaryCtxs[1];
-  assert.equal(ctx2.connId, 2, "connId is monotonic per controller");
-  assert.equal(ctx2.isActive(), true);
-  assert.equal(ctx2.ack(8), true);
-  assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
+  assert.equal(ctx2.connId, 2, "connId is monotonic per controller"); assert.equal(ctx2.isActive(), true); assert.equal(ctx2.ack(8), true); assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
 
   // The stale ctx still cannot write onto the current socket.
-  assert.equal(ctx1.ack(4), false);
-  assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
-  assert.deepEqual(h.binaryCtxs.map((ctx) => ctx.connId), [1, 2]);
+  assert.equal(ctx1.ack(4), false); assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]); assert.deepEqual(h.binaryCtxs.map((ctx) => ctx.connId), [1, 2]);
 });
 
 test("P1-5 composition: late socket1 write callback after 1012 reconnect produces zero frames on socket2", async () => {
@@ -1402,8 +1047,7 @@ test("P1-5 composition: late socket1 write callback after 1012 reconnect produce
   // socket1 binary A (4 bytes); its xterm write callback is deferred.
   ws1.receiveBinary(Uint8Array.of(0x41, 0x41, 0x41, 0x41));
   await flushMicrotasks(4);
-  assert.deepEqual(adapterOrder, ["write:conn1:4B"]);
-  assert.equal(ws1.sent.length, 0, "A is not acked until its write completes");
+  assert.deepEqual(adapterOrder, ["write:conn1:4B"]); assert.equal(ws1.sent.length, 0, "A is not acked until its write completes");
   const ctx1 = ctxs[0];
   assert.ok(ctx1);
 
@@ -1419,10 +1063,7 @@ test("P1-5 composition: late socket1 write callback after 1012 reconnect produce
   // socket2 gets its own binary B (8 bytes) and completes/acks immediately.
   ws2.receiveBinary(Uint8Array.of(0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42));
   await flushMicrotasks(6);
-  assert.equal(ctxs.length, 2);
-  assert.equal(ctxs[1].connId, 2);
-  assert.equal(ctxs[1].isActive(), true);
-  assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
+  assert.equal(ctxs.length, 2); assert.equal(ctxs[1].connId, 2); assert.equal(ctxs[1].isActive(), true); assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
   const framesOnWs2BeforeStaleCallback = ws2.sent.length;
 
   // NOW socket1's slow write callback fires — after socket2 is live.
@@ -1432,11 +1073,8 @@ test("P1-5 composition: late socket1 write callback after 1012 reconnect produce
 
   // The stale A completion attempted ctx1.ack -> false (bound to ws1, which
   // is detached/closed); nothing is written to socket2.
-  assert.equal(ctx1.ack(4), false);
-  assert.equal(ws2.sent.length, framesOnWs2BeforeStaleCallback, "stale socket1 callback emits ZERO frames on socket2");
-  assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
-  assert.deepEqual(ws1.sent, [], "socket1 never sent an ack for A (its callback landed post-reconnect)");
-  assert.deepEqual(adapterOrder, ["write:conn1:4B", "write:conn2:8B"]);
+  assert.equal(ctx1.ack(4), false); assert.equal(ws2.sent.length, framesOnWs2BeforeStaleCallback, "stale socket1 callback emits ZERO frames on socket2"); assert.deepEqual(ws2.sent, [JSON.stringify({ type: "ack", bytes: 8 })]);
+  assert.deepEqual(ws1.sent, [], "socket1 never sent an ack for A (its callback landed post-reconnect)"); assert.deepEqual(adapterOrder, ["write:conn1:4B", "write:conn2:8B"]);
 
   // Cleanup: stop the controller and dispose writers.
   h.controller.stop();
