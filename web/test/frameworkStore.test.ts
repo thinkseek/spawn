@@ -1,0 +1,593 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { ResourceStore } from "../src/framework/store.ts";
+import type { ResourceSnapshot } from "../src/framework/store.ts";
+import type { FetchLike } from "../src/validated.ts";
+import type { LiveSignal } from "../src/stream.ts";
+
+// ---------------------------------------------------------------------------
+// Deterministic harnesses: a manual timer clock and a scripted fetch. The
+// store's timers/clock/fetch are all injected, so every scheduler and
+// reconciliation path runs synchronously under test control.
+// ---------------------------------------------------------------------------
+
+const T0 = 1_700_000_000_000;
+
+/** Drain every microtask/promise chain (and the async response bodies). */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+interface RequestRecord {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly init: RequestInit;
+}
+
+class FakeHeaders {
+  private readonly map: Map<string, string>;
+  constructor(headers: Record<string, string>) {
+    this.map = new Map();
+    for (const [key, value] of Object.entries(headers)) this.map.set(key.toLowerCase(), value);
+  }
+  get(name: string): string | null {
+    return this.map.get(name.toLowerCase()) ?? null;
+  }
+}
+
+class FakeResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: FakeHeaders;
+  private readonly body: unknown;
+  constructor(status: number, body: unknown, headers: Record<string, string> = {}) {
+    this.status = status;
+    this.ok = status >= 200 && status < 300;
+    this.body = body;
+    this.headers = new FakeHeaders(headers);
+  }
+  async json(): Promise<unknown> {
+    return this.body;
+  }
+  async arrayBuffer(): Promise<ArrayBuffer> {
+    return new ArrayBuffer(0);
+  }
+}
+
+type FetchHandler = (req: RequestRecord, index: number) => FakeResponse | Promise<FakeResponse>;
+
+class ScriptedFetch {
+  readonly requests: RequestRecord[] = [];
+  handler: FetchHandler;
+  constructor(handler: FetchHandler) {
+    this.handler = handler;
+  }
+  readonly fetcher: FetchLike = async (url, init) => {
+    const headers = { ...(((init?.headers as Record<string, string> | undefined) ?? {}) as Record<string, string>) };
+    const req: RequestRecord = { url, headers, init: init ?? {} };
+    this.requests.push(req);
+    return (await this.handler(req, this.requests.length - 1)) as unknown as Response;
+  };
+}
+
+class ManualClock {
+  now = T0;
+  private readonly timers = new Map<number, { id: number; cb: () => void; at: number }>();
+  private nextId = 1;
+  readonly setTimer = (cb: () => void, delayMs: number): number => {
+    const id = this.nextId += 1;
+    this.timers.set(id, { id, cb, at: this.now + delayMs });
+    return id;
+  };
+  readonly clearTimer = (handle: unknown): void => {
+    if (typeof handle === "number") this.timers.delete(handle);
+  };
+  get pendingTimers(): number {
+    return this.timers.size;
+  }
+  /** Advance the clock, firing every timer due by the target in due order. */
+  advance(ms: number): void {
+    const target = this.now + ms;
+    const due = [...this.timers.values()]
+      .filter((timer) => timer.at <= target)
+      .sort((a, b) => a.at - b.at || a.id - b.id);
+    for (const timer of due) {
+      if (!this.timers.has(timer.id)) continue;
+      this.timers.delete(timer.id);
+      this.now = timer.at;
+      timer.cb();
+    }
+    this.now = target;
+  }
+}
+
+function jsonOk(body: unknown, etag?: string): FakeResponse {
+  return new FakeResponse(200, body, etag ? { ETag: etag } : {});
+}
+
+function makeStore(clock: ManualClock, fetch: FetchLike, extra: Parameters<typeof ResourceStore>[0] = {}) {
+  return new ResourceStore({
+    fetch,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: () => clock.now,
+    ...extra,
+  });
+}
+
+const normalizeNumber = (raw: unknown): { n: number } => ({ n: (raw as { n: number }).n });
+
+// ---------------------------------------------------------------------------
+
+test("retain starts one read with max-age=1 and no ETag; snapshots advance only on change", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({ n: 1 }, "v1"));
+  const store = makeStore(clock, sf.fetcher, { headers: () => ({ Authorization: "Bearer token" }) });
+  const handle = store.register<{ n: number }>({ url: "/api/thing", normalize: normalizeNumber });
+
+  const revisions: number[] = [];
+  const unsubscribe = store.subscribe(() => revisions.push(handle.snapshot().revision));
+  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(handle.snapshot().revision, 0);
+
+  const release = handle.retain();
+  // The read is dispatched synchronously up to the fetch call.
+  assert.equal(sf.requests.length, 1);
+  const first = sf.requests[0];
+  assert.equal(first.url, "/api/thing");
+  assert.equal(first.headers["Cache-Control"], "max-age=1");
+  assert.equal(first.headers["Authorization"], "Bearer token");
+  assert.equal(first.headers["If-None-Match"], undefined);
+  // The loading bump published revision 1.
+  assert.equal(handle.snapshot().status, "loading");
+  assert.equal(handle.snapshot().revision, 1);
+
+  await flush();
+  const ready = handle.snapshot();
+  assert.equal(ready.status, "ready");
+  assert.deepEqual(ready.data, { n: 1 });
+  assert.equal(ready.etag, "v1");
+  assert.equal(ready.revision, 2);
+  assert.equal(ready.error, null);
+  assert.ok(ready.updatedAt !== null);
+  assert.deepEqual(revisions, [1, 2]);
+
+  // A second retain is a second claim, not a second read; the release is
+  // idempotent and the last release stops the poll timer.
+  const release2 = handle.retain();
+  assert.equal(sf.requests.length, 1);
+  release();
+  assert.equal(clock.pendingTimers, 1); // still claimed once
+  release2();
+  assert.equal(clock.pendingTimers, 0);
+  release(); // idempotent: no throw, refcount stays clamped
+  unsubscribe();
+  store.dispose();
+});
+
+test("a 304 returns the same normalized reference and emits no snapshot change", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) => {
+    if (index === 0) return jsonOk({ n: 42 }, "etag-1");
+    if (index === 1) return new FakeResponse(304, null);
+    return jsonOk({ n: 43 }, "etag-2");
+  });
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/unchanged", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const firstData = handle.snapshot().data;
+  const firstServer = handle.snapshot().serverData;
+  const revisionAfterFirst = handle.snapshot().revision;
+  assert.deepEqual(firstData, { n: 42 });
+
+  let emits = 0;
+  store.subscribe(() => {
+    emits += 1;
+  });
+
+  // Non-fresh revalidation carries the ETag and accepts 304.
+  const refreshed = await handle.refresh();
+  assert.deepEqual(refreshed, { n: 42 });
+  assert.equal(sf.requests[1].headers["If-None-Match"], "etag-1");
+  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
+  assert.equal(handle.snapshot().data, firstData, "304 keeps the same normalized object");
+  assert.equal(handle.snapshot().serverData, firstServer);
+  assert.equal(handle.snapshot().revision, revisionAfterFirst, "304 must not bump");
+  assert.equal(emits, 0, "no listener notification on a structural 304");
+
+  // A real new answer changes the data and publishes exactly once.
+  const next = await handle.refresh({ fresh: true });
+  assert.deepEqual(next, { n: 43 });
+  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
+  assert.equal(sf.requests[2].headers["If-None-Match"], "etag-1");
+  assert.deepEqual(handle.snapshot().data, { n: 43 });
+  assert.equal(handle.snapshot().etag, "etag-2");
+  assert.equal(handle.snapshot().revision, revisionAfterFirst + 1);
+  assert.equal(emits, 1);
+
+  release();
+  store.dispose();
+});
+
+test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; signals map via topicsOf", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((req) => {
+    const etag =
+      req.url === "/api/missions" ? "et-m" : req.url === "/api/nodes" ? "et-n" : req.url === "/api/overview" ? "et-o" : "et-p";
+    return jsonOk({ url: req.url }, etag);
+  });
+  const store = makeStore(clock, sf.fetcher);
+  const missions = store.register({ url: "/api/missions", normalize: (r: unknown) => r, topics: ["missions"] });
+  const nodes = store.register({ url: "/api/nodes", normalize: (r: unknown) => r, topics: ["nodes"] });
+  const overview = store.register({ url: "/api/overview", normalize: (r: unknown) => r, topics: ["overview"] });
+  const plain = store.register({ url: "/api/plain", normalize: (r: unknown) => r });
+  // Registration is idempotent per URL: a second definition (even naming
+  // other topics and a different normalizer) returns the existing handle
+  // and does not retag the URL.
+  const missionsAgain = store.register({
+    url: "/api/missions",
+    normalize: (r: unknown) => ({ ...(r as object), duplicate: true }),
+    topics: ["nodes", "overview"],
+  });
+  assert.equal(missionsAgain.url, "/api/missions");
+
+  const relM = missions.retain();
+  const relN = nodes.retain();
+  const relO = overview.retain();
+  const relP = plain.retain();
+  assert.equal(sf.requests.length, 4);
+  await flush();
+
+  assert.deepEqual(store.urlsForTopic("missions"), ["/api/missions"]);
+  assert.deepEqual(store.urlsForTopic("nodes"), ["/api/nodes"]);
+  assert.deepEqual(store.urlsForTopic("overview"), ["/api/overview"]);
+
+  // Release overview: topic invalidation must skip inactive resources.
+  relO();
+  const before = sf.requests.length;
+  store.invalidateTopics("overview");
+  assert.equal(sf.requests.length, before, "inactive tagged URL is not revalidated");
+
+  store.invalidateTopics("missions");
+  assert.equal(sf.requests.length, before + 1);
+  const missionInvalidation = sf.requests.at(-1)!;
+  assert.equal(missionInvalidation.url, "/api/missions");
+  assert.equal(missionInvalidation.headers["Cache-Control"], "no-cache");
+  assert.equal(missionInvalidation.headers["If-None-Match"], "et-m");
+  await flush();
+
+  // A union of topics kicks every active member once per URL.
+  const countBeforeUnion = sf.requests.length;
+  store.invalidateTopics(["nodes", "missions"]);
+  const unionUrls = sf.requests.slice(countBeforeUnion).map((req) => req.url).sort();
+  assert.deepEqual(unionUrls, ["/api/missions", "/api/nodes"]);
+  for (const req of sf.requests.slice(countBeforeUnion)) {
+    assert.equal(req.headers["Cache-Control"], "no-cache");
+    assert.ok(req.headers["If-None-Match"]);
+  }
+  await flush();
+
+  // A resync signal maps to ALL_TOPICS: active tagged resources refresh;
+  // the untagged URL is not in any topic index and stays untouched.
+  const countBeforeResync = sf.requests.length;
+  const resync: LiveSignal = { kind: "resync", reason: "server_reset", latest_event_id: 12 };
+  store.invalidateSignal(resync);
+  const resyncUrls = sf.requests.slice(countBeforeResync).map((req) => req.url).sort();
+  assert.deepEqual(resyncUrls, ["/api/missions", "/api/nodes"]);
+  await flush();
+
+  // A status signal maps to no topics.
+  const countBeforeStatus = sf.requests.length;
+  const status: LiveSignal = {
+    kind: "status",
+    status: { state: "live", retry_at_ms: null, error: null, leader: true, last_event_id: 12 },
+  };
+  store.invalidateSignal(status);
+  assert.equal(sf.requests.length, countBeforeStatus);
+
+  relM();
+  relN();
+  relP();
+  store.dispose();
+});
+
+test("visibility/SSE-aware scheduler cadence and immediate recovery transitions", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({ n: 1 }, "v1"));
+  const store = makeStore(clock, sf.fetcher); // visible + SSE down defaults
+  assert.equal(store.isVisible, true);
+  assert.equal(store.isSseConnected, false);
+  const handle = store.register<{ n: number }>({ url: "/api/poll", normalize: normalizeNumber });
+  const release = handle.retain();
+
+  assert.equal(sf.requests.length, 1); // immediate read
+  assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
+  await flush();
+  assert.equal(clock.pendingTimers, 1); // 2000 ms fast poll armed
+
+  clock.advance(1_999);
+  assert.equal(sf.requests.length, 1);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 2); // 2 s poll
+  assert.equal(sf.requests[1].headers["Cache-Control"], "max-age=1");
+  assert.equal(sf.requests[1].headers["If-None-Match"], "v1");
+  await flush();
+  assert.equal(clock.pendingTimers, 1);
+
+  // SSE healthy: immediate fresh recovery read, then the 4× backstop.
+  store.setSseConnected(true);
+  assert.equal(store.isSseConnected, true);
+  assert.equal(sf.requests.length, 3);
+  assert.equal(sf.requests[2].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(7_999);
+  assert.equal(sf.requests.length, 3);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 4); // 8 s backstop poll
+  assert.equal(sf.requests[3].headers["Cache-Control"], "max-age=1");
+  await flush();
+
+  // Hidden + SSE healthy: polling pauses entirely.
+  store.setVisibility(false);
+  assert.equal(store.isVisible, false);
+  assert.equal(clock.pendingTimers, 0);
+  clock.advance(120_000);
+  assert.equal(sf.requests.length, 4);
+
+  // SSE drops while hidden: immediate fresh read, then the 60 s slow cadence.
+  store.setSseConnected(false);
+  assert.equal(sf.requests.length, 5);
+  assert.equal(sf.requests[4].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(59_999);
+  assert.equal(sf.requests.length, 5);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 6); // 60 s hidden poll
+  assert.equal(sf.requests[5].headers["Cache-Control"], "max-age=1");
+  await flush();
+
+  // Return to visible: immediate fresh revalidation, then the 2 s fast loop.
+  store.setVisibility(true);
+  assert.equal(store.isVisible, true);
+  assert.equal(sf.requests.length, 7);
+  assert.equal(sf.requests[6].headers["Cache-Control"], "no-cache");
+  await flush();
+
+  clock.advance(1_999);
+  assert.equal(sf.requests.length, 7);
+  clock.advance(1);
+  assert.equal(sf.requests.length, 8); // 2 s poll again
+  assert.equal(sf.requests[7].headers["Cache-Control"], "max-age=1");
+
+  // Same-value transitions are no-ops.
+  const timersBefore = clock.pendingTimers;
+  store.setVisibility(true);
+  store.setSseConnected(false);
+  assert.equal(clock.pendingTimers, timersBefore);
+  assert.equal(sf.requests.length, 8);
+
+  release();
+  store.dispose();
+});
+
+test("a failed first read records the error and the poll loop recovers", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? new FakeResponse(500, { error: "boom" }) : jsonOk({ n: 7 }, "e7"),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/flaky", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const failed = handle.snapshot();
+  assert.equal(failed.status, "error");
+  assert.ok(failed.error instanceof Error);
+  assert.equal(failed.error?.message, "HTTP 500: boom");
+  assert.equal(failed.data, null);
+  assert.equal(sf.requests[0].headers["Cache-Control"], "max-age=1");
+  assert.equal(clock.pendingTimers, 1, "the loop keeps scheduling after failure");
+
+  clock.advance(2_000);
+  await flush();
+  const recovered = handle.snapshot();
+  assert.equal(recovered.status, "ready");
+  assert.equal(recovered.error, null);
+  assert.deepEqual(recovered.data, { n: 7 });
+  assert.equal(recovered.etag, "e7");
+
+  release();
+  store.dispose();
+});
+
+test("optimistic overlays stack, reconcile atomically on commit and roll back deterministically", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? jsonOk({ n: 1 }, "e1") : jsonOk({ n: 100 }, "e2"),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const seed = store.register<{ n: number }>({ url: "/api/seed", normalize: normalizeNumber, initial: { n: 0 } });
+
+  // A seeded resource is ready before any fetch and can take an overlay.
+  assert.equal(seed.snapshot().status, "ready");
+  assert.deepEqual(seed.snapshot().data, { n: 0 });
+  assert.equal(sf.requests.length, 0);
+
+  const release = handle.retain();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  const serverRef = handle.snapshot().serverData;
+  const revisionAtReady = handle.snapshot().revision;
+
+  let emits = 0;
+  store.subscribe(() => {
+    emits += 1;
+  });
+
+  // Overlays compose in application order.
+  const id1 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n + 1 }));
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 1);
+
+  const id2 = store.applyOptimistic("/api/counter", (d) => ({ n: d.n * 10 }));
+  assert.deepEqual(handle.snapshot().data, { n: 20 });
+  assert.equal(emits, 2);
+
+  // An identity mutator still records the overlay and republishes the
+  // overlay-set change (the `optimistic` flag); the chain is recomputed
+  // deterministically from server truth, so the composed value is unchanged.
+  const id3 = store.applyOptimistic("/api/counter", (d) => d);
+  assert.deepEqual(handle.snapshot().data, { n: 20 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 3);
+
+  // The cached snapshot object is stable until a bump.
+  const stableSnapshot: ResourceSnapshot<{ n: number }> = handle.snapshot();
+  assert.equal(handle.snapshot(), stableSnapshot);
+
+  // Duplicate ids and pre-server applies fail loudly.
+  assert.throws(() => store.applyOptimistic("/api/counter", (d) => d, { id: id1 }), /duplicate optimistic mutation/);
+  store.register({ url: "/api/late", normalize: normalizeNumber });
+  assert.throws(() => store.applyOptimistic("/api/late", (d) => d), /before the first read/);
+
+  // Seeded resource overlay works without a read.
+  store.applyOptimistic("/api/seed", (d) => ({ n: d.n + 1 }), { id: "seed-1" });
+  assert.deepEqual(seed.snapshot().data, { n: 1 });
+  assert.equal(emits, 4);
+  assert.equal(sf.requests.length, 1, "seeded URL still has no fetch");
+
+  // Commit id2: a quiet fresh revalidation replaces server truth, then the
+  // one mutation is removed and a single snapshot is published.
+  const commitRequestCount = sf.requests.length;
+  await store.commitMutation(id2);
+  assert.equal(sf.requests.length, commitRequestCount + 1);
+  const commitReq = sf.requests.at(-1)!;
+  assert.equal(commitReq.headers["Cache-Control"], "no-cache");
+  assert.equal(commitReq.headers["If-None-Match"], "e1");
+  // Remaining overlays id1 (+1) and id3 (identity) compose over server 100.
+  assert.deepEqual(handle.snapshot().serverData, { n: 100 });
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(handle.snapshot().data, { n: 101 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 5, "the quiet read does not emit; the reconcile bump emits once");
+  assert.ok(handle.snapshot().revision > revisionAtReady);
+
+  // Roll back id1: id3 (identity) still overlays, so data is server truth.
+  store.rollbackMutation(id1);
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, true);
+  assert.equal(emits, 6);
+  assert.equal(handle.snapshot().data, handle.snapshot().serverData);
+
+  // Rolling back the last overlay clears the optimistic flag.
+  store.rollbackMutation(id3);
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, false);
+  assert.equal(emits, 7);
+
+  // Unknown rollback ids are idempotent no-ops.
+  store.rollbackMutation(id1);
+  store.rollbackMutation("never-existed");
+  assert.equal(emits, 7);
+
+  // rollbackAll targets one URL.
+  store.rollbackAll("/api/seed");
+  assert.equal(seed.snapshot().optimistic, false);
+  assert.deepEqual(seed.snapshot().data, { n: 0 });
+  assert.equal(emits, 8);
+  store.rollbackAll(); // nothing pending anywhere → no emit
+  assert.equal(emits, 8);
+
+  assert.notEqual(serverRef, handle.snapshot().serverData); // reconciled reference
+  release();
+  store.dispose();
+});
+
+test("a failed commit keeps the overlay and rejects; rollback restores server data", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch((_req, index) =>
+    index === 0 ? jsonOk({ n: 1 }, "e1") : new FakeResponse(500, { error: "reconcile failed" }),
+  );
+  const store = makeStore(clock, sf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const release = handle.retain();
+  await flush();
+
+  const id = store.applyOptimistic("/api/counter", (d) => ({ n: d.n + 10 }));
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  await assert.rejects(store.commitMutation(id), /HTTP 500: reconcile failed/);
+  const afterFailure = handle.snapshot();
+  assert.deepEqual(afterFailure.data, { n: 11 }, "overlay survives a failed reconciliation");
+  assert.equal(afterFailure.optimistic, true);
+  assert.equal(afterFailure.status, "ready", "previously loaded resource stays ready");
+  assert.equal(afterFailure.error?.message, "HTTP 500: reconcile failed");
+
+  // The mutation is still pending and can be rolled back.
+  store.rollbackMutation(id);
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(handle.snapshot().optimistic, false);
+
+  // A later successful refresh clears the recorded error.
+  sf.handler = () => jsonOk({ n: 2 }, "e2");
+  const data = await handle.refresh({ fresh: true });
+  assert.deepEqual(data, { n: 2 });
+  assert.equal(handle.snapshot().error, null);
+  assert.equal(handle.snapshot().etag, "e2");
+
+  release();
+  store.dispose();
+});
+
+test("getSnapshot for an unregistered URL returns one stable idle snapshot", () => {
+  const store = new ResourceStore();
+  const a = store.getSnapshot("/api/ghost");
+  const b = store.getSnapshot("/api/ghost");
+  assert.equal(a, b);
+  assert.equal(a.status, "idle");
+  assert.equal(a.data, null);
+  assert.equal(a.optimistic, false);
+  assert.notEqual(store.getSnapshot("/api/other"), a);
+  store.dispose();
+});
+
+test("dispose clears timers and aborts an in-flight read; no work is scheduled afterwards", async () => {
+  const clock = new ManualClock();
+  let capturedSignal: AbortSignal | null = null;
+  let resolveRead: ((response: FakeResponse) => void) | null = null;
+  const pendingFetch: FetchLike = (url, init) => {
+    capturedSignal = init?.signal ?? null;
+    return new Promise<Response>((resolve) => {
+      resolveRead = resolve as unknown as (response: FakeResponse) => void;
+    });
+  };
+  const store = makeStore(clock, pendingFetch);
+  const handle = store.register({ url: "/api/inflight", normalize: (raw: unknown) => raw });
+  const release = handle.retain();
+  assert.ok(capturedSignal);
+  assert.equal(capturedSignal?.aborted, false);
+  assert.equal(clock.pendingTimers, 0); // read still in flight
+
+  store.dispose();
+  assert.equal(capturedSignal?.aborted, true);
+  assert.equal(clock.pendingTimers, 0);
+
+  // Resolving the abandoned read must not resurrect scheduling or throw.
+  resolveRead?.(jsonOk({ ok: true }, "z"));
+  await flush();
+  assert.equal(clock.pendingTimers, 0);
+
+  // Post-dispose invalidation is a no-op.
+  store.invalidateTopics("missions");
+  clock.advance(60_000);
+  assert.equal(clock.pendingTimers, 0);
+
+  release();
+});
