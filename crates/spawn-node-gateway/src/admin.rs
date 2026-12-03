@@ -38,7 +38,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
@@ -80,8 +80,13 @@ pub const MIN_TOKEN: usize = 16;
 pub const MAX_TOKEN_FILE: u64 = 4096;
 /// The result files the bridge reads back.
 pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", results::BUNDLE];
-/// Worker threads of the admin listener: one integrator, a few requests.
-pub const WORKERS: usize = 2;
+/// Worker threads of the admin listener: artifact/result ops plus bounded concurrent terminal calls.
+pub const WORKERS: usize = 16;
+/// Maximum concurrent blocking terminal RPC, snapshot, and attach handshakes on the admin listener.
+pub const MAX_CONCURRENT_TERMINAL_CALLS: usize = 8;
+/// Maximum concurrent long-running terminal waits/sends exceeding [`LONG_TERMINAL_WAIT_THRESHOLD`].
+pub const MAX_CONCURRENT_LONG_TERMINAL_WAITS: usize = 4;
+const LONG_TERMINAL_WAIT_THRESHOLD: Duration = Duration::from_secs(15);
 /// The name every scratch file of the bridge starts with (under
 /// `<artifacts>/.tmp/`), so a start sweeps only its own (the lock,
 /// `<artifacts>/.admin.lock`, is never in `.tmp`).
@@ -178,6 +183,25 @@ impl AdminToken {
     }
 }
 
+struct SlotPermit<'a>(&'a AtomicUsize);
+
+impl<'a> SlotPermit<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, cap: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
+impl Drop for SlotPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The bridge over the gateway's two directories.
 #[derive(Debug)]
 pub struct Admin {
@@ -188,6 +212,8 @@ pub struct Admin {
     in_flight: Arc<InFlight>,
     /// Persistent outbound node terminal bridge, if wired.
     bridge: Option<Arc<TerminalBridge>>,
+    terminal_inflight: AtomicUsize,
+    terminal_long_waits: AtomicUsize,
 }
 
 /// A scratch name, never reused by this process.
@@ -522,6 +548,8 @@ impl Admin {
             token,
             in_flight,
             bridge: None,
+            terminal_inflight: AtomicUsize::new(0),
+            terminal_long_waits: AtomicUsize::new(0),
         }
     }
 
@@ -540,6 +568,8 @@ impl Admin {
             token,
             in_flight,
             bridge: Some(bridge),
+            terminal_inflight: AtomicUsize::new(0),
+            terminal_long_waits: AtomicUsize::new(0),
         }
     }
 
@@ -607,19 +637,24 @@ impl Admin {
                 if method != "GET" {
                     return HandleOutcome::Response(error(405, "method_not_allowed"));
                 }
-                bodiless(
-                    len,
-                    &|| match bridge.snapshot(node, local, scope, Duration::from_secs(10)) {
+                bodiless(len, &|| {
+                    let Some(_inflight) = SlotPermit::try_acquire(
+                        &self.terminal_inflight,
+                        MAX_CONCURRENT_TERMINAL_CALLS,
+                    ) else {
+                        return error(503, "terminal_busy");
+                    };
+                    match bridge.snapshot(node, local, scope, Duration::from_secs(10)) {
                         Ok(snap) => json(
                             200,
                             &serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
                         ),
                         Err(err) => bridge_error_response(&err),
-                    },
-                )
+                    }
+                })
             }
             TerminalAdminRoute::Rpc { node, local } => {
-                Self::handle_terminal_rpc(bridge, request, method, len, node, local)
+                self.handle_terminal_rpc(bridge, request, method, len, node, local)
             }
             TerminalAdminRoute::Attach {
                 node,
@@ -627,13 +662,14 @@ impl Admin {
                 scope,
                 cols,
                 rows,
-            } => Self::handle_terminal_attach(
+            } => self.handle_terminal_attach(
                 bridge, request, method, len, node, local, scope, cols, rows,
             ),
         }
     }
 
     fn handle_terminal_rpc(
+        &self,
         bridge: &TerminalBridge,
         request: &mut Request<'_>,
         method: &str,
@@ -661,6 +697,22 @@ impl Admin {
             return HandleOutcome::Response(error(400, "invalid_rpc_command"));
         }
         let timeout = rpc_timeout(&body.command);
+        let Some(_inflight) =
+            SlotPermit::try_acquire(&self.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
+        else {
+            return HandleOutcome::Response(error(503, "terminal_busy"));
+        };
+        let _long_wait = if timeout > LONG_TERMINAL_WAIT_THRESHOLD {
+            let Some(permit) = SlotPermit::try_acquire(
+                &self.terminal_long_waits,
+                MAX_CONCURRENT_LONG_TERMINAL_WAITS,
+            ) else {
+                return HandleOutcome::Response(error(503, "terminal_busy"));
+            };
+            Some(permit)
+        } else {
+            None
+        };
         HandleOutcome::Response(
             match bridge.rpc(node, local, body.scope, body.command, timeout) {
                 Ok(res) => json(
@@ -674,6 +726,7 @@ impl Admin {
 
     #[allow(clippy::too_many_arguments)]
     fn handle_terminal_attach(
+        &self,
         bridge: &Arc<TerminalBridge>,
         request: &Request<'_>,
         method: &str,
@@ -700,6 +753,11 @@ impl Admin {
         if !has_token("Connection", "upgrade") || !has_token("Upgrade", ADMIN_RELAY_SUBPROTOCOL) {
             return HandleOutcome::Response(error(400, "upgrade_required"));
         }
+        let Some(_inflight) =
+            SlotPermit::try_acquire(&self.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
+        else {
+            return HandleOutcome::Response(error(503, "terminal_busy"));
+        };
         match bridge.prepare_attach(node, local, scope, cols, rows, Duration::from_secs(10)) {
             Ok(pending) => {
                 let resize_flag = if pending.resize_notifications {

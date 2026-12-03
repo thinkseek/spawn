@@ -1574,3 +1574,220 @@ fn terminal_bridge_end_to_end_over_tcp_http101() {
     h.gateway.terminal_bridge().drain(Duration::from_secs(2));
     assert!(admin_server.drain(Duration::from_secs(2)));
 }
+
+fn sample_snapshot_frame(
+    id: String,
+    local: String,
+    vt: &str,
+) -> spawn_node_proto::terminal_bridge::BridgeFrame {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+    use spawn_node_proto::terminal_bridge::{
+        BridgeFrame, BridgeSnapshotResponse, RemoteRawSnapshot,
+    };
+
+    BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
+        id,
+        snapshot: Some(RemoteRawSnapshot {
+            local,
+            origin: TerminalOrigin::SpawnManaged {
+                owner_session: "supervisor".to_string(),
+                terminal_name: "t1".to_string(),
+                workspace: None,
+            },
+            state: TerminalLiveState::Live { pid: Some(123) },
+            cols: 80,
+            rows: 24,
+            title: None,
+            raw_vt: Some(vt.to_string()),
+            raw_text: None,
+            how: None,
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: Some("claude".to_string()),
+            agent_status: AgentStatus::Idle,
+            turn: 1,
+        }),
+        error: None,
+    }))
+}
+
+fn spawn_wait_holding_mock_node(
+    mut node_tcp: std::net::TcpStream,
+    waits_seen_tx: std::sync::mpsc::Sender<()>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write as _;
+
+    use spawn_node_gateway::admin::MAX_CONCURRENT_LONG_TERMINAL_WAITS;
+    use spawn_node_proto::terminal_bridge::{
+        BridgeFrame, BridgeRpcResponse, BridgeRpcResult, encode_bridge_frame, parse_bridge_frame,
+    };
+
+    std::thread::spawn(move || {
+        let mut held_wait_ids = Vec::new();
+        let mut snapshot_answered = false;
+        while held_wait_ids.len() < MAX_CONCURRENT_LONG_TERMINAL_WAITS || !snapshot_answered {
+            let (op, bytes) = read_ws_text_or_binary(&mut node_tcp);
+            assert_eq!(op, 0x1);
+            match parse_bridge_frame(&bytes).unwrap() {
+                BridgeFrame::RpcReq(req) => {
+                    held_wait_ids.push(req.id);
+                    if held_wait_ids.len() == MAX_CONCURRENT_LONG_TERMINAL_WAITS {
+                        waits_seen_tx.send(()).unwrap();
+                    }
+                }
+                BridgeFrame::SnapshotReq(req) => {
+                    let resp = sample_snapshot_frame(req.id, req.local, "fast snapshot\x1b[?9001l");
+                    node_tcp
+                        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&resp).unwrap()))
+                        .unwrap();
+                    snapshot_answered = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        release_rx.recv().unwrap();
+        for id in held_wait_ids {
+            let resp = BridgeFrame::RpcResp(BridgeRpcResponse {
+                id,
+                result: Some(BridgeRpcResult::Wait {
+                    terminal: "orb/t1".to_string(),
+                    reason: "status".to_string(),
+                    ended: true,
+                    exit_code: None,
+                    signal: None,
+                    from: None,
+                    status: Some("idle".to_string()),
+                    turn: 3,
+                }),
+                error: None,
+            });
+            node_tcp
+                .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&resp).unwrap()))
+                .unwrap();
+        }
+    })
+}
+
+fn wait_for_admin_terminal(admin_addr: SocketAddr) {
+    for _ in 0..30 {
+        let r = admin(
+            admin_addr,
+            "GET",
+            "/internal/v1/terminals?scope=spawn_managed_only",
+            None,
+        );
+        if r.status == 200
+            && r.json()["terminals"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("admin terminal inventory did not populate in time");
+}
+
+#[test]
+fn concurrent_terminal_waits_do_not_starve_admin_or_fast_terminal_calls() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    use spawn_node_gateway::admin::{
+        Admin, AdminToken, MAX_CONCURRENT_LONG_TERMINAL_WAITS, spawn as spawn_admin,
+    };
+    use spawn_node_proto::terminal_bridge::{
+        AdminRpcBody, BridgeRpcCommand, BridgeScope, encode_bridge_frame,
+    };
+
+    let h = Harness::start("terminal_wait_isolation", no_database());
+    h.gateway.keys().insert_with_name(
+        &node_id(),
+        common::node_key().public_key(),
+        &boot_id(),
+        Some("orb".to_string()),
+    );
+    let admin_bridge = Arc::new(Admin::with_bridge(
+        h.artifacts.clone(),
+        h.results.clone(),
+        AdminToken::new(TOKEN).unwrap(),
+        h.gateway.in_flight(),
+        h.gateway.terminal_bridge(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_server = spawn_admin(listener, &admin_bridge).unwrap();
+    let admin_addr = admin_server.addr();
+
+    let mut node_tcp = connect_signed_node_ws(&h);
+    let inv = sample_bridge_inventory_frame();
+    node_tcp
+        .write_all(&mask_ws_client(0x1, &encode_bridge_frame(&inv).unwrap()))
+        .unwrap();
+    node_tcp.flush().unwrap();
+
+    wait_for_admin_terminal(admin_addr);
+
+    let (waits_seen_tx, waits_seen_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let node_thread = spawn_wait_holding_mock_node(node_tcp, waits_seen_tx, release_rx);
+
+    let wait_body = serde_json::to_vec(&AdminRpcBody {
+        scope: BridgeScope::All,
+        command: BridgeRpcCommand::Wait {
+            after_turn: None,
+            output_contains: None,
+            timeout_ms: 30_000,
+        },
+    })
+    .unwrap();
+    let mut wait_handles = Vec::new();
+    for _ in 0..MAX_CONCURRENT_LONG_TERMINAL_WAITS {
+        let body = wait_body.clone();
+        wait_handles.push(std::thread::spawn(move || {
+            admin(
+                admin_addr,
+                "POST",
+                "/internal/v1/terminals/orb/t1/rpc",
+                Some(&body),
+            )
+        }));
+    }
+    waits_seen_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("long wait slots filled");
+
+    let overflow = admin(
+        admin_addr,
+        "POST",
+        "/internal/v1/terminals/orb/t1/rpc",
+        Some(&wait_body),
+    );
+    assert_eq!(overflow.status, 503);
+    assert_eq!(overflow.json()["error"], "terminal_busy");
+
+    let results = admin(admin_addr, "GET", "/internal/v1/results", None);
+    assert_eq!(results.status, 200);
+    let snap = admin(
+        admin_addr,
+        "GET",
+        "/internal/v1/terminals/orb/t1/snapshot?scope=spawn_managed_only",
+        None,
+    );
+    assert_eq!(snap.status, 200);
+    assert_eq!(snap.json()["local"], "t1");
+
+    release_tx.send(()).unwrap();
+    for handle in wait_handles {
+        let reply = handle.join().unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.json()["turn"], 3);
+    }
+
+    node_thread.join().unwrap();
+    h.gateway.terminal_bridge().drain(Duration::from_secs(2));
+    assert!(admin_server.drain(Duration::from_secs(2)));
+}

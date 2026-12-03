@@ -53,7 +53,7 @@ use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
 use crate::span;
-use crate::terminal_bridge::{TerminalBridge, ws_accept_key};
+use crate::terminal_bridge::{TerminalBridge, UpgradeAdmission, ws_accept_key};
 
 /// The gateway's clock: Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -106,7 +106,7 @@ pub struct Gateway {
     pub(crate) cas_grants: Arc<JobGrants>,
     clock: Clock,
     connector: Connector,
-    pub(crate) keys: KeyCache,
+    pub(crate) keys: Arc<KeyCache>,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
@@ -273,6 +273,15 @@ impl Gateway {
             std::fs::create_dir_all(&dir).ok()?;
             spawn_cas::Store::open(dir).ok().map(Arc::new)
         });
+        let keys = Arc::new(KeyCache::default());
+        let auth_keys = Arc::clone(&keys);
+        let terminal_bridge = Arc::new(TerminalBridge::with_authorizer(Arc::new(
+            move |node_id, boot_id| {
+                auth_keys
+                    .get(node_id)
+                    .is_some_and(|cached| cached.boot_id == boot_id)
+            },
+        )));
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -284,10 +293,10 @@ impl Gateway {
             cas_grants: Arc::new(JobGrants::new()),
             clock: settings.clock,
             connector: settings.connector,
-            keys: KeyCache::default(),
+            keys,
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
-            terminal_bridge: Arc::new(TerminalBridge::new()),
+            terminal_bridge,
             spool,
             db_calls: AtomicU64::new(0),
         })
@@ -547,15 +556,18 @@ impl Gateway {
             return Err(BAD);
         };
         let bridge = self.terminal_bridge();
-        if !bridge.admit_upgrade_seq(
+        match bridge.admit_upgrade_seq(
             &checked.envelope.node_id,
             &checked.envelope.boot_id,
             checked.envelope.seq,
         ) {
-            return Err(Refusal::Replay.into());
+            UpgradeAdmission::Admitted => {}
+            UpgradeAdmission::BeatFirst => return Err(Refusal::BeatFirst.into()),
+            UpgradeAdmission::Replay => return Err(Refusal::Replay.into()),
         }
         let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
         let node_id = checked.envelope.node_id.clone();
+        let boot_id = checked.envelope.boot_id.clone();
         Ok(UpgradeResponse {
             headers: vec![
                 ("Upgrade".to_string(), "websocket".to_string()),
@@ -573,7 +585,7 @@ impl Gateway {
                 (HEADER_PRIMARY_SIG.to_string(), sig.sig),
             ],
             on_upgrade: Box::new(move |socket, leftover| {
-                bridge.attach_node(&node_id, &node_name, socket, leftover);
+                bridge.attach_node(&node_id, &boot_id, &node_name, socket, leftover);
             }),
         })
     }
