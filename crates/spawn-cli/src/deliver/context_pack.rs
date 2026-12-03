@@ -544,26 +544,43 @@ pub(crate) fn feature_slice(registry: &[u8], leases: &BTreeSet<FileLockLease>) -
     None
 }
 
+/// What a remote delivery carries, and the log the resident memory in it
+/// was folded from.
+pub(crate) struct RemoteContext {
+    /// The pack, when the task has a contract or its resident a memory.
+    pub(crate) pack: Option<ContextPack>,
+    /// The agent's sealed-handoff generation that memory was folded from
+    /// (`spawn_agent_handoff_gen`, 0 when it has sealed none): what the
+    /// delivery is fenced on, so a handoff sealed locally in between
+    /// leaves the job unqueued instead of carrying a stale memory.
+    pub(crate) memory_seq: i64,
+}
+
 /// The context a remote delivery of task `task` carries (Phase 2A): its
 /// contract's ([`ContextPack::contracted`], from the context store of the
 /// host whose workspaces are under `root`, which must hold every record it
 /// names) and agent `agent`'s portable memory ([`ResidentMemory::fold`]);
 /// none when it has neither. The memory and its packets are kept in the
 /// context store, pinned under `task`, when there is one (a store missing
-/// keeps nothing from going; said).
+/// keeps nothing from going; said). The generation it was folded from
+/// comes back with it, from that one read.
 pub(crate) fn remote_context(
     store: &PostgresStore,
     root: &Path,
     agent: &str,
     task: i64,
     held: Option<&HeldContract>,
-) -> Result<Option<ContextPack>, String> {
+) -> Result<RemoteContext, String> {
     let sealed = store
         .agent_sealed_handoffs(agent, MEMORY_RECORD_CAP)
         .map_err(|error| format!("agent {agent}'s sealed handoffs: {error}"))?;
-    let folded = ResidentMemory::fold(agent, &sealed)?;
+    let memory_seq = sealed.latest_seq;
+    let folded = ResidentMemory::fold(agent, &sealed.records)?;
     if held.is_none() && folded.is_none() {
-        return Ok(None);
+        return Ok(RemoteContext {
+            pack: None,
+            memory_seq,
+        });
     }
     let cas = context_store(root);
     let pack = match held {
@@ -588,7 +605,10 @@ pub(crate) fn remote_context(
         }
         (_, None) => {}
     }
-    Ok(Some(pack))
+    Ok(RemoteContext {
+        pack: Some(pack),
+        memory_seq,
+    })
 }
 
 /// `memory` and `records` put in `cas`, pinned under task `task`.

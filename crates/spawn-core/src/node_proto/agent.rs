@@ -10,7 +10,10 @@
 //!   never granted one) at agent runtime 2 (`versions["agent-runtime"]`,
 //!   AR-5C: it reads `inputs.workspace` and returns a bundle), a pool for
 //!   the engine (`agent_<engine>`), and, for an unattended run, the jail
-//!   ([`Isolation`]). A node without it, such as a Mac, runs only attended
+//!   ([`Isolation`]). A job that carries a task's context pack needs
+//!   `versions["context-pack"]` as well ([`eligible_for_context`]), so a
+//!   node older than Phase 2A runs only the jobs that carry none. A node
+//!   without the jail, such as a Mac, runs only attended
 //!   sessions its own operator watches (owner decision 5A). The ledger's
 //!   `spawn_node_place` makes the same choice; `remote_agent.rs` holds the
 //!   two to one table.
@@ -51,6 +54,15 @@ pub const AGENT_RUNTIME: &str = "agent-runtime";
 /// The agent runtime this side grants to (AR-5C: `inputs.workspace`, the
 /// jail, the returned bundle).
 pub const AGENT_RUNTIME_VERSION: &str = "2";
+
+/// The `versions` key a node writes once it unpacks a task's context pack
+/// into the workspace it runs an agent in (Phase 2A): a job carrying one
+/// goes only to [`CONTEXT_PACK_VERSION`].
+pub const CONTEXT_PACK: &str = "context-pack";
+
+/// The context pack this side grants to: the archive of
+/// `.spawn/context/`, unpacked under the agent's workspace.
+pub const CONTEXT_PACK_VERSION: &str = "1";
 
 /// The `versions` key a Linux node writes once its jail probe passed (a
 /// tmpfs write works, `/` is read-only, `node.key` is unreadable):
@@ -122,6 +134,13 @@ pub enum Ineligible {
     /// (an older node reads no `inputs.workspace` and returns no work).
     #[error("the node runs no agent runtime {AGENT_RUNTIME_VERSION}")]
     OldRuntime,
+    /// The job carries a context pack and the node unpacks none: it is
+    /// older than Phase 2A, so a contracted task's records would never
+    /// reach the workspace its agent reads.
+    #[error(
+        "the node runs no context pack support (versions[{CONTEXT_PACK}] != {CONTEXT_PACK_VERSION})"
+    )]
+    NoContextPack,
     /// The engine's pool is absent or empty on the node.
     #[error("the node has no free pool for engine {0}")]
     NoEngine(String),
@@ -133,18 +152,43 @@ pub enum Ineligible {
     AttendedElsewhere(String),
 }
 
+/// Whether the node `spec` describes unpacks a context pack
+/// ([`CONTEXT_PACK_VERSION`]).
+pub fn supports_context_pack(spec: &NodeSpec) -> bool {
+    version(spec, CONTEXT_PACK) == Some(CONTEXT_PACK_VERSION)
+}
+
 /// Whether the node `spec` describes may run `engine` with `attendance`
-/// (the ledger's `spawn_node_place` decides the same).
+/// for a job that carries no context pack
+/// ([`eligible_for_context`] with none).
 pub fn eligible(
     spec: &NodeSpec,
     engine: &str,
     attendance: Attendance<'_>,
+) -> Result<(), Ineligible> {
+    eligible_for_context(spec, engine, attendance, false)
+}
+
+/// Whether the node `spec` describes may run `engine` with `attendance`,
+/// where `has_context_pack` says the job carries a task's context pack
+/// (`inputs.context_digest`): such a job goes only to a node that unpacks
+/// one ([`supports_context_pack`]), so a pre-Phase-2A node at agent
+/// runtime 2 still runs every job that carries none. The ledger's
+/// `spawn_node_place` decides the same.
+pub fn eligible_for_context(
+    spec: &NodeSpec,
+    engine: &str,
+    attendance: Attendance<'_>,
+    has_context_pack: bool,
 ) -> Result<(), Ineligible> {
     if version(spec, HERDR_VERSION).is_none_or(str::is_empty) {
         return Err(Ineligible::NoAgentSupport);
     }
     if version(spec, AGENT_RUNTIME) != Some(AGENT_RUNTIME_VERSION) {
         return Err(Ineligible::OldRuntime);
+    }
+    if has_context_pack && !supports_context_pack(spec) {
+        return Err(Ineligible::NoContextPack);
     }
     let slots = spec
         .capacities_total

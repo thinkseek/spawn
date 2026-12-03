@@ -5150,6 +5150,25 @@ returns bigint language sql stable as $$
                         and e.kind -> 'detail' ->> 'reason' = 'node_returned'), 0)
 $$;
 
+-- Where agent `p_agent`'s sealed handoffs stand in the control log: the
+-- newest `task.reported` of its tasks that holds one (Phase 2A), 0 when
+-- none does. A remote delivery reads it with the resident memory it packs
+-- (coord_read.rs `AGENT_HANDOFFS`, the same rows by the same predicate)
+-- and names it as its fence, so a handoff a local sibling seals in between
+-- leaves the memory the job carries stale and the delivery answers false.
+create or replace function spawn_agent_handoff_gen(p_agent text)
+returns bigint language sql stable as $$
+    select coalesce((select max(e.session_seq)
+                       from mission_tasks k
+                       join spawn_events e
+                         on e.session_id = 'session_control'
+                        and e.event_name = 'control.recorded'
+                        and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+                        and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                        and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
+                      where k.agent_id = p_agent), 0)
+$$;
+
 -- A delivery's command, submitted by the dispatcher (AR-5C), owner only:
 -- under the mission's lock every delivery takes, and only while the task
 -- is still `assigned` or `revise`, to its own worker (`p_agent`,
@@ -5322,11 +5341,13 @@ $$;
 drop function if exists spawn_task_delivered_remote(bigint, jsonb);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb);
 drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint);
+drop function if exists spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text);
 create or replace function spawn_task_delivered_remote(p_task bigint, p_revisions integer,
                                                        p_agent text, p_session text,
                                                        p_job jsonb,
                                                        p_expected_remote_gen bigint default null,
-                                                       p_expected_contract_digest text default null)
+                                                       p_expected_contract_digest text default null,
+                                                       p_expected_handoff_seq bigint default null)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
@@ -5357,7 +5378,12 @@ begin
                     join mission_tasks k on k.id = l.task_id
                    where k.agent_id = p_agent)
        or (p_expected_remote_gen is not null
-           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen) then
+           and spawn_agent_remote_return_gen(p_agent) <> p_expected_remote_gen)
+       -- The resident memory this job carries is still the agent's latest:
+       -- a handoff sealed locally since it was read makes the job's memory
+       -- stale, so nothing is queued and a later pass packs the new one.
+       or (p_expected_handoff_seq is not null
+           and spawn_agent_handoff_gen(p_agent) <> p_expected_handoff_seq) then
         return false;
     end if;
     -- The contract the delivery packed is still the task's latest (a
@@ -10736,13 +10762,19 @@ $$;
 -- the most slot or CPU headroom, the most L0 left. An agent job runs only
 -- on a node with spawn-hc, agent runtime 2 and its engine's pool, and an
 -- unattended one only in the jail of a namespace-sandboxed node; an
--- attended one only on the node named (owner decision 5A). Mirrors
--- `spawn_core::node_proto::agent::eligible`.
+-- attended one only on the node named (owner decision 5A), and one
+-- carrying a context pack only on a node that unpacks one. Mirrors
+-- `spawn_core::node_proto::agent::eligible_for_context`.
 -- Owner decision 5A: whether node `p_name` (spec `p_spec`) may ever run
 -- `p_job`, whatever it has free. Any job but an agent's, yes; an agent
 -- job needs spawn-hc, agent runtime 2 and its engine's pool, and, when
 -- unattended, the jail and its namespace sandbox, or else, attended, is
 -- its operator's node's only.
+-- Phase 2A: an agent job that carries a task's context pack (its
+-- `inputs.context_digest` names the pack published for it) needs
+-- `versions["context-pack"] = '1'` as well, so a node older than Phase 2A
+-- at agent runtime 2 receives only the jobs that carry none: a contracted
+-- task's records would never reach the workspace its agent reads there.
 -- R3 P1 #3: the os/arch platform clauses apply to EVERY job kind, evaluated
 -- through spawn_node_effective_holds (labels-derived for default workers),
 -- and run here BEFORE the gw_beat `limit 32` candidate cut so an
@@ -10759,6 +10791,11 @@ returns boolean language sql immutable as $$
                (p_job.spec #>> '{inputs,engine}') ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
            and coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
            and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
+           -- Phase 2A: a job carrying a task's context pack goes only to a
+           -- node that unpacks one. A node at agent runtime 2 that does not
+           -- still runs every job that carries none.
+           and (p_job.spec #>> '{inputs,context_digest}' is null
+                or coalesce(p_spec #>> '{versions,context-pack}', '') = '1')
            and coalesce((p_spec -> 'capacities_total'
                          ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
            and case when p_job.attended_on is null
@@ -14840,10 +14877,10 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)',
-        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint)',
         'spawn_task_local_delivery_claimed(bigint)',
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
-        'spawn_agent_remote_return_gen(text)',
+        'spawn_agent_remote_return_gen(text)', 'spawn_agent_handoff_gen(text)',
         'spawn_task_remote_job(bigint)',
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',

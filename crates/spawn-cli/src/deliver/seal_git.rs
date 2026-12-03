@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
@@ -64,6 +64,10 @@ const STDERR_BYTES_CAP: usize = 16 * 1024;
 
 /// How often a bounded git run is looked in on.
 const POLL: Duration = Duration::from_millis(5);
+
+/// How long a pipe is drained for once git is gone: a descendant that
+/// still holds one open is let go rather than waited on.
+const PIPE_DRAIN_CAP: Duration = Duration::from_millis(250);
 
 /// What a bounded git read handed back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,29 +116,159 @@ fn read_capped(mut reader: impl std::io::Read, cap: usize, over: &AtomicBool) ->
     }
 }
 
+/// One pipe of a git run, drained on a thread of its own within a cap.
+/// The thread is never joined: a pipe a descendant of the run still holds
+/// open would block it, and the run's own answer must not wait on that
+/// (the thread ends when that descendant does, or when this side is
+/// dropped and its send fails).
+struct Drained {
+    /// Set once more than the cap was written: the run may be stopped
+    /// there, before it writes the rest.
+    over: Arc<AtomicBool>,
+    /// What was read, handed over once the pipe ends.
+    pipe: Receiver<Vec<u8>>,
+}
+
+/// `reader` drained within `cap` on a thread of its own, so a git that
+/// writes more than it may neither fills this process nor blocks on a pipe
+/// nobody reads.
+fn drain(reader: impl std::io::Read + Send + 'static, cap: usize) -> Drained {
+    let over = Arc::new(AtomicBool::new(false));
+    let (send, pipe) = sync_channel::<Vec<u8>>(1);
+    let flag = Arc::clone(&over);
+    std::thread::spawn(move || {
+        let _ = send.send(read_capped(reader, cap, &flag));
+    });
+    Drained { over, pipe }
+}
+
+impl Drained {
+    /// What was read, waited for until `until` only: a pipe a descendant
+    /// of the run still holds open is never waited on past it.
+    fn taken(&self, until: Instant) -> Option<Vec<u8>> {
+        self.pipe
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .ok()
+    }
+}
+
+/// Until when a pipe of a run that is over may be drained: what is left of
+/// `deadline`, and at most [`PIPE_DRAIN_CAP`] of it.
+fn drain_by(deadline: Instant) -> Instant {
+    Instant::now()
+        .checked_add(PIPE_DRAIN_CAP)
+        .map_or(deadline, |soon| soon.min(deadline))
+}
+
 /// How a bounded git run ended.
 enum Ended {
     /// It ended on its own, with this status.
     Status(std::process::ExitStatus),
     /// It wrote past its cap and was stopped.
     Over,
-    /// It ran past the deadline and was stopped.
-    TimedOut,
 }
 
-/// `git --literal-pathspecs --git-dir <mirror> <arguments>`, as the
-/// controller runs git: its stdout within `cap` bytes, read until
-/// `deadline`. A git that could not run, ended without success, or ran
-/// past the deadline (stopped there, as is one with no time left to start)
-/// is an error; more than `cap` bytes is [`Bounded::Over`], git stopped
-/// there too. Neither its output nor its standard error is ever held
-/// unbounded, and no run outlives the deadline the collection gave it.
-fn git_bytes(
+/// What one bounded git run did: how it ended, and what it wrote within
+/// its caps.
+pub(super) struct Run {
+    ended: Ended,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Run {
+    /// Its standard error as a line for a message.
+    fn said(&self) -> String {
+        String::from_utf8_lossy(&self.err).trim().to_string()
+    }
+
+    /// Whether it ended well, and its whole output within its cap: what a
+    /// test reads of a run it made itself.
+    #[cfg(test)]
+    pub(super) fn read(&self) -> (bool, &[u8]) {
+        (
+            matches!(self.ended, Ended::Status(status) if status.success()),
+            &self.out,
+        )
+    }
+}
+
+/// `child` waited for until `deadline`, looked in on every [`POLL`]: the
+/// status it ended with, [`Ended::Over`] once `over` is set (stopped
+/// there), and an error when the deadline passes first (stopped there
+/// too). No run outlives the deadline the collection gave it.
+fn waited(
+    child: &mut Child,
+    named: &str,
+    deadline: Instant,
+    over: Option<&AtomicBool>,
+) -> Result<Ended, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Ended::Status(status)),
+            Ok(None) => {}
+            Err(error) => {
+                stop(child);
+                return Err(format!("wait for git {named}: {error}"));
+            }
+        }
+        if over.is_some_and(|over| over.load(Ordering::Relaxed)) {
+            stop(child);
+            return Ok(Ended::Over);
+        }
+        if Instant::now() >= deadline {
+            stop(child);
+            return Err(format!("git {named} ran past its deadline"));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// What `child` (spawned with both pipes) wrote and how it ended: its
+/// stdout within `cap` bytes and its standard error within
+/// [`STDERR_BYTES_CAP`], each drained on a thread of its own, the run
+/// waited for until `deadline` ([`waited`]) and both pipes then drained
+/// within what is left of it ([`drain_by`]). A run that ran past the
+/// deadline, or whose pipes a descendant still holds open past it, is an
+/// error: nothing here waits without a bound, and what it ended as is the
+/// caller's to read. The one process loop of this module; the tests read
+/// it with children git cannot be made to be.
+pub(super) fn piped(
+    mut child: Child,
+    named: &str,
+    cap: usize,
+    deadline: Instant,
+) -> Result<Run, String> {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        stop(&mut child);
+        return Err(format!("git {named} gave no output"));
+    };
+    let out = drain(stdout, cap);
+    let err = drain(stderr, STDERR_BYTES_CAP);
+    let ended = waited(&mut child, named, deadline, Some(out.over.as_ref()))?;
+    let until = drain_by(deadline);
+    let Some(read) = out.taken(until) else {
+        return Err(format!(
+            "git {named} left its output held open past its deadline"
+        ));
+    };
+    Ok(Run {
+        ended,
+        out: read,
+        err: err.taken(until).unwrap_or_default(),
+    })
+}
+
+/// `git --literal-pathspecs --git-dir <mirror> <arguments>` run as the
+/// controller runs git, read only, read and waited for within `cap` and
+/// `deadline` ([`piped`]). A git that could not run, or had no time left
+/// to start, is an error too.
+fn git_run(
     mirror: &Path,
     arguments: &[&str],
     cap: usize,
     deadline: Instant,
-) -> Result<Bounded, String> {
+) -> Result<Run, String> {
     let named = arguments.first().copied().unwrap_or_default();
     if Instant::now() >= deadline {
         return Err(format!(
@@ -142,7 +276,7 @@ fn git_bytes(
             mirror.display()
         ));
     }
-    let mut child = crate::sources::controller_git()
+    let child = crate::sources::controller_git()
         .arg("--literal-pathspecs")
         .arg("--git-dir")
         .arg(mirror)
@@ -151,56 +285,95 @@ fn git_bytes(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("run git: {error}"))?;
-    let over = Arc::new(AtomicBool::new(false));
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        stop(&mut child);
-        return Err(format!("git {named} gave no output"));
-    };
-    // Both pipes are drained on threads of their own, each within a cap, so
-    // a git that writes more than it may neither fills this process nor
-    // blocks on a pipe nobody reads.
-    let reading = {
-        let over = Arc::clone(&over);
-        std::thread::spawn(move || read_capped(stdout, cap, &over))
-    };
-    let failing =
-        std::thread::spawn(move || read_capped(stderr, STDERR_BYTES_CAP, &AtomicBool::new(false)));
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ended::Status(status),
-            Ok(None) => {}
-            Err(error) => {
-                stop(&mut child);
-                return Err(format!("wait for git {named}: {error}"));
-            }
-        }
-        if over.load(Ordering::Relaxed) {
-            stop(&mut child);
-            break Ended::Over;
-        }
-        if Instant::now() >= deadline {
-            stop(&mut child);
-            break Ended::TimedOut;
-        }
-        std::thread::sleep(POLL);
-    };
-    let output = reading.join().unwrap_or_default();
-    let failure = failing.join().unwrap_or_default();
-    match ended {
-        Ended::TimedOut => Err(format!(
-            "git {named} in {} ran past its deadline",
-            mirror.display()
-        )),
+    piped(child, named, cap, deadline).map_err(|why| format!("{why} in {}", mirror.display()))
+}
+
+/// [`git_run`]'s stdout: its whole output when it ended well, or
+/// [`Bounded::Over`] when it wrote past `cap` (git stopped there). A run
+/// that ended without success is an error, with what it said.
+fn git_bytes(
+    mirror: &Path,
+    arguments: &[&str],
+    cap: usize,
+    deadline: Instant,
+) -> Result<Bounded, String> {
+    let named = arguments.first().copied().unwrap_or_default();
+    let run = git_run(mirror, arguments, cap, deadline)?;
+    match run.ended {
         Ended::Over => Ok(Bounded::Over),
-        // A run stopped for its cap may still be reaped as ended: the cap
-        // answers before the status does.
-        Ended::Status(_) if over.load(Ordering::Relaxed) => Ok(Bounded::Over),
-        Ended::Status(status) if status.success() => Ok(Bounded::Read(output)),
+        Ended::Status(status) if status.success() => Ok(Bounded::Read(run.out)),
         Ended::Status(_) => Err(format!(
             "git {named} in {}: {}",
             mirror.display(),
-            String::from_utf8_lossy(&failure).trim()
+            run.said()
         )),
+    }
+}
+
+/// Whether `mirror` holds `commit` as a commit object (`git cat-file -t`):
+/// a name it does not know is `false`, never an error, so a contract whose
+/// base this mirror never fetched is told apart from a git that failed.
+pub(super) fn holds_commit(mirror: &Path, commit: &str, deadline: Instant) -> Result<bool, String> {
+    let run = git_run(
+        mirror,
+        &["cat-file", "-t", commit],
+        LISTING_BYTES_CAP,
+        deadline,
+    )?;
+    match run.ended {
+        Ended::Status(status) if status.success() => {
+            Ok(String::from_utf8_lossy(&run.out).trim() == "commit")
+        }
+        Ended::Status(_) => Ok(false),
+        Ended::Over => Err(format!(
+            "git cat-file -t {commit} in {} wrote more than {LISTING_BYTES_CAP} bytes",
+            mirror.display()
+        )),
+    }
+}
+
+/// Whether `ancestor` is an ancestor of `descendant` in `mirror`
+/// (`git merge-base --is-ancestor`, which writes nothing): exit 0 yes,
+/// exit 1 no, anything else (a name git does not know, a run past
+/// `deadline`, a signal) the host's error, so a pass tries again rather
+/// than take an answer git never gave.
+pub(super) fn is_ancestor(
+    mirror: &Path,
+    ancestor: &str,
+    descendant: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let run = git_run(
+        mirror,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        LISTING_BYTES_CAP,
+        deadline,
+    )?;
+    match run.ended {
+        Ended::Status(status) if status.success() => Ok(true),
+        Ended::Status(status) if status.code() == Some(1) => Ok(false),
+        Ended::Status(status) => Err(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} in {} ended {status}: {}",
+            mirror.display(),
+            run.said()
+        )),
+        Ended::Over => Err(format!(
+            "git merge-base --is-ancestor in {} wrote anything at all",
+            mirror.display()
+        )),
+    }
+}
+
+/// Where `a` and `b` meet in `mirror` (`git merge-base`): the commit, as
+/// 40 lowercase hex.
+fn merge_base(mirror: &Path, a: &str, b: &str, deadline: Instant) -> Result<String, String> {
+    let found = git_bytes(mirror, &["merge-base", a, b], LISTING_BYTES_CAP, deadline)?
+        .whole("merge-base", LISTING_BYTES_CAP)?;
+    let commit = String::from_utf8_lossy(&found).trim().to_string();
+    if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(commit)
+    } else {
+        Err(format!("git merge-base of {a} and {b} said {commit:?}"))
     }
 }
 
@@ -236,12 +409,12 @@ fn stream_blob(
         stop(&mut child);
         return Err(format!("git cat-file blob {oid} gave no output"));
     };
-    // The chunks are read on a thread of their own and handed over one at a
+    // The chunks are read on a thread of its own and handed over one at a
     // time, so a git that stalls mid-blob is waited for until the deadline
     // only, never forever, and the sink stays here (it hashes, or holds a
     // bounded record).
     let (send, recv) = sync_channel::<Vec<u8>>(2);
-    let pump = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut reader = stdout;
         let mut buffer = vec![0u8; CHUNK];
         loop {
@@ -277,23 +450,25 @@ fn stream_blob(
             Err(RecvTimeoutError::Disconnected) => break Ok(total),
         }
     };
-    // Dropped before the pump is joined: a pump still holding a chunk is
-    // let go rather than waited on.
+    // Dropped before git is waited for: a reader still holding a chunk is
+    // let go rather than waited on, and its send then fails.
     drop(recv);
     let total = match streamed {
         Ok(total) => total,
         Err(why) => {
             stop(&mut child);
-            let _ = pump.join();
             return Err(why);
         }
     };
-    let status = child.wait();
-    let _ = pump.join();
-    match status.map_err(|error| format!("wait for git: {error}"))? {
-        status if status.success() => Ok(total),
-        status => Err(format!(
+    let named = format!("cat-file blob {oid}");
+    match waited(&mut child, &named, deadline, None)? {
+        Ended::Status(status) if status.success() => Ok(total),
+        Ended::Status(status) => Err(format!(
             "git cat-file blob {oid} in {}: {status}",
+            mirror.display()
+        )),
+        Ended::Over => Err(format!(
+            "git cat-file blob {oid} in {} wrote past its cap",
             mirror.display()
         )),
     }
@@ -553,23 +728,141 @@ impl Sources for GitTree<'_> {
     }
 }
 
-/// Where `head` meets the source's main in `mirror` (`git merge-base`):
-/// what a returned head's changes are measured from, so main's own moves
-/// and earlier merges of it are never the task's.
+/// Where `head` meets the source's main in `mirror` ([`merge_base`]):
+/// what a returned head's changes are measured from when the task's
+/// contract names no base this mirror holds, so main's own moves and
+/// earlier merges of it are never the task's.
 fn meets_main(mirror: &Path, head: &str, deadline: Instant) -> Result<String, String> {
-    let found = git_bytes(
-        mirror,
-        &["merge-base", "refs/heads/main", head],
-        LISTING_BYTES_CAP,
-        deadline,
-    )?
-    .whole("merge-base", LISTING_BYTES_CAP)?;
-    let commit = String::from_utf8_lossy(&found).trim().to_string();
-    if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(commit)
-    } else {
-        Err(format!("git merge-base of main and {head} said {commit:?}"))
+    merge_base(mirror, "refs/heads/main", head, deadline)
+}
+
+/// What a return changed, told against the task's contract: the paths it
+/// touched and, of those, the ones it added.
+pub(super) struct Changes {
+    pub(super) touched: BTreeSet<RepoPath>,
+    pub(super) added: BTreeSet<RepoPath>,
+}
+
+/// What the return `turn` changed, measured from the commit `from` alone:
+/// the tree diff, and the leaves `from` holds none of.
+fn measured_from(
+    mirror: &Path,
+    from: &str,
+    turn: &GitTree<'_>,
+    cas: Option<&ContextCas>,
+    deadline: Instant,
+) -> Result<Result<Changes, String>, String> {
+    let touched = match touched(mirror, from, &turn.commit, DIFF_TREE_BYTES_CAP, deadline)? {
+        Ok(touched) => touched,
+        Err(why) => return Ok(Err(why)),
+    };
+    let before = GitTree::new(mirror, from, cas, deadline);
+    let added = invariants::added(&touched, turn, &before)?;
+    Ok(Ok(Changes { touched, added }))
+}
+
+/// The paths `mirror` changes from `from` to `to`, where more of them than
+/// one diff may hand back is the host's own error: the controller's own
+/// history, never a worker's return, is read this way.
+fn history_touched(
+    mirror: &Path,
+    from: &str,
+    to: &str,
+    deadline: Instant,
+) -> Result<BTreeSet<RepoPath>, String> {
+    match touched(mirror, from, to, DIFF_TREE_BYTES_CAP, deadline)? {
+        Ok(paths) => Ok(paths),
+        Err(why) => Err(format!("the controller's history {from}..{to}: {why}")),
     }
+}
+
+/// The paths in both `left` and `right`.
+fn shared(left: &BTreeSet<RepoPath>, right: &BTreeSet<RepoPath>) -> BTreeSet<RepoPath> {
+    left.intersection(right).cloned().collect()
+}
+
+/// What the return `turn` changed where its contract's base `contract_base`
+/// and the main it met (`main_mb`) have diverged: the task started on a
+/// branch ahead of main, and the controller merged a main that had moved
+/// since into its work. Neither side's own changes are the task's, so the
+/// paths kept are those the return changed against both (its own work),
+/// those it changed against its contract's base that the branch had
+/// changed before it (it edited or reverted one of those), and those it
+/// changed against main that main had moved (likewise). A file added is
+/// one neither side holds a leaf at.
+fn measured_across(
+    mirror: &Path,
+    contract_base: &str,
+    main_mb: &str,
+    turn: &GitTree<'_>,
+    cas: Option<&ContextCas>,
+    deadline: Instant,
+) -> Result<Result<Changes, String>, String> {
+    let head = turn.commit.as_str();
+    let from_contract = match touched(mirror, contract_base, head, DIFF_TREE_BYTES_CAP, deadline)? {
+        Ok(paths) => paths,
+        Err(why) => return Ok(Err(why)),
+    };
+    let from_main = match touched(mirror, main_mb, head, DIFF_TREE_BYTES_CAP, deadline)? {
+        Ok(paths) => paths,
+        Err(why) => return Ok(Err(why)),
+    };
+    let began = merge_base(mirror, contract_base, main_mb, deadline)?;
+    let prior_branch = history_touched(mirror, &began, contract_base, deadline)?;
+    let moved_main = history_touched(mirror, &began, main_mb, deadline)?;
+    let mut touched = shared(&from_contract, &from_main);
+    touched.extend(shared(&from_contract, &prior_branch));
+    touched.extend(shared(&from_main, &moved_main));
+    let branch_tree = GitTree::new(mirror, contract_base, cas, deadline);
+    let main_tree = GitTree::new(mirror, main_mb, cas, deadline);
+    let added = shared(
+        &invariants::added(&touched, turn, &branch_tree)?,
+        &invariants::added(&touched, turn, &main_tree)?,
+    );
+    Ok(Ok(Changes { touched, added }))
+}
+
+/// What the return `turn` changed, measured from the base its contract
+/// names (`contract_base`), with the controller's own merges of main
+/// accounted for, so the task's work across every revision of it is its
+/// own and neither main's moves nor the branch it started on are:
+///
+/// - the mirror holds no such commit, or the return does not descend from
+///   it (an older revision's work was dropped): from where the head meets
+///   main, as a task whose contract names main's tip is measured anyway;
+/// - no main newer than the contract's base was merged in: from that base;
+/// - the contract's base was an older main commit and newer main came in:
+///   from the main the head met, never the merge, which holds the task's
+///   own earlier work;
+/// - both have moved apart: from both ([`measured_across`]).
+///
+/// The local D6 seal reads the same two trees (`super::handoffs`: the
+/// contract's base when unmerged, the merge's main side when merged).
+pub(super) fn changes(
+    mirror: &Path,
+    contract_base: &str,
+    turn: &GitTree<'_>,
+    cas: Option<&ContextCas>,
+    deadline: Instant,
+) -> Result<Result<Changes, String>, String> {
+    let head = turn.commit.as_str();
+    let main_mb = meets_main(mirror, head, deadline)?;
+    let known = holds_commit(mirror, contract_base, deadline)?
+        && is_ancestor(mirror, contract_base, head, deadline)?;
+    if !known || is_ancestor(mirror, &main_mb, contract_base, deadline)? {
+        // Measured from main when the contract names a base this return
+        // is not built on, and from that base when no newer main is in.
+        let from = if known {
+            contract_base
+        } else {
+            main_mb.as_str()
+        };
+        return measured_from(mirror, from, turn, cas, deadline);
+    }
+    if is_ancestor(mirror, contract_base, &main_mb, deadline)? {
+        return measured_from(mirror, &main_mb, turn, cas, deadline);
+    }
+    measured_across(mirror, contract_base, &main_mb, turn, cas, deadline)
 }
 
 /// What a remote agent's return reports (Phase 2A).
@@ -624,31 +917,41 @@ pub(crate) fn remote_report(
     let cas = context_store(root).ok();
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
         .map_err(|error| error.to_string())?;
+    // A return that does not descend from the base it was delivered on
+    // commits no work of this delivery: the controller's own guard hands
+    // back a conflicted merge's first parent as the head when its agent
+    // returned the merge unchanged, and that parent's `.spawn/handoff.json`
+    // is an earlier turn's however its blob differs from the merge's.
+    if !is_ancestor(mirror, base, head, deadline)? {
+        return Ok(RemoteReport::Refused(format!(
+            "the returned commit {head} does not descend from its delivery's base {base}: \
+             an unchanged conflicted return commits no resolution"
+        )));
+    }
     let turn = GitTree::new(mirror, head, cas.as_ref(), deadline);
     let delivered = GitTree::new(mirror, base, None, deadline);
     let draft = match fresh_draft(&turn, &delivered)? {
         Ok(draft) => draft,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
-    let from = meets_main(mirror, head, deadline)?;
-    let touched = match touched(mirror, &from, head, DIFF_TREE_BYTES_CAP, deadline)? {
-        Ok(touched) => touched,
+    let contract_base = contracted.contract.base.commit.as_str();
+    let changed = match changes(mirror, contract_base, &turn, cas.as_ref(), deadline)? {
+        Ok(changed) => changed,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
     let sealing = Sealing {
         task,
         contract: contracted.digest,
         commit: CommitId::new(head).map_err(|error| error.to_string())?,
-        touched,
+        touched: changed.touched,
     };
     let (packet, _) = match seal(draft, sealing, &turn) {
         Ok(sealed) => sealed,
         Err(SealRefusal::Store(error)) => return Err(error),
         Err(refusal) => return Ok(RemoteReport::Refused(refusal.describe())),
     };
-    let since = GitTree::new(mirror, &from, cas.as_ref(), deadline);
-    let added = invariants::added(&packet.touched, &turn, &since)?;
-    let violations = invariants::check(&contracted.contract, &packet.touched, &added, &turn);
+    let violations =
+        invariants::check(&contracted.contract, &packet.touched, &changed.added, &turn)?;
     if !violations.is_empty() {
         return Ok(RemoteReport::Refused(
             violations

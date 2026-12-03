@@ -106,61 +106,72 @@ pub(crate) fn added(
 }
 
 /// The path-only invariants of `contract` that `touched` (and `added`, the
-/// files among them the task added) break, in the contract's order.
+/// files among them the task added) break, in the contract's order. An
+/// error is the host's own: the store or the mirror could not be read at
+/// all, so no answer is given and the pass tries again. A list or a
+/// registry read but not understood is a violation its worker is told of,
+/// never an error.
 pub(crate) fn check(
     contract: &TaskContract,
     touched: &BTreeSet<RepoPath>,
     added: &BTreeSet<RepoPath>,
     sources: &impl Sources,
-) -> Vec<Violation> {
+) -> Result<Vec<Violation>, String> {
     let mut violations = Vec::new();
     for invariant in &contract.invariants {
         let found = match invariant {
-            Invariant::ProtectedPathsUntouched { list } => protected(*list, touched, sources),
-            Invariant::RegistryCoversFiles => registered(added, sources),
+            Invariant::ProtectedPathsUntouched { list } => protected(*list, touched, sources)?,
+            Invariant::RegistryCoversFiles => registered(added, sources)?,
             Invariant::LeasesRespected => leased(contract, touched),
             Invariant::BaseTestsKept | Invariant::NoBuildTimeCode => None,
         };
         violations.extend(found);
     }
-    violations
+    Ok(violations)
 }
 
 fn protected(
     list: Sha256,
     touched: &BTreeSet<RepoPath>,
     sources: &impl Sources,
-) -> Option<Violation> {
-    let parsed = sources
-        .object(&list)
-        .and_then(|bytes| bytes.ok_or_else(|| "no store holds it".to_string()))
-        .and_then(|bytes| ProtectedList::parse(&bytes));
-    let parsed = match parsed {
+) -> Result<Option<Violation>, String> {
+    // Only the read itself is the host's: a store that cannot answer at
+    // all leaves the seal for a later pass.
+    let Some(bytes) = sources.object(&list)? else {
+        return Ok(Some(Violation::ProtectedListUnreadable {
+            list,
+            why: "no store holds it".to_string(),
+        }));
+    };
+    let parsed = match ProtectedList::parse(&bytes) {
         Ok(parsed) => parsed,
-        Err(why) => return Some(Violation::ProtectedListUnreadable { list, why }),
+        Err(why) => return Ok(Some(Violation::ProtectedListUnreadable { list, why })),
     };
     let paths: Vec<RepoPath> = touched
         .iter()
         .filter(|path| parsed.protects(path.as_str()))
         .cloned()
         .collect();
-    (!paths.is_empty()).then_some(Violation::Protected { list, paths })
+    Ok((!paths.is_empty()).then_some(Violation::Protected { list, paths }))
 }
 
-fn registered(added: &BTreeSet<RepoPath>, sources: &impl Sources) -> Option<Violation> {
+fn registered(
+    added: &BTreeSet<RepoPath>,
+    sources: &impl Sources,
+) -> Result<Option<Violation>, String> {
     if added.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let registry = sources
-        .registry()
-        .and_then(|bytes| bytes.ok_or_else(|| format!("the commit has no `{REGISTRY}`")))
+    let read = sources.registry()?;
+    let registry = read
+        .ok_or_else(|| format!("the commit has no `{REGISTRY}`"))
         .and_then(|bytes| {
             serde_json::from_slice::<FeatureRegistry>(&bytes)
                 .map_err(|error| format!("`{REGISTRY}` does not parse: {error}"))
         });
     let registry = match registry {
         Ok(registry) => registry,
-        Err(why) => return Some(Violation::RegistryUnreadable { why }),
+        Err(why) => return Ok(Some(Violation::RegistryUnreadable { why })),
     };
     // The very rule `spawn features check` applies (exact paths, globs and
     // the registry's own boundary), over the added files alone.
@@ -178,7 +189,7 @@ fn registered(added: &BTreeSet<RepoPath>, sources: &impl Sources) -> Option<Viol
         .iter()
         .filter_map(|wild| RepoPath::new(wild.path.as_str()).ok())
         .collect();
-    (!paths.is_empty()).then_some(Violation::Unregistered { paths })
+    Ok((!paths.is_empty()).then_some(Violation::Unregistered { paths }))
 }
 
 fn leased(contract: &TaskContract, touched: &BTreeSet<RepoPath>) -> Option<Violation> {

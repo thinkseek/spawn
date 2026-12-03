@@ -10,16 +10,21 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use spawn_core::coord::{
-    Canonical, FileLockLease, HandoffDraft, LeaseMode, LeasePath, RECORD_CAP, RepoPath, Sha256,
+    Canonical, FileLockLease, HandoffDraft, Invariant, LeaseMode, LeasePath, RECORD_CAP, RepoPath,
+    Sha256,
 };
 use spawn_core::id::CommitId;
 
-use super::super::invariants::{Sources, added};
+use super::super::invariants::{REGISTRY, Sources, Violation, added, check};
 use super::super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, seal};
-use super::super::seal_git::{GitTree, feature_slice_at, fresh_draft, touched};
+use super::super::seal_git::{
+    Changes, GitTree, changes, feature_slice_at, fresh_draft, holds_commit, is_ancestor, piped,
+    touched,
+};
 use super::super::stub::HANDOFF;
 use super::context_files::Scratch;
 use crate::sources::test_git as git;
@@ -409,10 +414,9 @@ fn a_committed_spawn_file_other_than_the_handoff_is_the_tasks_own() {
         mode: LeaseMode::Exclusive,
     }]
     .into();
-    held.contract.invariants = [spawn_core::coord::Invariant::LeasesRespected].into();
+    held.contract.invariants = [Invariant::LeasesRespected].into();
     let turn = tree_of(&bare, &heads[1]);
-    let violations =
-        super::super::invariants::check(&held.contract, &changed, &BTreeSet::new(), &turn);
+    let violations = check(&held.contract, &changed, &BTreeSet::new(), &turn).expect("checked");
     let [violation] = violations.as_slice() else {
         panic!("one violation: {violations:?}");
     };
@@ -451,5 +455,309 @@ fn a_git_read_past_its_deadline_errs_and_an_oversized_diff_is_refused() {
     assert!(
         matches!(&over, Err(why) if why.contains("changes more paths")),
         "{over:?}"
+    );
+}
+/// A branched history in one bare mirror, as a resident's work really
+/// runs: `main_0`, a branch tip `E` ahead of it (`earlier.rs`), the
+/// worker's `W1` on that tip (`work.rs`), a `main` that moved since
+/// (`main_moved.rs`), the controller's merge `M` of both, the worker's
+/// `W2` on it (`more.rs`), and a `W3` that writes over both sides' own
+/// files.
+struct Branched {
+    bare: PathBuf,
+    main_0: String,
+    tip: String,
+    work_one: String,
+    main_later: String,
+    merged: String,
+    work_two: String,
+    wrote_over: String,
+}
+
+/// [`Branched`] built with real git in `scratch`.
+fn branched(scratch: &Scratch) -> Branched {
+    let seed = scratch.0.join("seed");
+    let seed_text = seed.to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed_text]).expect("init");
+    let wrote = |name: &str, bytes: &[u8]| {
+        let file = seed.join(name);
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+        std::fs::write(&file, bytes).expect("write");
+    };
+    let run = |arguments: &[&str]| {
+        let mut all = vec!["-C", seed_text.as_str()];
+        all.extend_from_slice(arguments);
+        git(&all).expect("git")
+    };
+    let commit = |message: &str| {
+        run(&["add", "-A"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            message,
+        ]);
+        run(&["rev-parse", "HEAD"])
+    };
+    wrote("src/base.rs", b"the base\n");
+    let main_0 = commit("main 0");
+    run(&["checkout", "-q", "-b", "task"]);
+    wrote("src/earlier.rs", b"the branch tip's own\n");
+    let tip = commit("the resident's branch tip");
+    wrote("src/work.rs", b"the first turn\n");
+    let work_one = commit("W1");
+    run(&["checkout", "-q", "main"]);
+    wrote("src/main_moved.rs", b"main moved since\n");
+    let main_later = commit("main 1");
+    run(&["checkout", "-q", "task"]);
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        "--no-gpg-sign",
+        "-q",
+        "main",
+    ]);
+    let merged = run(&["rev-parse", "HEAD"]);
+    wrote("src/more.rs", b"the second turn\n");
+    let work_two = commit("W2");
+    wrote("src/earlier.rs", b"the worker wrote over the tip's own\n");
+    wrote("src/main_moved.rs", b"and over main's\n");
+    let wrote_over = commit("W3");
+    let bare = scratch.0.join("mirror.git");
+    let bare_text = bare.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed_text, &bare_text]).expect("a bare clone");
+    Branched {
+        bare,
+        main_0,
+        tip,
+        work_one,
+        main_later,
+        merged,
+        work_two,
+        wrote_over,
+    }
+}
+
+/// What a return changed, measured against the contract's base `base`.
+fn changed_from(bare: &Path, base: &str, head: &str) -> Changes {
+    changes(bare, base, &tree_of(bare, head), None, soon())
+        .expect("read")
+        .expect("measured")
+}
+
+/// The paths of a changed set, as text, in order.
+fn names(paths: &BTreeSet<RepoPath>) -> Vec<&str> {
+    paths.iter().map(RepoPath::as_str).collect()
+}
+
+/// A task whose contract was written against its resident's branch tip,
+/// ahead of main, keeps that tip's own changes out of its turn: what it
+/// touched is measured from the base its contract names, not from where
+/// its head meets main.
+#[test]
+fn a_contract_base_ahead_of_main_measures_the_turn_from_that_base() {
+    let scratch = Scratch::new("seal-git-base-ahead");
+    let repo = branched(&scratch);
+    let changed = changed_from(&repo.bare, &repo.tip, &repo.work_one);
+    assert_eq!(
+        names(&changed.touched),
+        ["src/work.rs"],
+        "the branch tip's own `earlier.rs` is no change of this turn"
+    );
+    assert_eq!(names(&changed.added), ["src/work.rs"]);
+    // Measured from where the head meets main instead, the tip's own file
+    // would be the task's: that is the reading this fixes.
+    let from_main = changed_from(&repo.bare, &repo.main_0, &repo.work_one);
+    assert_eq!(
+        names(&from_main.touched),
+        ["src/earlier.rs", "src/work.rs"],
+        "a contract based on main does measure both"
+    );
+}
+
+/// A revision of such a task, after the controller merged a main that had
+/// moved, keeps both sides' own changes out: only the worker's own turns
+/// are its touched paths, across every revision of it.
+#[test]
+fn a_revision_after_a_main_merge_keeps_only_the_workers_own_turns() {
+    let scratch = Scratch::new("seal-git-across");
+    let repo = branched(&scratch);
+    let changed = changed_from(&repo.bare, &repo.tip, &repo.work_two);
+    assert_eq!(
+        names(&changed.touched),
+        ["src/more.rs", "src/work.rs"],
+        "neither the tip's `earlier.rs` nor main's `main_moved.rs`"
+    );
+    assert_eq!(names(&changed.added), ["src/more.rs", "src/work.rs"]);
+    // The merge itself holds the task's earlier work, so it is never the
+    // base a turn is measured from: measured from the merge, W1 would be
+    // lost.
+    let from_merge = changed_from(&repo.bare, &repo.merged, &repo.work_two);
+    assert_eq!(names(&from_merge.touched), ["src/more.rs"]);
+}
+
+/// A worker that writes over a file of its branch tip, or of the main the
+/// controller merged in, is caught: such a path is its own change, counted
+/// among its touched paths and refused outside its leases.
+#[test]
+fn a_worker_writing_over_either_sides_own_file_is_caught() {
+    let scratch = Scratch::new("seal-git-wrote-over");
+    let repo = branched(&scratch);
+    let changed = changed_from(&repo.bare, &repo.tip, &repo.wrote_over);
+    assert_eq!(
+        names(&changed.touched),
+        [
+            "src/earlier.rs",
+            "src/main_moved.rs",
+            "src/more.rs",
+            "src/work.rs"
+        ],
+        "both sides' files are the worker's own once it writes them"
+    );
+    assert_eq!(
+        names(&changed.added),
+        ["src/more.rs", "src/work.rs"],
+        "the files it added are still only its own"
+    );
+    let mut held = super::stub::held(612, None);
+    held.contract.leases = [FileLockLease {
+        path: LeasePath::Dir(path("src/mine")),
+        mode: LeaseMode::Exclusive,
+    }]
+    .into();
+    held.contract.invariants = [Invariant::LeasesRespected].into();
+    let turn = tree_of(&repo.bare, &repo.wrote_over);
+    let violations = check(&held.contract, &changed.touched, &changed.added, &turn)
+        .expect("checked")
+        .iter()
+        .map(Violation::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    for name in names(&changed.touched) {
+        assert!(violations.contains(name), "{name}: {violations}");
+    }
+}
+
+/// A return that does not descend from the base it was delivered on is no
+/// work of this delivery: the controller's guard hands back a conflicted
+/// merge's first parent as the head, and that parent is strictly behind
+/// the base.
+#[test]
+fn a_head_behind_its_base_is_no_descendant_of_it() {
+    let scratch = Scratch::new("seal-git-behind");
+    let repo = branched(&scratch);
+    let within = soon();
+    assert!(
+        is_ancestor(&repo.bare, &repo.merged, &repo.work_two, within).expect("read"),
+        "a later commit descends from the merge"
+    );
+    assert!(
+        !is_ancestor(&repo.bare, &repo.work_two, &repo.merged, within).expect("read"),
+        "and the merge's first parent is behind it"
+    );
+    assert!(
+        is_ancestor(&repo.bare, &repo.work_one, &repo.merged, within).expect("read"),
+        "the first parent is an ancestor of the merge, never its descendant"
+    );
+    assert!(
+        !is_ancestor(&repo.bare, &repo.merged, &repo.work_one, within).expect("read"),
+        "which is the reading a return of the merge unchanged would get"
+    );
+    // A commit the mirror does not hold is the host's error, never an
+    // answer git never gave.
+    let absent = is_ancestor(&repo.bare, &"0".repeat(40), &repo.work_two, within);
+    assert!(absent.is_err(), "{absent:?}");
+    assert!(
+        !holds_commit(&repo.bare, &"0".repeat(40), within).expect("read"),
+        "and the mirror says it holds none"
+    );
+    assert!(holds_commit(&repo.bare, &repo.main_later, within).expect("read"));
+}
+
+/// Every bounded run is stopped at its deadline, whatever the child does:
+/// one that stalls before writing, one that closes its output and then
+/// stalls, and one that exits leaving a descendant holding its output
+/// open. Each answers well within a second, so nothing here waits on a
+/// pipe or a process without a bound.
+#[test]
+fn a_run_is_stopped_at_its_deadline_whatever_holds_its_pipes() {
+    let stalls = [
+        // Nothing written, and no exit until long past the deadline.
+        ("stalls", "sleep 5"),
+        // Its output closed at once, and still no exit.
+        ("closes its output", "exec >/dev/null 2>/dev/null; sleep 5"),
+        // Gone at once, its output left open by a descendant of its own.
+        ("leaves its output held", "sleep 5 & exit 0"),
+    ];
+    for (what, script) in stalls {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("a child");
+        let began = Instant::now();
+        let deadline = began
+            .checked_add(Duration::from_millis(80))
+            .expect("a deadline");
+        let run = piped(child, what, 64, deadline);
+        assert!(
+            matches!(&run, Err(why) if why.contains("deadline")),
+            "{what}: {run:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{what}: answered in {:?}",
+            began.elapsed()
+        );
+    }
+    // Not vacuous: a child that writes and ends within its deadline is
+    // read whole.
+    let child = Command::new("/bin/sh")
+        .args(["-c", "printf done"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("a child");
+    let run = piped(child, "writes", 64, soon()).expect("read");
+    assert_eq!(run.read(), (true, b"done".as_slice()));
+}
+
+/// A registry the host could not read at all is no violation of the
+/// worker's: the check hands back an error and the seal waits for a later
+/// pass, where a registry read but not understood refuses the draft.
+#[test]
+fn a_registry_the_host_cannot_read_leaves_the_seal_for_a_later_pass() {
+    let scratch = Scratch::new("seal-git-registry-host");
+    let (bare, head) = mirror(
+        &scratch,
+        &[("src/fix.rs", b"one\n"), (REGISTRY, b"{\"v\":1}\n")],
+    );
+    let mut held = super::stub::held(612, None);
+    held.contract.invariants = [Invariant::RegistryCoversFiles].into();
+    let touched: BTreeSet<RepoPath> = [path("src/fix.rs")].into();
+    let gone = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("one second ago");
+    let past = GitTree::new(&bare, &head, None, gone);
+    let unread = check(&held.contract, &touched, &touched, &past);
+    assert!(
+        matches!(&unread, Err(why) if why.contains("deadline")),
+        "{unread:?}"
+    );
+    let read = check(&held.contract, &touched, &touched, &tree_of(&bare, &head)).expect("checked");
+    assert!(
+        matches!(read.as_slice(), [Violation::RegistryUnreadable { .. }]),
+        "{read:?}"
     );
 }

@@ -141,14 +141,13 @@ impl ContextCas {
     }
 
     /// Pin `digests` for task `task`, beside what its pin already names: an
-    /// open task's records are never evicted. Two writers at once may each
-    /// drop the other's addition; what is lost is still in the log.
+    /// open task's records are never evicted. The store reads the pin,
+    /// unions them in and replaces it under one hold of its pin lock
+    /// ([`Store::pin_add`]), so two writers at once keep both additions.
     pub(crate) fn pin_task(&self, task: i64, digests: &[Sha256]) -> Result<(), String> {
-        let mut all = self.pinned(task)?;
-        all.extend(digests.iter().map(digest_of));
-        let all: Vec<Digest> = all.into_iter().collect();
+        let adding: Vec<Digest> = digests.iter().map(digest_of).collect();
         self.store
-            .pin(PIN_OWNER, &pin_name(task), &all)
+            .pin_add(PIN_OWNER, &pin_name(task), &adding)
             .map_err(|error| format!("pin task {task}'s records: {error}"))
     }
 

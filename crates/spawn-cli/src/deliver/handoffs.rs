@@ -215,7 +215,7 @@ fn decide(
         Err(refusal) => return Ok(Decided::Refused(NotTaken::Seal(refusal))),
     };
     let added = invariants::added(&packet.touched, &turn, &base_tree)?;
-    let violations = invariants::check(&held.contract, &packet.touched, &added, &turn);
+    let violations = invariants::check(&held.contract, &packet.touched, &added, &turn)?;
     if !violations.is_empty() {
         return Ok(Decided::Refused(NotTaken::Broken(violations)));
     }
