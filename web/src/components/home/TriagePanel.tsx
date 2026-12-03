@@ -7,12 +7,13 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { RefObject } from "react";
 
-import { focusOf, triageKeyIntent } from "../../keys.ts";
+import { focusOf } from "../../keys.ts";
 import type { HomeActionItem } from "../../homeModel.ts";
 import {
+  createTriageKeyDownHandler,
   initialTriageState,
+  isTriageJudgeable,
   judgeCommand,
-  triagePressFromEvent,
   triageReducer,
   type TriageState,
   type TriageVerdict,
@@ -22,9 +23,11 @@ import { CopyCommand } from "../missions/MissionActions.tsx";
 import { CausalChain } from "../causal/CausalChain.tsx";
 import { cx, tr, useLocale } from "../ui";
 
-/** Whether an action item carries an alert key the CLI judge accepts. */
+/** Whether an action item carries an alert the owner has not judged yet.
+ * Delegates to the shared pure predicate so the keyboard factory, the arm
+ * bar and the reconcile judgeable set all apply the same verdict rule. */
 export function isAlertJudgeable(item: HomeActionItem): boolean {
-  return item.subject.kind === "alert";
+  return isTriageJudgeable(item);
 }
 
 /** The untruncated human-readable evidence behind an action card, for the
@@ -153,76 +156,42 @@ export function useTriage(acts: readonly HomeActionItem[]): TriageController {
   stateRef.current = state;
 
   const keysSignature = acts.map((item) => item.key).join("\u0000");
+  // Cards whose alert is still unjudged. When a verdict lands on the server
+  // the key leaves this signature and the reconcile action disarms any stale
+  // r/w arm (R2 P1-3/P1-5).
+  const judgeableSignature = acts.filter(isAlertJudgeable).map((item) => item.key).join("\u0000");
   useEffect(() => {
-    dispatch({ type: "reconcile", keys: keysSignature === "" ? [] : keysSignature.split("\u0000") });
-  }, [keysSignature]);
+    dispatch({
+      type: "reconcile",
+      keys: keysSignature === "" ? [] : keysSignature.split("\u0000"),
+      judgeableKeys: judgeableSignature === "" ? [] : judgeableSignature.split("\u0000"),
+    });
+  }, [keysSignature, judgeableSignature]);
 
+  // The window keyboard layer is installed only while the queue is non-empty
+  // or an arm is pending; with nothing to triage the page keeps native key
+  // behavior (scroll, focused-control activation) instead of a global
+  // preventDefault (R2 P1-3). The real guard order lives in the pure
+  // createTriageKeyDownHandler so the same handler is unit-tested.
+  const enabled = acts.length > 0 || state.armed !== null;
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const current = stateRef.current;
-      const queue = actsRef.current;
-      const activeItem = queue[current.activeIndex] ?? queue[0] ?? null;
-      const focus = focusOf(document.activeElement, document);
-      const intent = triageKeyIntent(
-        triagePressFromEvent(event, { inText: focus.inText, modal: focus.modal }, current.armed !== null),
-      );
-      if (!intent) return;
-
-      // When focus is on a real control inside the card, Enter/Space must
-      // activate that control natively (the preview toggle button, copy,
-      // choices); the global layer only owns navigation/arm gestures and
-      // activate gestures when the target is non-interactive. Letter keys
-      // such as `d` keep working even when a button is focused (buttons have
-      // no native letter activation).
-      const target = event.target as Element | null;
-      const interactive = target?.closest?.(
-        "button, a, summary, input, textarea, select, [role='button'], [contenteditable='true']",
-      );
-      const isActivateKey = event.key === "Enter" || event.key === " " || event.key === "Spacebar";
-      if ((intent.kind === "togglePreview" || intent.kind === "confirm") && interactive && isActivateKey) {
-        return;
-      }
-
-      event.preventDefault();
-
-      switch (intent.kind) {
-        case "next":
-        case "prev": {
-          const delta = intent.kind === "next" ? 1 : -1;
-          dispatch({ type: "move", delta, count: queue.length });
-          requestAnimationFrame(() => scrollActiveIntoView(listRef.current));
-          break;
-        }
-        case "togglePreview":
-          if (activeItem) dispatch({ type: "toggle", itemKey: activeItem.key });
-          break;
-        case "armRight":
-          if (activeItem && isAlertJudgeable(activeItem)) {
-            dispatch({ type: "arm", itemKey: activeItem.key, verdict: "right" });
-          }
-          break;
-        case "armWrong":
-          if (activeItem && isAlertJudgeable(activeItem)) {
-            dispatch({ type: "arm", itemKey: activeItem.key, verdict: "wrong" });
-          }
-          break;
-        case "cancel":
-          dispatch({ type: "disarm" });
-          break;
-        case "confirm": {
-          const arm = current.armed;
-          if (arm && arm.itemKey === activeItem?.key && activeItem.subject.kind === "alert") {
-            const command = judgeCommand(activeItem.subject.alert_key, arm.verdict);
-            void navigator.clipboard?.writeText(command).catch(() => undefined);
-            dispatch({ type: "markCopied", itemKey: arm.itemKey });
-          }
-          break;
-        }
-      }
-    };
+    const onKeyDown = createTriageKeyDownHandler({
+      state: () => stateRef.current,
+      queue: () => actsRef.current,
+      isJudgeable: isAlertJudgeable,
+      focus: () => focusOf(document.activeElement, document),
+      dispatch,
+      onNavigate: () => requestAnimationFrame(() => scrollActiveIntoView(listRef.current)),
+      onConfirm: (item, verdict) => {
+        if (item.subject.kind !== "alert") return;
+        const command = judgeCommand(item.subject.alert_key, verdict);
+        void navigator.clipboard?.writeText(command).catch(() => undefined);
+        dispatch({ type: "markCopied", itemKey: item.key });
+      },
+    });
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [enabled]);
 
   const toggle = useCallback((itemKey: string) => dispatch({ type: "toggle", itemKey }), []);
   const setActive = useCallback((index: number) => dispatch({ type: "setActive", index }), []);

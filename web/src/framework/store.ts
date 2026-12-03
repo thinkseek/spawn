@@ -163,6 +163,10 @@ interface Entry {
    * this is non-null so a max-age tick never cancels an in-flight fresh
    * commit or SSE invalidation read. */
   activeRead: ActiveRead | null;
+  /** A fresh invalidation arrived while a fresh read was already in flight.
+   * The burst is coalesced onto this single flag; the in-flight read's
+   * finally starts exactly one trailing fresh read via a microtask. */
+  pendingInvalidation: boolean;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -242,6 +246,7 @@ export class ResourceStore {
       readSeq: 0,
       controllers: new Set<AbortController>(),
       activeRead: null,
+      pendingInvalidation: false,
     };
     entry.snapshot = this.buildSnapshot(entry);
     this.entries.set(options.url, entry);
@@ -592,10 +597,57 @@ export class ResourceStore {
     this.disposed = true;
     for (const entry of this.entries.values()) {
       this.clearPollTimer(entry);
+      entry.pendingInvalidation = false;
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
     }
     this.listeners.clear();
+  }
+
+  /** Reset every registered entry to its pristine idle state (sign-out /
+   * auth-epoch change): bump each entry's read epoch so in-flight reads and
+   * their `fail` builders go stale, abort all controllers, drop cached
+   * server data/ETags/errors and every optimistic overlay (plus its
+   * mutation-id index), and publish only entries whose cached state actually
+   * changed. Entries still held by a consumer get one 0-delay trailing fresh
+   * read so the post-sign-in state loads without a page reload; refcount-0
+   * entries stay idle until re-retained. */
+  resetData(): void {
+    for (const entry of this.entries.values()) {
+      const cachedChanged =
+        entry.hasServer ||
+        entry.error !== null ||
+        entry.status !== "idle" ||
+        entry.etag !== null ||
+        entry.updatedAt !== null ||
+        entry.mutations.length > 0;
+
+      entry.readSeq += 1;
+      for (const controller of entry.controllers) controller.abort();
+      entry.controllers.clear();
+      entry.activeRead = null;
+      entry.pendingInvalidation = false;
+      this.clearPollTimer(entry);
+
+      for (const mutation of entry.mutations) this.mutationsById.delete(mutation.id);
+      entry.mutations = [];
+
+      entry.server = undefined;
+      entry.hasServer = false;
+      entry.etag = null;
+      entry.updatedAt = null;
+      entry.error = null;
+      entry.status = "idle";
+
+      if (cachedChanged) this.bump(entry);
+
+      if (entry.refcount > 0) {
+        entry.pollTimer = this.setTimer(() => {
+          entry.pollTimer = undefined;
+          if (!this.disposed && entry.refcount > 0) this.kick(entry, true);
+        }, 0);
+      }
+    }
   }
 
   // ---- internals -------------------------------------------------------
@@ -611,7 +663,9 @@ export class ResourceStore {
   }
 
   private effectiveData(entry: Entry): unknown {
-    let data = entry.server;
+    // `?? null` keeps the reset/idle snapshot's `data` exactly `null` even
+    // though the internal server slot is `undefined` (the reset marker).
+    let data: unknown = entry.server ?? null;
     for (const mutation of entry.mutations) data = mutation.apply(data);
     return data;
   }
@@ -686,17 +740,36 @@ export class ResourceStore {
   }
 
   /** Immediate read for a retain, visibility/SSE transition or topic
-   * invalidation; the polling loop is rescheduled when the read settles. */
+   * invalidation; the polling loop is rescheduled when the read settles.
+   *
+   * Burst coalescing (R2 P1-2): when a fresh invalidation arrives while a
+   * FRESH read is already in flight, the frame sets `pendingInvalidation`
+   * and returns WITHOUT aborting or superseding the active read — a burst of
+   * SSE frames used to cancel the in-flight read on every frame and start a
+   * competing one, starving the queue. The active read's `finally` emits one
+   * trailing fresh read (microtask-deferred so the whole burst collapses
+   * onto the flag). A non-fresh routine poll still in flight is superseded
+   * once via the normal sequence path. */
   private kick(entry: Entry, fresh: boolean): void {
     if (this.disposed || entry.refcount <= 0) return;
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
       this.bump(entry);
     }
+    if (fresh && entry.activeRead !== null && entry.activeRead.fresh) {
+      entry.pendingInvalidation = true;
+      return;
+    }
     void this.readEntryOutcome(entry, { fresh, quiet: false })
       .catch(() => undefined)
       .finally(() => {
-        if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
+        if (
+          !this.disposed &&
+          entry.refcount > 0 &&
+          entry.pollTimer === undefined &&
+          !entry.pendingInvalidation &&
+          entry.activeRead === null
+        ) {
           this.schedulePoll(entry);
         }
       });
@@ -742,7 +815,15 @@ export class ResourceStore {
         const data = (await this.reader.read(entry.url, entry.normalize, {
           signal,
           headers: this.headers(),
-          fail: this.fail,
+          fail: (status: number, detail: string) => {
+            // Epoch guard around the injected failure builder too: a reader
+            // that invokes `fail` after this read was superseded or after an
+            // auth-epoch reset must not run the app's 401 side effects.
+            if (!isCurrent()) {
+              throw new DOMException("The operation was aborted.", "AbortError");
+            }
+            return this.fail(status, detail);
+          },
           isCurrent,
         })) as T;
         if (!isCurrent()) return { kind: "superseded" };
@@ -773,6 +854,25 @@ export class ResourceStore {
       } finally {
         entry.controllers.delete(controller);
         if (entry.activeRead?.seq === seq) entry.activeRead = null;
+        if (entry.pendingInvalidation) {
+          // One trailing fresh read for the whole coalesced burst. The
+          // microtask boundary lets every invalidation frame queued in the
+          // same task collapse onto the flag; re-check liveness, the flag
+          // and slot ownership (a newer direct read may have taken over).
+          queueMicrotask(() => {
+            if (
+              !this.disposed &&
+              entry.refcount > 0 &&
+              entry.pendingInvalidation &&
+              entry.activeRead === null
+            ) {
+              entry.pendingInvalidation = false;
+              this.kick(entry, true);
+            } else {
+              entry.pendingInvalidation = false;
+            }
+          });
+        }
       }
     })();
 

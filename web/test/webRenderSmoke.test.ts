@@ -725,6 +725,41 @@ test("TriageArmBar shows the exact right/false CLI commands bilingually and null
   assert.equal(nonAlert, "", "arm bar exists only for alert judgeable items");
 });
 
+test("P1-5 a judged alert renders owner_judged badge with no judge command or arm bar in zh/en", () => {
+  const judgedSubject = { ...alertItemFixture().subject, verdict: "right" };
+  const judged = alertItemFixture({
+    subject: judgedSubject,
+    // The server still attaches the read-only judge capability shape in
+    // some folds; here the judged card carries info_only, so no command is
+    // rendered from the capability either.
+    capability: { kind: "info_only" },
+  });
+
+  setZh();
+  const zh = render(h(ActionRequired, { items: [judged], actCount: 1, error: null, onOpenAgent: noop }));
+  assert.ok(zh.includes('data-causal-status="owner_judged"'), zh);
+  assert.ok(zh.includes("Owner 已判定"));
+  assert.ok(!zh.includes("spawn alert judge"), "a judged alert must not offer the judge command");
+  assert.ok(!zh.includes("data-triage-arm"), "no pending arm is rendered for a judged alert");
+
+  setEn();
+  const en = render(h(ActionRequired, { items: [judged], actCount: 1, error: null, onOpenAgent: noop }));
+  assert.ok(en.includes('data-causal-status="owner_judged"'), en);
+  assert.ok(en.includes("Owner judged"));
+  assert.ok(!en.includes("spawn alert judge"));
+  assert.ok(!en.includes("data-triage-arm"));
+
+  // The arm bar itself refuses a judged item even if a stale arm state were
+  // handed to it directly.
+  const arm = render(h(TriageArmBar, { item: judged, verdict: "right", onCancel: noop }));
+  assert.equal(arm, "", "TriageArmBar renders nothing for an already-judged alert");
+
+  // Direct chain parity: the same fixture through chainFromAlertAction is
+  // owner_judged (the SSR badge above is driven by this).
+  const chain = chainFromAlertAction(judged as never);
+  assert.equal(chain?.status, "owner_judged");
+});
+
 // ---------------------------------------------------------------------------
 // 9. GateChecks (ResourceStore-backed) first render is the bilingual loading
 //    state; no fetch/retain runs under static markup.

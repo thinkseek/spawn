@@ -12,6 +12,7 @@
 // with bilingual labeling in the UI.
 
 import { triageKeyIntent, type TriageIntent, type TriagePress } from "./keys.ts";
+import type { HomeActionItem } from "./homeModel.ts";
 
 /** The two one-key judgments the triage layer arms. `wrong` is the brief's
  * word; the CLI's verdict vocabulary uses `false` for a wrong alert. */
@@ -59,8 +60,14 @@ export type TriageAction =
   | { readonly type: "disarm" }
   | { readonly type: "markCopied"; readonly itemKey: string }
   /** Reconcile with the rendered queue: clamp the index and drop state for
-   *  items that left the queue (answered/hidden after the 12s linger). */
-  | { readonly type: "reconcile"; readonly keys: readonly string[] };
+   *  items that left the queue (answered/hidden after the 12s linger).
+   *  `judgeableKeys`, when provided, additionally disarms an arm whose card
+   *  is no longer judgeable (e.g. the alert now carries an owner verdict). */
+  | {
+      readonly type: "reconcile";
+      readonly keys: readonly string[];
+      readonly judgeableKeys?: readonly string[];
+    };
 
 function clampIndex(index: number, count: number): number {
   if (count <= 0) return 0;
@@ -103,9 +110,17 @@ export function triageReducer(state: TriageState, action: TriageAction): TriageS
       return { ...state, copiedKey: action.itemKey };
     case "reconcile": {
       const keySet = new Set(action.keys);
+      // When the adapter supplies the judgeable set, an arm on a card that
+      // became non-judgeable (a verdict landed) is disarmed; omitting the
+      // field keeps the legacy key-presence-only behavior.
+      const judgeableSet =
+        action.judgeableKeys === undefined ? null : new Set(action.judgeableKeys);
       const activeIndex = clampIndex(state.activeIndex, action.keys.length);
       const expanded = new Set([...state.expanded].filter((key) => keySet.has(key)));
-      const armed = state.armed && keySet.has(state.armed.itemKey) ? state.armed : null;
+      let armed = state.armed && keySet.has(state.armed.itemKey) ? state.armed : null;
+      if (armed !== null && judgeableSet !== null && !judgeableSet.has(armed.itemKey)) {
+        armed = null;
+      }
       const copiedKey = state.copiedKey && keySet.has(state.copiedKey) ? state.copiedKey : null;
       // Return the same state reference when nothing changed so React bails
       // out of the reconcile effect's dispatch.
@@ -204,4 +219,149 @@ export function triageIntentForEvent(
   armed: boolean,
 ): TriageIntent {
   return triageKeyIntent(triagePressFromEvent(event, focus, armed));
+}
+
+/** Whether a queue item can still receive an owner judgment via `r`/`w`
+ * (R2 P1-3/P1-5): only an alert whose server subject carries no non-empty
+ * verdict. An already-judged alert (`right`/`false`/`stale`/`duplicate`) is
+ * evidence-only — the keyboard layer must not arm a duplicate judgment, and
+ * reconcile disarms a stale arm for it. */
+export function isTriageJudgeable(item: HomeActionItem): boolean {
+  if (item.subject.kind !== "alert") return false;
+  const verdict = item.subject.verdict;
+  return verdict === undefined || verdict === null || verdict.trim() === "";
+}
+
+/** The keydown shape the triage handler reads. A real `KeyboardEvent` is
+ * structurally compatible; Node tests pass plain objects with a recording
+ * `preventDefault`. */
+export interface TriageKeyEventLike {
+  readonly key: string;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly metaKey: boolean;
+  readonly repeat: boolean;
+  readonly isComposing?: boolean;
+  readonly target?: unknown;
+  preventDefault(): void;
+}
+
+export interface TriageKeyFocus {
+  readonly inText: boolean;
+  readonly modal: boolean;
+}
+
+/** The DOM/React adapter surface the pure handler needs. The React hook
+ * supplies refs-backed state/queue and the real `document.activeElement`
+ * focus facts; tests supply plain fixtures. */
+export interface TriageKeyHandlerHost {
+  /** Latest reducer state (the hook reads a ref). */
+  state(): TriageState;
+  /** Latest rendered act queue (the hook reads a ref). */
+  queue(): readonly HomeActionItem[];
+  /** Actionability gate for arm/confirm on an item. */
+  isJudgeable(item: HomeActionItem): boolean;
+  /** Focus facts for the event (the adapter reads activeElement). */
+  focus(event: TriageKeyEventLike): TriageKeyFocus;
+  /** Dispatch a reducer action. */
+  dispatch(action: TriageAction): void;
+  /** A navigation gesture was dispatched; scroll the active card into view. */
+  onNavigate?(delta: 1 | -1): void;
+  /** A confirm gesture on a judgeable armed alert: the adapter copies the
+   *  CLI command and dispatches `markCopied`. The factory does not dispatch
+   *  it itself. */
+  onConfirm?(item: HomeActionItem, verdict: TriageVerdict): void;
+}
+
+const INTERACTIVE_ACTIVATE_SELECTOR =
+  "button, a, summary, input, textarea, select, [role='button'], [contenteditable='true']";
+
+/** Native-control activation ownership: Enter/Space on a focused interactive
+ * control must activate that control (toggle button, copy, choices) rather
+ * than the global triage gesture. Letter keys never match this guard. */
+function isInteractiveActivation(
+  event: TriageKeyEventLike,
+  intent: NonNullable<TriageIntent>,
+): boolean {
+  if (intent.kind !== "togglePreview" && intent.kind !== "confirm") return false;
+  if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") return false;
+  const target = event.target as
+    | { closest?: (selector: string) => Element | null }
+    | null
+    | undefined;
+  return typeof target?.closest === "function"
+    ? target.closest(INTERACTIVE_ACTIVATE_SELECTOR) !== null
+    : false;
+}
+
+/** Build the window keydown handler for the triage queue. The guard order is
+ * the R2 P1-3 contract, shared by the React hook and the Node tests:
+ *  1. map the raw event through the strict intent rules (modifiers, IME
+ *     composition, text fields, modal, key repeat);
+ *  2. let native Enter/Space activation of a focused interactive control
+ *     own toggle/confirm — return WITHOUT preventDefault;
+ *  3. with an empty queue and no pending arm, return without preventDefault
+ *     so the browser keeps scrolling / activating;
+ *  4. per-intent actionability gates; `preventDefault` is called only for a
+ *     gesture that actually fires (so dead keys on non-judgeable cards and
+ *     empty queues never hijack the page). */
+export function createTriageKeyDownHandler(
+  host: TriageKeyHandlerHost,
+): (event: TriageKeyEventLike) => void {
+  return (event: TriageKeyEventLike): void => {
+    const current = host.state();
+    const queue = host.queue();
+    const focus = host.focus(event);
+    const intent = triageKeyIntent(triagePressFromEvent(event, focus, current.armed !== null));
+    if (!intent) return;
+
+    if (isInteractiveActivation(event, intent)) return;
+
+    if (queue.length === 0 && current.armed === null) return;
+
+    const activeItem = queue[current.activeIndex] ?? queue[0] ?? null;
+
+    switch (intent.kind) {
+      case "next":
+      case "prev": {
+        if (queue.length === 0) return;
+        event.preventDefault();
+        const delta: 1 | -1 = intent.kind === "next" ? 1 : -1;
+        host.dispatch({ type: "move", delta, count: queue.length });
+        host.onNavigate?.(delta);
+        break;
+      }
+      case "togglePreview": {
+        if (!activeItem) return;
+        event.preventDefault();
+        host.dispatch({ type: "toggle", itemKey: activeItem.key });
+        break;
+      }
+      case "armRight":
+      case "armWrong": {
+        if (!activeItem || !host.isJudgeable(activeItem)) return;
+        event.preventDefault();
+        host.dispatch({
+          type: "arm",
+          itemKey: activeItem.key,
+          verdict: intent.kind === "armRight" ? "right" : "wrong",
+        });
+        break;
+      }
+      case "cancel": {
+        if (current.armed === null) return;
+        event.preventDefault();
+        host.dispatch({ type: "disarm" });
+        break;
+      }
+      case "confirm": {
+        const arm = current.armed;
+        if (!arm || !activeItem || arm.itemKey !== activeItem.key) return;
+        if (!host.isJudgeable(activeItem)) return;
+        event.preventDefault();
+        host.onConfirm?.(activeItem, arm.verdict);
+        break;
+      }
+    }
+  };
 }

@@ -11,7 +11,14 @@
 // transitions drive the fast/live cadence. Document visibility drives the
 // hidden slow cadence and an immediate revalidation on return.
 
-import { apiError, apiHeaders, live, reads, reportUnauthorizedStatus } from "./api.ts";
+import {
+  apiError,
+  apiHeaders,
+  live,
+  reads,
+  reportUnauthorizedStatus,
+  subscribeAuthEpoch,
+} from "./api.ts";
 import { ResourceStore } from "./framework/store.ts";
 import { HOME_URL, peekHome } from "./homeApi.ts";
 import { normalizeHome, type Home } from "./homeModel.ts";
@@ -66,6 +73,15 @@ export function ensureAppStoreBridge(): void {
       appStore.setVisibility(document.visibilityState === "visible");
     });
   }
+  // Sign-out / token epoch change: api.ts advances the epoch and clears the
+  // shared Validated's ETag/kept map BEFORE notifying listeners. Drop every
+  // store snapshot, ETag and optimistic overlay here too (P1-1: the old
+  // cached Home/task-gate data and mutation overlays survived sign-out and
+  // could be painted for the next session); retained entries get one 0ms
+  // trailing fresh read so a new sign-in loads without a reload.
+  subscribeAuthEpoch(() => {
+    appStore.resetData();
+  });
 }
 
 ensureAppStoreBridge();

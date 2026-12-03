@@ -128,6 +128,10 @@ export interface Alert {
   /** A task's or mission's notice that its subject's next one follows:
    * that one's key (objective 151, the notice fold); null otherwise. */
   superseded_by?: string | null;
+  /** The owner's verdict on this alert when already judged
+   * ("right" | "false" | "stale" | "duplicate"); absent/null/blank means
+   * the alert is still open to judgment (R2 P1-5). */
+  verdict?: string | null;
 }
 
 export interface Execution {
