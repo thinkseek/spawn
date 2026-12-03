@@ -431,7 +431,9 @@ fn a_git_read_past_its_deadline_errs_and_an_oversized_diff_is_refused() {
         &scratch,
         &[&[("src/fix.rs", b"one\n")], &[("src/fix.rs", b"two\n")]],
     );
-    let gone = Instant::now() - Duration::from_secs(1);
+    let gone = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("one second ago");
     let past = GitTree::new(&bare, &heads[1], None, gone);
     let read = past.entry(&path("src/fix.rs"));
     assert!(
