@@ -6,6 +6,7 @@
 // equally-pure `nodes.ts` (Issue #350).
 
 import { rolloutOf, type NodeRollout } from "./nodes.ts";
+import { readObjectOrNull as obj, readOptionalNumber as num } from "./wire.ts";
 
 export const HARDWARE_WINDOWS = ["1h", "6h", "24h", "7d"] as const;
 export type HardwareWindow = (typeof HARDWARE_WINDOWS)[number];
@@ -111,14 +112,6 @@ export interface HardwareResponse {
   nodes: HardwareNode[];
   series: HardwareSeriesPoint[];
 }
-
-type JsonObject = Record<string, unknown>;
-
-const obj = (v: unknown): JsonObject | null =>
-  v !== null && typeof v === "object" && !Array.isArray(v) ? (v as JsonObject) : null;
-
-const num = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) ? v : null;
 
 const nonNegNum = (v: unknown): number => {
   const n = num(v);

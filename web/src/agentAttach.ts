@@ -41,8 +41,6 @@ export const ATTACH_BACKOFF_CAP_MS = 8_000;
 export const ATTACH_JITTER_MAX_MS = 250;
 
 export const ATTACH_CLOSE_NORMAL = 1000;
-export const ATTACH_CLOSE_POLICY = 1008;
-export const ATTACH_CLOSE_PROTOCOL = 1002;
 
 export const ATTACH_ACK_FRAME_TYPE = "ack" as const;
 
@@ -623,9 +621,6 @@ export interface AttachBinaryContext {
 }
 
 export const WS_READY_STATE_OPEN = 1;
-export const WS_READY_STATE_CONNECTING = 0;
-export const WS_READY_STATE_CLOSING = 2;
-export const WS_READY_STATE_CLOSED = 3;
 
 export type AttachTimerHandle = number;
 

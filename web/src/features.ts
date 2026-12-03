@@ -1,3 +1,14 @@
+import {
+  readObject as object,
+  readList as list,
+  readText as text,
+  readOptionalText as optionalText,
+  readNumber as number,
+  readOptionalNumber as optionalNumber,
+  readBool as bool,
+  readStrings as strings,
+  readNumbers as numbers,
+} from "./wire.ts";
 // Read model of the Feature map page: what a mission's capabilities are and
 // how far each has got (`/api/features`, spawn serve's feature_map module).
 // Every field is normalized, so a server that omits one renders an empty
@@ -294,50 +305,12 @@ export interface FeatureMap {
   i18n: FeatureMapI18n | null;
 }
 
-type JsonObject = Record<string, unknown>;
-
-function object(value: unknown): JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function number(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function bool(value: unknown): boolean {
-  return value === true;
-}
-
 function stateOf(value: unknown): FeatureState {
   return STATES.includes(value as FeatureState) ? (value as FeatureState) : "planned";
 }
 
 function featureKindOf(value: unknown): FeatureKind {
   return FEATURE_KINDS.includes(value as FeatureKind) ? (value as FeatureKind) : "capability";
-}
-
-function strings(value: unknown): string[] {
-  return list(value)
-    .filter((item): item is string => typeof item === "string" && item.trim() !== "")
-    .map((item) => item.trim());
 }
 
 function normalizeRelation(value: unknown): FeatureRelation | null {
@@ -368,12 +341,6 @@ function normalizeMissionGraph(value: unknown): FeatureMissionGraph {
     shared_files,
     hierarchy_roots: strings(raw.hierarchy_roots),
   };
-}
-
-function numbers(value: unknown): number[] {
-  return list(value)
-    .map((item) => optionalNumber(item))
-    .filter((item): item is number => item !== null);
 }
 
 function normalizeGate(value: unknown): FeatureGate {
