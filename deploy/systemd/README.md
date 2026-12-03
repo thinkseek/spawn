@@ -579,6 +579,97 @@ The stop action differs by mode:
   `symlink_metadata` + `fs::read` path — so neither layer can be
   redirected at a FIFO, symlink or oversized file before a line is
   parsed.
+
+  **Round 15 (Mac24 Codex High CR R14 closure):** all three P1s and both
+  P2s from the R14 High CR on `a3b3aab` are closed and exercised by a
+  standalone 110-assertion behavioral suite (`deploy/test-deploy.sh` R15
+  block, teeth R15-1..R15-5) run against the extracted real function
+  bodies plus children that source the whole `deploy/deploy.sh`:
+  P1-1 removes the old `[ ! -f ... ] || [ ! -r ... ]` pre-skip from
+  `read_unit_env_setting`; the unified `read_env_var_from_file` engine
+  now classifies every `EnvironmentFile` path directly — reader rc 3
+  (missing/ENOENT, including a dangling symlink) continues to the next
+  file and keeps the unit/default address, rc 0 adopts a non-empty value,
+  and ANY other nonzero (rc 1: `chmod 000` EACCES, FIFO/directory/socket
+  via `S_ISREG`, corrupt/NUL/non-UTF-8/oversized content or a producer
+  failure) emits the exact
+  `deploy: precheck failed: cannot read <key> from <file> (reader exit <rc>)`
+  diagnostic on stderr and returns 1. All five restart read sites now
+  propagate with `|| return` — the three in
+  `restart_legacy_rollback_units` (`spawn-serve.service`,
+  `spawn-node-gateway.service`, `spawn-jev-relay.service`) and the two in
+  `restart_go_uds` (`spawn-node-edge.service`, `spawn-node-gw.service`),
+  with the address out-vars initialized to empty — so under `set +e -u`
+  (nounset still on) the step fails, the caller chain returns, and the
+  EXIT trap still runs `release_hold` and `record_finished` with the
+  propagated status; the R15-2 teeth prove every site, the all-good
+  happy paths (rc 0, trap status 0), the exact diagnostics and zero
+  `unbound variable` aborts. P1-2 makes `resolve_deploy_pairs` resolve
+  the winning DB source once (`db_source = secret if cred_status == "ok"
+  else db_url`) and apply ONE non-blank gate,
+  `if db_source is None or not db_source.strip(): return None`, to BOTH
+  branches: a whitespace-only credential secret such as `"   \n"` or
+  `"\t \n"` — which `load_credential_secret` accepts as a non-empty
+  valid UTF-8 string exactly like the Rust loader in
+  `crates/spawn-cli/src/config.rs:26-85` (unstripped
+  `CREDENTIALS_DIRECTORY`, absent-as-none, non-symlink regular file,
+  mode `&0o077 == 0`, non-empty valid UTF-8, nested LF plus optional
+  one trailing CR strip with a bare CR rejected, embedded `\n`/`\r`/`\0`
+  rejected) — now fails `--dump` rc 1 with an empty stream (the startup
+  loader latches `spawn_env_failed=1` and never sets
+  `spawn_env_loaded=1`, exporting nothing) and `--exec` rc 1 with the
+  child never launched; this `.strip()` rejection is a deliberate
+  deploy-side STRICTER gate than the Rust parity contract, not a parity
+  change. P1-3 replaces the str round-trip `_pg_unquote` with
+  `_pg_unquote_bytes` built on `urllib.parse.unquote_to_bytes`, so a
+  password such as `%ff%80+a%26b` decodes to the exact bytes
+  `ff 80 2b 61 26 62` (`%ff`/`%80` stay raw, `+` stays a literal plus,
+  `%26` is `&`) with no UTF-8 decode/re-encode and therefore no U+FFFD
+  `ef bf bd` replacement; a decoded NUL rejects the component.
+  `parse_db_uri` decodes the userinfo password and every query KEY to
+  bytes (`k_bytes = urllib.parse.unquote_to_bytes(k_raw)`), rejects NUL
+  keys, captures only the exact `k_bytes == b"password"` value (bytes),
+  and fails closed on any case variant via `k_bytes.lower() ==
+  b"password"` (so `%50assword`, whose `%50` is uppercase `P`, exits 1);
+  `parse_db_conninfo` returns `os.fsencode(pg_pass)` for the strict
+  key=value branch so a raw non-UTF-8 conninfo password round-trips via
+  surrogateescape; `mode_db_exec` builds `envb = dict(os.environb)`,
+  forces `envb[b"PGCONNECT_TIMEOUT"] = b"10"`, sets or pops
+  `envb[b"PGPASSWORD"]` with the raw bytes and calls
+  `os.execvpe(cmd[0], cmd + ["-w", "-d", clean_url], envb)`. The R15-4
+  recorder teeth assert the child's `os.environb[b"PGPASSWORD"]` is
+  exactly `b"\xff\x80+a&b"` for both the userinfo and `?password=`
+  forms under the ambient UTF-8 locale AND under
+  `LC_ALL=C PYTHONCOERCECLOCALE=0`, with no `ef bf bd` anywhere and the
+  raw secret bytes and percent text absent from the NUL-delimited argv;
+  `%c3%a9` stays `c3 a9` and the conninfo raw-byte case matches too.
+  P2-1 hardens BOTH dynamic-FD opens against allocation/pipe failure:
+  `read_env_var_from_file` declares `_rev_fd`/`_rev_pid` and wraps the
+  open as `if ! exec {_rev_fd}< <(checked_env_python --get "$file"
+  "$key" 2>/dev/null); then` (reset out/found and `return 1` on
+  failure, then `_rev_pid=$!`), and `load_checked_env_file` declares
+  `_lce_fd`/`_lce_pid`/`_lce_rc`/`_lce_read_ok` and wraps its dump open
+  as `if ! exec {_lce_fd}< <(checked_env_python --dump "$_lce_file"
+  2>/dev/null); then return 1; fi` followed by `_lce_pid=$!`; the outer
+  redirection-only `exec` never carries `2>/dev/null` (only the producer
+  inside the process substitution does), so a failed FD allocation under
+  `set -euo pipefail` cannot trip errexit and permanently silence the
+  shell stderr. The R15-5 probe runs the real extracted functions in a
+  child with `ulimit -n 10` (the threshold where dynamic-FD duplication
+  fails with `redirection error: cannot duplicate fd`): the reader
+  returns 1 with `OUT=[] FOUND=[0]` and a caller latch, the loader
+  returns 1 with `spawn_env_failed=1` and no export, and a subsequent
+  `echo >&2` still reaches stderr. P2-2 is this honest parity
+  documentation: the Rust loader in `crates/spawn-cli/src/config.rs:26-85`
+  opens the credential with two steps (`symlink_metadata` then
+  `fs::read`) and imposes no `64 KiB`/`1 MiB` caps of its own, whereas
+  the deploy Python engine uses a single FD opened
+  `O_RDONLY|O_NONBLOCK|O_NOFOLLOW` plus `os.fstat`/`S_ISREG` (blocking
+  FIFO/swap/device and symlink redirects before any read), a `64 KiB`
+  credential cap and a `1 MiB` env-file cap; the deploy guards are
+  strictly stricter at the boundary while preserving the same accepted
+  secret grammar, and the R15 `db_source.strip()` whitespace gate is the
+  one intentional behavioral tightening on top.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus

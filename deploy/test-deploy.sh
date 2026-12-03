@@ -2725,8 +2725,8 @@ check "R14-1 pin: exactly the four config.rs libpq_defaults PG keys are allowlis
   grep -qF 'ALLOWED_PG_KEYS = frozenset(("PGPASSFILE", "PGPORT", "PGUSER", "PGDATABASE"))' "$r5_tmpd/r12-check-env-python.fn"
 check "R14-1 pin: one shared resolve_deploy_pairs is called by BOTH --dump and --exec" \
   bash -c 'grep -qF "def resolve_deploy_pairs(pairs):" "$1" && [ "$(grep -cF "resolved = resolve_deploy_pairs(pairs)" "$1")" -eq 2 ]' _ "$r5_tmpd/r12-check-env-python.fn"
-check "R14-5 pin: resolver fails closed when no non-blank URL source exists (P1-5)" \
-  grep -qF 'if db_url is None or not db_url.strip():' "$r5_tmpd/r12-check-env-python.fn"
+check "R14-5/R15-P1-2 pin: resolver fails closed when the winning DB source is blank or whitespace-only (R15 unified db_source gate)" \
+  grep -qF 'if db_source is None or not db_source.strip():' "$r5_tmpd/r12-check-env-python.fn"
 check "R14-1 pin: the old R13 uppercase-regex/five-proxy/denylist policy is gone from the engine" \
   bash -c '! grep -qF "UPPER_KEY_RE = re.compile" "$1" && ! grep -qF "def key_policy_ok(key):" "$1" && ! grep -qF "ftp_proxy" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
 check "R12-1 pin: --dump writes the NUL count/pairs/END stream" \
@@ -2809,10 +2809,10 @@ check "R14-P1-7 pin: deploy_with_db routes every DB client through the --db-exec
   bash -c 'grep -qF "deploy_with_db() {" "$1" && grep -qF "checked_env_python --db-exec -- \"\$@\"" "$1"' _ "$r10_deploy"
 check "R14-P1-7 pin: the two deploy.sh DB sites now call deploy_with_db WITHOUT a URL argument" \
   bash -c 'grep -qF "rows=\$(deploy_with_db env PGOPTIONS='"'"'-c default_transaction_read_only=on'"'"' \\" "$1" && grep -qF "deploy_with_db pg_dump -Fc -f \"\$dump\"" "$1" && ! grep -qF "with_db \"\$SPAWN_DATABASE_URL\"" "$1"' _ "$r10_deploy"
-check "R14-P1-7 pin: mode_db_exec takes the URL only from SPAWN_DATABASE_URL and forces -w -d with PGPASSWORD" \
-  bash -c 'grep -qF "url = os.environ.get(\"SPAWN_DATABASE_URL\", \"\")" "$1" && grep -qF "env[\"PGCONNECT_TIMEOUT\"] = \"10\"" "$1" && grep -qF "env[\"PGPASSWORD\"] = pg_pass" "$1" && grep -qF "os.execvpe(cmd[0], cmd + [\"-w\", \"-d\", clean_url], env)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
-check "R14-P1-7 pin: URI parser cuts authority only on / and ? (no # fragment split) and never calls unquote_plus" \
-  bash -c 'grep -qF "def parse_db_uri(url):" "$1" && grep -qF "urllib.parse.unquote(raw)" "$1" && ! grep -qF "urllib.parse.unquote_plus" "$1" && grep -qF "if ch == \"/\" or ch == \"?\":" "$1" && grep -qF "def parse_db_conninfo(text):" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R14-P1-7/R15-P1-3 pin: mode_db_exec takes the URL only from SPAWN_DATABASE_URL and forces -w -d with a raw-bytes PGPASSWORD via os.environb" \
+  bash -c 'grep -qF "url = os.environ.get(\"SPAWN_DATABASE_URL\", \"\")" "$1" && grep -qF "envb = dict(os.environb)" "$1" && grep -qF "envb[b\"PGCONNECT_TIMEOUT\"] = b\"10\"" "$1" && grep -qF "envb[b\"PGPASSWORD\"] = pg_pass" "$1" && grep -qF "envb.pop(b\"PGPASSWORD\", None)" "$1" && grep -qF "os.execvpe(cmd[0], cmd + [\"-w\", \"-d\", clean_url], envb)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R14-P1-7/R15-P1-3 pin: URI parser cuts authority only on / and ? (no # fragment split), byte-decodes components with unquote_to_bytes and never calls unquote_plus" \
+  bash -c 'grep -qF "def parse_db_uri(url):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(raw)" "$1" && ! grep -qF "urllib.parse.unquote(raw)" "$1" && ! grep -qF "urllib.parse.unquote_plus" "$1" && grep -qF "if ch == \"/\" or ch == \"?\":" "$1" && grep -qF "def parse_db_conninfo(text):" "$1" && grep -qF "os.fsencode(pg_pass)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
 
 # --- R10-1: every post-startup site funnels through the helper -------------
 check "R10-1 pin: mission_holds_json calls run_with_spawn_env mission list" \
@@ -4501,6 +4501,637 @@ check "R14-P2-1 pin: the trailing-CR strip is nested inside the LF-strip branch 
   grep -qF '        if secret.endswith("\r"):' "$r5_tmpd/r12-check-env-python.fn"
 check "R14-P2-1 pin: bare CR/LF/NUL credential bytes are rejected as err after the nested strip" \
   grep -qF 'if secret == "" or "\n" in secret or "\r" in secret or "\x00" in secret:' "$r5_tmpd/r12-check-env-python.fn"
+
+
+# === R15: Mac24 Codex High CR R14 closure (P1-1..P1-3, P2-1..P2-2) =======
+# The validated suite body is embedded verbatim in the quoted R15SELF
+# heredoc below and runs against the SAME extracted real function bodies as
+# the pins (plus whole-deploy.sh sourcing children for the restart chain).
+cat > "$r5_tmpd/r15-selftest.sh" <<'R15SELF'
+#!/bin/bash
+# R15 teeth — permanent closure of Mac24 Codex High CR R14 on head a3b3aab.
+# Covers the five R15 contract groups against the EXTRACTED REAL function
+# bodies (same extraction the static pins use) and, for the unit/restart
+# orchestration, children that source the whole real deploy/deploy.sh:
+#   R15-1 P1-1 read_unit_env_setting classifies missing (rc3 -> default
+#         continue), chmod-000/FIFO (rc1 -> exact diagnostic + return 1)
+#         and a readable value (adopted); the raw reader maps good/absent/
+#         missing/chmod000 directly.
+#   R15-2 P1-1 restart_legacy_rollback_units (three read sites) and
+#         restart_go_uds (two read sites) propagate `|| return` under
+#         `set +e -u`; an EXIT-trap-like cleanup still runs release_hold +
+#         record_finished with the propagated status and no nounset abort;
+#         all-good scenarios return 0 and the trap records status=0.
+#   R15-3 P1-2 whitespace-only credential secrets ("   \n", "\t \n") fail
+#         --dump rc1 with an empty stream, --exec rc1 with the child absent,
+#         and the real loader rc1 with spawn_env_failed=1 /
+#         spawn_env_loaded=0 and zero exports.
+#   R15-4 P1-3 byte-exact DB password path: %ff%80+a%26b in userinfo and in
+#         ?password= reaches the child recorder os.environb as
+#         ff 80 2b 61 26 62 under the ambient UTF-8 locale AND under
+#         LC_ALL=C PYTHONCOERCECLOCALE=0; no U+FFFD (ef bf bd); the raw
+#         secret bytes and the percent text never appear in argv; %c3%a9
+#         stays c3 a9; a raw-byte conninfo password round-trips via
+#         os.fsencode; %50assword / %00 / blank fail closed.
+#   R15-5 P2-1 the two guarded dynamic-FD opens fail cleanly under
+#         `set -euo pipefail` + `ulimit -n 10`: the reader returns 1 with
+#         out/found reset and a caller latch, the loader returns 1 with
+#         spawn_env_failed=1 and no export, and the shell stderr stays alive.
+set -u
+set +e
+work=${1:?usage: r15-selftest.sh <work> <repo> <py.fn> <read.fn> <load.fn> <dbexec.fn>}
+repo=${2:?}
+pyfn=${3:?}
+readfn=${4:?}
+loadfn=${5:?}
+dbexecfn=${6:?}
+W=$work
+mkdir -p "$W"
+r15_fail=0
+r15_n=0
+r15_ok() { r15_n=$((r15_n + 1)); printf 'r15-selftest ok %03d: %s\n' "$r15_n" "$1"; }
+r15_bad() { r15_fail=$((r15_fail + 1)); printf 'r15-selftest FAIL: %s\n' "$1"; }
+r15_eq() {
+  if [ "$1" = "$2" ]; then r15_ok "$3"; else r15_bad "$3 (expected [$1] got [$2])"; fi
+}
+r15_py_assert() {
+  local label=$1 py=$2
+  shift 2
+  local out rc=0
+  out=$(python3 -I "$py" "$@" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then r15_ok "$label"; else r15_bad "$label: $out"; fi
+}
+echo "r15-selftest: start uid=$(id -u) ambient LC_ALL=${LC_ALL-<unset>} LANG=${LANG-<unset>} bash=$BASH_VERSION"
+# shellcheck disable=SC1090
+. "$pyfn"
+# shellcheck disable=SC1090
+. "$readfn"
+# shellcheck disable=SC1090
+. "$loadfn"
+# shellcheck disable=SC1090
+. "$dbexecfn"
+unset PGPASSWORD PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSFILE PGOPTIONS PGSERVICE \
+  SPAWN_DATABASE_URL DATABASE_URL CREDENTIALS_DIRECTORY SPAWN_R15_KEY SPAWN_R15_KEEP \
+  LC_ALL PYTHONCOERCECLOCALE 2>/dev/null || true
+
+# === R15-1: reader classification + read_unit_env_setting rc3/rc1 ===========
+R1=$W/r15-1
+mkdir -p "$R1/units" "$R1/home"
+printf 'SPAWN_R15_KEY=127.0.0.1:9999\n' > "$R1/good.env"
+chmod 600 "$R1/good.env"
+: > "$R1/empty.env"
+chmod 600 "$R1/empty.env"
+printf 'SPAWN_R15_KEY=secret-should-not-be-adopted\n' > "$R1/unread.env"
+chmod 000 "$R1/unread.env"
+mkfifo "$R1/fifo.env"
+r15_o=""; r15_f=""; r15_rc=0
+read_env_var_from_file "$R1/good.env" SPAWN_R15_KEY r15_o r15_f || r15_rc=$?
+r15_eq 0 "$r15_rc" "R15-1 reader good file rc0"
+r15_eq '127.0.0.1:9999' "$r15_o" "R15-1 reader adopts the exact value"
+r15_eq 1 "$r15_f" "R15-1 reader found flag=1"
+r15_o=""; r15_f=""; r15_rc=0
+read_env_var_from_file "$R1/empty.env" SPAWN_R15_KEY r15_o r15_f || r15_rc=$?
+r15_eq 0 "$r15_rc" "R15-1 key-absent file rc0 (absent token)"
+r15_eq '' "$r15_o" "R15-1 absent value is empty"
+r15_eq 0 "$r15_f" "R15-1 absent found flag=0"
+r15_o=""; r15_f=""; r15_rc=0
+read_env_var_from_file "$R1/no-such.env" SPAWN_R15_KEY r15_o r15_f || r15_rc=$?
+r15_eq 3 "$r15_rc" "R15-1 missing path rc3 (ENOENT classification)"
+r15_eq 0 "$r15_f" "R15-1 missing found flag=0"
+if [ "$(id -u)" -ne 0 ]; then
+  r15_o=""; r15_f=""; r15_rc=0
+  read_env_var_from_file "$R1/unread.env" SPAWN_R15_KEY r15_o r15_f 2>/dev/null || r15_rc=$?
+  r15_eq 1 "$r15_rc" "R15-1 chmod-000 file reader rc1 (EACCES guard class)"
+  r15_eq '' "$r15_o" "R15-1 chmod-000 value never adopted"
+else
+  r15_bad "R15-1 chmod-000 tooth requires a non-root uid (running as root)"
+fi
+printf '[Service]\nEnvironmentFile=%s/no-such.env\n' "$R1" > "$R1/units/u-missing.service"
+printf '[Service]\nEnvironmentFile=%s/unread.env\n' "$R1" > "$R1/units/u-unread.service"
+printf '[Service]\nEnvironmentFile=%s/fifo.env\n' "$R1" > "$R1/units/u-fifo.service"
+printf '[Service]\nEnvironmentFile=%s/good.env\n' "$R1" > "$R1/units/u-good.service"
+printf '[Service]\nEnvironmentFile=%s/empty.env\n' "$R1" > "$R1/units/u-empty.service"
+cat > "$W/r15-rues-child.sh" <<'R15RUESSH'
+#!/bin/bash
+set -u
+REPO=$1; A=$2
+cd "$REPO" || exit 98
+export SPAWN_UNIT_DIR="$A/units" HOME="$A/home" XDG_CONFIG_HOME="$A/home/.config"
+mkdir -p "$HOME"
+# shellcheck disable=SC1090
+. "$REPO/deploy/deploy.sh" >/dev/null 2>&1 || { echo "RUES SOURCE_FAIL"; exit 99; }
+for u in u-missing u-unread u-fifo u-good u-empty; do
+  addr=""
+  rc=0
+  read_unit_env_setting "$u.service" "" SPAWN_R15_KEY 127.0.0.1:18096 addr \
+    >"$A/$u.out" 2>"$A/$u.err" || rc=$?
+  printf 'RUES %s RC=%s ADDR=%s\n' "$u" "$rc" "$addr"
+done
+R15RUESSH
+chmod +x "$W/r15-rues-child.sh"
+timeout 30 bash "$W/r15-rues-child.sh" "$repo" "$R1" > "$R1/child.out" 2> "$R1/child.stderr"
+r15_eq 0 "$?" "R15-1 rues child completed inside the 30s timeout"
+while IFS= read -r line; do
+  case "$line" in
+  'RUES u-missing RC=0 ADDR=127.0.0.1:18096')
+    r15_ok "R15-1 missing EnvironmentFile -> reader rc3 continue keeps the default" ;;
+  'RUES u-good RC=0 ADDR=127.0.0.1:9999')
+    r15_ok "R15-1 readable EnvironmentFile value is adopted" ;;
+  'RUES u-empty RC=0 ADDR=127.0.0.1:18096')
+    r15_ok "R15-1 empty EnvironmentFile (key absent) keeps the default" ;;
+  'RUES u-unread RC=1 ADDR=')
+    r15_ok "R15-1 chmod-000 EnvironmentFile -> read_unit_env_setting rc1 with empty out" ;;
+  'RUES u-fifo RC=1 ADDR=')
+    r15_ok "R15-1 FIFO EnvironmentFile -> rc1 (S_ISREG guard), no hang" ;;
+  *) r15_bad "R15-1 unexpected rues child line: [$line]" ;;
+  esac
+done < "$R1/child.out"
+if grep -qF "deploy: precheck failed: cannot read SPAWN_R15_KEY from $R1/unread.env (reader exit 1)" "$R1/u-unread.err"; then
+  r15_ok "R15-1 chmod-000 caller emits the exact fail-closed stderr diagnostic"
+else
+  r15_bad "R15-1 chmod-000 diagnostic missing: $(cat "$R1/u-unread.err" 2>/dev/null)"
+fi
+if grep -qF "deploy: precheck failed: cannot read SPAWN_R15_KEY from $R1/fifo.env (reader exit 1)" "$R1/u-fifo.err"; then
+  r15_ok "R15-1 FIFO caller emits the exact fail-closed stderr diagnostic"
+else
+  r15_bad "R15-1 FIFO diagnostic missing: $(cat "$R1/u-fifo.err" 2>/dev/null)"
+fi
+if grep -lq 'unbound variable' "$R1"/u-*.err "$R1/child.stderr" 2>/dev/null; then
+  r15_bad "R15-1 nounset abort in the rues child"
+else
+  r15_ok "R15-1 rues path has no nounset abort"
+fi
+chmod 600 "$R1/unread.env" 2>/dev/null || true
+
+# === R15-2: restart step propagation + on_exit-like trap continuation ======
+R2=$W/r15-2
+mkdir -p "$R2"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:8787\n' > "$R2/good-serve.env"; chmod 600 "$R2/good-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18096\n' > "$R2/good-gw.env"; chmod 600 "$R2/good-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:8790\n' > "$R2/good-jev.env"; chmod 600 "$R2/good-jev.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:8787\n' > "$R2/good-edge.env"; chmod 600 "$R2/good-edge.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:9901\n' > "$R2/unread-serve.env"; chmod 000 "$R2/unread-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:9902\n' > "$R2/unread-gw.env"; chmod 000 "$R2/unread-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:9903\n' > "$R2/unread-jev.env"; chmod 000 "$R2/unread-jev.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:9904\n' > "$R2/unread-edge.env"; chmod 000 "$R2/unread-edge.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:9905\n' > "$R2/unread-gw2.env"; chmod 000 "$R2/unread-gw2.env"
+r15_mkunit() { # <units-dir> <unit-name> <env-file>
+  mkdir -p "$R2/$1"
+  printf '[Service]\nEnvironmentFile=%s\n' "$3" > "$R2/$1/$2"
+}
+# leg1: the FIRST legacy read (spawn-serve) fails.
+r15_mkunit units-leg1 spawn-serve.service "$R2/unread-serve.env"
+r15_mkunit units-leg1 spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-leg1 spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-leg1 spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-leg1 spawn-node-gw.service "$R2/good-gw.env"
+# leg2: serve good; the gateway read fails.
+r15_mkunit units-leg2 spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-leg2 spawn-node-gateway.service "$R2/unread-gw.env"
+r15_mkunit units-leg2 spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-leg2 spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-leg2 spawn-node-gw.service "$R2/good-gw.env"
+# leg3: serve+gateway good; the jev read fails.
+r15_mkunit units-leg3 spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-leg3 spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-leg3 spawn-jev-relay.service "$R2/unread-jev.env"
+r15_mkunit units-leg3 spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-leg3 spawn-node-gw.service "$R2/good-gw.env"
+# legok: every legacy read succeeds.
+r15_mkunit units-legok spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-legok spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-legok spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-legok spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-legok spawn-node-gw.service "$R2/good-gw.env"
+# go1: the FIRST go-uds read (spawn-node-edge) fails.
+r15_mkunit units-go1 spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-go1 spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-go1 spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-go1 spawn-node-edge.service "$R2/unread-edge.env"
+r15_mkunit units-go1 spawn-node-gw.service "$R2/good-gw.env"
+# go2: edge read good; the gw read fails.
+r15_mkunit units-go2 spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-go2 spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-go2 spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-go2 spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-go2 spawn-node-gw.service "$R2/unread-gw2.env"
+# gook: every go-uds read succeeds.
+r15_mkunit units-gook spawn-serve.service "$R2/good-serve.env"
+r15_mkunit units-gook spawn-node-gateway.service "$R2/good-gw.env"
+r15_mkunit units-gook spawn-jev-relay.service "$R2/good-jev.env"
+r15_mkunit units-gook spawn-node-edge.service "$R2/good-edge.env"
+r15_mkunit units-gook spawn-node-gw.service "$R2/good-gw.env"
+cat > "$W/r15-restart-child.sh" <<'R15RCHILD'
+#!/bin/bash
+# One R15-2 restart propagation scenario. Exits with the step rc so the EXIT
+# trap (mimicking deploy's on_exit cleanup ordering) observes the status.
+set -u
+REPO=$1; R2=$2; SCEN=$3
+cd "$REPO" || exit 98
+export SPAWN_UNIT_DIR="$R2/units-$SCEN"
+export HOME="$R2/home" XDG_CONFIG_HOME="$R2/home/.config"
+export SPAWN_LIVE="$R2/live"
+export SPAWN_NODE_EDGE_ENV="$R2/node-edge.env"
+mkdir -p "$SPAWN_UNIT_DIR" "$HOME" "$SPAWN_LIVE"
+TRACE="$R2/trace-$SCEN"
+: > "$TRACE"
+# shellcheck disable=SC1090
+. "$REPO/deploy/deploy.sh" >/dev/null 2>&1 || { echo "RCHILD SOURCE_FAIL"; exit 99; }
+# The mandated probe mode: errexit off, nounset still on.
+set +e -u
+core_sock_timeout_secs=1
+stopped=0
+systemctl() { printf 'systemctl %s\n' "$*" >> "$TRACE"; return 0; }
+wait_for_unit_http_ready() { printf 'wait-http %s\n' "$*" >> "$TRACE"; return 0; }
+wait_for_unit_uds_ready() { printf 'wait-uds %s\n' "$*" >> "$TRACE"; return 0; }
+stop_together() { printf 'stop-together %s\n' "$*" >> "$TRACE"; return 0; }
+restart_if_installed() { printf 'restart-if-installed %s\n' "$*" >> "$TRACE"; return 0; }
+sync_node_edge_env() { printf 'sync-node-edge\n' >> "$TRACE"; return 0; }
+write_phase2_rollback_marker() { printf 'write-marker\n' >> "$TRACE"; return 0; }
+say() { :; }
+die() { printf 'DIE %s\n' "$*" >&2; return 1; }
+release_hold() { printf 'RELEASE_HOLD_RAN\n' >> "$TRACE"; }
+record_finished() { printf 'RECORD_FINISHED_RAN status=%s\n' "$1" >> "$TRACE"; }
+on_exit_like() {
+  local st=$?
+  set +e
+  release_hold || true
+  record_finished "$st" || true
+}
+trap on_exit_like EXIT
+rc=0
+case "$SCEN" in
+  leg1 | leg2 | leg3 | legok) restart_legacy_rollback_units || rc=$? ;;
+  go1 | go2 | gook) restart_go_uds || rc=$? ;;
+  *) echo "RCHILD BAD_SCEN $SCEN"; exit 97 ;;
+esac
+printf 'STEP_RC=%s\n' "$rc"
+exit "$rc"
+R15RCHILD
+chmod +x "$W/r15-restart-child.sh"
+for scen in leg1 leg2 leg3 legok go1 go2 gook; do
+  timeout 30 bash "$W/r15-restart-child.sh" "$repo" "$R2" "$scen" \
+    > "$R2/$scen.out" 2> "$R2/$scen.err"
+  r15_src=$?
+  case "$scen" in
+    legok | gook) want_src=0; want_step=0; want_trap=0 ;;
+    *) want_src=1; want_step=1; want_trap=1 ;;
+  esac
+  r15_eq "$want_src" "$r15_src" "R15-2 $scen child exit code propagates the step rc (trap-preserved)"
+  r15_eq "STEP_RC=$want_step" "$(grep '^STEP_RC=' "$R2/$scen.out" | head -1)" "R15-2 $scen reports STEP_RC=$want_step"
+  if grep -q '^RELEASE_HOLD_RAN$' "$R2/trace-$scen"; then
+    r15_ok "R15-2 $scen on_exit-like trap ran release_hold"
+  else
+    r15_bad "R15-2 $scen release_hold missing from trace: $(cat "$R2/trace-$scen" 2>/dev/null)"
+  fi
+  r15_eq "RECORD_FINISHED_RAN status=$want_trap" "$(grep '^RECORD_FINISHED_RAN' "$R2/trace-$scen" | head -1)" \
+    "R15-2 $scen trap records deploy.finished with status=$want_trap"
+  if grep -q 'unbound variable' "$R2/$scen.err"; then
+    r15_bad "R15-2 $scen nounset abort under set +e -u: $(cat "$R2/$scen.err")"
+  else
+    r15_ok "R15-2 $scen no nounset abort under set +e -u"
+  fi
+done
+r15_err_has() { # <scen> <substring> <label>
+  if grep -qF "$2" "$R2/$1.err"; then r15_ok "$3"; else r15_bad "$3: stderr=$(cat "$R2/$1.err" 2>/dev/null)"; fi
+}
+r15_trace_has() {
+  if grep -qF "$2" "$R2/trace-$1"; then r15_ok "$3"; else r15_bad "$3: trace=$(cat "$R2/trace-$1" 2>/dev/null)"; fi
+}
+r15_trace_absent() {
+  if ! grep -qF "$2" "$R2/trace-$1"; then r15_ok "$3"; else r15_bad "$3: trace=$(cat "$R2/trace-$1" 2>/dev/null)"; fi
+}
+r15_err_has leg1 "deploy: precheck failed: cannot read SPAWN_SERVE_ADDRESS from $R2/unread-serve.env (reader exit 1)" \
+  "R15-2 leg1 fails at the spawn-serve read with the exact diagnostic"
+r15_trace_absent leg1 "systemctl" "R15-2 leg1 returns before any systemctl/restart side effect"
+r15_err_has leg2 "deploy: precheck failed: cannot read SPAWN_NODE_GATEWAY_LISTEN from $R2/unread-gw.env (reader exit 1)" \
+  "R15-2 leg2 fails at the spawn-node-gateway read"
+r15_trace_has leg2 "systemctl --user restart spawn-node-gateway.service" "R15-2 leg2 restarted the gateway before its read"
+r15_trace_absent leg2 "restart spawn-jev-relay.service" "R15-2 leg2 stops before the jev restart/read"
+r15_err_has leg3 "deploy: precheck failed: cannot read JEV_RELAY_ADDRESS from $R2/unread-jev.env (reader exit 1)" \
+  "R15-2 leg3 fails at the spawn-jev-relay read"
+r15_trace_has leg3 "systemctl --user restart spawn-jev-relay.service" "R15-2 leg3 restarted jev before its read"
+r15_trace_absent leg3 "restart-if-installed spawn-node-gateway.path" "R15-2 leg3 stops before the path-unit restarts"
+r15_trace_has legok "restart-if-installed spawn-jev-relay.path" "R15-2 legok happy path reaches the final path restarts"
+r15_err_has go1 "deploy: precheck failed: cannot read SPAWN_SERVE_ADDRESS from $R2/unread-edge.env (reader exit 1)" \
+  "R15-2 go1 fails at the spawn-node-edge read"
+r15_trace_has go1 "sync-node-edge" "R15-2 go1 ran sync_node_edge_env first"
+r15_trace_has go1 "systemctl --user restart spawn-core.service" "R15-2 go1 restarted spawn-core"
+r15_trace_has go1 "stop-together spawn-serve.socket spawn-serve.service" "R15-2 go1 stopped the legacy serve pair"
+r15_trace_has go1 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
+  "R15-2 go1 restarted the three Go fronts before the reads"
+r15_err_has go2 "deploy: precheck failed: cannot read SPAWN_NODE_GATEWAY_LISTEN from $R2/unread-gw2.env (reader exit 1)" \
+  "R15-2 go2 fails at the spawn-node-gw read (second go read site)"
+r15_trace_has go2 "systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service" \
+  "R15-2 go2 reached the Go-front restart block"
+r15_trace_has gook "wait-http spawn-node-edge.service 127.0.0.1:8787 / 1" "R15-2 gook happy path probes the edge at the unit-derived address"
+r15_trace_has gook "wait-http spawn-node-gw.service 127.0.0.1:18096 / 1" "R15-2 gook happy path probes the gw at the unit-derived address"
+for f in "$R2"/unread-*.env; do chmod 600 "$f" 2>/dev/null || true; done
+
+# === R15-3: whitespace-only credentials fail both modes + loader =======
+R3=$W/r15-3
+mkdir -p "$R3/cred-spaces" "$R3/cred-tabs"
+printf '   \n' > "$R3/cred-spaces/spawn.database-url"
+chmod 600 "$R3/cred-spaces/spawn.database-url"
+printf '\t \n' > "$R3/cred-tabs/spawn.database-url"
+chmod 600 "$R3/cred-tabs/spawn.database-url"
+cat > "$R3/ws-spaces.env" <<EOF
+CREDENTIALS_DIRECTORY=$R3/cred-spaces
+SPAWN_DATABASE_URL=postgres://decoy:decoypw@127.0.0.1:5432/decoy
+SPAWN_R15_KEEP=keepme
+EOF
+cat > "$R3/ws-tabs.env" <<EOF
+CREDENTIALS_DIRECTORY=$R3/cred-tabs
+SPAWN_DATABASE_URL=postgres://decoy:decoypw@127.0.0.1:5432/decoy
+SPAWN_R15_KEEP=keepme
+EOF
+chmod 600 "$R3/ws-spaces.env" "$R3/ws-tabs.env"
+for tag in spaces tabs; do
+  envf="$R3/ws-$tag.env"
+  dump_rc=0
+  checked_env_python --dump "$envf" > "$R3/$tag.dump.out" 2> "$R3/$tag.dump.err" || dump_rc=$?
+  r15_eq 1 "$dump_rc" "R15-3 $tag whitespace credential -> --dump rc1 (db_source.strip gate)"
+  r15_eq 0 "$(wc -c < "$R3/$tag.dump.out")" "R15-3 $tag failed dump writes zero bytes (no partial NUL stream)"
+  sent="$R3/$tag.exec-sent"
+  rm -f "$sent"
+  exec_rc=0
+  checked_env_python --exec "$envf" -- sh -c 'touch "$1"' _ "$sent" >/dev/null 2> "$R3/$tag.exec.err" || exec_rc=$?
+  r15_eq 1 "$exec_rc" "R15-3 $tag whitespace credential -> --exec rc1"
+  if [ ! -e "$sent" ]; then r15_ok "R15-3 $tag --exec child never runs (no sentinel)"; else r15_bad "R15-3 $tag --exec child ran"; fi
+  unset SPAWN_R15_KEEP SPAWN_DATABASE_URL
+  spawn_env_loaded=0
+  spawn_env_failed=0
+  lrc=0
+  if load_checked_env_file "$envf" >/dev/null 2> "$R3/$tag.load.err"; then
+    spawn_env_loaded=1
+  else
+    lrc=$?
+    spawn_env_failed=1
+  fi
+  r15_eq 1 "$lrc" "R15-3 $tag real loader rc1"
+  r15_eq 1 "$spawn_env_failed" "R15-3 $tag startup latch spawn_env_failed=1"
+  r15_eq 0 "$spawn_env_loaded" "R15-3 $tag spawn_env_loaded stays 0"
+  r15_eq '<unset>' "${SPAWN_R15_KEEP-<unset>}" "R15-3 $tag failed loader exports no SPAWN_R15_KEEP (zero partial)"
+  r15_eq '<unset>' "${SPAWN_DATABASE_URL-<unset>}" "R15-3 $tag failed loader exports no SPAWN_DATABASE_URL"
+  unset SPAWN_R15_KEEP SPAWN_DATABASE_URL spawn_env_loaded spawn_env_failed
+done
+
+# === R15-4: byte-exact password path through --db-exec recorder ============
+R4=$W/r15-4
+mkdir -p "$R4"
+cat > "$R4/r15-byterec.py" <<'R15REC'
+import os
+import sys
+
+out = sys.argv[1]
+pw = os.environb.get(b"PGPASSWORD", b"")
+tmo = os.environb.get(b"PGCONNECT_TIMEOUT", b"")
+with open(out, "wb") as f:
+    f.write(b"PWD\0" + pw + b"\0")
+    f.write(b"TMO\0" + tmo + b"\0")
+with open(out + ".argv", "wb") as f:
+    f.write(b"\0".join(os.fsencode(a) for a in sys.argv))
+R15REC
+cat > "$R4/r15-bytecheck.py" <<'R15CHK'
+import sys
+
+envf, argvf, want_hex, want_clean = sys.argv[1:5]
+forbidden = sys.argv[5:]
+env = open(envf, "rb").read()
+argv_raw = open(argvf, "rb").read()
+parts = env.split(b"\0")
+assert parts[0] == b"PWD", parts[:1]
+assert parts[1] == bytes.fromhex(want_hex), "pw=%s want=%s" % (parts[1].hex(), want_hex)
+assert parts[2] == b"TMO", parts
+assert parts[3] == b"10", parts
+assert b"\xef\xbf\xbd" not in env, "U+FFFD replacement bytes in PGPASSWORD env"
+argv = argv_raw.split(b"\0")
+assert len(argv) >= 5, argv
+assert argv[-3] == b"-w" and argv[-2] == b"-d", argv[-4:]
+assert argv[-1] == want_clean.encode("utf-8", "surrogateescape"), argv[-1]
+want_bytes = bytes.fromhex(want_hex)
+assert want_bytes not in argv_raw, "raw password bytes leaked into argv"
+assert b"\xef\xbf\xbd" not in argv_raw, "U+FFFD replacement bytes in argv"
+for s in forbidden:
+    assert s.encode("ascii") not in argv_raw, "forbidden text in argv: " + s
+print("byte teeth exact pw=%s clean=%s" % (want_hex, want_clean))
+R15CHK
+r15_byte_case() { # <label> <url> <want-pw-hex> <want-clean> [forbidden-text...]
+  local label=$1 url=$2 wanthex=$3 clean=$4
+  shift 4
+  local loc tag bin rc
+  for loc in ambient c; do
+    tag="$label/$loc"
+    bin="$R4/$label-$loc.bin"
+    rm -f "$bin" "$bin.argv"
+    export SPAWN_DATABASE_URL="$url"
+    if [ "$loc" = c ]; then
+      export LC_ALL=C PYTHONCOERCECLOCALE=0
+    else
+      unset LC_ALL PYTHONCOERCECLOCALE
+    fi
+    rc=0
+    deploy_with_db /usr/bin/python3 "$R4/r15-byterec.py" "$bin" \
+      > "$R4/$label-$loc.out" 2> "$R4/$label-$loc.err" || rc=$?
+    unset LC_ALL PYTHONCOERCECLOCALE
+    if [ "$rc" -ne 0 ]; then
+      r15_bad "$tag deploy_with_db rc=$rc stderr=$(cat "$R4/$label-$loc.err" 2>/dev/null)"
+      continue
+    fi
+    if [ ! -s "$bin" ] || [ ! -s "$bin.argv" ]; then
+      r15_bad "$tag recorder outputs missing"
+      continue
+    fi
+    r15_py_assert "$tag: child os.environb PGPASSWORD exact $wanthex, timeout 10, clean argv, no U+FFFD/secret leak" \
+      "$R4/r15-bytecheck.py" "$bin" "$bin.argv" "$wanthex" "$clean" "$@"
+  done
+  unset SPAWN_DATABASE_URL
+}
+r15_byte_fail() { # <label> <url>
+  local label=$1 url=$2
+  local bin="$R4/fail-$label.bin"
+  rm -f "$bin" "$bin.argv"
+  export SPAWN_DATABASE_URL="$url"
+  local rc=0
+  deploy_with_db /usr/bin/python3 "$R4/r15-byterec.py" "$bin" \
+    >/dev/null 2> "$R4/fail-$label.err" || rc=$?
+  unset SPAWN_DATABASE_URL
+  if [ "$rc" -eq 1 ] && [ ! -e "$bin" ]; then
+    r15_ok "R15-4 fail $label: rc1 and the byte recorder never exec'd"
+  else
+    r15_bad "R15-4 fail $label: rc=$rc recorder=$([ -e "$bin" ] && echo ran || echo absent) err=$(cat "$R4/fail-$label.err" 2>/dev/null)"
+  fi
+}
+r15_byte_case D1-userinfo-bytes \
+  'postgres://r15u:%ff%80+a%26b@127.0.0.1:56460/r15db' \
+  'ff802b612662' 'postgres://r15u@127.0.0.1:56460/r15db' '%ff%80+a%26b'
+r15_byte_case D2-query-bytes \
+  'postgres://r15u@127.0.0.1:56460/r15db?password=%ff%80+a%26b' \
+  'ff802b612662' 'postgres://r15u@127.0.0.1:56460/r15db' '%ff%80+a%26b'
+r15_byte_case D3-utf8-preserved \
+  'postgres://r15u:pass%c3%a9@127.0.0.1:56460/r15db' \
+  '70617373c3a9' 'postgres://r15u@127.0.0.1:56460/r15db' '%c3%a9'
+r15_rawpw=$'\xff\x80+a&b'
+r15_byte_case D5-conninfo-raw-bytes \
+  "host=127.0.0.1 port=56460 dbname=r15db password=$r15_rawpw" \
+  'ff802b612662' "host='127.0.0.1' port='56460' dbname='r15db'"
+r15_byte_fail F1-encoded-uppercase-P-key \
+  'postgres://r15u@127.0.0.1:56460/r15db?%50assword=x'
+r15_byte_fail F2-nul-query \
+  'postgres://r15u@127.0.0.1:56460/r15db?password=%00'
+r15_byte_fail F3-nul-userinfo \
+  'postgres://r15u:%00@127.0.0.1:56460/r15db'
+r15_byte_fail F4-whitespace-url '   '
+
+# === R15-5: P2-1 guarded exec under tight ulimit + errexit ================
+R5=$W/r15-5
+mkdir -p "$R5"
+printf 'SPAWN_R15_KEY=127.0.0.1:9999\n' > "$R5/good.env"
+chmod 600 "$R5/good.env"
+cat > "$W/r15-p21-child.sh" <<'R15P21CHILD'
+#!/bin/bash
+# R15 P2-1: the guarded dynamic-FD opens must classify FD-allocation failure
+# as rc1 under set -euo pipefail + ulimit -n 10 instead of killing the shell;
+# the caller latches; stderr must remain usable afterwards.
+set -euo pipefail
+MODE=$1; PYFN=$2; READFN=$3; LOADFN=$4; GOOD=$5
+ulimit -n 10
+# shellcheck disable=SC1090
+. "$PYFN"
+if [ "$MODE" = reader ]; then
+  # shellcheck disable=SC1090
+  . "$READFN"
+  out=""; found=""; latch=0
+  read_env_var_from_file "$GOOD" SPAWN_R15_KEY out found || latch=$?
+  printf 'P21_READER_RC=%s OUT=[%s] FOUND=[%s] READER_LATCH=%s\n' "$latch" "$out" "$found" "$latch"
+else
+  # shellcheck disable=SC1090
+  . "$LOADFN"
+  spawn_env_failed=0
+  rc=0
+  if load_checked_env_file "$GOOD"; then
+    rc=0
+  else
+    rc=$?
+    spawn_env_failed=1
+  fi
+  printf 'P21_LOADER_RC=%s SPAWN_ENV_FAILED=%s KEY=[%s]\n' \
+    "$rc" "$spawn_env_failed" "${SPAWN_R15_KEY-<unset>}"
+fi
+echo "P21_STDERR_ALIVE" >&2
+exit 0
+R15P21CHILD
+chmod +x "$W/r15-p21-child.sh"
+timeout 15 bash "$W/r15-p21-child.sh" reader "$pyfn" "$readfn" "$loadfn" "$R5/good.env" \
+  > "$R5/reader.out" 2> "$R5/reader.err"
+r15_eq 0 "$?" "R15-5 reader tight-FD child process exits 0 (guard handled inside)"
+if grep -q '^P21_READER_RC=1 OUT=\[\] FOUND=\[0\] READER_LATCH=1$' "$R5/reader.out"; then
+  r15_ok "R15-5 guarded reader returns 1, resets out/found and the caller latch=1"
+else
+  r15_bad "R15-5 reader result wrong: $(cat "$R5/reader.out")"
+fi
+if grep -q 'redirection error' "$R5/reader.err" && grep -q 'Invalid argument' "$R5/reader.err"; then
+  r15_ok "R15-5 reader probe really hit the tight-FD redirection failure"
+else
+  r15_bad "R15-5 reader FD diagnostic absent: $(cat "$R5/reader.err")"
+fi
+if grep -q '^P21_STDERR_ALIVE$' "$R5/reader.err"; then
+  r15_ok "R15-5 reader shell stderr stays alive after the guarded exec failure"
+else
+  r15_bad "R15-5 reader stderr not alive: $(cat "$R5/reader.err")"
+fi
+timeout 15 bash "$W/r15-p21-child.sh" loader "$pyfn" "$readfn" "$loadfn" "$R5/good.env" \
+  > "$R5/loader.out" 2> "$R5/loader.err"
+r15_eq 0 "$?" "R15-5 loader tight-FD child process exits 0 (guard handled inside)"
+if grep -q '^P21_LOADER_RC=1 SPAWN_ENV_FAILED=1 KEY=\[<unset>\]$' "$R5/loader.out"; then
+  r15_ok "R15-5 guarded loader returns 1, latches spawn_env_failed=1 and exports nothing"
+else
+  r15_bad "R15-5 loader result wrong: $(cat "$R5/loader.out")"
+fi
+if grep -q 'redirection error' "$R5/loader.err" && grep -q 'Invalid argument' "$R5/loader.err"; then
+  r15_ok "R15-5 loader probe really hit the tight-FD redirection failure"
+else
+  r15_bad "R15-5 loader FD diagnostic absent: $(cat "$R5/loader.err")"
+fi
+if grep -q '^P21_STDERR_ALIVE$' "$R5/loader.err"; then
+  r15_ok "R15-5 loader shell stderr stays alive after the guarded exec failure"
+else
+  r15_bad "R15-5 loader stderr not alive: $(cat "$R5/loader.err")"
+fi
+
+# === summary ===============================================================
+if [ "$r15_fail" -ne 0 ]; then
+  echo "r15-selftest: FAILURES above ($r15_fail), assertions run=$r15_n"
+  exit 1
+fi
+echo "r15-selftest: all $r15_n R15 teeth passed (R15-1 rues rc3/rc1 classification; R15-2 five read sites + trap continuation; R15-3 whitespace creds; R15-4 byte-exact DB password x2 locales + conninfo + fails; R15-5 tight-FD guarded execs)"
+R15SELF
+check "R15 behavioral: R15-1..R15-5 Mac24 Codex High CR R14 closure teeth (110 assertions against the extracted real bodies plus whole-deploy.sh sourcing children: P1-1 rues rc3/rc1 classification + five restart read sites propagate || return with EXIT-trap continuation; P1-2 whitespace-only creds fail dump/exec/loader; P1-3 byte-exact DB password x2 locales + conninfo + four fails; P2-1 tight-FD guarded opens)" \
+  bash "$r5_tmpd/r15-selftest.sh" "$r5_tmpd/r15-work" "$repo" "$r5_tmpd/r12-check-env-python.fn" "$r5_tmpd/r8-read.fn" "$r5_tmpd/r11-load-env.fn" "$r5_tmpd/r14-dbexec.fn"
+
+# --- R15 static pins: P1-1 read_unit_env_setting classification + propagation
+check "R15-P1-1 pin: the old [ ! -f ]/[ ! -r ] pre-skip is deleted from read_unit_env_setting" \
+  bash -c '! grep -qF "if [ ! -f \"\$rues_file\" ] || [ ! -r \"\$rues_file\" ]; then continue; fi" "$1"' _ "$r10_deploy"
+check "R15-P1-1 pin: read_unit_env_setting emits the exact fail-closed diagnostic format on reader rc!=3" \
+  grep -qF 'deploy: precheck failed: cannot read %s from %s (reader exit %s)' "$r10_deploy"
+check "R15-P1-1 pin: restart_legacy_rollback_units initializes serve/gw/jev address out-vars plus rc" \
+  grep -qF 'local serve_addr="" gw_addr="" jev_addr="" rc' "$r10_deploy"
+check "R15-P1-1 pin: restart_go_uds initializes runtime/core/out vars and the edge/gw address out-vars" \
+  grep -qF 'local runtime_dir core_sock out_sock edge_addr="" gw_addr=""' "$r10_deploy"
+check "R15-P1-1 pin: legacy spawn-serve read propagates failure with || return" \
+  grep -qF 'SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return' "$r10_deploy"
+check "R15-P1-1 pin: legacy spawn-jev-relay read propagates failure with || return" \
+  grep -qF 'JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return' "$r10_deploy"
+check "R15-P1-1 pin: go spawn-node-edge read propagates failure with || return" \
+  grep -qF 'SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return' "$r10_deploy"
+check "R15-P1-1 pin: both gateway reads (legacy spawn-node-gateway + go spawn-node-gw) carry the gw_addr || return suffix" \
+  bash -c 'n=$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$1"); [ "$n" -eq 2 ]' _ "$r10_deploy"
+check "R15-P1-1 pin: the rues caller captures rues_rc, maps rc3 to continue and returns 1 otherwise" \
+  bash -c 'grep -qF "local rues_rc=\$?" "$1" && grep -qF "if [ \"\$rues_rc\" -eq 3 ]; then continue; fi" "$1" && grep -qF "return 1" "$1"' _ "$r10_deploy"
+
+# --- R15 static pins: P1-2 unified whitespace/blank DB-source gate --------
+check "R15-P1-2 pin: resolve_deploy_pairs resolves the winning source once (credential secret or file URL)" \
+  grep -qF 'db_source = secret if cred_status == "ok" else db_url' "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-2 pin: one non-blank gate rejects None and whitespace-only sources on BOTH branches" \
+  grep -qF 'if db_source is None or not db_source.strip():' "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-2 pin: credential load status err still returns None before any source resolution" \
+  bash -c 'grep -qF "cred_status, secret = load_credential_secret(cred_dir)" "$1" && grep -qF "if cred_status == \"err\":" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+
+# --- R15 static pins: P1-3 byte-exact DB password path ---------------------
+check "R15-P1-3 pin: _pg_unquote_bytes uses unquote_to_bytes and rejects decoded NUL" \
+  bash -c 'grep -qF "def _pg_unquote_bytes(raw):" "$1" && grep -qF "urllib.parse.unquote_to_bytes(raw)" "$1" && grep -qF "if b\"\x00\" in dec:" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3 pin: URI query keys are byte-decoded; exact password captured; case variants fail closed" \
+  bash -c 'grep -qF "k_bytes = urllib.parse.unquote_to_bytes(k_raw)" "$1" && grep -qF "if k_bytes == b\"password\":" "$1" && grep -qF "if k_bytes.lower() == b\"password\":" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3 pin: conninfo password crosses to bytes via os.fsencode" \
+  grep -qF 'pg_pass_bytes = os.fsencode(pg_pass) if pg_pass is not None else None' "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3 pin: mode_db_exec builds the bytes env, 10s timeout, set/pop PGPASSWORD and execvpe with -w -d" \
+  bash -c 'grep -qF "envb = dict(os.environb)" "$1" && grep -qF "envb[b\"PGCONNECT_TIMEOUT\"] = b\"10\"" "$1" && grep -qF "envb[b\"PGPASSWORD\"] = pg_pass" "$1" && grep -qF "envb.pop(b\"PGPASSWORD\", None)" "$1" && grep -qF "os.execvpe(cmd[0], cmd + [\"-w\", \"-d\", clean_url], envb)" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+check "R15-P1-3 pin: the old str round-trip _pg_unquote, unquote(raw) and env[\"PGPASSWORD\"] assignment are gone" \
+  bash -c '! grep -qF "def _pg_unquote(" "$1" && ! grep -qF "urllib.parse.unquote(raw)" "$1" && ! grep -qF "env[\"PGPASSWORD\"] = pg_pass" "$1"' _ "$r5_tmpd/r12-check-env-python.fn"
+
+# --- R15 static pins: P2-1 guarded dynamic-FD opens ------------------------
+check "R15-P2-1 pin: reader declares _rev_fd/_rev_pid and guards the dynamic-FD open with if ! exec" \
+  bash -c 'grep -qF "local _rev_fd=\"\" _rev_pid=\"\"" "$1" && grep -qF "if ! exec {_rev_fd}< <(checked_env_python --get \"\$file\" \"\$key\" 2>/dev/null); then" "$1" && grep -qF "_rev_pid=\$!" "$1"' _ "$r10_deploy"
+check "R15-P2-1 pin: loader declares _lce_fd/_lce_pid/_lce_rc/_lce_read_ok and guards its dump open" \
+  bash -c 'grep -qF "local _lce_fd=\"\" _lce_pid=\"\" _lce_rc=0 _lce_read_ok=1" "$1" && grep -qF "if ! exec {_lce_fd}< <(checked_env_python --dump \"\$_lce_file\" 2>/dev/null); then" "$1" && grep -qF "_lce_pid=\$!" "$1"' _ "$r10_deploy"
+check "R15-P2-1 pin: neither guarded producer line has a second outer 2>/dev/null after the process substitution" \
+  bash -c '! grep -qF "--get \"\$file\" \"\$key\") 2>/dev/null" "$1" && ! grep -qF "--dump \"\$_lce_file\") 2>/dev/null" "$1"' _ "$r10_deploy"
+
+# --- R15 static pins: P2-2 README honest parity/stricter-guard documentation
+check "R15-P2-2 README pin: Round 15 closure banner, the 110-assertion suite and R15-1..R15-5 teeth map" \
+  bash -c 'grep -qF "Round 15 (Mac24 Codex High CR R14 closure)" "$1" && grep -qF "110-assertion" "$1" && grep -qF "R15-1..R15-5" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: Rust parity reference config.rs:26-85 with two-step symlink_metadata/fs::read and no caps" \
+  bash -c 'n=$(grep -cF "crates/spawn-cli/src/config.rs:26-85" "$1"); [ "$n" -ge 2 ] && grep -qF "symlink_metadata" "$1" && grep -qF "fs::read" "$1" && grep -qF "64 KiB" "$1" && grep -qF "1 MiB" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: P1-1 exact diagnostic and both guarded-exec shapes with producer PIDs are documented" \
+  bash -c 'grep -qF "deploy: precheck failed: cannot read <key> from <file> (reader exit <rc>)" "$1" && grep -qF "if ! exec {_rev_fd}<" "$1" && grep -qF "if ! exec {_lce_fd}<" "$1" && grep -qF "_rev_pid=\$!" "$1" && grep -qF "_lce_pid=\$!" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: P1-2 whitespace credential examples and the deliberate db_source.strip() tightening are documented" \
+  bash -c 'grep -qF "db_source.strip()" "$1" && grep -qF "\"   \n\"" "$1" && grep -qF "\"\t \n\"" "$1" && grep -qF "spawn_env_failed=1" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: P1-3 byte fidelity, C locale, U+FFFD bytes and %50assword rejection are documented" \
+  bash -c 'grep -qF "unquote_to_bytes" "$1" && grep -qF "os.environb" "$1" && grep -qF "LC_ALL=C PYTHONCOERCECLOCALE=0" "$1" && grep -qF "ff 80 2b 61 26 62" "$1" && grep -qF "ef bf bd" "$1" && grep -qF "%50assword" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: P2-1 tight-FD ulimit tooth and the exact shell diagnostic are documented" \
+  bash -c 'grep -qF "ulimit -n 10" "$1" && grep -qF "redirection error: cannot duplicate fd" "$1"' _ "$r10_readme"
+check "R15-P2-2 README pin: stricter single-FD O_NOFOLLOW/fstat guards are contrasted with the Rust parity contract" \
+  bash -c 'grep -qF "O_RDONLY|O_NONBLOCK|O_NOFOLLOW" "$1" && grep -qF "S_ISREG" "$1" && grep -qF "strictly stricter" "$1"' _ "$r10_readme"
 
 echo "== R10 static pins done =="
 

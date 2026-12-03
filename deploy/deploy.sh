@@ -629,8 +629,16 @@ def resolve_deploy_pairs(pairs):
         bytes) -> None: the caller exits 1, never falling back;
       * status "ok" -> SPAWN_DATABASE_URL is set to the credential secret
         (config.rs database_url_secret preference), replacing any file URL;
-      * status "none" -> the file's last SPAWN_DATABASE_URL must exist and
-        be non-blank (bool(val.strip())), else None.
+      * status "none" -> the file's last SPAWN_DATABASE_URL is the source.
+
+    R15 P1-2: the SAME non-blank gate (`db_source.strip()`) is applied to
+    the WINNING source in BOTH branches, so a whitespace-only credential
+    secret (`"   \n"`, `"\t \n"`, ...) — which load_credential_secret's
+    Rust-parity empty/control checks accept as a non-empty UTF-8 string —
+    fails resolution exactly like a blank file URL, in both --dump (the
+    startup load latches spawn_env_failed and never sets spawn_env_loaded)
+    and --exec (the child is never launched), matching --db-exec's own
+    whitespace URL rejection.
 
     CREDENTIALS_DIRECTORY itself never matches the allowlist, so it is never
     emitted in the dump stream and never applied to the --exec child env;
@@ -648,12 +656,11 @@ def resolve_deploy_pairs(pairs):
     cred_status, secret = load_credential_secret(cred_dir)
     if cred_status == "err":
         return None
-    if cred_status == "ok":
-        db_source = secret
-    else:
-        if db_url is None or not db_url.strip():
-            return None
-        db_source = db_url
+    # R15 P1-2: one resolution expression and one non-blank gate for the
+    # winning source (credential secret when present, else the file URL).
+    db_source = secret if cred_status == "ok" else db_url
+    if db_source is None or not db_source.strip():
+        return None
     resolved = []
     db_emitted = False
     for key, value in pairs:
@@ -865,32 +872,42 @@ def mode_exec(path, rest):
     return 127
 
 
-def _pg_unquote(raw):
-    """Percent-decode one URI component WITHOUT plus-to-space (R14 P1-7).
+def _pg_unquote_bytes(raw):
+    """Percent-decode one URI component to its EXACT raw bytes (R15 P1-3).
 
-    `+` is a literal character in a URI password (libpq does not form-decode
-    the userinfo/query); reject a decoded NUL. Returns None on NUL.
+    ``urllib.parse.unquote_to_bytes`` maps every ``%xx`` escape straight to
+    the byte ``0xx`` without a UTF-8 decode/re-encode round trip, so a
+    non-UTF-8 password such as ``%ff%80`` survives as ``b"\\xff\\x80"``
+    instead of becoming the U+FFFD replacement character (which a later
+    ``.encode()`` would turn into the three bytes ``ef bf bd``). Valid
+    UTF-8 escapes (e.g. ``%c3%a9``) decode to the same UTF-8 bytes. ``+``
+    is deliberately NOT form-decoded: libpq keeps it a literal ``+`` in
+    userinfo/query. A decoded NUL byte rejects the component (None).
     """
-    dec = urllib.parse.unquote(raw)
-    if "\x00" in dec:
+    dec = urllib.parse.unquote_to_bytes(raw)
+    if b"\x00" in dec:
         return None
     return dec
 
 
 def parse_db_uri(url):
-    """Parse a postgres(ql):// URI into (clean_url, pg_pass).
+    """Parse a postgres(ql):// URI into (clean_url, pg_pass_bytes).
 
-    Contract (Mac24 CR R13 P1-7): no `#` fragment split and no
-    unquote_plus; authority is everything up to the first `/` or `?`; the
-    userinfo password is split on the FIRST `:` and percent-decoded; the
-    authority is rebuilt from the raw user name + hostport (the password is
-    gone); query segments are split on `&` then the first `=`, keys are
-    percent-decoded for the password comparison only; exact `password`
-    captures the unquoted value and is omitted; a case-variant password key
-    (`Password`, `PASSWORD`, `%50assword`, ...) fails closed; every other
-    segment is kept verbatim; an empty rebuilt query is dropped. The query
-    password overrides the userinfo password (libpq precedence). Returns
-    None for any malformed/NUL input.
+    Contract (Mac24 CR R13 P1-7, R15 P1-3 byte preservation): no `#`
+    fragment split and no unquote_plus; authority is everything up to the
+    first `/` or `?`; the userinfo password is split on the FIRST `:` and
+    percent-decoded to EXACT bytes via `_pg_unquote_bytes`
+    (`unquote_to_bytes`, so `%ff` stays `b"\\xff"` with no U+FFFD
+    replacement); the authority is rebuilt from the raw user name +
+    hostport (the password is gone); query segments are split on `&` then
+    the first `=`, keys are percent-decoded to bytes for the password
+    comparison only; exact `b"password"` captures the byte-unquoted value
+    and is omitted; a case-variant password key (`Password`, `PASSWORD`,
+    `%50assword`, ...) fails closed; every other segment is kept verbatim;
+    an empty rebuilt query is dropped. The query password overrides the
+    userinfo password (libpq precedence). The returned password is
+    `bytes | None` so `mode_db_exec` can place it in `os.environb`
+    untouched. Returns None for any malformed/NUL input.
     """
     match = re.match(r"^(postgres(?:ql)?://)(.*)$", url, re.DOTALL)
     if match is None:
@@ -924,7 +941,7 @@ def parse_db_uri(url):
         userinfo, hostport = authority.rsplit("@", 1)
         if ":" in userinfo:
             user, raw_pass = userinfo.split(":", 1)
-            decoded_pass = _pg_unquote(raw_pass)
+            decoded_pass = _pg_unquote_bytes(raw_pass)
             if decoded_pass is None:
                 return None
             userinfo_pass = decoded_pass
@@ -937,16 +954,16 @@ def parse_db_uri(url):
         for segment in query.split("&"):
             if "=" in segment:
                 k_raw, v_raw = segment.split("=", 1)
-                k_dec = urllib.parse.unquote(k_raw)
-                if "\x00" in k_dec:
+                k_bytes = urllib.parse.unquote_to_bytes(k_raw)
+                if b"\x00" in k_bytes:
                     return None
-                if k_dec == "password":
-                    decoded_pass = _pg_unquote(v_raw)
+                if k_bytes == b"password":
+                    decoded_pass = _pg_unquote_bytes(v_raw)
                     if decoded_pass is None:
                         return None
                     query_pass = decoded_pass
                     continue
-                if k_dec.lower() == "password":
+                if k_bytes.lower() == b"password":
                     return None
             kept_segments.append(segment)
     query_clean = "&".join(kept_segments)
@@ -970,7 +987,10 @@ def parse_db_conninfo(text):
     omitted from the reconstructed clean conninfo; any case-variant
     password keyword fails closed. Every surviving value is re-quoted with
     proper libpq escaping so the appended `-d` argument is a safe clean
-    conninfo. Returns (clean_conninfo, pg_pass) or None.
+    conninfo. Returns (clean_conninfo, pg_pass_bytes) or None: the captured
+    password str is encoded with `os.fsencode` (surrogateescape round-trips
+    raw non-UTF-8 environment bytes) so both parsers hand `mode_db_exec` a
+    `bytes | None` for the `os.environb` PGPASSWORD.
     """
     ws = " \t\r\n\v\f"
     n = len(text)
@@ -1048,7 +1068,10 @@ def parse_db_conninfo(text):
     for keyword, value in clean_pairs:
         quoted = "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
         parts.append(keyword + "=" + quoted)
-    return " ".join(parts), pg_pass
+    # R15 P1-3: return the password as raw bytes so mode_db_exec can set
+    # PGPASSWORD in os.environb without a UTF-8 round trip.
+    pg_pass_bytes = os.fsencode(pg_pass) if pg_pass is not None else None
+    return " ".join(parts), pg_pass_bytes
 
 
 def mode_db_exec(cmd):
@@ -1058,8 +1081,11 @@ def mode_db_exec(cmd):
     environment (the bash startup scrub + load already established it from
     spawn.env/credential). Empty/whitespace/NUL input, an unparseable target
     or a clean result that is empty or starts with `-` all exit 1. The
-    password is handed to the child via PGPASSWORD (never the argv URL);
-    PGCONNECT_TIMEOUT=10 is forced; the client is appended `-w -d <clean>`.
+    password is handed to the child via PGPASSWORD as RAW BYTES through
+    `os.environb` (R15 P1-3: a percent-encoded non-UTF-8 password such as
+    `%ff%80` reaches the child's `os.environb[b"PGPASSWORD"]` exactly, with
+    no U+FFFD replacement); PGCONNECT_TIMEOUT=10 is forced; the client is
+    appended `-w -d <clean>`.
     """
     if not cmd:
         return 127
@@ -1075,14 +1101,17 @@ def mode_db_exec(cmd):
     clean_url, pg_pass = parsed
     if not clean_url or clean_url.startswith("-"):
         return 1
-    env = dict(os.environ)
-    env["PGCONNECT_TIMEOUT"] = "10"
+    # R15 P1-3: a bytes environment preserves the exact decoded password
+    # bytes across execve; str env would UTF-8-encode a decoded str and the
+    # byte parser deliberately never produced a replacement-decoded str.
+    envb = dict(os.environb)
+    envb[b"PGCONNECT_TIMEOUT"] = b"10"
     if pg_pass is not None:
-        env["PGPASSWORD"] = pg_pass
+        envb[b"PGPASSWORD"] = pg_pass
     else:
-        env.pop("PGPASSWORD", None)
+        envb.pop(b"PGPASSWORD", None)
     try:
-        os.execvpe(cmd[0], cmd + ["-w", "-d", clean_url], env)
+        os.execvpe(cmd[0], cmd + ["-w", "-d", clean_url], envb)
     except OSError:
         return 127
     return 127
@@ -1139,8 +1168,18 @@ PY
 read_env_var_from_file() {
   local file=$1 key=$2 out_var=$3 found_var=${4-}
   local _rev_state="" _rev_value="" _rev_end="" _rev_rc=0
-  local _rev_fd _rev_pid
-  exec {_rev_fd}< <(checked_env_python --get "$file" "$key" 2>/dev/null)
+  local _rev_fd="" _rev_pid=""
+  # R15 P2-1: the dynamic-FD open itself is guarded. If FD allocation or the
+  # process-substitution pipe fails (e.g. a tight ulimit -n), classify the
+  # read as rc 1 (out/found reset) instead of letting a bare failing `exec`
+  # trip errexit and kill the whole deploy shell. The outer exec carries NO
+  # `2>/dev/null` (see the footgun note below); only the producer's stderr is
+  # discarded by the inner redirect.
+  if ! exec {_rev_fd}< <(checked_env_python --get "$file" "$key" 2>/dev/null); then
+    printf -v "$out_var" '%s' ''
+    if [ -n "$found_var" ]; then printf -v "$found_var" '%s' '0'; fi
+    return 1
+  fi
   _rev_pid=$!
   IFS= read -r -d '' _rev_state <&"$_rev_fd" || _rev_state=""
   IFS= read -r -d '' _rev_value <&"$_rev_fd" || _rev_value=""
@@ -1807,7 +1846,14 @@ read_unit_env_setting() {
     done
   done
   for rues_file in ${rues_files[@]+"${rues_files[@]}"}; do
-    if [ ! -f "$rues_file" ] || [ ! -r "$rues_file" ]; then continue; fi
+    # R15 P1-1: NO `[ ! -f ] || [ ! -r ]` pre-skip here. The unified
+    # read_env_var_from_file engine classifies EVERY path directly: rc 3
+    # (missing/ENOENT, incl. a dangling symlink) -> continue; rc 0 ->
+    # adopt a non-empty value; ANY other nonzero (rc 1: chmod-000
+    # unreadable, FIFO/dir/socket, corrupt/NUL/non-UTF-8/oversized file or
+    # producer failure) -> the block below emits the stderr diagnostic and
+    # returns 1, so the restart call sites' `|| return` propagates the
+    # failure instead of silently keeping the default address.
     rues_found=""
     read_env_var_from_file "$rues_file" "$rues_key" rues_found || {
       local rues_rc=$?
@@ -2412,8 +2458,13 @@ stop_phase2_units_if_active() {
 # each optional credential watcher is restarted where it is in use
 # (restart_if_installed).
 restart_legacy_rollback_units() {
-  local serve_addr gw_addr jev_addr rc
-  read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr
+  # R15 P1-1: the address out-vars start empty and EVERY read_unit_env_setting
+  # call appends `|| return`, so a fail-closed rc1 from a unit EnvironmentFile
+  # (unreadable/FIFO/corrupt) propagates out of this restart step under
+  # `set +e -u` as well as errexit; the caller's on_exit trap still runs
+  # release_hold + record_finished.
+  local serve_addr="" gw_addr="" jev_addr="" rc
+  read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
   wait_for_unit_http_ready spawn-serve.service "$serve_addr" / "$core_sock_timeout_secs" || return
   rc=0
   systemctl --user restart spawn-node-gateway.service || rc=$?
@@ -2421,7 +2472,7 @@ restart_legacy_rollback_units() {
   0)
     say "restarted legacy unit spawn-node-gateway.service"
     read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
-      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
+      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
     wait_for_unit_http_ready spawn-node-gateway.service "$gw_addr" / "$core_sock_timeout_secs" || return
     ;;
   5) say "legacy unit spawn-node-gateway.service is not installed (skipped on rollback)" ;;
@@ -2432,7 +2483,7 @@ restart_legacy_rollback_units() {
   case $rc in
   0)
     say "restarted legacy unit spawn-jev-relay.service"
-    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr
+    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
     wait_for_unit_http_ready spawn-jev-relay.service "$jev_addr" /healthz "$core_sock_timeout_secs" 200 || return
     ;;
   5) say "legacy unit spawn-jev-relay.service is not installed (skipped on rollback)" ;;
@@ -2456,7 +2507,11 @@ restart_legacy() {
 # cutover there, with the rollback marker kept once a legacy front may be
 # stopped, so the next legacy deploy brings the legacy fronts back.
 restart_go_uds() {
-  local runtime_dir core_sock out_sock edge_addr gw_addr
+  # R15 P1-1: the address out-vars start empty and both
+  # read_unit_env_setting calls append `|| return`, so an unreadable/FIFO
+  # unit EnvironmentFile fails the cutover step instead of probing the
+  # default address against a front that may listen elsewhere.
+  local runtime_dir core_sock out_sock edge_addr="" gw_addr=""
   sync_node_edge_env || return
   runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   core_sock=${SPAWN_CORE_SOCK:-$runtime_dir/spawn/core.sock}
@@ -2487,9 +2542,9 @@ restart_go_uds() {
   restart_if_installed spawn-node-edge.path || return
   systemctl --user restart spawn-loop spawn-integrate || return
   # Each Phase 2 front serving, not merely started.
-  read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr
+  read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return
   read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" \
-    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
+    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
   wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-edge.service "$edge_addr" / "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-gw.service "$gw_addr" / "$core_sock_timeout_secs" || return
@@ -2583,14 +2638,21 @@ check_env_file "$live/spawn.env"
 load_checked_env_file() {
   local _lce_file=$1
   local _lce_count _lce_end _lce_k _lce_value _lce_i _lce_j _lce_decl _lce_attrs
-  local _lce_fd _lce_pid _lce_rc=0 _lce_read_ok=1
+  local _lce_fd="" _lce_pid="" _lce_rc=0 _lce_read_ok=1
   local -a _lce_names=() _lce_values=()
   # R14 P2-2: a dynamic FD for the process substitution plus the producer
   # PID, so the loader waits for checked_env_python and requires BOTH the
   # NUL stream to parse completely (read-ok) AND the producer's exit status
   # to be 0. A silent/stubbed/nonzero --dump can no longer yield a partial
   # or empty export.
-  exec {_lce_fd}< <(checked_env_python --dump "$_lce_file" 2>/dev/null)
+  # R15 P2-1: the open is guarded too — an FD-allocation/pipe failure under
+  # a tight ulimit returns 1 cleanly (the startup caller latches
+  # spawn_env_failed) instead of a bare failing exec killing the shell under
+  # errexit. The outer exec has NO `2>/dev/null` (same stderr footgun as
+  # the reader); only the producer's stderr is redirected.
+  if ! exec {_lce_fd}< <(checked_env_python --dump "$_lce_file" 2>/dev/null); then
+    return 1
+  fi
   _lce_pid=$!
   {
     IFS= read -r -d '' _lce_count <&"$_lce_fd" || _lce_read_ok=0
