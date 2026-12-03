@@ -413,6 +413,13 @@ pub(super) struct TransportAbort {
 }
 
 impl TransportAbort {
+    /// The relay connection id this abort handle addresses. R8 P2-4: the
+    /// serve-side in-flight tracker keys per front connection on this id, so
+    /// pipelined requests sharing one bridge/connection share one count.
+    pub(super) fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
     /// Hold the connection to `deadline`, its stream's (module doc). Call
     /// it before the stream's first byte is written: when this returns the
     /// loop holds the deadline, so no byte of the stream is passed on past
@@ -3502,34 +3509,49 @@ impl Relay {
         Some(Connection::Closing(closing))
     }
 
-    /// One turn of an ordered upgrade handoff: probe a client hang-up, pump
-    /// bridge→client through the grant-line filter with fresh deadline
-    /// checks, and grant the lease once the filtered `101` block (grant
-    /// stripped, empty line forwarded) is complete and fully flushed; fail
-    /// on any socket/timeout/deadline fault.
+    /// One turn of an ordered upgrade handoff, driven by the relay's turn
+    /// clock. Production turns read the real clock at every verdict via
+    /// [`Clocks::now`]; tests inject a scripted clock through
+    /// [`Relay::upgrading_turn_with_clock`] to place the 10 s handshake
+    /// deadline exactly at the pre-send or pre-grant verdict.
     fn upgrading_turn(
+        &mut self,
+        up: Upgrading,
+        client_ready: bool,
+        bridge_ready: bool,
+        _now: Instant,
+    ) -> Option<Connection> {
+        self.upgrading_turn_with_clock(up, client_ready, bridge_ready, &mut Clocks::now)
+    }
+
+    /// Clock-injectable body of [`Relay::upgrading_turn`]. Every handshake
+    /// budget verdict and every deadline read goes through `clock` (R8 P2-1):
+    /// the entry guard, the pre-send verdict after the bridge filter, the
+    /// post-read re-check, the pre-grant verdict and the fallback expiry.
+    fn upgrading_turn_with_clock(
         &mut self,
         mut up: Upgrading,
         client_ready: bool,
         bridge_ready: bool,
-        now: Instant,
+        clock: &mut impl FnMut() -> Clocks,
     ) -> Option<Connection> {
         // R7 P2-6 point (1): the 10 s handshake budget already elapsed before
         // this turn does anything. Refuse Missing (the grant never happened)
         // before any filtered byte is written.
+        let now = clock().monotonic;
         if up.handshake_expired(now) {
             return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
         // R6 P2-1: a tokenized abort deadline (or the bound stream deadline)
         // already expired before this turn does anything: refuse the handoff
         // Severed immediately, before any filtered byte is written.
-        if up.open.any_deadline_expired(Clocks::now()) {
+        if up.open.any_deadline_expired(clock()) {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
         // Flush queued `101` bytes to the client before waiting/read; the
         // deadline is read afresh immediately before this write.
         if !up.open.down.is_empty()
-            && (up.open.any_deadline_expired(Clocks::now())
+            && (up.open.any_deadline_expired(clock())
                 || up.open.down.flush(&up.open.client).is_err())
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
@@ -3590,12 +3612,13 @@ impl Relay {
                     let filtered = up.filter.feed(chunk);
                     // Fresh deadline verdict immediately before the direct
                     // client write (R6 P2-1: includes tokenized aborts).
-                    if up.open.any_deadline_expired(Clocks::now()) {
+                    if up.open.any_deadline_expired(clock()) {
                         return self.upgrade_fail(up, UpgradeRefused::Severed);
                     }
                     // R7 P2-6 point (2): re-check the handshake budget on the
                     // fresh turn clock immediately before writing filtered
                     // 101 bytes to the client.
+                    let now = clock().monotonic;
                     if up.handshake_expired(now) {
                         return self.upgrade_fail(up, UpgradeRefused::Missing);
                     }
@@ -3611,25 +3634,27 @@ impl Relay {
         // R7 P2-6 point (3): the handshake budget may have elapsed while the
         // bridge read/filter/send above ran; fail before flushing a partial
         // 101 tail to the client.
+        let now = clock().monotonic;
         if up.handshake_expired(now) {
             return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
         // Flush the tail a partial direct write left, again with a fresh
         // deadline check before the write (R6 P2-1: tokenized aborts too).
         if !up.open.down.is_empty()
-            && (up.open.any_deadline_expired(Clocks::now())
+            && (up.open.any_deadline_expired(clock())
                 || up.open.down.flush(&up.open.client).is_err())
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
         // R6 P2-1: never grant the lease if a deadline fired while the
         // filtered block was completing/flushing.
-        if up.open.any_deadline_expired(Clocks::now()) {
+        if up.open.any_deadline_expired(clock()) {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
         // R7 P2-6 point (4): final handshake-budget verdict immediately
         // before the grant. The post-grant check below remains as a backstop
         // for the clock value carried into the turn.
+        let now = clock().monotonic;
         if up.handshake_expired(now) {
             return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
@@ -3639,7 +3664,7 @@ impl Relay {
         if up.filter.complete() && up.open.down.is_empty() {
             return self.upgrade_grant(up);
         }
-        if now.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT {
+        if clock().monotonic.saturating_duration_since(up.started) >= UPGRADE_HANDSHAKE_TIMEOUT {
             return self.upgrade_fail(up, UpgradeRefused::Missing);
         }
         Some(Connection::Upgrading(up))

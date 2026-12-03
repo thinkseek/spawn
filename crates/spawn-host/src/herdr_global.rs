@@ -4011,7 +4011,6 @@ time.sleep(30)
         }
         .into_error("terminal.attach");
         assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
-        eprintln!("R5 single-pass refusal message: {:?}", err.message);
         assert_qa460_r3_refusal_contract(&err.message);
     }
 
@@ -4063,7 +4062,6 @@ time.sleep(30)
         let err = HerdrAttachStream::open(&sock, "qa460host", 80, 24)
             .expect_err("JSON-RPC error must fail open");
         assert_eq!(err.kind, GlobalErrorKind::StateConflict, "{err}");
-        eprintln!("R5 framed refusal message: {:?}", err.message);
         assert_qa460_r3_refusal_contract(&err.message);
         srv.join().expect("mock herdr thread");
     }

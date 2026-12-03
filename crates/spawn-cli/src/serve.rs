@@ -917,12 +917,16 @@ fn serve_requests_with_queue(
     streams: &Arc<Slots>,
 ) -> std::io::Error {
     let handler = Arc::clone(shared);
+    // R8 P2-4: one per-front-connection in-flight tracker for the whole
+    // receive loop; the busy-refusal pool shares it so a pipelined request
+    // behind a held one is shed instead of queueing behind the ordered writer.
+    let in_flight = Arc::new(ConnectionInFlight::new());
     let queue = workers::Workers::start(
         workers,
         queue_cap,
         "serve-request",
-        move |request: Request| {
-            if let Err(error) = handle_captured(request, &handler) {
+        move |guarded: GuardedRequest| {
+            if let Err(error) = handle_captured(guarded.request, &handler) {
                 eprintln!("serve: {error}");
             }
         },
@@ -930,7 +934,7 @@ fn serve_requests_with_queue(
     let mut refusals = Refusals::default();
     // R4 WI-3: 503 overload refusals have their own bounded queue and
     // worker pool, separate from the strictly-403 past-the-listener queue.
-    let mut busy = BusyRefusals::default();
+    let mut busy = BusyRefusals::new(Arc::clone(&in_flight));
     loop {
         let request = match server.recv() {
             Ok(request) => request,
@@ -963,8 +967,18 @@ fn serve_requests_with_queue(
             refusals.refuse(request);
             continue;
         };
-        if stream::is_stream(&request) {
-            let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
+        // R8 P2-4: the receive-loop guard counts this request on its front
+        // connection for its whole admitted lifetime. It travels inside
+        // [`GuardedRequest`] into the worker/stream thread; on a refusal
+        // path it is dropped BEFORE `busy.refuse` so the idle check sees only
+        // earlier in-flight requests on the same connection.
+        let guarded = GuardedRequest {
+            request,
+            _in_flight: in_flight.enter(client.abort.connection_id()),
+        };
+        if stream::is_stream(&guarded.request) {
+            let taken =
+                Slots::take_from(streams, shared.peer(&guarded.request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
                 // Off-loop 503: the BusyRefusals worker writes the exact
                 // existing busy body (per-address vs global) and owns the
@@ -973,7 +987,13 @@ fn serve_requests_with_queue(
                 // inline. R4 WI-1: the #448 overload capture is preserved on
                 // this stream-slot exhaustion path.
                 capture_overload();
-                busy.refuse(BusyItem {
+                let GuardedRequest {
+                    request,
+                    _in_flight: receive_guard,
+                } = guarded;
+                // Drop THIS request's own count before the idle decision.
+                drop(receive_guard);
+                busy.refuse(BusyRequest {
                     request,
                     reply: BusyReply::Stream(taken.err()),
                     abort: client.abort.clone(),
@@ -983,11 +1003,18 @@ fn serve_requests_with_queue(
             let shared = Arc::clone(shared);
             // R2 P2#5: keep the route for the rare thread-spawn failure,
             // which happens before `handle_captured` can open its scope.
-            let route = request.url().to_owned();
+            let route = guarded.request.url().to_owned();
             let spawned = std::thread::Builder::new()
                 .name("serve-stream".to_string())
                 .spawn(move || {
                     let _slot = slot;
+                    // Move the whole GuardedRequest in: the in-flight guard
+                    // stays alive until handle_captured (and the stream it
+                    // admits) finishes.
+                    let GuardedRequest {
+                        request,
+                        _in_flight: _in_flight_guard,
+                    } = guarded;
                     if let Err(error) = handle_captured(request, &shared) {
                         eprintln!("serve: {error}");
                     }
@@ -1009,17 +1036,28 @@ fn serve_requests_with_queue(
         // validation/auth/open/capacity admission on the worker, and only
         // then spawn their own `serve-attach` session thread inside
         // `attach::handle_stream` (P1-2).
-        if let Err(request) = queue.offer(request) {
-            // Queue full: answer the 503 off-loop on a BusyRefusals worker
-            // with the exact queue-busy body instead of responding inline.
-            // R4 WI-1: the #448 overload capture is preserved on this
-            // queue-full path too.
-            capture_overload();
-            busy.refuse(BusyItem {
-                request,
-                reply: BusyReply::Queue,
-                abort: client.abort,
-            });
+        match queue.offer(guarded) {
+            Ok(()) => {}
+            Err(guarded) => {
+                // Queue full: answer the 503 off-loop on a BusyRefusals
+                // worker with the exact queue-busy body instead of responding
+                // inline. R4 WI-1: the #448 overload capture is preserved on
+                // this queue-full path too.
+                capture_overload();
+                let GuardedRequest {
+                    request,
+                    _in_flight: receive_guard,
+                } = guarded;
+                // Drop THIS request's own count before the idle decision so a
+                // lone overloaded request still gets its queued 503; only a
+                // connection with an EARLIER request still in flight is shed.
+                drop(receive_guard);
+                busy.refuse(BusyRequest {
+                    request,
+                    reply: BusyReply::Queue,
+                    abort: client.abort,
+                });
+            }
         }
     }
 }
@@ -1162,11 +1200,116 @@ const MAX_BUSY_QUEUE: usize = 64;
 /// severed instead.
 const BUSY_REPLY_DEADLINE: Duration = Duration::from_millis(500);
 
-/// One 503 overload item waiting for a [`BusyRefusals`] worker.
+/// R8 P2-4: per-front-connection in-flight counts for the busy-refusal
+/// decision. The key is the relay connection id
+/// ([`transport::TransportAbort::connection_id`]): one front TCP connection
+/// owns exactly one relay connection and one bridge TCP connection, so all
+/// requests pipelined on that front connection share the key even though
+/// tiny_http sees them on one bridge address.
+#[derive(Default)]
+struct ConnectionInFlight {
+    counts: Mutex<HashMap<u64, usize>>,
+}
+
+impl ConnectionInFlight {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take an unconditional guard for `conn_id`: the receive loop holds one
+    /// for every admitted request for the whole time that request is owned
+    /// by a worker, a stream thread, or the refusal path.
+    fn enter(self: &Arc<Self>, conn_id: u64) -> InFlightGuard {
+        self.bump(conn_id, 1);
+        InFlightGuard {
+            tracker: Arc::clone(self),
+            conn_id,
+        }
+    }
+
+    /// Take a guard only when `conn_id` currently has ZERO in-flight
+    /// requests. Returns `None` when the connection already has work under
+    /// way (a pipelined request behind a held one): the caller then sheds
+    /// the new refusal O(1) instead of queueing an answer the ordered
+    /// writer cannot deliver until the earlier request finishes.
+    fn try_enter_if_idle(self: &Arc<Self>, conn_id: u64) -> Option<InFlightGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(conn_id).or_insert(0);
+        if *count != 0 {
+            return None;
+        }
+        *count = 1;
+        Some(InFlightGuard {
+            tracker: Arc::clone(self),
+            conn_id,
+        })
+    }
+
+    fn bump(&self, conn_id: u64, delta: usize) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        *counts.entry(conn_id).or_insert(0) += delta;
+    }
+
+    fn decrement(&self, conn_id: u64) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&conn_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&conn_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self, conn_id: u64) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&conn_id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// RAII count decrement for one [`ConnectionInFlight`] entry.
+struct InFlightGuard {
+    tracker: Arc<ConnectionInFlight>,
+    conn_id: u64,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.tracker.decrement(self.conn_id);
+    }
+}
+
+/// A [`Request`] paired with the receive-loop in-flight guard for its front
+/// connection. `request` is declared FIRST so Rust drops the Request (and its
+/// tiny_http writer) before `_in_flight` decrements the per-connection count,
+/// including on unwind and on spawn/offer failure.
+struct GuardedRequest {
+    request: Request,
+    _in_flight: InFlightGuard,
+}
+
+/// The raw triple a receive loop hands to [`BusyRefusals::refuse`]. The
+/// receive-loop guard for this rejected request is dropped by the caller
+/// BEFORE the call so [`ConnectionInFlight::try_enter_if_idle`] sees only
+/// requests that were already in flight on the connection.
+struct BusyRequest {
+    request: Request,
+    reply: BusyReply,
+    abort: transport::TransportAbort,
+}
+
+/// One 503 overload item waiting for a [`BusyRefusals`] worker. `request`
+/// is declared first so its writer/Request is consumed/dropped before the
+/// in-flight guard's count decrement.
 struct BusyItem {
     request: Request,
     reply: BusyReply,
     abort: transport::TransportAbort,
+    _in_flight: InFlightGuard,
 }
 
 /// The bounded, isolated 503 overload refusal pool (R4 WI-3). It is the
@@ -1177,6 +1320,9 @@ struct BusyRefusals {
     queue: Arc<BusyQueue>,
     /// Threads started so far.
     started: usize,
+    /// R8 P2-4: per-connection in-flight tracker shared with the receive
+    /// loop. `Default` yields a fresh tracker via `Arc::default`.
+    in_flight: Arc<ConnectionInFlight>,
 }
 
 #[derive(Default)]
@@ -1192,12 +1338,43 @@ struct BusyState {
 }
 
 impl BusyRefusals {
-    /// Hand one overload item to the pool. When the queue is already at
-    /// [`MAX_BUSY_QUEUE`], shed it immediately: ask its transport to sever
-    /// the connection within 50 ms (the abort helper waits for the
-    /// Severed gate only briefly) and drop the request. The receive loop
-    /// never blocks and the queue stays bounded.
-    fn refuse(&mut self, item: BusyItem) {
+    fn new(in_flight: Arc<ConnectionInFlight>) -> Self {
+        Self {
+            queue: Arc::new(BusyQueue::default()),
+            started: 0,
+            in_flight,
+        }
+    }
+
+    /// Hand one overload request to the pool. First, if the request's front
+    /// connection already has work in flight (a pipelined request behind a
+    /// held one), shed it immediately: ask its transport to sever within
+    /// 50 ms and drop the raw writer, because the ordered tiny_http writer
+    /// could not deliver this 503 until the earlier request finished and
+    /// queueing would pin a busy worker on a stalled connection. Otherwise
+    /// take an idle guard and enqueue the item; when the queue is already at
+    /// [`MAX_BUSY_QUEUE`], shed it the same O(1) way. The receive loop never
+    /// blocks and the queue stays bounded.
+    fn refuse(&mut self, raw: BusyRequest) {
+        let Some(in_flight) = self.in_flight.try_enter_if_idle(raw.abort.connection_id()) else {
+            let BusyRequest { request, abort, .. } = raw;
+            let severed = abort.abort_within(Duration::from_millis(50));
+            // R5 P1-1: extract the raw writer before dropping the Request so
+            // `Request::drop` does not run tiny_http's blocking synthesized
+            // 500 `respond_impl` path on the severed bridge; dropping the
+            // extracted writer closes the stream O(1).
+            drop(request.into_writer());
+            if !severed {
+                eprintln!("serve: busy refusal on an in-flight connection did not sever in 50 ms");
+            }
+            return;
+        };
+        let item = BusyItem {
+            request: raw.request,
+            reply: raw.reply,
+            abort: raw.abort,
+            _in_flight: in_flight,
+        };
         let mut state = self
             .queue
             .state
@@ -1206,17 +1383,19 @@ impl BusyRefusals {
         if state.waiting.len() >= MAX_BUSY_QUEUE {
             // At cap: do not push. Drop the lock first (the abort ask and
             // its 50 ms gate wait must not hold the queue mutex), then shed
-            // the item O(1): ask its transport to sever within 50 ms and
-            // drop the request. The receive loop never blocks and the queue
+            // the item O(1). The receive loop never blocks and the queue
             // stays bounded.
             drop(state);
-            let BusyItem { abort, request, .. } = item;
+            let BusyItem {
+                abort,
+                request,
+                _in_flight: guard,
+                ..
+            } = item;
             let severed = abort.abort_within(Duration::from_millis(50));
-            // R5 P1-1: extract the raw writer before dropping the Request so
-            // `Request::drop` does not run tiny_http's blocking synthesized
-            // 500 `respond_impl` path on the severed bridge; dropping the
-            // extracted writer closes the stream O(1).
+            // The writer/Request is gone BEFORE the tracker count drops.
             drop(request.into_writer());
+            drop(guard);
             if !severed {
                 eprintln!("serve: busy queue cap reached and the transport did not sever in 50 ms");
             }
@@ -1284,10 +1463,14 @@ impl BusyQueue {
     /// `Connection: close` response with the close sentinel (R4 WI-2/WI-3,
     /// R5 P1-5).
     fn answer_one(item: BusyItem) {
+        // Destructure so the in-flight guard is an explicit local whose drop
+        // is ordered AFTER the Request has been consumed by the answer below
+        // (R8 P2-4: the count must not decrement before the 503 is written).
         let BusyItem {
             request,
             reply,
             abort,
+            _in_flight: in_flight_guard,
         } = item;
         let message = reply.message();
         if !request_has_lazy_body(&request) {
@@ -1306,6 +1489,7 @@ impl BusyQueue {
         ) {
             eprintln!("serve: terminal busy refusal failed: {error}");
         }
+        drop(in_flight_guard);
     }
 }
 
@@ -12227,6 +12411,9 @@ mod tests {
             let client_handle = peers
                 .client(&request)
                 .unwrap_or_else(|| panic!("queued request {i} has a registered relay peer"));
+            // R8 P2-4: each directly queued item carries its connection's
+            // in-flight guard exactly as the receive loop would attach one.
+            let in_flight_guard = busy.in_flight.enter(client_handle.abort.connection_id());
             busy.queue
                 .state
                 .lock()
@@ -12236,6 +12423,7 @@ mod tests {
                     request,
                     reply: super::BusyReply::Queue,
                     abort: client_handle.abort.clone(),
+                    _in_flight: in_flight_guard,
                 });
             clients.push(client);
         }
@@ -12265,7 +12453,7 @@ mod tests {
         let shed_peer = peers
             .client(&shed_request)
             .expect("cap-shed request has a relay peer");
-        busy.refuse(super::BusyItem {
+        busy.refuse(super::BusyRequest {
             request: shed_request,
             reply: super::BusyReply::Queue,
             abort: shed_peer.abort.clone(),
@@ -12378,6 +12566,234 @@ mod tests {
         drop(clients);
         drop(shed);
         drop(past_client);
+    }
+
+    /// R8 P2-4 (Codex R7 P2 finding): a refusal for a request pipelined
+    /// behind an already in-flight request on the SAME front connection must
+    /// be shed O(1) — the per-connection tracker sees the held count and
+    /// `refuse` severs within 50 ms and drops the writer, all under the
+    /// 200 ms tooth, with no queue item and no busy worker. A refusal on a
+    /// fresh idle connection (B) is still queued and answered with the exact
+    /// Queue 503 promptly, and its tracker count returns to 0 after the
+    /// answer; the held A1 guard keeps A's count at 1 until released.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r8_busy_refusal_pipelined_in_flight_connection_sheds_fast_other_conn_gets_503() {
+        use std::io::{Read as _, Write as _};
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen pipelined busy test server");
+        let port = server.address().port();
+        let shared = Arc::new(Shared {
+            web: std::env::temp_dir(),
+            token: Some("secret".to_string()),
+            port: Some(port),
+            hosts: server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        });
+        let peers = Arc::clone(&shared.peers);
+        let mut busy = super::BusyRefusals::default();
+
+        // One front connection carrying TWO pipelined CL:0 requests: A1 is
+        // held in flight by the test (standing in for a serve worker blocked
+        // well past CLOSE_GRACE), A2 is the overload refusal.
+        let mut held_conn =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect pipelined conn A");
+        held_conn
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("held conn read timeout");
+        let pipelined = format!(
+            "POST /api/r8-pipe-a1 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: 0\r\n\
+             \r\n\
+             POST /api/r8-pipe-a2 HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: 0\r\n\
+             \r\n"
+        );
+        held_conn
+            .write_all(pipelined.as_bytes())
+            .expect("write pipelined A1+A2");
+
+        let held_request = server.recv().expect("recv A1");
+        let held_peer = peers
+            .client(&held_request)
+            .expect("A1 has a registered relay peer");
+        let held_relay_id = held_peer.abort.connection_id();
+        let pipelined_request = server.recv().expect("recv A2 pipelined behind A1");
+        let pipelined_peer = peers
+            .client(&pipelined_request)
+            .expect("A2 has a registered relay peer");
+        assert_eq!(
+            pipelined_peer.abort.connection_id(),
+            held_relay_id,
+            "pipelined requests on one front connection share the relay connection id"
+        );
+
+        // Hold A1's in-flight guard (the GuardedRequest a serve worker owns)
+        // for > 2 s before A2 is refused, reproducing the slow-held scenario.
+        let held_guard = busy.in_flight.enter(held_relay_id);
+        assert_eq!(busy.in_flight.count(held_relay_id), 1);
+        std::thread::sleep(Duration::from_millis(2100));
+
+        // A2 reaches the busy refusal path while its connection is not idle:
+        // the tracker rejects the idle entry and refuse sheds synchronously.
+        let shed_start = Instant::now();
+        busy.refuse(super::BusyRequest {
+            request: pipelined_request,
+            reply: super::BusyReply::Queue,
+            abort: pipelined_peer.abort.clone(),
+        });
+        let shed_elapsed = shed_start.elapsed();
+        assert!(
+            shed_elapsed < Duration::from_millis(200),
+            "in-flight pipelined refusal must shed in <200 ms even with A1 held >2 s; \
+             took {shed_elapsed:?}"
+        );
+        assert_eq!(
+            busy.queue.state.lock().unwrap().waiting.len(),
+            0,
+            "the in-flight connection's refusal is shed, never queued"
+        );
+        assert_eq!(busy.started, 0, "the shed path spawns no busy worker");
+        assert_eq!(
+            busy.in_flight.count(held_relay_id),
+            1,
+            "the shed refusal takes no guard; A1's count remains"
+        );
+
+        // The shared front connection is reset by A2's shed abort.
+        let mut shed_buf = [0u8; 64];
+        let shed_deadline = Instant::now() + Duration::from_secs(5);
+        let mut held_gone = false;
+        while Instant::now() < shed_deadline {
+            match held_conn.read(&mut shed_buf) {
+                Ok(0) => {
+                    held_gone = true;
+                    break;
+                }
+                Ok(n) => panic!(
+                    "conn A received {n} bytes after the shed instead of a reset: {:?}",
+                    &shed_buf[..n]
+                ),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                        "conn A shed error: {error}"
+                    );
+                    held_gone = true;
+                    break;
+                }
+            }
+        }
+        assert!(held_gone, "the pipelined in-flight connection was severed");
+
+        // Conn B is a fresh idle connection: its refusal is enqueued and a
+        // busy worker answers the exact Queue 503 promptly.
+        let mut fresh_conn = std::io::BufReader::new(
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect fresh conn B"),
+        );
+        fresh_conn
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("fresh conn read timeout");
+        fresh_conn
+            .get_mut()
+            .write_all(
+                format!(
+                    "POST /api/r8-pipe-b1 HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 0\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write B1");
+        let fresh_request = server.recv().expect("recv B1");
+        let fresh_peer = peers
+            .client(&fresh_request)
+            .expect("B1 has a registered relay peer");
+        let fresh_relay_id = fresh_peer.abort.connection_id();
+        assert_ne!(
+            fresh_relay_id, held_relay_id,
+            "conn B is a distinct relay connection"
+        );
+
+        let answer_start = Instant::now();
+        busy.refuse(super::BusyRequest {
+            request: fresh_request,
+            reply: super::BusyReply::Queue,
+            abort: fresh_peer.abort.clone(),
+        });
+        assert_eq!(busy.started, 1, "the idle refusal starts one busy worker");
+        assert_eq!(
+            busy.in_flight.count(fresh_relay_id),
+            1,
+            "the queued item holds B's in-flight guard"
+        );
+
+        let (status, head, body) = read_one_http_response(&mut fresh_conn);
+        assert_eq!(status, 503, "B1 gets a prompt 503: {head}");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("busy 503 json");
+        assert_eq!(
+            json["error"], "busy: too many requests at once",
+            "B1 body: {body:?}"
+        );
+        assert!(
+            answer_start.elapsed() < Duration::from_secs(5),
+            "B1's 503 must not wait behind the shed A path"
+        );
+
+        // The answer consumed the item and its guard: B's count returns to 0
+        // once the busy worker drops the BusyItem.
+        let count_deadline = Instant::now() + Duration::from_secs(5);
+        while busy.in_flight.count(fresh_relay_id) != 0 && Instant::now() < count_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            busy.in_flight.count(fresh_relay_id),
+            0,
+            "B's in-flight count returns to 0 after the 503 is answered"
+        );
+        assert!(
+            busy.queue.state.lock().unwrap().waiting.is_empty(),
+            "the B item was drained"
+        );
+
+        // Release A1's simulated hold and verify its tracker entry drains.
+        drop(held_guard);
+        let held_count_deadline = Instant::now() + Duration::from_secs(5);
+        while busy.in_flight.count(held_relay_id) != 0 && Instant::now() < held_count_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            busy.in_flight.count(held_relay_id),
+            0,
+            "A's count drains when A1's guard is released"
+        );
+
+        // A1 was never answered; extract and drop its tiny_http writer O(1)
+        // (the same non-blocking cleanup the shed path uses) rather than
+        // running Request's synthesized-error drop on the torn bridge.
+        drop(held_request.into_writer());
+        drop(held_conn);
+        drop(fresh_conn);
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

@@ -85,6 +85,14 @@ use super::{
 /// second, unselected protocol entry.
 pub(super) const WS_SUBPROTOCOL: &str = "spawn-terminal.v1";
 
+/// R8 P2-2: canonical parameterized route templates used for #444
+/// server-error attribution. The serve boundary refines the thread-local
+/// route to the CONCRETE terminal path (`/api/agents/term-alpha/attach`);
+/// the attach handlers replace it with these templates at entry so 5xx
+/// records aggregate per route shape instead of per terminal address.
+pub(super) const ATTACH_TICKET_ROUTE: &str = "/api/agents/:address/attach-ticket";
+pub(super) const ATTACH_STREAM_ROUTE: &str = "/api/agents/:address/attach";
+
 /// Prefix of the per-connection ticket carried as a subprotocol entry.
 const TICKET_PROTOCOL_PREFIX: &str = "spawn-attach-ticket-";
 
@@ -924,6 +932,10 @@ fn handle_ticket(
     raw_addr: &str,
     shared: &Shared,
 ) -> Result<(), String> {
+    // R8 P2-2: attribute every worker-side 5xx (open_attach / capacity /
+    // device-store failures) to the parameterized ticket template rather
+    // than the concrete terminal address the serve boundary refined.
+    spawn_core::server_error::set_current_route(Some(ATTACH_TICKET_ROUTE));
     // R5 P1-5: resolve the relay peer at the top (the lookup clones cheap
     // Arc-backed handles) so every early refusal can take the raw terminal
     // path when the request body is still lazy. Decision order below is
@@ -1122,6 +1134,12 @@ fn handle_stream(
     raw_addr: &str,
     shared: &Shared,
 ) -> Result<(), String> {
+    // R8 P2-2: attribute every worker-side 5xx (herdr open, attach slot,
+    // ticket device-store) to the parameterized stream template rather
+    // than the concrete terminal address the serve boundary refined. The
+    // spawned session thread re-enters the same template via
+    // [`run_attach_thread_captured`].
+    spawn_core::server_error::set_current_route(Some(ATTACH_STREAM_ROUTE));
     // R5 P1-5: resolve the relay peer at the top so every early refusal can
     // take the raw terminal path for a lazy-body request. The lookup clones
     // Arc-backed handles; the owned `Client` is also moved into the session
@@ -1381,39 +1399,35 @@ fn handle_stream(
     // The closure owns its Client clone; the outer `transport_client` stays
     // available for the spawn-failure refusal below.
     let session_client = transport_client.clone();
-    // R7 P2-9: the #444 server-error route attribution lives in a
-    // thread-local RequestScope installed by the serve boundary on THIS
-    // worker; thread-locals do not cross `thread::spawn`. Capture the
-    // canonical route before spawning and re-enter the scope as the first
-    // statement of the session thread so the pre-upgrade 502/503 branches
-    // in run_attach_thread record `/api/agents/:address/attach` instead of
-    // the root fallback `/`.
-    let request_route = spawn_core::server_error::current_route();
+    // R8 P2-2/P2-3: the session thread enters the canonical parameterized
+    // route template (the worker's thread-local was refined to the concrete
+    // address by `handle` and replaced by the template at `handle_stream`
+    // entry; thread-locals do not cross `thread::spawn`) and runs the whole
+    // session inside the catch_unwind + capture_panic boundary.
     let spawned = std::thread::Builder::new()
         .name("serve-attach".to_owned())
         .spawn(move || {
-            let _route_scope = request_route
-                .as_deref()
-                .map(spawn_core::server_error::enter_request_scope);
-            let request = session_request
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-                .expect("handle_stream placed the Request before spawning");
-            let session = ActiveSession {
-                herdr,
-                _slot: slot,
-                _guard: session_guard,
-            };
-            run_attach_thread(
-                request,
-                &session_client,
-                session,
-                &key,
-                selects_main,
-                &address_text,
-                deadline,
-            );
+            run_attach_thread_captured(ATTACH_STREAM_ROUTE, move || {
+                let request = session_request
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("handle_stream placed the Request before spawning");
+                let session = ActiveSession {
+                    herdr,
+                    _slot: slot,
+                    _guard: session_guard,
+                };
+                run_attach_thread(
+                    request,
+                    &session_client,
+                    session,
+                    &key,
+                    selects_main,
+                    &address_text,
+                    deadline,
+                );
+            });
         });
     if let Err(error) = spawned {
         eprintln!("serve: no thread for an attach session: {error}");
@@ -1445,6 +1459,36 @@ fn combined_pipeline_too_large(
     max_pipeline: usize,
 ) -> bool {
     prefix_len.saturating_add(trailing_len) > max_pipeline
+}
+
+/// R8 P2-3: panic boundary for the spawned `serve-attach` session thread,
+/// mirroring [`super::handle_captured`] on the serve-request worker. The
+/// RAII `RequestScope` marks this thread as inside a captured request (so
+/// the installed panic hook stores the note but does not forward the raw
+/// payload to the previous stderr hook) and attributes records to the
+/// canonical parameterized `route`. `catch_unwind` turns a session panic
+/// into a redacted `server_error` spool record (status 500) plus one
+/// redacted stderr line instead of a silent thread death. The body owns
+/// the [`Request`] and [`ActiveSession`], so an unwind drops them in order
+/// (the herdr stream, then the capacity slot, then the registry guard).
+/// The boundary never re-panics.
+fn run_attach_thread_captured<F>(route: &str, body: F)
+where
+    F: FnOnce(),
+{
+    let _route_scope = spawn_core::server_error::enter_request_scope(route);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    if let Err(payload) = outcome {
+        let redacted = spawn_core::server_error::capture_panic(
+            spawn_core::server_error::Service::SpawnServe,
+            route,
+            &*payload,
+        );
+        eprintln!(
+            "serve-attach: session thread panicked on {}: {redacted}",
+            spawn_core::server_error::sanitize_route(route)
+        );
+    }
 }
 
 /// The spawned `serve-attach` session thread: ordered two-phase upgrade
@@ -2147,9 +2191,20 @@ fn parse_ack(bytes: &[u8]) -> Option<u64> {
 
 /// State of a close handshake we initiated.
 struct CloseDown {
+    /// Anchor for the `CLOSE_GRACE` backstop. For a progress-extended
+    /// preservation close this is refreshed to the latest successful flush
+    /// that wrote bytes (R8 P1-1), so it measures time since the last write
+    /// progress rather than since the Close was queued.
     since: Instant,
     /// Whether we still expect the client's close echo before exiting.
     wait_echo: bool,
+    /// R8 P1-1: when true, every positive `WsOut::flush` refreshes `since`,
+    /// letting a slow but actively draining reader exceed the fixed 2 s
+    /// grace without losing queued terminal frames. False for abortive
+    /// truncation closes, which keep the strict `CLOSE_GRACE` cap. The
+    /// SIGTERM drain latch flips a live preservation close back to false so
+    /// process shutdown stays bounded.
+    extend_on_progress: bool,
 }
 
 /// How [`begin_close`] treats frames already queued in [`WsOut`].
@@ -2202,7 +2257,33 @@ fn begin_close(
     *closing = Some(CloseDown {
         since: now,
         wait_echo: true,
+        // R8 P1-1: preservation closes drain a possibly large queued tail and
+        // may extend the grace on write progress; truncation/abort closes
+        // keep the strict 2 s cap.
+        extend_on_progress: queue == CloseQueue::PreserveQueued,
     });
+}
+
+/// R8 P1-1: whether the close-grace backstop has elapsed at `now`. The
+/// anchor is [`CloseDown::since`]; for progress-extended preservation closes
+/// the flush path refreshes it on every positive write, so this measures
+/// time since the last write progress (or close initiation when no write has
+/// happened yet). Abortive closes never refresh the anchor and fire at the
+/// fixed [`CLOSE_GRACE`].
+fn close_grace_elapsed(down: &CloseDown, now: Instant) -> bool {
+    down.since
+        .checked_add(CLOSE_GRACE)
+        .is_some_and(|deadline| deadline.saturating_duration_since(now).is_zero())
+}
+
+/// R8 P1-1: apply the SIGTERM drain latch to an in-flight close. A
+/// progress-extended preservation close is converted into a bounded close:
+/// write progress no longer moves the grace anchor and the 2 s backstop
+/// restarts at the latch instant, so process shutdown still finishes within
+/// [`CLOSE_GRACE`].
+fn apply_drain_close_latch(down: &mut CloseDown, now: Instant) {
+    down.extend_on_progress = false;
+    down.since = now;
 }
 
 /// Whether the principal's stream deadline has passed, evaluated against a
@@ -2404,6 +2485,14 @@ fn run_session(
                     now,
                     CloseQueue::TruncateToCurrentFrame,
                 );
+            } else if let Some(down) = closing.as_mut()
+                && down.extend_on_progress
+            {
+                // R8 P1-1: shutdown is a hard bounded teardown even when a
+                // preservation close was still draining a slow reader: stop
+                // extending the grace on write progress and restart the 2 s
+                // backstop from this latch.
+                apply_drain_close_latch(down, now);
             }
         }
 
@@ -2454,12 +2543,25 @@ fn run_session(
         // returns FlushError::Expired; the teardown detaches herdr and
         // resets the socket with linger zero.
         match out.flush(&mut client, deadline) {
-            Ok(written) => note_write_progress(
-                written,
-                out.pending_bytes(),
-                &mut write_stall_since,
-                Instant::now(),
-            ),
+            Ok(written) => {
+                let flush_now = Instant::now();
+                note_write_progress(
+                    written,
+                    out.pending_bytes(),
+                    &mut write_stall_since,
+                    flush_now,
+                );
+                // R8 P1-1: a positive write while a progress-extended
+                // preservation close is in flight restarts the close-grace
+                // window at this flush, so a slow active reader is not cut
+                // off at the fixed 2 s anchor.
+                if written > 0
+                    && let Some(down) = closing.as_mut()
+                    && down.extend_on_progress
+                {
+                    down.since = flush_now;
+                }
+            }
             Err(FlushError::Expired) => {
                 expire_session(client, herdr);
                 return;
@@ -2493,12 +2595,11 @@ fn run_session(
 
         // A close we initiated ends once its frame is flushed and the echo
         // arrived (or the grace expires); a client-initiated close with no
-        // wait exits as soon as our echo is flushed.
+        // wait exits as soon as our echo is flushed. The grace is evaluated
+        // against a FRESH clock (R8 P1-1): the loop-top flush above may have
+        // just refreshed a progress-extended anchor to a time after `now`.
         if let Some(down) = closing.as_ref() {
-            let grace_over = down
-                .since
-                .checked_add(CLOSE_GRACE)
-                .is_some_and(|end| end.saturating_duration_since(now).is_zero());
+            let grace_over = close_grace_elapsed(down, Instant::now());
             if grace_over
                 || (out.is_flushed() && (!down.wait_echo || client_echoed_close || grace_over))
             {
@@ -2544,12 +2645,22 @@ fn run_session(
         // Service writability immediately after the wait; the deadline is
         // re-checked inside the flush loop against a fresh clock.
         match out.flush(&mut client, deadline) {
-            Ok(written) => note_write_progress(
-                written,
-                out.pending_bytes(),
-                &mut write_stall_since,
-                Instant::now(),
-            ),
+            Ok(written) => {
+                let flush_now = Instant::now();
+                note_write_progress(
+                    written,
+                    out.pending_bytes(),
+                    &mut write_stall_since,
+                    flush_now,
+                );
+                // R8 P1-1: same progress-anchor refresh as the loop-top flush.
+                if written > 0
+                    && let Some(down) = closing.as_mut()
+                    && down.extend_on_progress
+                {
+                    down.since = flush_now;
+                }
+            }
             Err(FlushError::Expired) => {
                 expire_session(client, herdr);
                 return;
@@ -2696,6 +2807,11 @@ fn run_session(
                             closing = Some(CloseDown {
                                 since: Instant::now(),
                                 wait_echo: false,
+                                // R8 P1-1: the browser's own Close echo is
+                                // appended behind already-queued output
+                                // frames; an actively draining slow reader
+                                // may extend the grace until they flush.
+                                extend_on_progress: true,
                             });
                         }
                     }
@@ -4891,5 +5007,639 @@ mod tests {
 
         spawn_core::server_error::uninstall();
         let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    // ── R8 P1-1: close-grace progress extension ────────────────────────
+
+    fn r8_test_close_down(since: Instant, extend_on_progress: bool) -> CloseDown {
+        CloseDown {
+            since,
+            wait_echo: true,
+            extend_on_progress,
+        }
+    }
+
+    #[test]
+    fn r8_close_grace_progress_extends_anchor_past_two_seconds() {
+        let t0 = Instant::now();
+        let mut down = r8_test_close_down(t0, true);
+        assert!(!close_grace_elapsed(
+            &down,
+            t0 + Duration::from_millis(1999)
+        ));
+        // Slow but active reader: a positive flush at 1.5 s restarts the
+        // 2 s window at the flush instant.
+        let flush_now = t0 + Duration::from_millis(1500);
+        if down.extend_on_progress {
+            down.since = flush_now;
+        }
+        assert!(!close_grace_elapsed(
+            &down,
+            t0 + Duration::from_millis(2500)
+        ));
+        assert!(!close_grace_elapsed(
+            &down,
+            t0 + Duration::from_millis(3499)
+        ));
+        assert!(close_grace_elapsed(&down, t0 + Duration::from_millis(3500)));
+    }
+
+    #[test]
+    fn r8_close_grace_zero_progress_expires_at_two_seconds() {
+        let t0 = Instant::now();
+        let down = r8_test_close_down(t0, true);
+        assert!(!close_grace_elapsed(
+            &down,
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(close_grace_elapsed(&down, t0 + Duration::from_secs(2)));
+        assert!(close_grace_elapsed(&down, t0 + Duration::from_millis(2001)));
+    }
+
+    #[test]
+    fn r8_close_grace_abortive_does_not_extend_despite_progress() {
+        let t0 = Instant::now();
+        let mut down = r8_test_close_down(t0, false);
+        // A progress refresh attempt must be ignored for truncation closes.
+        let flush_now = t0 + Duration::from_millis(1500);
+        if down.extend_on_progress {
+            down.since = flush_now;
+        }
+        assert_eq!(down.since, t0);
+        assert!(!close_grace_elapsed(
+            &down,
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(close_grace_elapsed(&down, t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn r8_drain_latch_clears_extend_and_restarts_grace() {
+        let t0 = Instant::now();
+        let mut down = r8_test_close_down(t0 + Duration::from_millis(1800), true);
+        let latch = t0 + Duration::from_millis(2500);
+        apply_drain_close_latch(&mut down, latch);
+        assert!(!down.extend_on_progress);
+        assert_eq!(down.since, latch);
+        assert!(!close_grace_elapsed(
+            &down,
+            latch + Duration::from_millis(1999)
+        ));
+        assert!(close_grace_elapsed(&down, latch + Duration::from_secs(2)));
+        // A later positive flush must not move the latched anchor.
+        let later_flush = latch + Duration::from_millis(500);
+        if down.extend_on_progress {
+            down.since = later_flush;
+        }
+        assert_eq!(down.since, latch);
+        assert!(close_grace_elapsed(&down, latch + Duration::from_secs(2)));
+    }
+
+    /// R8 P1-1 end-to-end tooth: a throttled slow browser reader drains a
+    /// ready frame + a 1 MiB fragmented binary message + the Herdr-initiated
+    /// empty-reason 1000 Close over MORE than `CLOSE_GRACE` (2 s). The
+    /// progress-extended preservation grace must keep the session alive until
+    /// every queued frame and the exact `88 02 03 E8` Close reach the reader,
+    /// and the reader's masked Close echo ends the handshake cleanly. Without
+    /// the R8 refresh the grace backstop would return at ~2 s with most of the
+    /// payload still queued (elapsed < 2.8 s and truncated reassembly).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r8_run_session_throttled_slow_reader_extends_preserve_grace() {
+        use std::net::TcpListener;
+
+        const PAYLOAD_LEN: usize = 1024 * 1024;
+        const PATTERN: u8 = 0xCD;
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            conn.write_all(&r6_mock_wire_frame(7, 0, &vec![PATTERN; PAYLOAD_LEN]))
+                .expect("mock writes the 1 MiB Data frame");
+            conn.flush().expect("mock flushes the big Data frame");
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty Herdr Close");
+            conn.flush().expect("mock flushes the Close frame");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "term-slow", 80, 24)
+            .expect("HerdrAttachStream::open against the slow-reader mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect slow browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        // Cap the browser kernel receive buffer so the paced reader is the
+        // throughput bottleneck rather than loopback buffering.
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&browser, 256 * 1024);
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+        // Cap the session send buffer to keep backpressure on the flush path.
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&client, 64 * 1024);
+
+        // Paced reader: at most one 2 KiB read per ~8 ms (~256 KiB/s), so the
+        // ~1.05 MiB wire stream needs well over the fixed 2 s grace. As soon as
+        // the exact server Close bytes are observed, answer with a masked 1000
+        // echo so the session exits via the echoed-close path.
+        let reader_browser = browser
+            .try_clone()
+            .expect("clone browser for the paced reader");
+        let mut echo_writer = browser
+            .try_clone()
+            .expect("clone browser for the Close echo writer");
+        let reader = std::thread::spawn(move || {
+            let mut stream = reader_browser;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("paced reader timeout");
+            let mut seen = Vec::with_capacity(PAYLOAD_LEN + 4096);
+            let mut chunk = [0_u8; 2048];
+            let mut echoed = false;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::TimedOut
+                            || error.kind() == io::ErrorKind::WouldBlock =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("paced reader read failed: {error}"),
+                    Ok(read) => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if !echoed && seen.ends_with(&[0x88, 0x02, 0x03, 0xE8]) {
+                            echoed = true;
+                            let close_echo = masked_frame(
+                                OP_CLOSE,
+                                true,
+                                &[0x03, 0xE8],
+                                [0x11, 0x22, 0x33, 0x44],
+                            );
+                            let _ = echo_writer.write_all(&close_echo);
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+            }
+            seen
+        });
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "term-slow",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2800),
+            "R8 P1-1: progress extension must hold the preservation close past the \
+             fixed 2 s grace while the slow reader drains 1 MiB; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the paced slow-reader session must finish within the outer bound; elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("paced reader thread joined");
+        let messages = r7_parse_ws_messages(&seen);
+        assert_eq!(
+            messages.len(),
+            3,
+            "expected ready + one reassembled BINARY + Herdr Close, got {} messages",
+            messages.len()
+        );
+        match &messages[0] {
+            R7WsMessage::Text(text) => {
+                let ready: Value = serde_json::from_slice(text).expect("ready frame is JSON");
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["mode"], "observe");
+                assert_eq!(ready["address"], "term-slow");
+            }
+            other => panic!("first message must be ready TEXT, got {other:?}"),
+        }
+        match &messages[1] {
+            R7WsMessage::Binary(payload) => {
+                assert_eq!(
+                    payload.len(),
+                    PAYLOAD_LEN,
+                    "the fragmented 1 MiB message must reassemble exactly"
+                );
+                assert!(
+                    payload.iter().all(|byte| *byte == PATTERN),
+                    "every pattern byte must survive the slow drain"
+                );
+            }
+            other => panic!("second message must be the reassembled BINARY, got {other:?}"),
+        }
+        match &messages[2] {
+            R7WsMessage::Close(code, reason) => {
+                assert_eq!(*code, 1000);
+                assert!(
+                    reason.is_empty(),
+                    "Herdr empty Close reason stays empty: {reason:?}"
+                );
+            }
+            other => panic!("last message must be the preserved 1000 Close, got {other:?}"),
+        }
+        assert!(
+            seen.len() >= 4 && seen[seen.len() - 4..] == [0x88, 0x02, 0x03, 0xE8],
+            "the exact empty-reason 1000 Close must be the final wire bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the Herdr Close arm must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R8 P2-2: the canonical parameterized route templates must attribute
+    /// BOTH the real ticket worker's 503 (driven through a real BoundServer
+    /// front relay with a nonexistent explicit herdr socket) and the captured
+    /// session-thread 502/503 refusals (driven through the new
+    /// `run_attach_thread_captured` boundary) for two concrete addresses.
+    /// The spool must contain exactly six records, all under the templates,
+    /// with no concrete `term-alpha`/`term-beta` segment in any route.
+    ///
+    /// Runs in a re-execed single-test child so the process-global spool sink
+    /// is uncontended (same rationale as the R7 route-scope test).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test-only re-exec child marker
+    fn r8_attach_route_templates_attribute_ticket_and_stream() {
+        if std::env::var_os("SPAWN_R8_ROUTE_CHILD").is_some() {
+            r8_attach_route_templates_child();
+            return;
+        }
+        let exe = std::env::current_exe().expect("the running test executable path");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("serve::attach::tests::r8_attach_route_templates_attribute_ticket_and_stream")
+            .env("SPAWN_R8_ROUTE_CHILD", "1")
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("re-exec this test as an isolated R8 route child");
+        assert!(
+            output.status.success(),
+            "isolated R8 route-template child failed (status {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[allow(clippy::too_many_lines)] // six real chain iterations + record audit
+    fn r8_attach_route_templates_child() {
+        use std::net::TcpStream;
+
+        const ADDRESSES: [&str; 2] = ["term-alpha", "term-beta"];
+
+        let seq = R6_MOCK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let spool_dir = std::env::temp_dir().join(format!(
+            "pr460-r8-route-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&spool_dir).expect("create the R8 route spool directory");
+        let spool_path = spool_dir.join("server-errors.jsonl");
+        spawn_core::server_error::install(spawn_core::server_error::Spool::new(spool_path.clone()));
+
+        // Part 1: the REAL handle_ticket worker behind a REAL BoundServer
+        // front relay. A token-less loopback request with matching Host/Origin
+        // is the LocalOwner principal; the explicit agent socket does not
+        // exist, so check_observe_allowed's terminal.get connect fails ENOENT
+        // and open_attach maps it to a deterministic 503.
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0")
+            .expect("bind the R8 front relay");
+        let port = server.address().port();
+        let missing_sock = spool_dir.join("no-herdr.sock");
+        let shared = Shared {
+            web: std::env::temp_dir(),
+            token: None,
+            port: Some(port),
+            hosts: crate::serve::server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Shared::pools_from_owner(None),
+            agent_socket: Some(missing_sock),
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        };
+
+        for address in ADDRESSES {
+            let mut raw = TcpStream::connect(("127.0.0.1", port))
+                .expect("ticket client connects to the front relay");
+            let wire = format!(
+                "POST /api/agents/{address}/attach-ticket HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+            raw.write_all(wire.as_bytes())
+                .expect("write the ticket POST through the front relay");
+            let request = server
+                .recv()
+                .expect("BoundServer yields the ticket request from the internal server");
+            let result = handle_ticket(request, "", address, &shared);
+            assert!(
+                result.is_ok(),
+                "handle_ticket writes its own 503 response for {address}: {result:?}"
+            );
+            let response = r7_read_one_http_response(&mut raw);
+            let response_text = String::from_utf8_lossy(&response);
+            let status_line = response_text.lines().next().unwrap_or("");
+            assert!(
+                status_line.starts_with("HTTP/1.1 503"),
+                "ticket {address}: expected a 503 status line, got: {response_text:?}"
+            );
+            assert!(
+                response_text.contains("terminal.get connect"),
+                "ticket {address}: the 503 body must name the herdr connect failure: {response_text:?}"
+            );
+            drop(raw);
+        }
+        drop(shared);
+        drop(server);
+
+        // Part 2: the proven R7 refusal chain (real tiny_http Request →
+        // run_attach_thread → respond_json_error → json_response → spool),
+        // now invoked through the NEW run_attach_thread_captured boundary so
+        // the record carries ATTACH_STREAM_ROUTE. Two concrete addresses ×
+        // Severed (502) and Draining (503).
+        for address in ADDRESSES {
+            for (reason, expected_status, expected_message) in [
+                (
+                    UpgradeRefused::Severed,
+                    502_u16,
+                    "transport could not hand over the client",
+                ),
+                (
+                    UpgradeRefused::Draining,
+                    503_u16,
+                    "server is draining; reconnect to resume observe",
+                ),
+            ] {
+                let (sock_path, herdr_dir, _mock_frames, mock) =
+                    spawn_r6_mock_herdr(|_conn, _frames| {});
+                let herdr = HerdrAttachStream::open(&sock_path, address, 80, 24)
+                    .expect("open the mock herdr for the R8 stream-route case");
+
+                let http = tiny_http::Server::http("127.0.0.1:0")
+                    .expect("bind a real tiny_http test server");
+                let addr = http
+                    .server_addr()
+                    .to_ip()
+                    .expect("the test server listens on an IP socket");
+                let mut raw = TcpStream::connect(addr).expect("raw upgrade client connects");
+                let request_wire = format!(
+                    "GET /api/agents/{address}/attach HTTP/1.1\r\n\
+                     Host: {addr}\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\r\n"
+                );
+                raw.write_all(request_wire.as_bytes())
+                    .expect("write the raw WebSocket upgrade request");
+                let request = http.recv().expect("tiny_http receives the attach request");
+
+                let client = crate::serve::transport::Client::test_refusing_upgrade(reason);
+                let slot = take_slot(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                    .expect("one loopback attach slot is available");
+                let guard = SessionGuard::enter();
+                let session = ActiveSession {
+                    herdr,
+                    _slot: slot,
+                    _guard: guard,
+                };
+
+                run_attach_thread_captured(ATTACH_STREAM_ROUTE, || {
+                    run_attach_thread(
+                        request,
+                        &client,
+                        session,
+                        "dGhlIHNhbXBsZSBub25jZQ==",
+                        false,
+                        address,
+                        StreamDeadline::Unbounded,
+                    );
+                });
+
+                let response = r7_read_one_http_response(&mut raw);
+                let response_text = String::from_utf8_lossy(&response);
+                let status_line = response_text.lines().next().unwrap_or("");
+                assert!(
+                    status_line.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                    "stream {address} case {reason:?}: expected HTTP {expected_status}, got: {response_text:?}"
+                );
+                assert!(
+                    response_text.contains(expected_message),
+                    "stream {address} case {reason:?}: message {expected_message:?} missing: {response_text:?}"
+                );
+
+                mock.join().expect("R8 route-case mock herdr thread joined");
+                let _ = std::fs::remove_dir_all(&herdr_dir);
+            }
+        }
+
+        spawn_core::server_error::flush_sink();
+        let records = spawn_core::server_error::read_records(&spool_path)
+            .expect("the R8 route-template spool is readable");
+        assert_eq!(
+            records.len(),
+            6,
+            "exactly two ticket + four stream records; all records={records:?}"
+        );
+        let ticket_records: Vec<&spawn_core::server_error::ServerErrorRecord> = records
+            .iter()
+            .filter(|record| record.route == ATTACH_TICKET_ROUTE)
+            .collect();
+        let stream_records: Vec<&spawn_core::server_error::ServerErrorRecord> = records
+            .iter()
+            .filter(|record| record.route == ATTACH_STREAM_ROUTE)
+            .collect();
+        assert_eq!(
+            ticket_records.len(),
+            2,
+            "one ticket record per concrete address"
+        );
+        assert_eq!(
+            stream_records.len(),
+            4,
+            "two refusal records per concrete address"
+        );
+
+        for record in &ticket_records {
+            assert_eq!(record.status, 503, "ticket 503 record: {record:?}");
+            assert_eq!(
+                record.service,
+                spawn_core::server_error::Service::SpawnServe
+            );
+            assert!(
+                record.summary.contains("terminal.get connect"),
+                "ticket summary must preserve the connect failure: {}",
+                record.summary
+            );
+            assert!(
+                !record.route.contains("term-alpha") && !record.route.contains("term-beta"),
+                "ticket route must stay parameterized: {}",
+                record.route
+            );
+        }
+        let mut stream_statuses: Vec<u16> =
+            stream_records.iter().map(|record| record.status).collect();
+        stream_statuses.sort_unstable();
+        assert_eq!(
+            stream_statuses,
+            vec![502, 502, 503, 503],
+            "the four stream refusals carry 502/502/503/503"
+        );
+        for record in &stream_records {
+            assert_eq!(
+                record.service,
+                spawn_core::server_error::Service::SpawnServe
+            );
+            assert!(
+                !record.route.contains("term-alpha") && !record.route.contains("term-beta"),
+                "stream route must stay parameterized: {}",
+                record.route
+            );
+        }
+        for record in &records {
+            assert!(
+                record.route == ATTACH_TICKET_ROUTE || record.route == ATTACH_STREAM_ROUTE,
+                "every R8 record must use a canonical template route, got {}",
+                record.route
+            );
+        }
+
+        println!("R8_ROUTE_CHILD_OK records=6");
+        spawn_core::server_error::uninstall();
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    /// R8 P2-3: a panic inside the captured session boundary must become one
+    /// redacted SpawnServe/500 record under the parameterized stream template,
+    /// and the wrapper's redacted stderr line must be the only panic output:
+    /// the raw 48-hex DSN password must never reach the spool file, the
+    /// record summary, or the child's stderr. The child is re-execed with
+    /// `--nocapture` so the wrapper eprintln is observable on the stderr pipe.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test-only re-exec child marker
+    fn r8_attach_session_panic_is_redacted_under_stream_template() {
+        const R8_PANIC_SECRET: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071";
+
+        if std::env::var_os("SPAWN_R8_PANIC_CHILD").is_some() {
+            r8_attach_panic_child(R8_PANIC_SECRET);
+            return;
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let spool_dir =
+            std::env::temp_dir().join(format!("pr460-r8-panic-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&spool_dir).expect("create the R8 panic spool directory");
+        let spool_path = spool_dir.join("server-errors.jsonl");
+
+        let exe = std::env::current_exe().expect("the running test executable path");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("serve::attach::tests::r8_attach_session_panic_is_redacted_under_stream_template")
+            .arg("--nocapture")
+            .env("SPAWN_R8_PANIC_CHILD", "1")
+            .env("SPAWN_R8_PANIC_SPOOL", &spool_path)
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("re-exec this test as an isolated R8 panic child");
+        assert!(
+            output.status.success(),
+            "isolated R8 panic child failed (status {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let raw_spool =
+            std::fs::read_to_string(&spool_path).expect("the R8 panic spool file was written");
+        assert!(
+            !raw_spool.contains(R8_PANIC_SECRET),
+            "the raw DSN secret must never reach the spool file: {raw_spool}"
+        );
+        let records = spawn_core::server_error::read_records(&spool_path)
+            .expect("the R8 panic spool is readable");
+        assert_eq!(
+            records.len(),
+            1,
+            "exactly one captured panic record: {records:?}"
+        );
+        let record = &records[0];
+        assert_eq!(record.route, ATTACH_STREAM_ROUTE);
+        assert_eq!(record.status, 500);
+        assert_eq!(
+            record.service,
+            spawn_core::server_error::Service::SpawnServe
+        );
+        assert!(
+            record.summary.contains(spawn_core::redact::REDACTED),
+            "the panic summary must be redacted: {}",
+            record.summary
+        );
+        assert!(
+            !record.summary.contains(R8_PANIC_SECRET),
+            "the record summary must not carry the raw secret: {}",
+            record.summary
+        );
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("serve-attach: session thread panicked on /api/agents/:address/attach"),
+            "the wrapper must log the redacted line under the template route; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(spawn_core::redact::REDACTED),
+            "the wrapper stderr line must carry the redacted summary; stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains(R8_PANIC_SECRET),
+            "the raw DSN secret must never reach child stderr: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[allow(clippy::disallowed_methods)] // test-only re-exec child reads its spool path
+    fn r8_attach_panic_child(secret: &str) {
+        let spool_path = std::path::PathBuf::from(
+            std::env::var("SPAWN_R8_PANIC_SPOOL").expect("SPAWN_R8_PANIC_SPOOL is set"),
+        );
+        spawn_core::server_error::install_panic_hook();
+        spawn_core::server_error::install(spawn_core::server_error::Spool::new(spool_path.clone()));
+
+        let dsn = format!("postgres://spawn:{secret}@db.internal:5432/spawn");
+        run_attach_thread_captured(ATTACH_STREAM_ROUTE, || {
+            panic!("simulated session failure connecting {dsn}");
+        });
+
+        spawn_core::server_error::flush_sink();
+        spawn_core::server_error::uninstall();
+        println!("R8_PANIC_CHILD_OK");
     }
 }
