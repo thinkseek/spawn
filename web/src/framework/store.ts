@@ -113,12 +113,16 @@ interface MutationRecord {
 /** Arbitration result of one read. `ok` carries the normalized answer that
  * was folded into the entry; `superseded` means a newer read for the same
  * entry won the per-entry epoch (this read's controller was aborted);
- * `disposed` means the store was disposed while the read was in flight.
- * Genuine HTTP/network failures are NOT outcomes: they reject the read
- * promise after the error is recorded on the entry. */
+ * `disposed` means the store was disposed while the read was in flight;
+ * `suspended` means a real sign-out epoch put the store in its suspended ADT
+ * state — no read starts while suspended, and an in-flight read settling
+ * after the wipe is reported as `suspended` instead of being folded or
+ * hand-off-looped. Genuine HTTP/network failures are NOT outcomes: they
+ * reject the read promise after the error is recorded on the entry. */
 type ReadOutcome<T> =
   | { kind: "ok"; data: T | null }
   | { kind: "disposed" }
+  | { kind: "suspended" }
   | { kind: "superseded" };
 
 /** The single most recent in-flight (or just-settled) read of an entry, used
@@ -545,7 +549,9 @@ export class ResourceStore {
     if (!record) throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
     const { entry, mutation: committed } = record;
 
-    if (this.disposed) {
+    // R6 P1/P2 closure: a commit starting while the store is suspended (a
+    // sign-out epoch) fails fast with AbortError and never issues a read.
+    if (this.disposed || this.suspended) {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
 
@@ -596,8 +602,16 @@ export class ResourceStore {
         return;
       }
 
-      if (outcome.kind === "disposed" || this.disposed) {
-        // Disposal wins: keep the optimistic record and publish nothing.
+      if (
+        outcome.kind === "disposed" ||
+        outcome.kind === "suspended" ||
+        this.disposed ||
+        this.suspended
+      ) {
+        // Disposal or a sign-out suspension wins: keep the optimistic record
+        // and publish nothing. A `suspended` outcome (or the suspended ADT
+        // flag itself) must throw immediately — never loop the hand-off chain
+        // or start a competing read while the store is suspended.
         throw new DOMException("The operation was aborted.", "AbortError");
       }
 
@@ -850,18 +864,28 @@ export class ResourceStore {
       }
       return;
     }
+    let outcome: ReadOutcome<unknown> | null = null;
     try {
-      await this.readEntryOutcome(entry, { fresh: false, quiet: false });
+      outcome = await this.readEntryOutcome(entry, { fresh: false, quiet: false });
     } catch {
-      // The error is recorded on the snapshot; the loop keeps going.
+      // A genuine HTTP/network failure rejects after the error is recorded on
+      // the snapshot; `outcome` stays null so the retry poll loop keeps going.
     }
-    // R5 ADT: the awaited read may have been the one sign-out reset aborted;
-    // its settlement must not re-arm the poll loop while suspended.
+    // R6 P2-1: the awaited poll may have been cancelled by a sign-out wipe
+    // and settle only AFTER `resume()` has started the recovery fresh read.
+    // Its settlement is then `superseded` (or `suspended`/`disposed`), the
+    // recovery read may still own the active slot, or a coalesced burst flag
+    // may be pending — in every such case re-arming here would install a
+    // COMPETING 5s poll timer. Only a clean `ok` outcome or a thrown genuine
+    // failure (`outcome === null`) re-arms the loop.
     if (
       !this.disposed &&
       !this.suspended &&
       entry.refcount > 0 &&
-      entry.pollTimer === undefined
+      entry.pollTimer === undefined &&
+      entry.activeRead === null &&
+      !entry.pendingInvalidation &&
+      (outcome === null || outcome.kind === "ok")
     ) {
       this.schedulePoll(entry);
     }
@@ -883,6 +907,14 @@ export class ResourceStore {
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
       this.bump(entry);
+      // R6 P1 (Codex R5 sole remaining P1): the `"loading"` bump synchronously
+      // notifies every subscriber. A subscriber can re-enter the store and
+      // sign out (`resetData({ revalidate: false })` -> suspended), dispose
+      // the store, or release the last claim DURING that notification. The
+      // post-bump ADT/refcount re-check aborts this kick BEFORE touching
+      // `pendingInvalidation` or calling `readEntryOutcome`, so the re-entrant
+      // sign-out cannot still start the cookie-authenticated Home read.
+      if (this.disposed || this.suspended || entry.refcount <= 0) return;
     }
     if (fresh && entry.activeRead !== null && entry.activeRead.fresh) {
       entry.pendingInvalidation = true;
@@ -930,6 +962,9 @@ export class ResourceStore {
     options: { fresh: boolean; quiet: boolean },
   ): Promise<ReadOutcome<T>> {
     if (this.disposed) return Promise.resolve({ kind: "disposed" });
+    // R6: while suspended (post-sign-out) no read may start — do not mutate
+    // `readSeq`, register an `activeRead`, create a controller, or fetch.
+    if (this.suspended) return Promise.resolve({ kind: "suspended" });
     const seq = (entry.readSeq += 1);
     const controller = new AbortController();
     entry.controllers.add(controller);
@@ -939,7 +974,8 @@ export class ResourceStore {
     for (const prior of entry.controllers) {
       if (prior !== controller) prior.abort();
     }
-    const isCurrent = (): boolean => !this.disposed && entry.readSeq === seq;
+    const isCurrent = (): boolean =>
+      !this.disposed && !this.suspended && entry.readSeq === seq;
     const signal = options.fresh ? markFresh(controller.signal) : controller.signal;
 
     const promise = (async (): Promise<ReadOutcome<T>> => {
@@ -958,6 +994,8 @@ export class ResourceStore {
           },
           isCurrent,
         })) as T;
+        if (this.disposed) return { kind: "disposed" };
+        if (this.suspended) return { kind: "suspended" };
         if (!isCurrent()) return { kind: "superseded" };
         const etag = this.reader.etagOf(entry.url);
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
@@ -972,6 +1010,7 @@ export class ResourceStore {
         return { kind: "ok", data };
       } catch (error) {
         if (this.disposed) return { kind: "disposed" };
+        if (this.suspended) return { kind: "suspended" };
         if (!isCurrent() || controller.signal.aborted || isAbortError(error)) {
           // A superseded read: leave the entry (and the reader's ETag map,
           // which Validated already guarded) untouched.

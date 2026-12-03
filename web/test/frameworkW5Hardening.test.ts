@@ -3,7 +3,7 @@ import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { ResourceStore } from "../src/framework/store.ts";
+import { ResourceStore, type ResourceHandle } from "../src/framework/store.ts";
 import type { FetchLike, Validated } from "../src/validated.ts";
 
 // The R3 P1-1 integration tests dynamically import the REAL api.ts /
@@ -1664,6 +1664,324 @@ test("R5 ADT E2E: hidden tab -> cross-tab signed_out -> visibility visible befor
     );
     assert.equal(appStore.isSuspended, true, "a plain release does not clear suspension");
   } finally {
+    releaseHome();
+    appStore.dispose();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+// ---- R6 Round-6 ultra-minimal closure: re-entrant loading subscriber and
+//      cancelled pollTick settling after resume ---------------------------
+//
+// Codex R5's sole remaining P1: `kick()` publishes the synchronous
+// `"loading"` snapshot via `bump()` BEFORE starting the read. A snapshot
+// subscriber that signs out / disposes / releases re-entrantly inside that
+// notification used to let kick fall through to `readEntryOutcome`, so the
+// re-entrant sign-out still started the cookie-authenticated Home read. R6
+// re-checks the ADT/refcount immediately after the loading bump and teaches
+// `readEntryOutcome`/`commitMutation` the explicit `suspended` outcome.
+// Codex R5 P2-1: a cancelled routine `pollTick()` whose read settles only
+// AFTER `resume()` started the recovery fresh read used to pass the old
+// post-await re-arm gate (suspended cleared, timer slot free) and install a
+// competing 5s poll timer while the recovery read was still in flight. R6
+// gates re-arming on the settled outcome and on the active-read/burst slots.
+
+/** Run one re-entrant loading-bump scenario against a fresh manual store and
+ *  return the pieces the assertions need. The listener performs `action` the
+ *  first time the Home entry publishes `status === "loading"` (the exact
+ *  synchronous notification inside `kick()`). */
+function r6ReentrantLoadingStore(
+  action: (store: ResourceStore, url: string) => void,
+): {
+  clock: ManualClock;
+  cf: ControlledFetch;
+  store: ResourceStore;
+  handle: ResourceHandle<{ n: number }>;
+  reentered: () => boolean;
+  release: () => void;
+  unsubscribe: () => void;
+} {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const url = "/api/r6-reentrant-loading";
+  const handle = store.register<{ n: number }>({ url, normalize: norm, intervalMs: 5_000 });
+  let reentered = false;
+  const unsubscribe = store.subscribe(() => {
+    if (!reentered && handle.snapshot().status === "loading") {
+      reentered = true;
+      action(store, url);
+    }
+  });
+  const release = handle.retain();
+  return { clock, cf, store, handle, reentered: () => reentered, release, unsubscribe };
+}
+
+test("R6 P1 unit: resetData({ revalidate: false }) inside the loading bump aborts kick with zero fetches/timers", async () => {
+  const env = r6ReentrantLoadingStore((store) => {
+    store.resetData({ revalidate: false });
+  });
+  const { clock, cf, store, handle } = env;
+
+  assert.equal(env.reentered(), true, "the loading-bump subscriber ran synchronously inside retain()");
+  assert.equal(cf.calls.length, 0, "kick must abort right after the loading bump: zero reads issued");
+  assert.equal(clock.pendingTimers, 0, "no poll timer is armed by the aborted kick");
+  assert.equal(store.isSuspended, true, "the re-entrant sign-out enters the suspended ADT");
+  assert.equal(handle.snapshot().data, null, "the re-entrant wipe leaves data null");
+  assert.equal(handle.snapshot().status, "idle");
+
+  // Drain microtasks and advance far past the 5s cadence: no read ever starts.
+  await flush();
+  await flush();
+  clock.advance(60_000);
+  assert.equal(cf.calls.length, 0, "no read is started after the re-entrant sign-out");
+  assert.equal(clock.pendingTimers, 0);
+  assert.equal(handle.snapshot().data, null);
+
+  env.unsubscribe();
+  env.release();
+  store.dispose();
+});
+
+test("R6 P1 unit: dispose() inside the loading bump aborts kick with zero fetches/timers", async () => {
+  const env = r6ReentrantLoadingStore((store) => {
+    store.dispose();
+  });
+  const { clock, cf, store } = env;
+
+  assert.equal(env.reentered(), true);
+  assert.equal(cf.calls.length, 0, "dispose during the loading notification prevents the kick read");
+  assert.equal(clock.pendingTimers, 0);
+  assert.doesNotThrow(() => store.dispose(), "dispose is idempotent");
+
+  env.unsubscribe();
+  env.release();
+});
+
+test("R6 P1 unit: release() of the last claim inside the loading bump aborts kick with zero fetches/timers", async () => {
+  const env = r6ReentrantLoadingStore((store, url) => {
+    store.release(url);
+  });
+  const { clock, cf, store, handle } = env;
+
+  assert.equal(env.reentered(), true);
+  assert.equal(cf.calls.length, 0, "releasing the last claim during the loading notification prevents the kick read");
+  assert.equal(clock.pendingTimers, 0);
+  assert.equal(handle.snapshot().data, null);
+
+  await flush();
+  clock.advance(60_000);
+  assert.equal(cf.calls.length, 0, "a refcount-zero entry never starts the aborted kick read");
+  assert.equal(clock.pendingTimers, 0);
+
+  env.unsubscribe();
+  env.release();
+  store.dispose();
+});
+
+test("R6 commit: commitMutation suspended mid-read rejects AbortError and starts no hand-off read", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const url = "/api/r6-commit-suspended";
+  const handle = store.register<{ n: number }>({ url, normalize: norm, intervalMs: 1_000 });
+  const release = handle.retain();
+
+  // The initial load settles and arms the routine poll.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r6-c-e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(clock.pendingTimers, 1);
+
+  // A pending optimistic overlay and its fresh quiet reconciliation read.
+  const id = store.applyOptimistic(
+    url,
+    (data) => ({ n: (data as { n: number }).n + 10 }),
+    { id: "r6-commit-op" },
+  );
+  assert.equal(id, "r6-commit-op");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  const commit = store.commitMutation(id);
+  assert.equal(cf.calls.length, 2, "the commit starts exactly one fresh read");
+  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+
+  // Attach the rejection expectation before the controlled read settles.
+  const commitRejects = assert.rejects(
+    commit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+
+  // The sign-out wipe suspends the store and aborts the commit read mid-flight.
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(cf.calls[1].signal.aborted, true, "the wipe aborts the commit controller");
+  assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll");
+
+  // The cancelled commit read settles with AbortError; the new `suspended`
+  // outcome must drive the hand-off loop to an immediate AbortError throw
+  // instead of joining/starting another read or resolving after the wipe
+  // dropped the captured record.
+  cf.reject(1, abortError());
+  await commitRejects;
+  await flush();
+  await flush();
+
+  assert.equal(cf.calls.length, 2, "the suspended hand-off starts no replacement read");
+  assert.equal(clock.pendingTimers, 0);
+  assert.equal(handle.snapshot().data, null, "the wipe removed the overlay and server data");
+  assert.equal(handle.snapshot().optimistic, false);
+  assert.equal(handle.snapshot().status, "idle");
+
+  release();
+  store.dispose();
+});
+
+test("R6 P2-1: cancelled pollTick settling after resume recovery read arms no competing timer", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const url = "/api/r6-p2-poll-resume";
+  const handle = store.register<{ n: number }>({ url, normalize: norm, intervalMs: 5_000 });
+  const release = handle.retain();
+
+  // Initial load settles and arms the production-shaped 5s fast poll.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r6-p2-e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(clock.pendingTimers, 1);
+
+  // Fire the 5s poll: pollTick starts the routine max-age read (call 1), left
+  // pending; the fired timer cleared its slot.
+  clock.advance(5_000);
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
+  assert.equal(clock.pendingTimers, 0);
+
+  // Sign-out cancels the poll and enters suspension.
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(cf.calls[1].signal.aborted, true);
+  assert.equal(clock.pendingTimers, 0);
+
+  // A fresh session resumes BEFORE the cancelled poll settles: resume() starts
+  // the recovery fresh read (call 2), still pending.
+  store.resume();
+  assert.equal(store.isSuspended, false);
+  assert.equal(cf.calls.length, 3, "resume() starts exactly one recovery read");
+  assert.equal(cf.calls[2].headers["cache-control"], "no-cache");
+  assert.equal(clock.pendingTimers, 0, "the recovery read is pending: no poll timer yet");
+
+  // The cancelled poll's late settlement arrives only now (a 200 that wins
+  // the fetch race but loses the per-entry epoch). It must be reported
+  // superseded and must NOT re-arm a competing 5s timer while call 2 owns the
+  // active-read slot.
+  cf.resolve(1, new FakeResponse(200, { n: 999 }, { ETag: "r6-p2-stale" }));
+  await flush();
+  await flush();
+  await flush();
+
+  assert.equal(clock.pendingTimers, 0, "the stale pollTick settlement arms no competing timer while recovery is pending");
+  assert.equal(cf.calls.length, 3, "the stale poll settlement starts no new read");
+  assert.equal(handle.snapshot().data, null, "the stale poll answer must not fold over the wiped snapshot");
+
+  // The recovery read completes and its settle path arms the single legitimate
+  // 5s poll exactly once.
+  cf.resolve(2, new FakeResponse(200, { n: 7 }, { ETag: "r6-p2-e7" }));
+  await flush();
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 7 });
+  assert.equal(handle.snapshot().etag, "r6-p2-e7");
+  assert.equal(clock.pendingTimers, 1, "recovery completion arms the one legitimate 5s poll");
+
+  // The armed timer follows the 5s cadence: no fire at 4999ms, one poll at
+  // 5000ms.
+  clock.advance(4_999);
+  assert.equal(cf.calls.length, 3);
+  clock.advance(1);
+  assert.equal(cf.calls.length, 4, "the legitimate poll fires at the 5s cadence");
+  assert.equal(cf.calls[3].headers["cache-control"], "max-age=1");
+  cf.resolve(3, new FakeResponse(200, { n: 8 }));
+  await flush();
+  await flush();
+
+  release();
+  store.dispose();
+});
+
+test("R6 P1 E2E: real appStore loading subscriber dispatches cross-tab signed_out re-entrantly -> zero Home requests", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, win, HOME_URL, realWait } = env;
+
+  // A fresh minimal document and a cache-busted REAL appStore evaluation:
+  // its own ResourceStore singleton + bridge, sharing the cached api.ts /
+  // `reads` Validated / cookie-200 /api/home fetch router.
+  const doc = new EventTarget() as EventTarget & { visibilityState: string };
+  Object.defineProperty(doc, "visibilityState", {
+    value: "visible",
+    configurable: true,
+    writable: true,
+  });
+  (globalThis as Record<string, unknown>).document = doc;
+
+  // A non-null token advances an "updated" epoch, which clears the shared
+  // Validated kept map and the sessionStorage Home seed BEFORE the R6
+  // appStore module evaluates `peekHome()`; the fresh Home entry therefore
+  // registers idle and its first retain publishes the `"loading"` bump. The
+  // mock /api/home router answers 200 with the Home fixture for any request
+  // (standing in for the still-valid device cookie).
+  api.setServeToken("r6-p1-reentrant-token");
+  env.resetHomeCalls();
+
+  const appStoreUrl = new URL("../src/appStore.ts", import.meta.url);
+  appStoreUrl.searchParams.set("r6", "p1-reentrant");
+  const r6Module = (await import(appStoreUrl.href)) as typeof import("../src/appStore.ts");
+  const appStore = r6Module.appStore;
+
+  let signOutDispatched = false;
+  const unsubscribe = appStore.subscribe(() => {
+    const snap = appStore.getSnapshot(HOME_URL);
+    if (!signOutDispatched && snap.status === "loading") {
+      signOutDispatched = true;
+      // The exact cross-tab sign-out event the browser delivers, dispatched
+      // RE-ENTRANTLY from inside the store's synchronous loading notification
+      // — the Codex R5 sole-P1 ordering.
+      const event = new Event("storage");
+      Object.defineProperty(event, "key", { value: "spawn.serve.token" });
+      Object.defineProperty(event, "newValue", { value: null });
+      Object.defineProperty(event, "oldValue", { value: "r6-p1-reentrant-token" });
+      win.dispatchEvent(event);
+    }
+  });
+
+  const homeBefore = env.homeCalls.length;
+  const releaseHome = appStore.retain(HOME_URL);
+  try {
+    assert.equal(signOutDispatched, true, "the loading subscriber fired and dispatched sign-out re-entrantly");
+    assert.equal(appStore.isSuspended, true, "the re-entrant signed_out epoch suspends the real appStore");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the wiped Home snapshot stays null");
+    assert.equal(
+      env.homeCalls.length,
+      homeBefore,
+      "ZERO /api/home requests: kick aborts immediately after the loading bump",
+    );
+
+    // Drain real microtasks and timers well past any 0ms tick. The forbidden
+    // read in the unfixed code is issued synchronously inside retain() and
+    // would already have incremented homeCalls above.
+    await flush();
+    await realWait(300);
+    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after draining real timers");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "Home snapshot stays null after the timer drain");
+    assert.equal(appStore.isSuspended, true, "the store remains suspended with the Home consumer retained");
+  } finally {
+    unsubscribe();
     releaseHome();
     appStore.dispose();
     api.live.stop();
