@@ -1,0 +1,253 @@
+{
+  "schema_version": 1,
+  "name": "polyglot-hot-reload-quorum",
+  "version": 1,
+  "trust_floor": {
+    "protected_paths": [
+      "services/",
+      "deploy/",
+      "Cargo.toml",
+      "go.mod",
+      "requirements.txt",
+      "pyproject.toml"
+    ],
+    "min_sandbox": "build",
+    "require_static_audit": false,
+    "forbid_empty_tests": true,
+    "max_timeout_s": 2400
+  },
+  "plugins": [
+    {
+      "name": "py-hot-reload",
+      "kind": "executable",
+      "entrypoint": "specs/pipelines/plugins/py-hot-reload.sh",
+      "capabilities": [
+        "python3",
+        "hot-reload",
+        "watch"
+      ],
+      "sha256": "cf43e3d47a1538c215195916f64df9cd53cfda9f4d31db7645bb29a01b21ad22"
+    },
+    {
+      "name": "go-hot-reload",
+      "kind": "executable",
+      "entrypoint": "specs/pipelines/plugins/go-hot-reload.sh",
+      "capabilities": [
+        "go",
+        "hot-reload",
+        "watch"
+      ],
+      "sha256": "12d91e57eed822c2f613fbdc70157d1ad7ab1889e063329380c588b445547982"
+    },
+    {
+      "name": "rust-hot-reload",
+      "kind": "executable",
+      "entrypoint": "specs/pipelines/plugins/rust-hot-reload.sh",
+      "capabilities": [
+        "cargo",
+        "rust",
+        "hot-reload",
+        "watch"
+      ],
+      "sha256": "b39886f69e573c2df81196e8a6385a2f83dc5f15d58c631e266e81aa05712264"
+    },
+    {
+      "name": "poly-quorum-judge",
+      "kind": "http_judge",
+      "entrypoint": "https://judge.spawn.internal/v1/polyglot-quorum",
+      "capabilities": [
+        "http",
+        "quorum",
+        "judge"
+      ],
+      "sha256": null
+    }
+  ],
+  "policies": {
+    "poly_quorum_policy": [
+      {
+        "kind": "quorum",
+        "required": 2,
+        "stages": [
+          "py-hot-reload",
+          "go-hot-reload",
+          "rust-hot-reload"
+        ]
+      },
+      {
+        "kind": "metric_guard",
+        "metric": "hot_reload_p99_ms",
+        "op": "le",
+        "value": 250.0
+      },
+      {
+        "kind": "metric_guard",
+        "metric": "judge_coverage",
+        "op": "ge",
+        "value": 0.95
+      }
+    ]
+  },
+  "stages": [
+    {
+      "id": "py-hot-reload",
+      "kind": "scenario",
+      "depends_on": [],
+      "when_changed": [
+        "services/python/**",
+        "pyproject.toml",
+        "requirements.txt"
+      ],
+      "sandbox": "build",
+      "timeout_s": 600,
+      "concurrency": "parallel",
+      "cache_inputs": [
+        "requirements.txt",
+        "pyproject.toml"
+      ],
+      "env": {
+        "HOT_RELOAD": "1"
+      },
+      "action": {
+        "kind": "plugin",
+        "plugin": "py-hot-reload",
+        "args": [
+          "--watch",
+          "services/python"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "go-hot-reload",
+      "kind": "scenario",
+      "depends_on": [],
+      "when_changed": [
+        "services/go/**",
+        "go.mod",
+        "go.sum"
+      ],
+      "sandbox": "build",
+      "timeout_s": 600,
+      "concurrency": "parallel",
+      "cache_inputs": [
+        "go.mod",
+        "go.sum"
+      ],
+      "env": {
+        "HOT_RELOAD": "1"
+      },
+      "action": {
+        "kind": "plugin",
+        "plugin": "go-hot-reload",
+        "args": [
+          "--watch",
+          "services/go"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "rust-hot-reload",
+      "kind": "scenario",
+      "depends_on": [],
+      "when_changed": [
+        "services/rust/**",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "sandbox": "build",
+      "timeout_s": 600,
+      "concurrency": "parallel",
+      "cache_inputs": [
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "env": {
+        "HOT_RELOAD": "1"
+      },
+      "action": {
+        "kind": "plugin",
+        "plugin": "rust-hot-reload",
+        "args": [
+          "--watch",
+          "services/rust"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "quorum-judge",
+      "kind": "judge",
+      "depends_on": [
+        "py-hot-reload",
+        "go-hot-reload",
+        "rust-hot-reload"
+      ],
+      "when_changed": [
+        "services/**",
+        "specs/pipelines/polyglot-service.pipeline"
+      ],
+      "sandbox": "strict",
+      "timeout_s": 600,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "plugin",
+        "plugin": "poly-quorum-judge",
+        "args": [
+          "--required",
+          "2"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "quorum",
+          "required": 2,
+          "stages": [
+            "py-hot-reload",
+            "go-hot-reload",
+            "rust-hot-reload"
+          ]
+        },
+        {
+          "kind": "metric_guard",
+          "metric": "hot_reload_p99_ms",
+          "op": "le",
+          "value": 250.0
+        },
+        {
+          "kind": "metric_guard",
+          "metric": "judge_coverage",
+          "op": "ge",
+          "value": 0.95
+        }
+      ]
+    }
+  ],
+  "topo_order": [
+    "go-hot-reload",
+    "py-hot-reload",
+    "rust-hot-reload",
+    "quorum-judge"
+  ]
+}

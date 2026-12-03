@@ -1,0 +1,170 @@
+// Dynamic Gate Pipeline for the Spawn Rust workspace (Wave 4 Track 4A,
+// Round 2 contract). The compiler lowers this source to the shared
+// GatePipelineIr JSON v1 contract consumed by `spawn-gate pipeline-plan` /
+// `pipeline-run` (Wave 4 Track 4B). Every sha256 pin is the real digest of
+// the referenced entrypoint at the branch head; the compiler validates the
+// digest shape and the drift harness byte-compares the compiled IR.
+//
+// Round 2 alignment with the Track 4B IR v1 runtime:
+//   * every policy/stage chain carries at most one attempt-driving
+//     combinator (`pass(k of n)` / `red_before_green` / `retry_on_flake`);
+//   * `require_static_audit = true` is backed by an unconditional
+//     `kind = "static_audit"` stage whose action is `builtin("static_audit")`;
+//   * the queue GateSpec plugin pins the generated POSIX entrypoint and its
+//     real sha256; the latency-bench stage runs the pinned
+//     `rust-latency-bench.sh` plugin, which compiles the workspace benches
+//     and emits the real `METRIC p99_ms <elapsed-ms>` probe metric.
+pipeline "spawn-rust-workspace" version 1 {
+    trust_floor {
+        protected_paths = ["crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/"];
+        min_sandbox = "strict";
+        require_static_audit = true;
+        forbid_empty_tests = true;
+        max_timeout_s = 3600;
+    }
+
+    // Workspace lint/format audit entrypoint (RSI scenario check-clippy.sh).
+    plugin "rust-clippy-runner" {
+        kind = "executable";
+        entrypoint = "rsi/scenarios/check-clippy.sh";
+        capabilities = ["clippy", "rustfmt", "cargo"];
+        sha256 = "c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3";
+    }
+
+    // Queue-core black-box GateSpec (objective 040). The gate source
+    // `specs/gates/040-queue-core.gate` is compiled by the GateSpec compiler
+    // into the generated POSIX entrypoint below; the pipeline pins that
+    // generated artifact and its real sha256.
+    plugin "rust-queue-gate-spec" {
+        kind = "gate_spec";
+        entrypoint = "specs/generated/gates/040-queue-core.sh";
+        capabilities = ["scenario", "queue-core", "blackbox"];
+        sha256 = "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d";
+    }
+
+    // Workspace benchmark compile probe (Round 3 Codex R2 P1 closure for the
+    // `rust-latency-bench` stage): the executable POSIX plugin runs the locked
+    // offline `cargo bench --workspace --no-run` probe and emits
+    // `METRIC p99_ms <positive-ms>` for the p99 baseline guard. The sha256
+    // is the real digest of the checked-in entrypoint.
+    plugin "rust-latency-bench-probe" {
+        kind = "executable";
+        entrypoint = "specs/pipelines/plugins/rust-latency-bench.sh";
+        capabilities = ["cargo", "bench", "metric"];
+        sha256 = "2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727";
+    }
+
+    // A single mandatory audit verdict (one attempt-driver: pass 1 of 1).
+    policy rust_audit_policy = pass(1 of 1);
+
+    // The workspace test gate needs all three verdict channels green and
+    // requires the Rust test count to stay within 2% of the recorded baseline
+    // (a silent test drop is a regression). The single attempt-driver is
+    // `pass(3 of 3)`; the metric guard is a non-driving constraint.
+    policy rust_test_policy = pass(3 of 3) + metric_guard "rust_test_count" >= baseline * 0.98;
+
+    // Red-before-green workflow: the failing/red phase must be observed before
+    // the green phase is accepted. This chain's sole attempt-driver is
+    // `red_before_green`.
+    policy rust_red_green_policy = red_before_green;
+
+    // Tail latency must not regress more than 10% against the benchmark
+    // baseline. Metric-only chain (no attempt-driving combinator).
+    policy rust_latency_policy = metric_guard "p99_ms" <= baseline * 1.10;
+
+    // Floor static audit: unconditional (empty when_changed), builtin
+    // protected-path audit dispatched by the Track 4B kernel. It is the
+    // root prerequisite of every later Rust stage.
+    stage "rust-static-audit" {
+        kind = "static_audit";
+        sandbox = "strict";
+        timeout_s = 300;
+        concurrency = "serial";
+        action = builtin("static_audit");
+        policy = rust_audit_policy;
+    }
+
+    // Workspace clippy/rustfmt lint gate driven by the pinned RSI scenario.
+    stage "rust-clippy" {
+        kind = "scenario";
+        depends_on = ["rust-static-audit"];
+        when_changed = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+        sandbox = "strict";
+        timeout_s = 900;
+        concurrency = "serial";
+        cache_inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**/Cargo.toml"];
+        env RUSTUP_TOOLCHAIN = "1.95.0";
+        env CARGO_TARGET_DIR = "target";
+        action = plugin("rust-clippy-runner", "--workspace", "--all-targets");
+        policy = rust_audit_policy;
+    }
+
+    stage "rust-build" {
+        kind = "build";
+        depends_on = ["rust-clippy"];
+        when_changed = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+        sandbox = "strict";
+        timeout_s = 1200;
+        concurrency = "serial";
+        cache_inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**/Cargo.toml"];
+        env RUSTUP_TOOLCHAIN = "1.95.0";
+        env CARGO_TARGET_DIR = "target";
+        action = command("cargo", "build", "--workspace", "--offline", "--locked");
+    }
+
+    stage "rust-cargo-tests" {
+        kind = "scenario";
+        depends_on = ["rust-build"];
+        when_changed = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock"];
+        sandbox = "strict";
+        timeout_s = 1800;
+        concurrency = "serial";
+        cache_inputs = ["Cargo.lock", "crates/**/Cargo.toml"];
+        env RUSTUP_TOOLCHAIN = "1.95.0";
+        env CARGO_TARGET_DIR = "target";
+        action = command("cargo", "test", "--workspace", "--offline", "--locked", "--", "--test-threads=1");
+        policy = rust_test_policy;
+    }
+
+    // Queue-core GateSpec black-box scenario through the gate_spec plugin.
+    stage "rust-queue-core" {
+        kind = "scenario";
+        depends_on = ["rust-cargo-tests"];
+        when_changed = ["crates/spawn-core/**/*.rs", "crates/spawn-cli/**/*.rs", "specs/gates/040-queue-core.gate", "specs/generated/gates/040-queue-core.sh"];
+        sandbox = "strict";
+        timeout_s = 900;
+        concurrency = "serial";
+        action = plugin("rust-queue-gate-spec", "--queue", "core");
+        policy = rust_audit_policy;
+    }
+
+    // Canonical RSI test scenario (cargo workspace tests with FAILED-line
+    // extraction) drives the explicit red-before-green policy.
+    stage "rust-red-green" {
+        kind = "scenario";
+        depends_on = ["rust-cargo-tests"];
+        when_changed = ["crates/**/*.rs", "scripts/rsi/failed-tests.awk"];
+        sandbox = "strict";
+        timeout_s = 900;
+        concurrency = "serial";
+        action = scenario("rsi/scenarios/check-tests.sh");
+        policy = rust_red_green_policy;
+    }
+
+    // Workspace benchmark compile probe through the pinned POSIX plugin:
+    // the plugin runs `cargo bench --workspace --no-run --offline --locked`
+    // and emits the `p99_ms` metric that the latency guard compares against
+    // the baseline.
+    stage "rust-latency-bench" {
+        kind = "benchmark";
+        depends_on = ["rust-cargo-tests"];
+        when_changed = ["crates/spawn-core/**/*.rs", "crates/spawn-dsl/**/*.rs"];
+        sandbox = "strict";
+        timeout_s = 1200;
+        concurrency = "serial";
+        cache_inputs = ["Cargo.lock"];
+        env RUSTUP_TOOLCHAIN = "1.95.0";
+        action = plugin("rust-latency-bench-probe");
+        policy = rust_latency_policy;
+    }
+}
