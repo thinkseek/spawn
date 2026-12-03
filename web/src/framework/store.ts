@@ -623,8 +623,17 @@ export class ResourceStore {
    * mutation-id index), and publish only entries whose cached state actually
    * changed. Entries still held by a consumer get one 0-delay trailing fresh
    * read so the post-sign-in state loads without a page reload; refcount-0
-   * entries stay idle until re-retained. */
-  resetData(): void {
+   * entries stay idle until re-retained.
+   *
+   * `options.revalidate` defaults to `true` (cookie-bind / token-swap epochs
+   * that must refresh mounted views). Pass `false` for a real sign-out
+   * (`AuthEpochReason "signed_out"`): the wipe is identical but NO 0ms timer
+   * and NO kick is armed even for `refcount > 0` entries. This closes the
+   * late-cleanup race where the 0ms tick fired before React released the
+   * retained consumer and a cookie-authenticated 200 repopulated the wiped
+   * snapshot. */
+  resetData(options?: { revalidate?: boolean }): void {
+    const revalidate = options?.revalidate ?? true;
     for (const entry of this.entries.values()) {
       const cachedChanged =
         entry.hasServer ||
@@ -653,7 +662,12 @@ export class ResourceStore {
 
       if (cachedChanged) this.bump(entry);
 
-      if (entry.refcount > 0) {
+      // Only the revalidating epoch reasons (token swap / cookie bind) arm
+      // the 0ms trailing read. A sign-out wipe (revalidate:false) leaves
+      // the retained entry timer-less: a delayed React cleanup must not be
+      // able to trigger a cookie-authenticated Home read that repopulates
+      // the snapshot after the wipe.
+      if (revalidate && entry.refcount > 0) {
         entry.pollTimer = this.setTimer(() => {
           entry.pollTimer = undefined;
           if (!this.disposed && entry.refcount > 0) this.kick(entry, true);

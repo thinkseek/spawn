@@ -90,10 +90,16 @@ export function ensureAppStoreBridge(): void {
   // shared Validated's ETag/kept map BEFORE notifying listeners. Drop every
   // store snapshot, ETag and optimistic overlay here too (P1-1: the old
   // cached Home/task-gate data and mutation overlays survived sign-out and
-  // could be painted for the next session); retained entries get one 0ms
-  // trailing fresh read so a new sign-in loads without a reload.
-  subscribeAuthEpoch(() => {
-    appStore.resetData();
+  // could be painted for the next session). The epoch reason decides the
+  // trailing revalidation: a real sign-out ("signed_out") wipes with
+  // revalidate:false so retained entries arm NO 0ms read — the R4 late-
+  // cleanup race (the timer firing before React releases Home and a
+  // cookie-200 repopulating the wipe) is closed at the store. Token swaps
+  // and cookie binds ("updated", incl. setServeToken(null, { keepLive: true })
+  // and cross-tab token_updated) keep the 0ms trailing fresh read so mounted
+  // views reload through the new credential/cookie without a page reload.
+  subscribeAuthEpoch((_epoch, reason) => {
+    appStore.resetData({ revalidate: reason !== "signed_out" });
   });
 }
 
