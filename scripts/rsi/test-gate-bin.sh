@@ -29,8 +29,9 @@ self_dir=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/pr450-gate-bin-test.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT INT TERM
 
-# Preserve the caller's environment before the cases mutate CARGO_TARGET_DIR.
+# Preserve the caller's environment before the cases mutate these variables.
 saved_cargo_target_dir=${CARGO_TARGET_DIR-}
+saved_gate_bin=${SPAWN_GATE_BIN-}
 
 ok_count=0
 fail_count=0
@@ -526,6 +527,218 @@ if [ "$pin_bad_status" -ne 0 ] && [ ! -e "$work/pin-bad-dir/spawn-gate" ]; then
     ok "gate_pin_binary rejects a non-executable source"
 else
     bad "gate_pin_binary accepted a non-strict source (status=$pin_bad_status)"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. Release-copy verification, safe cache ancestry, non-directory install,
+#     and the offline/cold-cache nested gate boundary (Codex R1 P1-1/P1-2).
+# ---------------------------------------------------------------------------
+release_root=$(cd "$self_dir/../.." && pwd)
+release_fetcher=$release_root/scripts/rsi/gate-fetch.sh
+release_manifest=$release_root/deploy/gate/pin-manifest.json
+release_bin=
+release_ready=1
+if [ -x "$release_fetcher" ] && [ -f "$release_manifest" ]; then
+    if [ -n "$saved_gate_bin" ] && "$release_fetcher" --verify-file spawn-gate "$saved_gate_bin" >/dev/null 2>&1; then
+        release_bin=$saved_gate_bin
+    else
+        release_status=0
+        release_bin=$(SPAWN_GATE_BIN= "$release_fetcher" spawn-gate 2>"$work/release-fetch.err") || release_status=$?
+        if [ "$release_status" -ne 0 ]; then
+            bad "release fixture resolves for security regressions: $(cat "$work/release-fetch.err")"
+            release_ready=
+        fi
+    fi
+else
+    echo "ok - release security regressions skipped (copied tree has no protected manifest)"
+    release_ready=
+fi
+
+if [ -n "$release_ready" ]; then
+    real_verify_status=0
+    "$release_fetcher" --verify-file spawn-gate "$release_bin" >"$work/verify-real.out" 2>"$work/verify-real.err" || real_verify_status=$?
+    assert_status "the real release passes --verify-file" 0 "$real_verify_status"
+    if [ "$real_verify_status" -ne 0 ]; then
+        release_ready=
+    fi
+fi
+
+if [ -n "$release_ready" ]; then
+    copied_release=$work/copied-release
+    cp -- "$release_bin" "$copied_release"
+    chmod 0755 -- "$copied_release"
+    printf 'post-copy-tamper\n' >>"$copied_release"
+    tamper_status=0
+    "$release_fetcher" --verify-file spawn-gate "$copied_release" >"$work/verify-tamper.out" 2>"$work/verify-tamper.err" || tamper_status=$?
+    assert_status "post-copy verification rejects appended/tampered bytes" 1 "$tamper_status"
+    if grep -Fq 'pinned size and SHA-256' "$work/verify-tamper.err"; then
+        ok "post-copy tamper error names exact release verification"
+    else
+        bad "post-copy tamper error unexpected: $(cat "$work/verify-tamper.err")"
+    fi
+
+    release_pin_status=0
+    release_pin_out=$work/release-pin.out
+    (
+        unset SPAWN_GATE_BIN
+        gate_root=$release_root
+        gate_pin_binary "$release_bin" "$work/release-pin"
+    ) >"$release_pin_out" 2>"$work/release-pin.err" || release_pin_status=$?
+    assert_status "gate_pin_binary verifies the private release copy" 0 "$release_pin_status"
+    release_pin=$(cat "$release_pin_out" 2>/dev/null || true)
+    if [ "$release_pin_status" = 0 ] && cmp -s "$release_bin" "$release_pin"; then
+        ok "the verified private pin and fetched release have identical bytes"
+    else
+        bad "the verified private pin differs: $(cat "$work/release-pin.err")"
+    fi
+
+    mkdir -p "$work/install-parent"
+    install_dest=$work/install-parent/spawn-gate
+    install_status=0
+    installed=$(SPAWN_GATE_BIN=$release_bin "$release_fetcher" --install-to spawn-gate "$install_dest" 2>"$work/install.err") || install_status=$?
+    assert_status "--install-to atomically stages the verified release" 0 "$install_status"
+    if [ "$install_status" = 0 ] && [ "$installed" = "$install_dest" ] && cmp -s "$release_bin" "$install_dest"; then
+        ok "the installed destination contains the exact verified release bytes"
+    else
+        bad "installed destination mismatch: $(cat "$work/install.err")"
+    fi
+
+    # A non-T mv would descend into this directory and create the asset name.
+    # The helper must instead reject the directory and leave it untouched.
+    install_dir=$work/existing-destination-directory
+    mkdir -p "$install_dir"
+    release_asset=$(basename "$release_bin")
+    directory_status=0
+    SPAWN_GATE_BIN=$release_bin "$release_fetcher" --install-to spawn-gate "$install_dir" >"$work/install-dir.out" 2>"$work/install-dir.err" || directory_status=$?
+    assert_status "--install-to rejects an existing directory" 1 "$directory_status"
+    if [ ! -e "$install_dir/$release_asset" ]; then
+        ok "directory rejection never descends into the destination"
+    else
+        bad "installation descended into an existing directory"
+    fi
+
+    install_link=$work/existing-destination-symlink
+    ln -s -- "$install_dir" "$install_link"
+    link_status=0
+    SPAWN_GATE_BIN=$release_bin "$release_fetcher" --install-to spawn-gate "$install_link" >"$work/install-link.out" 2>"$work/install-link.err" || link_status=$?
+    assert_status "--install-to rejects a symlink-to-directory" 1 "$link_status"
+    if [ ! -e "$install_dir/$release_asset" ] && [ -L "$install_link" ]; then
+        ok "symlink rejection preserves the link and never descends into its target"
+    else
+        bad "symlink-to-directory installation changed the destination target"
+    fi
+
+    unsafe_parent=$work/unsafe-cache-parent
+    mkdir -p "$unsafe_parent"
+    chmod 0777 -- "$unsafe_parent"
+    unsafe_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$unsafe_parent/cache \
+        "$release_fetcher" spawn-gate >"$work/unsafe-cache.out" 2>"$work/unsafe-cache.err" || unsafe_status=$?
+    assert_status "a writable non-sticky cache ancestor fails closed" 1 "$unsafe_status"
+    if grep -Fq 'group/other-writable and non-sticky' "$work/unsafe-cache.err"; then
+        ok "unsafe cache ancestry is diagnosed before use"
+    else
+        bad "unsafe cache error unexpected: $(cat "$work/unsafe-cache.err")"
+    fi
+
+    real_cache=$work/real-cache-target
+    linked_cache=$work/linked-cache-component
+    mkdir -p "$real_cache"
+    ln -s -- "$real_cache" "$linked_cache"
+    cache_link_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$linked_cache \
+        "$release_fetcher" spawn-gate >"$work/cache-link.out" 2>"$work/cache-link.err" || cache_link_status=$?
+    assert_status "a symlinked cache component fails closed" 1 "$cache_link_status"
+    if grep -Fq 'not a real directory' "$work/cache-link.err"; then
+        ok "cache symlink rejection names the non-symlink directory rule"
+    else
+        bad "cache symlink error unexpected: $(cat "$work/cache-link.err")"
+    fi
+
+    cache_dir_dest=$work/cache-directory-destination
+    mkdir -p "$cache_dir_dest/v0.1.0/$release_asset"
+    cache_dir_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_dir_dest \
+        "$release_fetcher" spawn-gate >"$work/cache-dir.out" 2>"$work/cache-dir.err" || cache_dir_status=$?
+    assert_status "the cache asset destination rejects an existing directory" 1 "$cache_dir_status"
+    cache_link_dest=$work/cache-symlink-destination
+    mkdir -p "$cache_link_dest/v0.1.0"
+    ln -s -- "$install_dir" "$cache_link_dest/v0.1.0/$release_asset"
+    cache_symlink_status=0
+    SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_link_dest \
+        "$release_fetcher" spawn-gate >"$work/cache-symlink.out" 2>"$work/cache-symlink.err" || cache_symlink_status=$?
+    assert_status "the cache asset destination rejects a symlink-to-directory" 1 "$cache_symlink_status"
+
+    # Minimal copy of the real scenario: its nested test-gate is a small probe,
+    # not the 17-minute suite. The outer bwrap removes network access, the cache
+    # path does not exist, and the host release is rebound read-only. Success
+    # therefore proves the scenario uses only the host-verified binary.
+    offline=$work/offline-nested-gate
+    mkdir -p "$offline/tree/scripts/rsi" "$offline/tree/rsi/scenarios" \
+        "$offline/tree/deploy/gate" "$offline/home" "$offline/tmp"
+    cp -- "$release_fetcher" "$offline/tree/scripts/rsi/"
+    cp -- "$release_root/rsi/scenarios/check-test-gate.sh" "$offline/tree/rsi/scenarios/"
+    cp -- "$release_manifest" "$offline/tree/deploy/gate/"
+    cat >"$offline/tree/scripts/rsi/test-gate.sh" <<'OFFLINE_PROBE_EOF'
+#!/bin/sh
+set -eu
+[ -n "${SPAWN_GATE_TEST_MARKER:-}" ] || exit 80
+[ ! -e "$SPAWN_GATE_CACHE" ] || {
+    echo "offline probe: cold cache was created inside the sandbox" >&2
+    exit 81
+}
+cmp -s -- "$SPAWN_GATE_BIN" "$SPAWN_GATE_HOST_BIN" || {
+    echo "offline probe: nested gate bytes differ from the host pin" >&2
+    exit 82
+}
+printf 'offline-ok\n' >"$SPAWN_GATE_TEST_MARKER"
+OFFLINE_PROBE_EOF
+    offline_status=0
+    HOME=$offline/home SPAWN_GATE_BIN=$release_bin \
+        SPAWN_GATE_CACHE=$offline/cold-cache \
+        SPAWN_GATE_TEST_TMPDIR=$offline/tmp \
+        SPAWN_GATE_TEST_MARKER=$offline/success \
+        SPAWN_GATE_HOST_BIN=$release_bin \
+        bwrap --dev-bind / / --ro-bind "$release_bin" "$release_bin" \
+        --unshare-net --die-with-parent --chdir "$offline/tree" \
+        sh rsi/scenarios/check-test-gate.sh >"$work/offline.out" 2>"$work/offline.err" || offline_status=$?
+    assert_status "check-test-gate succeeds offline with a cold cache and host pin" 0 "$offline_status"
+    if [ "$(cat "$offline/success" 2>/dev/null || true)" = offline-ok ] && [ ! -e "$offline/cold-cache" ]; then
+        ok "the offline nested probe ran exact host bytes without creating a cache"
+    else
+        bad "offline nested probe did not complete cleanly: $(cat "$work/offline.err")"
+    fi
+
+    mk_exec "$offline/tampered-gate" "not the pinned release"
+    offline_tamper_status=0
+    (
+        cd "$offline/tree"
+        HOME=$offline/home SPAWN_GATE_BIN=$offline/tampered-gate \
+            SPAWN_GATE_CACHE=$offline/tamper-cold-cache \
+            SPAWN_GATE_TEST_TMPDIR=$offline/tmp \
+            SPAWN_GATE_TEST_MARKER=$offline/tampered-success \
+            sh rsi/scenarios/check-test-gate.sh
+    ) >"$work/offline-tamper.out" 2>"$work/offline-tamper.err" || offline_tamper_status=$?
+    if [ "$offline_tamper_status" -ne 0 ] && [ ! -e "$offline/tampered-success" ]; then
+        ok "check-test-gate rejects a tampered host binary before the nested suite"
+    else
+        bad "check-test-gate accepted a tampered host binary"
+    fi
+
+    offline_missing_status=0
+    (
+        cd "$offline/tree"
+        HOME=$offline/home SPAWN_GATE_BIN=$offline/missing-gate \
+            SPAWN_GATE_CACHE=$offline/missing-cold-cache \
+            SPAWN_GATE_TEST_TMPDIR=$offline/tmp \
+            SPAWN_GATE_TEST_MARKER=$offline/missing-success \
+            sh rsi/scenarios/check-test-gate.sh
+    ) >"$work/offline-missing.out" 2>"$work/offline-missing.err" || offline_missing_status=$?
+    if [ "$offline_missing_status" -ne 0 ] && [ ! -e "$offline/missing-success" ]; then
+        ok "check-test-gate rejects a missing host binary before the nested suite"
+    else
+        bad "check-test-gate accepted a missing host binary"
+    fi
 fi
 
 if [ "$fail_count" -ne 0 ]; then

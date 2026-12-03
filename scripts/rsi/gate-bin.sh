@@ -104,6 +104,23 @@ gate_pin_binary() {
     rm -f -- "$pin_dest" || return 1
     cp -- "$pin_src" "$pin_dest" || return 1
     chmod 0500 -- "$pin_dest" || return 1
+    # A fetched cache pathname is only a source hint: verify the bytes of the
+    # private copy after cp, so an ancestor swap during resolution cannot make
+    # the invocation execute different bytes. Explicit SPAWN_GATE_BIN remains
+    # the gate suite's trusted test-double boundary and keeps its prior
+    # semantics; release-resolution sources have no such exemption.
+    if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -n "${gate_root:-}" ] &&
+        [ -f "$gate_root/deploy/gate/pin-manifest.json" ]; then
+        pin_fetcher=$gate_root/scripts/rsi/gate-fetch.sh
+        if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
+            echo "gate: cannot verify the pinned copy without the regular executable release fetcher: $pin_fetcher" >&2
+            return 1
+        fi
+        "$pin_fetcher" --verify-file spawn-gate "$pin_dest" || {
+            echo "gate: copied spawn-gate bytes do not match the protected release pin" >&2
+            return 1
+        }
+    fi
     printf '%s\n' "$pin_dest"
 }
 

@@ -47,23 +47,38 @@ fi
 # beside it. That path is the sandbox's own /tmp/test-gate (on disk, in the
 # gate's scratch) mounted there by a bwrap of its own: the sandbox's $HOME
 # is a tmpfs, and the suite's trees and builds are not to be held in memory.
-# Resolve the standalone release through the protected pin manifest. An
-# explicit SPAWN_GATE_BIN still wins, but only after the fetcher's strict
-# absolute/regular/non-symlink/executable validation.
+# gate.sh resolves and pins this binary on the host, then exposes it through a
+# read-only bind and SPAWN_GATE_BIN after the sandbox's clearenv. The override
+# avoids all cache/downloader work here; the explicit digest check below still
+# rejects a missing, replaced, or tampered host file before any nested gate.
 gate_bin=$(scripts/rsi/gate-fetch.sh spawn-gate)
 if [ -L "$gate_bin" ] || [ ! -f "$gate_bin" ] || [ ! -x "$gate_bin" ]; then
     echo "check-test-gate: fetched spawn-gate is not a regular non-symlink executable: $gate_bin" >&2
     exit 3
 fi
-mkdir -p /tmp/test-gate "$HOME/test-gate"
-exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" \
+scripts/rsi/gate-fetch.sh --verify-file spawn-gate "$gate_bin" || {
+    echo "check-test-gate: host spawn-gate failed exact release verification" >&2
+    exit 3
+}
+test_tmp=${SPAWN_GATE_TEST_TMPDIR:-/tmp}
+case "$test_tmp" in
+/*) ;;
+*)
+    echo "check-test-gate: SPAWN_GATE_TEST_TMPDIR must be absolute: $test_tmp" >&2
+    exit 3
+    ;;
+esac
+mkdir -p "$test_tmp/test-gate" "$HOME/test-gate"
+exec bwrap --dev-bind / / --bind "$test_tmp/test-gate" "$HOME/test-gate" --chdir "$PWD" \
     sh -c '
     set -eu
     root=$HOME/test-gate
-    mkdir -p "$root/tree/rsi" "$root/tmp" "$root/bin"
+    mkdir -p "$root/tree/rsi" "$root/tree/deploy/gate" "$root/tmp" "$root/bin"
     cp -a scripts "$root/tree/"
     cp -a rsi/scenarios "$root/tree/rsi/"
+    cp -a deploy/gate/pin-manifest.json "$root/tree/deploy/gate/"
     cp -- "$1" "$root/bin/spawn-gate"
     chmod 0755 "$root/bin/spawn-gate"
+    "$root/tree/scripts/rsi/gate-fetch.sh" --verify-file spawn-gate "$root/bin/spawn-gate"
     SPAWN_GATE_BIN="$root/bin/spawn-gate" TMPDIR="$root/tmp" exec sh "$root/tree/scripts/rsi/test-gate.sh"
     ' sh "$gate_bin"
