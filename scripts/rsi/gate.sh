@@ -968,7 +968,7 @@ main_red() {
 # (rev-b F1 on bfbda5cb: the red check was skipped whatever the candidate
 # broke inside it).
 # The four line classifiers below are ported byte-for-byte into
-# `spawn-gate classify-failures` (crates/spawn-gate/src/failures.rs),
+# `spawn-gate classify-failures` (standalone thinkseek/spawn-gate release),
 # including output framing, the no-trailing-newline `names` shape and the
 # `shared` exit code (0 iff the destination is non-empty). The wrappers keep
 # the shell call shapes and argument order.
@@ -2824,7 +2824,7 @@ run_static_check() {
 # path too, so a protected file cannot be moved away), no quoting
 # (core.quotePath would print "scripts/\303\251.sh", quotes included, and a
 # quoted path matches no prefix), NUL-separated. Static checks run through
-# `spawn-gate static-check` (`crates/spawn-gate/src/static_checks.rs`).
+# `spawn-gate static-check` (the pinned standalone release).
 git -c core.quotePath=false --git-dir="$repo" diff --no-renames --no-ext-diff --name-only -z \
     "$base_commit" "$candidate_commit" >"$work/changed.nul"
 # The strict binary trust chain lives in scripts/rsi/gate-bin.sh, shared with

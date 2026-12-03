@@ -4,12 +4,12 @@
 #   - SPAWN_GATE_BIN validation (symlink / relative / missing fail closed);
 #   - an immutable controller's packaged bin/spawn-gate beats
 #     CARGO_TARGET_DIR and a symlinked packaged gate fails closed;
-#   - a dev checkout with Cargo.toml builds into a CHECKOUT-ISOLATED target
-#     dir (`spawn-gate-checkout-<hash>`) with the offline locked build first
-#     (fake cargo, deterministic); the shared debug/spawn-gate is untouched;
-#   - a failed provenance build never falls back to a stale target binary;
-#   - a manifest checkout with NO cargo fails closed with status 3 even when
-#     a strict valid binary sits in the shared CARGO_TARGET_DIR;
+#   - a dev checkout with Cargo.toml invokes the executable pinned fetcher
+#     (a deterministic fake in these fixtures); a shared target never shadows
+#     the fetched binary;
+#   - a failed pinned fetch never falls back to a stale target binary;
+#   - a manifest checkout with a missing fetcher fails closed with status 3
+#     even when a strict valid binary sits in the shared CARGO_TARGET_DIR;
 #   - a manifest-less scratch copy scans strict conventional candidates;
 #   - gate_binary_sha256 emits a 64-hex digest;
 #   - gate_pin_binary snapshots the resolved binary into a private 0500 copy
@@ -17,10 +17,9 @@
 #   - when run inside the real checkout, the production resolver resolves
 #     and the resolved spawn-gate answers --version.
 #
-# Self-contained: only POSIX sh, coreutils, and the sourced library. The
-# fake cargo is a scratch executable; no network or real build is needed
-# except the final real-tree smoke (skipped in the copied check-test-gate
-# topology, which has no Cargo.toml next to scripts/).
+# Self-contained: only POSIX sh, coreutils, and the sourced library. The fake
+# fetcher is a scratch executable; no network is needed except the final
+# real-tree smoke (which reuses the verified cache when available).
 set -eu
 
 self_dir=$(cd "$(dirname "$0")" && pwd)
@@ -30,9 +29,7 @@ self_dir=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/pr450-gate-bin-test.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT INT TERM
 
-# Preserve the caller's environment before the cases mutate PATH and
-# CARGO_TARGET_DIR (case 8's real-tree smoke must reuse the warm target).
-saved_path=$PATH
+# Preserve the caller's environment before the cases mutate CARGO_TARGET_DIR.
 saved_cargo_target_dir=${CARGO_TARGET_DIR-}
 
 ok_count=0
@@ -67,14 +64,6 @@ probe_resolver() {
         gate_rust_bin
     ) >"$2" 2>"$3"
 }
-# checkout_target_for <gate-root> <base-target>: mirror gate-bin.sh's
-# gate_checkout_target_dir hash layout so assertions name the isolated dir.
-checkout_target_for() {
-    ct_canonical=$(cd "$1" && pwd)
-    ct_hash=$(printf '%s' "$ct_canonical" | sha256sum | awk '{ print substr($1, 1, 12) }')
-    printf '%s/spawn-gate-checkout-%s\n' "$2" "$ct_hash"
-}
-
 # ---------------------------------------------------------------------------
 # 1. gate_bin_strict truth table.
 # ---------------------------------------------------------------------------
@@ -255,119 +244,99 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Dev checkout + shared target: build-first provenance with fake cargo.
+# 4. Dev checkout: the pinned fetcher beats a planted shared target binary.
 # ---------------------------------------------------------------------------
 dev=$work/dev-root
-mkdir -p "$dev"
+mkdir -p "$dev/scripts/rsi" "$dev/fetched"
 printf '[workspace]\nmembers = []\n' >"$dev/Cargo.toml"
 shared_dev=$work/dev-shared-target
 mkdir -p "$shared_dev/debug"
 mk_exec "$shared_dev/debug/spawn-gate" "STALE-SHARED-TARGET-BYTES"
+fetched_dev=$dev/fetched/spawn-gate
+mk_exec "$fetched_dev" "VERIFIED-PINNED-RELEASE-BYTES"
 
-fakebin=$work/fake-cargo-bin
-mkdir -p "$fakebin"
-fake_cargo=$fakebin/cargo
-cat >"$fake_cargo" <<'FAKE_CARGO_EOF'
+fake_fetcher=$dev/scripts/rsi/gate-fetch.sh
+cat >"$fake_fetcher" <<'FAKE_FETCH_EOF'
 #!/bin/sh
-# Test double for cargo: record the invocation, then materialize the
-# "freshly built" spawn-gate in the CARGO_TARGET_DIR the resolver exported.
-printf 'cargo %s\n' "$*" >>"$FAKE_CARGO_LOG"
-if [ "${FAKE_CARGO_FAIL:-}" = "1" ]; then
-    echo "fake cargo: simulated offline locked build failure" >&2
+# Test double for the pinned fetcher. It records the selected tool and returns
+# only the explicit strict executable provisioned by this test.
+printf 'gate-fetch %s\n' "$*" >>"$FAKE_FETCH_LOG"
+if [ "${FAKE_FETCH_FAIL:-}" = "1" ]; then
+    echo "fake gate-fetch: simulated download or verification failure" >&2
     exit 1
 fi
-out_dir=${CARGO_TARGET_DIR:-target}/debug
-mkdir -p -- "$out_dir"
-printf 'FRESH-PROVENANCE-BUILD-BYTES\n' >"$out_dir/spawn-gate"
-chmod 0755 -- "$out_dir/spawn-gate"
-exit 0
-FAKE_CARGO_EOF
-chmod 0755 -- "$fake_cargo"
+printf '%s\n' "$FAKE_FETCH_BIN"
+FAKE_FETCH_EOF
+chmod 0755 -- "$fake_fetcher"
 
-export FAKE_CARGO_LOG="$work/fake-cargo.log"
-: >"$FAKE_CARGO_LOG"
-export PATH="$fakebin${PATH:+:$PATH}"
+export FAKE_FETCH_LOG="$work/fake-fetch.log"
+export FAKE_FETCH_BIN="$fetched_dev"
+: >"$FAKE_FETCH_LOG"
 export CARGO_TARGET_DIR="$shared_dev"
 unset SPAWN_GATE_BIN
 
-isolated_dev=$(checkout_target_for "$dev" "$shared_dev")
-expected_dev_bin="$isolated_dev/debug/spawn-gate"
 status=0
 probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
-assert_status "dev resolver runs provenance build into the checkout-isolated target and accepts fresh output" 0 "$status"
+assert_status "dev resolver accepts the pinned fetcher's strict executable" 0 "$status"
 resolved_dev=$(cat "$probe_out" 2>/dev/null || true)
-if [ "$resolved_dev" = "$expected_dev_bin" ]; then
-    ok "dev resolver returns the checkout-isolated debug binary path"
+if [ "$resolved_dev" = "$fetched_dev" ]; then
+    ok "dev resolver returns the verified fetched binary path"
 else
-    bad "dev resolver returned '$resolved_dev', expected '$expected_dev_bin'; stderr: $(cat "$probe_err")"
-fi
-expected_fresh=$work/expected-fresh-bytes
-printf 'FRESH-PROVENANCE-BUILD-BYTES\n' >"$expected_fresh"
-if cmp -s "$expected_dev_bin" "$expected_fresh"; then
-    ok "the isolated output is the build's fresh bytes, not the planted stale binary"
-else
-    bad "the isolated binary holds unexpected bytes: $(cat "$expected_dev_bin" 2>/dev/null)"
+    bad "dev resolver returned '$resolved_dev', expected '$fetched_dev'; stderr: $(cat "$probe_err")"
 fi
 stale_expected=$work/expected-stale-bytes
 printf 'STALE-SHARED-TARGET-BYTES\n' >"$stale_expected"
 if cmp -s "$shared_dev/debug/spawn-gate" "$stale_expected"; then
-    ok "the shared CARGO_TARGET_DIR/debug/spawn-gate planted stale binary is never touched by the isolated build"
+    ok "the shared CARGO_TARGET_DIR binary is never touched or selected"
 else
-    bad "the shared debug binary was clobbered by the checkout-isolated build"
+    bad "the shared debug binary changed unexpectedly"
 fi
-if grep -Fq 'build --offline --locked' "$FAKE_CARGO_LOG" &&
-   grep -Fq -- '-p spawn-gate' "$FAKE_CARGO_LOG"; then
-    ok "the provenance build used the mandated offline locked spawn-gate invocation"
+if [ "$(cat "$FAKE_FETCH_LOG")" = "gate-fetch spawn-gate" ]; then
+    ok "the resolver selected spawn-gate through the pinned fetcher"
 else
-    bad "fake cargo did not record the expected build invocation: $(cat "$FAKE_CARGO_LOG")"
+    bad "fake fetcher did not record the expected invocation: $(cat "$FAKE_FETCH_LOG")"
 fi
-# A second resolution computes the same hash-scoped generation directory.
-: >"$FAKE_CARGO_LOG"
+: >"$FAKE_FETCH_LOG"
 status=0
 probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
-assert_status "second dev resolution still succeeds" 0 "$status"
-if [ "$(cat "$probe_out" 2>/dev/null || true)" = "$expected_dev_bin" ]; then
-    ok "the per-checkout hash directory is stable across resolutions (idempotent generation)"
+assert_status "second pinned-fetch resolution still succeeds" 0 "$status"
+if [ "$(cat "$probe_out" 2>/dev/null || true)" = "$fetched_dev" ]; then
+    ok "pinned resolution is stable across invocations"
 else
-    bad "second resolution returned '$(cat "$probe_out")' instead of '$expected_dev_bin'"
+    bad "second resolution returned '$(cat "$probe_out")' instead of '$fetched_dev'"
 fi
-if [ -s "$FAKE_CARGO_LOG" ]; then
-    ok "each manifest resolution runs the build-first provenance step"
+if [ -s "$FAKE_FETCH_LOG" ]; then
+    ok "each manifest resolution invokes the pinned fetcher"
 else
-    bad "the second resolution did not invoke the build"
+    bad "the second resolution did not invoke the fetcher"
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Provenance build failure with a stale strict candidate present: fail
-#    closed (no blind reuse of the shared target binary).
+# 5. Fetch failure with a stale strict candidate present: fail closed.
 # ---------------------------------------------------------------------------
 printf 'STALE-AGAIN-BYTES\n' >"$shared_dev/debug/spawn-gate"
 chmod 0755 -- "$shared_dev/debug/spawn-gate"
-export FAKE_CARGO_FAIL=1
-: >"$FAKE_CARGO_LOG"
+export FAKE_FETCH_FAIL=1
+: >"$FAKE_FETCH_LOG"
 status=0
 probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
-assert_status "failed provenance build fails closed" 1 "$status"
+assert_status "failed pinned fetch fails closed" 1 "$status"
 if [ ! -s "$probe_out" ]; then
-    ok "failed build prints no resolved path"
+    ok "failed fetch prints no resolved path"
 else
-    bad "failed build printed a path: $(cat "$probe_out")"
+    bad "failed fetch printed a path: $(cat "$probe_out")"
 fi
-if grep -Fq 'cannot prove the spawn-gate binary' "$probe_err"; then
-    ok "failed build reports the provenance failure"
+if grep -Fq 'pinned spawn-gate fetch failed' "$probe_err"; then
+    ok "failed fetch reports the pinned-resolution failure"
 else
-    bad "failed-build error unexpected: $(cat "$probe_err")"
+    bad "failed-fetch error unexpected: $(cat "$probe_err")"
 fi
 if [ -x "$shared_dev/debug/spawn-gate" ]; then
     ok "the stale candidate remains on disk but is not trusted"
 else
     bad "test setup lost the stale candidate"
 fi
-unset FAKE_CARGO_FAIL
-# Restore the real PATH and the caller's CARGO_TARGET_DIR before the scan and
-# the real-tree smoke (case 8 must invoke the real cargo and reuse the warm
-# target, not the fake double or a fresh target directory).
-export PATH="$saved_path"
+unset FAKE_FETCH_FAIL
 if [ -n "$saved_cargo_target_dir" ]; then
     export CARGO_TARGET_DIR="$saved_cargo_target_dir"
 else
@@ -375,42 +344,29 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5b. Manifest checkout with NO cargo on PATH: fail closed with status 3 even
+# 5b. Manifest checkout with a missing fetcher: fail closed with status 3 even
 #     when a strict valid spawn-gate sits in the shared CARGO_TARGET_DIR.
-#     The resolver must never scan a shared target for a Cargo.toml root
-#     (Codex R3 P1 #4 regression a).
 # ---------------------------------------------------------------------------
-no_cargo_bin=$work/no-cargo-bin
-mkdir -p -- "$no_cargo_bin"
-# The shared target still holds an executable candidate from case 5.
-if ! gate_bin_strict "$shared_dev/debug/spawn-gate"; then
-    mk_exec "$shared_dev/debug/spawn-gate" "SHARED-VALID-BUT-UNTRUSTED-BYTES"
-fi
+mv -- "$fake_fetcher" "$work/saved-gate-fetch.sh"
 status=0
-PATH="$no_cargo_bin" CARGO_TARGET_DIR="$shared_dev" SPAWN_GATE_BIN='' \
+CARGO_TARGET_DIR="$shared_dev" SPAWN_GATE_BIN='' \
     probe_resolver "$dev" "$probe_out" "$probe_err" || status=$?
-assert_status "manifest checkout without cargo fails closed with status 3" 3 "$status"
-if grep -Fq 'cargo was not found on PATH' "$probe_err"; then
-    ok "missing-cargo error names the mandatory cargo requirement"
+assert_status "manifest checkout without its fetcher fails closed with status 3" 3 "$status"
+if grep -Fq 'pinned fetcher' "$probe_err"; then
+    ok "missing-fetcher error names the mandatory pinned fetcher"
 else
-    bad "missing-cargo error unexpected: $(cat "$probe_err")"
+    bad "missing-fetcher error unexpected: $(cat "$probe_err")"
 fi
 if [ -s "$probe_out" ]; then
-    bad "missing-cargo resolution printed a path: $(cat "$probe_out")"
+    bad "missing-fetcher resolution printed a path: $(cat "$probe_out")"
 else
-    ok "missing-cargo resolution prints no resolved path"
+    ok "missing-fetcher resolution prints no resolved path"
 fi
 if grep -Fq "$shared_dev/debug/spawn-gate" "$probe_out"; then
-    bad "the planted shared-target binary was returned despite missing cargo"
+    bad "the planted shared-target binary was returned despite the missing fetcher"
 else
     ok "the planted shared CARGO_TARGET_DIR binary is never returned for a manifest root"
 fi
-# The empty-PATH probe must not have mutated the restored environment: the
-# caller's PATH is unchanged in this shell (the prefix was scoped to the call).
-case "$PATH" in
-"$saved_path"*) ok "the missing-cargo PATH override was scoped to the probe" ;;
-*) bad "PATH leaked out of the missing-cargo probe: $PATH" ;;
-esac
 
 # ---------------------------------------------------------------------------
 # 6. Manifest-less scratch copy: strict candidate scan.
@@ -540,8 +496,8 @@ if cmp -s "$pin_path" "$pin_orig_expected"; then
 else
     bad "the pinned bytes differ from the source snapshot"
 fi
-# Simulate the original build output being overwritten after pinning (a
-# concurrent rebuild or a later cargo build in the same target).
+# Simulate the fetched source being overwritten after pinning. The private
+# invocation snapshot must remain byte-identical.
 printf 'PIN-SOURCE-MUTATED-AFTER-PIN-BYTES\n' >"$pin_src"
 chmod 0755 -- "$pin_src"
 pin_mut_expected=$work/pin-mut.expected

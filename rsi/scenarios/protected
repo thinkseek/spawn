@@ -20,9 +20,9 @@ web/
 rust-toolchain
 rust-toolchain.toml
 .cargo/
-# The Rust checker crates that build the gate binary and audit the
-# candidate: a change to them changes what every later gate accepts or
-# rejects, so like scripts/ and deploy/ they are owner-only.
-crates/spawn-gate/
-crates/spawn-check/
-crates/spawn-sandbox/
+# The pinned standalone gate release manifest and fetcher are owner-only trust
+# roots. scripts/ and deploy/ above already protect both paths; the explicit
+# entries document that the release identity and SHA-256 pins may never be
+# relaxed by a candidate.
+scripts/rsi/gate-fetch.sh
+deploy/gate/pin-manifest.json

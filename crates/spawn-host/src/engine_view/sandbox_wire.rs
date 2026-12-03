@@ -1008,7 +1008,11 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn mask_file_validation_enforces_real_empty_exact_0444_file() {
-        let scratch = crate::Scratch::new("spawn-host-wire-mask-validation");
+        // macOS exposes TMPDIR through /var -> /private/var. Construct every
+        // source below the canonical tempdir so the strict ancestor validator
+        // sees lexical and canonical paths that are identical by construction.
+        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
+        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-mask-validation");
         let sound = empty_mask(&scratch, "sound");
         validate_mask_file_checked(&sound).expect("sound mask validates");
 
@@ -1034,7 +1038,8 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn emit_pins_mask_and_socket_with_exact_identity_and_slots() {
-        let scratch = crate::Scratch::new("spawn-host-wire-emit-pins");
+        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
+        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-emit-pins");
         let mask = empty_mask(&scratch, "empty");
         let socket = scratch.join("relay.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
@@ -1087,7 +1092,8 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn pin_verification_uses_full_mode_and_exact_tamper_diagnostics() {
-        let scratch = crate::Scratch::new("spawn-host-wire-pin-tamper");
+        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
+        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-pin-tamper");
         let mask = empty_mask(&scratch, "empty");
         let meta = std::fs::symlink_metadata(&mask).expect("mask metadata");
         let full = pin_from_metadata(
@@ -1133,7 +1139,8 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn socket_pin_rejects_replacement_regular_file() {
-        let scratch = crate::Scratch::new("spawn-host-wire-socket-tamper");
+        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
+        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-socket-tamper");
         let socket = scratch.join("relay.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
         let meta = std::fs::symlink_metadata(&socket).expect("socket metadata");

@@ -1,0 +1,236 @@
+#!/bin/sh
+# Resolve a trusted standalone spawn-gate release binary.
+#
+# Explicit operator overrides are accepted only as absolute, regular,
+# non-symlink executable files. Otherwise this script selects the host asset,
+# reuses an already-verified cache entry, or downloads the exact release asset
+# into a private temporary directory. Both byte size and SHA-256 must match the
+# owner-protected manifest before the binary is installed with an atomic rename.
+# Downloaded content is never sourced or passed to a shell interpreter.
+set -eu
+
+usage() {
+    echo "usage: gate-fetch.sh [--check-manifest] | <spawn-gate|spawn-check>" >&2
+    exit 2
+}
+
+fail() {
+    echo "gate-fetch: $*" >&2
+    exit 1
+}
+
+strict_executable() {
+    case "$1" in
+    /*) ;;
+    *) return 1 ;;
+    esac
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -x "$1" ]
+}
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+manifest=$script_dir/../../deploy/gate/pin-manifest.json
+
+tool=
+platform=
+if [ "$#" -eq 1 ] && [ "$1" = "--check-manifest" ]; then
+    :
+elif [ "$#" -eq 1 ]; then
+    tool=$1
+    case "$tool" in
+    spawn-gate | spawn-check) ;;
+    *) usage ;;
+    esac
+else
+    usage
+fi
+
+# Explicit injection is part of the trust contract, not a PATH lookup. Check
+# it before host detection so a validated binary also works in test sandboxes.
+if [ -n "$tool" ]; then
+    case "$tool" in
+    spawn-gate) override=${SPAWN_GATE_BIN:-} ;;
+    spawn-check) override=${SPAWN_CHECK_BIN:-} ;;
+    esac
+    if [ -n "$override" ]; then
+        strict_executable "$override" ||
+            fail "$tool override must be an absolute, regular, non-symlink executable file: $override"
+        printf '%s\n' "$override"
+        exit 0
+    fi
+
+    host_os=$(uname -s) || fail "cannot detect the host operating system"
+    host_arch=$(uname -m) || fail "cannot detect the host architecture"
+    [ "$host_os" = Linux ] || fail "unsupported operating system: $host_os (only Linux is pinned)"
+    case "$host_arch" in
+    x86_64) platform=linux-x86_64 ;;
+    aarch64 | arm64) platform=linux-aarch64 ;;
+    *) fail "unsupported Linux architecture: $host_arch (only x86_64 and aarch64 are pinned)" ;;
+    esac
+fi
+
+# Python's isolated mode keeps a candidate checkout's json.py or other local
+# modules out of the trust-root parser. Validate the complete four-asset closed
+# domain even when only one asset is requested.
+metadata=$(
+    python3 -I - "$manifest" "$tool" "$platform" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+manifest_path, tool, platform = sys.argv[1:]
+try:
+    document = json.loads(manifest_path and Path(manifest_path).read_text(encoding="utf-8"))
+except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"gate-fetch: cannot read pin manifest {manifest_path}: {exc}")
+
+if not isinstance(document, dict) or set(document) != {
+    "repo", "version", "release_url", "commit_sha", "tag_object_sha", "linking", "assets"
+}:
+    raise SystemExit("gate-fetch: pin manifest has an invalid top-level structure")
+expected_scalars = {
+    "repo": "thinkseek/spawn-gate",
+    "version": "v0.1.0",
+    "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0",
+    "commit_sha": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
+    "tag_object_sha": "33903f6b6232a9d1fe68329497cbdc22a7cf173d",
+    "linking": "static-musl",
+}
+for key, expected in expected_scalars.items():
+    if document[key] != expected:
+        raise SystemExit(f"gate-fetch: pin manifest {key} does not match the verified release")
+
+assets = document["assets"]
+expected_platforms = {"linux-x86_64", "linux-aarch64"}
+expected_tools = {"spawn-gate", "spawn-check"}
+if not isinstance(assets, dict) or set(assets) != expected_platforms:
+    raise SystemExit("gate-fetch: pin manifest must contain exactly both Linux architectures")
+
+seen_digests = set()
+for asset_platform in sorted(expected_platforms):
+    platform_assets = assets[asset_platform]
+    if not isinstance(platform_assets, dict) or set(platform_assets) != expected_tools:
+        raise SystemExit(f"gate-fetch: {asset_platform} must contain exactly both tools")
+    for asset_tool in sorted(expected_tools):
+        pin = platform_assets[asset_tool]
+        if not isinstance(pin, dict) or set(pin) != {"sha256", "size"}:
+            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} has an invalid pin")
+        digest = pin["sha256"]
+        size = pin["size"]
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} sha256 must be 64 lowercase hex characters")
+        if len(set(digest)) == 1:
+            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} sha256 is a placeholder")
+        if type(size) is not int or size <= 0:
+            raise SystemExit(f"gate-fetch: {asset_tool}/{asset_platform} size must be a positive integer")
+        if digest in seen_digests:
+            raise SystemExit("gate-fetch: release assets must not share a SHA-256 digest")
+        seen_digests.add(digest)
+
+if not tool:
+    print(f"ok: {document['repo']} {document['version']}: 4 verified asset pins")
+else:
+    pin = assets[platform][tool]
+    print(document["repo"])
+    print(document["version"])
+    print(f"{tool}-{platform}")
+    print(pin["sha256"])
+    print(pin["size"])
+PY
+) || exit 1
+
+if [ -z "$tool" ]; then
+    printf '%s\n' "$metadata"
+    exit 0
+fi
+
+# Every emitted field is a fixed token or validated integer/hex value, so a
+# newline split is unambiguous and cannot introduce shell evaluation.
+old_ifs=$IFS
+IFS='
+'
+set -- $metadata
+IFS=$old_ifs
+[ "$#" -eq 5 ] || fail "manifest parser returned malformed metadata"
+repo=$1
+version=$2
+asset=$3
+expected_sha=$4
+expected_size=$5
+
+cache_base=${SPAWN_GATE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/spawn-gate}
+case "$cache_base" in
+/*) ;;
+*) fail "SPAWN_GATE_CACHE (or XDG_CACHE_HOME) must be absolute: $cache_base" ;;
+esac
+cache_dir=$cache_base/$version
+umask 077
+mkdir -p -- "$cache_dir" || fail "cannot create cache directory: $cache_dir"
+cache_dir=$(CDPATH= cd -- "$cache_dir" && pwd -P) || fail "cannot canonicalize cache directory"
+chmod 0700 -- "$cache_dir" || fail "cannot make cache directory private: $cache_dir"
+cached=$cache_dir/$asset
+
+# Silent probe used for cache hits and the final installed file. Size is
+# checked independently of content so truncated or appended data is rejected
+# before hashing; the hash remains mandatory even when the size is right.
+file_matches() {
+    match_path=$1
+    [ ! -L "$match_path" ] && [ -f "$match_path" ] || return 1
+    match_size=$(wc -c <"$match_path") || return 1
+    [ "$match_size" -eq "$expected_size" ] || return 1
+    match_sum=$(sha256sum -- "$match_path" 2>/dev/null) || return 1
+    match_sum=${match_sum%% *}
+    [ "$match_sum" = "$expected_sha" ]
+}
+
+if file_matches "$cached"; then
+    chmod 0755 -- "$cached" || fail "cannot make cached binary executable: $cached"
+    strict_executable "$cached" || fail "cached binary failed the strict executable check: $cached"
+    printf '%s\n' "$cached"
+    exit 0
+fi
+
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required for fail-closed verification"
+download_dir=$(mktemp -d "$cache_dir/.fetch.XXXXXX") || fail "cannot create a private download directory"
+tmp=$download_dir/$asset
+cleanup_download() {
+    rm -f -- "$tmp" 2>/dev/null || :
+    rmdir -- "$download_dir" 2>/dev/null || :
+}
+trap cleanup_download EXIT
+trap 'cleanup_download; exit 1' HUP INT TERM
+
+url=https://github.com/$repo/releases/download/$version/$asset
+downloaded=
+if command -v curl >/dev/null 2>&1; then
+    if curl -fsSL "$url" -o "$tmp"; then
+        downloaded=1
+    else
+        echo "gate-fetch: curl download failed for $url" >&2
+    fi
+fi
+if [ -z "$downloaded" ] && command -v gh >/dev/null 2>&1; then
+    # curl may have left a partial asset. gh must see an empty private
+    # directory rather than refusing to overwrite that unverified residue.
+    rm -f -- "$tmp" || fail "cannot remove partial curl download: $tmp"
+    echo "gate-fetch: trying gh release download for $repo $version $asset" >&2
+    if gh release download "$version" --repo "$repo" --pattern "$asset" --dir "$download_dir" >&2; then
+        downloaded=1
+    fi
+fi
+[ -n "$downloaded" ] || fail "cannot download $asset (install curl or gh, or seed the verified cache)"
+[ ! -L "$tmp" ] && [ -f "$tmp" ] || fail "downloaded asset is not a regular non-symlink file: $asset"
+
+actual_size=$(wc -c <"$tmp") || fail "cannot measure downloaded asset: $asset"
+[ "$actual_size" -eq "$expected_size" ] ||
+    fail "size mismatch for $asset: expected $expected_size bytes, got $actual_size"
+actual_sum=$(sha256sum -- "$tmp") || fail "cannot hash downloaded asset: $asset"
+actual_sum=${actual_sum%% *}
+[ "$actual_sum" = "$expected_sha" ] ||
+    fail "SHA-256 mismatch for $asset: expected $expected_sha, got $actual_sum"
+
+chmod 0755 -- "$tmp" || fail "cannot mark verified asset executable: $asset"
+mv -f -- "$tmp" "$cached" || fail "cannot atomically install verified asset: $cached"
+file_matches "$cached" || fail "installed asset failed final size/SHA-256 verification: $cached"
+strict_executable "$cached" || fail "installed asset is not a strict executable: $cached"
+printf '%s\n' "$cached"

@@ -140,16 +140,16 @@
 # (.pnpm/lock.yaml) is not the commit's web/pnpm-lock.yaml is refused: the
 # gate would judge with other dependencies than the commit names.
 #
-# [<gate-bin>], the optional fifth argument of build/update: the release
-# `spawn-gate` binary this controller revision runs. When non-empty it must
-# be a regular executable file (`[ -f ] && [ -x ]`, validated before any
-# temporary directory is made); it is installed as `bin/spawn-gate` with
-# mode 0755 before the tree is made read-only, so `set_mode a-w` leaves it
-# 0555: read-only like every controller file, still executable. The gate
-# resolves `$gate_root/bin/spawn-gate` first, so a deployed controller and
-# an unpacked remote controller tarball both run the gate built from the
-# same revision instead of a PATH lookup. A fourth argument of `""` keeps
-# the no-web-node-modules form while passing the gate as the fifth.
+# [<gate-bin>], the optional fifth argument of build/update: the standalone
+# pinned-release `spawn-gate` binary this controller revision runs. When
+# non-empty it must be a regular executable file (`[ -f ] && [ -x ]`,
+# validated before any temporary directory is made); it is installed as
+# `bin/spawn-gate` with mode 0755 before the tree is made read-only, so
+# `set_mode a-w` leaves it 0555: read-only like every controller file, still
+# executable. The gate resolves `$gate_root/bin/spawn-gate` first, so a
+# deployed controller and an unpacked remote controller tarball both run the
+# exact supplied release bytes instead of a PATH lookup. A fourth argument of
+# `""` keeps the no-web-node-modules form while passing the gate as the fifth.
 #
 # One build or switch per name at a time (flock on controllers/.<name>.lock).
 set -euo pipefail
@@ -673,7 +673,7 @@ build() {
   # no half controller is ever assembled without its gate.
   if [ -n "$gate_bin" ]; then
     [ -f "$gate_bin" ] && [ -x "$gate_bin" ] ||
-      die "gate binary $gate_bin is not a regular executable file (build it with cargo build --release -p spawn-gate and pass its path as the fifth argument)"
+      die "gate binary $gate_bin is not a regular executable file (fetch it with scripts/rsi/gate-fetch.sh spawn-gate and pass its path as the fifth argument)"
   fi
   valid_name "$name"
   commit=$(git --git-dir="$git_dir" rev-parse --verify --quiet "$commit^{commit}") ||

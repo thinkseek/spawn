@@ -277,8 +277,8 @@ case("the module stub left out", 1,
 # P1-7 one file compiled under two distinct mod routes, and P1-9
 # source-relative include macros hidden inside opaque macro arguments.
 # These drive the real move-check.py launcher + compiled spawn-check binary
-# through scratch git repositories, mirroring the r5_* integration tests in
-# crates/spawn-check/tests/static_checks.rs with the harness's src/big.rs
+# through scratch git repositories, mirroring the standalone spawn-gate
+# repository's r5_* integration tests with the harness's src/big.rs
 # layout (a pathless `mod r5cfg;` in src/big.rs resolves to src/big/r5cfg.rs,
 # while `#[path = "..."]` joins against src/).
 # ---------------------------------------------------------------------------
@@ -325,7 +325,7 @@ case("r5_p1_9: nested include whose parent directory does not shift passes", 0,
 # The harness source anchor is src/big.rs: a pathless `mod x;` resolves via
 # the stem rule to src/big/x.rs, while an explicit `#[path = "..."]` joins
 # against the declaring file's parent (src/). These mirror the r6_*
-# integration tests in crates/spawn-check/tests/static_checks.rs.
+# integration tests in the standalone thinkseek/spawn-gate repository.
 # ---------------------------------------------------------------------------
 
 R6_P13_ITEM = 'fn r6_p1_3_moved() -> u32 {\n    13\n}\n'
@@ -464,7 +464,7 @@ case("r6_p1_7: raw-identifier r#include_str! across parent dirs is caught", 1,
 # Codex High R7 regression cases (R8 round), driven through the real
 # move-check.py launcher + compiled spawn-check binary in scratch git repos.
 # These mirror the r7_* integration tests in
-# crates/spawn-check/tests/static_checks.rs and the r7 unit tests.
+# standalone thinkseek/spawn-gate repository and the r7 unit tests.
 # ---------------------------------------------------------------------------
 
 # R7 P1-2: a repository-root package declares `[lib] path = "misc/lib.rs"`.
