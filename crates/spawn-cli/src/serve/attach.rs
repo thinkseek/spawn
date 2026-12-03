@@ -52,9 +52,10 @@
 //! session truncates its outbound queue to the current frame boundary, sends
 //! WebSocket close `1012` there, and queues herdr `CLOSE`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -69,8 +70,19 @@ use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 use tiny_http::{Header, Method, Request, Response};
 
+use spawn_core::tui::{
+    DiscoveredTerminal, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
+    RawStyledSnapshot, TerminalLiveState, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
+    WaitReason,
+};
 use spawn_host::herdr_global::{
-    DiscoveryScope, HerdrAttachFrame, HerdrAttachStream, HerdrGlobalClient, SocketScope,
+    DiscoveryScope, GlobalErrorKind, GlobalHerdrError, HerdrAttachFrame, HerdrAttachStream,
+    HerdrGlobalClient, SocketScope, resolve_remote_snapshot_observation,
+};
+use spawn_node_proto::terminal_bridge::{
+    ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, BridgeScope,
+    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE, is_safe_local_terminal,
+    is_safe_node_name,
 };
 
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
@@ -475,7 +487,7 @@ impl Drop for SessionGuard {
 /// [`wait_drained`] only counts a session gone after the herdr CLOSE has
 /// been emitted (R3 P1-6).
 struct ActiveSession {
-    herdr: HerdrAttachStream,
+    herdr: UpstreamAttach,
     _slot: AttachSlot,
     _guard: SessionGuard,
 }
@@ -959,22 +971,832 @@ fn ticket_body_length_matches(declared: usize, actual: usize) -> bool {
     declared == actual
 }
 
-/// Resolve the owning herdr client, apply the visibility gate, and open the
-/// passive attach stream. All herdr errors map through the agent status table.
+const ADMIN_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const ADMIN_BRIDGE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
+const ADMIN_BRIDGE_MAX_HTTP_BODY: usize = 512 * 1024;
+const REMOTE_ATTACH_MAX_INBOUND: usize = 512 * 1024;
+const REMOTE_ATTACH_MAX_FRAME_PAYLOAD: usize = 256 * 1024;
+const REMOTE_ATTACH_MAX_OUTBOUND: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct GatewayBridgeInner {
+    addr: std::net::SocketAddr,
+    token: crate::config::SecretString,
+}
+
+/// Loopback client talking to `spawn-node-gateway`'s `/internal/v1/terminals*`
+/// endpoints so `spawn-serve` can inspect and observe terminals hosted on
+/// remote outbound-connected `spawn-node` hosts.
+#[derive(Clone)]
+pub(in crate::serve) struct GatewayBridgeClient(Arc<GatewayBridgeInner>);
+
+impl std::fmt::Debug for GatewayBridgeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayBridgeClient")
+            .field("addr", &self.0.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GatewayBridgeClient {
+    /// Parses `config.url` (`http://<loopback ip>:<port>`) and refuses any
+    /// non-loopback or malformed address.
+    pub(in crate::serve) fn from_config(
+        config: crate::config::GatewayAdminBridgeConfig,
+    ) -> Result<Self, String> {
+        let shape = || {
+            "SPAWN_NODE_GATEWAY_ADMIN_URL must be http://<loopback ip>:<port> (127.0.0.1 or [::1])"
+                .to_string()
+        };
+        let rest = config
+            .url
+            .trim()
+            .strip_prefix("http://")
+            .ok_or_else(shape)?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let addr: std::net::SocketAddr = rest.parse().map_err(|_| shape())?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(shape());
+        }
+        Ok(Self(Arc::new(GatewayBridgeInner {
+            addr,
+            token: config.token,
+        })))
+    }
+
+    /// Splits `"<node>/<local>"` only when both components pass strict
+    /// bridge identifier validation.
+    pub(in crate::serve) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
+        let (node, local) = address.split_once('/')?;
+        if is_safe_node_name(node) && is_safe_local_terminal(local) {
+            Some((node, local))
+        } else {
+            None
+        }
+    }
+
+    fn scope_query(scope: DiscoveryScope) -> &'static str {
+        match scope {
+            DiscoveryScope::SpawnManagedOnly => "spawn_managed_only",
+            DiscoveryScope::All => "all",
+        }
+    }
+
+    fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        read_timeout: Duration,
+    ) -> Result<Vec<u8>, (u16, String)> {
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&self.0.addr, ADMIN_BRIDGE_CONNECT_TIMEOUT)
+                .map_err(|err| (503, format!("terminal bridge connect: {err}")))?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
+            self.0.addr,
+            self.0.token.expose_secret()
+        );
+        if let Some(bytes) = body {
+            use std::fmt::Write as _;
+            let _ = write!(
+                head,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                bytes.len()
+            );
+        } else {
+            head.push_str("Content-Length: 0\r\n");
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|err| (503, format!("terminal bridge write: {err}")))?;
+        if let Some(bytes) = body {
+            stream
+                .write_all(bytes)
+                .map_err(|err| (503, format!("terminal bridge body write: {err}")))?;
+        }
+        stream
+            .flush()
+            .map_err(|err| (503, format!("terminal bridge flush: {err}")))?;
+
+        let mut raw = Vec::new();
+        let read = (&mut stream)
+            .take(u64::try_from(ADMIN_BRIDGE_MAX_HTTP_BODY + 16 * 1024).unwrap_or(u64::MAX))
+            .read_to_end(&mut raw)
+            .map_err(|err| (502, format!("terminal bridge read: {err}")))?;
+        let Some(sep) = raw[..read].windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err((502, "terminal bridge truncated response head".to_string()));
+        };
+        let header_text = std::str::from_utf8(&raw[..sep])
+            .map_err(|_| (502, "terminal bridge invalid response headers".to_string()))?;
+        let status = header_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| (502, "terminal bridge invalid status line".to_string()))?;
+        let mut content_length: Option<usize> = None;
+        for line in header_text.lines().skip(1) {
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("Content-Length")
+            {
+                content_length = val.trim().parse::<usize>().ok();
+            }
+        }
+        let payload = &raw[sep + 4..];
+        if let Some(declared) = content_length
+            && (declared > ADMIN_BRIDGE_MAX_HTTP_BODY || payload.len() != declared)
+        {
+            return Err((502, "terminal bridge body length mismatch".to_string()));
+        }
+        if status == 200 {
+            return Ok(payload.to_vec());
+        }
+        let msg = serde_json::from_slice::<Value>(payload)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("terminal bridge returned HTTP {status}"));
+        Err((status, msg))
+    }
+
+    /// Discovers remote node terminals visible under `scope`.
+    pub(in crate::serve) fn list_terminals(
+        &self,
+        include_exited: bool,
+        scope: DiscoveryScope,
+    ) -> Result<Vec<DiscoveredTerminal>, (u16, String)> {
+        #[derive(serde::Deserialize)]
+        struct ListPayload {
+            terminals: Vec<DiscoveredTerminal>,
+        }
+        let path = format!("/internal/v1/terminals?scope={}", Self::scope_query(scope));
+        let bytes = self.request_json("GET", &path, None, ADMIN_BRIDGE_DEFAULT_TIMEOUT)?;
+        let parsed: ListPayload = serde_json::from_slice(&bytes)
+            .map_err(|err| (502, format!("decode remote terminal list: {err}")))?;
+        let terminals = if include_exited {
+            parsed.terminals
+        } else {
+            parsed
+                .terminals
+                .into_iter()
+                .filter(|t| matches!(t.state, TerminalLiveState::Live { .. }))
+                .collect()
+        };
+        Ok(terminals)
+    }
+
+    /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
+    pub(in crate::serve) fn snapshot(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+    ) -> Result<TuiSnapshot, (u16, String)> {
+        if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+            return Err((400, "invalid remote terminal address".to_string()));
+        }
+        let path = format!(
+            "/internal/v1/terminals/{node}/{local}/snapshot?scope={}",
+            Self::scope_query(scope)
+        );
+        let bytes = self.request_json("GET", &path, None, ADMIN_BRIDGE_DEFAULT_TIMEOUT)?;
+        let raw: RemoteRawSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|err| (502, format!("decode remote snapshot: {err}")))?;
+        if raw.validate().is_err() || raw.local != local {
+            return Err((
+                502,
+                "remote snapshot failed structural validation".to_string(),
+            ));
+        }
+        let canonical = format!("{node}/{}", raw.local);
+        let osc_json = raw
+            .osc_status
+            .as_ref()
+            .map(spawn_node_proto::terminal_bridge::BridgeOscStatus::to_json_value);
+        if let Some(vt) = raw.raw_vt.as_deref()
+            && matches!(raw.state, TerminalLiveState::Live { .. })
+        {
+            return Ok(TuiSnapshot::from_styled_vt_observed(
+                RawStyledSnapshot {
+                    address: &canonical,
+                    cols: raw.cols,
+                    rows: raw.rows,
+                    live_state: raw.state,
+                    title: raw.title.as_deref(),
+                    raw_vt: vt,
+                },
+                |plain_lines| {
+                    resolve_remote_snapshot_observation(
+                        &plain_lines.join("\n"),
+                        osc_json.as_ref(),
+                        raw.agent.as_deref(),
+                        raw.agent_status,
+                    )
+                },
+            ));
+        }
+        let plain_text = raw.raw_text.as_deref().unwrap_or("");
+        let obs = resolve_remote_snapshot_observation(
+            plain_text,
+            osc_json.as_ref(),
+            raw.agent.as_deref(),
+            raw.agent_status,
+        );
+        Ok(TuiSnapshot::from_plain_text(RawPlainSnapshot {
+            address: &canonical,
+            cols: raw.cols,
+            rows: raw.rows,
+            live_state: raw.state,
+            how: raw.how.as_deref().unwrap_or("visible"),
+            complete: raw.complete,
+            why: raw.why.as_deref(),
+            title: raw.title.as_deref(),
+            raw_text: plain_text,
+            agent: obs.agent.as_deref(),
+            agent_status: obs.agent_status,
+            rule: obs.rule.as_deref(),
+            blocker_visible: obs.blocker_visible,
+        }))
+    }
+
+    fn verify_remote_guard(
+        &self,
+        node: &str,
+        local: &str,
+        expected: Option<spawn_core::tui::ScreenGuard>,
+    ) -> Result<(), (u16, String)> {
+        let Some(want) = expected else {
+            return Ok(());
+        };
+        let actual = self.snapshot(node, local, DiscoveryScope::All)?;
+        if !actual.selection_observable() {
+            return Err((
+                409,
+                format!(
+                    "unobservable_selection: terminal {node}/{local} guarded mutation rejected under PlainTextOnly fidelity"
+                ),
+            ));
+        }
+        let got = actual.guard();
+        if got != want {
+            return Err((
+                409,
+                format!(
+                    "guard_mismatch: terminal {node}/{local} screen changed (expected {want}, got {got})"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Executes an allowlisted [`TuiAction`] against a remote node terminal.
+    pub(in crate::serve) fn execute(
+        &self,
+        node: &str,
+        local: &str,
+        action: &TuiAction,
+    ) -> Result<TuiActionOutcome, (u16, String)> {
+        if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+            return Err((400, "invalid remote terminal address".to_string()));
+        }
+        let (command, timeout) = self.build_rpc_command(node, local, action)?;
+        let req_body = serde_json::to_vec(&AdminRpcBody {
+            scope: BridgeScope::All,
+            command,
+        })
+        .map_err(|err| (500, format!("encode remote rpc body: {err}")))?;
+        let path = format!("/internal/v1/terminals/{node}/{local}/rpc");
+        let resp_bytes = self.request_json("POST", &path, Some(&req_body), timeout)?;
+        let res: BridgeRpcResult = serde_json::from_slice(&resp_bytes)
+            .map_err(|err| (502, format!("decode remote rpc result: {err}")))?;
+        Self::decode_rpc_result(node, res)
+    }
+
+    fn build_rpc_command(
+        &self,
+        node: &str,
+        local: &str,
+        action: &TuiAction,
+    ) -> Result<(BridgeRpcCommand, Duration), (u16, String)> {
+        match action {
+            TuiAction::SendText {
+                text,
+                policy,
+                wait_timeout_ms,
+            } => {
+                self.verify_remote_guard(node, local, policy.expected_guard())?;
+                let (force, only_if) = policy.to_herdr_params();
+                let wait = wait_timeout_ms.map_or(ADMIN_BRIDGE_DEFAULT_TIMEOUT, |ms| {
+                    Duration::from_millis(ms.min(120_000)) + Duration::from_secs(12)
+                });
+                Ok((
+                    BridgeRpcCommand::Send {
+                        text: text.clone(),
+                        force,
+                        only_if: only_if.map(str::to_string),
+                        wait_timeout_ms: *wait_timeout_ms,
+                    },
+                    wait,
+                ))
+            }
+            TuiAction::SendKeys {
+                keys,
+                expected_guard,
+            } => {
+                self.verify_remote_guard(node, local, *expected_guard)?;
+                Ok((
+                    BridgeRpcCommand::Keys {
+                        keys: keys
+                            .as_slice()
+                            .iter()
+                            .map(KeyChord::to_herdr_spec)
+                            .collect(),
+                    },
+                    ADMIN_BRIDGE_DEFAULT_TIMEOUT,
+                ))
+            }
+            TuiAction::Interrupt { timeout_ms } => {
+                let wait = timeout_ms.map_or(ADMIN_BRIDGE_DEFAULT_TIMEOUT, |ms| {
+                    Duration::from_millis(ms.min(120_000)) + Duration::from_secs(12)
+                });
+                Ok((
+                    BridgeRpcCommand::Interrupt {
+                        timeout_ms: *timeout_ms,
+                    },
+                    wait,
+                ))
+            }
+            TuiAction::WaitSettled {
+                after_turn,
+                output_contains,
+                timeout_ms,
+            } => Ok((
+                BridgeRpcCommand::Wait {
+                    after_turn: *after_turn,
+                    output_contains: output_contains.clone(),
+                    timeout_ms: *timeout_ms,
+                },
+                Duration::from_millis((*timeout_ms).min(120_000)) + Duration::from_secs(12),
+            )),
+        }
+    }
+
+    fn decode_rpc_result(
+        node: &str,
+        res: BridgeRpcResult,
+    ) -> Result<TuiActionOutcome, (u16, String)> {
+        match res {
+            BridgeRpcResult::Send {
+                status,
+                turn,
+                started,
+            } => Ok(TuiActionOutcome::TextSent {
+                status,
+                turn,
+                started,
+            }),
+            BridgeRpcResult::Keys { status, turn } => {
+                Ok(TuiActionOutcome::KeysSent { status, turn })
+            }
+            BridgeRpcResult::Interrupt { outcome, key } => {
+                Ok(TuiActionOutcome::Interrupted(InterruptReport {
+                    outcome: InterruptOutcome::parse(&outcome),
+                    key_sent: key,
+                }))
+            }
+            BridgeRpcResult::Wait {
+                terminal,
+                ended,
+                reason,
+                exit_code,
+                signal,
+                from,
+                status,
+                turn,
+            } => {
+                let parsed = WaitReason::from_herdr(&reason, ended, exit_code, signal, from)
+                    .map_err(|msg| (500, msg))?;
+                let canonical = if terminal.contains('/') {
+                    terminal
+                } else {
+                    format!("{node}/{terminal}")
+                };
+                Ok(TuiActionOutcome::Waited(WaitOutcome {
+                    terminal: canonical,
+                    reason: parsed,
+                    status,
+                    turn,
+                }))
+            }
+        }
+    }
+
+    /// Upgrades to a live passive `observe: true` relay stream via gateway admin.
+    pub(in crate::serve) fn open_attach(
+        &self,
+        node: &str,
+        local: &str,
+        scope: DiscoveryScope,
+        cols: u16,
+        rows: u16,
+    ) -> Result<RemoteAttachStream, (u16, String)> {
+        if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+            return Err((400, "invalid remote terminal address".to_string()));
+        }
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&self.0.addr, ADMIN_BRIDGE_CONNECT_TIMEOUT)
+                .map_err(|err| (503, format!("terminal attach relay connect: {err}")))?;
+        let _ = stream.set_read_timeout(Some(ADMIN_BRIDGE_DEFAULT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let path = format!(
+            "/internal/v1/terminals/{node}/{local}/attach?scope={}&cols={cols}&rows={rows}",
+            Self::scope_query(scope)
+        );
+        let head = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\n\r\n",
+            self.0.addr,
+            self.0.token.expose_secret(),
+        );
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|err| (503, format!("terminal attach relay write: {err}")))?;
+
+        let (header_text, leftover) = read_upgrade_head(&mut stream)?;
+        let status = header_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| (502, "terminal attach relay invalid status line".to_string()))?;
+        if status != 101 {
+            let mut err_body = leftover;
+            let _ = (&mut stream).take(8192).read_to_end(&mut err_body);
+            let msg = serde_json::from_slice::<Value>(&err_body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("terminal attach relay returned HTTP {status}"));
+            return Err((status, msg));
+        }
+        let upgrade_ok = header_text.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, val)| {
+                name.trim().eq_ignore_ascii_case("Upgrade")
+                    && val.trim().eq_ignore_ascii_case(ADMIN_RELAY_SUBPROTOCOL)
+            })
+        });
+        if !upgrade_ok {
+            return Err((
+                502,
+                "terminal attach relay missing Upgrade header".to_string(),
+            ));
+        }
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        stream
+            .set_nonblocking(true)
+            .map_err(|err| (503, format!("terminal attach relay nonblocking: {err}")))?;
+        Ok(RemoteAttachStream {
+            stream,
+            eof: false,
+            inbound: leftover,
+            outbound: VecDeque::new(),
+            close_queued: false,
+        })
+    }
+}
+
+fn read_upgrade_head(stream: &mut std::net::TcpStream) -> Result<(String, Vec<u8>), (u16, String)> {
+    let mut head_buf = Vec::new();
+    let mut byte = [0u8; 4096];
+    let sep = loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if head_buf.len() >= 16 * 1024 {
+            return Err((
+                502,
+                "terminal attach relay response head too large".to_string(),
+            ));
+        }
+        let n = stream
+            .read(&mut byte)
+            .map_err(|err| (502, format!("terminal attach relay read: {err}")))?;
+        if n == 0 {
+            return Err((
+                502,
+                "terminal attach relay closed during handshake".to_string(),
+            ));
+        }
+        head_buf.extend_from_slice(&byte[..n]);
+    };
+    let header_text = String::from_utf8(head_buf[..sep].to_vec()).map_err(|_| {
+        (
+            502,
+            "terminal attach relay invalid header encoding".to_string(),
+        )
+    })?;
+    Ok((header_text, head_buf[sep + 4..].to_vec()))
+}
+
+/// Non-blocking 9-byte `herdr-core` wire relay stream backed by the gateway's
+/// `/internal/v1/terminals/<node>/<local>/attach` upgraded socket.
+pub(in crate::serve) struct RemoteAttachStream {
+    stream: std::net::TcpStream,
+    eof: bool,
+    inbound: Vec<u8>,
+    outbound: VecDeque<u8>,
+    close_queued: bool,
+}
+
+impl RemoteAttachStream {
+    fn queue_wire(&mut self, wire_type: u8, payload: &[u8]) {
+        if self.outbound.len().saturating_add(9 + payload.len()) > REMOTE_ATTACH_MAX_OUTBOUND {
+            return;
+        }
+        let Ok(len) = u32::try_from(payload.len()) else {
+            return;
+        };
+        self.outbound.extend(&1u32.to_le_bytes());
+        self.outbound.push_back(wire_type);
+        self.outbound.extend(&len.to_le_bytes());
+        self.outbound.extend(payload);
+    }
+
+    fn take_buffered_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        if self.inbound.len() < 9 {
+            return Ok(None);
+        }
+        let chan = u32::from_le_bytes(self.inbound[0..4].try_into().expect("4"));
+        let wire_type = self.inbound[4];
+        let payload_len = usize::try_from(u32::from_le_bytes(
+            self.inbound[5..9].try_into().expect("4"),
+        ))
+        .unwrap_or(usize::MAX);
+        if chan != 1 || payload_len > REMOTE_ATTACH_MAX_FRAME_PAYLOAD {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                "invalid remote attach wire frame",
+            ));
+        }
+        if self.inbound.len() < 9 + payload_len {
+            return Ok(None);
+        }
+        let payload = self.inbound[9..9 + payload_len].to_vec();
+        self.inbound.drain(..9 + payload_len);
+        match wire_type {
+            WIRE_DATA => Ok(Some(HerdrAttachFrame::Data(payload))),
+            WIRE_RESIZE => {
+                if payload.len() != 4 {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Internal,
+                        "invalid remote resize frame length",
+                    ));
+                }
+                let cols = u16::from_le_bytes([payload[0], payload[1]]);
+                let rows = u16::from_le_bytes([payload[2], payload[3]]);
+                Ok(Some(HerdrAttachFrame::Resize { cols, rows }))
+            }
+            WIRE_CLOSE => {
+                self.eof = true;
+                Ok(Some(HerdrAttachFrame::Close(payload)))
+            }
+            _ => Err(GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                "unsupported remote attach wire frame",
+            )),
+        }
+    }
+}
+
+impl AsFd for RemoteAttachStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl Drop for RemoteAttachStream {
+    fn drop(&mut self) {
+        self.queue_close();
+        if !self.outbound.is_empty() {
+            let _ = self.stream.set_nonblocking(false);
+            let _ = self
+                .stream
+                .set_write_timeout(Some(Duration::from_millis(100)));
+            let (a, b) = self.outbound.as_slices();
+            let _ = self
+                .stream
+                .write_all(a)
+                .and_then(|()| self.stream.write_all(b));
+        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+trait AttachStreamOps: AsFd {
+    fn eof(&self) -> bool;
+    fn queue_credit(&mut self, bytes: u32);
+    fn queue_close(&mut self);
+    fn outbound_pending(&self) -> bool;
+    fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError>;
+    fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError>;
+}
+
+impl AttachStreamOps for HerdrAttachStream {
+    fn eof(&self) -> bool {
+        self.eof()
+    }
+    fn queue_credit(&mut self, bytes: u32) {
+        self.queue_credit(bytes);
+    }
+    fn queue_close(&mut self) {
+        self.queue_close();
+    }
+    fn outbound_pending(&self) -> bool {
+        self.outbound_pending()
+    }
+    fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+        self.flush_outbound()
+    }
+    fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        self.poll_frame()
+    }
+}
+
+impl AttachStreamOps for RemoteAttachStream {
+    fn eof(&self) -> bool {
+        self.eof
+    }
+    fn queue_credit(&mut self, bytes: u32) {
+        self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes());
+    }
+    fn queue_close(&mut self) {
+        if !self.close_queued {
+            self.close_queued = true;
+            self.queue_wire(WIRE_CLOSE, &[]);
+        }
+    }
+    fn outbound_pending(&self) -> bool {
+        !self.outbound.is_empty()
+    }
+    fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+        while !self.outbound.is_empty() {
+            let (slice, _) = self.outbound.as_slices();
+            match self.stream.write(slice) {
+                Ok(0) => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Unavailable,
+                        "remote attach relay closed on write",
+                    ));
+                }
+                Ok(n) => {
+                    self.outbound.drain(..n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Unavailable,
+                        format!("remote attach relay write: {err}"),
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        if let Some(frame) = self.take_buffered_frame()? {
+            return Ok(Some(frame));
+        }
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if self.inbound.len().saturating_add(n) > REMOTE_ATTACH_MAX_INBOUND {
+                        return Err(GlobalHerdrError::new(
+                            GlobalErrorKind::Internal,
+                            "remote attach inbound buffer exceeded cap",
+                        ));
+                    }
+                    self.inbound.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    return Err(GlobalHerdrError::new(
+                        GlobalErrorKind::Unavailable,
+                        format!("remote attach relay read: {err}"),
+                    ));
+                }
+            }
+        }
+        self.take_buffered_frame()
+    }
+}
+
+enum UpstreamAttach {
+    Local(HerdrAttachStream),
+    Remote(RemoteAttachStream),
+}
+
+impl AsFd for UpstreamAttach {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Local(s) => s.as_fd(),
+            Self::Remote(s) => s.as_fd(),
+        }
+    }
+}
+
+impl AttachStreamOps for UpstreamAttach {
+    fn eof(&self) -> bool {
+        match self {
+            Self::Local(s) => s.eof(),
+            Self::Remote(s) => s.eof(),
+        }
+    }
+    fn queue_credit(&mut self, bytes: u32) {
+        match self {
+            Self::Local(s) => s.queue_credit(bytes),
+            Self::Remote(s) => s.queue_credit(bytes),
+        }
+    }
+    fn queue_close(&mut self) {
+        match self {
+            Self::Local(s) => s.queue_close(),
+            Self::Remote(s) => s.queue_close(),
+        }
+    }
+    fn outbound_pending(&self) -> bool {
+        match self {
+            Self::Local(s) => s.outbound_pending(),
+            Self::Remote(s) => s.outbound_pending(),
+        }
+    }
+    fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+        match self {
+            Self::Local(s) => s.flush_outbound(),
+            Self::Remote(s) => s.flush_outbound(),
+        }
+    }
+    fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+        match self {
+            Self::Local(s) => s.poll_frame(),
+            Self::Remote(s) => s.poll_frame(),
+        }
+    }
+}
+
+/// Resolve the owning herdr client (or fall back to the gateway's remote node
+/// bridge for `<node>/<local>` addresses when no local core holds it), apply the
+/// visibility gate, and open the passive attach stream.
 fn open_attach(
     shared: &Shared,
     address: &str,
     visibility: DiscoveryScope,
-) -> Result<HerdrAttachStream, (u16, String)> {
-    let scope = SocketScope::resolve(shared.agent_socket.as_deref(), &shared.herdr_discovery)
-        .map_err(super::agent_queue::agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, address)
-        .map_err(super::agent_queue::agent_error_tuple)?;
-    client
-        .check_observe_allowed(address, visibility)
-        .map_err(super::agent_queue::agent_error_tuple)?;
-    HerdrAttachStream::open(client.socket(), address, DEFAULT_COLS, DEFAULT_ROWS)
-        .map_err(super::agent_queue::agent_error_tuple)
+) -> Result<UpstreamAttach, (u16, String)> {
+    let local_err =
+        match SocketScope::resolve(shared.agent_socket.as_deref(), &shared.herdr_discovery)
+            .map_err(super::agent_queue::agent_error_tuple)
+            .and_then(|scope| {
+                HerdrGlobalClient::client_for_address(&scope, address)
+                    .map_err(super::agent_queue::agent_error_tuple)
+            }) {
+            Ok(client) => match client
+                .check_observe_allowed(address, visibility)
+                .map_err(super::agent_queue::agent_error_tuple)
+            {
+                Ok(()) => {
+                    return HerdrAttachStream::open(
+                        client.socket(),
+                        address,
+                        DEFAULT_COLS,
+                        DEFAULT_ROWS,
+                    )
+                    .map(UpstreamAttach::Local)
+                    .map_err(super::agent_queue::agent_error_tuple);
+                }
+                Err(err) => err,
+            },
+            Err(err) => err,
+        };
+    if matches!(local_err.0, 400 | 403) {
+        return Err(local_err);
+    }
+    if let Some(bridge) = shared.gateway_bridge.as_ref()
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
+    {
+        return bridge
+            .open_attach(node, local, visibility, DEFAULT_COLS, DEFAULT_ROWS)
+            .map(UpstreamAttach::Remote);
+    }
+    Err(local_err)
 }
 
 /// Entry point wired from [`super::handle_api_request`]. The intact
@@ -2747,7 +3569,7 @@ fn deadline_expired(deadline: StreamDeadline) -> bool {
 /// socket with `SO_LINGER=0` so no half-written frame reaches the browser.
 /// The [`ActiveSession`] drop still runs the blocking tail/Drop fallback after
 /// `run_session` returns.
-fn expire_session(client: std::net::TcpStream, herdr: &mut HerdrAttachStream) {
+fn expire_session<S: AttachStreamOps>(client: std::net::TcpStream, herdr: &mut S) {
     eprintln!("serve-attach: session deadline expired; resetting client");
     herdr.queue_close();
     let _ = herdr.flush_outbound();
@@ -2893,9 +3715,9 @@ fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool
 /// references lets the read loop drain ALL complete decoder events
 /// immediately after every chunk (and once before the first live read)
 /// without duplicating the event match or holding overlapping borrows.
-struct ClientEventCtx<'a> {
+struct ClientEventCtx<'a, S: AttachStreamOps> {
     out: &'a mut WsOut,
-    herdr: &'a mut HerdrAttachStream,
+    herdr: &'a mut S,
     close_sent: &'a mut bool,
     closing: &'a mut Option<CloseDown>,
     client_echoed_close: &'a mut bool,
@@ -2905,7 +3727,7 @@ struct ClientEventCtx<'a> {
     herdr_dead: &'a mut bool,
 }
 
-impl ClientEventCtx<'_> {
+impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
     /// Handle one decoded inbound event. Returns `true` when a protocol
     /// failure was recorded (the caller must stop the read/drain turn and
     /// run the terminal close path).
@@ -3035,9 +3857,9 @@ impl ClientEventCtx<'_> {
 
 /// Run one observe session until the client or herdr side ends it.
 #[allow(clippy::too_many_lines)]
-fn run_session(
+fn run_session<S: AttachStreamOps>(
     mut client: std::net::TcpStream,
-    herdr: &mut HerdrAttachStream,
+    herdr: &mut S,
     trailing: Vec<u8>,
     address: &str,
     deadline: StreamDeadline,
@@ -5835,7 +6657,7 @@ mod tests {
                 .expect("one loopback attach slot is available");
             let guard = SessionGuard::enter();
             let session = ActiveSession {
-                herdr,
+                herdr: UpstreamAttach::Local(herdr),
                 _slot: slot,
                 _guard: guard,
             };
@@ -6249,6 +7071,7 @@ mod tests {
             agent_socket: Some(missing_sock),
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: None,
             device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
             test_devices: None,
             peers: server.peers(),
@@ -6336,7 +7159,7 @@ mod tests {
                     .expect("one loopback attach slot is available");
                 let guard = SessionGuard::enter();
                 let session = ActiveSession {
-                    herdr,
+                    herdr: UpstreamAttach::Local(herdr),
                     _slot: slot,
                     _guard: guard,
                 };
@@ -8399,5 +9222,304 @@ mod tests {
             vec![0x22_u8; 64],
             "the 64 trailing bytes must survive the exact cap-left clamp"
         );
+    }
+
+    fn read_tcp_ws_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        let op = hdr[0] & 0x0F;
+        let len = match hdr[1] & 0x7F {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).unwrap();
+                usize::from(u16::from_be_bytes(ext))
+            }
+            n => usize::from(n),
+        };
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).unwrap();
+        (op, buf)
+    }
+
+    fn write_mock_admin_json(sock: &mut std::net::TcpStream, body: &[u8]) {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+        sock.write_all(body).unwrap();
+    }
+
+    fn handle_mock_admin_attach_step(sock: &mut std::net::TcpStream, target: &str) {
+        use spawn_node_proto::terminal_bridge::{
+            ADMIN_RELAY_SUBPROTOCOL, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE,
+        };
+        use std::net::Shutdown;
+
+        assert_eq!(
+            target,
+            "/internal/v1/terminals/orb/t1/attach?scope=spawn_managed_only&cols=80&rows=24"
+        );
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {ADMIN_RELAY_SUBPROTOCOL}\r\nX-Herdr-Resize-Notifications: 1\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        let write_wire = |s: &mut std::net::TcpStream, wt: u8, p: &[u8]| {
+            let mut pkt = Vec::with_capacity(9 + p.len());
+            pkt.extend_from_slice(&1u32.to_le_bytes());
+            pkt.push(wt);
+            pkt.extend_from_slice(&(u32::try_from(p.len()).unwrap()).to_le_bytes());
+            pkt.extend_from_slice(p);
+            s.write_all(&pkt).unwrap();
+        };
+        write_wire(sock, WIRE_RESIZE, &[80, 0, 24, 0]);
+        write_wire(sock, WIRE_DATA, b"hello remote");
+        let mut hdr = [0u8; 9];
+        sock.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), 1);
+        if hdr[4] == WIRE_CREDIT {
+            let mut credit = [0u8; 4];
+            sock.read_exact(&mut credit).unwrap();
+            assert_eq!(u32::from_le_bytes(credit), 12);
+            write_wire(sock, WIRE_CLOSE, b"done");
+        }
+        let _ = sock.shutdown(Shutdown::Write);
+    }
+
+    fn handle_mock_admin_http_step(
+        idx: usize,
+        target: &str,
+        body: &[u8],
+        sock: &mut std::net::TcpStream,
+    ) {
+        use std::collections::BTreeMap;
+
+        use spawn_core::port::AgentStatus;
+        use spawn_core::tui::TerminalOrigin;
+        use spawn_node_proto::terminal_bridge::{
+            AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, NodeTerminalSummary, RemoteRawSnapshot,
+        };
+
+        match idx {
+            0 => {
+                assert_eq!(target, "/internal/v1/terminals?scope=all");
+                let mut labels = BTreeMap::new();
+                labels.insert("spawn_owner".to_string(), "supervisor".to_string());
+                labels.insert("spawn_terminal".to_string(), "t1".to_string());
+                let summary = NodeTerminalSummary {
+                    local: "t1".to_string(),
+                    name: Some("t1".to_string()),
+                    origin: TerminalOrigin::SpawnManaged {
+                        owner_session: "supervisor".to_string(),
+                        terminal_name: "t1".to_string(),
+                        workspace: None,
+                    },
+                    state: TerminalLiveState::Live { pid: Some(55) },
+                    cwd: "/ws".to_string(),
+                    title: "Claude".to_string(),
+                    argv: vec!["claude".to_string()],
+                    labels,
+                    cols: 80,
+                    rows: 24,
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Idle,
+                    session: None,
+                    telemetry: None,
+                    turn: 3,
+                    keep: true,
+                }
+                .to_discovered("orb");
+                let json_bytes = serde_json::to_vec(&json!({ "terminals": [summary] })).unwrap();
+                write_mock_admin_json(sock, &json_bytes);
+            }
+            1..=3 => {
+                assert_eq!(target, "/internal/v1/terminals/orb/t1/snapshot?scope=all");
+                let raw_snap = RemoteRawSnapshot {
+                    local: "t1".to_string(),
+                    origin: TerminalOrigin::SpawnManaged {
+                        owner_session: "supervisor".to_string(),
+                        terminal_name: "t1".to_string(),
+                        workspace: None,
+                    },
+                    state: TerminalLiveState::Live { pid: Some(55) },
+                    cols: 80,
+                    rows: 24,
+                    title: Some("Claude".to_string()),
+                    raw_vt: Some("Allow?\r\n\x1b[7m1. Yes\x1b[0m\x1b[?9001l".to_string()),
+                    raw_text: None,
+                    how: None,
+                    complete: true,
+                    why: None,
+                    osc_status: None,
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Blocked,
+                    turn: 3,
+                };
+                write_mock_admin_json(sock, &serde_json::to_vec(&raw_snap).unwrap());
+            }
+            4 => {
+                assert_eq!(target, "/internal/v1/terminals/orb/t1/rpc");
+                let req: AdminRpcBody = serde_json::from_slice(body).unwrap();
+                assert!(matches!(req.command, BridgeRpcCommand::Keys { .. }));
+                let res = serde_json::to_vec(&BridgeRpcResult::Keys {
+                    status: Some("idle".to_string()),
+                    turn: 4,
+                })
+                .unwrap();
+                write_mock_admin_json(sock, &res);
+            }
+            5 => handle_mock_admin_attach_step(sock, target),
+            _ => unreachable!(),
+        }
+    }
+
+    fn spawn_mock_bridge_admin(
+        listener: std::net::TcpListener,
+        token: &'static str,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for idx in 0..6 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let sep = loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                };
+                let head = std::str::from_utf8(&raw[..sep]).unwrap();
+                assert!(head.contains(&format!("Authorization: Bearer {token}")));
+                let target = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = raw[sep + 4..].to_vec();
+                while body.len() < cl {
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                handle_mock_admin_http_step(idx, target, &body, &mut sock);
+            }
+        })
+    }
+
+    #[test]
+    fn gateway_bridge_client_list_snapshot_action_and_attach_relay_over_tcp() {
+        use std::net::{TcpListener, TcpStream};
+
+        use spawn_core::tui::KeyChordSequence;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "bridge-client-test-token-0123456789";
+        let server = spawn_mock_bridge_admin(listener, token);
+
+        let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new(token),
+        })
+        .unwrap();
+
+        let listed = client.list_terminals(false, DiscoveryScope::All).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].address, "orb/t1");
+
+        let snap = client.snapshot("orb", "t1", DiscoveryScope::All).unwrap();
+        assert!(snap.selection_observable());
+        let good_guard = snap.guard();
+
+        let wrong_guard = if good_guard == spawn_core::tui::ScreenGuard::from_raw(0) {
+            spawn_core::tui::ScreenGuard::from_raw(1)
+        } else {
+            spawn_core::tui::ScreenGuard::from_raw(0)
+        };
+        let keys = KeyChordSequence::from_legacy_keys(&["Enter"]).unwrap();
+        let mismatch = client
+            .execute(
+                "orb",
+                "t1",
+                &TuiAction::SendKeys {
+                    keys: keys.clone(),
+                    expected_guard: Some(wrong_guard),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.0, 409);
+
+        let outcome = client
+            .execute(
+                "orb",
+                "t1",
+                &TuiAction::SendKeys {
+                    keys,
+                    expected_guard: Some(good_guard),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            TuiActionOutcome::KeysSent { turn: 4, .. }
+        ));
+
+        let mut upstream = UpstreamAttach::Remote(
+            client
+                .open_attach("orb", "t1", DiscoveryScope::SpawnManagedOnly, 80, 24)
+                .unwrap(),
+        );
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_client_thread = std::thread::spawn(move || {
+            let mut browser = TcpStream::connect(ws_addr).unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let (_, ready) = read_tcp_ws_frame(&mut browser);
+            assert!(std::str::from_utf8(&ready).unwrap().contains("\"orb/t1\""));
+            let (op, vt) = read_tcp_ws_frame(&mut browser);
+            assert_eq!(op, OP_BINARY);
+            assert_eq!(&vt, b"hello remote");
+            browser
+                .write_all(&masked_frame(
+                    OP_TEXT,
+                    true,
+                    br#"{"type":"ack","bytes":12}"#,
+                    mask,
+                ))
+                .unwrap();
+            let (close_op, _) = read_tcp_ws_frame(&mut browser);
+            assert_eq!(close_op, OP_CLOSE);
+            browser
+                .write_all(&masked_frame(OP_CLOSE, true, &1000u16.to_be_bytes(), mask))
+                .unwrap();
+        });
+        let (server_ws, _) = ws_listener.accept().unwrap();
+        server_ws.set_nonblocking(true).unwrap();
+        run_session(
+            server_ws,
+            &mut upstream,
+            Vec::new(),
+            "orb/t1",
+            StreamDeadline::Unbounded,
+        );
+        drop(upstream);
+        ws_client_thread.join().unwrap();
+        server.join().unwrap();
     }
 }

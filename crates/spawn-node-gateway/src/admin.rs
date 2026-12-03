@@ -39,18 +39,23 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 use spawn_cas::Digest;
 use spawn_node_proto::codec::{hex, parse_decimal};
-use spawn_node_proto::is_job_id;
+use spawn_node_proto::terminal_bridge::{
+    ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeRpcCommand, BridgeRpcError, BridgeScope,
+    MAX_BRIDGE_WS_PAYLOAD, is_safe_local_terminal, is_safe_node_name,
+};
+use spawn_node_proto::{is_job_id, json as proto_json};
 
 use crate::artifacts::{self, MAX_MANIFEST, REGISTRY_MANIFEST};
-use crate::http::{self, Body, Request, Response};
+use crate::http::{self, Body, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::results::{self, InFlight};
+use crate::terminal_bridge::TerminalBridge;
 
 /// Every admin route starts with this.
 pub const PREFIX: &str = "/internal/";
@@ -60,6 +65,8 @@ const RESULTS: &str = "/internal/v1/results/";
 /// The listing of the stored results: an integrator removes the ones it
 /// settled whatever its own ledger kept of them.
 const RESULTS_LIST: &str = "/internal/v1/results";
+const TERMINALS_LIST: &str = "/internal/v1/terminals";
+const TERMINALS_PREFIX: &str = "/internal/v1/terminals/";
 /// The most names one page of the results' listing holds, and how many it
 /// holds when the request names no `limit`.
 pub const RESULTS_PAGE: usize = 1000;
@@ -179,6 +186,8 @@ pub struct Admin {
     token: AdminToken,
     /// The gateway's own: the results nodes are uploading right now.
     in_flight: Arc<InFlight>,
+    /// Persistent outbound node terminal bridge, if wired.
+    bridge: Option<Arc<TerminalBridge>>,
 }
 
 /// A scratch name, never reused by this process.
@@ -512,6 +521,25 @@ impl Admin {
             results,
             token,
             in_flight,
+            bridge: None,
+        }
+    }
+
+    /// Constructs the admin bridge with the live node [`TerminalBridge`] wired
+    /// into `/internal/v1/terminals*`.
+    pub fn with_bridge(
+        artifacts: PathBuf,
+        results: PathBuf,
+        token: AdminToken,
+        in_flight: Arc<InFlight>,
+        bridge: Arc<TerminalBridge>,
+    ) -> Self {
+        Self {
+            artifacts,
+            results,
+            token,
+            in_flight,
+            bridge: Some(bridge),
         }
     }
 
@@ -525,15 +553,187 @@ impl Admin {
 
     /// The answer to one request (module doc).
     pub fn handle(&self, request: &mut Request<'_>) -> Response {
+        match self.handle_or_upgrade(request) {
+            HandleOutcome::Response(response) => response,
+            HandleOutcome::Upgrade(_) => error(400, "bad_request"),
+        }
+    }
+
+    /// Answers one admin request, supporting `Upgrade: spawn-herdr-relay.v1` on
+    /// `/internal/v1/terminals/<node>/<local>/attach`.
+    pub fn handle_or_upgrade(&self, request: &mut Request<'_>) -> HandleOutcome {
         if !self.authorized(request) {
-            return error(401, "unauthorized").header("WWW-Authenticate", "Bearer");
+            return HandleOutcome::Response(
+                error(401, "unauthorized").header("WWW-Authenticate", "Bearer"),
+            );
         }
         let len = match framing(request) {
             Ok(len) => len,
-            Err(refused) => return refused,
+            Err(refused) => return HandleOutcome::Response(refused),
         };
         let target = request.target.clone();
         let method = request.method.clone();
+        if let Some(route) = parse_terminal_route(&target) {
+            return self.handle_terminal_route(request, &method, len, &route);
+        }
+        HandleOutcome::Response(self.handle_artifact_or_result(&target, &method, len, request))
+    }
+
+    fn handle_terminal_route(
+        &self,
+        request: &mut Request<'_>,
+        method: &str,
+        len: Option<u64>,
+        route: &TerminalAdminRoute<'_>,
+    ) -> HandleOutcome {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return HandleOutcome::Response(error(503, "terminal_bridge_unavailable"));
+        };
+        let bodiless = |len: Option<u64>, f: &dyn Fn() -> Response| match len {
+            None | Some(0) => HandleOutcome::Response(f()),
+            Some(_) => HandleOutcome::Response(error(400, "unexpected_body")),
+        };
+        match *route {
+            TerminalAdminRoute::List { scope } => {
+                if method != "GET" {
+                    return HandleOutcome::Response(error(405, "method_not_allowed"));
+                }
+                bodiless(len, &|| {
+                    let list = bridge.list_terminals(scope);
+                    json(200, &serde_json::json!({ "terminals": list }))
+                })
+            }
+            TerminalAdminRoute::Snapshot { node, local, scope } => {
+                if method != "GET" {
+                    return HandleOutcome::Response(error(405, "method_not_allowed"));
+                }
+                bodiless(
+                    len,
+                    &|| match bridge.snapshot(node, local, scope, Duration::from_secs(10)) {
+                        Ok(snap) => json(
+                            200,
+                            &serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null),
+                        ),
+                        Err(err) => bridge_error_response(&err),
+                    },
+                )
+            }
+            TerminalAdminRoute::Rpc { node, local } => {
+                Self::handle_terminal_rpc(bridge, request, method, len, node, local)
+            }
+            TerminalAdminRoute::Attach {
+                node,
+                local,
+                scope,
+                cols,
+                rows,
+            } => Self::handle_terminal_attach(
+                bridge, request, method, len, node, local, scope, cols, rows,
+            ),
+        }
+    }
+
+    fn handle_terminal_rpc(
+        bridge: &TerminalBridge,
+        request: &mut Request<'_>,
+        method: &str,
+        len: Option<u64>,
+        node: &str,
+        local: &str,
+    ) -> HandleOutcome {
+        if method != "POST" {
+            return HandleOutcome::Response(error(405, "method_not_allowed"));
+        }
+        let Some(n) = len else {
+            return HandleOutcome::Response(error(400, "content_length"));
+        };
+        if n > MAX_BRIDGE_WS_PAYLOAD as u64 {
+            return HandleOutcome::Response(error(413, "too_large"));
+        }
+        let mut buf = vec![0u8; usize::try_from(n).unwrap_or(0)];
+        if request.body().read_exact(&mut buf).is_err() {
+            return HandleOutcome::Response(error(400, "truncated_body"));
+        }
+        let Ok(body) = proto_json::parse::<AdminRpcBody>(&buf) else {
+            return HandleOutcome::Response(error(400, "bad_rpc_body"));
+        };
+        if body.validate().is_err() {
+            return HandleOutcome::Response(error(400, "invalid_rpc_command"));
+        }
+        let timeout = rpc_timeout(&body.command);
+        HandleOutcome::Response(
+            match bridge.rpc(node, local, body.scope, body.command, timeout) {
+                Ok(res) => json(
+                    200,
+                    &serde_json::to_value(&res).unwrap_or(serde_json::Value::Null),
+                ),
+                Err(err) => bridge_error_response(&err),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_terminal_attach(
+        bridge: &Arc<TerminalBridge>,
+        request: &Request<'_>,
+        method: &str,
+        len: Option<u64>,
+        node: &str,
+        local: &str,
+        scope: BridgeScope,
+        cols: u16,
+        rows: u16,
+    ) -> HandleOutcome {
+        if method != "GET" {
+            return HandleOutcome::Response(error(405, "method_not_allowed"));
+        }
+        if !matches!(len, None | Some(0)) {
+            return HandleOutcome::Response(error(400, "unexpected_body"));
+        }
+        let has_token = |name: &str, token: &str| {
+            request.header_values(name).any(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        };
+        if !has_token("Connection", "upgrade") || !has_token("Upgrade", ADMIN_RELAY_SUBPROTOCOL) {
+            return HandleOutcome::Response(error(400, "upgrade_required"));
+        }
+        match bridge.prepare_attach(node, local, scope, cols, rows, Duration::from_secs(10)) {
+            Ok(pending) => {
+                let resize_flag = if pending.resize_notifications {
+                    "1"
+                } else {
+                    "0"
+                };
+                let bridge_ref = Arc::clone(bridge);
+                HandleOutcome::Upgrade(UpgradeResponse {
+                    headers: vec![
+                        ("Connection".to_string(), "Upgrade".to_string()),
+                        ("Upgrade".to_string(), ADMIN_RELAY_SUBPROTOCOL.to_string()),
+                        (
+                            "X-Herdr-Resize-Notifications".to_string(),
+                            resize_flag.to_string(),
+                        ),
+                        ("Cache-Control".to_string(), "no-store".to_string()),
+                    ],
+                    on_upgrade: Box::new(move |socket, leftover| {
+                        bridge_ref.activate_attach(pending, socket, leftover);
+                    }),
+                })
+            }
+            Err(err) => HandleOutcome::Response(bridge_error_response(&err)),
+        }
+    }
+
+    fn handle_artifact_or_result(
+        &self,
+        target: &str,
+        method: &str,
+        len: Option<u64>,
+        request: &mut Request<'_>,
+    ) -> Response {
         let bodiless = |answer: &dyn Fn() -> Response| match len {
             None | Some(0) => answer(),
             Some(_) => error(400, "unexpected_body"),
@@ -542,7 +742,7 @@ impl Admin {
             let Ok(digest) = Digest::parse(address) else {
                 return error(400, "bad_digest");
             };
-            return match (method.as_str(), len) {
+            return match (method, len) {
                 ("HEAD", _) => bodiless(&|| self.head_artifact(&digest)),
                 ("PUT", Some(len)) => self.put_artifact(request, &digest, len),
                 ("PUT", None) => error(400, "content_length"),
@@ -550,21 +750,21 @@ impl Admin {
             };
         }
         if target == MANIFEST {
-            return match (method.as_str(), len) {
+            return match (method, len) {
                 ("PUT", Some(len)) => self.put_manifest(request, len),
                 ("PUT", None) => error(400, "content_length"),
                 _ => error(405, "method_not_allowed"),
             };
         }
-        if let Some(query) = results_query(&target) {
-            return match (method.as_str(), Page::parse(query)) {
+        if let Some(query) = results_query(target) {
+            return match (method, Page::parse(query)) {
                 ("GET", Ok(page)) => bodiless(&|| self.list_results(&page)),
                 ("GET", Err(refused)) => error(400, refused),
                 _ => error(405, "method_not_allowed"),
             };
         }
         if let Some(rest) = target.strip_prefix(RESULTS) {
-            return match (method.as_str(), rest.split_once('/')) {
+            return match (method, rest.split_once('/')) {
                 ("GET", Some((name, file))) => bodiless(&|| self.get_result(name, file)),
                 ("DELETE", None) => bodiless(&|| self.delete_result(rest)),
                 ("GET" | "DELETE", _) => error(400, "bad_result"),
@@ -958,9 +1158,134 @@ impl http::Handler for Worker {
         self.0.handle(request)
     }
 
+    fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
+        self.0.handle_or_upgrade(request)
+    }
+
     fn malformed(&mut self, _peer: IpAddr) -> Response {
         error(400, "bad_request")
     }
+}
+
+enum TerminalAdminRoute<'a> {
+    List {
+        scope: BridgeScope,
+    },
+    Snapshot {
+        node: &'a str,
+        local: &'a str,
+        scope: BridgeScope,
+    },
+    Rpc {
+        node: &'a str,
+        local: &'a str,
+    },
+    Attach {
+        node: &'a str,
+        local: &'a str,
+        scope: BridgeScope,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+fn parse_scope_query(query: &str) -> Result<BridgeScope, ()> {
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = part.split_once('=')
+            && k == "scope"
+        {
+            return match v {
+                "spawn_managed_only" => Ok(BridgeScope::SpawnManagedOnly),
+                "all" => Ok(BridgeScope::All),
+                _ => Err(()),
+            };
+        }
+    }
+    Ok(BridgeScope::SpawnManagedOnly)
+}
+
+fn parse_attach_dims(query: &str) -> (u16, u16) {
+    let mut cols: u16 = 80;
+    let mut rows: u16 = 24;
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = part.split_once('=')
+            && let Ok(n) = parse_decimal(v)
+        {
+            if k == "cols" {
+                cols = u16::try_from(n.clamp(1, 512)).unwrap_or(80);
+            } else if k == "rows" {
+                rows = u16::try_from(n.clamp(1, 256)).unwrap_or(24);
+            }
+        }
+    }
+    (cols, rows)
+}
+
+fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    if path == TERMINALS_LIST {
+        let scope = parse_scope_query(query).ok()?;
+        return Some(TerminalAdminRoute::List { scope });
+    }
+    let rest = path.strip_prefix(TERMINALS_PREFIX)?;
+    let (node, after_node) = rest.split_once('/')?;
+    let (local, action) = after_node.split_once('/')?;
+    if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+        return None;
+    }
+    match action {
+        "snapshot" => Some(TerminalAdminRoute::Snapshot {
+            node,
+            local,
+            scope: parse_scope_query(query).ok()?,
+        }),
+        "rpc" if query.is_empty() => Some(TerminalAdminRoute::Rpc { node, local }),
+        "attach" => {
+            let scope = parse_scope_query(query).ok()?;
+            let (cols, rows) = parse_attach_dims(query);
+            Some(TerminalAdminRoute::Attach {
+                node,
+                local,
+                scope,
+                cols,
+                rows,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn bridge_error_response(err: &BridgeRpcError) -> Response {
+    let status = if (400..=599).contains(&err.status) {
+        err.status
+    } else {
+        502
+    };
+    json(
+        status,
+        &serde_json::json!({
+            "error": err.message,
+            "kind": err.kind,
+        }),
+    )
+}
+
+fn rpc_timeout(command: &BridgeRpcCommand) -> Duration {
+    let wait_ms = match command {
+        BridgeRpcCommand::Send {
+            wait_timeout_ms: Some(ms),
+            ..
+        }
+        | BridgeRpcCommand::Interrupt {
+            timeout_ms: Some(ms),
+        } => *ms,
+        BridgeRpcCommand::Wait { timeout_ms, .. } => *timeout_ms,
+        _ => return Duration::from_secs(10),
+    };
+    Duration::from_millis(wait_ms.min(120_000)).saturating_add(Duration::from_secs(5))
 }
 
 /// Serve the bridge on `listener`, which must be bound to a loopback

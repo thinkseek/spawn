@@ -49,10 +49,11 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
 use crate::cas_sync::{JobGrants, StagingBudget};
-use crate::http::{self, Request, Response};
+use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
 use crate::span;
+use crate::terminal_bridge::{TerminalBridge, ws_accept_key};
 
 /// The gateway's clock: Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -110,6 +111,7 @@ pub struct Gateway {
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
     in_flight: Arc<InFlight>,
+    terminal_bridge: Arc<TerminalBridge>,
     spool: results::Spool,
     db_calls: AtomicU64,
 }
@@ -285,6 +287,7 @@ impl Gateway {
             keys: KeyCache::default(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
+            terminal_bridge: Arc::new(TerminalBridge::new()),
             spool,
             db_calls: AtomicU64::new(0),
         })
@@ -316,6 +319,11 @@ impl Gateway {
     /// ([`crate::admin::Admin`]) to respect.
     pub fn in_flight(&self) -> Arc<InFlight> {
         Arc::clone(&self.in_flight)
+    }
+
+    /// Persistent node WebSocket terminal bridge shared with [`crate::admin::Admin`].
+    pub fn terminal_bridge(&self) -> Arc<TerminalBridge> {
+        Arc::clone(&self.terminal_bridge)
     }
 
     /// The key cache.
@@ -354,22 +362,41 @@ impl Gateway {
 
     /// The answer to one request; `store` is the worker's connection.
     pub fn handle(&self, store: &mut Option<PostgresStore>, request: &mut Request<'_>) -> Response {
-        let now = (self.clock)();
-        let rid = Rid::of(request);
-        match self.route(store, request, now, &rid) {
-            Ok(response) => response,
-            Err(Answer::Refuse(refusal)) => self.refusal(refusal, &rid, now),
-            Err(Answer::NotFound) => self.not_found(&rid, now),
+        match self.handle_or_upgrade(store, request) {
+            HandleOutcome::Response(response) => response,
+            HandleOutcome::Upgrade(_) => {
+                let now = (self.clock)();
+                let rid = Rid::of(request);
+                self.refusal(Refusal::BadRequest, &rid, now)
+            }
         }
     }
 
-    fn route(
+    /// Handles one request, upgrading `GET /node/v1/terminal-bridge` when
+    /// authenticated and well-formed.
+    pub fn handle_or_upgrade(
+        &self,
+        store: &mut Option<PostgresStore>,
+        request: &mut Request<'_>,
+    ) -> HandleOutcome {
+        let now = (self.clock)();
+        let rid = Rid::of(request);
+        match self.route_outcome(store, request, now, &rid) {
+            Ok(outcome) => outcome,
+            Err(Answer::Refuse(refusal)) => {
+                HandleOutcome::Response(self.refusal(refusal, &rid, now))
+            }
+            Err(Answer::NotFound) => HandleOutcome::Response(self.not_found(&rid, now)),
+        }
+    }
+
+    fn route_outcome(
         &self,
         store: &mut Option<PostgresStore>,
         request: &mut Request<'_>,
         now: u64,
         rid: &Rid,
-    ) -> Flow {
+    ) -> Result<HandleOutcome, Answer> {
         // 1. Structure, before any body byte. The admin bridge's routes
         // live on its own loopback listener only ([`crate::admin`]): here
         // they do not exist, under the public prefix (stripped first, so a
@@ -433,10 +460,21 @@ impl Gateway {
             .map_err(|error| Answer::Refuse(error.refusal()))?;
 
         match &verb {
-            Verb::Enroll => self.enroll(store, &checked, now, rid),
-            Verb::Heartbeat => self.beat(store, &checked, now, rid),
-            Verb::Spec => self.spec(store, &checked, now, rid),
-            Verb::AgentEvents => self.agent_events(store, &checked, now, rid),
+            Verb::Enroll => self
+                .enroll(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Heartbeat => self
+                .beat(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Spec => self
+                .spec(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::AgentEvents => self
+                .agent_events(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::TerminalBridge => self
+                .terminal_bridge_upgrade(request, &checked, now, rid)
+                .map(HandleOutcome::Upgrade),
             Verb::Result { job_id } => {
                 let call = Call {
                     checked: &checked,
@@ -444,20 +482,100 @@ impl Gateway {
                     rid,
                 };
                 self.result(store, request, &call, len, job_id)
+                    .map(HandleOutcome::Response)
             }
-            Verb::Artifact(_) => self.artifact(request, &checked),
-            Verb::RegistryManifest => self.manifest(&checked, now, rid),
-            Verb::CasHave => self.handle_cas_have(store, &checked, now, rid),
-            Verb::CasObjectGet { digest, query } => {
-                self.handle_cas_object_get(store, &checked, digest, query, now)
-            }
-            Verb::CasObjectPut { digest, query } => {
-                self.handle_cas_object_put(store, &checked, digest, query, now, rid)
-            }
-            Verb::Checkpoint { job_id } => {
-                self.handle_checkpoint(store, &checked, job_id, now, rid)
-            }
+            Verb::Artifact(_) => self
+                .artifact(request, &checked)
+                .map(HandleOutcome::Response),
+            Verb::RegistryManifest => self
+                .manifest(&checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasHave => self
+                .handle_cas_have(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasObjectGet { digest, query } => self
+                .handle_cas_object_get(store, &checked, digest, query, now)
+                .map(HandleOutcome::Response),
+            Verb::CasObjectPut { digest, query } => self
+                .handle_cas_object_put(store, &checked, digest, query, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Checkpoint { job_id } => self
+                .handle_checkpoint(store, &checked, job_id, now, rid)
+                .map(HandleOutcome::Response),
         }
+    }
+
+    fn terminal_bridge_upgrade(
+        &self,
+        request: &Request<'_>,
+        checked: &Checked<'_>,
+        now: u64,
+        rid: &Rid,
+    ) -> Result<UpgradeResponse, Answer> {
+        let Some(cached) = self.keys.get(&checked.envelope.node_id) else {
+            return Err(Refusal::BeatFirst.into());
+        };
+        if cached.boot_id != checked.envelope.boot_id {
+            return Err(Refusal::BeatFirst.into());
+        }
+        checked
+            .verify(&cached.key)
+            .map_err(|_| Refusal::BadSignature)?;
+        let Some(node_name) = cached.node_name else {
+            return Err(Refusal::BeatFirst.into());
+        };
+        let has_token = |name: &str, token: &str| {
+            request.header_values(name).any(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        };
+        if !has_token("Connection", "upgrade") || !has_token("Upgrade", "websocket") {
+            return Err(BAD);
+        }
+        if request.header("Sec-WebSocket-Version").map(str::trim) != Some("13") {
+            return Err(BAD);
+        }
+        if !has_token(
+            "Sec-WebSocket-Protocol",
+            spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+        ) {
+            return Err(BAD);
+        }
+        let Some(accept) = request.header("Sec-WebSocket-Key").and_then(ws_accept_key) else {
+            return Err(BAD);
+        };
+        let bridge = self.terminal_bridge();
+        if !bridge.admit_upgrade_seq(
+            &checked.envelope.node_id,
+            &checked.envelope.boot_id,
+            checked.envelope.seq,
+        ) {
+            return Err(Refusal::Replay.into());
+        }
+        let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
+        let node_id = checked.envelope.node_id.clone();
+        Ok(UpgradeResponse {
+            headers: vec![
+                ("Upgrade".to_string(), "websocket".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Sec-WebSocket-Accept".to_string(), accept),
+                (
+                    "Sec-WebSocket-Protocol".to_string(),
+                    spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL.to_string(),
+                ),
+                (
+                    spawn_node_proto::terminal_bridge::HEADER_SERVER_TIME_MS.to_string(),
+                    now.to_string(),
+                ),
+                (HEADER_PRIMARY_KEY.to_string(), sig.primary_key),
+                (HEADER_PRIMARY_SIG.to_string(), sig.sig),
+            ],
+            on_upgrade: Box::new(move |socket, leftover| {
+                bridge.attach_node(&node_id, &node_name, socket, leftover);
+            }),
+        })
     }
 
     /// Step 5: a cache hit verifies now; a miss is verified against the
@@ -534,10 +652,12 @@ impl Gateway {
         let refusal = match answer["error"].as_str().unwrap_or_default() {
             "unknown_node" => {
                 self.keys.evict(node_id);
+                self.terminal_bridge.evict_node(node_id);
                 Refusal::UnknownNode
             }
             "revoked" => {
                 self.keys.evict(node_id);
+                self.terminal_bridge.evict_node(node_id);
                 if verified {
                     Refusal::Revoked
                 } else {
@@ -668,7 +788,13 @@ impl Gateway {
         let (Some(key), Some(body), true) = (verified, built, called.committed) else {
             return Err(Refusal::Unavailable.into());
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        let node_name = called
+            .answer
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.keys
+            .insert_with_name(&envelope.node_id, key, &envelope.boot_id, node_name);
         Ok(self.signed(200, rid, now, body))
     }
 
@@ -1178,6 +1304,10 @@ pub struct Worker {
 impl http::Handler for Worker {
     fn handle(&mut self, request: &mut Request<'_>) -> Response {
         self.gateway.handle(&mut self.store, request)
+    }
+
+    fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
+        self.gateway.handle_or_upgrade(&mut self.store, request)
     }
 
     fn malformed(&mut self, _peer: IpAddr) -> Response {

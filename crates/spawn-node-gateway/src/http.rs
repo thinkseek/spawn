@@ -328,11 +328,82 @@ fn capture_gateway_response(target: &str, response: &Response) {
     );
 }
 
+/// Bidirectional stream socket handed off after an HTTP `101 Switching Protocols`
+/// upgrade so higher-level bridges can remain agnostic of `TcpStream` vs test
+/// sockets without referencing `std::net` outside `http.rs`.
+pub trait BridgeSocket: Read + Write + AsFd + Send + 'static {
+    /// Toggles non-blocking I/O mode on the underlying socket.
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+
+    /// Half-closes the write direction cleanly (`Shutdown::Write`).
+    fn shutdown_write(&self) -> io::Result<()>;
+
+    /// Shuts down both read and write directions to unblock peers immediately.
+    fn shutdown_both(&self) -> io::Result<()>;
+}
+
+impl BridgeSocket for TcpStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Write)
+    }
+
+    fn shutdown_both(&self) -> io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Both)
+    }
+}
+
+impl BridgeSocket for std::os::unix::net::UnixStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
+    }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Write)
+    }
+
+    fn shutdown_both(&self) -> io::Result<()> {
+        std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Both)
+    }
+}
+
+/// Callback run after HTTP `101 Switching Protocols` flushes with the raw
+/// upgraded socket (blocking mode, deadlines cleared) and any buffered tail.
+pub type UpgradeCallback = Box<dyn FnOnce(Box<dyn BridgeSocket>, Vec<u8>) + Send>;
+
+/// Callback and response headers for a validated HTTP `101 Switching Protocols`
+/// upgrade handed off outside the HTTP worker pool.
+pub struct UpgradeResponse {
+    /// Headers appended to `HTTP/1.1 101 Switching Protocols\r\n`.
+    pub headers: Vec<(String, String)>,
+    /// Invoked once the `101` head has flushed, receiving the raw upgraded socket
+    /// (blocking mode, deadlines cleared) plus any already-buffered bytes.
+    pub on_upgrade: UpgradeCallback,
+}
+
+/// Outcome returned by [`Handler::handle_or_upgrade`].
+pub enum HandleOutcome {
+    /// Standard framed HTTP response handled inline on the keep-alive worker.
+    Response(Response),
+    /// Protocol upgrade (`101 Switching Protocols`) taking ownership of the socket.
+    Upgrade(UpgradeResponse),
+}
+
 /// What a worker does with requests. Each worker thread owns one (its own
 /// database connection, say).
 pub trait Handler: Send {
     /// The answer to a parsed request.
     fn handle(&mut self, request: &mut Request<'_>) -> Response;
+
+    /// Handles a parsed request that may legitimately upgrade the connection.
+    /// Defaults to [`Self::handle`].
+    fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
+        HandleOutcome::Response(self.handle(request))
+    }
+
     /// The answer to bytes that are not an HTTP/1.x request head (the
     /// connection is closed after it).
     fn malformed(&mut self, peer: IpAddr) -> Response;
@@ -695,57 +766,24 @@ fn connection<H: Handler>(
             writer: &mut writer,
             continue_pending: expect_continue,
         };
-        // Issue #444: the central gateway request boundary. A panic in any
-        // handler is caught, recorded as a redacted 500 `server_error` and
-        // answered with a safe JSON 500 so the connection worker survives;
-        // ordinary >=500 responses are captured from their error body.
-        //
-        // R2 P1#3/P2#6: the RAII scope attributes the raw target to the
-        // chained panic hook and sets `IN_CAPTURED_REQUEST` for the
-        // catch_unwind. While the flag is set the hook stores its note but
-        // does NOT forward the raw payload to the previous stderr/journald
-        // hook; the boundary logs only `capture_panic`'s redacted summary
-        // and the query-stripped route. The guard drops at this block's end
-        // (also during unwinding), clearing route TLS and the flag so a
-        // reused worker thread never leaks one request's context into the
-        // next or into an uncaught fatal panic.
         let target = request.target.clone();
-        let (response, panicked) = {
-            let _scope = spawn_core::server_error::enter_request_scope(&target);
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handler.handle(&mut request)
-            }));
-            match caught {
-                Ok(response) => (response, false),
-                Err(payload) => {
-                    let redacted = spawn_core::server_error::capture_panic(
-                        spawn_core::server_error::Service::SpawnNodeGateway,
-                        &target,
-                        &*payload,
-                    );
-                    eprintln!(
-                        "spawn-node-gateway: handler panicked on {}; answered 500: {redacted}",
-                        spawn_core::server_error::sanitize_route(&target),
-                    );
-                    (
-                        Response::bytes(500, br#"{"error":"internal server error"}"#.to_vec())
-                            .header("Content-Type", "application/json"),
-                        true,
-                    )
-                }
+        let (outcome, panicked) = invoke_handler(handler, &mut request, &target);
+        let unread = framed.is_none() || request.body_remaining() > 0;
+        let response = match outcome {
+            HandleOutcome::Upgrade(upgrade) if !unread && !head_only => {
+                drop(request);
+                return complete_upgrade(upgrade, &mut writer, reader);
             }
+            HandleOutcome::Upgrade(_) => {
+                Response::bytes(400, br#"{"error":"invalid upgrade framing"}"#.to_vec())
+                    .header("Content-Type", "application/json")
+            }
+            HandleOutcome::Response(response) => response,
         };
         if !panicked {
             capture_gateway_response(&target, &response);
         }
-        // A body not read to its end (or a request not framed by one
-        // Content-Length) leaves the stream where the next request cannot
-        // be found: the connection ends with this answer.
-        let unread = framed.is_none() || request.body_remaining() > 0;
-        // A client told to wait for `100 Continue` and never told sends no
-        // body: nothing to drain.
         let body_coming = unread && !request.continue_pending;
-        // Draining: this answer is the connection's last.
         let close = wants_close || unread || stop.asked();
         drop(request);
         write_response(&mut writer, response, close, head_only)?;
@@ -756,6 +794,53 @@ fn connection<H: Handler>(
             return Ok(());
         }
     }
+    Ok(())
+}
+
+fn invoke_handler<H: Handler>(
+    handler: &mut H,
+    request: &mut Request<'_>,
+    target: &str,
+) -> (HandleOutcome, bool) {
+    // Issue #444 & R2 P1#3/P2#6: isolate per-request route TLS and catch panics cleanly.
+    let _scope = spawn_core::server_error::enter_request_scope(target);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handler.handle_or_upgrade(request)
+    }));
+    match caught {
+        Ok(outcome) => (outcome, false),
+        Err(payload) => {
+            let redacted = spawn_core::server_error::capture_panic(
+                spawn_core::server_error::Service::SpawnNodeGateway,
+                target,
+                &*payload,
+            );
+            eprintln!(
+                "spawn-node-gateway: handler panicked on {}; answered 500: {redacted}",
+                spawn_core::server_error::sanitize_route(target),
+            );
+            (
+                HandleOutcome::Response(
+                    Response::bytes(500, br#"{"error":"internal server error"}"#.to_vec())
+                        .header("Content-Type", "application/json"),
+                ),
+                true,
+            )
+        }
+    }
+}
+
+fn complete_upgrade(
+    upgrade: UpgradeResponse,
+    writer: &mut TcpStream,
+    reader: BufReader<TimedStream>,
+) -> io::Result<()> {
+    write_upgrade_response(writer, &upgrade.headers)?;
+    let leftover = reader.buffer().to_vec();
+    let raw = reader.into_inner().stream;
+    let _ = raw.set_read_timeout(None);
+    let _ = raw.set_write_timeout(None);
+    (upgrade.on_upgrade)(Box::new(raw), leftover);
     Ok(())
 }
 
@@ -946,6 +1031,25 @@ fn parse_header(line: &str) -> Option<(String, String)> {
 /// RFC 9110 `tchar`.
 fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn write_upgrade_response(stream: &mut TcpStream, headers: &[(String, String)]) -> io::Result<()> {
+    let mut head = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+    for (name, value) in headers {
+        if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "upgrade header contains newline",
+            ));
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
 }
 
 fn write_response(

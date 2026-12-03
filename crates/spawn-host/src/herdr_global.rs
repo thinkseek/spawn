@@ -2450,6 +2450,35 @@ fn resolve_reading_in(
     reading
 }
 
+/// Derives a [`SnapshotObservation`] for a remote node terminal snapshot
+/// without reading local `/proc`, reusing the exact screen/OSC rules as local
+/// terminals and falling back to node-reported metadata when screen text alone
+/// is inconclusive.
+pub fn resolve_remote_snapshot_observation(
+    plain_text: &str,
+    osc_status: Option<&serde_json::Value>,
+    fallback_agent: Option<&str>,
+    fallback_status: AgentStatus,
+) -> SnapshotObservation {
+    let procs = ProcSnapshot::default();
+    let osc = osc_status.and_then(OscStatus::from_json);
+    let reading = resolve_reading_in(&procs, None, plain_text, osc.as_ref());
+    let agent = reading
+        .agent
+        .or_else(|| fallback_agent.filter(|s| !s.is_empty()).map(str::to_string));
+    let agent_status = if reading.status == AgentStatus::Unknown {
+        fallback_status
+    } else {
+        reading.status
+    };
+    SnapshotObservation {
+        agent,
+        agent_status,
+        rule: reading.rule,
+        blocker_visible: reading.blocker_visible,
+    }
+}
+
 fn split_machine(address: &str) -> Option<String> {
     address
         .split_once('/')

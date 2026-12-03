@@ -256,6 +256,19 @@ A missing file is a signed `404 not_found`. A file that is not a manifest is log
 - Both the gateway and the local UDS bridge (`/ipc/v1/node/agent-events`, also capped at 256 KiB) run `redact_event` before passing payloads to `spawn_node_gw_agent_events`.
 - The ledger verifies the active boot, authoritatively prepends `<node_name>/<terminal>`, strips any client-supplied `managed_session_id`, and deduplicates per `(session_id, 'observer', source_event_id)`. Drained nodes remain allowed to flush trailing terminal observations while new job grants are paused.
 
+### 3.8 Persistent terminal bridge (`GET /node/v1/terminal-bridge`) and loopback admin relay (`/internal/v1/terminals*`)
+
+`GET /node/v1/terminal-bridge` upgrades an already-beaten node's connection to an RFC 6455 WebSocket (`Sec-WebSocket-Protocol: spawn-node-bridge.v1`):
+
+- **Auth & key cache (zero DB calls):** Requires the five `Spawn-Node-*` request headers signed over `EMPTY_SHA256`, matching the active `(node_id, boot_id)` cached from `beat` with an authenticated `node_name` (`409 beat_first` on miss, `401` on bad signature, `400` on missing WebSocket headers). Upgrade `seq` must strictly increase within `(node_id, boot_id)` (`409 replay` otherwise). The `101 Switching Protocols` response headers carry `Spawn-Server-Time-Ms`, `Spawn-Primary-Key`, and `Spawn-Primary-Sig` signed over `EMPTY_SHA256`.
+- **Node identity stamping:** `spawn-node` sends only safe unprefixed `local` terminal identifiers (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `".."`). The gateway and `spawn-serve` authoritatively stamp `<node_name>/<local>` and drop stale inventories past `INVENTORY_TTL_SECS` (15 s) or upon node revocation/disconnection.
+- **Control & binary multiplexing:** WebSocket text messages carry strict float-free JSON [`BridgeFrame`](../crates/spawn-node-proto/src/terminal_bridge.rs) messages (`inventory`, `snapshot_req`/`snapshot_resp`, `rpc_req`/`rpc_resp` over allowlisted `terminal.send` / `terminal.keys` / `terminal.interrupt` / `terminal.wait`, `attach_open`/`attach_ready`, `attach_credit`, `attach_close`, `ping`/`pong`). WebSocket binary frames carry compact `[ver=1][stream_id_len][stream_id][wire_type][payload]` packets so live `observe: true` VT bytes and `WIRE_RESIZE` frames cross with zero base64 overhead and zero `SIGWINCH`.
+- **Loopback admin bridge (`/internal/v1/terminals*`):** Authenticated with the same bearer token over loopback `SPAWN_NODE_GATEWAY_ADMIN_URL` + `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE`:
+  - `GET /internal/v1/terminals?scope=spawn_managed_only|all`
+  - `GET /internal/v1/terminals/<node>/<local>/snapshot?scope=...`
+  - `POST /internal/v1/terminals/<node>/<local>/rpc` (`AdminRpcBody`: `scope` + allowlisted `BridgeRpcCommand`)
+  - `GET /internal/v1/terminals/<node>/<local>/attach?scope=...&cols=...&rows=...` (`Upgrade: spawn-herdr-relay.v1`), preparing `AttachReady` before `101` and relaying 9-byte channel-1 `herdr-core` wire frames (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, `WIRE_RESIZE`) to `spawn-serve`.
+
 ## The primary remote gate (design §6.1, §6.2, §12.2 S5, §12.4 M3a/M3b)
 
 This section is not wire. It says what the integrator (`crates/spawn-cli/src/integrate/remote.rs`, `Primary`) does with a `gate` job whose verdict may decide a landing.

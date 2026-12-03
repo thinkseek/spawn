@@ -198,11 +198,12 @@ fn start_admin(
     if swept > 0 {
         eprintln!("spawn-node-gateway: admin bridge: {swept} abandoned scratch file(s) removed");
     }
-    let bridge = Arc::new(Admin::new(
+    let bridge = Arc::new(Admin::with_bridge(
         config.artifacts.clone(),
         config.results.clone(),
         token,
         gateway.in_flight(),
+        gateway.terminal_bridge(),
     ));
     let server =
         admin::spawn(listener, &bridge).map_err(|error| fail(format!("admin bridge: {error}")))?;
@@ -262,10 +263,13 @@ fn serve_until_drained(
     );
     eprintln!("spawn-node-gateway: {words}");
     notify.tell(Notice::Stopping(&words));
-    // The admin bridge drains alongside, within the same grace.
+    // The admin bridge and terminal bridge drain alongside, within the same grace.
+    let terminal_bridge = gateway.terminal_bridge();
+    let bridge_drain = std::thread::spawn(move || terminal_bridge.drain(DRAIN));
     let admin_drain = admin_server.map(|admin| std::thread::spawn(move || admin.drain(DRAIN)));
     let public_drained = server.drain(DRAIN);
     let admin_drained = admin_drain.is_none_or(|drain| drain.join().unwrap_or(false));
+    let _ = bridge_drain.join();
     let words = if public_drained && admin_drained {
         "drained: every connection taken was served"
     } else {
