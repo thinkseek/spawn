@@ -1263,7 +1263,7 @@ fn a_lost_node_pins_no_degraded_on_an_idle_fleet_with_capacity() {
     assert!(super::fleet::node_reasons(&cluster, true).is_empty());
     assert_eq!(
         super::fleet::node_reasons(&cluster, false),
-        [offline.clone()]
+        std::slice::from_ref(&offline)
     );
     let all_lost = json!([
         {"name": "n-old", "state": "lost", "heartbeat": null},
