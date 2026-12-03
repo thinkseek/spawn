@@ -4136,10 +4136,8 @@ time.sleep(30)
         assert!(bounded_controls.contains("\\u001b"));
     }
 
-    /// The exact decoded `error.message` from the Seed QA R4 tooth
-    /// `host_attach_rpc_error_redacts_escapes_and_classifies`
-    /// (`crates/spawn-host/tests/qa_460_r3_herdr_attach.rs`): the wire
-    /// JSON carries `\n` / `\t` / `\u001b` JSON escapes which serde
+    /// The exact decoded `error.message` from the Seed QA R4 refusal fixture:
+    /// the wire JSON carries `\n` / `\t` / `\u001b` JSON escapes which serde
     /// decodes into real LF/TAB/ESC control bytes, and the message embeds
     /// a Bearer credential that must be redacted.
     const QA460_R3_ATTACH_REFUSAL_MESSAGE: &str = "attach failed Authorization: Bearer \
