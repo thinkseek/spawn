@@ -25,7 +25,14 @@
 
 import { readFileSync } from "node:fs";
 
-export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator", "observe-452", "observe-ext-403"];
+export const SCENARIOS = [
+  "remote-operator",
+  "remote-readonly",
+  "local-operator",
+  "observe-452",
+  "observe-ext-403",
+  "observe-switch-452",
+];
 
 /** J-UI-09 Track 2B addresses: the Spawn-managed observe terminal whose
  * scripted RFC6455 stream lives in fixture-server.mjs, and an external
@@ -33,6 +40,11 @@ export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator"
 export const OBSERVE_ADDRESS = "observe-452";
 export const OBSERVE_EXT_ADDRESS = "observe-ext-403";
 export const OBSERVE_UNDERLAY_MARKER = "SNAPSHOT-UNDERLAY-452";
+/** J-UI-09c switch-scope scenario: the two-agent roster lists the 403
+ * external A first and the live Spawn-managed B second. A carries its own
+ * distinct underlay marker so a scope switch is provable from the DOM. */
+export const OBSERVE_SWITCH_SCENARIO = "observe-switch-452";
+export const OBSERVE_EXT_UNDERLAY_MARKER = "SNAPSHOT-EXT-403-UNDERLAY";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -828,7 +840,9 @@ export function answer(scenario, url, state) {
   // HOME.answers/HOME.nodes by an unknown scenario (which would throw inside
   // the request listener).
   const shellScenario =
-    scenario === OBSERVE_ADDRESS || scenario === OBSERVE_EXT_ADDRESS
+    scenario === OBSERVE_ADDRESS ||
+    scenario === OBSERVE_EXT_ADDRESS ||
+    scenario === OBSERVE_SWITCH_SCENARIO
       ? "remote-operator"
       : scenario;
   let match;
@@ -883,9 +897,29 @@ export function answer(scenario, url, state) {
  * reads with shapes web/src/agentRuntime.ts strictly parses. The snapshot
  * carries the SNAPSHOT-UNDERLAY-452 marker so the Snapshot mode (and the
  * live underlay) is asserted from the DOM.
+ *
+ * The `observe-switch-452` scenario additionally serves a two-agent
+ * discovery list (A = the 403 external, B = the live observe terminal) so
+ * J-UI-09c can prove the scoped `{address,generation}` reset and J-UI-09d
+ * can drive the mobile list/detail gate from a bare `#/agents` load.
  */
 function observeAnswer(scenario, url, now) {
   const path = url.pathname;
+  if (scenario === OBSERVE_SWITCH_SCENARIO) {
+    if (path === "/api/agents") return { agents: observeSwitchAgents(), count: 2 };
+    for (const address of [OBSERVE_EXT_ADDRESS, OBSERVE_ADDRESS]) {
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/snapshot$`).exec(path)) {
+        return observeSnapshot(address, address === OBSERVE_EXT_ADDRESS ? OBSERVE_EXT_UNDERLAY_MARKER : OBSERVE_UNDERLAY_MARKER);
+      }
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/events$`).exec(path)) {
+        return observeEventsReport(address, now);
+      }
+      if (new RegExp(`^/api/agents/${encodeURIComponent(address)}/queue$`).exec(path)) {
+        return { address, count: 0, queued_count: 0, items: [] };
+      }
+    }
+    return undefined;
+  }
   if (scenario !== "observe-452" && scenario !== "observe-ext-403") return undefined;
   const address = scenario === "observe-452" ? OBSERVE_ADDRESS : OBSERVE_EXT_ADDRESS;
 
@@ -907,36 +941,86 @@ function observeAnswer(scenario, url, now) {
   return undefined;
 }
 
+/** The two strictly-shaped DiscoveredTerminal rows for J-UI-09c/09d.
+ * A is the external 403 terminal (first row, so bare `#/agents`
+ * auto-selects it); B is the Spawn-managed live 160×32 observe terminal.
+ * Neither owner_session matches a fleet session id, so agentRoster keeps
+ * both in "This host's terminals" with unique data-agent-row-address. */
+function observeSwitchAgents() {
+  return [
+    {
+      address: OBSERVE_EXT_ADDRESS,
+      machine: null,
+      name: "external-ext-403",
+      origin: { kind: "external" },
+      state: { state: "live", pid: 4031 },
+      cwd: "/data01/external-ext",
+      title: "external-menu",
+      argv: ["python3", "external_menu.py"],
+      labels: {},
+      cols: 80,
+      rows: 24,
+      agent: null,
+      agent_status: "blocked",
+      turn: 0,
+      keep: true,
+    },
+    {
+      address: OBSERVE_ADDRESS,
+      machine: null,
+      name: "observe-shell-452",
+      origin: {
+        kind: "spawn_managed",
+        owner_session: "sess-observe-switch-452",
+        terminal_name: "observe-452",
+        workspace: "/data01/observe-452",
+      },
+      state: { state: "live", pid: 4614 },
+      cwd: "/data01/observe-452",
+      title: "observe-shell-452",
+      argv: ["bash"],
+      labels: { spawn_owner: "sess-observe-switch-452", spawn_terminal: "observe-452" },
+      cols: 160,
+      rows: 32,
+      agent: "claude",
+      agent_status: "idle",
+      turn: 12,
+      keep: false,
+    },
+  ];
+}
+
 /** A styled_vt snapshot whose lines name the Track 2B underlay marker. */
-function observeSnapshot(address) {
-  const underlayLine = `${OBSERVE_UNDERLAY_MARKER} 快照底图 · snapshot underlay`;
+function observeSnapshot(address, marker = OBSERVE_UNDERLAY_MARKER) {
+  const underlayLine = `${marker} 快照底图 · snapshot underlay`;
+  const isExt = address === OBSERVE_EXT_ADDRESS;
   return {
     address,
-    cols: 80,
-    rows: 24,
-    live_state: { state: "live", pid: 4614 },
-    title: "observe-shell-452",
+    cols: isExt ? 80 : 160,
+    rows: isExt ? 24 : 32,
+    live_state: { state: "live", pid: isExt ? 4031 : 4614 },
+    title: isExt ? "observe-ext-shell-403" : "observe-shell-452",
     fidelity: {
       fidelity: "styled_vt",
       cursor: { row: 2, col: 0 },
       alt_screen: false,
       styled_lines: [
-        "spawn observe fixture (Track 2B / #452)",
+        `spawn observe fixture (Track 2B / #452) ${address}`,
         underlayLine,
         "ready: the Live xterm layer overlays this snapshot",
       ],
     },
     plain_lines: [
-      "spawn observe fixture (Track 2B / #452)",
+      `spawn observe fixture (Track 2B / #452) ${address}`,
       underlayLine,
       "ready: the Live xterm layer overlays this snapshot",
     ],
-    agent: "claude",
+    agent: isExt ? null : "claude",
     agent_status: "idle",
     rule: null,
     blocker_visible: false,
     choices: [],
-    guard: "0x4520000000000001",
+    guard: isExt ? "0x4030000000000001" : "0x4520000000000001",
   };
 }
 

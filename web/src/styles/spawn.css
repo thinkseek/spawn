@@ -350,12 +350,16 @@ kbd {
 
 /* ---------------------------------------------------------------------------
  * Track 2B — @xterm/xterm observe viewport (Issue #452 PR 2B, Umbrella #263)
+ * R2: passive width modes, scoped sessions, compact notice strip.
  *
- * The layer is an absolute overlay inside the screen group (which is
- * `position: relative`). Its insets mirror the group's `px-3.5` (14px) /
- * `py-3` (12px) padding so the xterm surface aligns with the snapshot content
- * box. The snapshot `<pre>` stays mounted underneath as the underlay and as
- * the Snapshot-mode screen.
+ * Geometry: the screen body is `relative`; the guarded snapshot group is
+ * `absolute inset-0` and carries the panel's px/py padding, while the
+ * observe layer mirrors that padding with explicit insets so the xterm
+ * surface aligns with the snapshot content box. The layer is
+ * pointer-transparent and paints no background: the snapshot stays visible
+ * and uncovered through connecting/fallback. Only the live host paints the
+ * terminal ground and accepts pointer/selection events. The host scrolls
+ * horizontally in 1:1 / floor-fit overflow; width never resizes the PTY grid.
  * ------------------------------------------------------------------------- */
 .agent-observe-layer {
   position: absolute;
@@ -368,35 +372,53 @@ kbd {
   min-height: 0;
   overflow: hidden;
   border-radius: 6px;
-  background: var(--terminal);
-  color: var(--terminal-foreground);
-}
-
-/* Connecting: the engine/ticket is still booting; keep the snapshot underlay
-   visible through the transparent layer and hide the not-yet-live host. */
-.agent-observe-layer[data-observe-layer="connecting"] {
   background: transparent;
-}
-.agent-observe-layer[data-observe-layer="connecting"] .agent-observe-host {
-  visibility: hidden;
-}
-
-/* Reconnecting keeps the last rendered xterm frame (frozen) opaque. */
-.agent-observe-layer[data-observe-layer="reconnecting"] {
-  background: var(--terminal);
+  pointer-events: none;
 }
 
 .agent-observe-host {
   position: relative;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   background: var(--terminal);
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* Real xterm geometry is built pre-live but hidden so it can never paint
+     over the snapshot underlay; the viewport flips this on the first ready
+     frame via data-xterm-live="1". */
+  visibility: hidden;
+  pointer-events: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+.agent-observe-host[data-xterm-live="1"] {
+  visibility: visible;
 }
 
 .agent-observe-host .xterm {
   height: 100%;
+}
+
+/* Horizontal host scrollbar (1:1 fixed 12px grid / fit floor overflow). */
+.agent-observe-host::-webkit-scrollbar {
+  height: 10px;
+  width: 10px;
+}
+.agent-observe-host::-webkit-scrollbar-track {
+  background: transparent;
+}
+.agent-observe-host::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.agent-observe-host::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+  background-clip: content-box;
 }
 
 /* xterm's scrollback proxy ships a hard-coded #000 background; paint it
@@ -472,95 +494,82 @@ kbd {
   }
 }
 
-/* Centered phase pill (connecting) / bottom pill (reconnecting). */
-.agent-observe-status {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  z-index: 3;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100% - 32px);
-  padding: 6px 12px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(10, 12, 14, 0.72);
-  color: var(--terminal-foreground);
-  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
-    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-  pointer-events: none;
-}
-.agent-observe-status--pill {
-  top: auto;
-  bottom: 12px;
-  transform: translateX(-50%);
-}
-.agent-observe-status .agent-observe-dot {
-  width: 7px;
-  height: 7px;
-}
-
-/* Fallback panel (403 / exhausted / exited / protocol …). */
-.agent-observe-fallback {
-  margin: auto;
+/* Compact inline notice strip (R2 P1-7) — the replacement for the deleted
+   opaque fallback overlay and floating phase pills. It lives in the section
+   flow above the screen body; the snapshot underlay stays visible and
+   scrollable beneath the transparent observe layer. */
+.agent-observe-notice {
   display: flex;
-  flex-direction: column;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  max-width: 440px;
-  padding: 24px 20px;
-  text-align: center;
+  gap: 4px 8px;
+  padding: 5px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
   color: var(--terminal-foreground);
-}
-.agent-observe-fallback-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.45;
-}
-.agent-observe-fallback-detail {
-  margin: 0;
-  max-width: 100%;
-  max-height: 4.5em;
-  overflow: hidden;
   font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
     Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
   font-size: 11px;
   line-height: 1.5;
-  color: var(--ink-3, var(--faint-foreground));
-  word-break: break-all;
 }
-.agent-observe-fallback-retry {
+.agent-observe-notice-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent-observe-notice-detail {
+  margin-left: 6px;
+  color: var(--faint-foreground);
+}
+.agent-observe-notice-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint-foreground);
+}
+.agent-observe-notice-dot[data-attach-dot="live"] {
+  background: var(--success);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--success) 55%, transparent);
+}
+.agent-observe-notice-dot[data-attach-dot="connecting"] {
+  background: var(--warning);
+  animation: agent-observe-blink 1s ease-in-out infinite;
+}
+.agent-observe-notice-dot[data-attach-dot="reconnecting"] {
+  background: var(--info);
+  animation: agent-observe-blink 0.8s ease-in-out infinite;
+}
+.agent-observe-notice-dot[data-attach-dot="fallback"] {
+  background: var(--destructive);
+}
+.agent-observe-notice-retry {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-top: 2px;
-  padding: 6px 16px;
+  padding: 2px 10px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.08);
   color: var(--terminal-foreground);
   font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
     Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.6;
   cursor: pointer;
   transition: background-color 120ms ease;
 }
-.agent-observe-fallback-retry:hover:not(:disabled) {
+.agent-observe-notice-retry:hover {
   background: rgba(255, 255, 255, 0.16);
-}
-.agent-observe-fallback-retry:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .agent-observe-dot[data-attach-dot="connecting"],
-  .agent-observe-dot[data-attach-dot="reconnecting"] {
+  .agent-observe-dot[data-attach-dot="reconnecting"],
+  .agent-observe-notice-dot[data-attach-dot="connecting"],
+  .agent-observe-notice-dot[data-attach-dot="reconnecting"] {
     animation: none;
   }
 }

@@ -1,5 +1,5 @@
 // AgentObserveViewport — the @xterm/xterm observe surface for Issue #452
-// PR 2B (Track 2B, Umbrella #263).
+// PR 2B (Track 2B, Umbrella #263), R2 hardening per the Author R2 brief.
 //
 // This component is the ONLY place the xterm engine is instantiated. The
 // engine + its CSS are loaded dynamically through xtermLoader (so the entry
@@ -7,10 +7,25 @@
 // and the pure attach state machine (web/src/agentAttach.ts) drives the
 // WebSocket. The browser sends exactly one frame type:
 //   {"type":"ack","bytes":<n>}
-// flushed from xterm's write completion callback through AckCreditTracker.
-// There is no stdin/key/resize path here — takeover is PR 2C; the existing
-// HTTP composer / Direct Keyboard / TuiChoice flows live in the panel and
-// keep working unchanged.
+// flushed from the OrderedTerminalWriter's write-completion callback through
+// AckCreditTracker, bound to the exact socket that received the bytes.
+//
+// R2 guarantees:
+//   * widthMode ("fit" | "one-to-one") only mutates Terminal.options.fontSize
+//     and a data-xterm-font-size hook — never the PTY/WS grid;
+//   * every WebSocket session owns a ViewSession (Terminal + FIFO writer +
+//     ack tracker + monotonic connId context). A later `ready` (reconnect)
+//     disposes the old Terminal, clears the host and builds a fresh one at the
+//     new dims (xterm 6 reset() preserves its WriteBuffer, so recreation is
+//     the deterministic isolation boundary);
+//   * data writes and size resizes pass through OrderedTerminalWriter in
+//     wire order; stale write callbacks are no-ops by session identity and
+//     the socket-bound ack context;
+//   * the key handler is uniformly passive (returns false): disableStdin
+//     drops any mapped input and xterm never cancels keys, so Escape /
+//     arrows / Enter / navigation keep their defaults; the copy chord with a
+//     selection additionally triggers a best-effort clipboard write while
+//     the native copy event remains the authoritative path.
 
 import { useEffect, useRef } from "react";
 import type { Terminal as XtermTerminal } from "@xterm/xterm";
@@ -19,6 +34,7 @@ import {
   AckCreditTracker,
   AgentAttachController,
   ATTACH_MAX_ATTEMPTS,
+  OrderedTerminalWriter,
   type AttachConnectionState,
   type AttachReadyMessage,
   type AttachSizeMessage,
@@ -26,22 +42,37 @@ import {
 } from "../../agentAttach.ts";
 import { postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
 import {
+  FIT_FONT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
   MONO_FONT_STACK,
   fitScreenFontSize,
+  observePassiveKey,
+  type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { loadXterm } from "./xtermLoader";
 import { resolveXtermTheme } from "./xtermTheme";
 
 export interface AgentObserveViewportProps {
   /** Route grammar address (single path segment), already validated by the
-   *  controller; the panel only mounts this for a selected address. */
+   *  controller; the panel only mounts this for a selected scope. */
   address: string;
+  /** Font presentation mode. Fit scales inside 9.5–12px to the host width;
+   *  one-to-one pins 12px and scrolls. Neither resizes the PTY. */
+  widthMode: ObserveWidthMode;
   /** State ADT transitions from the controller (forwarded to the panel). */
   onStateChange: (state: AttachConnectionState) => void;
   /** Server closed the stream with 1000 because the PTY exited: the panel
    *  refreshes the snapshot underlay immediately. */
   onTerminalExited?: () => void;
+}
+
+/** One live xterm session bound to one controller socket generation. */
+interface ViewSession {
+  /** Monotonic component-local session id (diagnostics/tests). */
+  readonly id: number;
+  readonly term: XtermTerminal;
+  readonly writer: OrderedTerminalWriter;
+  readonly tracker: AckCreditTracker;
 }
 
 /**
@@ -98,7 +129,7 @@ function createBrowserAttachSocket(
     get readyState(): number {
       return socket.readyState;
     },
-    get binaryType(): string {
+    get binaryType(): string | undefined {
       return socket.binaryType;
     },
     set binaryType(value: string | undefined) {
@@ -138,6 +169,7 @@ const BUFFER_HOOK_MAX_CHARS = 4000;
 
 export function AgentObserveViewport({
   address,
+  widthMode,
   onStateChange,
   onTerminalExited,
 }: AgentObserveViewportProps) {
@@ -147,6 +179,13 @@ export function AgentObserveViewport({
   const colsRef = useRef<number>(INITIAL_COLS);
   const rowsRef = useRef<number>(INITIAL_ROWS);
   const charRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
+  // Width mode is read inside the boot effect's closures without restarting
+  // the WebSocket when the radio changes.
+  const widthModeRef = useRef<ObserveWidthMode>(widthMode);
+  widthModeRef.current = widthMode;
+  // Assigned by the boot effect; the width-mode effect invokes it so a radio
+  // change re-applies the font to the ACTIVE session only.
+  const applyFontRef = useRef<() => void>(() => {});
   // Keep the boot effect's dependency list stable ([address]); callbacks are
   // read through refs so panel re-renders never restart the session.
   const onStateChangeRef = useRef(onStateChange);
@@ -156,27 +195,64 @@ export function AgentObserveViewport({
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host || !observeCapable()) return;
+    if (!host) return;
 
     let disposed = false;
-    let terminal: XtermTerminal | null = null;
     let controller: AgentAttachController | null = null;
     let resizeObserver: ResizeObserver | null = null;
-    const tracker = new AckCreditTracker();
-    // Bumped on every ready (one per WebSocket session). Write callbacks from
-    // a superseded session are ignored for ack accounting.
-    let sessionEpoch = 0;
+    let activeSession: ViewSession | null = null;
+    let sessionSeq = 0;
+    let readyCount = 0;
 
     const emitState = (state: AttachConnectionState): void => {
       if (!disposed) onStateChangeRef.current?.(state);
     };
 
+    // Dispose one session's FIFO and xterm engine. Defined at effect scope so
+    // the React cleanup (which runs after the async boot) can tear down the
+    // active session even though createSession lives inside the boot IIFE.
+    const teardownSession = (session: ViewSession): void => {
+      try {
+        session.writer.dispose();
+      } catch {
+        // Queue teardown is best-effort.
+      }
+      try {
+        session.term.dispose();
+      } catch {
+        // xterm dispose during an async teardown race; React removes host.
+      }
+    };
+
+    // Apply the width-mode font to the active xterm session and publish the
+    // resolved size for E2E/QA geometry assertions. 1:1 pins 12px; fit uses
+    // the host's real client width and the measured cell ratio with the
+    // half-step clamp inside [9.5, 12].
+    const applyCurrentFont = (): void => {
+      const session = activeSession;
+      if (!session) return;
+      const mode = widthModeRef.current;
+      const next =
+        mode === "one-to-one"
+          ? FIT_FONT_MAX_PX
+          : fitScreenFontSize(
+              typeof host.clientWidth === "number" ? host.clientWidth : 0,
+              colsRef.current,
+              charRatioRef.current,
+            );
+      if (session.term.options.fontSize !== next) {
+        session.term.options.fontSize = next;
+      }
+      host.dataset.xtermFontSize = String(next);
+    };
+    applyFontRef.current = applyCurrentFont;
+
     // Test/E2E observability hook: the recent buffer text as plain string,
     // plus the current grid. Real users never see these attributes.
-    const publishBufferHook = (): void => {
-      if (!terminal) return;
+    const publishBufferHook = (session: ViewSession | null = activeSession): void => {
+      if (!session) return;
       try {
-        const buffer = terminal.buffer.active;
+        const buffer = session.term.buffer.active;
         const lineCount = buffer.length;
         const start = Math.max(0, lineCount - BUFFER_HOOK_LINES);
         const lines: string[] = [];
@@ -191,15 +267,6 @@ export function AgentObserveViewport({
       }
     };
 
-    const applyFontFit = (): void => {
-      if (!terminal) return;
-      const width = typeof host.clientWidth === "number" ? host.clientWidth : 0;
-      const next = fitScreenFontSize(width, colsRef.current, charRatioRef.current);
-      if (terminal.options.fontSize !== next) {
-        terminal.options.fontSize = next;
-      }
-    };
-
     // Announce the boot phase immediately (the dynamic chunk may still load).
     emitState({
       kind: "connecting",
@@ -209,6 +276,14 @@ export function AgentObserveViewport({
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
 
+    if (!observeCapable()) {
+      // MiniDom rendered harness: no xterm graph; the snapshot pre is tested.
+      return () => {
+        disposed = true;
+        applyFontRef.current = () => {};
+      };
+    }
+
     void (async () => {
       try {
         const { Terminal: TerminalCtor } = await loadXterm();
@@ -216,24 +291,46 @@ export function AgentObserveViewport({
 
         charRatioRef.current = measureCharAdvanceRatio();
         const theme = resolveXtermTheme(host);
-        terminal = new TerminalCtor({
-          cols: INITIAL_COLS,
-          rows: INITIAL_ROWS,
-          disableStdin: true,
-          cursorBlink: false,
-          convertEol: false,
-          scrollback: 5000,
-          fontFamily: MONO_FONT_STACK,
-          fontSize: 12,
-          lineHeight: 1.25,
-          theme,
-        });
+
+        // Build one isolated xterm session. The custom key handler is
+        // uniformly passive (return false): xterm skips its key mapping and
+        // its cancel/preventDefault path, so no key is trapped and the
+        // native copy event still reaches xterm's selection-copy listener.
+        const createSession = (cols: number, rows: number): ViewSession => {
+          const id = (sessionSeq += 1);
+          const term = new TerminalCtor({
+            cols,
+            rows,
+            disableStdin: true,
+            cursorBlink: false,
+            convertEol: false,
+            scrollback: 5000,
+            fontFamily: MONO_FONT_STACK,
+            fontSize: FIT_FONT_MAX_PX,
+            lineHeight: 1.25,
+            theme,
+          });
+          term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+            if (observePassiveKey(event, term.hasSelection())) {
+              const selected = term.getSelection();
+              if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                // Best-effort mirror; the native copy event is authoritative.
+                navigator.clipboard.writeText(selected).catch(() => undefined);
+              }
+            }
+            return false;
+          });
+          term.open(host);
+          return { id, term, writer: new OrderedTerminalWriter(), tracker: new AckCreditTracker() };
+        };
+
+        // Boot session at the mandated 80x24; the first ready resets and
+        // resizes it through the FIFO (R1 behavior).
+        activeSession = createSession(INITIAL_COLS, INITIAL_ROWS);
         host.dataset.xtermCols = String(INITIAL_COLS);
         host.dataset.xtermRows = String(INITIAL_ROWS);
-        // Open BEFORE the controller starts so the first ready frame can
-        // reset/resize a live terminal.
-        terminal.open(host);
-        applyFontFit();
+        host.dataset.xtermFontSize = String(FIT_FONT_MAX_PX);
+        applyCurrentFont();
         publishBufferHook();
 
         controller = new AgentAttachController({
@@ -252,41 +349,75 @@ export function AgentObserveViewport({
           },
           onState: emitState,
           onReady: (message: AttachReadyMessage) => {
-            if (disposed || !terminal) return;
-            sessionEpoch += 1;
-            tracker.reset();
+            if (disposed) return;
+            readyCount += 1;
             colsRef.current = message.cols;
             rowsRef.current = message.rows;
-            terminal.reset();
-            terminal.resize(message.cols, message.rows);
             host.dataset.xtermCols = String(message.cols);
             host.dataset.xtermRows = String(message.rows);
+
+            if (readyCount === 1) {
+              const session = activeSession;
+              if (!session) return;
+              // Clear boot artifacts, then apply the real grid AFTER any
+              // queued output via the FIFO (ready is the first frame).
+              session.term.reset();
+              session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
+                if (activeSession === session && !disposed) session.term.resize(c, r);
+              });
+            } else {
+              // Reconnect ready: isolate WriteBuffer/credit state with a
+              // FRESH Terminal at the new dims. Dispose the old session and
+              // empty the host so no stale xterm DOM/WriteBuffer survives.
+              const old = activeSession;
+              if (old) teardownSession(old);
+              host.replaceChildren();
+              const fresh = createSession(message.cols, message.rows);
+              activeSession = fresh;
+            }
             host.dataset.xtermLive = "1";
-            applyFontFit();
+            applyCurrentFont();
             publishBufferHook();
           },
           onSize: (message: AttachSizeMessage) => {
-            if (disposed || !terminal) return;
+            if (disposed) return;
             colsRef.current = message.cols;
             rowsRef.current = message.rows;
-            terminal.resize(message.cols, message.rows);
             host.dataset.xtermCols = String(message.cols);
             host.dataset.xtermRows = String(message.rows);
-            applyFontFit();
+            const session = activeSession;
+            if (!session) return;
+            // Wire order: the size frame follows the output bytes the server
+            // already sent; the FIFO applies the resize after those writes.
+            session.writer.enqueueSize(message.cols, message.rows, (c, r) => {
+              if (activeSession === session && !disposed) session.term.resize(c, r);
+            });
+            applyCurrentFont();
             publishBufferHook();
           },
-          onBinary: (bytes: ArrayBuffer) => {
-            if (disposed || !terminal) return;
-            const epoch = sessionEpoch;
+          onBinary: (bytes: ArrayBuffer, ctx) => {
+            if (disposed) return;
+            const session = activeSession;
+            if (!session) return;
             const byteCount = bytes.byteLength;
-            tracker.receive(byteCount);
-            terminal.write(new Uint8Array(bytes), () => {
-              if (disposed || epoch !== sessionEpoch || !controller) return;
-              tracker.writeCompleted(byteCount);
-              const frame = tracker.collectAck();
-              if (frame) controller.sendAck(frame.bytes);
-              publishBufferHook();
-            });
+            session.tracker.receive(byteCount);
+            session.writer.enqueueData(
+              new Uint8Array(bytes),
+              (data, cb) => {
+                session.term.write(data, cb);
+              },
+              () => {
+                // Stale write callback (session replaced or viewport gone):
+                // never touch the new tracker and never ack a newer socket.
+                if (disposed || activeSession !== session) return;
+                session.tracker.writeCompleted(byteCount);
+                const frame = session.tracker.collectAck();
+                if (frame && ctx.isActive()) {
+                  ctx.ack(frame.bytes);
+                }
+                publishBufferHook(session);
+              },
+            );
           },
           onTerminalExited: () => {
             if (!disposed) onTerminalExitedRef.current?.();
@@ -296,7 +427,7 @@ export function AgentObserveViewport({
         controller.start(address);
 
         resizeObserver = new ResizeObserver(() => {
-          applyFontFit();
+          applyCurrentFont();
         });
         resizeObserver.observe(host);
       } catch (error) {
@@ -314,20 +445,23 @@ export function AgentObserveViewport({
 
     return () => {
       disposed = true;
+      applyFontRef.current = () => {};
       resizeObserver?.disconnect();
       // Stop first: its canceled emission is suppressed by `disposed`.
       controller?.stop();
       controller = null;
-      if (terminal) {
-        try {
-          terminal.dispose();
-        } catch {
-          // xterm dispose during an async teardown race; React removes host.
-        }
-        terminal = null;
+      if (activeSession) {
+        teardownSession(activeSession);
+        activeSession = null;
       }
     };
   }, [address]);
+
+  // Re-apply font when the width-mode radio changes. The boot effect owns
+  // the session; this effect only invokes its latest font closure.
+  useEffect(() => {
+    applyFontRef.current();
+  }, [widthMode]);
 
   return <div ref={hostRef} className="agent-observe-host" data-xterm-host="" />;
 }

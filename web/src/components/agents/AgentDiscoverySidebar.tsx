@@ -168,6 +168,7 @@ function RosterAgentRow({
         type="button"
         onClick={onOpen}
         aria-current={selected ? "true" : undefined}
+        data-agent-row-address={terminal !== null ? terminal.address : undefined}
         className={cx(
           "flex min-h-11 w-full flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
           FOCUS_RING_INSET,
@@ -327,6 +328,7 @@ export function AgentDiscoverySidebar({
                         type="button"
                         onClick={() => onSelectTerminal(terminal.address)}
                         aria-current={selected ? "true" : undefined}
+                        data-agent-row-address={terminal.address}
                         className={cx(
                           "flex min-h-11 w-full flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
                           FOCUS_RING_INSET,

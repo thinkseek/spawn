@@ -21,6 +21,7 @@ import {
 } from "../../agentRuntime.ts";
 import {
   ATTACH_MAX_ATTEMPTS,
+  effectiveAttachState,
   type AttachConnectionState,
   type AttachReason,
 } from "../../agentAttach.ts";
@@ -34,12 +35,12 @@ import {
   nextRadioValue,
   spanClassName,
   type AgentStatusPill,
+  type ObserveWidthMode,
 } from "./agentConsoleHelpers";
 import { AgentObserveViewport } from "./AgentObserveViewport";
 
 /** The two presentation-width modes, in radiogroup arrow order. */
-const WIDTH_MODES = ["fit", "one-to-one"] as const;
-type WidthMode = (typeof WIDTH_MODES)[number];
+const WIDTH_MODES: readonly ObserveWidthMode[] = ["fit", "one-to-one"];
 
 /** Short toolbar badge label for the attach state ADT (Track 2B). */
 function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string {
@@ -140,6 +141,15 @@ export interface AgentScreenPanelProps {
   observeLive: boolean;
   /** Switch between the Live xterm viewport and the Snapshot-only screen. */
   onObserveModeChange: (live: boolean) => void;
+  /** R2 P1-8 responsive visibility gate from the console: true on a wide
+   *  desktop viewport or when the mobile detail pane is open with a
+   *  selection. False unmounts the observe layer entirely (mobile list with
+   *  no detail -> zero WebSocket). */
+  observeVisible: boolean;
+  /** R2 P1-3/P1-7: reports the EFFECTIVE live gate (scope matches selection,
+   *  Live mode, visible, Direct Keyboard off) so the parent can choose the
+   *  5000 ms live poll vs the 2000 ms snapshot cadence. */
+  onAttachLiveChange?: (live: boolean) => void;
   /** The WS reported a 1000 terminal-exited close: refresh the snapshot. */
   onAttachTerminalExited?: () => void;
   locale: Locale;
@@ -166,6 +176,8 @@ export function AgentScreenPanel({
   onChoiceClick,
   observeLive,
   onObserveModeChange,
+  observeVisible,
+  onAttachLiveChange,
   onAttachTerminalExited,
   locale,
 }: AgentScreenPanelProps) {
@@ -180,9 +192,17 @@ export function AgentScreenPanel({
     [viewportRef],
   );
 
-  // Track 2B attach state. The viewport owns the controller; the panel owns
-  // the ADT for the toolbar badge and the fallback chrome. `attachNonce`
-  // remounts the keyed viewport on manual Retry (fresh controller + ticket).
+  // Track 2B R2 P1-3: attach state is SCOPED to {address, generation}. The
+  // keyed viewport (`${attachScope.address}:${attachScope.generation}`) owns
+  // the controller; the panel owns the ADT for the toolbar badge and the
+  // compact notice strip. A selection change resets the scope during render
+  // (React's adjusted-state-on-prop-change pattern) and bumps generation so
+  // the old controller is unmounted/closed before the new address attaches;
+  // manual Retry bumps generation with a fresh ticket for the same address.
+  const [attachScope, setAttachScope] = useState<{ address: string; generation: number }>({
+    address: selectedAddress,
+    generation: 0,
+  });
   const [attachState, setAttachState] = useState<AttachConnectionState>({
     kind: "connecting",
     reason: "connecting",
@@ -190,7 +210,18 @@ export function AgentScreenPanel({
     attempt: 1,
     maxAttempts: ATTACH_MAX_ATTEMPTS,
   });
-  const [attachNonce, setAttachNonce] = useState(0);
+  const prevSelectedAddressRef = useRef(selectedAddress);
+  if (prevSelectedAddressRef.current !== selectedAddress) {
+    prevSelectedAddressRef.current = selectedAddress;
+    setAttachScope((scope) => ({ address: selectedAddress, generation: scope.generation + 1 }));
+    setAttachState({
+      kind: "connecting",
+      reason: "connecting",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    });
+  }
   const handleAttachRetry = useCallback(() => {
     setAttachState({
       kind: "connecting",
@@ -199,8 +230,26 @@ export function AgentScreenPanel({
       attempt: 1,
       maxAttempts: ATTACH_MAX_ATTEMPTS,
     });
-    setAttachNonce((nonce) => nonce + 1);
+    setAttachScope((scope) => ({ ...scope, generation: scope.generation + 1 }));
   }, []);
+
+  // The EFFECTIVE state is idle whenever the scoped viewport is not the
+  // visible live surface: address mismatch (scope reset in flight), Snapshot
+  // mode, the responsive visibility gate (mobile list / closed detail), or
+  // Direct Keyboard owning the guarded snapshot. The strip and the parent's
+  // poll cadence both read this derivation.
+  const effectiveAttach = effectiveAttachState({
+    scopeAddress: attachScope.address,
+    selectedAddress,
+    viewMode: observeLive ? "live" : "snapshot",
+    observeVisible,
+    directKeyboard,
+    state: attachState,
+  });
+  const effectiveLive = effectiveAttach.kind === "live";
+  useEffect(() => {
+    onAttachLiveChange?.(effectiveLive);
+  }, [effectiveLive, onAttachLiveChange]);
 
   // Keep focus state true while focus moves inside the screen group (e.g.
   // into xterm's helper textarea); only a related target outside the group
@@ -223,13 +272,13 @@ export function AgentScreenPanel({
   // on one line (200-column box borders never tear); "1:1" keeps the native
   // 12px and the viewport scrolls horizontally. This never resizes the PTY:
   // herdr-core keeps its own column count and the multi-observer contract.
-  const [widthMode, setWidthMode] = useState<WidthMode>("fit");
+  const [widthMode, setWidthMode] = useState<ObserveWidthMode>("fit");
   const [viewportContentWidthPx, setViewportContentWidthPx] = useState<number | null>(
     null,
   );
   const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
   // Roving-tabindex radio buttons: Arrow keys move the selection and focus.
-  const widthRadioRefs = useRef<Record<WidthMode, HTMLButtonElement | null>>({
+  const widthRadioRefs = useRef<Record<ObserveWidthMode, HTMLButtonElement | null>>({
     fit: null,
     "one-to-one": null,
   });
@@ -391,6 +440,7 @@ export function AgentScreenPanel({
             <button
               ref={directToggleRef}
               type="button"
+              data-direct-kbd-toggle=""
               onClick={onToggleDirectKeyboard}
               aria-pressed={directKeyboard}
               className={cx(
@@ -415,6 +465,18 @@ export function AgentScreenPanel({
                   : tr(locale, "直接键盘就绪", "Direct kbd ready")
                 : tr(locale, "直接键盘已关闭", "Direct kbd off")}
             </button>
+          )}
+          {!isReadOnly && directKeyboard && (
+            <span
+              data-direct-kbd-snapshot-hint=""
+              className="inline-flex items-center rounded border border-info/40 bg-info-tint px-1.5 py-0.5 font-mono text-micro text-info"
+            >
+              {tr(
+                locale,
+                "直接键盘使用校验快照",
+                "Direct kbd uses guarded snapshot",
+              )}
+            </span>
           )}
           {!isReadOnly && directKeyboard && (
             <span
@@ -467,7 +529,10 @@ export function AgentScreenPanel({
               {directKeyNotice}
             </span>
           )}
-          <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+          <div
+            data-screen-toolbar-actions=""
+            className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2"
+          >
             {/* Track 2B: Live @xterm observe stream vs the classic snapshot.
                 Default is Live when a WebSocket exists (AgentsConsoleView).
                 A plain segmented pair (aria-pressed) keeps the screen group
@@ -615,125 +680,151 @@ export function AgentScreenPanel({
           </div>
         </header>
 
-        <div
-          ref={attachViewport}
-          role="group"
-          aria-label={tr(locale, "终端屏幕", "Terminal screen")}
-          aria-describedby={
-            directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
-          }
-          tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
-          onFocus={() => onViewportFocusChange(true)}
-          onBlur={handleViewportBlur}
-          onKeyDown={onViewportKeyDown}
-          className={cx(
-            "relative min-h-0 flex-1 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none",
-            directKeyboard && viewportFocused && "ring-1 ring-inset ring-ring",
-          )}
-        >
-          {activeSnapshot === null ? (
-            <div className="grid h-36 place-items-center text-caption text-faint-foreground">
-              {tr(locale, "正在获取屏幕…", "Loading screen…")}
-            </div>
-          ) : parsedStyledLines !== null ? (
-            <pre
-              className="whitespace-pre font-[inherit]"
-              style={{ fontSize: fitFontSize }}
-            >
-              {parsedStyledLines.length === 0 ? (
-                <span className="text-faint-foreground">
-                  {tr(locale, "（空屏幕）", "(empty screen)")}
+        {/* R2 P1-7: compact inline attach notice strip. The opaque fallback
+            overlay is deleted: the guarded snapshot stays mounted, visible
+            and scrollable underneath; this strip states the EFFECTIVE attach
+            state and offers Retry exactly when the reason is retryable. The
+            derivation already folds in scope match, Live mode, the responsive
+            visibility gate and Direct Keyboard. */}
+        {observeLive && observeVisible && !directKeyboard && effectiveAttach.kind !== "live" && (
+          <div
+            className="agent-observe-notice"
+            data-attach-fallback=""
+            data-attach-notice={effectiveAttach.kind}
+            data-attach-state={effectiveAttach.kind}
+            data-attach-reason={effectiveAttach.reason}
+            // Only a terminal failure is assertively announced. Connecting /
+            // reconnecting are transient visual status (R1's status pills had
+            // no ARIA role); a role="alert" on the initial connecting render
+            // would also hijack the console's global alert collections.
+            role={effectiveAttach.kind === "fallback" ? "alert" : undefined}
+            aria-live={effectiveAttach.kind === "fallback" ? undefined : "polite"}
+          >
+            <span
+              className="agent-observe-notice-dot"
+              data-attach-dot={effectiveAttach.kind}
+              aria-hidden="true"
+            />
+            <span className="agent-observe-notice-text">
+              {effectiveAttach.kind === "connecting"
+                ? tr(locale, "正在连接实时屏幕…", "Connecting to live screen…")
+                : effectiveAttach.kind === "reconnecting"
+                  ? tr(
+                      locale,
+                      `实时连接中断，正在重连（第 ${effectiveAttach.attempt} 次）…`,
+                      `Live connection dropped; reconnecting (attempt ${effectiveAttach.attempt})…`,
+                    )
+                  : attachFallbackTitle(effectiveAttach.reason, locale)}
+              {effectiveAttach.detail ? (
+                <span className="agent-observe-notice-detail" title={effectiveAttach.detail}>
+                  {effectiveAttach.detail}
                 </span>
-              ) : (
-                parsedStyledLines.map((spans, lineIdx) => (
-                  <div key={lineIdx} className="min-h-5">
-                    {spans.length === 0
-                      ? " "
-                      : spans.map((span, spanIdx) => (
-                          <span key={spanIdx} className={spanClassName(span)}>
-                            {span.text}
-                          </span>
-                        ))}
-                  </div>
-                ))
-              )}
-            </pre>
-          ) : (
-            <pre
-              className="whitespace-pre font-[inherit]"
-              style={{ fontSize: fitFontSize }}
-            >
-              {activeSnapshot.plain_lines.length === 0
-                ? " "
-                : activeSnapshot.plain_lines.map((line, lineIdx) => (
-                    <div key={lineIdx} className="min-h-5">
-                      {line || " "}
-                    </div>
-                  ))}
-            </pre>
-          )}
+              ) : null}
+            </span>
+            {effectiveAttach.canRetry && (
+              <button
+                type="button"
+                data-attach-fallback-retry
+                onClick={handleAttachRetry}
+                className={cx("agent-observe-notice-retry", FOCUS_RING)}
+              >
+                <RefreshCw size={12} />
+                {tr(locale, "重试", "Retry")}
+              </button>
+            )}
+          </div>
+        )}
 
-          {/* Track 2B observe layer. It overlays the snapshot underlay with
-              the xterm host; connecting keeps the snapshot visible through a
-              transparent layer, live/reconnecting paint the dark terminal,
-              and fallback replaces the viewport with a centered explanation.
-              The layer is a plain div (no role) so the group above stays the
-              single role="group" of this panel. */}
-          {observeLive && (
+        <div className="relative min-h-0 flex-1">
+          {/* Snapshot underlay — and the active Direct Keyboard surface
+              (R2 P1-1/P1-2): while Direct Keyboard is on the xterm layer is
+              unmounted and this guarded snapshot group is the sole screen and
+              the tab/key target. It is always mounted so the snapshot remains
+              visible, uncovered and scrollable whenever the effective live
+              state is not `live`. */}
+          <div
+            ref={attachViewport}
+            data-screen-snapshot=""
+            role="group"
+            aria-label={tr(locale, "终端屏幕", "Terminal screen")}
+            aria-describedby={
+              directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
+            }
+            tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
+            onFocus={() => onViewportFocusChange(true)}
+            onBlur={handleViewportBlur}
+            onKeyDown={onViewportKeyDown}
+            className={cx(
+              "absolute inset-0 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none",
+              directKeyboard && viewportFocused && "ring-1 ring-inset ring-ring",
+            )}
+          >
+            {activeSnapshot === null ? (
+              <div className="grid h-36 place-items-center text-caption text-faint-foreground">
+                {tr(locale, "正在获取屏幕…", "Loading screen…")}
+              </div>
+            ) : parsedStyledLines !== null ? (
+              <pre
+                className="whitespace-pre font-[inherit]"
+                style={{ fontSize: fitFontSize }}
+              >
+                {parsedStyledLines.length === 0 ? (
+                  <span className="text-faint-foreground">
+                    {tr(locale, "（空屏幕）", "(empty screen)")}
+                  </span>
+                ) : (
+                  parsedStyledLines.map((spans, lineIdx) => (
+                    <div key={lineIdx} className="min-h-5">
+                      {spans.length === 0
+                        ? " "
+                        : spans.map((span, spanIdx) => (
+                            <span key={spanIdx} className={spanClassName(span)}>
+                              {span.text}
+                            </span>
+                          ))}
+                    </div>
+                  ))
+                )}
+              </pre>
+            ) : (
+              <pre
+                className="whitespace-pre font-[inherit]"
+                style={{ fontSize: fitFontSize }}
+              >
+                {activeSnapshot.plain_lines.length === 0
+                  ? " "
+                  : activeSnapshot.plain_lines.map((line, lineIdx) => (
+                      <div key={lineIdx} className="min-h-5">
+                        {line || " "}
+                      </div>
+                    ))}
+              </pre>
+            )}
+          </div>
+
+          {/* Strictly passive live layer (R2 P1-2/P1-4/P1-7). Mounted only
+              for the effective open gate; the keyed session remounts on
+              address/generation change so every reconnect-ready disposes the
+              old Terminal, replaces host children and creates a fresh Terminal
+              at the new dims. The host stays visibility:hidden until the
+              viewport marks data-xterm-live="1", so real xterm geometry never
+              paints over the snapshot before the first ready frame. The layer
+              itself is pointer-transparent; only the live xterm host accepts
+              pointer/selection events. */}
+          {observeLive && observeVisible && !directKeyboard && (
             <div
               className="agent-observe-layer"
               data-observe-layer={attachState.kind}
               data-attach-state={attachState.kind}
               data-attach-reason={attachState.reason}
             >
-              {attachState.kind === "fallback" ? (
-                <div className="agent-observe-fallback" data-attach-fallback role="alert">
-                  <p className="agent-observe-fallback-title">
-                    {attachFallbackTitle(attachState.reason, locale)}
-                  </p>
-                  {attachState.detail ? (
-                    <p className="agent-observe-fallback-detail" title={attachState.detail}>
-                      {attachState.detail}
-                    </p>
-                  ) : null}
-                  <button
-                    type="button"
-                    data-attach-fallback-retry
-                    onClick={handleAttachRetry}
-                    disabled={!attachState.canRetry}
-                    className={cx("agent-observe-fallback-retry", FOCUS_RING)}
-                  >
-                    <RefreshCw size={12} />
-                    {tr(locale, "重连", "Retry")}
-                  </button>
-                </div>
-              ) : (
-                <AgentObserveViewport
-                  key={`${selectedAddress}:${attachNonce}`}
-                  address={selectedAddress}
-                  onStateChange={setAttachState}
-                  onTerminalExited={onAttachTerminalExited}
-                />
-              )}
-              {attachState.kind === "connecting" && (
-                <div className="agent-observe-status" data-attach-connecting>
-                  <span className="agent-observe-dot" aria-hidden="true" />
-                  {tr(locale, "正在连接实时屏幕…", "Connecting to live screen…")}
-                </div>
-              )}
-              {attachState.kind === "reconnecting" && (
-                <div
-                  className="agent-observe-status agent-observe-status--pill"
-                  data-attach-reconnect-pill
-                >
-                  <span className="agent-observe-dot" aria-hidden="true" />
-                  {tr(
-                    locale,
-                    `重连中（第 ${attachState.attempt} 次）…`,
-                    `Reconnecting (attempt ${attachState.attempt})…`,
-                  )}
-                </div>
-              )}
+              <AgentObserveViewport
+                key={`${attachScope.address}:${attachScope.generation}`}
+                address={attachScope.address}
+                widthMode={widthMode}
+                onStateChange={setAttachState}
+                onTerminalExited={onAttachTerminalExited}
+              />
             </div>
           )}
         </div>

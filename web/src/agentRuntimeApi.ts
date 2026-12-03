@@ -5,6 +5,7 @@
 import {
   AttachTicketHttpError,
   attachTicketPath,
+  parseAttachTicketResponse,
   type AttachTicketResponse,
 } from "./agentAttach.ts";
 import { apiHeaders, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
@@ -400,15 +401,14 @@ export async function postGlobalAgentAttachTicket(
         : `attach-ticket request failed with status ${res.status}`,
     );
   }
-  const body = (await res.json()) as Partial<AttachTicketResponse>;
-  if (typeof body.ticket !== "string" || body.ticket.length === 0) {
-    throw new AttachTicketHttpError(502, "attach-ticket response missing ticket");
+  const body: unknown = await res.json();
+  // P2-1: one shared strict parser for the wire contract (discriminator
+  // protocol/mode, exact subprotocol, non-empty token grammar, positive
+  // TTL). A 200 with a drifted body is a 502-class protocol failure rather
+  // than a socket opened on an unverified ticket shape.
+  const parsed = parseAttachTicketResponse(body);
+  if (parsed === null) {
+    throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");
   }
-  return {
-    ticket: body.ticket,
-    subprotocol: body.subprotocol,
-    protocol: body.protocol,
-    mode: body.mode,
-    expires_in_secs: body.expires_in_secs,
-  };
+  return parsed;
 }

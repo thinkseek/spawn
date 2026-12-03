@@ -20,7 +20,9 @@ import {
   DEEP_CHILD_TITLE,
   OBSERVE_ADDRESS,
   OBSERVE_EXT_ADDRESS,
+  OBSERVE_EXT_UNDERLAY_MARKER,
   OBSERVE_UNDERLAY_MARKER,
+  OBSERVE_SWITCH_SCENARIO,
   READONLY_ERROR,
   SUPERVISOR,
   WORKER,
@@ -45,8 +47,13 @@ before(async () => {
 });
 
 after(async () => {
-  await browser?.close();
+  // Tear the fixture down FIRST: its scripted WS timers (the 520 ms `size`
+  // and 760 ms reconnect frames of a journey's last session) are cleared and
+  // every upgrade socket destroyed here, so no frame can be written into a
+  // browser peer that `browser.close()` is about to kill (that race produced
+  // an uncaught write EPIPE after all journeys had passed).
   await server?.close();
+  await browser?.close();
 });
 
 /** A fresh tab on `hash` in `scenario`, the UI in `locale`; `run(page)`
@@ -99,7 +106,9 @@ async function waitForAttach(predicate, what, timeoutMs = 12_000, intervalMs = 1
 /** Page-side sampler for the @xterm viewport. @xterm/xterm 6's default
  * renderer is the DOM renderer (`xterm-dom-renderer-owner-*`): glyphs are
  * `<span class="xterm-fg-N">` runs whose computed colors are the normalized
- * dark-terminal palette, and the opaque dark surface is the observe layer's
+ * dark-terminal palette. Since R2 the pointer-transparent observe layer
+ * paints NO background (the guarded snapshot stays visible through
+ * connecting/fallback); the opaque dark terminal ground is the LIVE HOST's
  * `background: var(--terminal)` (the xterm layers themselves are
  * transparent). Self-contained so CDP can serialize it. */
 function sampleObserveDomTheme() {
@@ -193,6 +202,9 @@ function sampleObserveDomTheme() {
       Math.max(span.rgb.r, span.rgb.g, span.rgb.b) - Math.min(span.rgb.r, span.rgb.g, span.rgb.b) > 24,
   );
   const layerBg = parseRgb(layer ? getComputedStyle(layer).backgroundColor : null);
+  // R2: the layer is intentionally transparent; the live host owns the
+  // opaque `var(--terminal)` ground that the palette is painted on.
+  const hostBg = parseRgb(getComputedStyle(host).backgroundColor);
   const sectionBg = parseRgb(section ? getComputedStyle(section).backgroundColor : null);
   return {
     found: Boolean(xterm && spans.length > 0),
@@ -200,8 +212,10 @@ function sampleObserveDomTheme() {
     canvasCount: host.querySelectorAll("canvas").length,
     spanCount: spans.length,
     layerBg,
+    hostBg,
     sectionBg,
     layerLum: luminance(layerBg),
+    hostLum: luminance(hostBg),
     sectionLum: luminance(sectionBg),
     green,
     cyan,
@@ -212,7 +226,8 @@ function sampleObserveDomTheme() {
 }
 
 /** Assert the sampled DOM theme is the dark terminal island with the
- * normalized ANSI palette: opaque near-black surface, pastel green/cyan
+ * normalized ANSI palette: an opaque near-black LIVE HOST surface (R2's
+ * transparent observe layer is not the paint surface), pastel green/cyan
  * glyphs and light default foreground. */
 function assertObserveDarkPalette(sample, where) {
   assert.ok(sample.found, `the xterm DOM surface was sampled (${where}): ${JSON.stringify(sample)}`);
@@ -221,10 +236,10 @@ function assertObserveDarkPalette(sample, where) {
     `xterm 6 paints with the DOM renderer (${where}): ${sample.renderer}`,
   );
   assert.equal(sample.canvasCount, 0, `the DOM renderer owns the surface, no canvases (${where})`);
-  assert.ok(sample.layerBg && sample.layerBg.a > 0.9, `the observe layer has an opaque background (${where}): ${JSON.stringify(sample.layerBg)}`);
+  assert.ok(sample.hostBg && sample.hostBg.a > 0.9, `the live xterm host paints the opaque terminal ground (${where}): ${JSON.stringify(sample.hostBg)}`);
   assert.ok(
-    sample.layerLum !== null && sample.layerLum < 60,
-    `the terminal surface stays near-black (${where}, layerLum=${sample.layerLum})`,
+    sample.hostLum !== null && sample.hostLum < 60,
+    `the terminal surface stays near-black (${where}, hostLum=${sample.hostLum})`,
   );
   assert.ok(sample.green, `a green xterm-fg-2 marker run is painted (${where}): ${JSON.stringify(sample.green)}`);
   assert.ok(
@@ -263,18 +278,143 @@ async function resetObserveTheme(page) {
   return page.evaluate(applyObserveTheme, "system");
 }
 
+/** J-UI-09 F2/F3/F4 page-side geometry sampler for the R2 width modes and
+ * the toolbar action wrapper. Every box is a DOMRect JSON so the Node side
+ * can apply the shared `inside` invariant. Self-contained for CDP. */
+function sampleWidthGeometry() {
+  const host = document.querySelector("[data-xterm-host]");
+  const actions = document.querySelector("[data-screen-toolbar-actions]");
+  const snapshot = document.querySelector("[data-screen-snapshot]");
+  const section = actions?.closest("section") ?? document.querySelector("section[aria-label='终端实时屏幕']");
+  if (!host || !actions) return { found: false };
+  const cs = getComputedStyle(host);
+  const box = (el) => (el ? el.getBoundingClientRect().toJSON() : null);
+  const actionChildren = [...actions.children].map((el) => ({
+    tag: el.tagName.toLowerCase(),
+    role: el.getAttribute("role"),
+    cls: el.className ?? "",
+    box: box(el),
+    visible: (() => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+    })(),
+  }));
+  return {
+    found: true,
+    font: host.getAttribute("data-xterm-font-size"),
+    cols: host.getAttribute("data-xterm-cols"),
+    rows: host.getAttribute("data-xterm-rows"),
+    live: host.getAttribute("data-xterm-live"),
+    hostClientWidth: host.clientWidth,
+    hostClientHeight: host.clientHeight,
+    scrollWidth: host.scrollWidth,
+    clientWidth: host.clientWidth,
+    scrollLeft: host.scrollLeft,
+    overflowX: cs.overflowX,
+    overflowY: cs.overflowY,
+    minWidth: cs.minWidth,
+    maxWidth: cs.maxWidth,
+    visibility: cs.visibility,
+    screenWidth: window.innerWidth,
+    hostRect: box(host),
+    sectionRect: box(section),
+    actionsRect: box(actions),
+    actionsClass: actions.className,
+    snapshotRect: box(snapshot),
+    actionChildren,
+  };
+}
+
+/** J-UI-09b/09c P1-7 proof that the snapshot marker is the topmost painted
+ * content at its own centre: scroll the deepest marker-bearing element to
+ * the centre of its scroll port, then ask elementFromPoint what is on top.
+ * The transparent pointer-none observe layer and the visibility-hidden xterm
+ * host must NOT intercept the point. */
+function probeSnapshotMarker(marker) {
+  const snap = document.querySelector("[data-screen-snapshot]");
+  if (!snap) return { found: false, reason: "no snapshot group" };
+  const candidates = [...snap.querySelectorAll("pre, div, span")].filter((el) =>
+    (el.textContent ?? "").includes(marker),
+  );
+  // Deepest (last in document order among the smallest subtree) match.
+  const target = candidates.at(-1) ?? null;
+  if (!target) return { found: false, reason: "marker element not found" };
+  target.scrollIntoView({ block: "center", inline: "nearest" });
+  const rect = target.getBoundingClientRect();
+  const x = rect.x + rect.width / 2;
+  const y = rect.y + rect.height / 2;
+  const top = document.elementFromPoint(x, y);
+  return {
+    found: true,
+    marker,
+    x,
+    y,
+    targetTag: target.tagName.toLowerCase(),
+    targetClass: target.className ?? "",
+    targetRect: rect.toJSON(),
+    topTag: top ? top.tagName.toLowerCase() : null,
+    topClass: top ? (top.className ?? "").toString().slice(0, 120) : null,
+    topText: top ? (top.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80) : null,
+    insideSnapshot: top ? snap.contains(top) : false,
+    inObserveLayer: Boolean(top?.closest?.(".agent-observe-layer")),
+    topVisibility: top ? getComputedStyle(top).visibility : null,
+  };
+}
+
+/** Assert the R2 width-mode contract on a sampled geometry record. */
+function assertWidthGeometry(geo, where, { mode, mobile }) {
+  assert.ok(geo.found, `${where}: width geometry sampled: ${JSON.stringify(geo)}`);
+  assert.equal(geo.cols, "160", `${where}: the PTY grid stays 160 cols regardless of width mode`);
+  assert.equal(geo.rows, "32", `${where}: the PTY grid stays 32 rows regardless of width mode`);
+  assert.equal(geo.live, "1", `${where}: the host is marked live`);
+  assert.equal(geo.overflowX, "auto", `${where}: host overflow-x is auto`);
+  assert.equal(geo.overflowY, "hidden", `${where}: host overflow-y is hidden`);
+  assert.equal(geo.minWidth, "0px", `${where}: host min-width is 0`);
+  assert.equal(geo.maxWidth, "100%", `${where}: host max-width is 100%`);
+  assert.match(geo.actionsClass, /min-w-0/, `${where}: toolbar actions carry min-w-0`);
+  assert.match(geo.actionsClass, /max-w-full/, `${where}: toolbar actions carry max-w-full`);
+  assert.match(geo.actionsClass, /flex-wrap/, `${where}: toolbar actions wrap`);
+  assert.ok(geo.sectionRect && geo.actionsRect, `${where}: section/actions rects present`);
+  assert.ok(inside(geo.actionsRect, geo.sectionRect, 1), `${where}: the actions wrapper stays inside the screen section`);
+  for (const child of geo.actionChildren) {
+    if (!child.visible || !child.box) continue;
+    assert.ok(
+      inside(child.box, geo.actionsRect, 1),
+      `${where}: toolbar child <${child.tag} class="${child.cls.slice(0, 60)}"> stays inside the wrapping actions box: ${JSON.stringify(child.box)} vs ${JSON.stringify(geo.actionsRect)}`,
+    );
+  }
+  const font = Number(geo.font);
+  assert.ok(Number.isFinite(font), `${where}: data-xterm-font-size is numeric: ${geo.font}`);
+  if (mode === "one-to-one") {
+    assert.equal(geo.font, "12", `${where}: 1:1 pins the native 12px font`);
+  } else {
+    assert.ok(font >= 9.5 && font <= 12, `${where}: fit font ${geo.font} is inside [9.5,12]`);
+    assert.ok(Number.isInteger(font * 2), `${where}: fit font ${geo.font} is a half-step`);
+    if (mobile) {
+      assert.equal(geo.font, "9.5", `${where}: the 390px mobile host floor-fit clamps to 9.5`);
+    }
+  }
+}
+
 /** J-UI-09 happy path: the real @xterm viewport over the RFC6455 fixture
- * stream — ready/size grids, CJK+ANSI paint, ack-only frames, a journey
- * driven 1012 drain with a second ticket, Snapshot/Live toggling with
- * unmount/1000 close and a third ticket, the xterm 6 DOM-renderer dark
- * surface with the normalized ANSI palette in both page themes, and the
- * bilingual segmented toggle/badge. */
-async function runJUi09ObserveHappy(page) {
+ * stream — fixed 160×32 ready/size grids, CJK+ANSI paint, ack-only frames,
+ * a journey driven 1012 drain with a second ticket, Snapshot/Live toggling
+ * with unmount/1000 close and a third ticket, the R2 width-mode geometry
+ * (fit half-step band vs pinned 12px 1:1 with host horizontal scroll and
+ * the F4 wrapping toolbar), the Direct Keyboard guarded-snapshot handoff
+ * (P1-1/P1-2), the xterm 6 DOM-renderer dark surface with the normalized
+ * ANSI palette in both page themes, and the bilingual segmented toggle/badge. */
+async function runJUi09ObserveHappy(page, mobile) {
   // 1. Boot: dynamic xterm chunk -> Terminal open -> ticket #1 -> WS ->
-  //    ready (72x18) -> scripted CJK/ANSI marker -> size (96x24).
+  //    ready (160x32) -> scripted CJK/ANSI marker -> size (160x32). R2
+  //    fixes the fixture grid at 160x32 so the width teeth are deterministic.
   await page.waitFor(
-    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-cols") === "72",
-    { timeout: 20_000, what: "xterm ready grid 72 cols (ready frame)" },
+    () => {
+      const host = document.querySelector("[data-xterm-host]");
+      return host?.getAttribute("data-xterm-cols") === "160" && host?.getAttribute("data-xterm-rows") === "32";
+    },
+    { timeout: 20_000, what: "xterm ready grid 160x32 (ready frame)" },
   );
   await page.waitFor(
     (needle) =>
@@ -286,10 +426,21 @@ async function runJUi09ObserveHappy(page) {
     () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "",
   );
   assert.ok(firstBuffer.includes("ANSI-MARKER-452"), `ANSI marker painted into the xterm buffer: ${firstBuffer}`);
-  await page.waitFor(
-    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-cols") === "96",
-    { timeout: 10_000, what: "size frame resizes the grid to 96 cols" },
-  );
+  // The 520ms size frame re-asserts the same 160x32 grid; wait past it and
+  // confirm the hook attrs stay stable (width mode never resizes the PTY).
+  await sleep(650);
+  const stableGrid = await page.evaluate(() => {
+    const host = document.querySelector("[data-xterm-host]");
+    return {
+      cols: host?.getAttribute("data-xterm-cols"),
+      rows: host?.getAttribute("data-xterm-rows"),
+      buffer: host?.getAttribute("data-xterm-buffer") ?? "",
+    };
+  });
+  assert.equal(stableGrid.cols, "160", "the size frame keeps 160 cols");
+  assert.equal(stableGrid.rows, "32", "the size frame keeps 32 rows");
+  assert.ok(stableGrid.buffer.includes("CJK-中文-MARKER-452"), "CJK marker survives the size frame");
+  assert.ok(stableGrid.buffer.includes("ANSI-MARKER-452"), "ANSI marker survives the size frame");
 
   // 2. The browser sends ONLY coalesced {"type":"ack","bytes":n} frames,
   //    n a positive integer within the server's outstanding credit.
@@ -303,6 +454,40 @@ async function runJUi09ObserveHappy(page) {
   assert.ok(
     server.attach.upgrades.every((upgrade) => upgrade.accepted && upgrade.protocol === "spawn-terminal.v1"),
     "every upgrade accepted with the exact spawn-terminal.v1 subprotocol",
+  );
+
+  // 2b. P2-2 wire contract: the ticket POST is query-free, sends Accept:
+  //     application/json and NO Content-Type (no body), and the WS offer is
+  //     the exact two-entry list (stable subprotocol + ticket entry). The
+  //     ticket envelope's `protocol` is the `spawn-attach-ticket` kind,
+  //     distinct from the echoed WS subprotocol.
+  const ticketPosts = server.find(/\/attach-ticket$/, "POST");
+  assert.equal(ticketPosts.length, 1, "exactly one ticket POST before the drain");
+  const firstTicketPost = ticketPosts[0];
+  assert.equal(firstTicketPost.search, "", "the ticket POST URL carries no query string");
+  assert.match(
+    String(firstTicketPost.headers.accept ?? ""),
+    /application\/json/,
+    `the ticket POST Accepts application/json: ${JSON.stringify(firstTicketPost.headers)}`,
+  );
+  assert.equal(
+    firstTicketPost.headers["content-type"],
+    undefined,
+    "the ticket POST has no body and therefore no Content-Type header",
+  );
+  assert.equal(server.attach.tickets.length, 1, "the fixture minted one ticket");
+  const firstTicket = server.attach.tickets[0];
+  assert.equal(firstTicket.address, OBSERVE_ADDRESS, "ticket #1 is for the observe address");
+  assert.match(firstTicket.ticket, /^[A-Za-z0-9_-]{16,}$/, "the minted ticket is a non-empty token");
+  assert.deepEqual(
+    server.attach.upgrades[0].offered,
+    ["spawn-terminal.v1", `spawn-attach-ticket-${firstTicket.ticket}`],
+    "the upgrade offers exactly [spawn-terminal.v1, spawn-attach-ticket-<ticket>]",
+  );
+  assert.equal(
+    server.attach.upgrades[0].path,
+    `/api/agents/${OBSERVE_ADDRESS}/attach`,
+    "the upgrade path is the scoped attach endpoint",
   );
 
   // 3. Journey-driven 1012 drain of session 1: the controller classifies
@@ -387,9 +572,9 @@ async function runJUi09ObserveHappy(page) {
   const lightSample = await page.evaluate(sampleObserveDomTheme);
   assertObserveDarkPalette(lightSample, "light page theme");
   assert.equal(
-    lightSample.layerBg.css,
-    darkSample.layerBg.css,
-    "the terminal surface background is unchanged by the page theme",
+    lightSample.hostBg.css,
+    darkSample.hostBg.css,
+    "the terminal host surface background is unchanged by the page theme",
   );
   for (const slot of ["green", "cyan", "defaultFg"]) {
     assert.equal(
@@ -429,7 +614,160 @@ async function runJUi09ObserveHappy(page) {
   );
   assert.ok(badgeText.includes("实时"), `the status badge reads 实时: ${badgeText}`);
 
-  await assertNoOverflow(page, "J-UI-09 live observe");
+  // 8. R2 P1-4/F2/F3/F4: width modes are presentation-only. Default "fit"
+  //    resolves a half-step font inside [9.5,12] from the real host width
+  //    and the fixed 160-col grid; "1:1" pins 12px and lets the HOST scroll
+  //    horizontally. Neither mode changes data-xterm-cols/rows (the PTY
+  //    grid stays 160x32), and the toolbar actions wrapper wraps inside the
+  //    screen card with every direct child contained.
+  const fitGeo0 = await page.evaluate(sampleWidthGeometry);
+  assertWidthGeometry(fitGeo0, "J-UI-09 default fit", { mode: "fit", mobile });
+
+  await page.click('[data-radio-value="one-to-one"]');
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-font-size") === "12",
+    { timeout: 8_000, what: "1:1 mode pins data-xterm-font-size to 12" },
+  );
+  await page.frames(2);
+  const oneToOneGeo = await page.evaluate(sampleWidthGeometry);
+  assertWidthGeometry(oneToOneGeo, "J-UI-09 one-to-one", { mode: "one-to-one", mobile });
+  assert.equal(
+    await page.evaluate(
+      () => document.querySelector('[data-radio-value="one-to-one"]')?.getAttribute("aria-checked"),
+    ),
+    "true",
+    "the 1:1 radio is checked",
+  );
+  // The fixed 12px/160-col grid (~1150px of cells) is wider than the host
+  // at both the 1440 and 390 viewports: the HOST itself is the horizontal
+  // scroll port (the page must never scroll sideways — asserted below).
+  assert.ok(
+    oneToOneGeo.scrollWidth > oneToOneGeo.clientWidth + 1,
+    `1:1 fixed 160x32 @12px overflows the host horizontally (scrollWidth=${oneToOneGeo.scrollWidth}, clientWidth=${oneToOneGeo.clientWidth}, font=${oneToOneGeo.font}, screen=${oneToOneGeo.screenWidth})`,
+  );
+  const scroll = await page.evaluate(() => {
+    const host = document.querySelector("[data-xterm-host]");
+    host.scrollLeft = 240;
+    return { read: host.scrollLeft, max: host.scrollWidth - host.clientWidth };
+  });
+  assert.ok(
+    scroll.read > 0,
+    `the 1:1 host advances its horizontal scrollLeft (read=${scroll.read}, max=${scroll.max})`,
+  );
+  await page.evaluate(() => {
+    document.querySelector("[data-xterm-host]").scrollLeft = 0;
+  });
+
+  await page.click('[data-radio-value="fit"]');
+  await page.waitFor(
+    () => {
+      const value = document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-font-size");
+      return value !== null && /^\d+(\.5)?$/.test(value) && Number(value) >= 9.5 && Number(value) <= 12;
+    },
+    { timeout: 8_000, what: "fit mode re-resolves a half-step font in [9.5,12]" },
+  );
+  await page.frames(2);
+  const fitGeo1 = await page.evaluate(sampleWidthGeometry);
+  assertWidthGeometry(fitGeo1, "J-UI-09 back to fit", { mode: "fit", mobile });
+  assert.equal(
+    await page.evaluate(
+      () => document.querySelector('[data-radio-value="fit"]')?.getAttribute("aria-checked"),
+    ),
+    "true",
+    "the Fit radio is checked again",
+  );
+  await assertNoOverflow(page, "J-UI-09 width modes");
+
+  // 9. R2 P1-1/P1-2: Direct Keyboard hands the active screen to the guarded
+  //    snapshot group — the xterm layer unmounts (its controller stops the
+  //    socket with 1000), the exact bilingual hint is tagged, and the
+  //    snapshot group becomes the tab/click target (role=group, tabIndex 0,
+  //    aria-describedby). No new ticket/upgrade is minted while the guarded
+  //    snapshot owns the screen.
+  const ticketsBeforeKbd = server.attach.tickets.length;
+  const upgradesBeforeKbd = server.attach.upgrades.length;
+  const close1000BeforeKbd = server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length;
+  await page.click("[data-direct-kbd-toggle]");
+  await page.waitForElement("[data-direct-kbd-snapshot-hint]", { timeout: 8_000 });
+  const hintText = await page.evaluate(
+    () => document.querySelector("[data-direct-kbd-snapshot-hint]")?.textContent?.trim() ?? "",
+  );
+  // This journey boots with locale=zh, so tr() renders the zh arm of the
+  // exact bilingual pair the R2 brief prescribes:
+  // tr(locale, "直接键盘使用校验快照", "Direct kbd uses guarded snapshot").
+  // The English arm is locked by the AgentScreenPanel source-scan unit test.
+  assert.equal(
+    hintText,
+    "直接键盘使用校验快照",
+    `the Direct-Kbd snapshot hint renders the exact zh copy under locale=zh: ${hintText}`,
+  );
+  await page.waitFor(
+    () => document.querySelector(".agent-observe-layer") === null && document.querySelector("[data-xterm-host]") === null,
+    { timeout: 8_000, what: "the xterm layer/host unmounts for Direct Keyboard" },
+  );
+  const snapshotA11y = await page.evaluate(() => {
+    const snap = document.querySelector("[data-screen-snapshot]");
+    return {
+      tabIndex: snap?.getAttribute("tabindex"),
+      role: snap?.getAttribute("role"),
+      describedby: snap?.getAttribute("aria-describedby"),
+    };
+  });
+  assert.equal(snapshotA11y.tabIndex, "0", "the guarded snapshot is a tab stop in Direct Keyboard mode");
+  assert.equal(snapshotA11y.role, "group", "the guarded snapshot keeps role=group");
+  assert.ok(Boolean(snapshotA11y.describedby), "the snapshot group is described by the Direct Keyboard hint");
+  await page.click("[data-screen-snapshot]");
+  await page.waitFor(
+    () => document.activeElement === document.querySelector("[data-screen-snapshot]"),
+    { timeout: 5_000, what: "clicking the guarded snapshot moves focus to it" },
+  );
+  await page.frames(2);
+  await sleep(400);
+  assert.equal(
+    server.attach.tickets.length,
+    ticketsBeforeKbd,
+    "Direct Keyboard mints no new ticket while the guarded snapshot owns the screen",
+  );
+  assert.equal(
+    server.attach.upgrades.length,
+    upgradesBeforeKbd,
+    "Direct Keyboard opens no new upgrade while the guarded snapshot owns the screen",
+  );
+  await waitForAttach(
+    () => server.attach.sessions.filter((session) => session.clientCloseCode === 1000).length >= close1000BeforeKbd + 1,
+    "the Direct Keyboard unmount closes the live socket with 1000",
+    10_000,
+  );
+
+  // Escape leaves Direct Keyboard: the hint and pressed state clear and the
+  // Live layer remounts with a fresh ticket for the same scoped address.
+  await page.press("Escape");
+  await page.waitFor(
+    () => document.querySelector("[data-direct-kbd-snapshot-hint]") === null,
+    { timeout: 8_000, what: "the Direct Keyboard hint disappears after Escape" },
+  );
+  await page.waitFor(
+    () => document.querySelector("[data-direct-kbd-toggle]")?.getAttribute("aria-pressed") === "false",
+    { timeout: 5_000, what: "the Direct Keyboard toggle is unpressed after Escape" },
+  );
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+    { timeout: 20_000, what: "the Live xterm layer remounts after Direct Keyboard" },
+  );
+  await waitForAttach(
+    () => server.attach.tickets.length >= ticketsBeforeKbd + 1,
+    "the post-Direct-Kbd Live ticket",
+    15_000,
+  );
+  assert.equal(server.attach.tickets.at(-1).address, OBSERVE_ADDRESS, "the remounted Live ticket is for the same address");
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "marker repainted after the Direct-Kbd remount" },
+    "CJK-中文-MARKER-452",
+  );
+
+  await assertNoOverflow(page, "J-UI-09 direct-kbd handoff");
 
   // Leave the shared browser profile's theme choice at the default so later
   // journeys (notably the mobile J-UI-09 in the same process) start clean.
@@ -437,45 +775,265 @@ async function runJUi09ObserveHappy(page) {
 }
 
 /** J-UI-09b: an external terminal whose attach ticket is refused with 403
- * lands on the non-retryable fallback (both Retry buttons disabled), never
- * opens a WS or retries, and keeps the snapshot underlay visible. */
+ * lands on the R2 compact inline notice strip tagged fallback /
+ * ticket_forbidden with NO Retry button (canRetry=false; the toolbar Retry
+ * exists but is disabled), never opens a WS or retries, keeps the guarded
+ * snapshot underlay visible/uncovered/topmost at the marker point, and
+ * keeps polling the snapshot on the default 2000ms cadence. */
 async function runJUi09ObserveForbidden(page) {
   await page.waitForElement("[data-attach-fallback]", { timeout: 20_000 });
   await page.waitFor(
     () => {
+      const strip = document.querySelector("[data-attach-fallback]");
       const layer = document.querySelector("[data-observe-layer]");
       return (
+        strip?.getAttribute("data-attach-notice") === "fallback" &&
+        strip?.getAttribute("data-attach-reason") === "ticket_forbidden" &&
         layer?.getAttribute("data-observe-layer") === "fallback" &&
         layer?.getAttribute("data-attach-reason") === "ticket_forbidden"
       );
     },
-    { timeout: 10_000, what: "the fallback layer is tagged ticket_forbidden" },
+    { timeout: 10_000, what: "the compact notice strip and layer are tagged ticket_forbidden" },
   );
+  const stripClass = await page.evaluate(
+    () => document.querySelector("[data-attach-fallback]")?.className ?? "",
+  );
+  assert.match(stripClass, /agent-observe-notice/, "the R2 fallback is the compact inline notice strip");
   const text = await bodyText(page);
   assert.ok(
     text.includes("403"),
-    `the forbidden fallback title names the 403 status: ${text.replace(/\s+/g, " ").slice(0, 300)}`,
+    `the forbidden notice names the 403 status: ${text.replace(/\s+/g, " ").slice(0, 300)}`,
   );
-  const retryDisabled = await page.evaluate(() => ({
+  const retryState = await page.evaluate(() => ({
     toolbar: document.querySelector("[data-attach-retry]")?.disabled ?? null,
-    fallback: document.querySelector("[data-attach-fallback-retry]")?.disabled ?? null,
+    stripRetry: document.querySelector("[data-attach-fallback-retry]") ?? null,
   }));
-  assert.equal(retryDisabled.toolbar, true, "the toolbar Retry is disabled for a non-retryable 403");
-  assert.equal(retryDisabled.fallback, true, "the fallback Retry is disabled for a non-retryable 403");
-
-  await waitForAttach(() => server.find(/attach-ticket$/, "POST").length >= 1, "the forbidden ticket POST", 10_000);
+  assert.equal(retryState.toolbar, true, "the toolbar Retry is disabled for a non-retryable 403");
   assert.equal(
-    server.find(/attach-ticket$/, "POST").length,
-    1,
-    "exactly one ticket POST: the 403 classification has no auto-reconnect",
+    retryState.stripRetry,
+    null,
+    "the compact strip omits its Retry button when canRetry is false (403)",
   );
+
+  await waitForAttach(() => server.find(/\/attach-ticket$/, "POST").length >= 1, "the forbidden ticket POST", 10_000);
+  const forbiddenPosts = server.find(/\/attach-ticket$/, "POST");
+  assert.equal(forbiddenPosts.length, 1, "exactly one ticket POST: the 403 classification has no auto-reconnect");
+  const forbiddenPost = forbiddenPosts[0];
+  assert.equal(forbiddenPost.path, `/api/agents/${OBSERVE_EXT_ADDRESS}/attach-ticket`);
+  assert.equal(forbiddenPost.search, "", "the forbidden ticket POST is query-free");
+  assert.match(
+    String(forbiddenPost.headers.accept ?? ""),
+    /application\/json/,
+    `the forbidden ticket POST Accepts application/json: ${JSON.stringify(forbiddenPost.headers)}`,
+  );
+  assert.equal(forbiddenPost.headers["content-type"], undefined, "the forbidden ticket POST carries no Content-Type");
   assert.equal(server.attach.tickets.length, 0, "the 403 ticket route never mints a ticket");
   assert.equal(server.attach.upgrades.length, 0, "no WebSocket upgrade is attempted after a 403 ticket");
   assert.deepEqual(server.attach.violations, [], "the attach simulator recorded no protocol violations");
 
   await page.waitForText(OBSERVE_UNDERLAY_MARKER, { timeout: 8_000 });
+  // P1-7: the snapshot marker is the topmost element at its own centre — the
+  // deleted opaque overlay is gone and the hidden xterm host/layer cannot
+  // cover or intercept the guarded snapshot.
+  const probe = await page.evaluate(probeSnapshotMarker, OBSERVE_UNDERLAY_MARKER);
+  assert.ok(probe.found, `the underlay marker element is probeable: ${JSON.stringify(probe)}`);
+  assert.ok(probe.insideSnapshot, `elementFromPoint at the marker stays inside [data-screen-snapshot]: ${JSON.stringify(probe)}`);
+  assert.equal(probe.inObserveLayer, false, `the marker point is not covered by the observe layer: ${JSON.stringify(probe)}`);
+  assert.ok(probe.topTag, `elementFromPoint returned a top element: ${JSON.stringify(probe)}`);
+
+  // P1-7 cadence: effective state is fallback (!= live), so the snapshot
+  // poll runs at the default 2000ms interval. Every consecutive recorded
+  // GET gap must sit inside a generous scheduling window around 2s.
+  const snapshotRequests = () =>
+    server.find(new RegExp(`/api/agents/${OBSERVE_EXT_ADDRESS}/snapshot$`), "GET");
+  await waitForAttach(() => snapshotRequests().length >= 4, "four 2s snapshot cadence samples", 12_000);
+  const snaps = snapshotRequests()
+    .map((entry) => entry.at)
+    .sort((a, b) => a - b);
+  for (let i = 1; i < snaps.length; i += 1) {
+    const gap = snaps[i] - snaps[i - 1];
+    assert.ok(
+      gap >= 1_500 && gap <= 3_200,
+      `snapshot poll gap ${gap}ms between samples ${i - 1}..${i} is the 2000ms default cadence`,
+    );
+  }
   await assertNoOverflow(page, "J-UI-09b 403 fallback");
 }
+
+/** J-UI-09c (R2 P1-3): the scoped {address,generation} reset. In the
+ * two-agent `observe-switch-452` roster the deep-linked external A
+ * (`observe-ext-403`, ticket 403, distinct underlay marker) shows the compact
+ * fallback; selecting the live Spawn-managed B (`observe-452`, 160×32)
+ * clears the fallback, mints exactly one B ticket/upgrade and paints the
+ * CJK marker. On mobile the list is reached via the Back button first. */
+async function runJUi09SwitchScope(page, mobile) {
+  // A: deep-linked external 403 with its OWN distinct underlay marker.
+  await page.waitForElement("[data-attach-fallback]", { timeout: 20_000 });
+  await page.waitFor(
+    () =>
+      document.querySelector("[data-attach-fallback]")?.getAttribute("data-attach-reason") === "ticket_forbidden",
+    { timeout: 10_000, what: "A's strip is ticket_forbidden" },
+  );
+  await page.waitForText(OBSERVE_EXT_UNDERLAY_MARKER, { timeout: 8_000 });
+  const probeA = await page.evaluate(probeSnapshotMarker, OBSERVE_EXT_UNDERLAY_MARKER);
+  assert.ok(probeA.found, `A's distinct underlay marker is probeable: ${JSON.stringify(probeA)}`);
+  assert.ok(probeA.insideSnapshot, `A marker point stays in the snapshot: ${JSON.stringify(probeA)}`);
+  assert.equal(probeA.inObserveLayer, false, `A marker is not covered by the layer: ${JSON.stringify(probeA)}`);
+  const aPosts = server.find(/\/attach-ticket$/, "POST");
+  assert.equal(aPosts.length, 1, "exactly one ticket POST for A");
+  assert.equal(aPosts[0].path, `/api/agents/${OBSERVE_EXT_ADDRESS}/attach-ticket`);
+  assert.equal(server.attach.tickets.length, 0, "A's 403 mints no ticket");
+  assert.equal(server.attach.upgrades.length, 0, "A opens no upgrade");
+  await assertNoOverflow(page, "J-UI-09c A fallback");
+
+  if (mobile) {
+    // The deep link opens the mobile detail pane; Back reveals the list.
+    await page.click("[data-mobile-back]");
+    await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 8_000 });
+    await page.frames(2);
+  }
+
+  // Select B from the terminal list (desktop: already visible in the sidebar).
+  await page.click(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`);
+  await page.waitFor(
+    () => {
+      const host = document.querySelector("[data-xterm-host]");
+      return (
+        host?.getAttribute("data-xterm-live") === "1" &&
+        host?.getAttribute("data-xterm-cols") === "160" &&
+        host?.getAttribute("data-xterm-rows") === "32"
+      );
+    },
+    { timeout: 20_000, what: "B's viewport reaches live 160x32 after the scope switch" },
+  );
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "B's CJK marker paints after the scope switch" },
+    "CJK-中文-MARKER-452",
+  );
+  await page.waitFor(
+    () => document.querySelector("[data-attach-fallback]") === null,
+    { timeout: 8_000, what: "A's fallback strip clears when the scope moves to live B" },
+  );
+  await waitForAttach(() => server.attach.tickets.length >= 1, "B's ticket after the scope switch", 15_000);
+  assert.equal(server.attach.tickets.length, 1, "exactly one minted ticket (B; A was 403)");
+  assert.equal(server.attach.tickets[0].address, OBSERVE_ADDRESS, "the minted ticket is scoped to B");
+  const acceptedB = server.attach.upgrades.filter((upgrade) => upgrade.accepted);
+  assert.equal(acceptedB.length, 1, "exactly one accepted upgrade (B)");
+  assert.equal(acceptedB[0].address, OBSERVE_ADDRESS, "the accepted upgrade is scoped to B");
+  assert.equal(acceptedB[0].path, `/api/agents/${OBSERVE_ADDRESS}/attach`);
+  const allPosts = server.find(/\/attach-ticket$/, "POST");
+  assert.equal(allPosts.length, 2, "two ticket POSTs total: A 403 then B 200");
+  assert.deepEqual(server.attach.violations, [], `no protocol violations across the scope switch: ${JSON.stringify(server.attach.violations)}`);
+  // A's distinct marker must not linger in B's live surface; the snapshot
+  // underlay for B carries the 452 marker instead.
+  const body = await bodyText(page);
+  assert.ok(!body.includes(OBSERVE_EXT_UNDERLAY_MARKER), "A's external underlay marker is gone after switching to B");
+  await assertNoOverflow(page, "J-UI-09c B live");
+}
+
+/** J-UI-09d (R2 P1-8): responsive visibility gate. A bare `#/agents` load on
+ * mobile auto-selects the first roster row (A) WITHOUT opening the detail
+ * pane, so no viewport mounts and zero attach traffic occurs. Tapping B
+ * opens the detail + live viewport; Back unmounts it and closes the socket
+ * 1000; re-tapping B remounts with a fresh ticket. Desktop gets the same
+ * scope-switch coverage from a bare list (A auto-selected -> 403 -> B). */
+async function runJUi09MobileVisibility(page, mobile) {
+  if (!mobile) {
+    // Desktop bare list: auto-select agents[0] = A (the 403 external).
+    await page.waitForElement("[data-attach-fallback]", { timeout: 20_000 });
+    await page.waitFor(
+      () =>
+        document.querySelector("[data-attach-fallback]")?.getAttribute("data-attach-reason") === "ticket_forbidden",
+      { timeout: 10_000, what: "desktop bare list auto-selects A and shows its 403 strip" },
+    );
+    await waitForAttach(() => server.find(/\/attach-ticket$/, "POST").length >= 1, "A's auto-selected ticket POST", 10_000);
+    assert.equal(server.find(/\/attach-ticket$/, "POST").length, 1);
+    assert.equal(server.attach.upgrades.length, 0, "A's 403 opens no upgrade");
+    await page.click(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`);
+    await page.waitFor(
+      () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+      { timeout: 20_000, what: "desktop row tap opens B live" },
+    );
+    await waitForAttach(() => server.attach.tickets.length === 1, "one B ticket", 15_000);
+    assert.equal(server.attach.tickets[0].address, OBSERVE_ADDRESS);
+    await page.waitFor(
+      (needle) =>
+        (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+      { timeout: 15_000, what: "B marker on desktop bare-list flow" },
+      "CJK-中文-MARKER-452",
+    );
+    await assertNoOverflow(page, "J-UI-09d desktop bare list");
+    return;
+  }
+
+  // Mobile bare `#/agents`: the terminal list is shown with both rows and
+  // the auto-selected A stays in the hidden detail pane — no viewport.
+  await page.waitFor(
+    () => document.querySelectorAll("[data-agent-row-address]").length >= 2,
+    { timeout: 15_000, what: "the two-agent terminal list renders on mobile" },
+  );
+  await page.frames(2);
+  await sleep(1_200);
+  assert.equal(server.find(/\/attach-ticket$/, "POST").length, 0, "mobile bare list sends no ticket POST");
+  assert.equal(server.attach.upgrades.length, 0, "mobile bare list opens no upgrade");
+  assert.equal(await page.evaluate(() => document.querySelector("[data-xterm-host]") === null), true, "mobile bare list mounts no xterm host");
+  await assertNoOverflow(page, "J-UI-09d mobile bare list");
+
+  // Tap B: detail pane opens, viewport mounts, one ticket + upgrade + marker.
+  await page.click(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`);
+  await page.waitFor(
+    () => {
+      const host = document.querySelector("[data-xterm-host]");
+      return host?.getAttribute("data-xterm-live") === "1" && host?.getAttribute("data-xterm-cols") === "160";
+    },
+    { timeout: 20_000, what: "mobile tap B mounts the live 160-col viewport" },
+  );
+  await waitForAttach(() => server.attach.tickets.length === 1, "the first B ticket after tap", 15_000);
+  assert.equal(server.attach.tickets[0].address, OBSERVE_ADDRESS);
+  await waitForAttach(() => server.attach.upgrades.filter((u) => u.accepted).length === 1, "one accepted B upgrade", 10_000);
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "B CJK marker after mobile tap" },
+    "CJK-中文-MARKER-452",
+  );
+  await assertNoOverflow(page, "J-UI-09d mobile B live");
+
+  // Back: detail closes, the gated viewport unmounts and its socket closes
+  // with 1000; the list rows return.
+  await page.click("[data-mobile-back]");
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host]") === null,
+    { timeout: 8_000, what: "Back unmounts the mobile viewport" },
+  );
+  await waitForAttach(
+    () => server.attach.sessions.some((session) => session.clientCloseCode === 1000),
+    "Back closes the B socket with 1000",
+    10_000,
+  );
+  await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 8_000 });
+  await assertNoOverflow(page, "J-UI-09d mobile Back list");
+
+  // Re-tap B: a fresh viewport/ticket/upgrade (generation remount).
+  await page.click(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`);
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+    { timeout: 20_000, what: "re-tap B remounts the live viewport" },
+  );
+  await waitForAttach(() => server.attach.tickets.length === 2, "the second B ticket after re-tap", 15_000);
+  assert.equal(server.attach.tickets[1].address, OBSERVE_ADDRESS, "the re-tap ticket is for B");
+  await waitForAttach(() => server.attach.upgrades.filter((u) => u.accepted).length === 2, "two accepted B upgrades after re-tap", 10_000);
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "B marker after the mobile re-tap remount" },
+    "CJK-中文-MARKER-452",
+  );
+  await assertNoOverflow(page, "J-UI-09d mobile re-tap B");
+}
+
 
 /** The open drawer (`aside[role=dialog]`) and its header controls. */
 async function drawerHeader(page) {
@@ -994,23 +1552,43 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
     });
 
-    test("J-UI-09 Observe viewport (PR 2B #452): xterm DOM-renderer live stream is ack-only, 1012 drain gets a second ticket, snapshot toggle and dark ANSI palette in both page themes", async () => {
+    test("J-UI-09 Observe viewport (PR 2B #452 R2): 160x32 grid, strict ticket contract, ack-only stream, 1012 drain, snapshot toggle, width geometry + F4 wrap, Direct Keyboard guarded snapshot, dark ANSI palette in both themes", async () => {
       await journey(
         "J-UI-09-observe-452",
         viewport,
         "observe-452",
         `#/agents/${OBSERVE_ADDRESS}`,
-        runJUi09ObserveHappy,
+        (page) => runJUi09ObserveHappy(page, mobile),
       );
     });
 
-    test("J-UI-09b Observe 403 fallback (PR 2B #452): forbidden ticket shows a disabled retry and keeps the snapshot underlay", async () => {
+    test("J-UI-09b Observe 403 fallback (PR 2B #452 R2): compact non-retryable strip, uncovered marker via elementFromPoint, strict ticket headers, 2s snapshot cadence", async () => {
       await journey(
         "J-UI-09b-observe-ext-403",
         viewport,
         "observe-ext-403",
         `#/agents/${OBSERVE_EXT_ADDRESS}`,
         runJUi09ObserveForbidden,
+      );
+    });
+
+    test("J-UI-09c Observe scope switch (PR 2B R2 P1-3): 403 agent A fallback clears when the scoped selection moves to live B", async () => {
+      await journey(
+        "J-UI-09c-switch-scope",
+        viewport,
+        OBSERVE_SWITCH_SCENARIO,
+        `#/agents/${OBSERVE_EXT_ADDRESS}`,
+        (page) => runJUi09SwitchScope(page, mobile),
+      );
+    });
+
+    test("J-UI-09d Observe responsive visibility (PR 2B R2 P1-8): mobile bare list opens no socket; tap/Back/re-tap gate the viewport", async () => {
+      await journey(
+        "J-UI-09d-mobile-visibility",
+        viewport,
+        OBSERVE_SWITCH_SCENARIO,
+        "#/agents",
+        (page) => runJUi09MobileVisibility(page, mobile),
       );
     });
   });

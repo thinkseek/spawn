@@ -16,7 +16,13 @@ import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { READONLY_ERROR, SCENARIOS, answer } from "./fixtures.mjs";
+import {
+  READONLY_ERROR,
+  SCENARIOS,
+  answer,
+  OBSERVE_EXT_ADDRESS,
+  OBSERVE_SWITCH_SCENARIO,
+} from "./fixtures.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -68,6 +74,9 @@ function json(response, status, body, extra = {}) {
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const ATTACH_PROTOCOL = "spawn-terminal.v1";
+/** P2-2: the ticket response's `protocol` field names the ticket kind; the
+ * WebSocket subprotocol offer stays `spawn-terminal.v1` (two-entry offer). */
+const ATTACH_TICKET_KIND = "spawn-attach-ticket";
 const ATTACH_TICKET_PREFIX = "spawn-attach-ticket-";
 
 function wsAcceptKey(key) {
@@ -95,14 +104,43 @@ function encodeWsFrame(opcode, payload) {
   return Buffer.concat([header, data]);
 }
 
-function wsSendText(socket, text) {
+/** Upgraded sockets are detached from the HTTP parser. A scripted frame can
+ * be written just as the tab/browser peer vanishes (the last journey's
+ * 520 ms `size` timer outlives its page close): the write then fails
+ * asynchronously with EPIPE/ECONNRESET on the socket. Without an `error`
+ * listener that becomes an uncaughtException and fails the whole `node --test`
+ * file even though every journey passed. Observe and destroy instead. */
+function guardUpgradeSocket(socket) {
+  socket.on("error", () => {
+    try {
+      socket.destroy();
+    } catch {
+      // Already gone.
+    }
+  });
+}
+
+/** Write one encoded frame, swallowing both synchronous and async teardown
+ * races (the socket's `error` listener owns the asynchronous EPIPE/RST). */
+function safeWsWrite(socket, frame) {
   if (socket.destroyed || socket.writableEnded) return;
-  socket.write(encodeWsFrame(0x1, Buffer.from(text, "utf8")));
+  try {
+    socket.write(frame);
+  } catch {
+    try {
+      socket.destroy();
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+function wsSendText(socket, text) {
+  safeWsWrite(socket, encodeWsFrame(0x1, Buffer.from(text, "utf8")));
 }
 
 function wsSendBinary(socket, bytes) {
-  if (socket.destroyed || socket.writableEnded) return;
-  socket.write(encodeWsFrame(0x2, bytes));
+  safeWsWrite(socket, encodeWsFrame(0x2, bytes));
 }
 
 function wsSendClose(socket, code, reason = "") {
@@ -110,7 +148,7 @@ function wsSendClose(socket, code, reason = "") {
   const payload = Buffer.alloc(2 + reasonBytes.length);
   payload.writeUInt16BE(code, 0);
   reasonBytes.copy(payload, 2);
-  if (!socket.destroyed || !socket.writableEnded) socket.write(encodeWsFrame(0x8, payload));
+  safeWsWrite(socket, encodeWsFrame(0x8, payload));
 }
 
 /** Parse one complete (possibly masked) frame from the front of `buffer`.
@@ -291,6 +329,9 @@ function createAttachSimulator() {
   }
 
   function handleUpgrade(request, socket, _head, scenario) {
+    // Every upgraded socket (accepted or rejected) gets an error observer so
+    // a teardown-race EPIPE/RST never escapes as an uncaughtException.
+    guardUpgradeSocket(socket);
     const url = new URL(request.url ?? "/", "http://fixture.invalid");
     const match = /^\/api\/agents\/([^/]+)\/attach$/.exec(url.pathname);
     const key = request.headers["sec-websocket-key"];
@@ -307,12 +348,17 @@ function createAttachSimulator() {
     const ticketProtocol = offered.find((protocol) => protocol.startsWith(ATTACH_TICKET_PREFIX)) ?? null;
     const ticket = ticketProtocol ? ticketProtocol.slice(ATTACH_TICKET_PREFIX.length) : null;
     const ticketRecord = ticket ? findTicket(address, ticket) : null;
-    const forbiddenScenario = scenario === "observe-ext-403";
+    // J-UI-09c: in the two-agent switch scenario the external A address is
+    // policy-forbidden (its ticket POST itself 403s), while B is live.
+    const forbiddenScenario =
+      scenario === "observe-ext-403" ||
+      (scenario === OBSERVE_SWITCH_SCENARIO && address === OBSERVE_EXT_ADDRESS);
     if (forbiddenScenario || ticketRecord === null || ticketRecord.used) {
       // A policy/ticket rejection before the handshake: the browser's WS
       // construction fails and the attach controller never gets a session.
       upgrades.push({
         at: Date.now(),
+        path: url.pathname,
         address,
         offered,
         accepted: false,
@@ -361,7 +407,15 @@ function createAttachSimulator() {
       closedAt: null,
     };
     sessions.push(session);
-    upgrades.push({ at: session.at, address, offered, accepted: true, sessionId: session.id, protocol: ATTACH_PROTOCOL });
+    upgrades.push({
+      at: session.at,
+      path: url.pathname,
+      address,
+      offered,
+      accepted: true,
+      sessionId: session.id,
+      protocol: ATTACH_PROTOCOL,
+    });
 
     attachWsReader(socket, {
       onText: (text) => {
@@ -443,13 +497,15 @@ function createAttachSimulator() {
     });
 
     // Scripted server output, on the same schedule every session so the
-    // journey's condition waits line up with the protocol.
+    // journey's condition waits line up with the protocol. R2 P1-4 fixes the
+    // fixture grid at 160×32 so the width-mode geometry teeth (fit vs 1:1
+    // 12px) run against a deterministic wide grid.
     later(() => {
       if (socket.destroyed) return;
       session.readySent = true;
       wsSendText(
         socket,
-        JSON.stringify({ type: "ready", mode: "observe", address, cols: 72, rows: 18 }),
+        JSON.stringify({ type: "ready", mode: "observe", address, cols: 160, rows: 32 }),
       );
     }, 30);
 
@@ -468,8 +524,8 @@ function createAttachSimulator() {
 
     later(() => {
       if (socket.destroyed) return;
-      session.sizeSent = { cols: 96, rows: 24 };
-      wsSendText(socket, JSON.stringify({ type: "size", cols: 96, rows: 24 }));
+      session.sizeSent = { cols: 160, rows: 32 };
+      wsSendText(socket, JSON.stringify({ type: "size", cols: 160, rows: 32 }));
     }, 520);
 
     // Every session after the first is the reconnect that carries the
@@ -624,7 +680,12 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
     const attachTicketMatch = /^\/api\/agents\/([^/]+)\/attach-ticket$/.exec(path);
     if (request.method === "POST" && attachTicketMatch) {
       const ticketAddress = decodeURIComponent(attachTicketMatch[1]);
-      if (state.scenario === "observe-ext-403") {
+      // J-UI-09c: in the two-agent switch scenario only the external A is
+      // forbidden; B mints a normal ticket.
+      const ticketForbidden =
+        state.scenario === "observe-ext-403" ||
+        (state.scenario === OBSERVE_SWITCH_SCENARIO && ticketAddress === OBSERVE_EXT_ADDRESS);
+      if (ticketForbidden) {
         return json(response, 403, {
           error: "external terminal is not Spawn-managed; the observe ticket is forbidden",
           code: "attach_forbidden",
@@ -634,7 +695,9 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
       return json(response, 200, {
         ticket: record.ticket,
         subprotocol: ATTACH_PROTOCOL,
-        protocol: ATTACH_PROTOCOL,
+        // P2-2: the ticket envelope names the ticket protocol kind; the WS
+        // subprotocol is the separate `spawn-terminal.v1` offer.
+        protocol: ATTACH_TICKET_KIND,
         mode: "observe",
         expires_in_secs: 30,
       });
