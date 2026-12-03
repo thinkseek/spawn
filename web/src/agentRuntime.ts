@@ -488,14 +488,27 @@ export type TuiActionOutcome =
 const SCREEN_GUARD_RE = /^0[xX][0-9a-fA-F]{1,16}$/;
 const ASCII_CONTROL_OR_SPACE_RE = /[\u0000-\u0020\u007f-\u009f\s]/;
 
-/** Mirrors `TerminalAddress::parse` in `crates/spawn-core/src/tui.rs`. */
+// `TerminalAddress::parse` -> `has_valid_terminal_segment` in
+// crates/spawn-core/src/tui.rs additionally forbids `? # % \` in every
+// segment (they break query/fragment/percent/backslash grammar).
+const TERMINAL_ADDRESS_FORBIDDEN_RE = /[?#%\\]/;
+// Rust `MAX_TERMINAL_ADDRESS_BYTES`; Rust counts UTF-8 bytes (`str::len`),
+// not UTF-16 code units.
+const MAX_TERMINAL_ADDRESS_BYTES = 256;
+
+/** Mirrors `TerminalAddress::parse` in `crates/spawn-core/src/tui.rs`
+ * (fail-closed grammar: non-empty, <=2 `/`-separated segments, no leading/
+ * trailing/double slash, no `.`/`..`, no control/whitespace or `?#%\\`, and
+ * <=256 UTF-8 bytes). */
 export function validateTerminalAddress(raw: string): boolean {
   if (
     raw.length === 0 ||
+    new TextEncoder().encode(raw).length > MAX_TERMINAL_ADDRESS_BYTES ||
     raw.startsWith("/") ||
     raw.endsWith("/") ||
     raw.includes("//") ||
-    ASCII_CONTROL_OR_SPACE_RE.test(raw)
+    ASCII_CONTROL_OR_SPACE_RE.test(raw) ||
+    TERMINAL_ADDRESS_FORBIDDEN_RE.test(raw)
   ) {
     return false;
   }

@@ -305,7 +305,33 @@ test("classifyTokenRole identifies sv1 viewer tokens vs operator credentials", (
 test("terminal address, key chord validators, and URL encoders fail closed", () => {
   assert.equal(validateTerminalAddress("t1"), true);
   assert.equal(validateTerminalAddress("n252/t7"), true);
-  for (const bad of ["", "/", "/t1", "t1/", "n252//t7", "..", "n252/..", "./t1", "a/b/c", "t 1", "t1\n"]) {
+  for (const bad of [
+    "",
+    "/",
+    "/t1",
+    "t1/",
+    "n252//t7",
+    "..",
+    "n252/..",
+    "./t1",
+    "a/b/c",
+    "t 1",
+    "t1\n",
+    // R2 P2-1: Rust TerminalAddress grammar (tui.rs
+    // has_valid_terminal_segment) forbids ? # % \ in every segment.
+    "t?1",
+    "t#1",
+    "t%1",
+    "t\\1",
+    "n252/t?7",
+    // C0/C1 controls and other whitespace.
+    "t\x001",
+    "t\x071",
+    "t\x7f1",
+    "t\u009f1",
+    "t\t1",
+    " t1",
+  ]) {
     assert.equal(validateTerminalAddress(bad), false, bad);
     assert.throws(() => agentSnapshotUrl(bad));
     assert.throws(() => agentActionUrl(bad));
@@ -330,6 +356,21 @@ test("terminal address, key chord validators, and URL encoders fail closed", () 
   assert.equal(parseKeyChordList("down invalid_key").ok, false);
   assert.equal(isValidScreenGuard("0x0123abcd"), true);
   assert.equal(isValidScreenGuard("not-a-guard"), false);
+});
+
+test("validateTerminalAddress enforces the Rust 256 UTF-8-byte cap, not code units", () => {
+  // ASCII boundary: exactly 256 bytes accepted, 257 rejected.
+  assert.equal(validateTerminalAddress("a".repeat(256)), true);
+  assert.equal(validateTerminalAddress("a".repeat(257)), false);
+  // CJK boundary: 中 is 3 UTF-8 bytes. 85 * 3 = 255 accepted;
+  // 86 * 3 = 258 rejected (a UTF-16 code-unit count would wrongly allow 256).
+  assert.equal(validateTerminalAddress("中".repeat(85)), true);
+  assert.equal(validateTerminalAddress("中".repeat(86)), false);
+  // A two-segment address counts total encoded bytes.
+  assert.equal(validateTerminalAddress(`n252/${"a".repeat(251)}`), true); // 5 + 251 = 256
+  assert.equal(validateTerminalAddress(`n252/${"a".repeat(252)}`), false); // 257
+  // The known green host/terminal pair stays valid.
+  assert.equal(validateTerminalAddress("n252/t7"), true);
 });
 
 test("wire parsers decode StyledVt, PlainTextOnly, and flattened TuiActionOutcome contracts", () => {
@@ -5071,7 +5112,19 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     /const attachViewport = useCallback\(\(node: HTMLDivElement \| null\) => \{\s*viewportRef\.current = node;\s*if \(node === null\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
   );
   assert.match(view, /viewportRef=\{attachViewport\}/);
-  assert.match(panel, /ref=\{attachViewport\}\s*role="group"/);
+  // R2 P1-1/P1-2: the callback ref now owns the guarded SNAPSHOT group,
+  // which is the active screen in Direct Keyboard mode (the xterm layer is
+  // unmounted then). The group carries the R2 observability hook and gets
+  // tabIndex 0 exactly in direct-kbd mode.
+  assert.match(
+    panel,
+    /ref=\{attachViewport\}\s+data-screen-snapshot=""\s+role="group"/,
+  );
+  assert.match(panel, /tabIndex=\{directKeyboard && !isReadOnly \? 0 : -1\}/);
+  assert.match(panel, /data-direct-kbd-snapshot-hint=""[\s\S]*?直接键盘使用校验快照[\s\S]*?Direct kbd uses guarded snapshot/);
+  // The R2 hint is the exact bilingual contract the E2E J-UI-09 asserts.
+  assert.ok(panel.includes("直接键盘使用校验快照"));
+  assert.ok(panel.includes("Direct kbd uses guarded snapshot"));
   // A selection ends in the commit that changes it: a layout cleanup counts it.
   assert.match(
     view,

@@ -168,6 +168,54 @@ function useDraft(): Draft {
   return { text, set, version, release };
 }
 
+/**
+ * R2 P1-8: the responsive visibility gate for the observe layer. The Agents
+ * console is a two-pane layout at `md` (768px) but the observe surface only
+ * becomes safe to mount at the desktop breakpoint (1024px): below it the
+ * console shows the list OR the detail pane, and the live viewport mounts
+ * only while the mobile detail pane is open with a selection. `matchMedia`
+ * is read lazily with a `true` default so the MiniDom rendered harness (no
+ * matchMedia) and first paint on an unknown environment keep the desktop
+ * behavior; the subscription keeps the gate live across rotation/resize.
+ */
+const DESKTOP_VIEWPORT_QUERY = "(min-width: 1024px)";
+
+function useDesktopViewport(): boolean {
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    try {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+        return true;
+      }
+      return window.matchMedia(DESKTOP_VIEWPORT_QUERY).matches;
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    let mql: MediaQueryList;
+    try {
+      mql = window.matchMedia(DESKTOP_VIEWPORT_QUERY);
+    } catch {
+      return;
+    }
+    setIsDesktopViewport(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setIsDesktopViewport(event.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    // Older Safari MediaQueryList only exposes addListener/removeListener.
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
+  }, []);
+
+  return isDesktopViewport;
+}
+
 interface AgentsConsoleViewProps {
   role: SessionRole;
   selectedAddress: string | null;
@@ -205,6 +253,16 @@ export function AgentsConsoleView({
     () => selectedAddress !== null,
   );
   const [serverReadOnlyRefused, setServerReadOnlyRefused] = useState(false);
+  // R2 P1-8: desktop viewport always shows the split list+detail layout; on
+  // narrow viewports the observe layer exists only while the mobile detail
+  // pane is open for a selected terminal (bare #/agents list mounts no
+  // viewport and opens no attach socket).
+  const isDesktopViewport = useDesktopViewport();
+  // R2 P1-3/P1-7: the panel reports the EFFECTIVE live gate (scope matches,
+  // Live mode, visible, Direct Keyboard off); it drives the 5s vs 2s poll.
+  const [attachLive, setAttachLive] = useState(false);
+  const observeVisible =
+    isDesktopViewport || (mobileDetailOpen && selectedAddress !== null);
 
   const isReadOnly = role.kind === "viewer" || serverReadOnlyRefused;
   const { locale } = useLocale();
@@ -746,10 +804,13 @@ export function AgentsConsoleView({
       if (!pageHidden(document)) void tick();
     };
     void tick();
-    // While the Live xterm stream is mounted the WS carries output, so the
-    // snapshot underlay only needs the slow 5s backstop; Snapshot mode (or a
-    // fallback where the viewport unmounts) keeps the classic 2s cadence.
-    const pollMs = observeLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
+    // While the EFFECTIVE live xterm surface is on screen (scope matches the
+    // selection, Live mode, responsive gate open, Direct Keyboard off) the WS
+    // carries output, so the snapshot underlay only needs the slow 5s
+    // backstop. Connecting/fallback/Snapshot mode/Direct Keyboard/mobile list
+    // keep the classic 2s cadence.
+    const pollLive = observeLive && attachLive && observeVisible;
+    const pollMs = pollLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
     const timer = window.setInterval(() => void tick(), pollMs);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
@@ -758,7 +819,14 @@ export function AgentsConsoleView({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [selectedAddress, refreshSeq, refreshSnapshotOnce, observeLive]);
+  }, [
+    selectedAddress,
+    refreshSeq,
+    refreshSnapshotOnce,
+    observeLive,
+    attachLive,
+    observeVisible,
+  ]);
 
   // Track 2B: the observe stream closed with 1000 because the PTY exited.
   // Force an immediate snapshot refresh so the fallback/underlay shows the
@@ -2055,13 +2123,21 @@ export function AgentsConsoleView({
         >
           {selectedAddress !== null && (
             <div className="mb-2 flex items-center justify-between gap-2 md:hidden">
-              <Button
+              {/* Native button with the legacy ui.tsx Button's exact classes:
+                  that primitive only forwards children/onClick/title/className
+                  and would drop the data-mobile-back E2E hook (J-UI-09d). */}
+              <button
+                type="button"
+                data-mobile-back=""
                 onClick={() => setMobileDetailOpen(false)}
-                className="pointer-coarse:h-11"
+                className={cx(
+                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-caption font-medium text-muted-foreground shadow-hairline transition-[color,box-shadow,background-color] hover:bg-surface-hover hover:text-foreground hover:shadow-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  "pointer-coarse:h-11",
+                )}
               >
                 <ArrowLeft size={14} />
                 {tr(locale, "终端列表", "Terminals")}
-              </Button>
+              </button>
               <span className="truncate font-mono text-caption text-muted-foreground">
                 {selectedAddress}
               </span>
@@ -2156,6 +2232,8 @@ export function AgentsConsoleView({
                 onChoiceClick={handleChoiceClick}
                 observeLive={observeLive}
                 onObserveModeChange={setObserveLive}
+                observeVisible={observeVisible}
+                onAttachLiveChange={setAttachLive}
                 onAttachTerminalExited={handleAttachTerminalExited}
                 locale={locale}
               />

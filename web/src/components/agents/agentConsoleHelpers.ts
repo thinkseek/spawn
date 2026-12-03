@@ -141,6 +141,45 @@ export function fitScreenFontSize(
   return Math.min(FIT_FONT_MAX_PX, Math.max(FIT_FONT_MIN_PX, stepped));
 }
 
+/** Presentation width mode for the observe xterm surface (R2 P1-4/F2/F3).
+ * `fit` scales the terminal font in half-pixel steps inside the 9.5–12px
+ * band to the host width; `one-to-one` pins the native 12px cell and lets
+ * the host scroll horizontally. Neither mode ever resizes the PTY/WS grid. */
+export type ObserveWidthMode = "fit" | "one-to-one";
+
+/** Minimal keyboard event shape consumed by {@link observePassiveKey}. */
+export interface ObserveKeyLike {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}
+
+/**
+ * Classify a keydown on the strictly passive observe surface (R2 P1-2).
+ *
+ * The xterm viewport runs with `disableStdin: true` and its custom key
+ * handler returns `false` for EVERY event, so xterm never maps a key to
+ * stdin and never runs its `cancel(event, true)` preventDefault path. This
+ * predicate names the one chord the surface actively preserves: a copy
+ * shortcut (Ctrl/Cmd+C or Ctrl+Insert) while a text selection exists. The
+ * component uses it for a best-effort `navigator.clipboard.writeText`; the
+ * authoritative copy is the browser's native copy event, which xterm's own
+ * copy listener exports from the selection.
+ *
+ * Escape, arrows, Enter, Tab, PageUp/Down and Home/End never match: they
+ * keep their browser/xterm defaults (focus movement, scroll) and are never
+ * trapped. Alt-modified chords are excluded (Alt is a menu/navigation
+ * modifier and must not be swallowed as copy).
+ */
+export function observePassiveKey(event: ObserveKeyLike, hasSelection: boolean): boolean {
+  if (!hasSelection || event.altKey === true) return false;
+  const copyChord =
+    (event.ctrlKey === true || event.metaKey === true) &&
+    (event.key === "c" || event.key === "C" || event.key === "Insert");
+  return copyChord;
+}
+
 /**
  * WAI-ARIA roving-tabindex keyboard movement for a `role="radiogroup"`:
  * ArrowRight/ArrowDown move one value forward, ArrowLeft/ArrowUp one back,
