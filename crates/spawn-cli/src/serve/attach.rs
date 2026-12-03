@@ -4643,7 +4643,8 @@ mod tests {
     }
 
     /// Recorded mock-herdr wire frames: `(channel, kind, payload)`.
-    type R6MockFrames = Arc<Mutex<Vec<(u32, u8, Vec<u8>)>>>;
+    type R6FrameLog = Vec<(u32, u8, Vec<u8>)>;
+    type R6MockFrames = Arc<Mutex<R6FrameLog>>;
 
     fn spawn_r6_mock_herdr<F>(
         after_reply: F,
@@ -4717,9 +4718,13 @@ mod tests {
         (sock_path, dir, frames, handle)
     }
 
-    /// Read and record complete wire frames from the mock core until a
-    /// WIRE_CLOSE (kind 2) on the negotiated channel is observed.
-    fn r6_mock_read_until_close(conn: &mut std::os::unix::net::UnixStream, frames: &R6MockFrames) {
+    /// Read and record complete wire frames from the mock core, either stopping
+    /// once a WIRE_CLOSE (kind 2) is observed or continuing through socket EOF.
+    fn r6_mock_read_frames(
+        conn: &mut std::os::unix::net::UnixStream,
+        frames: &R6MockFrames,
+        stop_on_close: bool,
+    ) {
         let mut pending = Vec::new();
         let mut buf = [0_u8; 4096];
         loop {
@@ -4727,10 +4732,7 @@ mod tests {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
                     pending.extend_from_slice(&buf[..read]);
-                    loop {
-                        if pending.len() < 9 {
-                            break;
-                        }
+                    while pending.len() >= 9 {
                         let frame_len =
                             u32::from_le_bytes(pending[5..9].try_into().unwrap()) as usize;
                         if pending.len() < 9 + frame_len {
@@ -4741,12 +4743,130 @@ mod tests {
                         let payload = pending[9..9 + frame_len].to_vec();
                         pending.drain(..9 + frame_len);
                         frames.lock().unwrap().push((channel, kind, payload));
-                        if kind == 2 {
+                        if stop_on_close && kind == 2 {
                             return;
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Read and record complete wire frames from the mock core until a
+    /// WIRE_CLOSE (kind 2) on the negotiated channel is observed.
+    fn r6_mock_read_until_close(conn: &mut std::os::unix::net::UnixStream, frames: &R6MockFrames) {
+        r6_mock_read_frames(conn, frames, true);
+    }
+
+    /// Read and record all wire frames from the mock core through socket EOF.
+    fn r6_mock_read_until_eof(conn: &mut std::os::unix::net::UnixStream, frames: &R6MockFrames) {
+        r6_mock_read_frames(conn, frames, false);
+    }
+
+    fn r6_run_observe_input_case(
+        frame: Vec<u8>,
+        expected_kind: u8,
+    ) -> (WsOut, R6FrameLog, R6FrameLog, u64, bool) {
+        let (sock_path, dir, recorded, mock) = spawn_r6_mock_herdr(r6_mock_read_until_eof);
+        let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
+            .expect("open observe session to mock herdr");
+        let mut decoder = WsDecoder::new(frame).expect("client frame fits decoder cap");
+        let mut out = WsOut::default();
+        let mut close_sent = false;
+        let mut closing = None;
+        let mut client_echoed_close = false;
+        let mut pending_ack = 4;
+        let mut ack_stall_since = None;
+        let mut protocol_failure = None;
+        let mut herdr_dead = false;
+        let failed = {
+            let mut ctx = ClientEventCtx {
+                out: &mut out,
+                herdr: &mut herdr,
+                close_sent: &mut close_sent,
+                closing: &mut closing,
+                client_echoed_close: &mut client_echoed_close,
+                pending_ack: &mut pending_ack,
+                ack_stall_since: &mut ack_stall_since,
+                protocol_failure: &mut protocol_failure,
+                herdr_dead: &mut herdr_dead,
+            };
+            ctx.drain(&mut decoder)
+        };
+        assert!(!failed, "input policy close is not a protocol failure");
+        herdr.flush_outbound().expect("flush herdr control frame");
+
+        // Require the expected control frame (CREDIT for ACK or CLOSE for policy
+        // rejection) BEFORE dropping `herdr`, since Drop also emits CLOSE.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pre_drop = None;
+        while Instant::now() < deadline {
+            let snap = recorded.lock().expect("recorded frames").clone();
+            if snap
+                .iter()
+                .any(|(ch, k, _)| (*ch, *k) == (7, expected_kind))
+            {
+                pre_drop = Some(snap);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pre_drop = pre_drop.unwrap_or_else(|| {
+            panic!(
+                "expected control frame kind {expected_kind} before dropping herdr: {:?}",
+                recorded.lock().expect("recorded frames")
+            )
+        });
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread");
+        let all_frames = recorded.lock().expect("recorded frames").clone();
+        std::fs::remove_dir_all(dir).expect("remove mock herdr dir");
+        (out, pre_drop, all_frames, pending_ack, close_sent)
+    }
+
+    #[test]
+    fn observe_input_ack_and_policy_close_never_forward_data() {
+        fn assert_no_terminal_data(frames: &R6FrameLog) {
+            assert!(
+                frames
+                    .iter()
+                    .all(|(channel, kind, _)| *channel != 7 || *kind != 0),
+                "observe input was forwarded as terminal DATA: {frames:?}"
+            );
+        }
+
+        let ack = masked_frame(OP_TEXT, true, br#"{"type":"ack","bytes":4}"#, [1, 2, 3, 4]);
+        let (out, pre_drop, all_frames, pending_ack, close_sent) =
+            r6_run_observe_input_case(ack, 1);
+        assert_eq!(pending_ack, 0);
+        assert!(!close_sent);
+        assert!(out.bytes.is_empty(), "ACK emits no browser frame");
+        assert!(pre_drop.iter().any(|(channel, kind, payload)| {
+            (*channel, *kind, payload.as_slice()) == (7, 1, &4_u32.to_le_bytes()[..])
+        }));
+        assert_no_terminal_data(&all_frames);
+
+        for (label, opcode, payload) in [
+            ("invalid-text", OP_TEXT, &b"not-an-ack"[..]),
+            ("binary", OP_BINARY, &[0x00, 0x01, 0x02]),
+        ] {
+            let frame = masked_frame(opcode, true, payload, [5, 6, 7, 8]);
+            let (out, pre_drop, all_frames, _, close_sent) = r6_run_observe_input_case(frame, 2);
+            assert!(close_sent, "{label} closes the browser side");
+            assert_eq!(out.bytes[0] & 0x0f, OP_CLOSE, "{label}");
+            assert_eq!(
+                &out.bytes[2..4],
+                &CLOSE_POLICY.to_be_bytes(),
+                "{label} uses 1008 CLOSE_POLICY"
+            );
+            assert!(
+                pre_drop
+                    .iter()
+                    .any(|(channel, kind, _)| (*channel, *kind) == (7, 2)),
+                "{label} queues herdr CLOSE before Drop"
+            );
+            assert_no_terminal_data(&all_frames);
         }
     }
 
