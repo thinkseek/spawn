@@ -1320,9 +1320,8 @@ impl GatewayBridgeClient {
                 ))
             }
             TuiAction::Interrupt { timeout_ms } => {
-                let wait = timeout_ms.map_or(ADMIN_BRIDGE_DEFAULT_TIMEOUT, |ms| {
-                    Duration::from_millis(ms.min(120_000)) + Duration::from_secs(12)
-                });
+                let ms = timeout_ms.unwrap_or(10_000);
+                let wait = Duration::from_millis(ms.min(120_000)) + Duration::from_secs(12);
                 Ok((
                     BridgeRpcCommand::Interrupt {
                         timeout_ms: *timeout_ms,

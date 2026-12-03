@@ -21,8 +21,8 @@
 use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,8 @@ pub struct Settings {
     pub connector: Connector,
 }
 
+const NODE_AUTH_LOCK_STRIPES: usize = 256;
+
 /// The gateway, shared by its workers.
 pub struct Gateway {
     primary: SigningKey,
@@ -107,6 +109,7 @@ pub struct Gateway {
     clock: Clock,
     connector: Connector,
     pub(crate) keys: Arc<KeyCache>,
+    node_auth_locks: Box<[Mutex<()>]>,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
@@ -294,12 +297,31 @@ impl Gateway {
             clock: settings.clock,
             connector: settings.connector,
             keys,
+            node_auth_locks: (0..NODE_AUTH_LOCK_STRIPES)
+                .map(|_| Mutex::new(()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
             terminal_bridge,
             spool,
             db_calls: AtomicU64::new(0),
         })
+    }
+
+    /// Serializes ledger auth decisions with `KeyCache` publication/eviction per
+    /// `node_id` so delayed older-boot or pre-revocation workers cannot overwrite
+    /// newer boots or clear revocations.
+    pub(crate) fn lock_node_auth(&self, node_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in node_id.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
+        }
+        let idx = usize::try_from(hash % (self.node_auth_locks.len() as u64)).unwrap_or(0);
+        self.node_auth_locks[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -556,15 +578,16 @@ impl Gateway {
             return Err(BAD);
         };
         let bridge = self.terminal_bridge();
-        match bridge.admit_upgrade_seq(
+        let admission = match bridge.admit_upgrade_seq(
             &checked.envelope.node_id,
             &checked.envelope.boot_id,
             checked.envelope.seq,
         ) {
-            UpgradeAdmission::Admitted => {}
+            UpgradeAdmission::Admitted(admission) => admission,
             UpgradeAdmission::BeatFirst => return Err(Refusal::BeatFirst.into()),
             UpgradeAdmission::Replay => return Err(Refusal::Replay.into()),
-        }
+            UpgradeAdmission::Busy => return Err(Refusal::Unavailable.into()),
+        };
         let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
         let node_id = checked.envelope.node_id.clone();
         let boot_id = checked.envelope.boot_id.clone();
@@ -585,7 +608,9 @@ impl Gateway {
                 (HEADER_PRIMARY_SIG.to_string(), sig.sig),
             ],
             on_upgrade: Box::new(move |socket, leftover| {
-                bridge.attach_node(&node_id, &boot_id, &node_name, socket, leftover);
+                bridge.attach_admitted_node(
+                    &node_id, &boot_id, &node_name, admission, socket, leftover,
+                );
             }),
         })
     }
@@ -727,21 +752,24 @@ impl Gateway {
             spec_sha256: &spec_sha,
             spec: &spec,
         };
-        let enrolled = self.ledger(store, |ledger| {
-            ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
-        })?;
-        if !enrolled.committed {
-            return Err(
-                match enrolled.answer["error"].as_str().unwrap_or_default() {
-                    "bad_request" => BAD,
-                    // Not (or no longer) a node this token may enroll.
-                    "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
-                    _ => Refusal::Unavailable.into(),
-                },
-            );
+        {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let enrolled = self.ledger(store, |ledger| {
+                ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
+            })?;
+            if !enrolled.committed {
+                return Err(
+                    match enrolled.answer["error"].as_str().unwrap_or_default() {
+                        "bad_request" => BAD,
+                        // Not (or no longer) a node this token may enroll.
+                        "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
+                        _ => Refusal::Unavailable.into(),
+                    },
+                );
+            }
+            self.keys
+                .insert(&envelope.node_id, pubkey, &envelope.boot_id);
         }
-        self.keys
-            .insert(&envelope.node_id, pubkey, &envelope.boot_id);
         let answer = EnrollAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -766,47 +794,52 @@ impl Gateway {
         let value: Value = serde_json::from_slice(checked.signed_body).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
-        let mut verified = None;
-        let mut built = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_beat(
-                &envelope.node_id,
-                &envelope.boot_id,
-                seq,
-                &value,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    if answer["ok"] != true {
-                        return false;
-                    }
-                    match self.ack(answer, &envelope.node_id, now) {
-                        Ok(body) => {
-                            built = Some(body);
-                            true
+        let body = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let mut built = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_beat(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    seq,
+                    &value,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        if answer["ok"] != true {
+                            return false;
                         }
-                        Err(error) => {
-                            eprintln!("spawn-node-gateway: beat answer: {error}");
-                            false
+                        match self.ack(answer, &envelope.node_id, now) {
+                            Ok(body) => {
+                                built = Some(body);
+                                true
+                            }
+                            Err(error) => {
+                                eprintln!("spawn-node-gateway: beat answer: {error}");
+                                false
+                            }
                         }
-                    }
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), Some(body), true) = (verified, built, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), Some(body), true) = (verified, built, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            let node_name = called
+                .answer
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.keys
+                .insert_with_name(&envelope.node_id, key, &envelope.boot_id, node_name);
+            body
         };
-        let node_name = called
-            .answer
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        self.keys
-            .insert_with_name(&envelope.node_id, key, &envelope.boot_id, node_name);
         Ok(self.signed(200, rid, now, body))
     }
 
@@ -883,28 +916,33 @@ impl Gateway {
         let value: Value = serde_json::from_slice(body).map_err(|_| BAD)?;
         let sha = spec_sha256(body);
         let envelope = &checked.envelope;
-        let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_spec(
-                &envelope.node_id,
-                &envelope.boot_id,
-                &sha,
-                &value,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+        let called = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_spec(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    &sha,
+                    &value,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), true) = (verified, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+            called
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
         let answer = SpecAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -931,28 +969,33 @@ impl Gateway {
         let payload =
             ledger_payload(&push.events).map_err(|error| Answer::Refuse(error.refusal()))?;
         let envelope = &checked.envelope;
-        let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_agent_events(
-                &envelope.node_id,
-                &envelope.boot_id,
-                &push.terminal,
-                &payload,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+        let called = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_agent_events(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    &push.terminal,
+                    &payload,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), true) = (verified, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+            called
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
         // The node's answer stays as it was; the usage only goes to the log.
         if called.answer["usage_inserted"].as_u64().unwrap_or(0) > 0
             || called.answer["usage_dropped"].as_u64().unwrap_or(0) > 0
@@ -1575,5 +1618,95 @@ mod tests {
 
         let not_object = json!({"release": "nope"});
         assert!(release_from_answer(&not_object).is_err());
+    }
+
+    #[test]
+    fn node_auth_gate_serializes_boot_publication_and_revocation_order() {
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sngw-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let artifacts = dir.join("artifacts");
+        let results = dir.join("results");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::create_dir_all(&results).unwrap();
+
+        let gw = Arc::new(
+            Gateway::new(Settings {
+                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
+                cells: vec!["c1".to_string()],
+                public_prefix: String::new(),
+                artifacts,
+                results,
+                cas_dir: None,
+                staging_limits: crate::cas_sync::StagingLimits::default(),
+                clock: system_clock(),
+                connector: Arc::new(|| Err("unused mock connector".to_string())),
+            })
+            .unwrap(),
+        );
+
+        let node_id = "a".repeat(64);
+        let old_boot = "b".repeat(32);
+        let new_boot = "c".repeat(32);
+        let key = SigningKey::from_seed(&[7u8; 32]).unwrap().public_key();
+
+        // Case (a): delayed older-boot worker pauses before cache publication; newer-boot
+        // worker waits on node_auth_locks and publishes last, so old boot cannot win.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let gw1 = Arc::clone(&gw);
+        let nid1 = node_id.clone();
+        let ob1 = old_boot.clone();
+        let t1 = std::thread::spawn(move || {
+            let _auth = gw1.lock_node_auth(&nid1);
+            entered_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            gw1.keys
+                .insert_with_name(&nid1, key, &ob1, Some("orb".to_string()));
+        });
+        entered_rx.recv().unwrap();
+        let gw2 = Arc::clone(&gw);
+        let nid2 = node_id.clone();
+        let nb2 = new_boot.clone();
+        let t2 = std::thread::spawn(move || {
+            let _auth = gw2.lock_node_auth(&nid2);
+            gw2.keys
+                .insert_with_name(&nid2, key, &nb2, Some("orb".to_string()));
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(gw.keys.get(&node_id).unwrap().boot_id, new_boot);
+
+        // Case (b): pre-revocation worker pauses before publication while revocation runs;
+        // revocation waits on node_auth_locks and evicts after, never before.
+        let (rev_tx, rev_rx) = std::sync::mpsc::channel();
+        let gw3 = Arc::clone(&gw);
+        let nid3 = node_id.clone();
+        let nb3 = new_boot.clone();
+        let t3 = std::thread::spawn(move || {
+            let _auth = gw3.lock_node_auth(&nid3);
+            rev_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            gw3.keys
+                .insert_with_name(&nid3, key, &nb3, Some("orb".to_string()));
+        });
+        rev_rx.recv().unwrap();
+        let gw4 = Arc::clone(&gw);
+        let nid4 = node_id.clone();
+        let t4 = std::thread::spawn(move || {
+            let _auth = gw4.lock_node_auth(&nid4);
+            let err = gw4
+                .refused(&json!({"ok": false, "error": "revoked"}), true, &nid4)
+                .unwrap_err();
+            assert_eq!(err, Answer::Refuse(Refusal::Revoked));
+        });
+        t3.join().unwrap();
+        t4.join().unwrap();
+        assert!(gw.keys.get(&node_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
