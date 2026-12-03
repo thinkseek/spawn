@@ -405,55 +405,451 @@ nearest_existing_path() {
   printf '%s' "$dir"
 }
 
-# read_env_var_from_file <file> <key> <out_var> [found_var]: pure-bash
-# assignment reader (never sources the file and never prints its value; last
-# match wins). The optional 4th out-param is set to 1 when the key is assigned
-# at least once (even to an empty value) and 0 when it is absent; the three-
-# argument callers are unchanged.
+# checked_env_python <--check|--get|--dump|--exec> ...: the ONE ASCII-only
+# `python3 -I` engine shared by every spawn.env helper (R13-1, closing the
+# Mac24 Codex CR R12 five P1s + two P2s permanently). Every mode opens the
+# file on a single FD with os.O_RDONLY | os.O_NONBLOCK and requires
+# stat.S_ISREG(os.fstat(fd).st_mode) on that exact fd before reading, so a
+# swapped-in FIFO never blocks and directories/sockets/devices fail closed.
+# Bytes are capped at 1 MiB and rejected on NUL, invalid UTF-8 or a non-LF
+# split boundary that Python's splitlines() would honor but `while IFS=
+# read -r` does not. Line classification is one validate_line() used by
+# --check/--dump/--exec: exact legacy file:line:why messages (never a byte
+# of the line), Unicode-aware unquoted-whitespace rejection via
+# str.isspace() (U+2003 EM SPACE included), trailing-CR/export-prefix/
+# malformed-quote/metacharacter bans. --dump/--exec additionally enforce
+# the uppercase-or-five-proxy key policy and the Rust-parity credential
+# file resolution (load_credential_secret mirrors
+# crates/spawn-cli/src/config.rs:26-85). Modes:
+#   --check <file>                 -> stdout "no <f>" / "<f> is not a
+#                                     regular file" / "<f>:<n>: <why>"; rc1
+#                                     on any refusal, rc0 when grammar ok.
+#   --get <file> <key>             -> "1\0<value>\0" or "0\0\0"; file
+#                                     guards/misses are absent, never hang.
+#   --dump <file>                  -> count\0 + key/value pairs + END\0;
+#                                     credential ok overrides
+#                                     SPAWN_DATABASE_URL with the secret.
+#   --exec <file> -- <cmd...>      -> scrub 9 DB/credential keys, apply
+#                                     pairs, resolve credentials, execvpe.
+checked_env_python() {
+  python3 -I - "$@" <<'PY'
+import os
+import re
+import stat
+import sys
+
+MAX_ENV_BYTES = 1024 * 1024
+CREDENTIAL_NAME = "spawn.database-url"
+CREDENTIAL_MAX_BYTES = 65536
+
+# R13 key policy for --dump/--exec: only column-0 UPPER_CASE_POSIX names and
+# the five standard lowercase POSIX proxy variables may enter the environment.
+# This blocks verdict_file, _lce_*, spawn_env_loaded/failed, live, missions and
+# every other lowercase script variable forever.
+UPPER_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+LOWER_PROXY_KEYS = frozenset((
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
+))
+# Bash special/readonly/integer variables and deploy uppercase globals that
+# the uppercase allowlist alone would admit; reject them explicitly.
+REJECTED_KEYS = frozenset((
+    "PROG", "HOLD_BIN", "SPAWN_CONTROLLER_PIN_PID", "IFS", "BASH_ENV", "ENV",
+    "CDPATH", "GLOBIGNORE", "PROMPT_COMMAND", "PS4", "PWD", "OLDPWD", "UID",
+    "EUID", "PPID", "BASHPID", "BASHOPTS", "SHELLOPTS", "BASH_VERSINFO",
+    "BASH_COMMAND", "BASH_REMATCH", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGC",
+    "BASH_ARGV", "SECONDS", "RANDOM", "SRANDOM", "LINENO", "OPTIND", "OPTARG",
+    "HISTCMD", "MAILCHECK", "TMOUT", "SHLVL", "EPOCHSECONDS",
+    "EPOCHREALTIME", "FUNCNAME", "GROUPS", "DIRSTACK", "PIPESTATUS",
+))
+
+# Inherited DB/credential variables are dropped for --exec so the validated
+# file (and its credential directory) is the sole source of the database
+# configuration (parity with crates/spawn-cli/src/config.rs).
+SCRUB_KEYS = (
+    "SPAWN_DATABASE_URL", "DATABASE_URL", "CREDENTIALS_DIRECTORY",
+    "PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD", "PGPASSFILE",
+)
+
+FORBIDDEN_UNQUOTED_CHARS = "$`;&|()<>\"'\\~"
+# `while IFS= read -r` splits lines on LF only; str.splitlines() also honors
+# VT, FF, 0x1c-0x1e, U+0085 and the Unicode separators below, which would
+# otherwise split one physical line into two accepted assignments. CR is not
+# in this set: a trailing CR is classified per line with the exact CRLF why.
+SPLIT_BOUNDARY_CHARS = "\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+# Exact why strings shared with the bash-era matrix in
+# deploy/test-deploy.sh (the nine bad lines around its PG suite). They name
+# file/line/reason only; no line byte is ever emitted.
+WHY_CR = ("the line ends in a carriage return (CRLF): systemd's "
+          "EnvironmentFile drops it, a shell keeps it in the value; save "
+          "the file with LF line ends")
+WHY_COMMENT_BS = ("a # comment that ends in a backslash: systemd's "
+                  "EnvironmentFile continues it onto the next line, a shell "
+                  "does not")
+WHY_EXPORT = ("a line that begins with 'export ': systemd's EnvironmentFile "
+              "does not read it as an assignment, so the units would not get "
+              "the variable a shell sets; write it as NAME=value")
+WHY_NAME = ("not NAME=value, a # comment or a blank line, so systemd's "
+            "EnvironmentFile and this deploy's shell may read it differently")
+WHY_SQ = ("a value that opens a single quote but is not one '...' with no ' "
+          "inside")
+WHY_DQ = ('a value that opens a double quote but is not one "..." with no $, '
+          'backquote, " or backslash inside')
+WHY_UNQUOTED = ("an unquoted value with whitespace or one of $ backquote ; "
+                "& | ( ) < > \" ' backslash ~, which a shell reads otherwise "
+                "than systemd's EnvironmentFile; quote the value with '...'")
+
+
+def read_env_text(path):
+    """Open path once nonblockingly and guard the exact fd.
+
+    Returns (text, err); err is None on success or one of 'missing',
+    'not_regular', 'unreadable', 'too_large', 'nul', 'utf8', 'boundary'.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    data = b""
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, "not_regular"
+        except OSError:
+            return None, "unreadable"
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return None, "unreadable"
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_ENV_BYTES:
+                return None, "too_large"
+    finally:
+        os.close(fd)
+    if b"\x00" in data:
+        return None, "nul"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "utf8"
+    if any(ch in text for ch in SPLIT_BOUNDARY_CHARS):
+        return None, "boundary"
+    return text, None
+
+
+def validate_line(line):
+    """Classify one LF-delimited line exactly like the legacy bash gate.
+
+    Returns ("skip", None) for blank/comment lines, (key, decoded_value) for
+    an accepted assignment, or ("error", why). Line numbering is the caller's
+    enumerate over text.split("\\n"), which matches `while IFS= read -r`.
+    """
+    if line.endswith("\r"):
+        return "error", WHY_CR
+    if re.match(r"^[ \t\v\f]*$", line):
+        return "skip", None
+    if re.match(r"^[ \t\v\f]*#", line):
+        if line.endswith("\\"):
+            return "error", WHY_COMMENT_BS
+        return "skip", None
+    if re.match(r"^[ \t\v\f]*export[ \t\v\f]", line):
+        return "error", WHY_EXPORT
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+    if not match:
+        return "error", WHY_NAME
+    key, value = match.group(1), match.group(2)
+    if value == "":
+        return key, ""
+    single = re.fullmatch(r"'([^']*)'", value)
+    if single is not None:
+        return key, single.group(1)
+    if value.startswith("'"):
+        return "error", WHY_SQ
+    double = re.fullmatch(r'"([^"$`\\]*)"', value)
+    if double is not None:
+        return key, double.group(1)
+    if value.startswith('"'):
+        return "error", WHY_DQ
+    # Unicode-aware: str.isspace() catches U+2003 EM SPACE and friends
+    # deterministically regardless of the shell locale (R13 P2-2).
+    if any(ch.isspace() for ch in value):
+        return "error", WHY_UNQUOTED
+    if any(ch in FORBIDDEN_UNQUOTED_CHARS for ch in value):
+        return "error", WHY_UNQUOTED
+    return key, value
+
+
+def parse_pairs(text):
+    pairs = []
+    for number, line in enumerate(text.split("\n"), start=1):
+        kind, payload = validate_line(line)
+        if kind == "error":
+            return None, (number, payload)
+        if kind == "skip":
+            continue
+        pairs.append((kind, payload))
+    return pairs, None
+
+
+def key_policy_ok(key):
+    if key in REJECTED_KEYS:
+        return False
+    if UPPER_KEY_RE.match(key):
+        return True
+    return key in LOWER_PROXY_KEYS
+
+
+def load_credential_secret(cred_dir):
+    """Mirror crates/spawn-cli/src/config.rs:26-85 (load_credential_secret).
+
+    No .strip() on cred_dir itself: an empty/unset directory means "none".
+    Returns ("none", None) when the credential file is absent, ("err", None)
+    for any unsafe/unreadable/malformed credential, or ("ok", secret).
+    """
+    if not cred_dir:
+        return "none", None
+    cred_path = os.path.join(cred_dir, CREDENTIAL_NAME)
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cfd = os.open(cred_path, flags)
+    except FileNotFoundError:
+        return "none", None
+    except OSError:
+        # ELOOP (symlink with O_NOFOLLOW), EACCES, ENOTDIR, ... all fail closed.
+        return "err", None
+    try:
+        try:
+            cst = os.fstat(cfd)
+        except OSError:
+            return "err", None
+        if not stat.S_ISREG(cst.st_mode):
+            return "err", None
+        if (cst.st_mode & 0o077) != 0:
+            return "err", None
+        size = cst.st_size
+        if not (0 < size <= CREDENTIAL_MAX_BYTES):
+            return "err", None
+        chunks = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(cfd, 65536)
+            except OSError:
+                return "err", None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > CREDENTIAL_MAX_BYTES:
+                return "err", None
+        raw = b"".join(chunks)
+    finally:
+        os.close(cfd)
+    try:
+        secret = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "err", None
+    # config.rs strips at most one trailing '\n', then an optional trailing '\r'.
+    if secret.endswith("\n"):
+        secret = secret[:-1]
+    if secret.endswith("\r"):
+        secret = secret[:-1]
+    if secret == "" or "\n" in secret or "\r" in secret or "\x00" in secret:
+        return "err", None
+    return "ok", secret
+
+
+def emit_dump(pairs):
+    out = sys.stdout.buffer
+    out.write(str(len(pairs)).encode("ascii") + b"\0")
+    for key, value in pairs:
+        out.write(key.encode("utf-8") + b"\0")
+        out.write(value.encode("utf-8") + b"\0")
+    out.write(b"END\0")
+    out.flush()
+
+
+def mode_check(path):
+    text, err = read_env_text(path)
+    if err == "missing":
+        sys.stdout.write("no " + path + "\n")
+        return 1
+    if err is not None:
+        sys.stdout.write(path + " is not a regular file\n")
+        return 1
+    pairs, bad = parse_pairs(text)
+    if bad is not None:
+        number, why = bad
+        sys.stdout.write("%s:%d: %s\n" % (path, number, why))
+        return 1
+    return 0
+
+
+def mode_get(path, key):
+    text, err = read_env_text(path)
+    out = sys.stdout.buffer
+    if err is not None:
+        out.write(b"0\0\0")
+        out.flush()
+        return 0
+    found = False
+    value = ""
+    # Lenient single-key reader semantics (the historical bash reader): one
+    # trailing CR removed, leading whitespace stripped, blank/`#` skipped,
+    # optional `export[ \t]+` removed, exact `<key>=` prefix, matching outer
+    # quotes unwrapped when len >= 2, last match wins. Interior CR survives.
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        line = line.lstrip(" \t\v\f\r")
+        if line == "" or line.startswith("#"):
+            continue
+        export_match = re.match(r"^export[ \t]+(.*)$", line)
+        if export_match is not None:
+            line = export_match.group(1).lstrip(" \t\v\f\r")
+        if line.startswith(key + "="):
+            value = line[len(key) + 1:]
+            if len(value) >= 2:
+                if value.startswith('"') and value.endswith('"'):
+                    value = value[1:-1]
+                elif value.startswith("'") and value.endswith("'"):
+                    value = value[1:-1]
+            found = True
+    if found:
+        out.write(b"1\0" + value.encode("utf-8") + b"\0")
+    else:
+        out.write(b"0\0\0")
+    out.flush()
+    return 0
+
+
+def mode_dump(path):
+    text, err = read_env_text(path)
+    if err is not None:
+        return 1
+    pairs, bad = parse_pairs(text)
+    if bad is not None:
+        return 1
+    for key, _value in pairs:
+        if not key_policy_ok(key):
+            return 1
+    env_map = {}
+    for key, value in pairs:
+        env_map[key] = value
+    cred_status, secret = load_credential_secret(env_map.get("CREDENTIALS_DIRECTORY"))
+    if cred_status == "err":
+        return 1
+    if cred_status == "ok":
+        # config.rs: database_url_secret() prefers the credential file over
+        # SPAWN_DATABASE_URL; emit the exact secret as the URL every consumer
+        # of this dump (the bash loader exports it) will use.
+        for index, (key, _value) in enumerate(pairs):
+            if key == "SPAWN_DATABASE_URL":
+                pairs[index] = ("SPAWN_DATABASE_URL", secret)
+        if not any(key == "SPAWN_DATABASE_URL" for key, _value in pairs):
+            pairs.append(("SPAWN_DATABASE_URL", secret))
+    emit_dump(pairs)
+    return 0
+
+
+def mode_exec(path, rest):
+    if len(rest) < 2 or rest[0] != "--":
+        return 2
+    cmd = rest[1:]
+    if not cmd:
+        return 127
+    text, err = read_env_text(path)
+    if err is not None:
+        return 1
+    pairs, bad = parse_pairs(text)
+    if bad is not None:
+        return 1
+    for key, _value in pairs:
+        if not key_policy_ok(key):
+            return 1
+    env = dict(os.environ)
+    for key in SCRUB_KEYS:
+        env.pop(key, None)
+    for key, value in pairs:
+        env[key] = value
+    cred_status, secret = load_credential_secret(env.get("CREDENTIALS_DIRECTORY"))
+    if cred_status == "err":
+        return 1
+    if cred_status == "ok":
+        env["SPAWN_DATABASE_URL"] = secret
+    elif not bool(env.get("SPAWN_DATABASE_URL", "").strip()):
+        return 1
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except OSError:
+        return 127
+    return 127
+
+
+def main(argv):
+    if len(argv) >= 1 and argv[0] == "--check":
+        if len(argv) != 2:
+            return 2
+        return mode_check(argv[1])
+    if len(argv) >= 1 and argv[0] == "--get":
+        if len(argv) != 3:
+            return 2
+        return mode_get(argv[1], argv[2])
+    if len(argv) >= 1 and argv[0] == "--dump":
+        if len(argv) != 2:
+            return 2
+        return mode_dump(argv[1])
+    if len(argv) >= 1 and argv[0] == "--exec":
+        if len(argv) < 4 or argv[2] != "--":
+            return 2
+        return mode_exec(argv[1], argv[2:])
+    return 2
+
+
+try:
+    sys.exit(main(sys.argv[1:]))
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# read_env_var_from_file <file> <key> <out_var> [found_var]: reads ONE key via
+# the unified checked_env_python --get engine (same nonblocking regular-file
+# guard and byte limits as every other mode). It never sources the file and
+# never prints its value; last match wins inside the engine. The optional 4th
+# out-param is set to 1 when the key is assigned at least once (even to an
+# empty value) and 0 when it is absent or the file cannot be read; the
+# three-argument callers are unchanged. The engine emits exactly two NUL
+# tokens: `1\0<value>\0` or `0\0\0`, read through FD 3 process substitution.
 read_env_var_from_file() {
-  local file=$1 key=$2 out_var=$3 found_var=${4-} val="" line="" found_hit=0
-  if [ -f "$file" ] && [ -r "$file" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      line=${line%$'\r'}
-      line=${line#"${line%%[![:space:]]*}"}
-      case $line in
-      "" | \#*) continue ;;
-      export[[:space:]]*)
-        line=${line#export}
-        line=${line#"${line%%[![:space:]]*}"}
-        ;;
-      esac
-      case $line in
-      "${key}="*)
-        val=${line#*=}
-        if [ "${#val}" -ge 2 ]; then
-          case $val in
-          \"*\")
-            val=${val#\"}
-            val=${val%\"}
-            ;;
-          \'*\')
-            val=${val#\'}
-            val=${val%\'}
-            ;;
-          esac
-        fi
-        found_hit=1
-        ;;
-      esac
-    done <"$file"
-  fi
-  if [ "$found_hit" -eq 1 ]; then
-    printf -v "$out_var" '%s' "$val"
+  local file=$1 key=$2 out_var=$3 found_var=${4-}
+  local _rev_found="" _rev_value=""
+  {
+    IFS= read -r -d '' _rev_found <&3 || true
+    IFS= read -r -d '' _rev_value <&3 || true
+  } 3< <(checked_env_python --get "$file" "$key" 2>/dev/null)
+  if [ "$_rev_found" = "1" ]; then
+    printf -v "$out_var" '%s' "$_rev_value"
+    if [ -n "$found_var" ]; then
+      # The internal token vars are deliberately not named `found`:
+      # `printf -v` assigns in this scope, and a caller's out-param may
+      # itself be called `found` (a local would otherwise shadow it).
+      printf -v "$found_var" '%s' '1'
+    fi
   else
-    printf -v "$out_var" '%s' ""
+    printf -v "$out_var" '%s' ''
+    if [ -n "$found_var" ]; then
+      printf -v "$found_var" '%s' '0'
+    fi
   fi
-  if [ -n "$found_var" ]; then
-    # The internal counter is deliberately not named `found`: `printf -v`
-    # assigns in this scope, and a caller's out-param may itself be called
-    # `found` (the local would otherwise shadow the caller's variable).
-    printf -v "$found_var" '%s' "$found_hit"
-  fi
+  return 0
 }
 
 # trim_ends <text> <out_var>: strip ONLY leading and trailing POSIX
@@ -1768,279 +2164,40 @@ die() {
   exit 1
 }
 
-# check_env_file <file>: every line of spawn.env is one that systemd's
-# EnvironmentFile (the units) and this deploy's shell (`. spawn.env`) read
-# alike, so the units run with what the deploy saw. Accepted: a blank line;
-# a `#` comment (indented too) that does not end in `\` (systemd continues
-# such a comment onto the next line, the shell does not); and NAME=value at
-# the start of the line, whose value is empty, '...' with no ' inside,
-# "..." with no $, `, " or \ inside, or unquoted with no whitespace and none
-# of $ ` ; & | ( ) < > " ' \ ~ (each of which the shell expands, splits or
-# runs, where systemd takes it as text). Refused besides: a line ending in a
-# CR (systemd drops it, the shell keeps it in the value) and an
-# `export NAME=value` line (systemd does not take it as NAME). A refusal
-# names the file, the line number and why, never a byte of the line: its
-# name or value may be a secret. It comes before the exit handler, so it
-# leaves an owner's hold held, and says so.
+# check_env_file <file>: the strict spawn.env parity gate, run at the deploy
+# lock (before any work) and again at the top of hold_landings \u2014 exactly two
+# call sites. Since R13 it is a thin wrapper over the SAME unified
+# checked_env_python --check engine the --get/--dump/--exec paths use: one
+# nonblocking FD with S_ISREG on that fd (a FIFO cannot block), the one
+# validate_line grammar with LF-only line numbering, and exact
+# `<file>:<number>: <why>` diagnostics that never contain a byte of the
+# line (its name or value may be a secret). Open guards print `no <file>`
+# (missing) or `<file> is not a regular file` (FIFO/dir/non-regular/
+# unreadable). A refusal dies through `die` with the owner-hold sentence
+# appended, so it comes before the exit handler's useful work and leaves an
+# owner's hold held, and says so.
 check_env_file() {
-  local file=$1 line number=0 name value why
+  local file=$1 err
   local hold="Nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-  [ -f "$file" ] || die "no $file; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-  while IFS= read -r line || [ -n "$line" ]; do
-    number=$((number + 1))
-    why=
-    if [[ $line == *$'\r' ]]; then
-      why="the line ends in a carriage return (CRLF): systemd's EnvironmentFile drops it, a shell keeps it in the value; save the file with LF line ends"
-    elif [[ $line =~ ^[[:space:]]*$ ]]; then
-      continue
-    elif [[ $line =~ ^[[:space:]]*# ]]; then
-      [[ $line == *\\ ]] || continue
-      why="a # comment that ends in a backslash: systemd's EnvironmentFile continues it onto the next line, a shell does not"
-    elif [[ $line =~ ^[[:space:]]*export[[:space:]] ]]; then
-      why="a line that begins with 'export ': systemd's EnvironmentFile does not read it as an assignment, so the units would not get the variable a shell sets; write it as NAME=value"
-    elif [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
-      name=${line%%=*}
-      value=${line#"$name="}
-      if [[ -z $value ]]; then
-        continue
-      elif [[ $value == \'* ]]; then
-        [[ $value =~ ^\'[^\']*\'$ ]] && continue
-        why="a value that opens a single quote but is not one '...' with no ' inside"
-      elif [[ $value == \"* ]]; then
-        [[ $value =~ ^\"[^\"\$\`\\]*\"$ ]] && continue
-        why="a value that opens a double quote but is not one \"...\" with no \$, backquote, \" or backslash inside"
-      elif [[ $value == *[[:space:]\$\`\;\&\|\(\)\<\>\"\'\\~]* ]]; then
-        why="an unquoted value with whitespace or one of \$ backquote ; & | ( ) < > \" ' backslash ~, which a shell reads otherwise than systemd's EnvironmentFile; quote the value with '...'"
-      else
-        continue
-      fi
-    else
-      why="not NAME=value, a # comment or a blank line, so systemd's EnvironmentFile and this deploy's shell may read it differently"
-    fi
-    die "$file:$number: $why. $hold"
-  done <"$file"
+  err=$(checked_env_python --check "$file" 2>/dev/null) || true
+  if [ -n "$err" ]; then
+    die "$err. $hold"
+    return 1
+  fi
   return 0
 }
 check_env_file "$live/spawn.env"
 
-# R12-1 (Mac24 Codex CR R11: all four blocking P1s + the P2 comment
-# accuracy, closed permanently): spawn.env is validated by a small ASCII-only
-# Python helper, checked_env_python. It opens the file ONCE on a single FD
-# with os.O_RDONLY | os.O_NONBLOCK and verifies stat.S_ISREG on that exact
-# fd before reading, so a swapped-in FIFO never blocks the open and
-# directories, FIFOs, sockets and devices fail closed with exit 1. It applies
-# the same strict NAME=value grammar as check_env_file (column-0 key, the same
-# quote arms and the same unquoted whitespace/metacharacter ban), rejects
-# every `_lce_*` key and the deploy's protected shell globals, and either
-# emits a NUL-delimited pair stream for the bash loader (--dump) or replaces
-# the process environment after scrubbing inherited DB/credential keys and
-# proving the validated file itself established a DB source (--exec).
-#
-# load_checked_env_file reads that NUL stream through FD 8 from a process
-# substitution, verifies the count and the terminal END marker (a truncated
-# stream cannot look complete), and only AFTER every pair passed a bash
-# pre-flight (the `_lce_*` prefix, the protected names and any existing
-# readonly/array/nameref declaration via `declare -p`) exports the pairs one
-# by one. Validation, pre-flight and export are separate phases, so a bad
-# file yields ZERO partial exports, the `_lce_*` loop locals cannot be
-# hijacked by a file key, and a file cannot corrupt the spawn_env_loaded
-# latch or override a readonly variable such as UID. Nothing is dot-sourced
-# or eval'd and no temp file is created.
-#
-# The startup block below is the ONE authoritative load of $live/spawn.env
-# for this process: spawn_env_loaded starts 0 before the EXIT trap is
-# registered and is set to 1 only after the loader returns 0. Every
-# post-startup spawn CLI call goes through run_with_spawn_env; with the
-# latch at 1 it execs the command directly in this shell carrying the
-# startup-validated environment. On an early exit before that load (latch
-# still 0), the helper runs checked_env_python --exec, which scrubs
-# inherited DB/credential variables and refuses to run the command unless
-# the validated file supplies SPAWN_DATABASE_URL or a regular non-empty
-# CREDENTIALS_DIRECTORY/spawn.database-url -- so a caller URL can never be
-# used by a cleanup CLI when spawn.env itself does not establish the DB.
-checked_env_python() {
-  python3 -I - "$@" <<'PY'
-import os
-import re
-import stat
-import sys
-
-MAX_ENV_BYTES = 1024 * 1024
-
-# Deploy shell globals that spawn.env must never be able to set; the same
-# names are re-checked in bash by load_checked_env_file before export.
-PROTECTED_KEYS = frozenset((
-    "spawn_env_loaded", "locked", "stopped", "hold_landings_ran",
-    "controller_activated", "deploy_hold_id", "completing_at_start",
-    "on_main", "landed", "live", "missions", "repo", "target", "pending",
-    "export_dir", "cutover_dir", "controller_dir", "mirror", "mirror_env",
-    "edge_mode", "edge_mode_env", "integrate_drain_env",
-    "integrate_drain_env_val", "persisted_integrate_drain_set",
-    "persisted_integrate_drain_val", "drain_secs", "mirror_secs",
-    "min_free_gb", "last_error", "PROG", "HOLD_BIN", "deploy_stop_mode",
-    "deploy_stop_units_pid", "release_owner_gate_hold", "IFS", "BASH_ENV",
-    "ENV",
-))
-
-# Inherited DB/credential variables are dropped for --exec so the validated
-# file is the sole source of the database configuration (parity with
-# crates/spawn-cli/src/config.rs database_url_secret).
-SCRUB_KEYS = (
-    "SPAWN_DATABASE_URL", "DATABASE_URL", "CREDENTIALS_DIRECTORY",
-    "PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD", "PGPASSFILE",
-)
-
-FORBIDDEN_UNQUOTED_CHARS = "$`;&|()<>\"'\\~"
-# `while IFS= read -r` splits lines on LF only; str.splitlines() also honors
-# CR, VT, FF and the Unicode separators below, which would otherwise split one
-# physical line into two accepted assignments. Reject all of them up front.
-SPLIT_BOUNDARY_CHARS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
-
-
-def load_validated(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return None
-    data = b""
-    try:
-        # Verify the exact opened fd is a regular file BEFORE reading: an
-        # O_NONBLOCK open of a FIFO returns at once, and fstat on this fd
-        # rejects FIFOs/directories/sockets/devices without blocking.
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            data += chunk
-            if len(data) > MAX_ENV_BYTES:
-                return None
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if b"\x00" in data:
-        return None
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    if any(ch in text for ch in SPLIT_BOUNDARY_CHARS):
-        return None
-    pairs = []
-    for line in text.splitlines():
-        if line.endswith("\r"):
-            return None
-        lead = line.lstrip(" \t\f\v")
-        if lead == "":
-            continue
-        if lead.startswith("#"):
-            # A trailing backslash continues a systemd EnvironmentFile
-            # comment onto the next line; the shell reader does not.
-            if line.endswith("\\"):
-                return None
-            continue
-        if re.match(r"^[ \t\f\v]*export[ \t\f\v]", line):
-            return None
-        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
-        if not match:
-            return None
-        key, value = match.group(1), match.group(2)
-        if key.startswith("_lce_") or key in PROTECTED_KEYS:
-            return None
-        if value == "":
-            decoded = ""
-        else:
-            single = re.fullmatch(r"'([^']*)'", value)
-            double = re.fullmatch(r'"([^"$`\\]*)"', value)
-            if single is not None:
-                decoded = single.group(1)
-            elif double is not None:
-                decoded = double.group(1)
-            else:
-                if re.search(r"[ \t\n\r\f\v]", value):
-                    return None
-                if any(ch in FORBIDDEN_UNQUOTED_CHARS for ch in value):
-                    return None
-                decoded = value
-        pairs.append((key, decoded))
-    return pairs
-
-
-def emit_dump(pairs):
-    out = sys.stdout.buffer
-    out.write(str(len(pairs)).encode("ascii") + b"\0")
-    for key, value in pairs:
-        out.write(key.encode("utf-8") + b"\0")
-        out.write(value.encode("utf-8") + b"\0")
-    out.write(b"END\0")
-    out.flush()
-
-
-def db_source_established(env):
-    if env.get("SPAWN_DATABASE_URL", "").strip():
-        return True
-    creds = env.get("CREDENTIALS_DIRECTORY", "").strip()
-    if not creds:
-        return False
-    credential_path = os.path.join(creds, "spawn.database-url")
-    try:
-        cfd = os.open(credential_path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return False
-    try:
-        cst = os.fstat(cfd)
-        return bool(stat.S_ISREG(cst.st_mode)) and cst.st_size > 0
-    except OSError:
-        return False
-    finally:
-        os.close(cfd)
-
-
-def main(argv):
-    if len(argv) >= 1 and argv[0] == "--dump":
-        if len(argv) != 2:
-            return 2
-        pairs = load_validated(argv[1])
-        if pairs is None:
-            return 1
-        emit_dump(pairs)
-        return 0
-    if len(argv) >= 1 and argv[0] == "--exec":
-        if len(argv) < 4 or argv[2] != "--":
-            return 2
-        pairs = load_validated(argv[1])
-        if pairs is None:
-            return 1
-        env = dict(os.environ)
-        for key in SCRUB_KEYS:
-            env.pop(key, None)
-        for key, value in pairs:
-            env[key] = value
-        if not db_source_established(env):
-            return 1
-        cmd = argv[3:]
-        if not cmd:
-            return 127
-        try:
-            os.execvpe(cmd[0], cmd, env)
-        except OSError:
-            return 127
-        return 127
-    return 2
-
-
-try:
-    sys.exit(main(sys.argv[1:]))
-except Exception:
-    sys.exit(1)
-PY
-}
+# R13-1: the unified checked_env_python engine (--check/--get/--dump/--exec)
+# is defined above, immediately before read_env_var_from_file, so all four
+# env-file helpers share one parser/open/guard implementation. The former
+# R12 copy of the engine that lived here was moved up and its duplicated
+# definition removed; load_checked_env_file below consumes its --dump NUL
+# stream and run_with_spawn_env its --exec path.
 
 load_checked_env_file() {
   local _lce_file=$1
-  local _lce_count _lce_end _lce_k _lce_value _lce_i _lce_j
+  local _lce_count _lce_end _lce_k _lce_value _lce_i _lce_j _lce_decl _lce_attrs
   local -a _lce_names=() _lce_values=()
   {
     IFS= read -r -d '' _lce_count <&8 || return 1
@@ -2055,13 +2212,29 @@ load_checked_env_file() {
     [ "$_lce_end" = "END" ] || return 1
   } 8< <(checked_env_python --dump "$_lce_file" 2>/dev/null) || return 1
   # Pre-flight BEFORE any export: every file key must avoid the loader's own
-  # `_lce_*` locals, the deploy's protected globals and any existing
-  # readonly/array/nameref variable (declare -p flags r/a/A/n). A refusal
+  # `_lce_*` locals and the deploy's protected globals. For a variable that
+  # already exists, parse the exact `declare -p` attribute FIELD (R13-1,
+  # closing CR R12 P1-1): only a plain scalar (`declare --`) or an exported
+  # scalar (`declare -x`) may be overwritten; `-i` (SECONDS-style integers),
+  # `-r` (readonly, e.g. UID), `-a`/`-A` (arrays), `-n` (namerefs) and any
+  # combined attribute are refused. The old `'declare -'*[raAn]*' '` glob
+  # could miss `declare -i NAME=...` when the name/value held no r/a/A/n
+  # before a space and could false-reject plain scalars whose value contains
+  # the letter r followed by a space. A key that does not exist yet has an
+  # empty declaration and is accepted (the export creates it). A refusal
   # returns before the export loop, so no pair is partially applied.
   for _lce_k in "${_lce_names[@]}"; do
     case $_lce_k in _lce_*) return 1 ;; esac
-    case $_lce_k in spawn_env_loaded|locked|stopped|hold_landings_ran|controller_activated|deploy_hold_id|completing_at_start|on_main|landed|live|missions|repo|target|pending|export_dir|cutover_dir|controller_dir|mirror|mirror_env|edge_mode|edge_mode_env|integrate_drain_env|integrate_drain_env_val|persisted_integrate_drain_set|persisted_integrate_drain_val|drain_secs|mirror_secs|min_free_gb|last_error|PROG|HOLD_BIN|deploy_stop_mode|deploy_stop_units_pid|release_owner_gate_hold|IFS|BASH_ENV|ENV) return 1 ;; esac
-    case $(declare -p "$_lce_k" 2>/dev/null || true) in 'declare -'*[raAn]*' '*) return 1 ;; esac
+    case $_lce_k in spawn_env_loaded|spawn_env_failed|locked|stopped|hold_landings_ran|controller_activated|deploy_hold_id|completing_at_start|on_main|landed|live|missions|repo|target|pending|export_dir|cutover_dir|controller_dir|mirror|mirror_env|edge_mode|edge_mode_env|integrate_drain_env|integrate_drain_env_val|persisted_integrate_drain_set|persisted_integrate_drain_val|drain_secs|mirror_secs|min_free_gb|last_error|PROG|HOLD_BIN|SPAWN_CONTROLLER_PIN_PID|deploy_stop_mode|deploy_stop_units_pid|release_owner_gate_hold|IFS|BASH_ENV|ENV) return 1 ;; esac
+    _lce_decl=$(declare -p "$_lce_k" 2>/dev/null) || _lce_decl=""
+    if [ -n "$_lce_decl" ]; then
+      _lce_attrs=${_lce_decl#declare }
+      _lce_attrs=${_lce_attrs%% *}
+      case "$_lce_attrs" in
+        -- | -x) ;;
+        *) return 1 ;;
+      esac
+    fi
   done
   for ((_lce_i = 0; _lce_i < ${#_lce_names[@]}; _lce_i++)); do
     export -- "${_lce_names[_lce_i]}=${_lce_values[_lce_i]}" 2>/dev/null || return 1
@@ -2072,6 +2245,14 @@ load_checked_env_file() {
 run_with_spawn_env() {
   if [ "${spawn_env_loaded-0}" = 1 ]; then
     "$@"
+  elif [ "${spawn_env_failed-0}" = 1 ]; then
+    # R13-1 P1-4: the authoritative startup load was rejected (or died). The
+    # EXIT trap still runs record_finished/release_hold; those calls must NOT
+    # re-open and re-evaluate spawn.env through --exec (which could run a
+    # child against a file the startup gate already refused). Fail the call
+    # immediately; record_finished logs that the ending could not be recorded
+    # and on_exit continues best-effort.
+    return 1
   else
     checked_env_python --exec "$live/spawn.env" -- "$@"
   fi
@@ -2385,13 +2566,17 @@ record_finished() {
   fi
   return 0
 }
-# R10-1/R12-1: the spawn.env latch MUST exist before the EXIT trap is
-# registered: an exit between here and the startup load block below runs
-# on_exit with the latch still 0, and run_with_spawn_env takes the
+# R10-1/R12-1/R13-1: the spawn.env latches MUST exist before the EXIT trap
+# is registered: an exit between here and the startup load block below runs
+# on_exit with spawn_env_loaded still 0, and run_with_spawn_env takes the
 # fail-closed checked_env_python --exec path (one nonblocking validated
-# open, protected-key/declare pre-flight, DB-source gate; zero
-# dot-source/eval) instead of assuming a loaded environment.
+# open, uppercase-policy + attribute pre-flight, Rust-parity credential
+# gate; zero dot-source/eval) instead of assuming a loaded environment.
+# spawn_env_failed is set by the startup load block when the authoritative
+# load is refused; from then on the trap's cleanup CLI calls return 1 at
+# once instead of re-reading the rejected file.
 spawn_env_loaded=0
+spawn_env_failed=0
 trap on_exit EXIT
 
 landed="" on_main=""
@@ -2404,6 +2589,11 @@ fi
 [ $# -eq 1 ] || die "usage: deploy/deploy.sh <verdict-file> | --landed <outcome-file> | --main (see the header)"
 verdict_file=$1
 [ -n "$on_main" ] || [ -f "$verdict_file" ] || die "no ${landed:+outcome}${landed:-verdict} file $verdict_file"
+# R13-1 P1-2: the verdict path is fixed by the caller's positional argument
+# and must never be overwritten by a spawn.env key (the key policy already
+# blocks lowercase `verdict_file`; the readonly makes a bash-level override
+# fail too). field/outcome_field read it for the whole deploy.
+readonly verdict_file
 field() { jq -er --arg name "$1" '.[$name] // empty | strings' "$verdict_file"; }
 # outcome_field <name>: a field of the outcome record of a --landed file.
 outcome_field() { jq -er --arg name "$1" '.outcome[$name] // empty | strings' "$verdict_file"; }
@@ -2431,27 +2621,37 @@ mirror_env=${SPAWN_DEPLOY_MIRROR+set} mirror=${SPAWN_DEPLOY_MIRROR-}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
-unset SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL
-# R12-1 (closes CR R11 P2-1 comment accuracy): the earlier check_env_file
-# invocation near the top of this file is a DIAGNOSTIC gate on its OWN
-# separate open of $live/spawn.env: it reads line by line and dies with a
-# precise file:line:why before any deploy work. The authoritative startup
-# load here is load_checked_env_file, which independently opens
-# $live/spawn.env through checked_env_python: a single
-# O_RDONLY|O_NONBLOCK fd, S_ISREG on that exact fd (a swapped FIFO cannot
-# block), full line/key grammar validation, a bash pre-flight rejecting
-# protected/readonly/array/nameref names, and then the export of the exact
-# bytes the validator read over the NUL stream (count + END marker). The
-# two opens are independent; the loader does not rely on the diagnostic
-# gate having passed. Inherited caller database URLs are unset first so the
-# startup shell's DB source is exactly what spawn.env establishes; the
-# latch=0 --exec path additionally scrubs the full DB/credential key set
-# and enforces the same SPAWN_DATABASE_URL / credential-file source.
-load_checked_env_file "$live/spawn.env" || die "could not load validated $live/spawn.env"
-# R10-1/R12-1: the startup load is complete and the validated pairs are
-# exported in this shell. From here on run_with_spawn_env takes the latch=1
-# fast path and never re-reads or re-loads spawn.env, even from the EXIT
-# trap after a mid-build poison die.
+# R13-1 P1-3: scrub the drain capture key plus ALL nine inherited DB/
+# credential/PG keys before the authoritative load, so the startup shell's
+# database source is exactly what spawn.env (and its credential directory)
+# establishes — no caller SPAWN_DATABASE_URL/DATABASE_URL/CREDENTIALS_
+# DIRECTORY/PG* can ride in. The latch-0 --exec path scrubs the same nine
+# keys inside Python as a second layer.
+unset SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL CREDENTIALS_DIRECTORY PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
+# The earlier check_env_file invocation near the top of this file is a
+# DIAGNOSTIC gate on its OWN separate open of $live/spawn.env: it runs the
+# unified --check engine and dies with a precise file:line:why before any
+# deploy work. The authoritative startup load here is load_checked_env_file,
+# which independently opens $live/spawn.env through checked_env_python
+# --dump: a single O_RDONLY|O_NONBLOCK fd, S_ISREG on that exact fd (a
+# swapped FIFO cannot block), the shared validate_line grammar, the
+# uppercase/5-proxy key policy, the Rust-parity credential resolution (which
+# overrides the emitted SPAWN_DATABASE_URL with the credential-file secret),
+# a bash pre-flight rejecting _lce_*/protected names and non --/-x declare
+# attributes, and then the export of the exact bytes the validator read over
+# the NUL stream (count + END marker). The two opens are independent; the
+# loader does not rely on the diagnostic gate having passed. If the load is
+# refused, set spawn_env_failed so the EXIT trap's cleanup CLI calls take the
+# immediate return-1 branch instead of re-running --exec on the rejected
+# file, then die through the normal path.
+if ! load_checked_env_file "$live/spawn.env"; then
+  spawn_env_failed=1
+  die "could not load validated $live/spawn.env"
+fi
+# R10-1/R12-1/R13-1: the startup load is complete and the validated pairs
+# are exported in this shell. From here on run_with_spawn_env takes the
+# latch=1 fast path and never re-reads or re-loads spawn.env, even from the
+# EXIT trap after a mid-build poison die.
 spawn_env_loaded=1
 persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}

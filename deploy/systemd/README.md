@@ -300,66 +300,149 @@ The stop action differs by mode:
   `stat.S_ISREG(os.fstat(fd).st_mode)` on that same fd before reading: a
   swapped-in FIFO (a `mkfifo` attack) returns from the nonblocking open
   at once and is rejected by the fstat without ever blocking, while
-  directories, FIFOs, sockets and devices fail closed with exit 1. The
-  bytes are read from that fd inside a `finally: os.close(fd)` block and
-  rejected above 1 MiB, on a NUL byte or on invalid UTF-8. Parsing uses
-  `text.splitlines()` over the decoded bytes with an explicit rejection of
-  CR and the other non-LF split boundaries, so every line is classified
-  with the same strict NAME=value grammar as `check_env_file`: a line
-  ending in CR (CRLF, a trailing lone CR or an interior CR that
-  `splitlines()` would otherwise consume), a backslash-continued `#`
-  comment, an `export ` prefix, a key that must start at column 0 with
-  `[A-Za-z_][A-Za-z0-9_]*`, and only an empty, `'...'`, `"..."` or
-  unquoted value (the unquoted arm bans whitespace and the shell
-  metacharacters dollar, backtick, semicolon, ampersand, pipe,
-  parentheses, angle brackets, quotes, backslash and tilde) is accepted.
-  Any key beginning with `_lce_` or naming a deploy shell global
-  (`spawn_env_loaded`, `locked`, `stopped`, `hold_landings_ran`,
-  `controller_activated`, `deploy_hold_id`, `completing_at_start`,
-  `on_main`, `landed`, `live`, `missions`, `repo`, `target`, `pending`,
-  `export_dir`, `cutover_dir`, `controller_dir`, `mirror`,
-  `mirror_env`, `edge_mode`, `edge_mode_env`, `integrate_drain_env`,
-  `integrate_drain_env_val`, `persisted_integrate_drain_set`,
-  `persisted_integrate_drain_val`, `drain_secs`, `mirror_secs`,
-  `min_free_gb`, `last_error`, `PROG`, `HOLD_BIN`, `deploy_stop_mode`,
-  `deploy_stop_units_pid`, `release_owner_gate_hold`, `IFS`,
-  `BASH_ENV`, `ENV`) is refused.
-  In `--dump` mode the pairs are emitted only after every line validates,
-  as a NUL-delimited stream of `count`, then each `key`/`value`, then
-  `END`; `load_checked_env_file` reads the count, reads exactly that many
-  pairs with `IFS= read -r -d ''`, and requires the terminal `END`
+  directories, FIFOs, sockets and devices fail closed with exit 1.
+  The same `checked_env_python` engine now serves all four env-file
+  helpers — `--check` for `check_env_file`, `--get` for
+  `read_env_var_from_file`, `--dump` for `load_checked_env_file` and
+  `--exec` for `run_with_spawn_env` — and is defined immediately above
+  the reader, so there is exactly one parser, one open guard and one
+  grammar for every path. The bytes are read from that fd inside a
+  `finally: os.close(fd)` block and rejected above 1 MiB, on a NUL byte
+  or on invalid UTF-8; a non-LF split-boundary guard
+  (`\v`, `\f`, `0x1c`–`0x1e`, U+0085, U+2028, U+2029) rejects bytes that
+  `while IFS= read -r` would not treat as line ends. Line numbering is
+  `text.split("\n")` enumerated from 1, exactly matching the shell
+  reader. One `validate_line` classifier is shared by `--check`,
+  `--dump` and `--exec`: a line ending in CR is rejected with the exact
+  `the line ends in a carriage return (CRLF)` reason (the gate never
+  silently strips a trailing CRLF CR), a backslash-continued `#`
+  comment with `a # comment that ends in a backslash`, an indented or
+  column-0 `export ` prefix with `a line that begins with 'export '`, a
+  non-assignment with `not NAME=value`, an unclosed quote with the
+  matching `opens a single quote` / `opens a double quote` reason, and
+  an unquoted value whose characters pass `any(ch.isspace() for ch in
+  value)` — Unicode-aware and locale-independent, so U+2003 EM SPACE is
+  rejected identically to an ASCII space (R13 P2-2) — or contain one of
+  the banned unquoted metacharacters `` $ ` ; & | ( ) < > " ' \ ~ ``
+  with `an unquoted value with whitespace`. Messages name only
+  `<file>:<number>: <why>`; no byte of any line is ever printed.
+  `--check` prints `no <file>` on stdout and exits 1 for a missing
+  file, and `<file> is not a regular file` (exit 1) for a FIFO,
+  directory, non-regular or unreadable path; `check_env_file` captures
+  that line and dies with the owner-hold sentence appended, and the
+  deploy keeps exactly two `check_env_file "$live/spawn.env"` call
+  sites (the early startup gate and the top of `hold_landings`).
+  `--get` is the lenient historical reader: the same regular-file
+  guard, then one trailing CR stripped, leading whitespace skipped,
+  blank/`#` lines skipped, an optional `export[ \t]+` removed, the exact
+  `<key>=` prefix matched, matching outer quotes unwrapped when the
+  value is at least two characters, last match wins; it emits exactly
+  two NUL tokens `1\0<value>\0` or `0\0\0` and exits 0 even for a
+  missing/FIFO file, so `read_env_var_from_file` (which reads the tokens
+  with `IFS= read -r -d ''` over FD 3) can never hang on a swapped FIFO
+  and the R8 interior-CR tooth `SPAWN_INTEGRATE_DRAIN_SECS='2\r0'`
+  still returns the preserved `2<CR>0`.
+  For `--dump` and `--exec` the key policy is stricter than the grammar:
+  a key is accepted only when it matches `^[A-Z][A-Z0-9_]*$` or is one
+  of the five standard lowercase POSIX proxies `http_proxy`,
+  `https_proxy`, `no_proxy`, `all_proxy`, `ftp_proxy`. This permanently
+  blocks `verdict_file`, `_lce_*`, `spawn_env_loaded`,
+  `spawn_env_failed`, `live`, `missions` and every other lowercase
+  script variable. An explicit reject set also names the Bash
+  special/readonly/integer and deploy uppercase globals — including
+  `PROG`, `HOLD_BIN`, `SPAWN_CONTROLLER_PIN_PID`, `IFS`, `BASH_ENV`,
+  `ENV`, `UID`, `SECONDS`, `PIPESTATUS` and the full `BASH_*` /
+  `GROUPS` / `DIRSTACK` family — so the uppercase allowlist can never
+  admit them. The caller additionally runs `readonly verdict_file`
+  immediately after parsing the positional verdict path, so a
+  `verdict_file=...` assignment cannot override the record the whole
+  deploy reads even at the Bash level.
+  In `--dump` mode the pairs are emitted only after every line validates
+  and every key passes policy, as a NUL-delimited stream of `count`,
+  then each `key`/`value`, then `END`; `load_checked_env_file` reads the
+  count, reads exactly that many pairs with `IFS= read -r -d ''`, and requires the terminal `END`
   marker, so a truncated or failed Python run cannot yield a partial
   stream. Before any export it runs a pre-flight over every key: the
-  `_lce_*` prefix, the protected-name case, and the exact
-  readonly/array/nameref idiom
-  `case $(declare -p "$k" 2>/dev/null || true) in 'declare -'*[raAn]*' '*)`.
-  Only after the whole pre-flight passes does the export loop run
+  `_lce_*` prefix case, the protected-name case (now including
+  `spawn_env_failed` and `SPAWN_CONTROLLER_PIN_PID`), and an exact
+  attribute-field parse of `declare -p`:
+  `_lce_decl=$(declare -p "$_lce_k" 2>/dev/null) || _lce_decl=""`; when
+  the declaration is non-empty the attribute field is taken with
+  `_lce_attrs=${_lce_decl#declare }` and
+  `_lce_attrs=${_lce_attrs%% *}`, and only the plain scalar arms
+  `-- | -x) ;;` are accepted; `-i` (integer, e.g. `SECONDS`), `-r`
+  (readonly, e.g. `UID`), `-a`/`-A` (arrays), `-n` (namerefs) and any
+  combined attribute return 1. A key that does not yet exist has an
+  empty declaration and is accepted (the export creates it); the empty
+  guard is what lets the startup-scrubbed `SPAWN_DATABASE_URL` be
+  created by the load. The old `'declare -'*[raAn]*' '` glob could miss
+  `declare -i` variables and false-reject plain scalars whose value
+  contains the letter `r` followed by a space; the field parse closes
+  both. Only after the whole pre-flight passes does the export loop run
   `export -- NAME=value` per pair. Validation, pre-flight and export are
   separate phases, so a poisoned or swapped file produces ZERO partial
   exports, a file key such as `_lce_i=999` cannot hijack the loader's
   loop index, and a file cannot set `spawn_env_loaded=1` to corrupt the
   latch or override a readonly variable such as `UID`. The implementation
   works with no `.` dot-source, no `eval` and no temp file. Any open,
-  fstat, read, size, encoding, grammar, key, pre-flight or export failure
-  makes the loader return 1 before any variable is exported.
+  fstat, read, size, encoding, boundary, grammar, key-policy, credential,
+  pre-flight or export failure makes the loader return 1 before any
+  variable is exported.
   The `--exec` path (the latch-0 early-exit / cleanup route) goes further:
   it copies `os.environ`, pops every inherited DB/credential key
   (`SPAWN_DATABASE_URL`, `DATABASE_URL`, `CREDENTIALS_DIRECTORY`,
   `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`,
-  `PGPASSFILE`), applies the validated file pairs, and only then execs
-  the requested command when the validated `spawn.env` itself established
-  the DB source, matching `crates/spawn-cli/src/config.rs`: a non-empty
-  `SPAWN_DATABASE_URL`, or a `CREDENTIALS_DIRECTORY/spawn.database-url`
-  that is a non-empty regular file opened `O_RDONLY | O_NONBLOCK` and
-  checked with `S_ISREG(fstat)`. If neither is established by the file,
-  the helper exits 1 WITHOUT exec, so the requested CLI never runs even
-  under the EXIT trap's `set +e`; an inherited caller database URL can
-  never be substituted for the file's source, and this holds even when
-  the caller already exports a `DATABASE_URL` (or `SPAWN_DATABASE_URL`),
-  because those keys are scrubbed before the file pairs are applied and
-  the file must re-establish the source. The `SPAWN_SOURCE_HOLD_SECS` TTL
+  `PGPASSFILE`) — the same ten-name scrub the startup shell performs
+  with one `unset` line before the authoritative load (the tenth name is
+  `SPAWN_INTEGRATE_DRAIN_SECS`, captured and restored by the caller
+  precedence block) — applies the validated file pairs, resolves
+  credentials with `load_credential_secret(cred_dir)`, and only then
+  execs the requested command via `os.execvpe`. The credential helper
+  mirrors `crates/spawn-cli/src/config.rs:26-85`: it does not
+  `.strip()` the directory (an empty `CREDENTIALS_DIRECTORY` means
+  "none"), opens `CREDENTIALS_DIRECTORY/spawn.database-url` with
+  `os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)` (a
+  symlink fails with ELOOP), treats `FileNotFoundError` as "none" and
+  every other `OSError` as "err", requires `S_ISREG(fstat)`,
+  `(cst.st_mode & 0o077) == 0` (owner-only mode), `0 < size <= 65536`,
+  valid UTF-8, strips at most one trailing `\n` then an optional `\r`,
+  and rejects an empty secret or any embedded `\n` / `\r` / NUL. In
+  `--dump` an "err" credential exits 1 and an "ok" secret replaces every
+  emitted `SPAWN_DATABASE_URL` pair (or is appended), matching the
+  config.rs precedence so `pg_dump` and the CLI use the exact same
+  database; in `--exec` an "err" exits 1, "none" requires a non-blank
+  file-established `SPAWN_DATABASE_URL`, and otherwise the helper exits 1 WITHOUT exec, so
+  the requested CLI never runs even under the EXIT trap's `set +e`; an
+  inherited caller database URL can never be substituted for the file's
+  source, and this holds even when the caller already exports a
+  `DATABASE_URL` (or `SPAWN_DATABASE_URL`), because those keys are
+  scrubbed before the file pairs are applied and the file must
+  re-establish the source. The `spawn_env_failed` latch is initialized
+  to `0` beside `spawn_env_loaded=0` before `trap on_exit EXIT`; when
+  the authoritative `load_checked_env_file "$live/spawn.env"` refuses
+  the startup file the load block sets `spawn_env_failed=1` and dies,
+  and `run_with_spawn_env` then returns 1 immediately for every EXIT
+  trap cleanup call instead of re-opening the rejected file through
+  `--exec`; with `spawn_env_loaded=1` the helper takes the direct
+  `"$@"` fast path. The `SPAWN_SOURCE_HOLD_SECS` TTL
   lookup in `hold_landings` uses the pure
-  `read_env_var_from_file` byte reader instead of a sourcing subshell.
+  `read_env_var_from_file` NUL-token reader instead of a sourcing subshell.
+
+  **Round 13 (Mac24 Codex CR R12 closure):** the five blocking P1s and
+  both P2s are closed permanently by the unified engine above: P1-1 is
+  the attribute-field `declare -p` pre-flight (no glob false negatives
+  or false positives, zero partial exports); P1-2 is the uppercase /
+  five-proxy key allowlist plus the explicit special-variable reject set
+  and `readonly verdict_file`; P1-3 is the Rust-parity
+  `load_credential_secret` with `O_NOFOLLOW` / mode-`0077` / size /
+  UTF-8 / single-line checks and dump-time URL override; P1-4 is the
+  `spawn_env_failed` latch that makes cleanup calls return 1 without a
+  child after a rejected startup load; P1-5 is the `O_NONBLOCK` +
+  `S_ISREG` guard shared by all four paths so a `mkfifo` fails closed
+  in under a second; P2-1 is the four bad credential forms (symlink,
+  `0644`, empty, multiline) rejected by both `--dump` and `--exec`;
+  P2-2 is Unicode-aware `str.isspace()` rejection of U+2003 EM SPACE
+  identically by `check_env_file` and `load_checked_env_file`.
   Separately, the `stop_integrator` short-bound diagnostic no longer reads
   the live `SPAWN_INTEGRATE_DRAIN_SECS` shell variable in the
   persisted-unset branch: it uses the startup caller capture
