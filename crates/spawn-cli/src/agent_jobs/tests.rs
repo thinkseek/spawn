@@ -486,6 +486,13 @@ impl World {
         let mission = store
             .mission_add("remote work", &json!([source]), "human")
             .expect("a mission");
+        // A resident's task is assigned only to an approved resident.
+        if kind == "resident" {
+            store
+                .resident_propose("w", "owns the area")
+                .expect("proposed");
+            store.resident_approve("w").expect("approved");
+        }
         let task = store
             .task_assign(mission, kind, "w", brief, "default")
             .expect("a task");
