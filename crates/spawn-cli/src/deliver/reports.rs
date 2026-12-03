@@ -213,7 +213,7 @@ pub(crate) fn collect_reports(
     for task in work
         .tasks
         .iter()
-        .filter(|task| task.state == TaskState::Delivered && task.remote_job.is_none())
+        .filter(|task| task.state == TaskState::Delivered && !task.is_a_nodes_work())
     {
         let Some(facts) = report_due(task, rows) else {
             continue;

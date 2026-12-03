@@ -76,6 +76,7 @@ pub(super) fn task(id: i64, state: TaskState, kind: &str) -> TaskRow {
         contract: None,
         remote_job: None,
         reassign_from_job: None,
+        remote_placement: false,
     }
 }
 

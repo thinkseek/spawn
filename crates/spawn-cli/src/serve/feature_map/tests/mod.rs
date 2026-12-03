@@ -9,13 +9,14 @@ use super::answer::{
     build_with_owner_landings_and_fallback, read_map,
 };
 use super::main_landings::{MainFacts, MainLandings, MissionMain};
-use super::mapping::parse_mapping;
+use super::mapping::{parse_mapping, parse_mapping_declared};
 use super::model::{Facts, Native, Source, Spec};
 use super::owner_landings::{
     FirstParentCommit, GatedFileLanding, GatedLandingWindow, applied_gated_windows,
     attribute_gated_file_landings, cached_file_landings, first_parent_log, owner_file_landings_of,
     parse_first_parent_log, source_file_landings,
 };
+use super::provenance::Declared;
 use super::rollup::graph_summary;
 use super::row::derive;
 use super::shipped::{shipped_by_deploy, with_deployed};

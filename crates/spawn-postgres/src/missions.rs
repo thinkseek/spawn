@@ -165,6 +165,11 @@ from (
          m.gate is not null as gated,
          m.state as mission_state,
          m.halted is not null as mission_halted,
+         -- Its mission places its work on a node (`objectives.placement`
+         -- `remote`, Phase 3): nothing on this host delivers it, restarts
+         -- it, resumes it, reports it or retires a worker for it, from its
+         -- first delivery to its report.
+         coalesce(m.objectives ->> 'placement' = 'remote', false) as remote_placement,
          r.charter, r.name as resident
     from mission_tasks k
     join mission_missions m on m.id = k.mission_id
@@ -1828,6 +1833,29 @@ select coalesce(jsonb_agg(jsonb_build_object('name', name, 'agent_id', agent_id,
                                              'pool', pool) order by name), '[]'::jsonb)
   from mission_residents";
 
+/// What Home needs of the missions beyond the page of the board it reads
+/// (`MISSION_BOARD` answers at most its limit, newest first, so a long
+/// board hides older missions): how many tasks are open anywhere, and the
+/// residents every open mission runs remotely.
+///
+/// A task is open exactly as the board's reader counts it
+/// (`serve::home::missions::Task::is_open`): not landed, not cancelled,
+/// and `accepted` only while its mission has a gate to land it through.
+pub(crate) const HOME_MISSION_FACTS: &str = r"
+select jsonb_build_object(
+         'open_tasks',
+         (select count(*)::bigint
+            from mission_tasks k join mission_missions m on m.id = k.mission_id
+           where k.state not in ('landed', 'cancelled')
+             and (k.state <> 'accepted' or m.gate is not null)),
+         'remote_residents',
+         (select coalesce(jsonb_agg(distinct m.objectives ->> 'resident'
+                                    order by m.objectives ->> 'resident'), '[]'::jsonb)
+            from mission_missions m
+           where m.state in ('open', 'active')
+             and m.objectives ->> 'placement' = 'remote'
+             and m.objectives ->> 'resident' is not null))";
+
 pub(crate) const RETIRED_RESIDENTS: &str =
     "select agent_id, session_id from mission_residents where state = 'retired'";
 
@@ -2830,6 +2858,13 @@ impl PostgresStore {
     /// pools, in one read.
     pub fn resident_roster(&self) -> Result<Value, StoreError> {
         self.query_json(RESIDENT_ROSTER, &[])
+    }
+
+    /// `{open_tasks, remote_residents}` (`HOME_MISSION_FACTS`): the facts
+    /// Home reads of the whole board, not of the page of it the board
+    /// read answers. Read-only.
+    pub fn home_mission_facts(&self) -> Result<Value, StoreError> {
+        self.query_json(HOME_MISSION_FACTS, &[])
     }
 
     /// Approve a proposed resident. Only the owner's login (a human) may.
