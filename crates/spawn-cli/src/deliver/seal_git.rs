@@ -709,7 +709,10 @@ pub(super) fn fresh_draft(
     };
     // The same blob, by object id alone: a draft of an earlier turn stays
     // one when its file mode changed (`chmod +x`) and its content did not.
-    if matches!(delivered.find(&path)?, Some(Found::File { oid: held, .. }) if held == oid) {
+    if matches!(
+        delivered.find(&path)?,
+        Some(Found::File { oid: prior_oid, .. }) if prior_oid == oid
+    ) {
         return Ok(Err(format!(
             "`{HANDOFF}` in the returned commit {head} is the one its delivery's base {base} \
              holds: a contracted task writes its handoff afresh for each delivery"
