@@ -3,9 +3,12 @@
 //! red-before-green task validation with 3-of-3 candidate stability,
 //! uncached/cached objective base classification, check flake/confirm
 //! rules, numbered-objective third-run voting, and exit-code routing to
-//! v1 facts (`CannotJudge` exit 6, `NoRoom` exit 5, `HostFault` exit 6).
+//! v1 facts (`CannotJudge` / `HostFault` exit 6). A bare scenario exit 5
+//! inside `run --spec` has no measured slot/disk evidence, so it routes to
+//! a schema-valid `CannotJudge`; the measured `NoRoom` exit-5 fact is
+//! emitted only by the shell's `emit-verdict no-room` path.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -16,15 +19,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spawn_check::{Severity, audit_cargo_manifest, audit_crate_lint_attrs, audit_rust_tests};
 use spawn_sandbox::{BwrapBackend, MountSpec, PreparedLaunch, SandboxBackend, SandboxProfile};
 
 use crate::cache::{BaseCacheKey, BaseCacheKeyInputs};
+use crate::failures::{
+    failed_names_preview, has_crashed_marker, has_failed_marker, shared_failed_lines,
+};
 use crate::protected::{ProtectedRules, check_protected_and_build};
 use crate::verdict::{
-    CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, GateFact, GateVerdict,
-    HostFaultFact, NoRoomFact, RedFailure, VerdictKind, extract_metric_line,
+    CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, GateFact, GateVerdict, HostFaultFact,
+    RedFailure, VerdictKind, extract_metric_line,
 };
 
 /// Linux `O_NONBLOCK` is `0o4000` on every Linux architecture (the
@@ -328,7 +335,8 @@ pub enum RunTree {
 }
 
 /// Scenario classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScenarioKind {
     /// Target objective scenario being landed (must fail on base, pass 3/3 on candidate).
     Task,
@@ -340,7 +348,7 @@ pub enum ScenarioKind {
 }
 
 /// Header pragmas parsed from scenario comments (`# rsi: ratchet`, `# rsi: task-only`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScenarioHeader {
     /// Marked `# rsi: ratchet`.
     pub ratchet: bool,
@@ -365,7 +373,8 @@ impl ScenarioHeader {
 }
 
 /// Cached baseline classification for an objective scenario.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BaseCacheResult {
     /// Baseline passed (solved objective or passing check).
     Solved,
@@ -374,7 +383,7 @@ pub enum BaseCacheResult {
 }
 
 /// Scenario registered for regression or task validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioSpec {
     /// File basename (e.g., `001.sh`, `check-tests.sh`).
     pub name: String,
@@ -755,7 +764,7 @@ fn stderr_tail(stderr: &str) -> String {
 /// string: [`gate_base_cache_key`] derives the typed [`BaseCacheKey`] from
 /// these inputs together with [`GateRequest::base_commit`] and the scenario
 /// name (Codex R3 P1 #10).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheFingerprints {
     /// Fingerprint of the gate script and the URL parser it sources.
     pub gate_key: String,
@@ -775,7 +784,7 @@ pub struct CacheFingerprints {
 }
 
 /// Complete input bundle for [`run_gate`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateRequest {
     /// Baseline commit SHA.
     pub base_commit: String,
@@ -1123,30 +1132,26 @@ fn run_baseline_phase(
 ///   host fault;
 /// - exit `6`: the scenario says the host cannot judge it -> `CannotJudge`
 ///   fact, exit 6;
-/// - exit `5`: no room -> `NoRoom` fact, exit 5;
+/// - exit `5`: a bare scenario code 5 carries NO measured disk/slot
+///   shortfall evidence in `run --spec` (the measured no-room path is the
+///   shell's `emit-verdict no-room`), so it routes to a schema-valid
+///   `CannotJudge` fact (exit 6, runs `"5"`) — an evidence-less `NoRoom`
+///   line is rejected by spawn-cli's `facts::no_room`;
 /// - exit `1`: the expected base failure; a second base run must agree with
 ///   exit 1 before the candidate 3-of-3;
 /// - `1` then `0`: base self-disagreement -> exit 4 with no fact and the
 ///   preserved `exited 1, then 0 on the base` log phrase;
-/// - `1` then `5`/`6`/other: route the second code to NoRoom/CannotJudge/
-///   HostFault;
-/// - any other first code (`2`, `127`, ...): HostFault.
+/// - `1` then `5`/`6`/other: route the second code to CannotJudge (5 is
+///   bare, see above; 6 is the scenario's own cannot-judge; other base codes
+///   are valid `on:"base"` host faults);
+/// - any other first code (`2`, `127`, ...): a valid `on:"base"` HostFault.
 fn verify_task_base(
     req: &GateRequest,
     name: &str,
     exec: &mut dyn ScenarioExecutor,
     log_lines: &mut Vec<String>,
 ) -> Result<(), Box<GateOutcome>> {
-    let base_1 = scenario_run(
-        exec,
-        RunTree::Base,
-        name,
-        "base",
-        Some("base"),
-        "err",
-        req,
-        log_lines,
-    )?;
+    let base_1 = scenario_run(exec, RunTree::Base, name, "1", req, log_lines)?;
     match base_1.exit_code {
         0 => {
             return Err(reject_outcome(
@@ -1165,11 +1170,11 @@ fn verify_task_base(
             ));
         }
         5 => {
-            return Err(no_room_outcome(
+            return Err(cannot_judge_outcome(
                 req,
                 name,
                 "5",
-                "the task scenario reported no room on the base",
+                "exit 5 on the first base run without measured disk/slot shortfall evidence; the host cannot judge the task",
                 std::mem::take(log_lines),
             ));
         }
@@ -1189,16 +1194,7 @@ fn verify_task_base(
         }
     }
 
-    let base_2 = scenario_run(
-        exec,
-        RunTree::Base,
-        name,
-        "base",
-        Some("base"),
-        "1,err",
-        req,
-        log_lines,
-    )?;
+    let base_2 = scenario_run(exec, RunTree::Base, name, "1,1", req, log_lines)?;
     match base_2.exit_code {
         1 => Ok(()),
         0 => Err(base_disagrees_outcome(
@@ -1206,11 +1202,11 @@ fn verify_task_base(
             base_2.duration_ms,
             std::mem::take(log_lines),
         )),
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             "1,5",
-            "the second base run reported no room",
+            "exit 5 on the second base run without measured disk/slot shortfall evidence; the host cannot judge the task",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -1243,16 +1239,8 @@ fn verify_task_candidate_3_of_3(
     let mut metric = None;
     let mut codes = Vec::with_capacity(3);
     for attempt in 1..=3 {
-        let cand = scenario_run(
-            exec,
-            RunTree::Candidate,
-            name,
-            "sandbox",
-            Some("candidate"),
-            "err",
-            req,
-            log_lines,
-        )?;
+        let runs_label = attempt.to_string();
+        let cand = scenario_run(exec, RunTree::Candidate, name, &runs_label, req, log_lines)?;
         codes.push(cand.exit_code);
         if attempt == 1 {
             metric = extract_metric_line(&cand.stdout);
@@ -1361,36 +1349,20 @@ fn run_candidate_phase(
 
 /// Base-first classification for an uncached numbered objective
 /// (`gate.sh` `base_job`): one exit 0 means solved; exit 1 triggers a
-/// confirming second run; exit 6/5/other on the first run route to facts.
+/// confirming second run; exit 6 routes to `CannotJudge`; a bare exit 5
+/// (no measured shortfall in this seam) also routes to `CannotJudge`;
+/// other codes on the base route to the valid `on:"base"` HostFault.
 fn classify_objective_base(
     req: &GateRequest,
     name: &str,
     exec: &mut dyn ScenarioExecutor,
     log_lines: &mut Vec<String>,
 ) -> Result<BaseClassification, Box<GateOutcome>> {
-    let first = scenario_run(
-        exec,
-        RunTree::Base,
-        name,
-        "base",
-        Some("base"),
-        "err",
-        req,
-        log_lines,
-    )?;
+    let first = scenario_run(exec, RunTree::Base, name, "1", req, log_lines)?;
     match first.exit_code {
         0 => Ok(BaseClassification::Solved),
         1 => {
-            let second = scenario_run(
-                exec,
-                RunTree::Base,
-                name,
-                "base",
-                Some("base"),
-                "1,err",
-                req,
-                log_lines,
-            )?;
+            let second = scenario_run(exec, RunTree::Base, name, "1,1", req, log_lines)?;
             match second.exit_code {
                 1 => Ok(BaseClassification::Unsolved),
                 0 => Err(base_disagrees_outcome(
@@ -1398,11 +1370,11 @@ fn classify_objective_base(
                     second.duration_ms,
                     std::mem::take(log_lines),
                 )),
-                5 => Err(no_room_outcome(
+                5 => Err(cannot_judge_outcome(
                     req,
                     name,
                     "1,5",
-                    "the confirming base run reported no room",
+                    "exit 5 on the confirming base run without measured disk/slot shortfall evidence; the host cannot judge the task",
                     std::mem::take(log_lines),
                 )),
                 6 => Err(cannot_judge_outcome(
@@ -1427,11 +1399,11 @@ fn classify_objective_base(
                 )),
             }
         }
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             "5",
-            "the base run reported no room",
+            "exit 5 on the first base run without measured disk/slot shortfall evidence; the host cannot judge the task",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -1486,80 +1458,10 @@ fn evidence_text(outcome: &RunOutcome) -> &str {
     &outcome.stdout
 }
 
-/// Whether the output contains a line beginning with the `FAILED ` marker
-/// (gate.sh:4198 `grep -q '^FAILED '`).
-fn has_failed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("FAILED "))
-}
-
-/// Whether the output contains a line beginning with the `CRASHED ` marker
-/// (gate.sh:4199 `! grep -q '^CRASHED '`): a crashed/killed test binary
-/// names no failing test, so two such runs cannot be compared by identity.
-fn has_crashed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("CRASHED "))
-}
-
-/// Parse one `FAILED <test>: <message>` evidence line.
-///
-/// Mirrors the awk field rule (`$2` with a trailing `:` stripped) and the
-/// `main_red` parameter expansion (`${line#FAILED }`, then
-/// `${rest%%: *}` / `${rest#*: }`, with an empty message when no `": "`
-/// separator exists). Returns `None` for lines that are not `FAILED`
-/// records or carry no test token.
-fn parse_failed_line(line: &str) -> Option<RedFailure> {
-    let mut tokens = line.split_whitespace();
-    if tokens.next() != Some("FAILED") {
-        return None;
-    }
-    let token = tokens.next()?;
-    let test = token.strip_suffix(':').unwrap_or(token).to_string();
-    let rest = line.strip_prefix("FAILED ").unwrap_or(line);
-    let message = match rest.split_once(": ") {
-        Some((_test_part, message)) => message.to_string(),
-        None => String::new(),
-    };
-    Some(RedFailure { test, message })
-}
-
-/// The first at most `limit` failing test names in line order, space-joined
-/// — the Rust equivalent of `failed_names` (awk `if (n++ < 5) printf ...`).
-fn failed_names_preview(text: &str, limit: usize) -> String {
-    let mut names = Vec::new();
-    for line in text.lines() {
-        if let Some(failure) = parse_failed_line(line)
-            && names.len() < limit
-        {
-            names.push(failure.test);
-        }
-    }
-    names.join(" ")
-}
-
-/// Port of `shared_failed <first> <second> <dest>`: the full parsed
-/// `FAILED` lines from `first` whose test name also appears in `second`,
-/// emitted in `first` order with each shared name deduplicated (the awk
-/// `said` guard). The returned [`RedFailure`]s carry the messages from the
-/// FIRST run's lines — exactly what `main_red` serializes from
-/// `$job/main-red`, the awk output of the first file's matching `$0`.
-fn shared_failed_lines(first: &str, second: &str) -> Vec<RedFailure> {
-    let mut seen = HashSet::new();
-    for line in second.lines() {
-        if let Some(failure) = parse_failed_line(line) {
-            seen.insert(failure.test);
-        }
-    }
-    let mut said = HashSet::new();
-    let mut shared = Vec::new();
-    for line in first.lines() {
-        if let Some(failure) = parse_failed_line(line)
-            && seen.contains(&failure.test)
-            && said.insert(failure.test.clone())
-        {
-            shared.push(failure);
-        }
-    }
-    shared
-}
+// The line classifiers below live in [`crate::failures`] so the shell cutover
+// (`spawn-gate classify-failures`) shares one tested implementation with the
+// in-process engine. Their call sites keep the same signatures and the same
+// `(first, second)` baseline convention.
 
 /// Check scenario candidate flow: one pass -> passed; `1,0` -> flake and
 /// passed (the preserved check flake rule, no base confirmation); `1,1` with
@@ -1578,27 +1480,18 @@ fn run_check_candidate(
     flakes: &mut Vec<String>,
 ) -> Result<(), Box<GateOutcome>> {
     let name = spec.name.as_str();
-    let first = scenario_run(
-        exec,
-        RunTree::Candidate,
-        name,
-        "sandbox",
-        Some("candidate"),
-        "err",
-        req,
-        log_lines,
-    )?;
+    let first = scenario_run(exec, RunTree::Candidate, name, "1", req, log_lines)?;
     match first.exit_code {
         0 => {
             passed.push(spec.name.clone());
             return Ok(());
         }
         5 => {
-            return Err(no_room_outcome(
+            return Err(cannot_judge_outcome(
                 req,
                 name,
                 "5",
-                "the first candidate run reported no room",
+                "exit 5 on the first candidate run without measured disk/slot shortfall evidence; the host cannot judge the check",
                 std::mem::take(log_lines),
             ));
         }
@@ -1616,8 +1509,6 @@ fn run_check_candidate(
             return Err(route_non_vote_code(
                 req,
                 name,
-                "candidate",
-                Some("candidate"),
                 &other.to_string(),
                 other,
                 "on the candidate (first run)",
@@ -1626,16 +1517,7 @@ fn run_check_candidate(
         }
     }
 
-    let second = scenario_run(
-        exec,
-        RunTree::Candidate,
-        name,
-        "sandbox",
-        Some("candidate"),
-        "1,err",
-        req,
-        log_lines,
-    )?;
+    let second = scenario_run(exec, RunTree::Candidate, name, "1,1", req, log_lines)?;
     match second.exit_code {
         0 => {
             log_lines.push(format!(
@@ -1646,11 +1528,11 @@ fn run_check_candidate(
             return Ok(());
         }
         5 => {
-            return Err(no_room_outcome(
+            return Err(cannot_judge_outcome(
                 req,
                 name,
                 "1,5",
-                "the second candidate run reported no room",
+                "exit 5 on the second candidate run without measured disk/slot shortfall evidence; the host cannot judge the check",
                 std::mem::take(log_lines),
             ));
         }
@@ -1668,8 +1550,6 @@ fn run_check_candidate(
             return Err(route_non_vote_code(
                 req,
                 name,
-                "candidate",
-                Some("candidate"),
                 &format!("1,{other}"),
                 other,
                 "on the candidate (second run)",
@@ -1707,16 +1587,7 @@ fn run_check_candidate(
     // the exact regression rejection; `5/6/other` keep the existing router
     // labels `1,1,<code>` with no second base run. Base `1` enters the
     // two-base `main_red` vs unstable-base matrix (gate.sh:4243-4276).
-    let base3 = scenario_run(
-        exec,
-        RunTree::Base,
-        name,
-        "candidate and base",
-        None,
-        "1,1,3",
-        req,
-        log_lines,
-    )?;
+    let base3 = scenario_run(exec, RunTree::Base, name, "1,1,3", req, log_lines)?;
     match base3.exit_code {
         0 => confirm_base_after_pair(req, name, "1,1", 0, log_lines),
         1 => confirm_check_base_red_or_unstable(req, name, &base3, exec, log_lines),
@@ -1740,16 +1611,7 @@ fn confirm_check_base_red_or_unstable(
     exec: &mut dyn ScenarioExecutor,
     log_lines: &mut Vec<String>,
 ) -> Result<(), Box<GateOutcome>> {
-    let base4 = scenario_run(
-        exec,
-        RunTree::Base,
-        name,
-        "candidate and base",
-        None,
-        "1,1,1,4",
-        req,
-        log_lines,
-    )?;
+    let base4 = scenario_run(exec, RunTree::Base, name, "1,1,1,4", req, log_lines)?;
     let text3 = evidence_text(base3);
     let text4 = evidence_text(&base4);
     let shared = shared_failed_lines(text3, text4);
@@ -1805,27 +1667,18 @@ fn run_objective_candidate(
     passed: &mut Vec<String>,
 ) -> Result<(), Box<GateOutcome>> {
     let name = spec.name.as_str();
-    let first = scenario_run(
-        exec,
-        RunTree::Candidate,
-        name,
-        "sandbox",
-        Some("candidate"),
-        "err",
-        req,
-        log_lines,
-    )?;
+    let first = scenario_run(exec, RunTree::Candidate, name, "1", req, log_lines)?;
     match first.exit_code {
         0 => {
             passed.push(spec.name.clone());
             return Ok(());
         }
         5 => {
-            return Err(no_room_outcome(
+            return Err(cannot_judge_outcome(
                 req,
                 name,
                 "5",
-                "the first candidate run reported no room",
+                "exit 5 on the first candidate run without measured disk/slot shortfall evidence; the host cannot judge the objective",
                 std::mem::take(log_lines),
             ));
         }
@@ -1843,8 +1696,6 @@ fn run_objective_candidate(
             return Err(route_non_vote_code(
                 req,
                 name,
-                "candidate",
-                Some("candidate"),
                 &other.to_string(),
                 other,
                 "on the candidate (first run)",
@@ -1853,16 +1704,7 @@ fn run_objective_candidate(
         }
     }
 
-    let second = scenario_run(
-        exec,
-        RunTree::Candidate,
-        name,
-        "sandbox",
-        Some("candidate"),
-        "1,err",
-        req,
-        log_lines,
-    )?;
+    let second = scenario_run(exec, RunTree::Candidate, name, "1,1", req, log_lines)?;
     match second.exit_code {
         0 => {
             // Candidate codes so far: 1,0 (`failed == 1` in gate.sh). The
@@ -1878,11 +1720,11 @@ fn run_objective_candidate(
             // base pass is the two-vote regression rejection.
             confirm_objective_11_late_base(req, spec, exec, log_lines)
         }
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             "1,5",
-            "the second candidate run reported no room",
+            "exit 5 on the second candidate run without measured disk/slot shortfall evidence; the host cannot judge the objective",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -1895,8 +1737,6 @@ fn run_objective_candidate(
         other => Err(route_non_vote_code(
             req,
             name,
-            "candidate",
-            Some("candidate"),
             &format!("1,{other}"),
             other,
             "on the candidate (second run)",
@@ -1927,9 +1767,7 @@ fn objective_late_base(
         exec,
         RunTree::Base,
         name,
-        "candidate and base",
-        None,
-        &format!("{candidate_prefix},err"),
+        &format!("{candidate_prefix},1"),
         req,
         log_lines,
     )?;
@@ -1939,9 +1777,7 @@ fn objective_late_base(
                 exec,
                 RunTree::Base,
                 name,
-                "candidate and base",
-                None,
-                &format!("{candidate_prefix},base0,err"),
+                &format!("{candidate_prefix},0,1"),
                 req,
                 log_lines,
             )?;
@@ -1953,11 +1789,11 @@ fn objective_late_base(
                     &format!("{candidate_prefix},0,1"),
                     std::mem::take(log_lines),
                 )),
-                5 => Err(no_room_outcome(
+                5 => Err(cannot_judge_outcome(
                     req,
                     name,
                     &format!("{candidate_prefix},0,5"),
-                    "the second late base confirmation run reported no room",
+                    "exit 5 on the second late base confirmation run without measured disk/slot shortfall evidence; the host cannot judge the objective",
                     std::mem::take(log_lines),
                 )),
                 6 => Err(cannot_judge_outcome(
@@ -1988,11 +1824,11 @@ fn objective_late_base(
             &format!("{candidate_prefix},1"),
             std::mem::take(log_lines),
         )),
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             &format!("{candidate_prefix},5"),
-            "the late base confirmation run reported no room",
+            "exit 5 on the late base confirmation run without measured disk/slot shortfall evidence; the host cannot judge the objective",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -2032,16 +1868,7 @@ fn confirm_objective_10_late_base(
     let name = spec.name.as_str();
     objective_late_base(req, name, "1,0", exec, log_lines)?;
 
-    let third = scenario_run(
-        exec,
-        RunTree::Candidate,
-        name,
-        "sandbox",
-        Some("candidate"),
-        "1,0,base0,base0,err",
-        req,
-        log_lines,
-    )?;
+    let third = scenario_run(exec, RunTree::Candidate, name, "1,0,0,1", req, log_lines)?;
     match third.exit_code {
         0 => Err(cannot_judge_outcome(
             req,
@@ -2057,11 +1884,11 @@ fn confirm_objective_10_late_base(
             ),
             std::mem::take(log_lines),
         )),
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             "1,0,5",
-            "the third candidate run reported no room",
+            "exit 5 on the third candidate run without measured disk/slot shortfall evidence; the host cannot judge the objective",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -2071,17 +1898,13 @@ fn confirm_objective_10_late_base(
             "the third candidate run reported it cannot be judged",
             std::mem::take(log_lines),
         )),
-        other => Err(host_fault_outcome(
+        other => Err(cannot_judge_outcome(
             req,
             name,
-            "candidate",
-            Some("candidate"),
             &format!("1,0,{other}"),
-            format!(
-                "{name} third candidate run exited {other} after codes 1,0: a host or harness fault, not a verdict on the candidate"
+            &format!(
+                "{name} third candidate run exited {other} after codes 1,0: a harness/host code, not a verdict on the candidate"
             ),
-            None,
-            Vec::new(),
             std::mem::take(log_lines),
         )),
     }
@@ -2110,8 +1933,9 @@ fn confirm_objective_11_late_base(
 /// NOT `1` (base `1` is handled by [`confirm_check_base_red_or_unstable`]'s
 /// two-base `main_red` matrix): base `0` is the regression rejection with
 /// the exact `regression: <name> fails on the candidate` sentinel shape;
-/// `5/6/other` route to NoRoom/CannotJudge/HostFault with the full
-/// chronological code sequence. Numbered objectives use
+/// `5/6` route to `CannotJudge` (bare exit 5 has no measured shortfall
+/// evidence) and other codes to the valid `candidate and base` HostFault
+/// with the full chronological code sequence. Numbered objectives use
 /// [`objective_late_base`]'s separate double-base matrix.
 fn confirm_base_after_pair(
     req: &GateRequest,
@@ -2127,11 +1951,11 @@ fn confirm_base_after_pair(
             format!("regression: {name} fails on the candidate"),
             std::mem::take(log_lines),
         )),
-        5 => Err(no_room_outcome(
+        5 => Err(cannot_judge_outcome(
             req,
             name,
             &all_runs,
-            "the base confirmation run reported no room",
+            "exit 5 on the base confirmation run without measured disk/slot shortfall evidence; the host cannot judge the check",
             std::mem::take(log_lines),
         )),
         6 => Err(cannot_judge_outcome(
@@ -2157,81 +1981,79 @@ fn confirm_base_after_pair(
     }
 }
 
-/// Map a non-`1` scenario exit code (a harness vote, never a candidate
-/// failure verdict) to the contract fact: `5` -> NoRoom (exit 5), `6` ->
-/// CannotJudge (exit 6), anything else (`2`, `127`, signal-mapped `128`, ...)
-/// -> HostFault (exit 6).
-#[allow(clippy::too_many_arguments)]
+/// Map a candidate-side non-`1` scenario exit code (a harness vote, never a
+/// candidate failure verdict) to the reader-valid `CannotJudge` contract
+/// fact (exit 6).
+///
+/// All three code classes route to [`cannot_judge_outcome`]:
+/// - `6` is the scenario's own "cannot be judged here";
+/// - a bare `5` in `run --spec` carries NO measured disk/slot shortfall
+///   evidence (the measured no-room path is the shell's
+///   `emit-verdict no-room` with `waited_ms`/`budget` or `free_kb`/
+///   `min_gb`/`tmpdir`), so an evidence-less `NoRoom` line would be
+///   rejected by spawn-cli's `facts::no_room` and silently degrade to
+///   `Aborted`;
+/// - anything else (`2`, `127`, signal-mapped `128`, ...) is a harness code.
+///   The v1 `host_fault` contract does NOT accept `on:"candidate"` (only
+///   `base`, `candidate and base`, `sandbox` with its sentinel+tree, and
+///   `test server`), so the old `on:"candidate"` HostFault was an invalid
+///   fact that spawn-cli also degraded to `Aborted`.
 fn route_non_vote_code(
     req: &GateRequest,
     name: &str,
-    on: &str,
-    tree: Option<&str>,
     runs: &str,
     code: i32,
     phase: &str,
     log_lines: Vec<String>,
 ) -> Box<GateOutcome> {
-    match code {
-        5 => no_room_outcome(
-            req,
-            name,
-            runs,
-            &format!("exit 5 {phase}: no room to judge"),
-            log_lines,
+    let detail = match code {
+        5 => format!(
+            "exit 5 {phase}: the scenario exited 5 without measured disk/slot shortfall evidence; the host cannot judge it"
         ),
-        6 => cannot_judge_outcome(
-            req,
-            name,
-            runs,
-            &format!("exit 6 {phase}: the scenario reported it cannot be judged"),
-            log_lines,
+        6 => format!("exit 6 {phase}: the scenario reported it cannot be judged"),
+        other => format!(
+            "{name} exited {other} {phase}: a harness/host code, not the scenario's exit-1 failure vote; no verdict on the candidate"
         ),
-        other => host_fault_outcome(
-            req,
-            name,
-            on,
-            tree,
-            runs,
-            format!(
-                "{name} exited {other} {phase}: a harness/host code, not the scenario's exit-1 failure vote; no verdict on the candidate"
-            ),
-            None,
-            Vec::new(),
-            log_lines,
-        ),
-    }
+    };
+    cannot_judge_outcome(req, name, runs, &detail, log_lines)
 }
 
-/// Run one scenario through the pluggable executor, mapping infrastructure
-/// errors to a [`HostFaultFact`]. An error string carrying the
-/// `sandbox_never_started` sentinel (as [`ProcessExecutor`] emits when the
-/// start marker is absent) is recorded with that evidence.
+/// Run one scenario through the pluggable executor, mapping every executor
+/// infrastructure error to a schema-valid `HostFault` with
+/// `on:"sandbox"`, `evidence:"sandbox_never_started"` and the tree the run
+/// was asked for (`base`/`candidate`).
+///
+/// `ScenarioExecutor::run` returns `Err` only for infrastructure failures
+/// (basename/profile validation, bwrap plan/launch, the ack handshake or
+/// spawn failure) — i.e. the sandbox command never ran, which is exactly the
+/// `sandbox_never_started` evidence the v1 reader requires for `on:"sandbox"`
+/// (P1-4). The error text (including any sentinel the production executor
+/// embeds) is preserved in the reason; the mapping no longer depends on the
+/// error string carrying the sentinel and never emits the invalid
+/// `on:"candidate"` shape. `runs_label` is the chronological position label
+/// carried in the fact's `runs` field.
 #[allow(clippy::too_many_arguments)]
 fn scenario_run(
     exec: &mut dyn ScenarioExecutor,
     tree: RunTree,
     name: &str,
-    on: &str,
-    tree_field: Option<&str>,
     runs_label: &str,
     req: &GateRequest,
     log_lines: &mut Vec<String>,
 ) -> Result<RunOutcome, Box<GateOutcome>> {
+    let tree_str = match tree {
+        RunTree::Base => "base",
+        RunTree::Candidate => "candidate",
+    };
     exec.run(tree, name).map_err(|err| {
-        let evidence = if err.contains("sandbox_never_started") {
-            Some("sandbox_never_started")
-        } else {
-            None
-        };
         host_fault_outcome(
             req,
             name,
-            on,
-            tree_field,
+            "sandbox",
+            Some(tree_str),
             runs_label,
-            err,
-            evidence,
+            format!("sandbox never started for `{name}` in the {tree_str} tree: {err}"),
+            Some("sandbox_never_started"),
             Vec::new(),
             std::mem::take(log_lines),
         )
@@ -2275,41 +2097,18 @@ fn cannot_judge_outcome(
         cannot_judge: true,
         scenario: scenario.to_string(),
         runs: runs.to_string(),
+        prerequisite: None,
+        reason: Some(detail.to_string()),
         load_sensitive: Vec::new(),
         base_check: req.base_check.clone(),
+        main_red_scenarios: Vec::new(),
+        base: req.base_commit.clone(),
+        candidate: req.candidate_commit.clone(),
     });
     log_lines.push(fact.to_json_line());
     Box::new(GateOutcome {
         fact: Some(fact.clone()),
         exit_code: EXIT_HOST_FAULT,
-        log_lines,
-    })
-}
-
-/// Terminal `NoRoom` fact (exit 5) carrying the recovered `base_check` name.
-fn no_room_outcome(
-    req: &GateRequest,
-    scenario: &str,
-    runs: &str,
-    detail: &str,
-    mut log_lines: Vec<String>,
-) -> Box<GateOutcome> {
-    log_lines.push(format!("| no room for {scenario} (runs {runs}): {detail}"));
-    let fact = GateFact::NoRoom(NoRoomFact {
-        v: 1,
-        no_room: true,
-        check: None,
-        free_kb: None,
-        min_gb: None,
-        tmpdir: None,
-        waited_ms: None,
-        budget: None,
-        base_check: req.base_check.clone(),
-    });
-    log_lines.push(fact.to_json_line());
-    Box::new(GateOutcome {
-        fact: Some(fact.clone()),
-        exit_code: EXIT_NO_ROOM,
         log_lines,
     })
 }
