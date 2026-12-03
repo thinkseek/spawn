@@ -17,6 +17,7 @@ use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState}
 
 mod cancel;
 mod context_files;
+mod context_pack;
 mod contracted_reports;
 mod d6_tree;
 mod digest;
@@ -35,6 +36,7 @@ mod restart;
 mod retries;
 mod rows;
 mod seal;
+mod seal_git;
 mod start;
 mod start_hook;
 mod stops;

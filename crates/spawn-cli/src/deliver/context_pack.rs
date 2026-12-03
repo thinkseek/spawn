@@ -1,0 +1,519 @@
+//! A task's context as one pack (Phase 2A): what a worker reads beside its
+//! prompt, built once and delivered two ways.
+//!
+//! A [`ContextPack`] holds the task's contract and the bundle it names
+//! (`contract.json`, `bundle.json`), every record those name and every
+//! sealed handoff its resident's memory folds (`records/<hex>.json`), the
+//! resident's portable memory (`memory.json`, [`ResidentMemory`]) and the
+//! domain feature-map slice its leases fall in (`feature-slice.json`), each
+//! when present, and a manifest of them all (`manifest.json`: version 1 and
+//! the sha256 of every other file). [`ContextPack::entries`] is the one
+//! serializer both deliveries use:
+//!
+//! - **Here**, each entry is written under the worker's `.spawn/context/`
+//!   ([`super::context_files`]), only where it differs.
+//! - **To a node**, the entries are one deterministic plain ustar archive
+//!   ([`ContextPack::archive`]: sorted names, mode 0644, mtime 0, owner and
+//!   group 0, no directory entries, no links, no compression), which Go
+//!   `spawn-node/internal/untar` unpacks as it is. It is published as the
+//!   grant's `context_pack` artifact, its digest the agent's
+//!   `context_digest`; never inlined into the prompt, which stays within
+//!   [`crate::agent_jobs::MAX_PROMPT_BYTES`].
+//!
+//! A resident's memory is the latest [`MEMORY_RECORD_CAP`] handoffs sealed
+//! for its tasks, newest first, whole packets only and at most
+//! [`MEMORY_PACKET_BYTES`] of them: a node that takes the resident over
+//! (a failover, a new node) reads what it established, however its session
+//! starts (`PromptMode::Resume` or not). It is kept in the context store as
+//! any record is, pinned under the task it was sent with.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use spawn_core::coord::{
+    Canonical, FileLockLease, HandoffPacket, Outcome, RECORD_CAP, RepoPath, Sha256, Text,
+};
+use spawn_core::id::CommitId;
+use spawn_postgres::{HeldContract, PostgresStore};
+
+use super::context_files::{context_store, referenced};
+use crate::coord_cli::cas::ContextCas;
+
+/// The most sealed handoffs a resident's memory folds.
+pub(crate) const MEMORY_RECORD_CAP: usize = 8;
+
+/// The most bytes of sealed handoff packets a memory carries beside it
+/// (whole packets, the newest kept).
+pub(crate) const MEMORY_PACKET_BYTES: usize = 256 * 1024;
+
+/// The manifest's version.
+pub(crate) const PACK_VERSION: u32 = 1;
+
+/// The manifest, relative to the context directory.
+pub(crate) const MANIFEST: &str = "manifest.json";
+/// The contract's canonical bytes.
+pub(crate) const CONTRACT: &str = "contract.json";
+/// The bundle the contract names.
+pub(crate) const BUNDLE: &str = "bundle.json";
+/// The resident's portable memory.
+pub(crate) const MEMORY: &str = "memory.json";
+/// The domain feature-map slice the task's leases fall in.
+pub(crate) const FEATURE_SLICE: &str = "feature-slice.json";
+/// The directory of the records the others name.
+pub(crate) const RECORDS: &str = "records";
+
+/// The longest name a plain ustar header holds.
+const USTAR_NAME: usize = 100;
+/// A tar block.
+const BLOCK: usize = 512;
+
+/// The entry of the record `digest`, relative to the context directory:
+/// `records/<hex>.json`.
+pub(crate) fn record_entry(digest: &Sha256) -> String {
+    let text = digest.to_string();
+    let hex = text.strip_prefix("sha256:").unwrap_or(&text);
+    format!("{RECORDS}/{hex}.json")
+}
+
+/// Bytes and their digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub(crate) digest: Sha256,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Record {
+    /// `bytes`, addressed by their sha256.
+    pub(crate) fn of(bytes: Vec<u8>) -> Self {
+        Self {
+            digest: Sha256::of(&bytes),
+            bytes,
+        }
+    }
+}
+
+/// One sealed handoff as a resident's memory remembers it: its task,
+/// digest (its packet is `records/<hex>.json` beside it), commit, outcome
+/// and summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Remembered {
+    pub(crate) task: i64,
+    pub(crate) handoff: Sha256,
+    pub(crate) commit: CommitId,
+    pub(crate) outcome: Outcome,
+    pub(crate) summary: Text<2048>,
+}
+
+/// A resident's portable memory: the handoffs sealed for its tasks, newest
+/// first, at most [`MEMORY_RECORD_CAP`]. A `spawn-context-v1` record of its
+/// own, so its digest is the sha256 of the bytes a node reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentMemory {
+    pub(crate) agent: Text<200>,
+    pub(crate) handoffs: Vec<Remembered>,
+}
+
+impl Canonical for ResidentMemory {}
+
+/// A memory folded: its record and the packets it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Folded {
+    pub(crate) memory: Record,
+    pub(crate) packets: Vec<Record>,
+}
+
+impl ResidentMemory {
+    /// `agent`'s memory of `sealed` (newest first, each with the digest
+    /// its record names, as [`PostgresStore::agent_sealed_handoffs`] reads
+    /// them): the first [`MEMORY_RECORD_CAP`], cut at the first packet
+    /// that would take their bytes past [`MEMORY_PACKET_BYTES`], so the
+    /// same handoffs always fold to the same bytes. None when nothing is
+    /// left; refused when a packet does not rebuild to its digest.
+    pub(crate) fn fold(
+        agent: &str,
+        sealed: &[(Sha256, HandoffPacket)],
+    ) -> Result<Option<Folded>, String> {
+        let mut handoffs = Vec::new();
+        let mut packets = Vec::new();
+        let mut carried = 0usize;
+        for (digest, packet) in sealed.iter().take(MEMORY_RECORD_CAP) {
+            let bytes = packet.encode().map_err(|error| error.to_string())?;
+            if Sha256::of(&bytes) != *digest {
+                return Err(format!(
+                    "task {}'s handoff {digest} rebuilds as {}",
+                    packet.task,
+                    Sha256::of(&bytes)
+                ));
+            }
+            if carried + bytes.len() > MEMORY_PACKET_BYTES {
+                break;
+            }
+            carried += bytes.len();
+            handoffs.push(Remembered {
+                task: packet.task,
+                handoff: *digest,
+                commit: packet.commit.clone(),
+                outcome: packet.outcome.clone(),
+                summary: packet.summary.clone(),
+            });
+            packets.push(Record {
+                digest: *digest,
+                bytes,
+            });
+        }
+        if handoffs.is_empty() {
+            return Ok(None);
+        }
+        let memory = Self {
+            agent: Text::new(agent).map_err(|error| format!("agent {agent}: {error}"))?,
+            handoffs,
+        };
+        let bytes = memory.encode().map_err(|error| error.to_string())?;
+        Ok(Some(Folded {
+            memory: Record::of(bytes),
+            packets,
+        }))
+    }
+}
+
+/// A task's context: each part when present ([`ContextPack::entries`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ContextPack {
+    contract: Option<Record>,
+    bundle: Option<Record>,
+    memory: Option<Record>,
+    feature_slice: Option<Record>,
+    /// Every record the others name, by digest.
+    records: BTreeMap<Sha256, Vec<u8>>,
+}
+
+impl ContextPack {
+    /// The context of task `task` held under `held` (checked as task
+    /// `task`'s recorded revision first): its contract, the bundle it
+    /// names, and every record it names (its own record, the bundle's and
+    /// its protected lists'), from `cas`. A record `cas` does not hold is an
+    /// error: nothing is sent that names a file the worker cannot read.
+    pub(crate) fn contracted(
+        task: i64,
+        held: &HeldContract,
+        cas: &ContextCas,
+    ) -> Result<Self, String> {
+        held.check(task)?;
+        let contract = held.contract.encode().map_err(|error| error.to_string())?;
+        let mut records = BTreeMap::from([(held.digest, contract.clone())]);
+        for digest in referenced(held) {
+            let bytes = cas.get(&digest)?.ok_or_else(|| {
+                format!(
+                    "the context store does not hold {digest}, which its contract names: write \
+                     the contract again (`spawn task contract {task} --contract-file <file>`)"
+                )
+            })?;
+            records.insert(digest, bytes);
+        }
+        let bundle = held.contract.context.bundle;
+        Ok(Self {
+            contract: Some(Record {
+                digest: held.digest,
+                bytes: contract,
+            }),
+            bundle: records.get(&bundle).map(|bytes| Record {
+                digest: bundle,
+                bytes: bytes.clone(),
+            }),
+            memory: None,
+            feature_slice: None,
+            records,
+        })
+    }
+
+    /// This pack with `folded`, a resident's memory, and its packets.
+    pub(crate) fn with_memory(mut self, folded: Option<Folded>) -> Self {
+        if let Some(Folded { memory, packets }) = folded {
+            for packet in packets {
+                self.records.insert(packet.digest, packet.bytes);
+            }
+            self.memory = Some(memory);
+        }
+        self
+    }
+
+    /// This pack with `slice`, a domain feature-map slice.
+    pub(crate) fn with_feature_slice(mut self, slice: Option<Record>) -> Self {
+        self.feature_slice = slice;
+        self
+    }
+
+    /// Whether it carries a contract: its worker's report is a handoff.
+    pub(crate) const fn contracted_pack(&self) -> bool {
+        self.contract.is_some()
+    }
+
+    /// The resident's memory, if it carries one.
+    pub(crate) const fn memory(&self) -> Option<&Record> {
+        self.memory.as_ref()
+    }
+
+    /// Every record it names (the memory's packets among them), by digest.
+    pub(crate) const fn records(&self) -> &BTreeMap<Sha256, Vec<u8>> {
+        &self.records
+    }
+
+    /// Every file of the pack, relative to the context directory, by name:
+    /// each part present, every record as `records/<hex>.json`, and the
+    /// manifest naming the sha256 of every other file.
+    pub(crate) fn entries(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut entries = BTreeMap::new();
+        for (name, part) in [
+            (CONTRACT, &self.contract),
+            (BUNDLE, &self.bundle),
+            (MEMORY, &self.memory),
+            (FEATURE_SLICE, &self.feature_slice),
+        ] {
+            if let Some(record) = part {
+                entries.insert(name.to_string(), record.bytes.clone());
+            }
+        }
+        for (digest, bytes) in &self.records {
+            entries.insert(record_entry(digest), bytes.clone());
+        }
+        let digests: BTreeMap<&str, String> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), Sha256::of(bytes).to_string()))
+            .collect();
+        let manifest = serde_json::json!({"version": PACK_VERSION, "digests": digests});
+        entries.insert(MANIFEST.to_string(), manifest.to_string().into_bytes());
+        entries
+    }
+
+    /// The pack as one deterministic plain ustar archive of
+    /// [`Self::entries`]: what a node unpacks under the workspace's
+    /// `.spawn/context/`. The same pack is always the same bytes.
+    pub(crate) fn archive(&self) -> Result<Vec<u8>, String> {
+        ustar(&self.entries())
+    }
+}
+
+/// `name` as a pack's member may be named: relative, plain ASCII, short
+/// enough for a ustar header, no empty, `.` or `..` component, no `\` or
+/// NUL.
+fn member_name(name: &str) -> Result<&[u8], String> {
+    let bytes = name.as_bytes();
+    let refused = |why: &str| Err(format!("the pack's member {name:?} {why}"));
+    if bytes.is_empty() || bytes.len() > USTAR_NAME {
+        return refused("is not 1 to 100 bytes long");
+    }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() && *byte != b'\\')
+    {
+        return refused("is not plain ASCII without `\\`");
+    }
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return refused("is not a relative path of plain components");
+    }
+    Ok(bytes)
+}
+
+/// `value` as `width - 1` octal digits and a NUL.
+fn octal(field: &mut [u8], value: u64) -> Result<(), String> {
+    let digits = field.len() - 1;
+    let text = format!("{value:0digits$o}");
+    if text.len() != digits {
+        return Err(format!("{value} does not fit {digits} octal digits"));
+    }
+    field[..digits].copy_from_slice(text.as_bytes());
+    field[digits] = 0;
+    Ok(())
+}
+
+/// The ustar header of a regular file `name` of `size` bytes: mode 0644,
+/// owner, group and mtime 0, no owner names.
+fn header(name: &[u8], size: u64) -> Result<[u8; BLOCK], String> {
+    let mut block = [0u8; BLOCK];
+    block[..name.len()].copy_from_slice(name);
+    octal(&mut block[100..108], 0o644)?;
+    octal(&mut block[108..116], 0)?;
+    octal(&mut block[116..124], 0)?;
+    octal(&mut block[124..136], size)?;
+    octal(&mut block[136..148], 0)?;
+    block[156] = b'0';
+    block[257..263].copy_from_slice(b"ustar\0");
+    block[263..265].copy_from_slice(b"00");
+    octal(&mut block[329..337], 0)?;
+    octal(&mut block[337..345], 0)?;
+    // The checksum: every byte summed with its own field as spaces.
+    block[148..156].copy_from_slice(b"        ");
+    let sum: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
+    let text = format!("{sum:06o}\0 ");
+    block[148..156].copy_from_slice(text.as_bytes());
+    Ok(block)
+}
+
+/// A plain ustar archive of `entries` (regular files, in name order) and
+/// its two closing zero blocks.
+pub(crate) fn ustar(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut archive = Vec::new();
+    for (name, bytes) in entries {
+        let size = u64::try_from(bytes.len()).map_err(|error| error.to_string())?;
+        archive.extend_from_slice(&header(member_name(name)?, size)?);
+        archive.extend_from_slice(bytes);
+        let pad = (BLOCK - bytes.len() % BLOCK) % BLOCK;
+        archive.resize(archive.len() + pad, 0);
+    }
+    archive.resize(archive.len() + 2 * BLOCK, 0);
+    Ok(archive)
+}
+
+/// The members of the plain ustar `archive` ([`ustar`]), each header's
+/// checksum, magic and type checked, and its two closing zero blocks: what
+/// a test reads a pack back with.
+#[cfg(test)]
+pub(crate) fn unpack(archive: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut members = BTreeMap::new();
+    let mut at = 0;
+    loop {
+        let block = archive.get(at..at + BLOCK).ok_or("a truncated archive")?;
+        if block.iter().all(|byte| *byte == 0) {
+            let closing = archive
+                .get(at + BLOCK..at + 2 * BLOCK)
+                .ok_or("one closing block")?;
+            if !closing.iter().all(|byte| *byte == 0) || archive.len() != at + 2 * BLOCK {
+                return Err("not two closing zero blocks at the end".to_string());
+            }
+            return Ok(members);
+        }
+        let field = |range: std::ops::Range<usize>| -> Result<u64, String> {
+            let text = std::str::from_utf8(&block[range]).map_err(|error| error.to_string())?;
+            u64::from_str_radix(text.trim_end_matches(['\0', ' ']), 8)
+                .map_err(|error| error.to_string())
+        };
+        let mut blank = [0u8; BLOCK];
+        blank.copy_from_slice(block);
+        blank[148..156].copy_from_slice(b"        ");
+        let sum: u64 = blank.iter().map(|byte| u64::from(*byte)).sum();
+        if field(148..156)? != sum {
+            return Err(format!("a bad checksum at {at}"));
+        }
+        if block[257..263] != *b"ustar\0" || block[263..265] != *b"00" || block[156] != b'0' {
+            return Err(format!("no plain ustar file at {at}"));
+        }
+        let length = block[..USTAR_NAME]
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(USTAR_NAME);
+        let name = std::str::from_utf8(&block[..length]).map_err(|error| error.to_string())?;
+        let size = usize::try_from(field(124..136)?).map_err(|error| error.to_string())?;
+        let data = archive
+            .get(at + BLOCK..at + BLOCK + size)
+            .ok_or("a truncated member")?;
+        members.insert(name.to_string(), data.to_vec());
+        at += BLOCK + size.div_ceil(BLOCK) * BLOCK;
+    }
+}
+
+/// The slice of the feature registry `registry` (the JSON of
+/// `docs/feature-map/registry.json`) that `leases` fall in: every feature
+/// one of whose files a lease covers, by id, each with its id, title, kind,
+/// summary and files. None when no feature is, or the registry does not
+/// parse; features past [`RECORD_CAP`] bytes are left out, the last first.
+pub(crate) fn feature_slice(registry: &[u8], leases: &BTreeSet<FileLockLease>) -> Option<Record> {
+    let parsed: serde_json::Value = serde_json::from_slice(registry).ok()?;
+    let covered = |file: &serde_json::Value| {
+        file.as_str()
+            .and_then(|text| RepoPath::new(text).ok())
+            .is_some_and(|path| leases.iter().any(|lease| lease.path.covers(&path)))
+    };
+    let mut features: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for feature in parsed["features"].as_array()? {
+        let files = feature["files"].as_array().cloned().unwrap_or_default();
+        if !files.iter().any(covered) {
+            continue;
+        }
+        let Some(id) = feature["id"].as_str() else {
+            continue;
+        };
+        features.insert(
+            id.to_string(),
+            serde_json::json!({
+                "id": id,
+                "title": feature["title"],
+                "kind": feature["kind"],
+                "summary": feature["summary"],
+                "files": files,
+            }),
+        );
+    }
+    let mut kept: Vec<serde_json::Value> = features.into_values().collect();
+    while !kept.is_empty() {
+        let bytes = serde_json::json!({"version": PACK_VERSION, "features": kept})
+            .to_string()
+            .into_bytes();
+        if bytes.len() <= RECORD_CAP {
+            return Some(Record::of(bytes));
+        }
+        kept.pop();
+    }
+    None
+}
+
+/// The context a remote delivery of task `task` carries (Phase 2A): its
+/// contract's ([`ContextPack::contracted`], from the context store of the
+/// host whose workspaces are under `root`, which must hold every record it
+/// names) and agent `agent`'s portable memory ([`ResidentMemory::fold`]);
+/// none when it has neither. The memory and its packets are kept in the
+/// context store, pinned under `task`, when there is one (a store missing
+/// keeps nothing from going; said).
+pub(crate) fn remote_context(
+    store: &PostgresStore,
+    root: &Path,
+    agent: &str,
+    task: i64,
+    held: Option<&HeldContract>,
+) -> Result<Option<ContextPack>, String> {
+    let sealed = store
+        .agent_sealed_handoffs(agent, MEMORY_RECORD_CAP)
+        .map_err(|error| format!("agent {agent}'s sealed handoffs: {error}"))?;
+    let folded = ResidentMemory::fold(agent, &sealed)?;
+    if held.is_none() && folded.is_none() {
+        return Ok(None);
+    }
+    let cas = context_store(root);
+    let pack = match held {
+        Some(held) => ContextPack::contracted(task, held, cas.as_ref().map_err(String::clone)?)?,
+        None => ContextPack::default(),
+    }
+    .with_memory(folded);
+    match (&cas, pack.memory()) {
+        (Ok(cas), Some(memory)) => {
+            let kept = keep(cas, task, &memory.bytes, pack.records());
+            if let Err(error) = kept {
+                eprintln!("integrate: task {task}: its resident's memory is not kept: {error}");
+            }
+        }
+        (Err(error), Some(_)) => {
+            eprintln!("integrate: task {task}: its resident's memory is not kept: {error}");
+        }
+        (_, None) => {}
+    }
+    Ok(Some(pack))
+}
+
+/// `memory` and `records` put in `cas`, pinned under task `task`.
+fn keep(
+    cas: &ContextCas,
+    task: i64,
+    memory: &[u8],
+    records: &BTreeMap<Sha256, Vec<u8>>,
+) -> Result<(), String> {
+    let mut pinned = vec![cas.put_bytes(memory)?];
+    for bytes in records.values() {
+        pinned.push(cas.put_bytes(bytes)?);
+    }
+    cas.pin_task(task, &pinned)
+}

@@ -5356,8 +5356,12 @@ begin
         raise exception 'a remote delivery queues an agent job for its own task'
             using errcode = '22023';
     end if;
-    if exists (select 1 from coord_contracts c where c.task = p_task) then
-        raise exception 'task % has a contract: its report is a handoff sealed under it, which a remote agent does not seal',
+    -- A contracted task goes to a node with its context (Phase 2A): its
+    -- job names the context pack its contract is in, and its report is the
+    -- handoff the collection seals from the returned commit.
+    if exists (select 1 from coord_contracts c where c.task = p_task)
+       and p_job #>> '{spec,inputs,context_digest}' is null then
+        raise exception 'task % has a contract: its remote job must carry its context pack (inputs.context_digest)',
             p_task using errcode = '22023';
     end if;
     perform spawn_remote_job_enqueue(p_job);
@@ -5780,15 +5784,22 @@ end $$;
 -- recorded as spawn_task_reported records it, and only while the task's
 -- latest delivery is job `p_job`, under the mission's lock every delivery
 -- and report takes: a report never lands on a task delivered again since,
--- or delivered here instead. False, and nothing recorded, otherwise.
+-- or delivered here instead. False, and nothing recorded, otherwise. A
+-- contracted task's report is the handoff the collection sealed from the
+-- returned commit (`p_handoff`, `p_handoff_digest`, checked as
+-- spawn_task_reported checks them); prose is refused for it (22023).
+drop function if exists spawn_task_reported_remote(bigint, text, text, text);
 create or replace function spawn_task_reported_remote(p_task bigint, p_job text,
-                                                      p_report text, p_commit text)
+                                                      p_report text, p_commit text,
+                                                      p_handoff jsonb default null,
+                                                      p_handoff_digest text default null)
 returns boolean language plpgsql security definer as $$
 begin
     if p_job is null then
         return false;
     end if;
-    return spawn_task_report_record(p_task, p_report, p_commit, null, null, p_job);
+    return spawn_task_report_record(p_task, p_report, p_commit, p_handoff, p_handoff_digest,
+                                    p_job);
 end $$;
 
 -- Append one record to the control stream under an idempotency key (the
@@ -6365,8 +6376,10 @@ revoke execute on function spawn_coord_task_repo(bigint) from public;
 -- otherwise; and it is written only while the task is assigned, delivered
 -- or sent back (revise): a reported task, or one its gate judges or lands,
 -- keeps the contract its report passed (22023), and a task delivered to a
--- remote node (AR-5C), whose agent seals no handoff, takes none (22023),
--- nor one sent back from a node's work, whose revision is a node's too.
+-- remote node (AR-5C), whose agent works under the context it was sent
+-- with, takes none until it is sent back or its work returns (22023). One
+-- sent back from a node's work takes one: its revision goes to a node with
+-- its context pack, and its handoff is sealed from the returned commit.
 create or replace function spawn_task_contract(p_contract text)
 returns bigint language plpgsql security definer as $$
 declare
@@ -6425,18 +6438,11 @@ begin
         raise exception 'task % is %: its contract changes only while it is assigned, delivered or sent back (revise); send it back first',
             v_task, v_state using errcode = '22023';
     end if;
-    -- A task delivered to a node (AR-5C) seals no handoff there, so a
-    -- contract would leave its return unreportable: none is taken until
-    -- it is sent back or its work returns.
+    -- A task delivered to a node (AR-5C) works under the context pack it
+    -- was sent with: a new contract would reach it only with its next
+    -- delivery, so none is taken until it is sent back or its work returns.
     if v_state = 'delivered' and spawn_task_remote_job(v_task) is not null then
         raise exception 'task % is delivered to a remote node: it takes no new contract; send it back or wait for its return first',
-            v_task using errcode = '22023';
-    end if;
-    -- Sent back from a node's work: its revision goes to a node too
-    -- (`spawn task remote`), which refuses a contracted task, and is never
-    -- delivered here, so a contract would strand it.
-    if v_state = 'revise' and spawn_task_remote_job(v_task) is not null then
-        raise exception 'task % was sent back from a remote node: its revision goes to a node, which seals no handoff; it takes no contract',
             v_task using errcode = '22023';
     end if;
     v_next := coalesce((select max(c.revision) from coord_contracts c where c.task = v_task), 0) + 1;
@@ -12396,7 +12402,10 @@ language sql immutable as $$
 -- `AGENT_GRANT_ENV`, string values; `spec.requires` the holds (`registry`,
 -- `web_lock`, `toolchain`, `pg`: strings) and `spec.artifact_urls` the
 -- artifacts (a known role, a `sha256:` digest, an integer size, a gateway
--- path or an `https://` URL) the gateway's `JobSpec` reads; the grant
+-- path or an `https://` URL) the gateway's `JobSpec` reads; a
+-- `context_digest` (a `sha256:` digest) exactly when the artifacts carry
+-- one `context_pack`, of that digest and of 1 byte to 64 MiB
+-- (`Grant::validate`, Track 2B); the grant
 -- within 8 KiB (bounded from above by the spec's text); one slot of its
 -- engine's pool; every charge (a tier's too) a positive integer below
 -- 2^53; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
@@ -12463,7 +12472,7 @@ begin
     if exists (select 1 from jsonb_object_keys(v_inputs) as k
                 where k not in ('engine', 'terminal', 'workspace', 'working_dir',
                                 'prompt_mode', 'resume_native_session_id', 'initial_prompt',
-                                'model', 'herdr_session', 'turn_timeout_s'))
+                                'model', 'herdr_session', 'turn_timeout_s', 'context_digest'))
        or exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session',
                                           'working_dir']) as f
                 where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))
@@ -12492,7 +12501,8 @@ begin
              else exists (select 1 from jsonb_array_elements(v_artifacts) a
                            where case when jsonb_typeof(a) <> 'object' then true
                                       else coalesce(a ->> 'role', '') not in
-                                               ('delta_bundle', 'baseline_bundle', 'controller_pack')
+                                               ('delta_bundle', 'baseline_bundle', 'controller_pack',
+                                                'context_pack')
                                            or jsonb_typeof(a -> 'role') is distinct from 'string'
                                            or jsonb_typeof(a -> 'digest') is distinct from 'string'
                                            or (a ->> 'digest') !~ '^sha256:[0-9a-f]{64}$'
@@ -12508,6 +12518,21 @@ begin
                                       end)
              end) then
         return 'artifact_urls';
+    end if;
+    -- A context pack and the digest the inputs name come together, once.
+    if coalesce(jsonb_typeof(v_inputs -> 'context_digest'), 'null') <> 'null'
+       and (jsonb_typeof(v_inputs -> 'context_digest') <> 'string'
+            or (v_inputs ->> 'context_digest') !~ '^sha256:[0-9a-f]{64}$') then
+        return 'context_digest';
+    end if;
+    if (select count(*) from jsonb_array_elements(v_artifacts) a
+         where a ->> 'role' = 'context_pack')
+       <> (case when v_inputs ->> 'context_digest' is null then 0 else 1 end)
+       or exists (select 1 from jsonb_array_elements(v_artifacts) a
+                   where a ->> 'role' = 'context_pack'
+                     and ((a ->> 'digest') is distinct from (v_inputs ->> 'context_digest')
+                          or (a ->> 'size')::numeric not between 1 and 67108864)) then
+        return 'context_pack';
     end if;
     if octet_length(v_inputs::text) + octet_length(v_env::text) + octet_length(v_cost::text)
        + octet_length(v_requires::text) + octet_length(v_artifacts::text) + 512 > 8192 then
@@ -14799,7 +14824,7 @@ begin
         'spawn_task_remote_job(bigint)',
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
-        'spawn_task_reported_remote(bigint, text, text, text)',
+        'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
         'spawn_task_report_lock(bigint)',
         'spawn_task_remote_return_current(bigint, text, bigint)',
         'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',

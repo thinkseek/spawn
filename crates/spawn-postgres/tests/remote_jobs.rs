@@ -3449,6 +3449,7 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
                     commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
                 },
                 report: "done",
+                handoff: None,
                 writer: by,
             })
             .expect("committed or not")
@@ -3871,6 +3872,7 @@ fn publish_return(store: &PostgresStore, task: i64, job: &str) {
                 commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
             },
             report: "done",
+            handoff: None,
             writer: &ours,
         })
         .expect("committed");
@@ -5843,6 +5845,188 @@ fn an_agent_job_naming_a_gates_inputs_is_never_queued() {
     store
         .remote_job_enqueue(&full)
         .expect("an agent's members only");
+}
+
+/// An agent job's context (Phase 2A, Track 2B wire): a `context_digest`
+/// (a lowercase `sha256:` digest) and one `context_pack` artifact of that
+/// digest come together, as `Grant::validate` reads them; either alone, a
+/// pack of another digest or two packs are refused at admission.
+#[test]
+fn an_agent_jobs_context_pack_and_digest_come_together_once() {
+    let (store, _schema) = store("rj_agent_context_pack");
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let other = format!("sha256:{}", "f".repeat(64));
+    let url = |digest: &str| {
+        json!({"role": "context_pack", "digest": digest, "size": 2048,
+               "url": format!("/node/v1/artifacts/{digest}")})
+    };
+    let with = |n: usize, digest: Option<&str>, artifacts: Value| {
+        let mut job = agent_job(&format!("agent-context-{n:04}"), None);
+        if let Some(digest) = digest {
+            job.spec["inputs"]["context_digest"] = json!(digest);
+        }
+        job.spec["artifact_urls"] = artifacts;
+        job
+    };
+    let refused = [
+        with(1, Some(pack.as_str()), json!([])),
+        with(2, None, json!([url(&pack)])),
+        with(3, Some(pack.as_str()), json!([url(&other)])),
+        with(4, Some(pack.as_str()), json!([url(&pack), url(&pack)])),
+        with(5, Some(pack.to_uppercase().as_str()), json!([url(&pack)])),
+        with(6, Some("sha256:"), json!([])),
+    ];
+    for job in &refused {
+        assert!(
+            store.remote_job_enqueue(job).is_err(),
+            "{}: {}",
+            job.job_id,
+            job.spec
+        );
+    }
+    let mut not_text = with(7, None, json!([]));
+    not_text.spec["inputs"]["context_digest"] = json!(7);
+    assert!(store.remote_job_enqueue(&not_text).is_err());
+    // Not vacuous: both, once, beside a baseline; and neither, as before.
+    let baseline = format!("sha256:{}", "b".repeat(64));
+    let both = with(
+        8,
+        Some(pack.as_str()),
+        json!([{"role": "baseline_bundle", "digest": baseline, "size": 10,
+                "url": format!("/node/v1/artifacts/{baseline}")}, url(&pack)]),
+    );
+    store
+        .remote_job_enqueue(&both)
+        .expect("a pack and its digest");
+    store
+        .remote_job_enqueue(&with(9, None, json!([])))
+        .expect("no context at all");
+}
+
+/// Phase 2A: a contracted task goes to a node only with its context pack
+/// named (22023 otherwise), and the publication of its return reports it
+/// by the handoff sealed from the returned commit only: prose for it is
+/// refused (22023) and moves nothing, the checkpoint and the release
+/// recorded all the same; the sealed packet is taken, its summary the
+/// report.
+#[test]
+fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
+    use common::coord::{contract, lease, sealed};
+    use spawn_core::coord::Canonical as _;
+    use spawn_core::coord::LeaseMode::Exclusive;
+    let (store, schema) = store("rj_contracted_handoff");
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("contracted remote", &json!([source]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            "seal it remotely",
+            "default",
+        )
+        .expect("a task");
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            1,
+            &[lease("src/r/", Exclusive)],
+        ))
+        .expect("contracted");
+    let worker = worker_of(&store, task);
+    let job = "agent-contracted-0001";
+    let mut agent = agent_job(job, None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let refused = store
+        .task_delivered_remote(task, &worker_fence(&worker), &agent)
+        .expect_err("no context pack");
+    assert!(refused.to_string().contains("context pack"), "{refused}");
+    assert!(store.remote_job(job).expect("the ledger").is_none());
+    let pack = format!("sha256:{}", "e".repeat(64));
+    agent.spec["inputs"]["context_digest"] = json!(pack);
+    agent.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                          "url": format!("/node/v1/artifacts/{pack}")}]);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered with its context")
+    );
+    completed_at(&schema, job, 1);
+    let held = store
+        .task_contract_held(task)
+        .expect("its contract")
+        .expect("held");
+    let packet = sealed(task, &held.contract);
+    let head = packet.commit.as_str().to_string();
+    let ours = writer("collector-sealed");
+    let publish = |handoff: Option<&spawn_core::coord::HandoffPacket>| {
+        assert_eq!(
+            store
+                .remote_return_reserve(task, job, 1, &head, &ours)
+                .expect("reserved"),
+            Reservation::Reserved(ReturnState::Publishing)
+        );
+        store
+            .remote_return_commit(NodeReturn {
+                task,
+                agent: &worker.1,
+                session: &worker.2,
+                job_id: job,
+                lease_epoch: 1,
+                artifact: spawn_core::event::ArtifactRef {
+                    project: "missions".to_string(),
+                    branch: spawn_core::id::BranchName::new(worker.1.as_str()).expect("a branch"),
+                    commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
+                },
+                report: "prose the contract does not take",
+                handoff,
+                writer: &ours,
+            })
+            .expect("committed")
+    };
+    let state = || {
+        store
+            .task_remote_facts(task)
+            .expect("the facts")
+            .expect("the task")["state"]
+            .clone()
+    };
+    match publish(None) {
+        Publication::Recorded(Err(error)) => {
+            assert!(error.to_string().contains("22023"), "{error}");
+        }
+        other => panic!("prose is refused: {other:?}"),
+    }
+    assert_eq!(state(), json!("delivered"), "nothing moved");
+    let taken = publish(Some(&packet));
+    assert!(
+        matches!(taken, Publication::Recorded(Ok(true))),
+        "{taken:?}"
+    );
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    assert_eq!(facts["state"], json!("reported"));
+    let recorded: Value = admin(&schema)
+        .query_one(
+            "select kind #> '{detail,record}' from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.reported' order by id desc limit 1",
+            &[],
+        )
+        .expect("the report")
+        .get(0);
+    assert_eq!(recorded["report"], json!(packet.summary.as_str()));
+    assert_eq!(recorded["commit"], json!(head));
+    assert_eq!(
+        recorded["handoff_digest"],
+        json!(packet.digest().expect("a digest").to_string())
+    );
 }
 
 // ── CAS auth + checkpoint gateway cluster (PR#399 D6) ─────────────────────
@@ -9040,10 +9224,10 @@ fn revision_candidate(
 }
 
 /// One predicate of `remote_agent_revisions_waiting` a candidate must fail.
+/// A contract is none (Phase 2A): a contracted task goes back to a node
+/// with its context pack.
 #[derive(Clone, Copy)]
 enum RevisionBlocker {
-    /// A coord contract exists for the task.
-    Contract,
     /// The mission is owner-paused.
     Paused,
     /// The mission is halt-held.
@@ -9072,17 +9256,6 @@ fn block_revision_candidate(
     job: &str,
 ) {
     match blocker {
-        RevisionBlocker::Contract => {
-            client
-                .execute(
-                    "insert into coord_contracts
-                         (task, revision, mission, source, digest, contract, event, at_ms)
-                     values ($1, 1, $2, 'source',
-                             'sha256:' || repeat('0', 64), $3::jsonb, 0, spawn_now_ms())",
-                    &[&task, &mission, &json!({"blocked": "contract"})],
-                )
-                .expect("a coord contract row");
-        }
         RevisionBlocker::Paused => {
             client
                 .execute(
@@ -9185,13 +9358,24 @@ fn remote_agent_revisions_waiting_matrix() {
     assert_eq!(baseline[0].timeout_s, Some(14_400));
     assert_eq!(good_job, "agent-rev-wait-good01");
 
-    let cases: [(&str, RevisionBlocker, bool, bool); 9] = [
-        (
-            "agent-rev-block-contract",
-            RevisionBlocker::Contract,
-            true,
-            true,
-        ),
+    // A contracted candidate waits too (Phase 2A): no longer a blocker.
+    let (contracted_mission, contracted_task, _) =
+        revision_candidate(&store, &schema, "agent-rev-wait-contract", true, true);
+    client
+        .execute(
+            "insert into coord_contracts
+                 (task, revision, mission, source, digest, contract, event, at_ms)
+             values ($1, 1, $2, 'source',
+                     'sha256:' || repeat('0', 64), $3::jsonb, 0, spawn_now_ms())",
+            &[
+                &contracted_task,
+                &contracted_mission,
+                &json!({"contracted": "waits"}),
+            ],
+        )
+        .expect("a coord contract row");
+
+    let cases: [(&str, RevisionBlocker, bool, bool); 8] = [
         (
             "agent-rev-block-paused",
             RevisionBlocker::Paused,
@@ -9252,8 +9436,9 @@ fn remote_agent_revisions_waiting_matrix() {
     let ids: Vec<i64> = waiting.iter().map(|row| row.task_id).collect();
     assert_eq!(
         ids,
-        vec![good_task],
-        "every single-predicate blocker excludes its candidate: {waiting:?}"
+        vec![good_task, contracted_task],
+        "every single-predicate blocker excludes its candidate, and a contract is none: \
+         {waiting:?}"
     );
 }
 

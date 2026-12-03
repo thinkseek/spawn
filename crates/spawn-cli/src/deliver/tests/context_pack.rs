@@ -1,0 +1,282 @@
+#![cfg(test)]
+
+//! A task's context pack (Phase 2A): one serializer for the files written
+//! here and the archive sent to a node. The archive is a deterministic
+//! plain ustar (the same pack is always the same bytes, `tar` reads it as
+//! it is), its members' names are refused past what ustar holds or what a
+//! relative path is, and its manifest names every other member's sha256. A
+//! resident's memory folds its newest sealed handoffs, at most
+//! `MEMORY_RECORD_CAP` and `MEMORY_PACKET_BYTES` of packets, whole; a
+//! feature-map slice is the features the contract's leases fall in.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use spawn_core::coord::{
+    Canonical, FileLockLease, HandoffPacket, LeaseMode, LeasePath, RepoPath, Sha256,
+};
+
+use super::super::context_files::referenced;
+use super::super::context_pack::{
+    BUNDLE, CONTRACT, ContextPack, FEATURE_SLICE, MANIFEST, MEMORY, MEMORY_PACKET_BYTES,
+    MEMORY_RECORD_CAP, PACK_VERSION, ResidentMemory, feature_slice, record_entry, unpack, ustar,
+};
+use super::context_files::{Scratch, store, stored};
+
+const PACKET: &[u8] =
+    include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-packet.ctx");
+
+/// The golden packet, rebound to `task`, its digest beside it.
+fn packet(task: i64) -> (Sha256, HandoffPacket) {
+    let mut packet = HandoffPacket::decode(PACKET).expect("the golden packet");
+    packet.task = task;
+    (packet.digest().expect("a digest"), packet)
+}
+
+/// [`packet`] grown past 40 KiB by `touched` paths of its own.
+fn heavy(task: i64) -> (Sha256, HandoffPacket) {
+    let (_, mut packet) = packet(task);
+    packet.touched = (0..1500)
+        .map(|n| {
+            RepoPath::new(format!("src/generated/task_{task}/file_{n:05}.rs")).expect("a path")
+        })
+        .collect();
+    (packet.digest().expect("within its cap"), packet)
+}
+
+fn dir(path: &str) -> FileLockLease {
+    FileLockLease {
+        path: LeasePath::Dir(RepoPath::new(path).expect("a path")),
+        mode: LeaseMode::Exclusive,
+    }
+}
+
+#[test]
+fn a_contracted_pack_names_its_contract_bundle_and_records_and_a_manifest_of_them() {
+    let scratch = Scratch::new("pack-entries");
+    let cas = store(&scratch);
+    let held = stored(&cas, 701, "pack");
+    let pack = ContextPack::contracted(701, &held, &cas).expect("a pack");
+    assert!(pack.contracted_pack());
+    let entries = pack.entries();
+    let mut expected: BTreeSet<String> = [CONTRACT, BUNDLE, MANIFEST]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    expected.insert(record_entry(&held.digest));
+    for digest in referenced(&held) {
+        expected.insert(record_entry(&digest));
+    }
+    assert_eq!(entries.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(Sha256::of(&entries[CONTRACT]), held.digest);
+    assert_eq!(entries[CONTRACT], entries[&record_entry(&held.digest)]);
+    assert_eq!(
+        Sha256::of(&entries[BUNDLE]),
+        held.contract.context.bundle,
+        "the bundle the contract names"
+    );
+    // The manifest: version 1 and the sha256 of every other member.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&entries[MANIFEST]).expect("the manifest");
+    assert_eq!(manifest["version"], PACK_VERSION);
+    let digests = manifest["digests"].as_object().expect("its digests");
+    assert_eq!(digests.len(), entries.len() - 1);
+    for (name, bytes) in &entries {
+        if name != MANIFEST {
+            assert_eq!(digests[name], Sha256::of(bytes).to_string(), "{name}");
+        }
+    }
+    // A record the store does not hold: no pack, nothing to send.
+    let mut missing = held.clone();
+    missing.contract.context.bundle = Sha256::of(b"never stored");
+    missing.digest = missing.contract.digest().expect("a digest");
+    let refused = ContextPack::contracted(701, &missing, &cas).expect_err("a record missing");
+    assert!(refused.contains("does not hold"), "{refused}");
+    // Another task's contract is not this task's.
+    assert!(ContextPack::contracted(702, &held, &cas).is_err());
+}
+
+#[test]
+fn the_archive_is_a_deterministic_plain_ustar_of_the_entries() {
+    let scratch = Scratch::new("pack-archive");
+    let cas = store(&scratch);
+    let held = stored(&cas, 703, "archive");
+    let memory = ResidentMemory::fold("agent_resident_r", &[packet(11), packet(12)])
+        .expect("folded")
+        .expect("a memory");
+    let pack = ContextPack::contracted(703, &held, &cas)
+        .expect("a pack")
+        .with_memory(Some(memory.clone()));
+    let archive = pack.archive().expect("an archive");
+    assert_eq!(
+        archive,
+        pack.clone().archive().expect("again"),
+        "the same bytes"
+    );
+    assert_eq!(archive.len() % 512, 0, "whole blocks");
+    let entries = pack.entries();
+    assert_eq!(unpack(&archive).expect("read back"), entries);
+    assert_eq!(entries[MEMORY], memory.memory.bytes);
+    for packet in &memory.packets {
+        assert_eq!(entries[&record_entry(&packet.digest)], packet.bytes);
+    }
+    // Names in order, each header's name its member's: nothing else.
+    let names: Vec<&String> = entries.keys().collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    // A memory-only pack carries no contract: its worker reports in prose.
+    let memory_only = ContextPack::default().with_memory(Some(memory));
+    assert!(!memory_only.contracted_pack());
+    assert!(!memory_only.entries().contains_key(CONTRACT));
+}
+
+/// `tar` reads the archive as it is: the same names and bytes, regular
+/// files only, mode 0644 (what Go's `archive/tar` reads too).
+#[test]
+fn tar_unpacks_the_archive_as_it_is() {
+    let scratch = Scratch::new("pack-tar");
+    let entries = BTreeMap::from([
+        (MANIFEST.to_string(), b"{}".to_vec()),
+        (
+            record_entry(&Sha256::of(b"x")),
+            b"spawn-context-v1\n{}".to_vec(),
+        ),
+        (FEATURE_SLICE.to_string(), vec![b'f'; 1300]),
+        ("empty.json".to_string(), Vec::new()),
+    ]);
+    let archive = ustar(&entries).expect("an archive");
+    let file = scratch.0.join("pack.tar");
+    std::fs::write(&file, &archive).expect("the archive");
+    let out = scratch.0.join("out");
+    std::fs::create_dir_all(&out).expect("a directory");
+    let status = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(&file)
+        .arg("-C")
+        .arg(&out)
+        .status()
+        .expect("tar runs");
+    assert!(status.success());
+    for (name, bytes) in &entries {
+        let path = out.join(name);
+        assert_eq!(&std::fs::read(&path).expect(name), bytes, "{name}");
+        let meta = std::fs::symlink_metadata(&path).expect(name);
+        assert!(meta.is_file(), "{name}");
+    }
+}
+
+#[test]
+fn a_member_name_is_a_short_relative_path_of_plain_components() {
+    let long = "a".repeat(101);
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../x",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a/",
+        "a\\b",
+        "a b",
+        "é.json",
+        long.as_str(),
+    ] {
+        let entries = BTreeMap::from([(bad.to_string(), b"x".to_vec())]);
+        assert!(ustar(&entries).is_err(), "{bad:?}");
+    }
+    let longest = format!("{}/{}.json", "records", "a".repeat(87));
+    assert_eq!(longest.len(), 100);
+    let entries = BTreeMap::from([(longest, b"x".to_vec())]);
+    ustar(&entries).expect("100 bytes fit a ustar name");
+    // A record's entry always fits.
+    assert!(record_entry(&Sha256::of(b"y")).len() < 100);
+}
+
+#[test]
+fn a_memory_folds_the_newest_handoffs_whole_within_its_caps() {
+    assert_eq!(
+        ResidentMemory::fold("agent_resident_r", &[]).expect("folded"),
+        None,
+        "no handoff, no memory"
+    );
+    let sealed: Vec<_> = (1..=12).map(packet).collect();
+    let folded = ResidentMemory::fold("agent_resident_r", &sealed)
+        .expect("folded")
+        .expect("a memory");
+    assert_eq!(folded.packets.len(), MEMORY_RECORD_CAP);
+    let memory = ResidentMemory::decode(&folded.memory.bytes).expect("a canonical record");
+    assert_eq!(folded.memory.digest, memory.digest().expect("a digest"));
+    let tasks: Vec<i64> = memory.handoffs.iter().map(|kept| kept.task).collect();
+    assert_eq!(tasks, (1..=8).collect::<Vec<_>>(), "the newest, in order");
+    for (kept, (digest, packet)) in memory.handoffs.iter().zip(&sealed) {
+        assert_eq!(kept.handoff, *digest);
+        assert_eq!(kept.commit, packet.commit);
+        assert_eq!(kept.summary, packet.summary);
+    }
+    // The same handoffs fold to the same bytes.
+    let again = ResidentMemory::fold("agent_resident_r", &sealed).expect("again");
+    assert_eq!(again.expect("a memory"), folded);
+    // Packets past the byte cap are left out, whole, the oldest first.
+    let heavy: Vec<_> = (1..=6).map(heavy).collect();
+    let sizes: Vec<usize> = heavy
+        .iter()
+        .map(|(_, packet)| packet.encode().expect("bytes").len())
+        .collect();
+    let fits = sizes
+        .iter()
+        .scan(0, |total, size| {
+            *total += size;
+            Some(*total)
+        })
+        .take_while(|total| *total <= MEMORY_PACKET_BYTES)
+        .count();
+    assert!(fits < heavy.len(), "the case reaches the cap: {sizes:?}");
+    let cut = ResidentMemory::fold("agent_resident_r", &heavy)
+        .expect("folded")
+        .expect("a memory");
+    assert_eq!(cut.packets.len(), fits);
+    let carried: usize = cut.packets.iter().map(|packet| packet.bytes.len()).sum();
+    assert!(carried <= MEMORY_PACKET_BYTES);
+    // A packet that does not rebuild to its digest is refused.
+    let (_, other) = packet(99);
+    let forged = [(Sha256::of(b"forged"), other)];
+    assert!(ResidentMemory::fold("agent_resident_r", &forged).is_err());
+}
+
+#[test]
+fn a_feature_slice_is_the_features_the_leases_fall_in() {
+    let registry = serde_json::json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "z-deliver", "title": "Delivery", "kind": "capability", "summary": "s",
+             "files": ["crates/spawn-cli/src/deliver/mod.rs"], "relations": []},
+            {"id": "a-gate", "title": "Gate", "kind": "capability", "summary": "g",
+             "files": ["crates/spawn-gate/src/lib.rs", "**/*.rs"]},
+            {"id": "m-web", "title": "Web", "kind": "domain", "summary": "w",
+             "files": ["web/app.ts"]},
+        ]
+    })
+    .to_string();
+    let leases: BTreeSet<FileLockLease> = [dir("crates")].into();
+    let slice = feature_slice(registry.as_bytes(), &leases).expect("a slice");
+    let parsed: serde_json::Value = serde_json::from_slice(&slice.bytes).expect("JSON");
+    assert_eq!(slice.digest, Sha256::of(&slice.bytes));
+    assert_eq!(parsed["version"], PACK_VERSION);
+    let ids: Vec<&str> = parsed["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .map(|feature| feature["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(ids, ["a-gate", "z-deliver"], "by id, the leased ones only");
+    assert!(
+        parsed["features"][1].get("relations").is_none(),
+        "the slice's fields only"
+    );
+    let elsewhere: BTreeSet<FileLockLease> = [dir("docs")].into();
+    assert_eq!(feature_slice(registry.as_bytes(), &elsewhere), None);
+    assert_eq!(feature_slice(b"not json", &leases), None);
+    // Written here as it is sent: a pack with a slice names it.
+    let pack = ContextPack::default().with_feature_slice(Some(slice.clone()));
+    assert_eq!(pack.entries()[FEATURE_SLICE], slice.bytes);
+}

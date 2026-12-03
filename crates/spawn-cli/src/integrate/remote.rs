@@ -1774,6 +1774,21 @@ impl Artifacts {
         self.put_file(&scratch, stopped)
     }
 
+    /// `bytes` (a context pack's archive, made in memory) as an artifact,
+    /// through a scratch file of this directory ([`Self::put_file`]).
+    pub(super) fn put_bytes(
+        &self,
+        bytes: &[u8],
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        let scratch = self.scratch("bytes")?;
+        if let Err(error) = std::fs::write(&scratch, bytes) {
+            let _ = std::fs::remove_file(&scratch);
+            return Err(format!("{}: {error}", scratch.display()));
+        }
+        self.put_file(&scratch, stopped)
+    }
+
     /// [`Self::put_open_copy`] of `file`, opened here.
     #[cfg(test)]
     pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
@@ -3967,6 +3982,24 @@ fn believe_reject_of(fallback: Fallback, text: Option<&str>) -> Result<bool, Str
 /// publishes an agent's base through (AR-5C §3.4).
 pub(super) fn spool_from(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
     spool_of(lookup)
+}
+
+/// A remote agent's context pack (Phase 2A: its deterministic ustar
+/// `archive`, [`crate::deliver::ContextPack::archive`]) published where the
+/// gateway reads artifacts, as an agent's baseline is (`lookup`'s shared
+/// directory, or the admin bridge staging under `root`): the grant's
+/// `context_pack` entry, its digest the one the agent's inputs name.
+pub(crate) fn publish_context_pack(
+    root: &Path,
+    archive: &[u8],
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<ArtifactUrl, String> {
+    let artifacts = match spool_from(lookup)? {
+        Spool::Shared { artifacts, .. } => Artifacts::new(artifacts),
+        Spool::Bridge(bridge) => Artifacts::bridged(root.join(".remote-agent"), bridge),
+    };
+    let published = artifacts.put_bytes(archive, &|| false)?;
+    Ok(published.url(ArtifactRole::ContextPack))
 }
 
 /// The repository's name a node's mirror has for `mirror` (a gate's and an

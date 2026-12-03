@@ -7,7 +7,9 @@
 //! reads the tasks that are `revise` with a completed, unattended agent job
 //! and no open return lock ([`PostgresStore::remote_agent_revisions_waiting`])
 //! and re-dispatches them through the same [`crate::agent_jobs::dispatch`]
-//! path a CLI call uses, preserving the prior engine, model and timeout.
+//! path a CLI call uses, preserving the prior engine, model and timeout. A
+//! contracted (file-leased) task is one of them (Phase 2A): it goes back
+//! with its context pack, and its handoff is sealed from what it returns.
 //!
 //! The per-`(task, revisions)` state here bounds the retries:
 //!

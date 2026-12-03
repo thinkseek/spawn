@@ -123,6 +123,21 @@ select e.kind -> 'detail' -> 'record' -> 'handoff'
    and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $1
  order by e.session_seq limit 1";
 
+/// The latest `$2` sealed handoffs of agent `$1`'s tasks, newest first, with
+/// the digest each `task.reported` names: what a resident's portable memory
+/// folds (Phase 2A).
+const AGENT_HANDOFFS: &str = r"
+select e.kind -> 'detail' -> 'record' ->> 'handoff_digest',
+       e.kind -> 'detail' -> 'record' -> 'handoff'
+  from mission_tasks k
+  join spawn_events e
+    on e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+   and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+   and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
+ where k.agent_id = $1
+ order by e.session_seq desc limit $2";
+
 /// Mission `$1`'s first source; null when it names none.
 const MISSION_SOURCE: &str = "select m.sources ->> 0 from mission_missions m where m.id = $1";
 
@@ -307,6 +322,37 @@ impl PostgresStore {
             )));
         }
         Ok(Some(record))
+    }
+
+    /// The latest `limit` handoffs sealed for agent `agent`'s tasks, newest
+    /// first, each with its digest: what a resident's portable memory folds
+    /// (Phase 2A). A handoff whose bytes do not rebuild to the digest its
+    /// record names is refused, so the memory holds the packets sealed.
+    pub fn agent_sealed_handoffs(
+        &self,
+        agent: &str,
+        limit: usize,
+    ) -> Result<Vec<(Sha256, HandoffPacket)>, StoreError> {
+        let limit = i64::try_from(limit)
+            .map_err(|error| StoreError::Backend(format!("a handoff limit: {error}")))?;
+        self.query(AGENT_HANDOFFS, &[&agent, &limit])?
+            .iter()
+            .map(|row| {
+                let recorded: Option<String> = row.get(0);
+                let packet: HandoffPacket = parse("handoff", row.get(1))?;
+                let rebuilt = packet
+                    .digest()
+                    .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
+                if recorded.as_deref() != Some(rebuilt.to_string().as_str()) {
+                    return Err(StoreError::Backend(format!(
+                        "task {}'s handoff recorded as {} rebuilds as {rebuilt}",
+                        packet.task,
+                        recorded.unwrap_or_default()
+                    )));
+                }
+                Ok((rebuilt, packet))
+            })
+            .collect()
     }
 
     /// Mission `mission`'s first source, none when it names none: what a
