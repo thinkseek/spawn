@@ -149,6 +149,69 @@ pub(super) const TICKET_BODY_REFUSE_DEADLINE: Duration = Duration::from_millis(5
 /// unbounded frame must not grow the session memory without bound.
 const MAX_CLIENT_BUF: usize = 128 * 1024;
 
+/// R16-1 (Codex High CR R14 sole P2): total bytes discarded from a client
+/// socket whose WebSocket decode direction was fatally aborted, while the
+/// session drains the kernel receive queue before the orderly FIN close.
+/// Without this drain, dropping the socket with unread bytes queued makes
+/// Linux `tcp_close()` emit RST, which can wipe the just-flushed
+/// `Close(1002)` / preserved `Data` + `Close(1000)` tail still in the peer's
+/// receive buffer. The cap bounds memory/time for a peer that keeps flooding
+/// garbage after the abort; the `CLOSE_GRACE` poll deadline bounds wall time.
+const MAX_ABORT_DRAIN_BYTES: usize = 1024 * 1024;
+
+/// Verdict of one bounded post-abort client drain read (R16-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbortDrain {
+    /// The client sent TCP FIN (`read == 0`) or the socket reported a fatal
+    /// read error: the receive queue is at EOF and the socket can close
+    /// orderly.
+    Eof,
+    /// No bytes are ready right now (`WouldBlock`/`Interrupted`) or the call's
+    /// scratch slice was exhausted with more bytes possibly queued: the loop
+    /// should `poll()` for `PollFlags::IN` and call again.
+    Pending,
+    /// The cumulative [`MAX_ABORT_DRAIN_BYTES`] discard cap was reached.
+    Capped,
+}
+
+/// Discard up to `scratch.len()` bytes from an aborted client socket directly
+/// into `scratch` — the bytes are NEVER fed to the WebSocket decoder (the
+/// protocol direction is dead). At most [`MAX_ABORT_DRAIN_BYTES`] are
+/// discarded cumulatively via `total_drained`. The session socket is
+/// non-blocking (set at the transport admit), so a ready-less read returns
+/// `WouldBlock` instead of stalling the loop.
+fn drain_aborted_client(
+    client: &mut std::net::TcpStream,
+    scratch: &mut [u8],
+    total_drained: &mut usize,
+) -> AbortDrain {
+    let cap_left = MAX_ABORT_DRAIN_BYTES.saturating_sub(*total_drained);
+    if cap_left == 0 {
+        return AbortDrain::Capped;
+    }
+    let read_len = scratch.len().min(cap_left);
+    match client.read(&mut scratch[..read_len]) {
+        Ok(0) => AbortDrain::Eof,
+        Ok(read) => {
+            *total_drained = total_drained.saturating_add(read);
+            if *total_drained >= MAX_ABORT_DRAIN_BYTES {
+                AbortDrain::Capped
+            } else {
+                // A full requested slice means more bytes may be queued; a
+                // short read with no EOF is also "more later" on a
+                // non-blocking socket. The caller re-polls and re-drains.
+                AbortDrain::Pending
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => AbortDrain::Pending,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => AbortDrain::Pending,
+        // A reset/timeout/other fatal socket error ends the drain: closing
+        // the socket is the only remaining action and the session exit path
+        // still flushes its terminal frame first.
+        Err(_) => AbortDrain::Eof,
+    }
+}
+
 /// R14 M4: the exact length to request from one `client.read` inside a
 /// cap-aware read turn. Three independent limits apply:
 ///
@@ -2747,19 +2810,23 @@ fn note_write_progress(written: usize, pending: usize, since: &mut Option<Instan
 /// Inputs to [`session_poll_interest`], grouped so the pure mask matrix stays
 /// table-testable without a long bool parameter list. The independent R6
 /// P2-2/P2-3 session states (FIN, close sent, herdr EOF/dead, herdr outbound
-/// pending) each map one-to-one to a mask arm in the table test; R15-3 adds
-/// the fatal client-protocol-abort state as the sixth bool, so collapsing
-/// them into enums would obscure the parity coverage.
+/// pending) each map one-to-one to a mask arm in the table test; R15-3 added
+/// the fatal client-protocol-abort state and R16-1 refines it into the
+/// drain-cap latch so the post-abort receive queue keeps being polled/drained
+/// until the peer FIN or the 1 MiB cap.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SessionPollState {
     /// The client's write side reached EOF (TCP FIN seen).
     client_read_eof: bool,
-    /// R15-3: a fatal client WS parse error was handled; the client decode
-    /// direction is permanently aborted for this session. `IN` interest is
-    /// dropped (no further reads/poll wakeups on client bytes) while `OUT`
-    /// stays whenever the terminal Close is still queued.
-    client_protocol_aborted: bool,
+    /// R16-1: the post-abort discard drain reached
+    /// [`MAX_ABORT_DRAIN_BYTES`]. `IN` interest is dropped (the session gives
+    /// up draining and exits through the capped arm) while `OUT` stays
+    /// whenever the terminal Close tail is still queued. While the drain is
+    /// still active (`false`) client `IN` REMAINS requested so poll wakes on
+    /// the remaining unread kernel bytes / peer FIN and they are consumed
+    /// cleanly (no busy-spin: poll waits on the 200 ms tick / grace bound).
+    client_abort_drain_capped: bool,
     /// [`WsOut::pending_bytes`] at the top of the iteration.
     client_out_bytes: usize,
     /// A WS close has been sent (our own or an echoed client close).
@@ -2777,11 +2844,13 @@ struct SessionPollState {
 /// Returns `(client_events, herdr_events, push_herdr)`:
 ///
 /// * the client fd carries `IN` unless the client already half-closed its
-///   write side OR the client decode direction was aborted by a fatal
-///   protocol error (R15-3: after the terminal Close is armed there must be
-///   no further client reads/poll wakeups through the close grace), and
-///   carries `OUT` whenever the browser queue has pending bytes (the
-///   terminal Close tail must keep draining in both cases);
+///   write side OR the R16-1 post-abort discard drain hit its 1 MiB cap
+///   (after a fatal protocol error the decode direction is dead but the
+///   receive queue is still drained via `drain_aborted_client` while `IN`
+///   stays active, so unread bytes and the peer FIN are consumed before the
+///   orderly FIN close — preventing a Linux RST that would wipe the
+///   terminal Close tail); it carries `OUT` whenever the browser queue has
+///   pending bytes (the terminal Close tail must keep draining in all cases);
 /// * the herdr fd carries `IN` only while no close is in flight, the stream
 ///   is not at EOF, and the browser queue is below [`OUTPUT_HIGH_WATER`]
 ///   (backpressure) — and its `OUT` is requested whenever a close/credit
@@ -2789,14 +2858,14 @@ struct SessionPollState {
 fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool) {
     let SessionPollState {
         client_read_eof,
-        client_protocol_aborted,
+        client_abort_drain_capped,
         client_out_bytes,
         close_sent,
         herdr_eof,
         herdr_dead,
         herdr_outbound_pending,
     } = state;
-    let client_events = (if client_read_eof || client_protocol_aborted {
+    let client_events = (if client_read_eof || client_abort_drain_capped {
         PollFlags::empty()
     } else {
         PollFlags::IN
@@ -3000,10 +3069,18 @@ fn run_session(
     let mut client_read_eof = false;
     // R15-3: a fatal client WS parse error has armed the terminal close.
     // The client decode/live-read block is skipped for every later iteration
-    // and the poll mask drops client IN; the session exits as soon as the
-    // terminal Close is flushed instead of re-polling the wedged decoder
-    // through the 2 s CLOSE_GRACE.
+    // (`client_protocol_aborted` latch); the R16-1 teardown below instead
+    // drains the unread kernel receive queue to EOF before the orderly exit
+    // so a Linux RST cannot wipe the flushed Close tail.
     let mut client_protocol_aborted = false;
+    // R16-1: once the terminal Close tail is flushed after an abort, shut the
+    // client WRITE side down once (queues our TCP FIN immediately behind the
+    // Close bytes), then discard remaining client bytes via
+    // `drain_aborted_client` until the peer FIN (`client_read_eof`) or the
+    // 1 MiB cap (`client_abort_drain_capped`).
+    let mut client_write_shutdown = false;
+    let mut abort_drained_bytes: usize = 0;
+    let mut client_abort_drain_capped = false;
     // Stall watchdogs (P1-3): anchors for the two 30 s no-progress windows.
     let mut ack_stall_since: Option<Instant> = None;
     let mut write_stall_since: Option<Instant> = None;
@@ -3169,7 +3246,40 @@ fn run_session(
                     && out.is_flushed()
                     && (!down.wait_echo || client_echoed_close)
                 {
-                    return;
+                    if !client_protocol_aborted {
+                        return;
+                    }
+                    // R16-1 (Codex CR R14 sole P2): fatal-abort orderly
+                    // teardown. The terminal Close — the fresh 1002 or the
+                    // preserved in-flight 1000 — is fully flushed. Queue our
+                    // TCP FIN immediately behind it, then discard the aborted
+                    // client's unread receive queue to EOF (or the 1 MiB cap)
+                    // so the final `drop(client)` is a clean FIN close rather
+                    // than a Linux RST that could wipe the Close tail still in
+                    // the peer's receive buffer.
+                    if !client_write_shutdown {
+                        let _ = client.shutdown(std::net::Shutdown::Write);
+                        client_write_shutdown = true;
+                    }
+                    if !client_read_eof && !client_abort_drain_capped {
+                        match drain_aborted_client(
+                            &mut client,
+                            &mut read_chunk,
+                            &mut abort_drained_bytes,
+                        ) {
+                            AbortDrain::Eof => client_read_eof = true,
+                            AbortDrain::Capped => client_abort_drain_capped = true,
+                            AbortDrain::Pending => {}
+                        }
+                    }
+                    if client_read_eof || client_abort_drain_capped {
+                        return;
+                    }
+                    // Drain still pending (WouldBlock or a full scratch
+                    // slice): fall through to `poll()` with client IN active;
+                    // the post-poll abort-drain arm consumes the rest. Wall
+                    // time is bounded by the 2 s CLOSE_GRACE and the principal
+                    // deadline via `poll_timeout`/checkpoints.
                 }
             }
         }
@@ -3181,7 +3291,7 @@ fn run_session(
         // every 200 ms tick with a meaningless IN).
         let (client_events, herdr_events, push_herdr) = session_poll_interest(SessionPollState {
             client_read_eof,
-            client_protocol_aborted,
+            client_abort_drain_capped,
             client_out_bytes: out.pending_bytes(),
             close_sent,
             herdr_eof: herdr.eof(),
@@ -3395,7 +3505,26 @@ fn run_session(
             // last use (NLL); the terminal close path below takes those locals
             // directly. An explicit `drop(event_ctx)` is a no-op (the context
             // holds only references) and is rejected by clippy::drop_non_drop.
-        } // R15-3: end of the abortable client decode/live-read/sweep region.
+        } else if !client_read_eof
+            && !client_abort_drain_capped
+            && client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        {
+            // R16-1 (Codex CR R14 sole P2): after a fatal abort the decode
+            // region is dead, but the kernel receive queue may still hold
+            // unread malformed bytes and/or the peer FIN — especially when
+            // the bad input spans multiple 16 KiB reads or arrives without an
+            // immediate FIN. Discard them straight into the scratch (never the
+            // decoder) so the eventual socket drop is an orderly FIN close
+            // instead of a Linux RST that could wipe the flushed Close tail.
+            // This arm runs even while `out` is still flushing the terminal
+            // frame; `poll` level-triggering plus the 200 ms tick keeps it
+            // busy-spin-free and the CLOSE_GRACE/deadline bounds wall time.
+            match drain_aborted_client(&mut client, &mut read_chunk, &mut abort_drained_bytes) {
+                AbortDrain::Eof => client_read_eof = true,
+                AbortDrain::Capped => client_abort_drain_capped = true,
+                AbortDrain::Pending => {}
+            }
+        } // R16-1: end of the post-poll post-abort receive drain arm.
 
         if let Some(error) = protocol_failure.take() {
             // R15-3: arm the one-way client abort before the close machinery:
@@ -3449,6 +3578,20 @@ fn run_session(
                 // clean FIN drop.
                 if deadline_expired(deadline) {
                     expire_session(client, herdr);
+                    return;
+                }
+                // R16-1: make the orderly write-side FIN explicit before the
+                // ordinary drop. This is the exit used when the post-abort
+                // drain observed the peer FIN in the post-poll arm after the
+                // terminal Close tail was flushed (the loop-top checkpoint
+                // may already have issued this shutdown and latched the flag);
+                // for a plain client half-close it is the same clean FIN the
+                // drop would have sent, just ordered immediately after the
+                // last flushed byte. This arm returns at once, so the flag is
+                // not latched here (the checkpoint arm owns the cross-iteration
+                // latch).
+                if !client_write_shutdown {
+                    let _ = client.shutdown(std::net::Shutdown::Write);
                 }
                 return;
             }
@@ -4306,8 +4449,11 @@ mod tests {
         }
     }
 
-    // R15-3: the mask table gained the client_protocol_aborted rows; the
-    // pure matrix is intentionally one exhaustive table.
+    // R15-3 added the fatal-abort mask rows; R16-1 refines them to the
+    // drain-cap latch (`client_abort_drain_capped`): while the post-abort
+    // receive drain is active client IN stays requested so unread bytes/FIN
+    // are consumed orderly; only the cap (or a real FIN) drops IN. The pure
+    // matrix is intentionally one exhaustive table.
     #[allow(clippy::too_many_lines)]
     #[test]
     fn r6_session_poll_interest_mask_table() {
@@ -4349,27 +4495,44 @@ mod tests {
         });
         assert_eq!(client_events, IN | OUT);
 
-        // R15-3: a fatal client parse error aborts the client direction.
-        // With no queued output the client fd carries NO interest at all
-        // (IN dropped like a half-close; no OUT), so the loop cannot wake on
-        // the wedged client through the close grace.
+        // R16-1: after a fatal parse abort the decode direction is dead but
+        // the orderly teardown still drains the kernel receive queue. While
+        // the drain is active (not EOF, cap not reached) client IN MUST stay
+        // requested: poll wakes on the remaining malformed bytes / peer FIN
+        // and `drain_aborted_client` consumes them, preventing the RST that
+        // would otherwise wipe the flushed Close tail.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_protocol_aborted: true,
+            client_abort_drain_capped: false,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, IN);
+        // Active drain with the terminal Close still queued asks for both
+        // read (drain) and write (Close flush) readiness.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_abort_drain_capped: false,
+            client_out_bytes: 1,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, IN | OUT);
+        // Reaching the 1 MiB discard cap drops IN (the session exits through
+        // the capped arm); with no queued output the fd carries no interest.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_abort_drain_capped: true,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, EMPTY);
-        // The terminal Close still queued for flush keeps OUT even though IN
-        // is gone; once flushed the run_session exit verdict returns.
+        // The terminal Close still queued for flush keeps OUT even after the
+        // cap dropped IN; once flushed the run_session exit verdict returns.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
-            client_protocol_aborted: true,
+            client_abort_drain_capped: true,
             client_out_bytes: 1,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, OUT);
-        // Abort plus a real FIN combines the same IN omission.
+        // A real FIN plus the cap combines the same IN omission.
         let (client_events, _, _) = session_poll_interest(SessionPollState {
             client_read_eof: true,
-            client_protocol_aborted: true,
+            client_abort_drain_capped: true,
             ..SessionPollState::default()
         });
         assert_eq!(client_events, EMPTY);
@@ -7270,8 +7433,15 @@ mod tests {
 
     // ───────────── R15-3: fatal client parse abort must exit promptly ─────────────
 
-    /// Collect every byte a browser peer receives until EOF/reset/timeout.
-    fn r15_spawn_wire_collector(browser: std::net::TcpStream) -> std::thread::JoinHandle<Vec<u8>> {
+    /// Collect every byte a browser peer receives until a STRICT orderly EOF
+    /// (`Ok(0)`). R16-1: a read timeout, `ConnectionReset`, `TimedOut` or
+    /// any other I/O error is returned as `Err` — the old `_ => break`
+    /// swallowed RST/timeout and let tests pass even when the session tore
+    /// the socket down with an RST over unread receive bytes. `Interrupted`
+    /// is retried.
+    fn r15_spawn_wire_collector(
+        browser: std::net::TcpStream,
+    ) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
         let mut stream = browser;
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -7281,23 +7451,30 @@ mod tests {
             let mut chunk = [0_u8; 8192];
             loop {
                 match stream.read(&mut chunk) {
-                    Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
-                    _ => break,
+                    Ok(0) => return Ok(seen),
+                    Ok(read) => seen.extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        // Retry the read: the match arm completing naturally
+                        // repeats the loop (an explicit `continue` would be
+                        // redundant here and trips clippy::needless_continue).
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            seen
         })
     }
 
     /// Read the browser wire on a dedicated thread; the first time `trigger`
     /// appears in the accumulated server bytes, write `malformed` through a
     /// cloned writer (the fatal client bytes standing in for a missing Close
-    /// echo), then keep collecting until EOF/timeout.
+    /// echo), then keep collecting until a STRICT orderly EOF. Returns
+    /// `io::Result<Vec<u8>>` so a `ConnectionReset`/timeout surfaces as a
+    /// test failure instead of being swallowed (R16-1).
     fn r15_spawn_malformed_after_close_reader(
         mut browser: std::net::TcpStream,
         trigger: &[u8],
         malformed: &[u8],
-    ) -> std::thread::JoinHandle<Vec<u8>> {
+    ) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
         let mut writer = browser
             .try_clone()
             .expect("clone browser writer for the malformed reply");
@@ -7312,18 +7489,23 @@ mod tests {
             let mut sent = false;
             loop {
                 match browser.read(&mut chunk) {
-                    Ok(read) if read > 0 => {
+                    Ok(0) => return Ok(seen),
+                    Ok(read) => {
                         seen.extend_from_slice(&chunk[..read]);
                         if !sent && r6_contains(&seen, &trigger) {
                             sent = true;
-                            let _ = writer.write_all(&malformed);
-                            let _ = writer.flush();
+                            writer.write_all(&malformed)?;
+                            writer.flush()?;
                         }
                     }
-                    _ => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        // Retry the read: the match arm completing naturally
+                        // repeats the loop (an explicit `continue` would be
+                        // redundant here and trips clippy::needless_continue).
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            seen
         })
     }
 
@@ -7386,7 +7568,10 @@ mod tests {
              elapsed={elapsed:?}"
         );
 
-        let seen = reader.join().expect("wire collector joined");
+        let seen = reader
+            .join()
+            .expect("wire collector joined")
+            .expect("collector must observe a strict orderly Ok(0) EOF, not RST/timeout");
         let messages = r7_parse_ws_messages(&seen);
         let closes: Vec<(u16, Vec<u8>)> = messages
             .iter()
@@ -7500,7 +7685,10 @@ mod tests {
              promptly instead of waiting out CLOSE_GRACE; elapsed={elapsed:?}"
         );
 
-        let seen = reader.join().expect("trigger reader thread joined");
+        let seen = reader
+            .join()
+            .expect("trigger reader thread joined")
+            .expect("trigger reader must observe a strict orderly Ok(0) EOF, not RST/timeout");
         let messages = r7_parse_ws_messages(&seen);
         let closes: Vec<(u16, Vec<u8>)> = messages
             .iter()
@@ -7543,5 +7731,384 @@ mod tests {
         );
         drop(recorded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────────── R16-1: orderly TCP teardown after fatal abort ─────────────
+
+    /// R16-1 deterministic burst driver. The thread owns the browser read
+    /// side and a cloned write handle. Until `trigger` appears in the
+    /// accumulated server wire it only reads; the first match makes it write
+    /// `burst` in two write boundaries (the fatal frame first, the trailing
+    /// bulk second) and, when `fin_after_burst`, half-close the browser write
+    /// side so the server's post-abort drain reaches `Ok(0)`. Collection
+    /// continues until a STRICT orderly EOF; any read error (including a
+    /// `ConnectionReset` from an RST teardown) is returned as `Err` instead
+    /// of being swallowed.
+    fn r16_spawn_burst_reader(
+        mut browser: std::net::TcpStream,
+        trigger: Vec<u8>,
+        burst: Vec<u8>,
+        fin_after_burst: bool,
+    ) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
+        let mut writer = browser
+            .try_clone()
+            .expect("clone browser writer for the R16 burst");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("R16 burst reader read timeout");
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let mut fired = false;
+            loop {
+                match browser.read(&mut chunk) {
+                    Ok(0) => return Ok(seen),
+                    Ok(read) => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if !fired && r6_contains(&seen, &trigger) {
+                            fired = true;
+                            let frame_len = 7.min(burst.len());
+                            writer.write_all(&burst[..frame_len])?;
+                            writer.write_all(&burst[frame_len..])?;
+                            writer.flush()?;
+                            if fin_after_burst {
+                                writer.shutdown(std::net::Shutdown::Write)?;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        // Retry the read: the match arm completing naturally
+                        // repeats the loop (an explicit `continue` would be
+                        // redundant here and trips clippy::needless_continue).
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+    }
+
+    /// R16-1 tooth (a): a queued herdr Data frame reaches the browser BEFORE
+    /// the fatal 1002. The peer then bursts an unmasked malformed frame plus
+    /// 64 KiB of trailing garbage spanning multiple 16 KiB reads and sends
+    /// FIN. The session must flush Data then `Close(1002, "websocket
+    /// protocol error")`, drain the still-queued trailing bytes to the peer
+    /// EOF, and return under 500 ms; the browser collector must observe a
+    /// strict `Ok(0)` EOF with no RST.
+    #[test]
+    fn r16_run_session_split_burst_drains_orderly_eof_with_1002() {
+        use std::net::TcpListener;
+
+        const MARKER: &[u8] = b"R16-T1-QUEUED-DATA-BEFORE-1002-0001";
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            conn.write_all(&r6_mock_wire_frame(7, 0, MARKER))
+                .expect("mock writes the queued channel-7 Data marker");
+            conn.flush().expect("mock flushes the queued Data");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "r16-a", 80, 24)
+            .expect("HerdrAttachStream::open against R16-a mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        // Fatal unmasked TEXT frame ("hello") + exactly 64 KiB trailing
+        // garbage: ~65.5 KiB of input spans four 16 KiB read chunks.
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&[0x81, 0x05, b'h', b'e', b'l', b'l', b'o']);
+        let trailing = vec![0x5A_u8; 64 * 1024];
+        burst.extend_from_slice(&trailing);
+
+        let reader = r16_spawn_burst_reader(browser, MARKER.to_vec(), burst, true);
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "r16-a",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "R16-a abort+drain must exit under 500 ms; elapsed={elapsed:?}"
+        );
+
+        let seen = reader
+            .join()
+            .expect("R16-a burst reader thread joined")
+            .expect(
+                "R16-a browser wire must end with a strict orderly Ok(0) EOF \
+                     (no ConnectionReset/timeout)",
+            );
+        let messages = r7_parse_ws_messages(&seen);
+
+        let data_pos = messages.iter().position(|message| {
+            matches!(message, R7WsMessage::Binary(payload) if payload.as_slice() == MARKER)
+        });
+        assert!(
+            data_pos.is_some(),
+            "the queued marker Data must reach the browser as one Binary message: \
+             messages={messages:?}"
+        );
+        let close_pos = messages
+            .iter()
+            .position(|message| matches!(message, R7WsMessage::Close(..)))
+            .expect("exactly the terminal Close must be present");
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    R7WsMessage::Close(code, reason) => Some((*code, reason.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![(CLOSE_PROTOCOL, b"websocket protocol error".to_vec())],
+            "the split fatal burst must produce exactly Close(1002, protocol error): \
+             wire={seen:?}"
+        );
+        assert!(
+            data_pos.unwrap() < close_pos,
+            "queued Data must be ordered BEFORE the 1002 Close: messages={messages:?}"
+        );
+        assert!(
+            seen.windows(4)
+                .any(|window| window == [0x88, 0x1A, 0x03, 0xEA]),
+            "the 1002 Close header/code must be on the wire: tail={:?}",
+            &seen[seen.len().saturating_sub(40)..]
+        );
+        assert!(
+            seen.ends_with(b"websocket protocol error"),
+            "the 1002 reason must be the final server bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(40)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("R16-a mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the session must record a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R16-1 tooth (b): ≥128 KiB of queued Data frames and the empty-reason
+    /// `Close(1000)` (PreserveQueued) are already on the wire when the peer
+    /// observes the 1000 trigger and answers with a 64 KiB split malformed
+    /// burst plus FIN. The abort must keep the ORIGINAL single 1000 (no
+    /// duplicate 1002), the browser must reassemble all 128 KiB of Data, and
+    /// the drain must reach strict EOF with no RST; `run_session` returns
+    /// under 1 s.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn r16_run_session_128k_data_preserved_1000_then_64k_malformed_strict_eof() {
+        use std::net::TcpListener;
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            // 128 KiB of channel-7 Data (the session fragments it into eight
+            // 16 KiB WS continuation frames), THEN the empty herdr Close that
+            // becomes the preserved empty-reason 1000.
+            let data = vec![0x5A_u8; 128 * 1024];
+            conn.write_all(&r6_mock_wire_frame(7, 0, &data))
+                .expect("mock writes 128 KiB channel-7 Data");
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty herdr Close after Data");
+            conn.flush().expect("mock flushes Data and Close");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "r16-b", 80, 24)
+            .expect("HerdrAttachStream::open against R16-b mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        // Malformed reply sent only after the reader observes the empty 1000
+        // (`88 02 03 E8`): an unmasked frame + garbage + 64 KiB trailing.
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&[0x81, 0x03, b'x', b'y', b'z']);
+        burst.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let trailing = vec![0xA5_u8; 64 * 1024];
+        burst.extend_from_slice(&trailing);
+
+        let reader =
+            r16_spawn_burst_reader(browser, [0x88, 0x02, 0x03, 0xE8].to_vec(), burst, true);
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "r16-b",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "R16-b preserved-1000 drain must exit under 1 s; elapsed={elapsed:?}"
+        );
+
+        let seen = reader
+            .join()
+            .expect("R16-b burst reader thread joined")
+            .expect(
+                "R16-b browser wire must end with a strict orderly Ok(0) EOF \
+                     (no ConnectionReset/timeout)",
+            );
+        let messages = r7_parse_ws_messages(&seen);
+
+        let binary: Vec<&Vec<u8>> = messages
+            .iter()
+            .filter_map(|message| match message {
+                R7WsMessage::Binary(payload) => Some(payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            binary.len(),
+            1,
+            "the 128 KiB Data must reassemble into exactly one Binary message: \
+             messages={messages:?}"
+        );
+        assert_eq!(binary[0].len(), 128 * 1024, "reassembled Data length");
+        assert!(
+            binary[0].iter().all(|byte| *byte == 0x5A),
+            "reassembled Data payload must be the full 128 KiB pattern"
+        );
+
+        let closes: Vec<(u16, Vec<u8>)> = messages
+            .iter()
+            .filter_map(|message| match message {
+                R7WsMessage::Close(code, reason) => Some((*code, reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closes,
+            vec![(CLOSE_NORMAL, Vec::<u8>::new())],
+            "the single Close must remain the preserved empty-reason 1000 \
+             (no duplicate 1002): messages={messages:?} wire={seen:?}"
+        );
+        assert!(
+            seen.ends_with(&[0x88, 0x02, 0x03, 0xE8]),
+            "the 1000 Close must stay the final server wire bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+        assert!(
+            !seen
+                .windows(4)
+                .any(|window| window == [0x88, 0x1A, 0x03, 0xEA]),
+            "no 1002 Close may be appended after the preserved 1000: wire={seen:?}"
+        );
+
+        drop(herdr);
+        mock.join().expect("R16-b mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the session must acknowledge the herdr Close with a channel-7 WIRE_CLOSE: \
+             {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R16-1 tooth (c): the direct drain helper discards into the scratch,
+    /// returns `Capped` at EXACTLY [`MAX_ABORT_DRAIN_BYTES`] cumulative bytes
+    /// (no overshoot), short-circuits once the counter is at the cap, and a
+    /// fresh counter drains the leftover bytes plus the peer FIN to `Eof`.
+    #[test]
+    fn r16_drain_aborted_client_caps_at_exactly_one_mib() {
+        use std::net::{Shutdown, TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cap-test listener");
+        let addr = listener.local_addr().expect("cap-test local addr");
+        let mut peer = std::net::TcpStream::connect(addr).expect("connect cap-test peer");
+        let (mut client, _accepted) = listener.accept().expect("accept cap-test client");
+        client
+            .set_nonblocking(true)
+            .expect("cap-test client nonblocking");
+
+        // Feed 1 MiB + 64 bytes from a writer thread so the blocking peer
+        // write cannot fill the loopback buffers and stall before the drain.
+        let writer = std::thread::spawn(move || {
+            let payload = vec![0xAB_u8; MAX_ABORT_DRAIN_BYTES + 64];
+            peer.write_all(&payload)
+                .expect("writer feeds the cap-sized burst");
+            peer.shutdown(Shutdown::Write)
+                .expect("writer sends FIN after the burst");
+        });
+
+        let mut scratch = [0_u8; 4096];
+        let mut drained = 0_usize;
+        let cap_deadline = Instant::now() + Duration::from_secs(10);
+        let mut capped = false;
+        while Instant::now() < cap_deadline {
+            match drain_aborted_client(&mut client, &mut scratch, &mut drained) {
+                AbortDrain::Capped => {
+                    capped = true;
+                    break;
+                }
+                AbortDrain::Eof => panic!("EOF before the 1 MiB cap (drained={drained})"),
+                AbortDrain::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert!(
+            capped,
+            "the drain must reach the 1 MiB cap within the deadline"
+        );
+        assert_eq!(
+            drained, MAX_ABORT_DRAIN_BYTES,
+            "the cap must latch at exactly MAX_ABORT_DRAIN_BYTES with no overshoot"
+        );
+        assert_eq!(
+            drain_aborted_client(&mut client, &mut scratch, &mut drained),
+            AbortDrain::Capped,
+            "a counter already at the cap must short-circuit Capped"
+        );
+
+        // A fresh counter drains the 64 leftover bytes and the peer FIN to
+        // EOF, proving the socket itself stays orderly after the cap latch.
+        let mut rest = 0_usize;
+        let eof_deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_eof = false;
+        while Instant::now() < eof_deadline {
+            match drain_aborted_client(&mut client, &mut scratch, &mut rest) {
+                AbortDrain::Eof => {
+                    saw_eof = true;
+                    break;
+                }
+                AbortDrain::Capped => panic!("the 64-byte remainder must not hit the cap"),
+                AbortDrain::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert!(saw_eof, "the leftover bytes plus FIN must drain to EOF");
+        writer.join().expect("cap-test writer thread joined");
     }
 }
