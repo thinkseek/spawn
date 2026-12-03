@@ -926,14 +926,15 @@ fn serve_requests_with_queue(
         queue_cap,
         "serve-request",
         move |guarded: GuardedRequest| {
-            // R9 P2-3: the bundle stays intact through the handler;
-            // `GuardedRequest::handle` releases the Request before the
-            // in-flight guard decrements, including on a handler panic.
-            guarded.handle(|request| {
-                if let Err(error) = handle_captured(request, &handler) {
-                    eprintln!("serve: {error}");
-                }
-            });
+            // R10 F4: the intact bundle (Request + in-flight guard) enters
+            // the panic boundary and the attach handoff. `handle_captured`
+            // reads the raw route through `GuardedRequest::request`; on
+            // every exit (including a caught panic) the bundle drops
+            // Request-first, so tiny_http's 500 synthesis and the count
+            // release keep their structural order.
+            if let Err(error) = handle_captured(guarded, &handler) {
+                eprintln!("serve: {error}");
+            }
         },
     );
     let mut refusals = Refusals::default();
@@ -946,6 +947,16 @@ fn serve_requests_with_queue(
             Err(error) => {
                 if !queue.close_by(server.stopped_by()) {
                     eprintln!("serve: requests still under way past the deadline are left behind");
+                }
+                // R10 F2: bounded shutdown of the lazy-body shed reapers as
+                // well. Severed/queued cleanups are drained until the door's
+                // deadline; a blocked unsevered drain past it is detached
+                // (its bridge closes with the stopped door) rather than
+                // joining an unbounded FIFO on the receive thread.
+                if !busy.close_by(server.stopped_by()) {
+                    eprintln!(
+                        "serve: lazy-body shed cleanups still pending past the deadline are left behind"
+                    );
                 }
                 // The signal closure only flips the process-wide drain latch
                 // (the detached serve-signals thread cannot gate exit). Wait
@@ -1010,14 +1021,14 @@ fn serve_requests_with_queue(
                 .name("serve-stream".to_string())
                 .spawn(move || {
                     let _slot = slot;
-                    // R9 P2-3: move the whole GuardedRequest in and run the
-                    // handler through `handle`, so the Request is released
-                    // before the in-flight guard on every exit (panic too).
-                    guarded.handle(|request| {
-                        if let Err(error) = handle_captured(request, &shared) {
-                            eprintln!("serve: {error}");
-                        }
-                    });
+                    // R10 F4: move the whole GuardedRequest into the panic
+                    // boundary. For attach routes the bundle travels on into
+                    // `handle_stream` and the `GuardedUpgrade`, keeping the
+                    // in-flight count until the Request/upgraded stream is
+                    // gone on every exit (panic too).
+                    if let Err(error) = handle_captured(guarded, &shared) {
+                        eprintln!("serve: {error}");
+                    }
                 });
             if let Err(error) = spawned {
                 server_error::capture_http(
@@ -1262,19 +1273,34 @@ impl Drop for InFlightGuard {
 /// connection. `request` is declared FIRST so Rust drops the Request (and its
 /// tiny_http writer) before `_in_flight` decrements the per-connection count,
 /// including on unwind and on spawn/offer failure.
-struct GuardedRequest {
+///
+/// R10 F4: the bundle is `pub(super)` and travels intact across the
+/// serve→attach handoff (`handle_api_request` → `attach::handle_route` →
+/// `attach::handle_stream` → the `serve-attach` thread), so the in-flight
+/// count stays held until the upgraded stream bundle
+/// ([`GuardedUpgrade`]) — whose stream field is likewise declared first —
+/// drops after the session.
+pub(super) struct GuardedRequest {
     request: Request,
     _in_flight: InFlightGuard,
 }
 
 impl GuardedRequest {
+    /// Borrow the wrapped [`Request`] for routing/inspection without unwrapping
+    /// the guard (R10 F4 handoff).
+    pub(super) fn request(&self) -> &Request {
+        &self.request
+    }
+
     /// Run `f` with the wrapped [`Request`] while the in-flight guard stays
     /// alive. Because `request` is the first field and is moved into `f`,
     /// the Request (and its tiny_http writer) is released when `f` returns or
     /// unwinds BEFORE `_in_flight` drops and decrements the per-connection
     /// count (R9 P2-3). Every receive-loop ownership path goes through this
     /// method so the drop order is structural rather than hand-ordered.
-    fn handle<F, R>(self, f: F) -> R
+    /// `pub(super)` so the `serve::attach` handoff runs early-error answers
+    /// through the same bundle-preserving path (R10 F4).
+    pub(super) fn handle<F, R>(self, f: F) -> R
     where
         F: FnOnce(Request) -> R,
     {
@@ -1290,6 +1316,76 @@ impl GuardedRequest {
         let result = f(request);
         drop(in_flight_guard);
         result
+    }
+
+    /// Perform the tiny_http WebSocket upgrade while carrying the in-flight
+    /// guard into the returned [`GuardedUpgrade`] (R10 F4). The 101 response
+    /// is written by `Request::upgrade`; the returned boxed ReadWrite stream
+    /// owns tiny_http's upgraded reader/writer and is declared BEFORE the
+    /// guard in [`GuardedUpgrade`], so the stream (and any blocking reader
+    /// teardown) releases before the count decrements.
+    pub(super) fn upgrade<R: std::io::Read>(
+        self,
+        protocol: &str,
+        response: Response<R>,
+    ) -> GuardedUpgrade {
+        let GuardedRequest {
+            request,
+            _in_flight: in_flight_guard,
+        } = self;
+        let stream = request.upgrade(protocol, response);
+        GuardedUpgrade {
+            stream,
+            _in_flight: in_flight_guard,
+        }
+    }
+
+    /// Test-only bundle wrapping a bare real [`Request`] with a fresh
+    /// tracker guard, so attach unit tests can drive
+    /// `run_attach_thread`/`handle_stream` with the same bundle shape as
+    /// production.
+    #[cfg(test)]
+    pub(super) fn test_wrap(request: Request) -> Self {
+        let tracker = Arc::new(ConnectionInFlight::new());
+        Self {
+            request,
+            _in_flight: tracker.enter(u64::MAX),
+        }
+    }
+
+    /// Test-only bundle with a caller-owned tracker and connection id so a
+    /// tooth in `serve::tests` can observe the in-flight count across the
+    /// `GuardedUpgrade` / `handle_stream` handoff (R10 F5). Private to the
+    /// `serve` module tree; the attach test module keeps using
+    /// [`GuardedRequest::test_wrap`].
+    #[cfg(test)]
+    fn test_wrap_tracked(
+        request: Request,
+        tracker: &Arc<ConnectionInFlight>,
+        conn_id: u64,
+    ) -> Self {
+        Self {
+            request,
+            _in_flight: tracker.enter(conn_id),
+        }
+    }
+}
+
+/// The upgraded WebSocket stream paired with the same receive-loop
+/// in-flight guard as its originating [`GuardedRequest`] (R10 F4). `stream`
+/// is the FIRST field: on drop (including panic unwind and early returns)
+/// tiny_http's SequentialWriter/reader and the upgraded socket resources
+/// release before `_in_flight` decrements the per-connection count.
+pub(super) struct GuardedUpgrade {
+    stream: Box<dyn tiny_http::ReadWrite + Send>,
+    _in_flight: InFlightGuard,
+}
+
+impl GuardedUpgrade {
+    /// Mutable access to the upgraded stream for the bounded pipeline-prefix
+    /// drain before the long-lived session takes the leased client socket.
+    pub(super) fn stream_mut(&mut self) -> &mut Box<dyn tiny_http::ReadWrite + Send> {
+        &mut self.stream
     }
 }
 
@@ -1315,22 +1411,79 @@ struct BusyItem {
     abort: transport::TransportAbort,
 }
 
-/// R9 P1-2: a dedicated single-thread reaper for lazy-body shed cleanups.
-/// When a shed request carries a body tiny_http has not buffered
-/// (`Content-Length > 1024`, `Transfer-Encoding`, or `Connection: upgrade`),
-/// dropping its extracted writer can block inside tiny_http's `EqualReader`
-/// drain until the bridge closes. That blocking cleanup must never run on the
-/// shared receive thread (which would stall every other front connection) nor
-/// on a `serve-busy` worker (which other 503s queue behind), so the lazy
-/// bundle is handed to this lazily-spawned `"serve-shed"` thread.
-struct ShedReaper {
-    state: Arc<(Mutex<ShedState>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// R10 F1/F2 (Codex R9 verdict 1 P1 + 1 P2): a bounded multi-reaper pool for
+/// lazy-body shed cleanups. When a shed request carries a body tiny_http has
+/// not buffered (`Content-Length > 1024`, `Transfer-Encoding`, or
+/// `Connection: upgrade`), dropping its extracted writer can block inside
+/// tiny_http's `EqualReader` drain until the bridge closes. That blocking
+/// cleanup must never run on the shared receive thread (which would stall
+/// every other front connection) and a single unbounded FIFO/thread could
+/// let one stalled drain pin every later cleanup. Lazy bundles are therefore
+/// parked in a strictly capped [`ShedState::waiting`] FIFO and drained by up
+/// to [`SHED_REAPERS`] `"serve-shed-N"` threads: a blocked drain on one
+/// reaper cannot stall a severed item taken by another, the queue never
+/// exceeds [`MAX_SHED_QUEUE`] (the oldest genuinely-unsevered item is evicted
+/// under the cap), and shutdown waits for the drains only until the caller
+/// deadline / [`SHED_DROP_GRACE`], then detaches the threads exactly like
+/// [`workers::Workers::close_by`].
+const SHED_REAPERS: usize = 4;
+const MAX_SHED_QUEUE: usize = 64;
+const SHED_DROP_GRACE: Duration = Duration::from_millis(200);
+
+/// One lazy shed bundle plus the abort handle its enqueue decision used. The
+/// abort is carried so a later purge can drop entries whose bridge has since
+/// reached Severed (their `EqualReader` drain then sees immediate EOF).
+struct ShedItem {
+    guarded: GuardedRequest,
+    abort: transport::TransportAbort,
 }
 
 struct ShedState {
-    waiting: VecDeque<GuardedRequest>,
+    waiting: VecDeque<ShedItem>,
+    /// Items currently being cleaned by a reaper thread.
+    active: usize,
     closed: bool,
+}
+
+/// Shared queue/cond state behind [`ShedReaper`] and every reaper worker.
+struct ShedShared {
+    state: Mutex<ShedState>,
+    /// An item was queued, or the pool closed.
+    work: Condvar,
+    /// The queue is empty and no cleanup is active (fully drained).
+    idle: Condvar,
+}
+
+/// RAII active counter: decrements [`ShedState::active`] and wakes the idle
+/// waiter when the pool is fully drained, on both normal return and unwind.
+struct ShedActiveGuard {
+    shared: Arc<ShedShared>,
+}
+
+impl Drop for ShedActiveGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 && state.waiting.is_empty() {
+            self.shared.idle.notify_all();
+        }
+    }
+}
+
+struct ShedReaper {
+    shared: Arc<ShedShared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    closed: bool,
+    /// Test-only deterministic switch: when `true`,
+    /// [`ShedReaper::ensure_reaper_capacity`] never spawns, so the
+    /// enqueue/park/purge/evict state machine is exercised without worker
+    /// threads racing the assertions.
+    #[cfg(test)]
+    fail_spawn: bool,
 }
 
 impl Default for ShedReaper {
@@ -1342,86 +1495,242 @@ impl Default for ShedReaper {
 impl ShedReaper {
     fn new() -> Self {
         Self {
-            state: Arc::new((
-                Mutex::new(ShedState {
+            shared: Arc::new(ShedShared {
+                state: Mutex::new(ShedState {
                     waiting: VecDeque::new(),
+                    active: 0,
                     closed: false,
                 }),
-                Condvar::new(),
-            )),
-            thread: None,
+                work: Condvar::new(),
+                idle: Condvar::new(),
+            }),
+            threads: Vec::new(),
+            closed: false,
+            #[cfg(test)]
+            fail_spawn: false,
         }
     }
 
-    /// Lazily spawn the single `"serve-shed"` thread. Returns `false` when
-    /// the spawn fails; the caller then drops the bundle inline (the R8
-    /// behavior, best-effort).
-    fn ensure_started(&mut self) -> bool {
-        if self.thread.is_some() {
-            return true;
+    /// Spawn at most one additional `"serve-shed-N"` worker while the pool is
+    /// below [`SHED_REAPERS`] and load (`active + queued`) exceeds the number
+    /// of live threads (or no thread exists yet). A spawn failure is logged
+    /// and leaves `threads` unchanged; callers keep an unsevered bundle
+    /// parked rather than dropping it inline (F1 P1).
+    fn ensure_reaper_capacity(&mut self) {
+        #[cfg(test)]
+        if self.fail_spawn {
+            return;
         }
-        let state = Arc::clone(&self.state);
+        if self.threads.len() >= SHED_REAPERS {
+            return;
+        }
+        let need = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.threads.is_empty() || state.active + state.waiting.len() > self.threads.len()
+        };
+        if !need {
+            return;
+        }
+        let index = self.threads.len();
+        let shared = Arc::clone(&self.shared);
         match std::thread::Builder::new()
-            .name("serve-shed".to_string())
-            .spawn(move || Self::run(&state))
+            .name(format!("serve-shed-{index}"))
+            .spawn(move || shared.run())
         {
             Ok(handle) => {
-                self.thread = Some(handle);
-                true
+                self.threads.push(handle);
             }
             Err(error) => {
-                eprintln!("serve: no thread for lazy-body shed reaper: {error}");
-                false
+                eprintln!("serve: no thread for lazy-body shed reaper {index}: {error}");
             }
         }
     }
 
-    fn push(&mut self, guarded: GuardedRequest) {
-        let (lock, cond) = &*self.state;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.waiting.push_back(guarded);
-        cond.notify_one();
+    /// Remove every queued item whose abort has reached Severed and return it
+    /// to the caller. The caller reaps the returned items OUTSIDE the mutex:
+    /// a severed bridge gives the `EqualReader` drain immediate EOF, so the
+    /// cleanup cannot block the receive thread.
+    fn purge_severed(&self) -> Vec<ShedItem> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut purged = Vec::new();
+        let mut kept = VecDeque::with_capacity(state.waiting.len());
+        while let Some(item) = state.waiting.pop_front() {
+            if item.abort.severed() {
+                purged.push(item);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        state.waiting = kept;
+        purged
     }
 
-    fn run(state: &Arc<(Mutex<ShedState>, Condvar)>) {
-        let (lock, cond) = &**state;
+    /// Push one item to the back and wake a worker. Callers then call
+    /// [`Self::ensure_reaper_capacity`].
+    fn push_back(&mut self, item: ShedItem) {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.waiting.push_back(item);
+        }
+        self.shared.work.notify_one();
+    }
+
+    /// Push `item` at the back under the strict [`MAX_SHED_QUEUE`] cap. When
+    /// the queue is already full, pop and return the OLDEST item for the
+    /// caller to drop outside the lock (the new item still takes the back
+    /// slot, so the queue length stays at the cap).
+    fn push_back_evicting_oldest(&mut self, item: ShedItem) -> Option<ShedItem> {
+        let evicted = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let evicted = if state.waiting.len() >= MAX_SHED_QUEUE {
+                state.waiting.pop_front()
+            } else {
+                None
+            };
+            state.waiting.push_back(item);
+            evicted
+        };
+        self.shared.work.notify_one();
+        evicted
+    }
+
+    /// Pop the newest queued item (used only after a spawn failure for an
+    /// already-severed bundle the caller may safely drop inline).
+    fn pop_back(&mut self) -> Option<ShedItem> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiting.pop_back()
+    }
+
+    /// Current queued length (the severed-branch cap decision and tests).
+    fn queue_len(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting
+            .len()
+    }
+
+    /// Bounded shutdown: mark closed, purge/reap severed queued entries, wake
+    /// every worker, and wait for the queue to drain and active cleanups to
+    /// finish until `deadline`. On success all worker threads are joined and
+    /// `true` is returned. On deadline expiry with work pending the threads
+    /// are detached (handles cleared, like [`workers::Workers::close_by`])
+    /// and `false` is returned; blocked drains finish on their own once their
+    /// bridges close.
+    fn close_by(&mut self, deadline: Instant) -> bool {
+        self.closed = true;
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+        }
+        self.shared.work.notify_all();
+        // Severed queued bundles can be reaped immediately on this thread;
+        // this also makes the no-thread / spawn-failure case drain what it
+        // safely can before the emptiness check.
+        let purged = self.purge_severed();
+        for item in purged {
+            item.guarded.handle(|request| drop(request.into_writer()));
+        }
+        if self.threads.is_empty() {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return state.waiting.is_empty() && state.active == 0;
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !state.waiting.is_empty() || state.active > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Detach blocked reapers; never join an unbounded drain.
+                self.threads.clear();
+                return false;
+            }
+            state = self
+                .shared
+                .idle
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        true
+    }
+}
+
+impl ShedShared {
+    /// One reaper worker's life: pop the next item under the lock and count it
+    /// active, then run the blocking writer-drop OUTSIDE the mutex. The active
+    /// guard balances the count on every exit (including panic unwind). The
+    /// worker exits only once the pool is closed AND the queue is empty, so
+    /// queued lazy cleanups are always attempted during a bounded close.
+    fn run(self: &Arc<Self>) {
         loop {
-            let guarded = {
-                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let item = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
-                    if let Some(guarded) = state.waiting.pop_front() {
-                        break guarded;
+                    if let Some(item) = state.waiting.pop_front() {
+                        state.active += 1;
+                        break item;
                     }
                     if state.closed {
-                        // Closed and empty: every queued bundle has been
-                        // popped and released.
                         return;
                     }
-                    state = cond.wait(state).unwrap_or_else(PoisonError::into_inner);
+                    state = self
+                        .work
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
+            };
+            let _active = ShedActiveGuard {
+                shared: Arc::clone(self),
             };
             // `handle` releases the extracted writer (and thus the lazy body
             // reader) before the in-flight guard decrements; a blocked drain
-            // here only occupies the dedicated reaper thread.
-            guarded.handle(|request| drop(request.into_writer()));
+            // here only occupies this one reaper thread.
+            item.guarded.handle(|request| drop(request.into_writer()));
+            drop(item.abort);
         }
     }
 }
 
 impl Drop for ShedReaper {
     fn drop(&mut self) {
-        {
-            let (lock, cond) = &*self.state;
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            cond.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
-            // Drain every queued bundle first (each blocked lazy drain is
-            // unblocked by the transport abort/bridge teardown that `shed`
-            // already requested), then join so `BusyRefusals` drop does not
-            // outlive the cleanups.
-            let _ = handle.join();
+        if !self.closed {
+            let _ = self.close_by(Instant::now() + SHED_DROP_GRACE);
         }
     }
 }
@@ -1534,13 +1843,32 @@ impl BusyRefusals {
         }
     }
 
-    /// Shed one refusal bundle off the receive path (R9 P1-2). Ask the
-    /// transport to sever within 50 ms — the wait is bounded and stays on the
-    /// caller — then release the request's raw writer. A request with no lazy
-    /// body drops O(1) inline; a lazy fixed-length/chunked/upgrade body whose
-    /// `EqualReader` drop may drain the unread body off the bridge is handed
-    /// to the single [`ShedReaper`] thread, so the shared receive thread (and
-    /// the busy workers) never block on a slow/stalled sender.
+    /// Bounded shutdown of both the 503 answer pool and the R10 lazy shed
+    /// reaper. The busy queue is closed (its workers finish answering queued
+    /// items until their own drop); the shed reaper's [`ShedReaper::close_by`]
+    /// drains/purges lazy cleanups until `deadline` and detaches blocked
+    /// reaper threads on expiry. Returns the shed reaper's drained flag.
+    fn close_by(&mut self, deadline: Instant) -> bool {
+        self.queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        self.queue.cond.notify_all();
+        self.shed_reaper.close_by(deadline)
+    }
+
+    /// Shed one refusal bundle off the receive path (R9 P1-2, R10 F1/F2).
+    /// Ask the transport to sever within 50 ms — the wait is bounded and stays
+    /// on the caller — then release the request's raw writer. A request with no
+    /// lazy body drops O(1) inline; a lazy fixed-length/chunked/upgrade body
+    /// whose `EqualReader` drop may drain the unread body off the bridge goes
+    /// through the bounded multi-`ShedReaper` queue. The R10 decision tree
+    /// never inline-drops an UNSEVERED lazy bundle on thread-spawn failure:
+    /// it stays parked and later shed calls purge newly-severed entries and
+    /// retry scaling. Only a genuinely-full queue evicts the oldest
+    /// unsevered item, whose out-of-lock drop is the bounded overflow escape
+    /// (and may block until that connection is severed).
     fn shed(
         &mut self,
         guarded: GuardedRequest,
@@ -1562,11 +1890,52 @@ impl BusyRefusals {
             guarded.handle(|request| drop(request.into_writer()));
             return;
         }
-        if self.shed_reaper.ensure_started() {
-            self.shed_reaper.push(guarded);
-        } else {
-            // Reaper spawn failure: best-effort inline cleanup (R8 behavior).
-            guarded.handle(|request| drop(request.into_writer()));
+        // R10 F2 step (a): purge queued entries whose abort has since
+        // severed. Their bridges give immediate EOF, so reap them here,
+        // outside the reaper mutex.
+        let purged = self.shed_reaper.purge_severed();
+        for item in purged {
+            item.guarded.handle(|request| drop(request.into_writer()));
+        }
+        let item = ShedItem {
+            guarded,
+            abort: abort.clone(),
+        };
+        if severed {
+            // Step (b), severed: queue under the strict cap and scale. If
+            // the queue is full the NEW severed item is dropped inline (its
+            // drain is immediate). If no reaper thread exists after the
+            // spawn attempt (spawn failure), take the just-parked severed
+            // item back and drop it inline — safe because the gate is already
+            // Severed.
+            if self.shed_reaper.queue_len() >= MAX_SHED_QUEUE {
+                item.guarded.handle(|request| drop(request.into_writer()));
+                return;
+            }
+            self.shed_reaper.push_back(item);
+            self.shed_reaper.ensure_reaper_capacity();
+            if self.shed_reaper.threads.is_empty()
+                && let Some(item) = self.shed_reaper.pop_back()
+            {
+                item.guarded.handle(|request| drop(request.into_writer()));
+            }
+            return;
+        }
+        // Step (b), unsevered: push first under the cap and attempt spawn.
+        // If the queue was already full after purge, the oldest item is
+        // evicted and returned for an out-of-lock drop; the new item is
+        // parked at the back. A spawn failure leaves the new item parked —
+        // never take back or inline-drop an unsevered lazy request (F1 P1).
+        let evicted = self.shed_reaper.push_back_evicting_oldest(item);
+        self.shed_reaper.ensure_reaper_capacity();
+        if let Some(evicted) = evicted {
+            eprintln!(
+                "serve: busy refusal ({context}) shed queue at {MAX_SHED_QUEUE}; \
+                 evicting the oldest lazy cleanup (its drain ends at bridge EOF)"
+            );
+            evicted
+                .guarded
+                .handle(|request| drop(request.into_writer()));
         }
     }
 }
@@ -2729,39 +3098,59 @@ fn admit_stream(request: Request, query: &str, shared: &Shared) -> Result<(), St
     }
 }
 
+#[allow(clippy::too_many_lines)] // R10 F4: route dispatch carries the GuardedRequest handoff
 fn handle_api_request(
-    request: Request,
+    guarded: GuardedRequest,
     path: &str,
     query: &str,
     shared: &Shared,
-) -> Result<Option<Request>, String> {
+) -> Result<Option<GuardedRequest>, String> {
     // Allow clearing stale/revoked device cookies unconditionally before failing closed in access().
     if path == "/api/auth/logout" {
-        return device_auth::handle_logout(request, query, shared).map(|()| None);
+        return guarded
+            .handle(|request| device_auth::handle_logout(request, query, shared))
+            .map(|()| None);
     }
     // Observe WebSocket attach routes do their own Authoritative auth (ticket
     // redemption or bearer/cookie) and must precede the Cached access and the
     // read-only POST guard: ticket minting is a POST a read-only viewer may use.
+    // R10 F4: the intact bundle (with its in-flight guard) crosses into
+    // attach and, for the stream route, into GuardedUpgrade.
     if attach::is_attach_path(path) {
-        return attach::handle_route(request, path, query, shared).map(|()| None);
+        return attach::handle_route(guarded, path, query, shared).map(|()| None);
     }
-    let access = match access(&request, query, shared, device_auth::DeviceLookup::Cached) {
+    let access = match access(
+        guarded.request(),
+        query,
+        shared,
+        device_auth::DeviceLookup::Cached,
+    ) {
         Ok(principal) => principal,
-        Err(reason) => return refuse(request, reason).map(|()| None),
+        Err(reason) => {
+            return guarded
+                .handle(|request| refuse(request, reason))
+                .map(|()| None);
+        }
     };
     if let Some(auth_route) = device_auth::parse_auth_route(path) {
-        return device_auth::respond_auth_route(request, auth_route, query, &access, shared)
+        return guarded
+            .handle(|request| {
+                device_auth::respond_auth_route(request, auth_route, query, &access, shared)
+            })
             .map(|()| None);
     }
-    if !access.can_mutate() && !matches!(request.method(), Method::Get | Method::Head) {
-        return refuse_readonly_mutation(request).map(|()| None);
+    if !access.can_mutate() && !matches!(guarded.request().method(), Method::Get | Method::Head) {
+        return guarded.handle(refuse_readonly_mutation).map(|()| None);
     }
     if path == "/api/features/truth" || path == "/api/episodes" {
-        if !matches!(request.method(), Method::Get | Method::Head) {
-            return request
-                .respond(not_allowed("GET"))
-                .map(|()| None)
-                .map_err(|error| error.to_string());
+        if !matches!(guarded.request().method(), Method::Get | Method::Head) {
+            return guarded
+                .handle(|request| {
+                    request
+                        .respond(not_allowed("GET"))
+                        .map_err(|error| error.to_string())
+                })
+                .map(|()| None);
         }
         let answer = with_shared_reader(
             shared,
@@ -2775,18 +3164,25 @@ fn handle_api_request(
             |a| a.status == 500,
             busy_answer,
         );
-        let if_none_match = header(&request, "If-None-Match").map(str::to_string);
-        return answers::respond(request, &answer, if_none_match.as_deref()).map(|()| None);
+        let if_none_match = header(guarded.request(), "If-None-Match").map(str::to_string);
+        return guarded
+            .handle(|request| answers::respond(request, &answer, if_none_match.as_deref()))
+            .map(|()| None);
     }
     if is_storage_read_route(path) {
-        return respond_storage_read(request, path, query, shared).map(|()| None);
+        return guarded
+            .handle(|request| respond_storage_read(request, path, query, shared))
+            .map(|()| None);
     }
     if path == "/api/hardware" {
-        if !matches!(request.method(), Method::Get | Method::Head) {
-            return request
-                .respond(not_allowed("GET"))
-                .map(|()| None)
-                .map_err(|error| error.to_string());
+        if !matches!(guarded.request().method(), Method::Get | Method::Head) {
+            return guarded
+                .handle(|request| {
+                    request
+                        .respond(not_allowed("GET"))
+                        .map_err(|error| error.to_string())
+                })
+                .map(|()| None);
         }
         let answer = with_shared_reader(
             shared,
@@ -2794,50 +3190,94 @@ fn handle_api_request(
             |a| a.status == 500,
             busy_answer,
         );
-        let if_none_match = header(&request, "If-None-Match").map(str::to_string);
-        return answers::respond(request, &answer, if_none_match.as_deref()).map(|()| None);
+        let if_none_match = header(guarded.request(), "If-None-Match").map(str::to_string);
+        return guarded
+            .handle(|request| answers::respond(request, &answer, if_none_match.as_deref()))
+            .map(|()| None);
     }
     if let Some(agent_route) = parse_agent_route(path) {
-        return respond_agent_route(request, agent_route, query, &access, shared).map(|()| None);
+        return guarded
+            .handle(|request| respond_agent_route(request, agent_route, query, &access, shared))
+            .map(|()| None);
     }
     let Some((method, pattern, values)) = route(path) else {
-        return static_file(request, &shared.web, path).map(|()| None);
+        return guarded
+            .handle(|request| static_file(request, &shared.web, path))
+            .map(|()| None);
     };
     let id = values.first().copied().unwrap_or_default();
     match pattern {
-        "/api/sessions/<id>/input" => return input(request, id, &access, shared).map(|()| None),
-        "/api/sessions/<id>/key" => return key(request, id, &access, shared).map(|()| None),
-        "/api/missions/<id>/resume" => return resume(request, id, &access, shared).map(|()| None),
+        "/api/sessions/<id>/input" => {
+            return guarded
+                .handle(|request| input(request, id, &access, shared))
+                .map(|()| None);
+        }
+        "/api/sessions/<id>/key" => {
+            return guarded
+                .handle(|request| key(request, id, &access, shared))
+                .map(|()| None);
+        }
+        "/api/missions/<id>/resume" => {
+            return guarded
+                .handle(|request| resume(request, id, &access, shared))
+                .map(|()| None);
+        }
         "/api/sessions/<id>/restart" => {
-            return moved(request, id, "restart", &access, shared).map(|()| None);
+            return guarded
+                .handle(|request| moved(request, id, "restart", &access, shared))
+                .map(|()| None);
         }
         "/api/sessions/<id>/reassign" => {
-            return moved(request, id, "reassign", &access, shared).map(|()| None);
+            return guarded
+                .handle(|request| moved(request, id, "reassign", &access, shared))
+                .map(|()| None);
         }
-        "/api/master/message" => return master_message(request, &access, shared).map(|()| None),
-        "/api/stream" => return admit_stream(request, query, shared).map(|()| None),
+        "/api/master/message" => {
+            return guarded
+                .handle(|request| master_message(request, &access, shared))
+                .map(|()| None);
+        }
+        "/api/stream" => {
+            return guarded
+                .handle(|request| admit_stream(request, query, shared))
+                .map(|()| None);
+        }
         "/api/approvals/<session_id>/act" => {
-            return approvals::act(request, id, &access, shared).map(|()| None);
+            return guarded
+                .handle(|request| approvals::act(request, id, &access, shared))
+                .map(|()| None);
         }
         "/api/features/scan" => {
-            return feature_scan_post(request, query, &access, shared).map(|()| None);
+            return guarded
+                .handle(|request| feature_scan_post(request, query, &access, shared))
+                .map(|()| None);
         }
         "/api/features/associate" => {
-            return feature_associate_post(request, query, &access, shared).map(|()| None);
+            return guarded
+                .handle(|request| feature_associate_post(request, query, &access, shared))
+                .map(|()| None);
         }
         _ => {}
     }
     debug_assert_eq!(method, "GET", "every POST route is answered above");
-    if !matches!(request.method(), Method::Get | Method::Head) {
-        return request
-            .respond(not_allowed("GET"))
-            .map(|()| None)
-            .map_err(|error| error.to_string());
+    if !matches!(guarded.request().method(), Method::Get | Method::Head) {
+        return guarded
+            .handle(|request| {
+                request
+                    .respond(not_allowed("GET"))
+                    .map_err(|error| error.to_string())
+            })
+            .map(|()| None);
     }
     if path == "/api/features/coverage" && mission_query(query).is_some() {
-        return feature_coverage_mission_get(request, query, shared).map(|()| None);
+        return guarded
+            .handle(|request| feature_coverage_mission_get(request, query, shared))
+            .map(|()| None);
     }
-    Ok(Some(request))
+    // The request was not consumed by an API branch: hand the intact bundle
+    // back so `handle_guarded` runs the common PWA/static/answers tail inside
+    // `GuardedRequest::handle` (R10 F4).
+    Ok(Some(guarded))
 }
 
 /// Run one request through [`handle`] at a panic boundary (issue #444).
@@ -2857,11 +3297,12 @@ fn handle_api_request(
 /// and capture flag on normal return *and* during unwinding, so a reused
 /// worker thread never leaks attribution. The boundary never returns an
 /// error for a caught panic.
-fn handle_captured(request: Request, shared: &Arc<Shared>) -> Result<(), String> {
-    let raw_route = request.url().to_owned();
+fn handle_captured(guarded: GuardedRequest, shared: &Arc<Shared>) -> Result<(), String> {
+    let raw_route = guarded.request().url().to_owned();
     let _scope = server_error::enter_request_scope(&raw_route);
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(request, shared)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_guarded(guarded, shared)
+    }));
     match outcome {
         Ok(result) => result,
         Err(payload) => {
@@ -2877,15 +3318,20 @@ fn handle_captured(request: Request, shared: &Arc<Shared>) -> Result<(), String>
     }
 }
 
-fn handle(request: Request, shared: &Shared) -> Result<(), String> {
+/// Production request chain with the intact [`GuardedRequest`] bundle (R10
+/// F4). The bundle stays wrapped through routing and into the attach
+/// handoff; branches that fully answer the request run their handler inside
+/// [`GuardedRequest::handle`], and an API branch that does not consume the
+/// request returns the bundle for the common PWA/static/answers tail.
+fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String> {
     // The receive loop refuses a request with no client before it admits
     // any (`serve_requests_with_queue`). One found here had a client then
     // and has none now: its listener stopped while it waited, and its
     // client was closed with it. Nothing is served to it either.
-    if shared.peers.client(&request).is_none() {
-        return forbid_past_the_listener(request);
+    if shared.peers.client(guarded.request()).is_none() {
+        return guarded.handle(forbid_past_the_listener);
     }
-    let url = request.url().to_string();
+    let url = guarded.request().url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((path, query)) => (path, query),
         None => (url.as_str(), ""),
@@ -2903,56 +3349,74 @@ fn handle(request: Request, shared: &Shared) -> Result<(), String> {
     // Refine the thread-local route attribution to the canonical path so
     // legacy aliases and their successors fold to one fingerprint.
     server_error::set_current_route(Some(path));
-    let request = if path.starts_with("/api/") {
-        let Some(request) = handle_api_request(request, path, query, shared)? else {
+    let guarded = if path.starts_with("/api/") {
+        let Some(guarded) = handle_api_request(guarded, path, query, shared)? else {
             return Ok(());
         };
-        request
+        guarded
     } else {
-        if !matches!(request.method(), Method::Get | Method::Head)
+        if !matches!(guarded.request().method(), Method::Get | Method::Head)
             && matches!(
-                access(&request, query, shared, device_auth::DeviceLookup::Cached),
+                access(guarded.request(), query, shared, device_auth::DeviceLookup::Cached),
                 Ok(ref p) if !p.can_mutate()
             )
         {
-            return refuse_readonly_mutation(request);
+            return guarded.handle(refuse_readonly_mutation);
         }
-        request
+        guarded
     };
-    // The PWA shell is the binary's own (serve/pwa.rs), whatever the
-    // built directory holds.
-    if let Some(asset) = pwa::asset(path) {
-        return pwa::respond(request, asset, &shared.web);
-    }
-    if reader(path, query).is_none() {
-        return static_file(request, &shared.web, path);
-    }
-    // A board's answer may be one computed for another page this second
-    // (answers::SHARE_FOR), when the request accepts one that old; any
-    // other is read now. A malformed identifier is the caller's mistake
-    // (400), not the server's.
-    let compute = || {
-        with_shared_reader(
-            shared,
-            || {
-                let read = reader(path, query).expect("checked");
-                answers::answer(path, read(), BAD_REQUEST)
-            },
-            |a| a.status == 500,
-            busy_answer,
-        )
+    // The common tail owns the Request inside `GuardedRequest::handle`; the
+    // guard releases only after the answer (and its writer) is gone.
+    guarded.handle(|request| {
+        // The PWA shell is the binary's own (serve/pwa.rs), whatever the
+        // built directory holds.
+        if let Some(asset) = pwa::asset(path) {
+            return pwa::respond(request, asset, &shared.web);
+        }
+        if reader(path, query).is_none() {
+            return static_file(request, &shared.web, path);
+        }
+        // A board's answer may be one computed for another page this second
+        // (answers::SHARE_FOR), when the request accepts one that old; any
+        // other is read now. A malformed identifier is the caller's mistake
+        // (400), not the server's.
+        let compute = || {
+            with_shared_reader(
+                shared,
+                || {
+                    let read = reader(path, query).expect("checked");
+                    answers::answer(path, read(), BAD_REQUEST)
+                },
+                |a| a.status == 500,
+                busy_answer,
+            )
+        };
+        let answer = if answers::shared(path) {
+            answers::ANSWERS.get(
+                &answers::key(path, query),
+                answers::accepted_age(header(&request, "Cache-Control")),
+                compute,
+            )
+        } else {
+            Arc::new(compute())
+        };
+        let if_none_match = header(&request, "If-None-Match").map(str::to_string);
+        answers::respond(request, &answer, if_none_match.as_deref())
+    })
+}
+
+/// Test-only entry preserving the pre-R10 call shape: wrap a bare
+/// [`Request`] in a fresh [`GuardedRequest`] with a private tracker guard
+/// and delegate to [`handle_guarded`]. Existing serve unit tests call
+/// `handle(request, &shared)` unchanged.
+#[cfg(test)]
+fn handle(request: Request, shared: &Shared) -> Result<(), String> {
+    let tracker = Arc::new(ConnectionInFlight::new());
+    let guarded = GuardedRequest {
+        request,
+        _in_flight: tracker.enter(u64::MAX),
     };
-    let answer = if answers::shared(path) {
-        answers::ANSWERS.get(
-            &answers::key(path, query),
-            answers::accepted_age(header(&request, "Cache-Control")),
-            compute,
-        )
-    } else {
-        Arc::new(compute())
-    };
-    let if_none_match = header(&request, "If-None-Match").map(str::to_string);
-    answers::respond(request, &answer, if_none_match.as_deref())
+    handle_guarded(guarded, shared)
 }
 
 use self::agent_queue::agent_error_tuple;
@@ -7976,15 +8440,15 @@ mod tests {
 
     use super::transport::BoundServer;
     use super::{
-        Arc, BAD_REQUEST, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,
-        MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, ProcSocket, Shared, Slots, access_token,
-        backups, content_type, coverage_projects, coverage_registry_checked, feature_associate_at,
-        feature_paths, handle, is_json, is_loopback, keep_listening, listen_again_pause,
-        local_exemption, log_window, mission_feature_paths, mission_query, objective_json,
-        objective_prompt, open_network_request, open_networks, owner_uid, peer_uid, proc_sockets,
-        public_nodes, rsi_objective, rsi_summary, same_origin, serve_requests, server_hosts,
-        stream, tokenless_request, typed_text, with_activity, with_last_gates, with_objectives,
-        with_task_liveness,
+        Arc, BAD_REQUEST, Condvar, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,
+        MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, Mutex, PoisonError, ProcSocket, Shared, Slots,
+        access_token, backups, content_type, coverage_projects, coverage_registry_checked,
+        feature_associate_at, feature_paths, handle, is_json, is_loopback, keep_listening,
+        listen_again_pause, local_exemption, log_window, mission_feature_paths, mission_query,
+        objective_json, objective_prompt, open_network_request, open_networks, owner_uid, peer_uid,
+        proc_sockets, public_nodes, rsi_objective, rsi_summary, same_origin, serve_requests,
+        server_hosts, stream, tokenless_request, typed_text, with_activity, with_last_gates,
+        with_objectives, with_task_liveness,
     };
     use crate::objectives::Task;
     use std::net::SocketAddr;
@@ -13057,9 +13521,57 @@ mod tests {
         };
         assert_eq!(busy.in_flight.count(FAKE_CONN_ID), 1);
 
+        // R10 F5 watchdog: a regression back to the R9 P1 shape (an
+        // unsevered lazy writer dropped INLINE on the caller thread when the
+        // reaper could not take the bundle) would make `shed` block inside
+        // the EqualReader drain. The watchdog waits 500 ms for `shed` to
+        // return; on timeout it severs the REAL lazy peer's abort with a
+        // 2 s budget, unblocking the inline drain so `shed` returns around
+        // the 500 ms mark and the `<150 ms` assertion below fails
+        // deterministically instead of hanging the whole suite. In the
+        // healthy R10 design `shed` returns after the bounded 50 ms abort
+        // wait and a queue handoff, so the flag is set and the watchdog
+        // exits without touching the live peer.
+        let watchdog_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let watchdog_state_for_thread = Arc::clone(&watchdog_state);
+        let watchdog_abort = lazy_peer.abort.clone();
+        let watchdog = std::thread::spawn(move || {
+            let (done_lock, done_cvar) = &*watchdog_state_for_thread;
+            let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let watchdog_start = Instant::now();
+            loop {
+                if *done {
+                    return;
+                }
+                let elapsed = watchdog_start.elapsed();
+                let Some(remaining) = Duration::from_millis(500).checked_sub(elapsed) else {
+                    break;
+                };
+                let (guard, timeout) = done_cvar
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                done = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            if !*done {
+                let _ = watchdog_abort.abort_within(Duration::from_secs(2));
+            }
+        });
+
         let shed_start = Instant::now();
         busy.shed(guarded, &fake_abort, "r9-lazy-test");
         let shed_elapsed = shed_start.elapsed();
+        {
+            let (done_lock, done_cvar) = &*watchdog_state;
+            let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *done = true;
+            done_cvar.notify_all();
+        }
+        watchdog
+            .join()
+            .expect("the R10 shed watchdog thread must not panic");
         assert!(
             shed_elapsed < Duration::from_millis(150),
             "lazy shed must return on the caller thread in <150 ms (50 ms abort budget + \
@@ -13071,8 +13583,8 @@ mod tests {
             "the reaper owns the bundle and its guard while the blocked drain is pending"
         );
         assert!(
-            busy.shed_reaper.thread.is_some(),
-            "the lazy bundle spawned the dedicated serve-shed reaper"
+            !busy.shed_reaper.threads.is_empty(),
+            "the lazy bundle spawned the bounded serve-shed reaper pool"
         );
 
         // The cleanup is genuinely still blocked on the open bridge: the
@@ -13199,6 +13711,860 @@ mod tests {
             "the in-flight guard is released during unwind even when the closure panics"
         );
         drop(client_panic);
+    }
+
+    // --- PR #460 R10 F5: ShedReaper bounded-pool / F4 handoff teeth -------
+
+    use super::transport::TransportAbort;
+    use super::{
+        BusyRefusals, ConnectionInFlight, GuardedRequest, MAX_SHED_QUEUE, Request, SHED_REAPERS,
+        ShedItem, ShedReaper, request_has_lazy_body,
+    };
+
+    /// Unique sequence for R10 serve-side socket directories.
+    static R10_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// Poll a caller-owned [`ConnectionInFlight`] count until it reaches `want`
+    /// or `timeout` elapses. Returns the final equality.
+    fn r10_wait_count(
+        tracker: &Arc<ConnectionInFlight>,
+        conn_id: u64,
+        want: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if tracker.count(conn_id) == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tracker.count(conn_id) == want
+    }
+
+    /// Snapshot the queued request URLs of a [`ShedReaper`] without touching
+    /// the worker threads (the queue mutex is only held for the map).
+    fn r10_shed_queue_urls(reaper: &ShedReaper) -> Vec<String> {
+        let state = reaper
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .waiting
+            .iter()
+            .map(|item| item.guarded.request().url().to_owned())
+            .collect()
+    }
+
+    /// Open one headers-only lazy `Content-Length: 4096` POST against a
+    /// [`BoundServer`], receive its tiny_http request on the test thread, and
+    /// return the open front client (kept alive so the bridge drain blocks),
+    /// the request bundle input, and the LIVE relay abort for that peer.
+    fn r10_lazy_request(
+        server: &BoundServer,
+        port: u16,
+        path: &str,
+    ) -> (std::net::TcpStream, Request, TransportAbort) {
+        use std::io::Write as _;
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port))
+            .unwrap_or_else(|error| panic!("connect r10 lazy client for {path}: {error}"));
+        client
+            .set_nodelay(true)
+            .expect("r10 lazy client TCP_NODELAY");
+        client
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Length: 4096\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap_or_else(|error| panic!("write r10 lazy headers for {path}: {error}"));
+        let request = server
+            .recv()
+            .unwrap_or_else(|error| panic!("recv r10 lazy request for {path}: {error}"));
+        assert!(
+            request_has_lazy_body(&request),
+            "{path}: Content-Length: 4096 must classify as a lazy body"
+        );
+        let abort = server
+            .peers()
+            .client(&request)
+            .unwrap_or_else(|| panic!("{path}: lazy request has a registered relay peer"))
+            .abort
+            .clone();
+        (client, request, abort)
+    }
+
+    /// R10 F5 safety watchdog for a shed timing tooth (same shape as the R9
+    /// test's watchdog): waits 500 ms for the measured `shed` call to return;
+    /// on timeout it severs the REAL lazy peer's abort with a 2 s budget so
+    /// any regression to an inline unsevered writer drop unwinds at ~500 ms
+    /// and fails the `<150 ms` assertion instead of hanging the suite.
+    fn r10_shed_watchdog(
+        watchdog_abort: TransportAbort,
+    ) -> (Arc<(Mutex<bool>, Condvar)>, std::thread::JoinHandle<()>) {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let state_for_thread = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let (done_lock, done_cvar) = &*state_for_thread;
+            let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let start = Instant::now();
+            loop {
+                if *done {
+                    return;
+                }
+                let elapsed = start.elapsed();
+                let Some(remaining) = Duration::from_millis(500).checked_sub(elapsed) else {
+                    break;
+                };
+                let (guard, timeout) = done_cvar
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                done = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            if !*done {
+                let _ = watchdog_abort.abort_within(Duration::from_secs(2));
+            }
+        });
+        (state, handle)
+    }
+
+    /// Signal the R10 shed watchdog that the measured call returned and join it.
+    fn r10_watchdog_finish(
+        state: &Arc<(Mutex<bool>, Condvar)>,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        let (done_lock, done_cvar) = &**state;
+        let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        done_cvar.notify_all();
+        drop(done);
+        handle
+            .join()
+            .expect("the R10 shed watchdog thread must not panic");
+    }
+
+    /// R10 F1 (P1) + F2: with `fail_spawn = true` and an UNSEVERED lazy
+    /// bundle, `BusyRefusals::shed` must return in `< 150 ms` (the bounded
+    /// 50 ms abort wait plus queue handoff), leave the item parked in the
+    /// queue with the in-flight count still at 1, and never inline-drop the
+    /// unsevered lazy writer. Once spawn is re-enabled the parked item gets a
+    /// reaper; severing the live bridge drains it to count 0.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_shed_fail_spawn_parks_unsevered_and_drains_after_sever() {
+        const ID: u64 = 9_003_001;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r10-t1 server");
+        let port = server.address().port();
+        let mut busy = BusyRefusals::default();
+        busy.shed_reaper.fail_spawn = true;
+
+        let (lazy_client, lazy_request, live_abort) =
+            r10_lazy_request(&server, port, "/api/r10-t1-park");
+        // Inert abort: its 50 ms budget times out (no relay services the
+        // fresh gate), deterministically selecting the `!severed` branch.
+        let fake_abort = TransportAbort::test_unresponsive(ID);
+        let guarded = GuardedRequest::test_wrap_tracked(lazy_request, &busy.in_flight, ID);
+        assert_eq!(busy.in_flight.count(ID), 1);
+
+        let (watch_state, watch_handle) = r10_shed_watchdog(live_abort.clone());
+        let shed_start = Instant::now();
+        busy.shed(guarded, &fake_abort, "r10-t1-fail-spawn");
+        let shed_elapsed = shed_start.elapsed();
+        r10_watchdog_finish(&watch_state, watch_handle);
+
+        assert!(
+            shed_elapsed < Duration::from_millis(150),
+            "fail-spawn unsevered shed must return in <150 ms, took {shed_elapsed:?}"
+        );
+        assert_eq!(
+            busy.shed_reaper.queue_len(),
+            1,
+            "the unsevered bundle stays parked in the bounded queue"
+        );
+        assert!(
+            busy.shed_reaper.threads.is_empty(),
+            "fail_spawn must prevent reaper spawn"
+        );
+        assert_eq!(
+            busy.in_flight.count(ID),
+            1,
+            "the parked bundle keeps its in-flight guard (no inline drop)"
+        );
+
+        // Re-enable scaling: the next capacity attempt (as a later shed call
+        // would make) spawns the single reaper for the parked item.
+        busy.shed_reaper.fail_spawn = false;
+        busy.shed_reaper.ensure_reaper_capacity();
+        assert_eq!(busy.shed_reaper.threads.len(), 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            busy.in_flight.count(ID),
+            1,
+            "the reaper's EqualReader drain stays blocked while the bridge is open"
+        );
+
+        // Sever the REAL live bridge (the fake abort touched no relay): the
+        // blocked drain sees EOF and the bundle (Request then guard) drops.
+        assert!(
+            live_abort.abort_within(Duration::from_secs(5)),
+            "the live relay severs the r10-t1 lazy connection"
+        );
+        assert!(
+            r10_wait_count(&busy.in_flight, ID, 0, Duration::from_secs(10)),
+            "the parked bundle drains after the bridge EOF"
+        );
+
+        drop(lazy_client);
+        // BusyRefusals Drop closes the shed reaper; the idle worker joins.
+        drop(busy);
+        drop(server);
+    }
+
+    /// R10 F2: one blocked reaper drain (connection A stays open) must not
+    /// stall a second, already-severed item taken by a freshly scaled second
+    /// reaper; and `ShedReaper::close_by(now + 100 ms)` returns `false`
+    /// within `< 300 ms` while A is blocked, detaching the stuck threads
+    /// (handles cleared). Severing A afterwards lets its guard drain.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_shed_reaper_multi_reaper_isolation_and_bounded_close() {
+        const ID_A: u64 = 9_004_001;
+        const ID_B: u64 = 9_004_002;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r10-t2 server");
+        let port = server.address().port();
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let mut reaper = ShedReaper::new();
+
+        // Pair A: a lazy bridge that stays open; its reaper blocks in the
+        // EqualReader drain and occupies reaper 0.
+        let (client_a, request_a, abort_a_live) = r10_lazy_request(&server, port, "/api/r10-t2-a");
+        let item_a = ShedItem {
+            guarded: GuardedRequest::test_wrap_tracked(request_a, &tracker, ID_A),
+            abort: abort_a_live.clone(),
+        };
+        reaper.push_back(item_a);
+        reaper.ensure_reaper_capacity();
+        assert_eq!(reaper.threads.len(), 1);
+        let active_deadline = Instant::now() + Duration::from_secs(5);
+        while reaper
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            != 1
+            && Instant::now() < active_deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            reaper
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .active,
+            1,
+            "reaper 0 popped A and is active in its blocking drain"
+        );
+        assert_eq!(tracker.count(ID_A), 1);
+
+        // Pair B: sever its bridge BEFORE queueing, so its cleanup is immediate.
+        let (client_b, request_b, abort_b) = r10_lazy_request(&server, port, "/api/r10-t2-b");
+        assert!(
+            abort_b.abort_within(Duration::from_secs(5)),
+            "r10-t2-b bridge severs before queueing"
+        );
+        let item_b = ShedItem {
+            guarded: GuardedRequest::test_wrap_tracked(request_b, &tracker, ID_B),
+            abort: abort_b,
+        };
+        reaper.push_back(item_b);
+        reaper.ensure_reaper_capacity();
+        // load = active A (1) + queued B (1) = 2 > one live thread -> scale.
+        assert_eq!(
+            reaper.threads.len(),
+            2,
+            "a blocked active drain plus queued work scales to a second reaper"
+        );
+        assert!(
+            r10_wait_count(&tracker, ID_B, 0, Duration::from_secs(10)),
+            "the severed B item is reaped by reaper 1 without waiting on A"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            tracker.count(ID_A),
+            1,
+            "A's drain remains blocked on its open bridge"
+        );
+        assert_eq!(reaper.threads.len(), 2, "both reaper handles remain pooled");
+
+        // Bounded close with a 100 ms deadline while A is stuck: must report
+        // not-drained and return well under 300 ms, detaching the threads.
+        let close_start = Instant::now();
+        let drained = reaper.close_by(Instant::now() + Duration::from_millis(100));
+        let close_elapsed = close_start.elapsed();
+        assert!(
+            !drained,
+            "A's blocked drain prevents a full drain within 100 ms"
+        );
+        assert!(
+            close_elapsed < Duration::from_millis(300),
+            "bounded close must not join an unbounded drain; took {close_elapsed:?}"
+        );
+        assert!(reaper.closed, "close_by marks the reaper closed");
+        assert!(
+            reaper.threads.is_empty(),
+            "deadline expiry detaches stuck reaper threads (handles cleared)"
+        );
+
+        // Now sever A's bridge: the detached reaper 0 finishes its drain and
+        // releases the guard even though close_by already returned false.
+        assert!(
+            abort_a_live.abort_within(Duration::from_secs(5)),
+            "r10-t2-a bridge severs after the bounded close"
+        );
+        assert!(
+            r10_wait_count(&tracker, ID_A, 0, Duration::from_secs(10)),
+            "the detached A reaper drains after its bridge EOF"
+        );
+
+        drop(client_b);
+        drop(client_a);
+        // `closed` is set, so Drop must not run a second bounded close/join.
+        drop(reaper);
+        drop(server);
+    }
+
+    /// R10 F2 queue state machine: newly-severed entries are purged BEFORE
+    /// the cap/eviction decision; the queue is strictly capped at
+    /// [`MAX_SHED_QUEUE`] with oldest-unsevered eviction; and scaling reaches
+    /// exactly [`SHED_REAPERS`] before all 66 bundles drain cleanly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_shed_queue_purges_severed_before_eviction_and_caps_at_64() {
+        const ID_BASE: u64 = 9_005_000;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r10-t3 server");
+        let port = server.address().port();
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let mut reaper = ShedReaper::new();
+        reaper.fail_spawn = true;
+
+        let mut clients = Vec::new();
+        let mut aborts = Vec::new();
+        let mut urls = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..66u64 {
+            let path = format!("/api/r10-t3-cap-{i}");
+            let (client, request, abort) = r10_lazy_request(&server, port, &path);
+            urls.push(request.url().to_owned());
+            clients.push(client);
+            aborts.push(abort.clone());
+            items.push(ShedItem {
+                guarded: GuardedRequest::test_wrap_tracked(request, &tracker, ID_BASE + i),
+                abort,
+            });
+        }
+
+        // Park the first 64 with no workers (fail_spawn).
+        for item in items.drain(0..64) {
+            reaper.push_back(item);
+        }
+        assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE);
+        assert!(reaper.threads.is_empty());
+
+        // Sever only entry 0: purge must remove exactly it and hand it back
+        // for an out-of-lock reap.
+        assert!(
+            aborts[0].abort_within(Duration::from_secs(5)),
+            "r10-t3 entry 0 severs"
+        );
+        let purged = reaper.purge_severed();
+        assert_eq!(purged.len(), 1, "only the newly-severed entry is purged");
+        assert_eq!(purged[0].guarded.request().url(), urls[0]);
+        for item in purged {
+            item.guarded.handle(|request| drop(request.into_writer()));
+        }
+        assert_eq!(tracker.count(ID_BASE), 0);
+        assert_eq!(r10_shed_queue_urls(&reaper), urls[1..64].to_vec());
+        assert_eq!(reaper.queue_len(), 63);
+
+        // Entry 64 fills the queue back to the cap.
+        let item64 = items.remove(0);
+        reaper.push_back(item64);
+        assert_eq!(r10_shed_queue_urls(&reaper), urls[1..65].to_vec());
+        assert_eq!(reaper.queue_len(), MAX_SHED_QUEUE);
+
+        // Entry 65 arrives at the full cap: oldest (original #1) is evicted and
+        // returned; the new item takes the back slot. Sever #1 BEFORE reaping
+        // the evicted bundle so its writer drop is immediate.
+        let item65 = items.remove(0);
+        let evicted = reaper
+            .push_back_evicting_oldest(item65)
+            .expect("a full queue returns the oldest evicted item");
+        assert_eq!(evicted.guarded.request().url(), urls[1]);
+        assert!(
+            aborts[1].abort_within(Duration::from_secs(5)),
+            "the evicted oldest (entry 1) severs before its out-of-lock reap"
+        );
+        evicted
+            .guarded
+            .handle(|request| drop(request.into_writer()));
+        assert_eq!(tracker.count(ID_BASE + 1), 0);
+        let queued = r10_shed_queue_urls(&reaper);
+        assert_eq!(queued.len(), MAX_SHED_QUEUE);
+        assert_eq!(queued.first().unwrap(), &urls[2]);
+        assert_eq!(queued.last().unwrap(), &urls[65]);
+
+        // Scale the pool to its hard cap WHILE the 64 queued bridges
+        // (entries 2..=65) are still unsevered: the first four workers pop one
+        // item each and block in the lazy-body drain, so demand
+        // (`active + waiting > threads`) stays high and the scaler spawns all
+        // four `"serve-shed-N"` threads. Severing first would let one worker
+        // drain the whole already-severed queue before the next poll and the
+        // demand-driven cap would never be exercised.
+        reaper.fail_spawn = false;
+        let spawn_deadline = Instant::now() + Duration::from_secs(5);
+        while reaper.threads.len() < SHED_REAPERS && Instant::now() < spawn_deadline {
+            reaper.ensure_reaper_capacity();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            reaper.threads.len(),
+            SHED_REAPERS,
+            "the pool scales to its hard cap of 4 reapers under sustained load"
+        );
+        assert!(
+            (2..66u64).all(|i| tracker.count(ID_BASE + i) == 1),
+            "no unsevered bundle was dropped inline while scaling"
+        );
+
+        // Now sever every remaining queued bridge (entries 2..=65); the four
+        // blocked drains unblock and the pool drains all 64 guards.
+        for (i, abort) in aborts.iter().enumerate().take(66).skip(2) {
+            assert!(
+                abort.abort_within(Duration::from_secs(5)),
+                "r10-t3 entry {i} severs"
+            );
+        }
+
+        let drain_deadline = Instant::now() + Duration::from_secs(15);
+        let mut all_drained = false;
+        while Instant::now() < drain_deadline {
+            if (0..66u64).all(|i| tracker.count(ID_BASE + i) == 0) {
+                all_drained = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            all_drained,
+            "all 66 shed bundles released their in-flight guards"
+        );
+        assert!(
+            reaper.close_by(Instant::now() + Duration::from_secs(10)),
+            "the fully-drained pool joins all four reapers"
+        );
+
+        drop(clients);
+        drop(reaper);
+        drop(server);
+    }
+
+    /// R10 F4: `GuardedRequest::upgrade` moves the in-flight guard into
+    /// `GuardedUpgrade` (stream field first, guard second). The count stays 1
+    /// across a handoff to a spawned thread while the bundle is alive — proven
+    /// by an echo round-trip and a release barrier — and drops to 0 only
+    /// after `GuardedUpgrade` drops. The panic half proves the same release
+    /// during unwind under `catch_unwind`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_guarded_upgrade_handoff_keeps_count_until_drop_normal_and_panic() {
+        use std::io::{Read as _, Write as _};
+        const ID_NORMAL: u64 = 9_006_001;
+        const ID_PANIC: u64 = 9_006_002;
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let upgrade_wire = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 \r\n"
+            )
+        };
+        let accept_response = || {
+            tiny_http::Response::empty(101).with_header(
+                tiny_http::Header::from_bytes(
+                    "Sec-WebSocket-Accept",
+                    "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+                )
+                .expect("valid accept header"),
+            )
+        };
+
+        // ---- Normal handoff across a spawned thread with a release barrier.
+        let http = tiny_http::Server::http("127.0.0.1:0").expect("bind r10-t4 tiny_http");
+        let addr = http
+            .server_addr()
+            .to_ip()
+            .expect("r10-t4 server listens on IP");
+        let mut raw = std::net::TcpStream::connect(addr).expect("connect r10-t4 raw peer");
+        raw.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("raw read timeout");
+        raw.write_all(upgrade_wire("/r10-t4-upgrade").as_bytes())
+            .expect("write r10-t4 upgrade request");
+        let request = http.recv().expect("recv r10-t4 upgrade request");
+        let guarded = GuardedRequest::test_wrap_tracked(request, &tracker, ID_NORMAL);
+        assert_eq!(tracker.count(ID_NORMAL), 1);
+        let upgraded = guarded.upgrade("websocket", accept_response());
+        assert_eq!(
+            tracker.count(ID_NORMAL),
+            1,
+            "the guard moves into GuardedUpgrade with the count unchanged"
+        );
+
+        // Read the 101 head to observe the upgrade end-to-end.
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        loop {
+            let n = raw.read(&mut byte).expect("read r10-t4 101 byte");
+            assert_eq!(n, 1, "EOF while reading the r10-t4 101 head");
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            assert!(head.len() < 4096, "r10-t4 101 head too long");
+        }
+        let head_text = String::from_utf8_lossy(&head);
+        assert!(
+            head_text.starts_with("HTTP/1.1 101"),
+            "unexpected r10-t4 upgrade head: {head_text}"
+        );
+        assert!(
+            head_text
+                .to_ascii_lowercase()
+                .contains("sec-websocket-accept: s3pplmbi"),
+            "the standard accept needle is present: {head_text}"
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let tracker_thread = Arc::clone(&tracker);
+        let handoff = std::thread::spawn(move || {
+            let mut upgraded = upgraded;
+            assert_eq!(
+                tracker_thread.count(ID_NORMAL),
+                1,
+                "the count is held inside the handoff thread"
+            );
+            let mut buf = [0_u8; 16];
+            let n = upgraded
+                .stream_mut()
+                .read(&mut buf)
+                .expect("handoff thread reads the echo byte");
+            assert_eq!(n, 1, "exactly one echo byte was sent");
+            upgraded
+                .stream_mut()
+                .write_all(&buf[..n])
+                .expect("handoff thread echoes the byte");
+            upgraded
+                .stream_mut()
+                .flush()
+                .expect("handoff thread flushes the echo");
+            ready_tx.send(()).expect("ready signal");
+            release_rx.recv().expect("release barrier");
+            drop(upgraded);
+        });
+
+        raw.write_all(&[0xAB]).expect("client sends the echo byte");
+        let mut echo = [0_u8; 1];
+        raw.read_exact(&mut echo).expect("client reads the echo");
+        assert_eq!(echo[0], 0xAB, "the upgraded stream round-trips the byte");
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handoff thread reached the barrier");
+        assert_eq!(
+            tracker.count(ID_NORMAL),
+            1,
+            "while the handoff thread owns GuardedUpgrade (blocked on release), count stays 1"
+        );
+        release_tx.send(()).expect("release the handoff thread");
+        handoff.join().expect("r10-t4 handoff thread joined");
+        assert!(
+            r10_wait_count(&tracker, ID_NORMAL, 0, Duration::from_secs(5)),
+            "GuardedUpgrade drop releases the in-flight guard"
+        );
+        drop(raw);
+        drop(http);
+
+        // ---- Panic unwind: GuardedUpgrade drops during catch_unwind and the
+        // guard is released (stream field drops before the guard).
+        let http2 = tiny_http::Server::http("127.0.0.1:0").expect("bind r10-t4 panic server");
+        let addr2 = http2
+            .server_addr()
+            .to_ip()
+            .expect("r10-t4 panic server listens on IP");
+        let mut raw2 = std::net::TcpStream::connect(addr2).expect("connect r10-t4 panic peer");
+        raw2.write_all(upgrade_wire("/r10-t4-panic").as_bytes())
+            .expect("write r10-t4 panic upgrade request");
+        let request2 = http2.recv().expect("recv r10-t4 panic request");
+        let guarded2 = GuardedRequest::test_wrap_tracked(request2, &tracker, ID_PANIC);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // `_upgraded` is alive when the panic fires; unwinding drops it
+            // (stream field first, then the InFlightGuard) inside catch_unwind.
+            let _upgraded = guarded2.upgrade("websocket", accept_response());
+            assert_eq!(tracker.count(ID_PANIC), 1);
+            panic!("r10 GuardedUpgrade unwind tooth");
+        }));
+        assert!(caught.is_err(), "the r10-t4 panic propagates");
+        assert_eq!(
+            tracker.count(ID_PANIC),
+            0,
+            "the guard releases during GuardedUpgrade unwind"
+        );
+        drop(raw2);
+        drop(http2);
+    }
+
+    /// R10 F4 integration tooth through the real route: a raw browser sends
+    /// a direct-credential WebSocket upgrade to the [`BoundServer`] relay; the
+    /// test drives `attach::handle_route` exactly as the serve worker would.
+    /// Immediately after `handle_route` returns `Ok(())` the caller-owned
+    /// tracker count must still be 1 — the whole `GuardedRequest` bundle moved
+    /// into the spawned `serve-attach` thread — and it reaches 0 only when
+    /// that thread drops its `GuardedUpgrade` after the prefix drain. A dense
+    /// observer records the held trajectory across the handoff window.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_handle_stream_handoff_keeps_count_until_guarded_upgrade_drops() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const ID: u64 = 9_007_001;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let sock_dir = std::env::temp_dir().join(format!(
+            "spawn-pr460-r10-t5-{}-{nanos}-{}",
+            std::process::id(),
+            R10_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&sock_dir).expect("create r10-t5 sock dir");
+        let mock_sock = sock_dir.join("hc.sock");
+        let (mock_handle, _mock_state) = spawn_mock_agent_uds(&mock_sock);
+
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r10-t5 BoundServer");
+        let port = server.address().port();
+        let shared = Arc::new(Shared {
+            web: std::env::temp_dir(),
+            token: Some("secret".to_string()),
+            port: Some(port),
+            hosts: server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: Some(mock_sock.clone()),
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
+            peers: server.peers(),
+        });
+
+        let mut browser =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect r10-t5 browser");
+        browser.set_nodelay(true).expect("r10-t5 browser nodelay");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("r10-t5 browser read timeout");
+        let origin = format!("http://127.0.0.1:{port}");
+        browser
+            .write_all(
+                format!(
+                    "GET /api/agents/t1/attach HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Origin: {origin}\r\n\
+                     Authorization: Bearer secret\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\
+                     \r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write r10-t5 upgrade request");
+
+        let request = server.recv().expect("recv r10-t5 attach request");
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let guarded = GuardedRequest::test_wrap_tracked(request, &tracker, ID);
+        assert_eq!(tracker.count(ID), 1);
+
+        let returned = Arc::new(AtomicBool::new(false));
+        let stop_observer = Arc::new(AtomicBool::new(false));
+        let held_after_return = Arc::new(AtomicBool::new(false));
+        let held_samples = Arc::new(AtomicUsize::new(0));
+        let obs_tracker = Arc::clone(&tracker);
+        let obs_returned = Arc::clone(&returned);
+        let obs_stop = Arc::clone(&stop_observer);
+        let obs_held = Arc::clone(&held_after_return);
+        let obs_samples = Arc::clone(&held_samples);
+        let observer = std::thread::spawn(move || {
+            while !obs_stop.load(Ordering::Relaxed) {
+                if obs_tracker.count(ID) >= 1 {
+                    obs_samples.fetch_add(1, Ordering::Relaxed);
+                    if obs_returned.load(Ordering::Relaxed) {
+                        obs_held.store(true, Ordering::Relaxed);
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        });
+
+        let route_result =
+            super::attach::handle_route(guarded, "/api/agents/t1/attach", "", &shared);
+        returned.store(true, Ordering::SeqCst);
+        assert!(
+            route_result.is_ok(),
+            "handle_route spawns the serve-attach session: {route_result:?}"
+        );
+
+        // PRIMARY F4 boundary tooth: returning from handle_stream/handle_route
+        // must NOT drop the receive-loop guard — the bundle lives in the
+        // spawned serve-attach thread's request slot.
+        assert_eq!(
+            tracker.count(ID),
+            1,
+            "the InFlightGuard stays held by the handed-off bundle after \
+             handle_route returns (R10 F4)"
+        );
+
+        // Read the relayed 101 head; the relay must have stripped the internal
+        // grant header before the block reached the browser.
+        let head_reader =
+            std::io::BufReader::new(browser.try_clone().expect("clone r10-t5 browser for head"));
+        let mut head_reader = head_reader;
+        let mut head = Vec::new();
+        let mut line = Vec::new();
+        let head_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            line.clear();
+            let n = head_reader
+                .read_until(b'\n', &mut line)
+                .expect("read r10-t5 101 head line");
+            assert!(n > 0, "EOF while reading the r10-t5 101 head");
+            head.extend_from_slice(&line);
+            if line.as_slice() == b"\r\n" || line.as_slice() == b"\n" {
+                break;
+            }
+            assert!(
+                Instant::now() < head_deadline,
+                "timed out reading the r10-t5 101 head: {head:?}"
+            );
+            assert!(head.len() < 4096, "r10-t5 101 head too large");
+        }
+        let head_text = String::from_utf8_lossy(&head);
+        assert!(
+            head_text.starts_with("HTTP/1.1 101"),
+            "the real route must answer 101 through the relay: {head_text}"
+        );
+        assert!(
+            !head_text.contains("X-Spawn-Upgrade-Grant"),
+            "the relay strips the upgrade grant header from the wire: {head_text}"
+        );
+        assert!(
+            head_text
+                .to_ascii_lowercase()
+                .contains("sec-websocket-accept: s3pplmbi"),
+            "the 101 carries the WebSocket accept: {head_text}"
+        );
+        drop(head_reader);
+
+        // A masked empty-payload client Close lets the session's close
+        // handshake finish promptly against the mock herdr's terminal close.
+        let mask = [0x12_u8, 0x34, 0x56, 0x78];
+        let masked_empty_close = [0x88_u8, 0x80, mask[0], mask[1], mask[2], mask[3]];
+        browser
+            .write_all(&masked_empty_close)
+            .expect("write the masked r10-t5 client Close");
+        let _ = browser.flush();
+
+        // The guard is released at `drop(GuardedUpgrade)` immediately after
+        // the prefix drain — BEFORE the long-lived run_session finishes.
+        assert!(
+            r10_wait_count(&tracker, ID, 0, Duration::from_secs(15)),
+            "the handed-off GuardedUpgrade drop releases the in-flight guard"
+        );
+
+        stop_observer.store(true, Ordering::SeqCst);
+        observer.join().expect("r10-t5 observer joined");
+        assert!(
+            held_samples.load(Ordering::Relaxed) > 0,
+            "the observer sampled the held count during the handoff"
+        );
+        assert!(
+            held_after_return.load(Ordering::Relaxed),
+            "the observer sampled count==1 AFTER handle_route returned, \
+             i.e. across the serve-attach upgrade window"
+        );
+
+        // Drain the session tail to EOF so the detached serve-attach thread
+        // runs its client-close path to completion and releases the global /
+        // per-peer attach slots before this test returns (keeps the shared
+        // slot registry clean under the parallel full-suite run). The empty
+        // masked Close is echoed with RFC 1000 (`88 02 03 e8`) and the
+        // session then closes the leased socket.
+        browser
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("r10-t5 tail read timeout");
+        let tail_deadline = Instant::now() + Duration::from_secs(10);
+        let mut tail = Vec::new();
+        let mut tail_buf = [0_u8; 256];
+        let mut saw_eof = false;
+        while Instant::now() < tail_deadline {
+            match browser.read(&mut tail_buf) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => tail.extend_from_slice(&tail_buf[..n]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            tail.windows(4)
+                .any(|window| window == [0x88, 0x02, 0x03, 0xE8]),
+            "the Close handshake must echo RFC 1000 before exit; tail={tail:?}"
+        );
+        assert!(
+            saw_eof,
+            "the session closes the leased browser socket after the close handshake"
+        );
+
+        drop(browser);
+        stop_mock_agent_uds(&mock_sock);
+        mock_handle
+            .join()
+            .expect("the r10-t5 mock agent UDS thread joined");
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        drop(server);
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

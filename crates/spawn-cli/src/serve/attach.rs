@@ -888,19 +888,26 @@ fn open_attach(
         .map_err(super::agent_queue::agent_error_tuple)
 }
 
-/// Entry point wired from [`super::handle_api_request`].
+/// Entry point wired from [`super::handle_api_request`]. The intact
+/// [`super::GuardedRequest`] bundle (Request + receive-loop in-flight guard)
+/// travels across this boundary (R10 F4): the Ticket branch answers and
+/// releases it inside `GuardedRequest::handle`; the Stream branch moves the
+/// whole bundle into `handle_stream` and ultimately the `serve-attach`
+/// thread / [`super::GuardedUpgrade`].
 pub(super) fn handle_route(
-    request: Request,
+    guarded: super::GuardedRequest,
     path: &str,
     query: &str,
     shared: &Shared,
 ) -> Result<(), String> {
     let Some((route, raw_addr)) = parse_attach_path(path) else {
-        return respond_json_error(request, 404, "unknown attach route");
+        return guarded.handle(|request| respond_json_error(request, 404, "unknown attach route"));
     };
     match route {
-        AttachRoute::Ticket => handle_ticket(request, query, raw_addr, shared),
-        AttachRoute::Stream => handle_stream(request, query, raw_addr, shared),
+        AttachRoute::Ticket => {
+            guarded.handle(|request| handle_ticket(request, query, raw_addr, shared))
+        }
+        AttachRoute::Stream => handle_stream(guarded, query, raw_addr, shared),
     }
 }
 
@@ -1127,9 +1134,17 @@ fn handle_ticket(
 
 /// `GET /api/agents/<addr>/attach`: validate the upgrade, authorize via ticket
 /// or direct credential, hand off the raw socket, and run the WS session.
+///
+/// R10 F4: the whole [`super::GuardedRequest`] bundle (Request + its
+/// receive-loop `InFlightGuard`) is owned here. Inspection borrows
+/// `guarded.request()`; every early error before the session thread spawn
+/// consumes the bundle through `GuardedRequest::handle`; the spawned
+/// `serve-attach` thread receives the intact bundle via the recoverable
+/// `request_slot`, so `handle_stream` returning `Ok(())` never drops the
+/// in-flight guard early.
 #[allow(clippy::too_many_lines)]
 fn handle_stream(
-    request: Request,
+    guarded: super::GuardedRequest,
     query: &str,
     raw_addr: &str,
     shared: &Shared,
@@ -1144,28 +1159,36 @@ fn handle_stream(
     // take the raw terminal path for a lazy-body request. The lookup clones
     // Arc-backed handles; the owned `Client` is also moved into the session
     // thread below (a clone is kept for the rare thread-spawn failure arm).
-    let transport_client = shared.peers.client(&request);
+    let request = guarded.request();
+    let transport_client = shared.peers.client(request);
     if *request.method() != Method::Get {
-        return route_method_not_allowed(request, transport_client.as_ref(), "GET");
+        return guarded
+            .handle(|request| route_method_not_allowed(request, transport_client.as_ref(), "GET"));
     }
-    let key = match validate_upgrade(&request) {
+    let key = match validate_upgrade(request) {
         Ok(key) => key,
         Err((status, message)) => {
-            return route_early_json(request, transport_client.as_ref(), status, message);
+            return guarded.handle(|request| {
+                route_early_json(request, transport_client.as_ref(), status, message)
+            });
         }
     };
-    let Some(origin) = strict_origin_key(&request) else {
-        return route_early_json(
-            request,
-            transport_client.as_ref(),
-            403,
-            "forbidden: a strict same-origin Origin is required",
-        );
+    let Some(origin) = strict_origin_key(request) else {
+        return guarded.handle(|request| {
+            route_early_json(
+                request,
+                transport_client.as_ref(),
+                403,
+                "forbidden: a strict same-origin Origin is required",
+            )
+        });
     };
-    let entries = match strict_protocol_entries(&request) {
+    let entries = match strict_protocol_entries(request) {
         Ok(entries) => entries,
         Err((status, message)) => {
-            return route_early_json(request, transport_client.as_ref(), status, message);
+            return guarded.handle(|request| {
+                route_early_json(request, transport_client.as_ref(), status, message)
+            });
         }
     };
     let main_offers = entries
@@ -1173,12 +1196,14 @@ fn handle_stream(
         .filter(|entry| entry.as_str() == WS_SUBPROTOCOL)
         .count();
     if main_offers > 1 {
-        return route_early_json(
-            request,
-            transport_client.as_ref(),
-            400,
-            "at most one spawn-terminal.v1 protocol offer is allowed",
-        );
+        return guarded.handle(|request| {
+            route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "at most one spawn-terminal.v1 protocol offer is allowed",
+            )
+        });
     }
     let selects_main = main_offers == 1;
     let ticket_tokens = entries
@@ -1186,12 +1211,14 @@ fn handle_stream(
         .filter_map(|entry| entry.strip_prefix(TICKET_PROTOCOL_PREFIX))
         .collect::<Vec<_>>();
     if ticket_tokens.len() > 1 {
-        return route_early_json(
-            request,
-            transport_client.as_ref(),
-            400,
-            "at most one attach ticket protocol entry",
-        );
+        return guarded.handle(|request| {
+            route_early_json(
+                request,
+                transport_client.as_ref(),
+                400,
+                "at most one attach ticket protocol entry",
+            )
+        });
     }
 
     // Resolve (address, visibility, deadline) from either the ticket or the
@@ -1203,20 +1230,24 @@ fn handle_stream(
         ticket_tokens.first().copied()
     {
         if !valid_ticket_token(token) {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                401,
-                "attach ticket is malformed",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    401,
+                    "attach ticket is malformed",
+                )
+            });
         }
         if !selects_main {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                &format!("Sec-WebSocket-Protocol must offer {WS_SUBPROTOCOL}"),
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    &format!("Sec-WebSocket-Protocol must offer {WS_SUBPROTOCOL}"),
+                )
+            });
         }
         let now = Instant::now();
         let ticket = TICKETS
@@ -1224,82 +1255,100 @@ fn handle_stream(
             .unwrap_or_else(PoisonError::into_inner)
             .peek(token, now);
         let Some(ticket) = ticket else {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                401,
-                "attach ticket is invalid or expired",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    401,
+                    "attach ticket is invalid or expired",
+                )
+            });
         };
         if ticket.origin != origin {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                403,
-                "attach ticket was minted for another Origin",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    403,
+                    "attach ticket was minted for another Origin",
+                )
+            });
         }
         if ticket.mode != AttachMode::Observe {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                "unsupported attach mode",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    "unsupported attach mode",
+                )
+            });
         }
         let Some(ticket_address) = super::decode_agent_address(&ticket.address) else {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                "ticket names an invalid terminal address",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    "ticket names an invalid terminal address",
+                )
+            });
         };
         if ticket_address.as_str() != ticket.address {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                "ticket terminal address is not canonical",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    "ticket terminal address is not canonical",
+                )
+            });
         }
         // The URL address segment must name the exact canonical terminal
         // the ticket was minted for (P2-1): a ticket for t1 must not
         // authorize /api/agents/t2/attach.
         let Some(path_address) = super::decode_agent_address(raw_addr) else {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                "invalid terminal address",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    "invalid terminal address",
+                )
+            });
         };
         if path_address.as_str() != ticket.address {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                403,
-                "attach ticket is bound to a different terminal address",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    403,
+                    "attach ticket is bound to a different terminal address",
+                )
+            });
         }
         if let Some(device_hash) = &ticket.device_hash {
             match device_auth::device_hash_still_active(shared, device_hash) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return route_early_json(
-                        request,
-                        transport_client.as_ref(),
-                        401,
-                        "the device credential behind this ticket was revoked",
-                    );
+                    return guarded.handle(|request| {
+                        route_early_json(
+                            request,
+                            transport_client.as_ref(),
+                            401,
+                            "the device credential behind this ticket was revoked",
+                        )
+                    });
                 }
                 Err(()) => {
-                    return route_early_json(
-                        request,
-                        transport_client.as_ref(),
-                        503,
-                        "device store unavailable; try again",
-                    );
+                    return guarded.handle(|request| {
+                        route_early_json(
+                            request,
+                            transport_client.as_ref(),
+                            503,
+                            "device store unavailable; try again",
+                        )
+                    });
                 }
             }
         }
@@ -1310,17 +1359,23 @@ fn handle_stream(
             Some(token.to_owned()),
         )
     } else {
-        let principal = match super::access(&request, query, shared, DeviceLookup::Authoritative) {
+        let principal = match super::access(request, query, shared, DeviceLookup::Authoritative) {
             Ok(principal) => principal,
-            Err(reason) => return super::refuse_routed(request, reason, transport_client.as_ref()),
+            Err(reason) => {
+                return guarded.handle(|request| {
+                    super::refuse_routed(request, reason, transport_client.as_ref())
+                });
+            }
         };
         let Some(address) = super::decode_agent_address(raw_addr) else {
-            return route_early_json(
-                request,
-                transport_client.as_ref(),
-                400,
-                "invalid terminal address",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    transport_client.as_ref(),
+                    400,
+                    "invalid terminal address",
+                )
+            });
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
@@ -1332,7 +1387,9 @@ fn handle_stream(
     let herdr = match open_attach(shared, &address_text, visibility) {
         Ok(stream) => stream,
         Err((status, message)) => {
-            return route_early_json(request, transport_client.as_ref(), status, &message);
+            return guarded.handle(|request| {
+                route_early_json(request, transport_client.as_ref(), status, &message)
+            });
         }
     };
 
@@ -1340,7 +1397,9 @@ fn handle_stream(
     // its acknowledged relay handoff; the top-of-function lookup already
     // resolved it.
     let Some(transport_client) = transport_client else {
-        return respond_json_error(request, 403, "attach connection is no longer registered");
+        return guarded.handle(|request| {
+            respond_json_error(request, 403, "attach connection is no longer registered")
+        });
     };
 
     // Capacity is reserved on the serve-request worker (503 JSON here); the
@@ -1349,20 +1408,24 @@ fn handle_stream(
     let slot = match take_slot(Some(transport_client.peer.ip())) {
         Ok(slot) => slot,
         Err(AttachBusy::Peer) => {
-            return route_early_json(
-                request,
-                Some(&transport_client),
-                503,
-                "busy: too many observe sessions from this address",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    Some(&transport_client),
+                    503,
+                    "busy: too many observe sessions from this address",
+                )
+            });
         }
         Err(AttachBusy::All) => {
-            return route_early_json(
-                request,
-                Some(&transport_client),
-                503,
-                "busy: too many observe sessions at once",
-            );
+            return guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    Some(&transport_client),
+                    503,
+                    "busy: too many observe sessions at once",
+                )
+            });
         }
     };
 
@@ -1376,12 +1439,14 @@ fn handle_stream(
             .redeem(token, Instant::now())
             .is_none()
     {
-        return route_early_json(
-            request,
-            Some(&transport_client),
-            401,
-            "attach ticket is invalid or already used",
-        );
+        return guarded.handle(|request| {
+            route_early_json(
+                request,
+                Some(&transport_client),
+                401,
+                "attach ticket is invalid or already used",
+            )
+        });
     }
 
     // The SessionGuard is entered on THIS serve-request worker BEFORE the
@@ -1391,10 +1456,14 @@ fn handle_stream(
     // whose field drop order releases herdr before the slot and the count
     // (R3 P1-6).
     let session_guard = SessionGuard::enter();
-    // Move the Request into the spawned session thread via a recoverable
-    // slot: if thread spawn fails we answer 503 on this worker instead of
-    // leaking the request.
-    let request_slot = Arc::new(Mutex::new(Some(request)));
+    // R10 F4: the WHOLE GuardedRequest bundle (Request + its receive-loop
+    // InFlightGuard) travels into the spawned session thread through this
+    // recoverable slot. When `handle_stream` returns Ok(()) the serve-request
+    // worker no longer owns the guard, so the in-flight count stays held until
+    // the serve-attach thread upgrades and drops its GuardedUpgrade. If thread
+    // spawn fails the bundle is taken back and a 503 is answered on this
+    // worker via `GuardedRequest::handle`.
+    let request_slot = Arc::new(Mutex::new(Some(guarded)));
     let session_request = Arc::clone(&request_slot);
     // The closure owns its Client clone; the outer `transport_client` stays
     // available for the spawn-failure refusal below.
@@ -1408,18 +1477,18 @@ fn handle_stream(
         .name("serve-attach".to_owned())
         .spawn(move || {
             run_attach_thread_captured(ATTACH_STREAM_ROUTE, move || {
-                let request = session_request
+                let guarded = session_request
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
-                    .expect("handle_stream placed the Request before spawning");
+                    .expect("handle_stream placed the GuardedRequest before spawning");
                 let session = ActiveSession {
                     herdr,
                     _slot: slot,
                     _guard: session_guard,
                 };
                 run_attach_thread(
-                    request,
+                    guarded,
                     &session_client,
                     session,
                     &key,
@@ -1431,17 +1500,19 @@ fn handle_stream(
         });
     if let Err(error) = spawned {
         eprintln!("serve: no thread for an attach session: {error}");
-        if let Some(request) = request_slot
+        if let Some(guarded) = request_slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            let _ = route_early_json(
-                request,
-                Some(&transport_client),
-                503,
-                "could not start the observe session",
-            );
+            let _ = guarded.handle(|request| {
+                route_early_json(
+                    request,
+                    Some(&transport_client),
+                    503,
+                    "could not start the observe session",
+                )
+            });
         }
     }
     Ok(())
@@ -1496,9 +1567,17 @@ where
 /// pipeline-prefix drain, then the RFC 6455 session loop. The `ActiveSession`
 /// owns the herdr stream, the capacity slot and the registry guard and drops
 /// them in that order when this function returns (or unwinds).
+///
+/// R10 F4: the originating [`super::GuardedRequest`] bundle carries the
+/// receive-loop in-flight guard into this thread. The 101 upgrade wraps it in
+/// [`super::GuardedUpgrade`] (stream field first, guard second); the explicit
+/// `drop(upgraded)` immediately after the prefix drain releases tiny_http's
+/// upgraded reader/writer and then the count, BEFORE the long-lived
+/// `run_session` on the leased relay socket. Every early return drops
+/// `upgraded` in the same structural order.
 #[allow(clippy::too_many_arguments)]
 fn run_attach_thread(
-    request: Request,
+    guarded: super::GuardedRequest,
     transport_client: &super::transport::Client,
     mut session: ActiveSession,
     key: &str,
@@ -1518,15 +1597,20 @@ fn run_attach_thread(
     let (nonce, done_rx) = match transport_client.abort.begin_upgrade() {
         Ok(pair) => pair,
         Err(UpgradeRefused::Draining) => {
-            let _ = respond_json_error(
-                request,
-                503,
-                "server is draining; reconnect to resume observe",
-            );
+            guarded.handle(|request| {
+                let _ = respond_json_error(
+                    request,
+                    503,
+                    "server is draining; reconnect to resume observe",
+                );
+            });
             return;
         }
         Err(UpgradeRefused::Severed | UpgradeRefused::Missing) => {
-            let _ = respond_json_error(request, 502, "transport could not hand over the client");
+            guarded.handle(|request| {
+                let _ =
+                    respond_json_error(request, 502, "transport could not hand over the client");
+            });
             return;
         }
     };
@@ -1535,7 +1619,7 @@ fn run_attach_thread(
     // ordered writer places it behind any earlier pipelined response and
     // raw_print emits the exact upgrade headers and flushes. `upgrade`
     // extracts the request reader/writer, so the Request Drop no longer
-    // synthesizes a 500.
+    // synthesizes a 500. The in-flight guard moves into GuardedUpgrade.
     let accept_header = Header::from_bytes("Sec-WebSocket-Accept", accept.as_bytes())
         .expect("the accept value is valid ASCII header bytes");
     let mut response = Response::empty(101).with_header(accept_header);
@@ -1551,7 +1635,7 @@ fn run_attach_thread(
     let grant_header = Header::from_bytes("X-Spawn-Upgrade-Grant", nonce.as_bytes())
         .expect("the grant nonce is 32 lowercase hex chars and valid header bytes");
     response = response.with_header(grant_header);
-    let mut upgraded = request.upgrade("websocket", response);
+    let mut upgraded = guarded.upgrade("websocket", response);
 
     let lease = match done_rx.recv_timeout(UPGRADE_LEASE_WAIT) {
         Ok(UpgradeOutcome::Granted(lease)) => lease,
@@ -1574,7 +1658,12 @@ fn run_attach_thread(
     // (EOF). Cap at MAX_PIPELINED_UPGRADE+1; more is a desync/abuse.
     let mut prefix = Vec::new();
     let drain_result =
-        io::Read::take(&mut upgraded, MAX_PIPELINED_UPGRADE + 1).read_to_end(&mut prefix);
+        io::Read::take(upgraded.stream_mut(), MAX_PIPELINED_UPGRADE + 1).read_to_end(&mut prefix);
+    // R10 F4: release tiny_http's upgraded SequentialWriter/reader (stream
+    // field) and THEN the in-flight guard immediately after the drain, before
+    // the pipeline cap checks and the long-lived run_session on the leased
+    // socket. Explicit drop keeps the order visible and bounds the count
+    // pin to the upgrade handoff.
     drop(upgraded);
     let max_pipeline = usize::try_from(MAX_PIPELINED_UPGRADE).expect("the pipeline cap is 128 KiB");
     let too_large = prefix.len() > max_pipeline;
@@ -2276,6 +2365,41 @@ fn close_grace_elapsed(down: &CloseDown, now: Instant) -> bool {
         .is_some_and(|deadline| deadline.saturating_duration_since(now).is_zero())
 }
 
+/// R10 F3 (Codex R9 P2): the single exit verdict at every session
+/// checkpoint. The principal stream deadline takes precedence over the
+/// close-grace backstop: when BOTH have elapsed the session must go through
+/// [`expire_session`] (`SO_LINGER=0` RST) instead of an ordinary `drop(client)`
+/// (clean FIN), so a deadline-expired socket never lingers with a graceful
+/// close. When only the close grace has elapsed the ordinary close exit is
+/// correct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseCheckpoint {
+    /// Neither bound has fired: continue the loop.
+    Continue,
+    /// The principal deadline expired (possibly alongside the close grace):
+    /// reset with `SO_LINGER=0`.
+    ExpirePrincipal,
+    /// Only the close-grace backstop elapsed: ordinary close exit.
+    CloseGrace,
+}
+
+/// Evaluate the loop-top / pre-flush / post-poll checkpoint with FRESH clocks.
+/// The principal deadline is checked FIRST so double-expiry routes to
+/// [`CloseCheckpoint::ExpirePrincipal`].
+fn close_checkpoint(
+    deadline: StreamDeadline,
+    closing: Option<&CloseDown>,
+    clocks: Clocks,
+) -> CloseCheckpoint {
+    if stream_window(deadline, clocks) == StreamWindow::Expired {
+        return CloseCheckpoint::ExpirePrincipal;
+    }
+    if closing.is_some_and(|down| close_grace_elapsed(down, clocks.monotonic)) {
+        return CloseCheckpoint::CloseGrace;
+    }
+    CloseCheckpoint::Continue
+}
+
 /// R8 P1-1: apply the SIGTERM drain latch to an in-flight close. A
 /// progress-extended preservation close is converted into a bounded close:
 /// write progress no longer moves the grace anchor and the 2 s backstop
@@ -2570,10 +2694,16 @@ fn run_session(
         // FRESH clock immediately before every flush so a post-expiry flush
         // (including Pong bytes queued by post-Close client Pings) can
         // neither write nor renew the anchor.
-        if let Some(down) = closing.as_ref()
-            && close_grace_elapsed(down, Instant::now())
-        {
-            return;
+        // R10 F3: the unified checkpoint gives the principal deadline
+        // precedence over the close grace (double expiry -> expire_session
+        // with SO_LINGER=0 RST, not an ordinary clean drop).
+        match close_checkpoint(deadline, closing.as_ref(), Clocks::now()) {
+            CloseCheckpoint::ExpirePrincipal => {
+                expire_session(client, herdr);
+                return;
+            }
+            CloseCheckpoint::CloseGrace => return,
+            CloseCheckpoint::Continue => {}
         }
         match out.flush(&mut client, deadline) {
             Ok(written) => {
@@ -2624,15 +2754,22 @@ fn run_session(
 
         // A close we initiated ends once its frame is flushed and the echo
         // arrived (or the grace expires); a client-initiated close with no
-        // wait exits as soon as our echo is flushed. The grace is evaluated
-        // against a FRESH clock (R8 P1-1): the loop-top flush above may have
-        // just refreshed a progress-extended anchor to a time after `now`.
-        if let Some(down) = closing.as_ref() {
-            let grace_over = close_grace_elapsed(down, Instant::now());
-            if grace_over
-                || (out.is_flushed() && (!down.wait_echo || client_echoed_close || grace_over))
-            {
+        // wait exits as soon as our echo is flushed. The grace/principal
+        // verdict is evaluated against a FRESH clock (R8 P1-1; R10 F3 adds
+        // principal precedence so double expiry resets with linger zero).
+        match close_checkpoint(deadline, closing.as_ref(), Clocks::now()) {
+            CloseCheckpoint::ExpirePrincipal => {
+                expire_session(client, herdr);
                 return;
+            }
+            CloseCheckpoint::CloseGrace => return,
+            CloseCheckpoint::Continue => {
+                if let Some(down) = closing.as_ref()
+                    && out.is_flushed()
+                    && (!down.wait_echo || client_echoed_close)
+                {
+                    return;
+                }
             }
         }
 
@@ -2680,10 +2817,14 @@ fn run_session(
         // grace remainder) may have crossed CLOSE_GRACE; re-check with a
         // fresh clock before this flush so a post-expiry tail/Pong write
         // cannot slip through and renew the anchor.
-        if let Some(down) = closing.as_ref()
-            && close_grace_elapsed(down, Instant::now())
-        {
-            return;
+        // R10 F3: unified verdict with principal-deadline precedence.
+        match close_checkpoint(deadline, closing.as_ref(), Clocks::now()) {
+            CloseCheckpoint::ExpirePrincipal => {
+                expire_session(client, herdr);
+                return;
+            }
+            CloseCheckpoint::CloseGrace => return,
+            CloseCheckpoint::Continue => {}
         }
         match out.flush(&mut client, deadline) {
             Ok(written) => {
@@ -2899,6 +3040,13 @@ fn run_session(
             // top of the next iteration, an EPIPE flush error, the 2 s
             // CLOSE_GRACE backstop, or the session deadline.
             if out.is_flushed() {
+                // R10 F3: on the half-close flushed exit the principal
+                // deadline still takes precedence: an expired deadline
+                // resets with SO_LINGER=0 (RST) instead of an ordinary
+                // clean FIN drop.
+                if deadline_expired(deadline) {
+                    expire_session(client, herdr);
+                }
                 return;
             }
             if let Some(down) = closing.as_mut() {
@@ -4990,7 +5138,7 @@ mod tests {
                     .as_deref()
                     .map(spawn_core::server_error::enter_request_scope);
                 run_attach_thread(
-                    request,
+                    crate::serve::GuardedRequest::test_wrap(request),
                     &client,
                     session,
                     "dGhlIHNhbXBsZSBub25jZQ==",
@@ -5481,7 +5629,7 @@ mod tests {
 
                 run_attach_thread_captured(ATTACH_STREAM_ROUTE, || {
                     run_attach_thread(
-                        request,
+                        crate::serve::GuardedRequest::test_wrap(request),
                         &client,
                         session,
                         "dGhlIHNhbXBsZSBub25jZQ==",
@@ -5928,6 +6076,373 @@ mod tests {
                 .iter()
                 .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
             "the session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- PR #460 R10 F3: close-checkpoint precedence + linger reset teeth --
+
+    /// Build a clock reading with the shared monotonic instant and an
+    /// optional wall-clock millis reading (R10 table test helper).
+    fn r10_clocks(monotonic: Instant, wall_ms: Option<i64>) -> Clocks {
+        Clocks { monotonic, wall_ms }
+    }
+
+    /// Build a close-down anchor `grace_age` before `now` (so the grace is
+    /// already elapsed when `grace_age >= CLOSE_GRACE`).
+    fn r10_close_down(since: Instant) -> CloseDown {
+        CloseDown {
+            since,
+            wait_echo: true,
+            extend_on_progress: true,
+        }
+    }
+
+    /// R10 F5 (Codex R9 P2): the pure `close_checkpoint` verdict table. The
+    /// principal stream deadline is evaluated FIRST: an expired principal
+    /// wins over an elapsed close grace — the double-expiry row that on the
+    /// R9 code returned through the ordinary `drop(client)` path (clean FIN)
+    /// instead of `expire_session` (`SO_LINGER=0` RST).
+    #[test]
+    fn r10_close_checkpoint_principal_precedence_table() {
+        let now = Instant::now();
+        // Checked subtraction keeps the test lint-clean under
+        // clippy::unchecked_time_subtraction; Instant::now is far from the epoch.
+        let grace_elapsed_since = now
+            .checked_sub(CLOSE_GRACE)
+            .and_then(|t| t.checked_sub(Duration::from_millis(5)))
+            .expect("R10 table: elapsed-grace anchor stays in range");
+        let grace_elapsed = r10_close_down(grace_elapsed_since);
+        let grace_fresh = r10_close_down(now);
+        let expired_mono = StreamDeadline::Monotonic {
+            closes_at: now
+                .checked_sub(Duration::from_secs(1))
+                .expect("R10 table: expired monotonic instant stays in range"),
+        };
+        let live_mono = StreamDeadline::Monotonic {
+            closes_at: now + Duration::from_mins(1),
+        };
+
+        // No deadline and no close handshake: keep looping.
+        assert_eq!(
+            close_checkpoint(StreamDeadline::Unbounded, None, r10_clocks(now, None)),
+            CloseCheckpoint::Continue
+        );
+        // A live monotonic principal with no close: Continue.
+        assert_eq!(
+            close_checkpoint(live_mono, None, r10_clocks(now, None)),
+            CloseCheckpoint::Continue
+        );
+        // Only the close grace elapsed (unbounded principal): CloseGrace.
+        assert_eq!(
+            close_checkpoint(
+                StreamDeadline::Unbounded,
+                Some(&grace_elapsed),
+                r10_clocks(now, None)
+            ),
+            CloseCheckpoint::CloseGrace
+        );
+        // A live principal plus an elapsed grace: the grace is the nearer
+        // bound, so CloseGrace.
+        assert_eq!(
+            close_checkpoint(live_mono, Some(&grace_elapsed), r10_clocks(now, None)),
+            CloseCheckpoint::CloseGrace
+        );
+        // An expired monotonic principal with no close: ExpirePrincipal.
+        assert_eq!(
+            close_checkpoint(expired_mono, None, r10_clocks(now, None)),
+            CloseCheckpoint::ExpirePrincipal
+        );
+        // The mandated double-expiry row: expired principal AND elapsed grace
+        // must route to ExpirePrincipal, never CloseGrace.
+        assert_eq!(
+            close_checkpoint(expired_mono, Some(&grace_elapsed), r10_clocks(now, None)),
+            CloseCheckpoint::ExpirePrincipal
+        );
+        // An expired principal even with a freshly anchored grace: the
+        // principal check is unconditional and first.
+        assert_eq!(
+            close_checkpoint(expired_mono, Some(&grace_fresh), r10_clocks(now, None)),
+            CloseCheckpoint::ExpirePrincipal
+        );
+        // A WallClock deadline with no readable wall clock is Expired
+        // (fail-closed) and wins over the elapsed grace.
+        assert_eq!(
+            close_checkpoint(
+                StreamDeadline::WallClock { expires_at_ms: 1 },
+                Some(&grace_elapsed),
+                r10_clocks(now, None)
+            ),
+            CloseCheckpoint::ExpirePrincipal
+        );
+        // A past WallClock reading: ExpirePrincipal.
+        assert_eq!(
+            close_checkpoint(
+                StreamDeadline::WallClock { expires_at_ms: 999 },
+                None,
+                r10_clocks(now, Some(1_000_000_000))
+            ),
+            CloseCheckpoint::ExpirePrincipal
+        );
+        // A future WallClock with a readable clock and no close: Continue.
+        assert_eq!(
+            close_checkpoint(
+                StreamDeadline::WallClock {
+                    expires_at_ms: 2_000_000_000_000
+                },
+                None,
+                r10_clocks(now, Some(1_000_000_000_000))
+            ),
+            CloseCheckpoint::Continue
+        );
+    }
+
+    /// Reader thread body for the R10 socket teeth: collect every server byte
+    /// until clean EOF (`Ok(0)`, reported as `None`) or a read error
+    /// (reported as its `ErrorKind`). A 5 s read timeout is a safety net so a
+    /// regression that leaves the session alive cannot hang the suite.
+    fn r10_spawn_wire_reader(
+        browser: std::net::TcpStream,
+    ) -> std::thread::JoinHandle<(Vec<u8>, Option<std::io::ErrorKind>)> {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stream = browser;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("R10 reader read timeout");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            // Every `break` arm assigns the terminal error kind first.
+            let terminal: Option<std::io::ErrorKind>;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(read) => {
+                        if read == 0 {
+                            terminal = None;
+                            break;
+                        }
+                        seen.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(error) => {
+                        terminal = Some(error.kind());
+                        break;
+                    }
+                }
+            }
+            (seen, terminal)
+        })
+    }
+
+    /// Walk unmasked server->client WS frames and count opcodes plus whether
+    /// the captured wire ends with the exact empty-reason 1000 Close frame.
+    #[allow(clippy::cast_possible_truncation)]
+    fn r10_ws_frame_summary(seen: &[u8]) -> (usize, usize, bool) {
+        let mut pos = 0usize;
+        let mut close_frames = 0usize;
+        let mut text_frames = 0usize;
+        while pos + 2 <= seen.len() {
+            let first = seen[pos];
+            let second = seen[pos + 1];
+            assert_eq!(second & 0x80, 0, "server frames must be unmasked");
+            let opcode = first & 0x0f;
+            let mut len = (second & 0x7f) as usize;
+            pos += 2;
+            if len == 126 {
+                assert!(pos + 2 <= seen.len(), "truncated 126 length");
+                len = u16::from_be_bytes(seen[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+            } else if len == 127 {
+                assert!(pos + 8 <= seen.len(), "truncated 127 length");
+                len = u64::from_be_bytes(seen[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+            }
+            assert!(
+                pos + len <= seen.len(),
+                "truncated WS payload: need {len} at {pos}; wire={seen:?}"
+            );
+            match opcode {
+                OP_CLOSE => close_frames += 1,
+                OP_TEXT => text_frames += 1,
+                _ => {}
+            }
+            pos += len;
+        }
+        let exact_terminal_close = seen.ends_with(&[0x88, 0x02, 0x03, 0xE8]);
+        (close_frames, text_frames, exact_terminal_close)
+    }
+
+    /// R10 F5 end-to-end tooth (the work order's socket reset test): with an
+    /// already-expired principal deadline the FIRST loop-top checkpoint is
+    /// `ExpirePrincipal`. `expire_session` queues a channel-7 WIRE_CLOSE to
+    /// the mock herdr and resets the browser socket with `SO_LINGER=0`, so
+    /// the peer reader sees `ConnectionReset` and ZERO server WS bytes (the
+    /// checkpoint fires before the first flush). On the R9 code the loop-top
+    /// only knew the close grace (no close is armed here) and the session
+    /// would proceed to flush/poll; the deadline flush arm may still reset,
+    /// but this test pins the unified checkpoint's direct contract and the
+    /// linger-zero wire behavior.
+    #[test]
+    fn r10_run_session_expired_principal_resets_socket_with_linger_zero() {
+        use std::net::TcpListener;
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty Herdr Close");
+            conn.flush().expect("mock flushes the Herdr Close");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "term-r10-expire", 80, 24)
+            .expect("HerdrAttachStream::open against the R10 expire mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect expire browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        let reader = r10_spawn_wire_reader(browser.try_clone().expect("clone browser for reader"));
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "term-r10-expire",
+            StreamDeadline::Monotonic {
+                closes_at: Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("R10 expire test: past deadline stays in range"),
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "an expired principal must exit at the first checkpoint, elapsed={elapsed:?}"
+        );
+
+        let (seen, terminal) = reader.join().expect("R10 wire reader joined");
+        assert!(
+            seen.is_empty(),
+            "ExpirePrincipal fires before any client flush; no WS bytes may reach the \
+             browser: head={:?}",
+            &seen[..seen.len().min(64)]
+        );
+        assert_eq!(
+            terminal,
+            Some(std::io::ErrorKind::ConnectionReset),
+            "SO_LINGER=0 close must surface as ECONNRESET on the peer; terminal={terminal:?}"
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "expire_session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R10 F5 timed-precedence tooth: the mock herdr immediately sends its
+    /// terminal channel-7 Close, so the session delivers the preserved ready
+    /// TEXT + exact empty-reason 1000 Close to the browser and arms the
+    /// 2 s close grace (progress-refreshed by the Close flush). The principal
+    /// deadline is set 1.9 s out — BEFORE the grace backstop (~2 s anchor) —
+    /// so the real loop reaches `ExpirePrincipal` at ~1.9 s and resets with
+    /// `SO_LINGER=0` (peer `ConnectionReset`) instead of taking the ordinary
+    /// `CloseGrace` clean exit at ~2 s. This is the end-to-end double-bound
+    /// ordering the table test expresses purely.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r10_run_session_principal_deadline_precedes_close_grace_and_resets() {
+        use std::net::TcpListener;
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty Herdr Close");
+            conn.flush().expect("mock flushes the Herdr Close");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "term-r10-precedence", 80, 24)
+            .expect("HerdrAttachStream::open against the R10 precedence mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect precedence browser");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        let reader = r10_spawn_wire_reader(browser.try_clone().expect("clone browser for reader"));
+
+        // The principal expires at 1.9 s; the close grace anchored by the
+        // immediate Close flush runs to ~2.0 s (plus the progress renewal).
+        let closes_at = Instant::now() + Duration::from_millis(1_900);
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "term-r10-precedence",
+            StreamDeadline::Monotonic { closes_at },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1_700),
+            "the session must run until the principal deadline (~1.9 s), elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "the principal checkpoint must fire promptly at expiry, elapsed={elapsed:?}"
+        );
+
+        let (seen, terminal) = reader.join().expect("R10 precedence reader joined");
+        let (close_frames, text_frames, exact_close_tail) = r10_ws_frame_summary(&seen);
+        assert_eq!(
+            close_frames, 1,
+            "exactly one terminal Close frame: {seen:?}"
+        );
+        assert!(
+            text_frames >= 1,
+            "the initial ready TEXT frame must be delivered before the reset: {seen:?}"
+        );
+        assert!(
+            exact_close_tail,
+            "the exact empty-reason 1000 Close must be the final server bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+        assert_eq!(
+            terminal,
+            Some(std::io::ErrorKind::ConnectionReset),
+            "principal expiry (before the close grace) must reset with SO_LINGER=0; \
+             terminal={terminal:?}"
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "expire_session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
         let _ = std::fs::remove_dir_all(&dir);
