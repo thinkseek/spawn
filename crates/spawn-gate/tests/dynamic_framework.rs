@@ -5351,3 +5351,392 @@ fn r3_exit_six_with_passing_metric_guard_is_still_cannot_judge() {
         m["reasons"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round 4 (PR #477 R4): Codex R3 P1 fixes + exact PR #476 R4 http_judge parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r4_http_judge_r4_parity_cli() {
+    let tmp = TempDir::new("r4-http-parity");
+    let platform = write_loose_platform(&tmp);
+
+    // Fix 1: exact parity with PR #476 R4 `http_judge` validation. Every one
+    // of these spellings (trailing-dot numeric roots, exact per-label numeric
+    // components, inet_aton obfuscations, IPv6 mapped/compat + bracket dot)
+    // must fail at IR parse with the stable entrypoint field diagnostic rc2.
+    let reject_endpoints = [
+        "http://192.0.2.10./judge",
+        "http://127.0.0.1./judge",
+        "http://0300.0000.0002.0012./judge",
+        "http://judge.123/judge",
+        "http://foo.0x1/judge",
+        "http://3221225994/judge",
+        "http://0300.0000.0002.0012/judge",
+        "http://0xc000020a/judge",
+        "http://[::1]./judge",
+        "http://[::ffff:192.0.2.10]/judge",
+        "http://[::192.0.2.10]/judge",
+    ];
+    for (idx, endpoint) in reject_endpoints.iter().enumerate() {
+        let ir = plugin_pipeline_ir(
+            &format!("r4-ssrf-bad-{idx}"),
+            &[plugin_def("judge", "http_judge", endpoint, None)],
+            &[plugin_stage("j", "judge", &[], vec![])],
+            &["j"],
+        );
+        let ir_path = write_ir(&tmp, &format!("r4-ssrf-bad-{idx}.json"), &ir);
+        let out = plan_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+        assert_eq!(
+            out.code, 2,
+            "R4 parity: {endpoint} must be rejected at IR validation: stderr={}",
+            out.stderr
+        );
+        assert!(
+            out.stderr
+                .contains("invalid field `plugins.judge.entrypoint`"),
+            "R4 parity: {endpoint} must carry the entrypoint field diagnostic: stderr={}",
+            out.stderr
+        );
+    }
+
+    // The mandated DNS/FQDN spellings — ordinary hex-ish labels that are NOT
+    // numeric under the exact per-label rule, a root dot on a real DNS name,
+    // and `0x`-prefixed labels whose remainder is not all-hex — must pass IR
+    // validation and plan successfully (rc0).
+    let accept_endpoints = [
+        "https://abc1.cafe/judge",
+        "https://dead1.beef/judge",
+        "https://judge.spawn.internal./v1/ok",
+        "https://judge.0xteam./v1/ok",
+        "https://0xjudge/v1/ok",
+    ];
+    for (idx, endpoint) in accept_endpoints.iter().enumerate() {
+        let ir = plugin_pipeline_ir(
+            &format!("r4-ssrf-ok-{idx}"),
+            &[plugin_def("judge", "http_judge", endpoint, None)],
+            &[plugin_stage("j", "judge", &[], vec![])],
+            &["j"],
+        );
+        let ir_path = write_ir(&tmp, &format!("r4-ssrf-ok-{idx}.json"), &ir);
+        let out = plan_pipeline(&ir_path, &[flag("--trust-floor", &platform)]);
+        assert_eq!(
+            out.code, 0,
+            "R4 parity: {endpoint} must be accepted as a DNS/FQDN judge: stderr={}\nstdout={}",
+            out.stderr, out.stdout
+        );
+    }
+}
+
+#[test]
+fn r4_terminal_cache_guard_components_fail_static_audit() {
+    let tmp = TempDir::new("r4-terminal-guard");
+    let platform = write_loose_platform(&tmp);
+    let bare_floor = floor_json("none", false, false, 3600, &[]);
+    let ir = base_ir(
+        "r4-terminal-guards",
+        bare_floor,
+        vec![],
+        vec![stage(
+            "audit",
+            "static_audit",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("static_audit"),
+            vec![],
+        )],
+        &["audit"],
+    );
+    let ir_path = write_ir(&tmp, "terminal-guards.json", &ir);
+
+    // Fix 2: the build/cache guards match the directory component at EVERY
+    // normalized depth INCLUDING the terminal component itself. Each spelling
+    // must produce the same static_audit rejection (rc1 / stage rejected) and
+    // echo the matched path, exactly like a path beneath the tree.
+    let cases: [(&str, &[u8]); 6] = [
+        ("nested-cargo", b"nested/.cargo\0"),
+        ("nested-target", b"nested/target\0"),
+        ("nested-node-modules", b"nested/node_modules\0"),
+        ("terminal-cargo", b".cargo\0"),
+        ("terminal-target", b"target\0"),
+        ("terminal-node-modules", b"node_modules\0"),
+    ];
+    for (label, bytes) in cases {
+        let changed = tmp.write_bytes(&format!("{label}.nul"), bytes);
+        let out = run_pipeline(
+            &ir_path,
+            &[
+                flag("--trust-floor", &platform),
+                flag("--changed-nul", &changed),
+            ],
+        );
+        assert_eq!(
+            out.code, 1,
+            "{label}: terminal guard must reject rc1: stderr={}\nstdout={}",
+            out.stderr, out.stdout
+        );
+        let plan = parse_json_output(&out);
+        let audit = stage_json(&plan, "audit");
+        assert_eq!(audit["status"], "rejected", "{label}: stage={audit}");
+        let echoed = String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        let preview = text(audit, "stdout_preview");
+        assert!(
+            preview.contains(&echoed),
+            "{label}: audit preview must echo the matched terminal path `{echoed}`: preview={preview}"
+        );
+    }
+}
+
+#[test]
+fn r4_duplicate_scenario_stages_share_sealed_snapshot() {
+    let tmp = TempDir::new("r4-dup-scenario");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+    let shared = ws.join("scripts/shared.sh");
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs::write(&shared, b"#!/bin/sh\necho SHARED_SCENARIO_RAN\n").unwrap();
+    set_executable(&shared);
+
+    // Fix 5: two stages reference the EXACT same scenario source. The vault
+    // dedups sealed entries by (canonical source path, SHA-256) and reuses the
+    // SealedRef instead of a second `create_new` AlreadyExists failure; both
+    // stages must run the sealed bytes and pass.
+    let scenario_action = json!({"kind": "scenario", "path": "scripts/shared.sh"});
+    let ir = base_ir(
+        "r4-dup-scenario",
+        loose_floor(),
+        vec![],
+        vec![
+            stage(
+                "a",
+                "scenario",
+                &[],
+                &[],
+                "none",
+                30,
+                scenario_action.clone(),
+                vec![],
+            ),
+            stage(
+                "b",
+                "scenario",
+                &["a"],
+                &[],
+                "none",
+                30,
+                scenario_action,
+                vec![],
+            ),
+        ],
+        &["a", "b"],
+    );
+    let ir_path = write_ir(&tmp, "dup-scenario.json", &ir);
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    assert_eq!(plan["overall"], "passed", "plan={plan}");
+    for id in ["a", "b"] {
+        let st = stage_json(&plan, id);
+        assert_eq!(st["status"], "accepted", "{id}: reasons={}", st["reasons"]);
+        let preview = text(st, "stdout_preview");
+        assert!(
+            preview.contains("SHARED_SCENARIO_RAN"),
+            "{id}: preview={preview}"
+        );
+    }
+}
+
+#[test]
+fn r4_empty_cache_inputs_skips_walk_past_chmod000() {
+    let tmp = TempDir::new("r4-empty-cache");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+    let locked = ws.join("locked-dir");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("secret.txt"), b"x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root bypasses DAC; skip the teeth on root hosts (same convention as the
+    // R3 cache-walk fail-closed test).
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("R4_EMPTY_CACHE_SKIP: running as root; mode-000 dir does not block read_dir");
+        return;
+    }
+
+    // Fix 6: the `stage()` helper defaults `cache_inputs` to `[]`. The explicit
+    // empty contract must return the deterministic empty cache key immediately
+    // and NEVER walk the workspace tree, so the unrelated chmod-000 directory
+    // cannot fail the stage.
+    let ir = base_ir(
+        "r4-empty-cache",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "s",
+            "build",
+            &[],
+            &[],
+            "none",
+            30,
+            builtin_action("pass"),
+            vec![],
+        )],
+        &["s"],
+    );
+    let ir_path = write_ir(&tmp, "empty-cache.json", &ir);
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    // The subprocess has exited; restore DAC before any assertion so TempDir
+    // cleanup can remove the tree even if an assertion panics.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let s = stage_json(&plan, "s");
+    assert_eq!(s["status"], "accepted", "reasons={}", s["reasons"]);
+}
+
+#[test]
+fn r4_sh_x_shebang_logical_zero_sibling_marker() {
+    let tmp = TempDir::new("r4-sh-x-shebang");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+    let scripts = ws.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    // Fix 9: the standard POSIX single-letter flag `-x` on the shebang must be
+    // accepted and forwarded through the dot-trampoline while `$0` remains the
+    // logical scenario path, so `$(dirname "$0")` resolves the sibling marker.
+    let check = scripts.join("check-x.sh");
+    fs::write(
+        &check,
+        b"#!/bin/sh -x\nmarker=\"$(dirname \"$0\")/marker.txt\"\necho SH_X_FLAG_RAN\ncat \"$marker\"\n",
+    )
+    .unwrap();
+    set_executable(&check);
+    fs::write(scripts.join("marker.txt"), b"SH_X_MARKER_OK\n").unwrap();
+
+    let ir = base_ir(
+        "r4-sh-x",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "x",
+            "scenario",
+            &[],
+            &[],
+            "none",
+            30,
+            json!({"kind": "scenario", "path": "scripts/check-x.sh"}),
+            vec![],
+        )],
+        &["x"],
+    );
+    let ir_path = write_ir(&tmp, "sh-x.json", &ir);
+    let out = run_pipeline(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+    );
+    assert_eq!(out.code, 0, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let x = stage_json(&plan, "x");
+    assert_eq!(x["status"], "accepted", "reasons={}", x["reasons"]);
+    let preview = text(x, "stdout_preview");
+    assert!(preview.contains("SH_X_FLAG_RAN"), "preview={preview}");
+    assert!(
+        preview.contains("SH_X_MARKER_OK"),
+        "`#!/bin/sh -x` must preserve logical `$0` and read the sibling marker: preview={preview}"
+    );
+}
+
+#[test]
+fn r4_wrapper_host_fault_with_empty_tests_floor_records_finding() {
+    let tmp = TempDir::new("r4-wrapper-empty-tests");
+    let empty_tests_floor = floor_json("none", false, true, 3600, &[]);
+    let platform = write_json_file(&tmp, "platform-empty-tests.json", &empty_tests_floor);
+    let ws = tmp.mkdir("ws");
+    // Fake bwrap launcher: emits a wrapper diagnostic and exits 1 before the
+    // guest command runs (same teeth as the R3 wrapper test).
+    let fake_bwrap = tmp.write_str(
+        "fake-bwrap-r4.sh",
+        "#!/bin/sh\necho 'bwrap: simulated wrapper startup failure before guest' >&2\nexit 1\n",
+    );
+    set_executable(&fake_bwrap);
+
+    // Fix 7: a wrapper pre-guest failure is an executor host fault and must NOT
+    // count as a real verification attempt for `forbid_empty_tests`. The stage
+    // settles CannotJudge (rc6; the host fault dominates aggregation) while the
+    // post-exec floor enforcement records `empty_tests_forbidden`.
+    let ir = base_ir(
+        "r4-wrapper-empty-tests",
+        empty_tests_floor,
+        vec![],
+        vec![stage(
+            "w",
+            "judge",
+            &[],
+            &[],
+            "strict",
+            10,
+            command_action(&["sh", "-c", "echo GUEST_MUST_NOT_RUN"]),
+            vec![],
+        )],
+        &["w"],
+    );
+    let ir_path = write_ir(&tmp, "wrapper-empty.json", &ir);
+    let out = run_pipeline_env(
+        &ir_path,
+        &[flag("--trust-floor", &platform), flag("--workspace", &ws)],
+        &[("SPAWN_GATE_BWRAP", &fake_bwrap.display().to_string())],
+    );
+    assert_eq!(out.code, 6, "stderr={}\nstdout={}", out.stderr, out.stdout);
+    let plan = parse_json_output(&out);
+    let findings = plan["floor_enforcement"]
+        .as_array()
+        .unwrap_or_else(|| panic!("floor_enforcement must be an array: {plan}"));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.as_str().unwrap_or("").contains("empty_tests_forbidden")),
+        "host-fault-only judge attempt must trip empty_tests_forbidden: {findings:?}"
+    );
+    let w = stage_json(&plan, "w");
+    assert_eq!(w["status"], "cannot_judge");
+    // The pre-guest sandbox failure is recorded in one of two wire shapes:
+    //  * an `executor` reason with zero attempts when sandbox PLANNING fails
+    //    before spawn (on this N252 host the FHS mount-tree socket audit hits
+    //    the known unreadable `/usr/local/tao/agent` block first, so the fake
+    //    wrapper is never reached); or
+    //  * a `host_fault` AttemptRecord (combinator `host_fault`) when the fake
+    //    wrapper's `bwrap:` diagnostic is captured and the narrowed detector
+    //    flags it.
+    // In BOTH shapes Fix 7's invariant holds: no attempt counts as a real guest
+    // execution, which is exactly why the `empty_tests_forbidden` finding above
+    // is recorded. The detector's narrow prefix/exit-0 rules are unit-tested
+    // directly in `framework::plugin::tests`.
+    let attempts = w["attempts"].as_array().unwrap();
+    let has_real_guest_attempt = attempts
+        .iter()
+        .any(|a| a["host_fault"] == false && a["timed_out"] == false);
+    assert!(
+        !has_real_guest_attempt,
+        "a pre-guest wrapper/launch fault must never look like a real guest attempt: {attempts:?}"
+    );
+    let reasons = w["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|r| {
+            r["verdict"] == "cannot_judge"
+                && (r["combinator"] == "executor" || r["combinator"] == "host_fault")
+        }),
+        "reasons={}",
+        w["reasons"]
+    );
+}

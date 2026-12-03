@@ -29,7 +29,7 @@ use serde::Serialize;
 use super::ir::{GatePipelineIr, PolicyCombinatorIr, SandboxLevel, StageDefIr};
 use super::plugin::{
     PluginRegistry, RoBind, ScenarioSnapshotVault, SealedRef, SealedScript, StageExecRequest,
-    StageExecResult, StageExecutor, resolve_program, sha256_file, sha256_hex,
+    StageExecResult, StageExecutor, resolve_program, sha256_confined_rel, sha256_hex,
 };
 use super::policy::{
     PolicyReason, StageVerdict, attempt_is_host_fault, attempt_plan, attempt_succeeded,
@@ -146,6 +146,22 @@ pub struct AttemptRecord {
     pub timed_out: bool,
     /// Attempt wall-clock duration in milliseconds.
     pub duration_ms: u64,
+    /// Whether the executor itself hit a host/wrapper/pipe fault so the guest
+    /// never ran cleanly or its capture was compromised (wrapper launch
+    /// failure, pipe read/panic, sealed-ref tamper, sandbox bind failure).
+    pub host_fault: bool,
+}
+
+impl AttemptRecord {
+    /// Whether this attempt reached a real guest execution with complete
+    /// evidence: it was not an executor host fault and was not killed by the
+    /// timeout. The `forbid_empty_tests` floor counts only these attempts as
+    /// genuine test verification; a pre-guest wrapper/launch failure must
+    /// never satisfy the "tests ran" contract.
+    #[must_use]
+    pub fn executed_guest(&self) -> bool {
+        !self.host_fault && !self.timed_out
+    }
 }
 
 /// A metric observation attached to a stage in the summary.
@@ -483,23 +499,35 @@ struct AuditViolation {
     paths: Vec<String>,
 }
 
-/// Legacy build-time-code guard: `build.rs` at any depth or `.cargo/` config.
-/// The argument MUST be the canonical normalized component string
-/// (`a/b/c`, no `./`, `//`, or `..`); callers normalize once.
+/// Legacy build-time-code guard: `build.rs` at any depth (the FINAL path
+/// component) or a `.cargo` directory at ANY normalized component, including
+/// the final component itself (`nested/.cargo`, `.cargo`). The argument MUST
+/// be the canonical normalized component string (`a/b/c`, no `./`, `//`, or
+/// `..`); callers normalize once.
 fn is_build_script_or_cargo_config(normalized: &str) -> bool {
-    normalized == "build.rs"
-        || normalized.ends_with("/build.rs")
-        || normalized.starts_with(".cargo/")
-        || normalized.contains("/.cargo/")
+    let mut components = normalized.split('/');
+    // A `build.rs` file is always the last component of its path.
+    if components
+        .next_back()
+        .is_some_and(|last| last == "build.rs")
+    {
+        return true;
+    }
+    // A `.cargo` config directory may appear at any depth, including as the
+    // terminal changed path (the directory itself, not just its children).
+    normalized.split('/').any(|component| component == ".cargo")
 }
 
-/// Legacy planted-cache-dir guard: `node_modules/` or `target/` trees.
+/// Legacy planted-cache-dir guard: a `node_modules` or `target` directory at
+/// ANY normalized component, INCLUDING the final component itself
+/// (`node_modules`, `target`, `nested/node_modules`, `nested/target`) as well
+/// as paths beneath those trees. Component-exact matching avoids false
+/// positives on names such as `target.rs` or `node_modules_backup`.
 /// The argument MUST be the canonical normalized component string.
 fn is_planted_cache_dir(normalized: &str) -> bool {
-    normalized.starts_with("node_modules/")
-        || normalized.contains("/node_modules/")
-        || normalized.starts_with("target/")
-        || normalized.contains("/target/")
+    normalized
+        .split('/')
+        .any(|component| component == "node_modules" || component == "target")
 }
 
 /// Run the kernel `static_audit` builtin directly against the effective
@@ -650,15 +678,23 @@ fn expand_cache_inputs(
     workspace: &Path,
     patterns: &[String],
 ) -> Result<Vec<CacheInputHash>, String> {
-    let all_files = collect_workspace_files(workspace)?;
+    // Canonicalize the workspace root once so the walk and the confined hash
+    // helper share the same containment base (and a symlinked `--workspace`
+    // cannot confuse the `starts_with` check).
+    let root_canon = std::fs::canonicalize(workspace)
+        .map_err(|err| format!("canonicalize workspace {}: {err}", workspace.display()))?;
+    let all_files = collect_workspace_files(&root_canon)?;
     let mut expanded = Vec::with_capacity(patterns.len());
     for pattern in patterns {
         let mut matches = Vec::new();
         for rel in &all_files {
             if glob_match(pattern, rel) {
-                let full = workspace.join(rel);
-                let sha256 =
-                    sha256_file(&full).map_err(|err| format!("hash cache input `{rel}`: {err}"))?;
+                // Round 4 Fix 3: lstat-first, canonical-contained, identity
+                // checked streaming hash. The walk already only enqueues
+                // regular files (DirEntry::file_type, no symlink follow), but
+                // the hash path re-verifies before opening so a swapped/special
+                // entry can never stall or escape.
+                let sha256 = sha256_confined_rel(&root_canon, rel)?;
                 matches.push(CacheMatchedFile {
                     path: rel.clone(),
                     sha256,
@@ -830,7 +866,16 @@ pub fn compute_stage_cache_key(
     let trust_floor = serde_json::to_string(floor).unwrap_or_default();
     let mut changed_sorted = changed.to_vec();
     changed_sorted.sort();
-    let cache_inputs = expand_cache_inputs(workspace, &stage.cache_inputs)?;
+    // Round 4 Fix 6: an explicit empty `cache_inputs: []` contract means the
+    // stage declares NO content inputs. Return the deterministic empty
+    // expansion immediately and do NOT walk the workspace tree — otherwise an
+    // unrelated unreadable directory (e.g. a chmod-000 scratch dir) would
+    // fail the cache key even though the stage depends on no files.
+    let cache_inputs = if stage.cache_inputs.is_empty() {
+        Vec::new()
+    } else {
+        expand_cache_inputs(workspace, &stage.cache_inputs)?
+    };
     let inputs = CacheKeyInputs {
         cache_contract: "spawn-gate-stage-cache-v1",
         stage_id: &stage.id,
@@ -1425,7 +1470,10 @@ fn run_stage(
                 if !argv.is_empty() {
                     argv[0] = resolve_program(&argv[0], None);
                 }
-                (argv, launch.binds.clone(), None)
+                // Round 4 Fix 4: sandbox launches also re-verify the sealed
+                // snapshot `(dev,ino)` + SHA-256 immediately before spawn;
+                // the executor performs the check in `run_sandboxed`.
+                (argv, launch.binds.clone(), launch.verify.clone())
             };
             let request = StageExecRequest {
                 argv,
@@ -1449,6 +1497,7 @@ fn run_stage(
                     exit_code: result.exit_code,
                     timed_out: result.timed_out,
                     duration_ms: result.duration_ms,
+                    host_fault: result.host_fault,
                 });
                 let succeeded = attempt_succeeded(&result);
                 results.push(result);
@@ -1661,20 +1710,25 @@ fn floor_execution_findings(
     }
     if floor.forbid_empty_tests {
         let verification = verification_stage_ids(ir);
-        // P1-1: real attempt execution evidence is required. A stage that is
-        // merely not Skipped* but has zero attempts — pre-launch setup error,
-        // executor spawn fault, or an unexecuted HTTP-judge CannotJudge
-        // placeholder — does NOT satisfy the prohibition on empty tests.
-        let executed_with_attempts = verification.iter().any(|id| {
+        // Round 4 Fix 7: genuine guest execution evidence is required. A
+        // stage that is merely not Skipped* but has zero attempts — pre-launch
+        // setup error, executor spawn fault, or an unexecuted HTTP-judge
+        // CannotJudge placeholder — does NOT satisfy the prohibition on empty
+        // tests. Nor does an attempt whose guest never ran cleanly because of
+        // an executor host fault (bwrap wrapper startup failure, pipe
+        // read/panic, sealed-ref/bind fault) or a timeout kill: those are
+        // host-fault/CannotJudge outcomes, not test verification.
+        let has_real_guest_attempt = verification.iter().any(|id| {
             records
                 .get(id)
-                .is_some_and(|record| !record.attempts.is_empty())
+                .is_some_and(|record| record.attempts.iter().any(AttemptRecord::executed_guest))
         });
-        if !executed_with_attempts {
+        if !has_real_guest_attempt {
             findings.push(
                 "empty_tests_forbidden: no scenario/benchmark/judge verification stage \
-                 recorded a real execution attempt (all skipped, failed setup before launch, \
-                 or unexecuted http_judge placeholders)"
+                 recorded a real guest execution with complete evidence (all skipped, failed \
+                 setup/wrapper before launch, host/pipe fault, timeout, or unexecuted \
+                 http_judge placeholders)"
                     .to_string(),
             );
         }
@@ -1715,7 +1769,18 @@ pub fn run_pipeline(
                 }
             }
             // All scenario files are sealed; lock the vault root read-only.
-            let _ = vault.lock_root();
+            // Round 4 Fix 4: a lock/chmod failure is propagated through every
+            // scenario seal (the same fail-closed channel as vault creation
+            // failure) so affected stages settle CannotJudge (rc6) instead of
+            // running against a vault whose root could not be locked.
+            if let Err(lock_err) = vault.lock_root() {
+                let message = format!("scenario snapshot vault lock failed: {lock_err}");
+                for stage in &ir.stages {
+                    if matches!(&stage.action, super::ir::StageActionIr::Scenario { .. }) {
+                        scenario_seals.insert(stage.id.clone(), Err(message.clone()));
+                    }
+                }
+            }
         }
         Err(err) => {
             for stage in &ir.stages {
@@ -2392,5 +2457,214 @@ mod tests {
             ..audit_floor
         };
         assert!(preflight_pipeline(&ir, &loose_floor, false).is_ok());
+    }
+
+    #[test]
+    fn r4_terminal_cache_guard_components_match_directory_itself() {
+        // Round 4 Fix 2: the built-in build/cache guards must match the
+        // protected component at EVERY position, including the FINAL
+        // component when the changed path IS the directory/file itself.
+        assert!(is_build_script_or_cargo_config("build.rs"));
+        assert!(is_build_script_or_cargo_config("nested/build.rs"));
+        assert!(is_build_script_or_cargo_config("a/b/build.rs"));
+        assert!(is_build_script_or_cargo_config(".cargo"));
+        assert!(is_build_script_or_cargo_config("nested/.cargo"));
+        assert!(is_build_script_or_cargo_config("nested/.cargo/config.toml"));
+        assert!(is_build_script_or_cargo_config(".cargo/config.toml"));
+
+        assert!(is_planted_cache_dir("node_modules"));
+        assert!(is_planted_cache_dir("target"));
+        assert!(is_planted_cache_dir("nested/node_modules"));
+        assert!(is_planted_cache_dir("nested/target"));
+        assert!(is_planted_cache_dir("nested/node_modules/pkg/index.js"));
+        assert!(is_planted_cache_dir("nested/target/debug/foo"));
+        assert!(is_planted_cache_dir("node_modules/pkg/index.js"));
+
+        // Component-exact matching must not hit sibling-prefix names.
+        assert!(!is_planted_cache_dir("target.rs"));
+        assert!(!is_planted_cache_dir("src/target.rs"));
+        assert!(!is_planted_cache_dir("node_modules_backup/x"));
+        assert!(!is_planted_cache_dir("my-target-dir/x"));
+        assert!(!is_build_script_or_cargo_config("build.rs.bak"));
+        assert!(!is_build_script_or_cargo_config("mybuild.rs"));
+        assert!(!is_build_script_or_cargo_config("cargo-config.toml"));
+    }
+
+    #[test]
+    fn r4_attempt_executed_guest_classification() {
+        let real = AttemptRecord {
+            attempt: 1,
+            exit_code: 0,
+            timed_out: false,
+            duration_ms: 10,
+            host_fault: false,
+        };
+        assert!(real.executed_guest());
+
+        let wrapper_fault = AttemptRecord {
+            host_fault: true,
+            ..real.clone()
+        };
+        assert!(!wrapper_fault.executed_guest());
+
+        let timed_out = AttemptRecord {
+            timed_out: true,
+            ..real.clone()
+        };
+        assert!(!timed_out.executed_guest());
+
+        let both = AttemptRecord {
+            host_fault: true,
+            timed_out: true,
+            ..real
+        };
+        assert!(!both.executed_guest());
+    }
+
+    fn dummy_judge_record(id: &str, attempts: Vec<AttemptRecord>) -> StageRecord {
+        StageRecord {
+            id: id.to_string(),
+            kind: "judge".to_string(),
+            status: StageStatus::CannotJudge,
+            verdict: Some("cannot_judge".to_string()),
+            reason: None,
+            reasons: Vec::new(),
+            attempts,
+            exit_code: None,
+            duration_ms: 0,
+            cache_key: String::new(),
+            matched_changed: Vec::new(),
+            stdout_preview: String::new(),
+            stderr_preview: String::new(),
+            timed_out: false,
+            metrics: Vec::new(),
+            trust_floor_violation: false,
+        }
+    }
+
+    fn r4_empty_tests_floor_ir() -> GatePipelineIr {
+        let json = r#"{
+          "schema_version": 1, "name": "r4-floor", "version": 1,
+          "trust_floor": {"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": false, "forbid_empty_tests": true, "max_timeout_s": 100},
+          "plugins": [], "policies": {},
+          "stages": [
+            {"id": "j", "kind": "judge", "depends_on": [], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "pass"}, "policy": []}
+          ],
+          "topo_order": ["j"]
+        }"#;
+        crate::framework::ir::parse_pipeline_ir(json).expect("floor IR parses")
+    }
+
+    #[test]
+    fn r4_forbid_empty_tests_counts_only_real_guest_attempts() {
+        let ir = r4_empty_tests_floor_ir();
+        let floor = EffectiveTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: true,
+            max_timeout_s: 100,
+            protected_path_sources: BTreeSet::new(),
+        };
+
+        // A pre-guest wrapper/host fault attempt must NOT satisfy the floor.
+        let host_fault_attempt = AttemptRecord {
+            attempt: 1,
+            exit_code: 1,
+            timed_out: false,
+            duration_ms: 3,
+            host_fault: true,
+        };
+        let mut records = BTreeMap::new();
+        records.insert(
+            "j".to_string(),
+            dummy_judge_record("j", vec![host_fault_attempt]),
+        );
+        let findings = floor_execution_findings(&ir, &floor, &records);
+        assert!(
+            findings.iter().any(|f| f.contains("empty_tests_forbidden")),
+            "host-fault-only attempt must trip empty_tests_forbidden: {findings:?}"
+        );
+
+        // A timeout kill is also not complete guest evidence.
+        let timeout_attempt = AttemptRecord {
+            attempt: 1,
+            exit_code: 137,
+            timed_out: true,
+            duration_ms: 1000,
+            host_fault: false,
+        };
+        let mut records = BTreeMap::new();
+        records.insert(
+            "j".to_string(),
+            dummy_judge_record("j", vec![timeout_attempt]),
+        );
+        let findings = floor_execution_findings(&ir, &floor, &records);
+        assert!(
+            findings.iter().any(|f| f.contains("empty_tests_forbidden")),
+            "timeout-only attempt must trip empty_tests_forbidden: {findings:?}"
+        );
+
+        // A real guest attempt (even a non-zero exit) satisfies the floor.
+        let real_attempt = AttemptRecord {
+            attempt: 1,
+            exit_code: 1,
+            timed_out: false,
+            duration_ms: 42,
+            host_fault: false,
+        };
+        let mut records = BTreeMap::new();
+        records.insert("j".to_string(), dummy_judge_record("j", vec![real_attempt]));
+        let findings = floor_execution_findings(&ir, &floor, &records);
+        assert!(
+            !findings.iter().any(|f| f.contains("empty_tests_forbidden")),
+            "a real guest attempt must satisfy forbid_empty_tests: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn r4_cache_walk_skips_fifo_socket_and_symlink() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!(
+            "w4-dag-special-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"cache-me").unwrap();
+        // FIFO (never opened by a writer; the walk must lstat-skip it).
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.fifo"))
+            .status();
+        if let Ok(status) = mkfifo {
+            assert!(status.success(), "mkfifo failed: {status}");
+        }
+        // Unix socket.
+        let _sock = UnixListener::bind(dir.join("sock.sock")).expect("bind unix socket");
+        // Symlink to the regular file (must not be followed/enqueued).
+        std::os::unix::fs::symlink(dir.join("keep.txt"), dir.join("link.txt")).unwrap();
+
+        let files = collect_workspace_files(&dir).expect("walk succeeds");
+        assert_eq!(
+            files,
+            vec!["keep.txt".to_string()],
+            "special entries skipped: {files:?}"
+        );
+
+        // The confined hash helper rejects the FIFO/socket rather than
+        // opening them (which would block on the FIFO).
+        assert!(sha256_confined_rel(&dir, "pipe.fifo").is_err());
+        assert!(sha256_confined_rel(&dir, "sock.sock").is_err());
+        let digest = sha256_confined_rel(&dir, "keep.txt").expect("regular file hashes");
+        assert_eq!(digest, sha256_hex(b"cache-me"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
