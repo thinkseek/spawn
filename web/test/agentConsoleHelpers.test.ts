@@ -52,7 +52,10 @@ const {
   MONO_CHAR_ADVANCE_RATIO,
   SNAPSHOT_POLL_LIVE_MS,
   SNAPSHOT_POLL_MS,
+  estimateTextCols,
   fitScreenFontSize,
+  measureCharAdvanceRatio,
+  measureContentWidthPx,
   observePassiveKey,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 
@@ -300,4 +303,16 @@ test("R3 P2-1/P2-2: console resets observeLive on panel absence and uses the 768
     /const prevPanelRenderedRef = useRef\(agentScreenPanelRendered\);\s*useEffect\(\(\) => \{\s*if \(prevPanelRenderedRef\.current && !agentScreenPanelRendered\) \{\s*setObserveLive\(false\);\s*\}\s*prevPanelRenderedRef\.current = agentScreenPanelRendered;\s*\}, \[agentScreenPanelRendered\]\);/,
     "observeLive resets only on a true->false panel-presence transition",
   );
+});
+
+test("shared Terminal/Panel sizing helpers estimate columns, clamp widths, and degrade safely without DOM canvas", () => {
+  assert.equal(estimateTextCols(""), 80);
+  assert.equal(estimateTextCols("short line\n"), 40);
+  assert.equal(estimateTextCols("x".repeat(95) + "\ny"), 95);
+  assert.equal(estimateTextCols("z".repeat(400)), 240);
+
+  assert.equal(measureContentWidthPx({ clientWidth: 0 }), null);
+  assert.equal(measureContentWidthPx({}), null);
+  assert.equal(measureContentWidthPx({ clientWidth: 360 }, 24), 336);
+  assert.equal(measureCharAdvanceRatio(), MONO_CHAR_ADVANCE_RATIO);
 });

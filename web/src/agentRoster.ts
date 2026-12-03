@@ -64,6 +64,15 @@ function owner(terminal: DiscoveredTerminal): string | null {
   return terminal.origin.kind === "spawn_managed" ? terminal.origin.owner_session : null;
 }
 
+/** Pick an agent's owning terminal from `/api/agents`: live first, else first match. */
+export function matchAgentTerminal(
+  terminals: readonly DiscoveredTerminal[],
+  sessionId: string,
+): DiscoveredTerminal | null {
+  const own = terminals.filter((terminal) => owner(terminal) === sessionId);
+  return own.find((terminal) => terminal.state.state === "live") ?? own[0] ?? null;
+}
+
 /** How the fleet's read stands ([`FleetRead`]). */
 export function fleetReadState(fleet: FleetRead, locale: Locale): ReadState {
   if (fleet.error === null) return fleet.agents === null ? { kind: "reading" } : { kind: "read" };
@@ -146,10 +155,10 @@ export function agentRoster(
     agent.agent_id.toLowerCase().includes(needle);
   const shown = fleet.agents.filter((agent) => (includeExited || !exited(agent)) && matches(agent));
   const exitedHidden = includeExited ? 0 : fleet.agents.filter((agent) => exited(agent) && matches(agent)).length;
-  const agents = shown.map((agent) => {
-    const own = terminals.filter((terminal) => owner(terminal) === agent.session_id);
-    return { agent, terminal: own.find((terminal) => terminal.state.state === "live") ?? own[0] ?? null };
-  });
+  const agents = shown.map((agent) => ({
+    agent,
+    terminal: matchAgentTerminal(terminals, agent.session_id),
+  }));
   // Only the terminal a row opens leaves the list below: a session's
   // earlier terminals stay openable there.
   const attached = new Set(agents.flatMap(({ terminal }) => (terminal === null ? [] : [terminal.address])));

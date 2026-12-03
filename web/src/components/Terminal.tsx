@@ -4,7 +4,103 @@ import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 
 import { armHint, clickArms, keyHint, panelKey } from "../keys";
 import type { KeyName } from "../keys";
-import { cx, tr, useLocale } from "./ui";
+import type { Locale } from "../i18n";
+import {
+  FIT_FONT_MAX_PX,
+  MONO_CHAR_ADVANCE_RATIO,
+  WIDTH_MODES,
+  estimateTextCols,
+  fitScreenFontSize,
+  measureCharAdvanceRatio,
+  measureContentWidthPx,
+  nextRadioValue,
+  type ObserveWidthMode,
+} from "./agents/agentConsoleHelpers";
+import { FOCUS_RING, cx, tr, useLocale } from "./ui";
+
+/** Shared presentation-width segmented toggle (`适应 / 1:1`). */
+export function WidthModeToggle({
+  value,
+  onChange,
+  locale,
+}: {
+  value: ObserveWidthMode;
+  onChange: (next: ObserveWidthMode) => void;
+  locale: Locale;
+}) {
+  const buttonRefs = useRef<Record<ObserveWidthMode, HTMLButtonElement | null>>({
+    fit: null,
+    "one-to-one": null,
+  });
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const next = nextRadioValue(WIDTH_MODES, value, event.key);
+    if (next === null) return;
+    event.preventDefault();
+    onChange(next);
+    buttonRefs.current[next]?.focus();
+  };
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
+      onKeyDown={handleKeyDown}
+      className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro"
+    >
+      <button
+        ref={(node) => {
+          buttonRefs.current.fit = node;
+        }}
+        type="button"
+        role="radio"
+        data-radio-value="fit"
+        aria-checked={value === "fit"}
+        tabIndex={value === "fit" ? 0 : -1}
+        onClick={() => onChange("fit")}
+        title={tr(
+          locale,
+          "适应宽度：在 9.5–12px 间自动选择字号，让最宽的一行完整显示；仍放不下时可横向滚动",
+          "Fit width: choose a font size between 9.5–12px so the widest line stays intact; scroll horizontally if it still does not fit",
+        )}
+        className={cx(
+          "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+          value === "fit"
+            ? "bg-info-tint font-semibold text-info"
+            : "text-muted-foreground hover:text-foreground",
+          FOCUS_RING,
+        )}
+      >
+        {tr(locale, "适应", "Fit")}
+      </button>
+      <button
+        ref={(node) => {
+          buttonRefs.current["one-to-one"] = node;
+        }}
+        type="button"
+        role="radio"
+        data-radio-value="one-to-one"
+        aria-checked={value === "one-to-one"}
+        tabIndex={value === "one-to-one" ? 0 : -1}
+        onClick={() => onChange("one-to-one")}
+        title={tr(
+          locale,
+          "1:1：固定 12px 原始字号，按终端列数横向滚动查看",
+          "1:1: fixed 12px native size; scroll horizontally across the terminal columns",
+        )}
+        className={cx(
+          "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+          value === "one-to-one"
+            ? "bg-info-tint font-semibold text-info"
+            : "text-muted-foreground hover:text-foreground",
+          FOCUS_RING,
+        )}
+      >
+        1:1
+      </button>
+    </div>
+  );
+}
 
 /** Light emphasis for Claude Code's screen-reader transcript. */
 function lineClass(line: string): string {
@@ -20,12 +116,21 @@ function lineClass(line: string): string {
   return "";
 }
 
-function TerminalLines({ text }: { text: string }) {
+function TerminalLines({
+  text,
+  fontSizePx = FIT_FONT_MAX_PX,
+}: {
+  text: string;
+  fontSizePx?: number;
+}) {
   const lines = text.replace(/\n+$/, "").split("\n");
   return (
     // Keep terminal columns intact: box-drawing borders must never wrap/tear.
     // The scroll container owns overflow; long lines scroll horizontally.
-    <pre className="whitespace-pre font-[inherit]">
+    <pre
+      className="w-max min-w-full whitespace-pre pr-3 font-[inherit] sm:pr-4"
+      style={{ fontSize: `${fontSizePx}px`, lineHeight: 1.45 }}
+    >
       {lines.map((line, index) => (
         // Lines repeat, so the index is part of the key.
         <div key={index} className={lineClass(line)}>
@@ -80,12 +185,21 @@ interface TerminalPanelProps {
   panel?: { id: string; labelledBy: string };
   /** Short identifier shown beside the title, e.g. the Herdr terminal name. */
   tag?: string | null;
+  /** Optional controls placed beside the width-mode toggle in the header. */
+  controls?: ReactNode;
   /** Right side of the header: freshness, live badge. */
   status?: ReactNode;
   text: string;
   /** Shown instead of the body while `text` is empty. */
   placeholder: string;
   className?: string;
+  /** Presentation width mode ("fit" scales 9.5–12px to viewport; "one-to-one" pins 12px). */
+  widthMode?: ObserveWidthMode;
+  onWidthModeChange?: (mode: ObserveWidthMode) => void;
+  /** Optional terminal column count hint when known from discovery/snapshot metadata. */
+  colsHint?: number | null;
+  /** Optional overlay (such as `.agent-observe-layer`) rendered inside the terminal body. */
+  liveLayer?: ReactNode;
   /** Named keys for the agent `to` (backlog P1, P11): once a click (or
    * Enter) has armed the focused body, Esc, the arrows, Enter, Y and N go to
    * `onKey`; the panel is outlined and says so, and `feedback` (the last
@@ -119,10 +233,15 @@ export function TerminalPanel({
   tabs,
   panel,
   tag,
+  controls,
   status,
   text,
   placeholder,
   className,
+  widthMode,
+  onWidthModeChange,
+  colsHint = null,
+  liveLayer,
   keys,
 }: TerminalPanelProps) {
   const { locale } = useLocale();
@@ -131,6 +250,42 @@ export function TerminalPanel({
   const [following, setFollowing] = useState(true);
   const [focused, setFocused] = useState(false);
   const [armed, setArmed] = useState(false);
+  const [internalWidthMode, setInternalWidthMode] = useState<ObserveWidthMode>("fit");
+  const effectiveWidthMode = widthMode ?? internalWidthMode;
+  const handleWidthModeChange = onWidthModeChange ?? setInternalWidthMode;
+  const [contentWidthPx, setContentWidthPx] = useState<number | null>(null);
+  const charAdvanceRatioRef = useRef<number>(MONO_CHAR_ADVANCE_RATIO);
+
+  useEffect(() => {
+    const node = scroller.current;
+    if (!node) return;
+    const measure = () => {
+      const nextWidth = measureContentWidthPx(node, 24);
+      if (nextWidth !== null) setContentWidthPx(nextWidth);
+      charAdvanceRatioRef.current = measureCharAdvanceRatio();
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      return () => observer.disconnect();
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    return undefined;
+  }, []);
+
+  const displayCols =
+    typeof colsHint === "number" && Number.isInteger(colsHint) && colsHint > 0
+      ? colsHint
+      : estimateTextCols(text);
+  const fontSizePx =
+    effectiveWidthMode === "fit" && contentWidthPx !== null
+      ? fitScreenFontSize(contentWidthPx, displayCols, charAdvanceRatioRef.current)
+      : FIT_FONT_MAX_PX;
+
   // The keys taken away (the agent stopped, the page may no longer write),
   // or going to another agent: disarm, so neither their return nor the new
   // agent finds the panel armed by a click meant for the old one.
@@ -178,75 +333,101 @@ export function TerminalPanel({
         className,
       )}
     >
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-white/[0.06] bg-white/[0.02] px-4">
+      <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-white/[0.06] bg-white/[0.02] px-3 py-1.5 sm:px-4">
         <SquareTerminal size={14} className="shrink-0 text-faint-foreground" />
         <h2 className="text-label font-medium text-foreground">{title}</h2>
         {tabs}
         {tag && (
-          <span className="hidden truncate rounded bg-white/[0.05] px-1.5 py-px font-mono text-micro text-muted-foreground sm:inline">
+          <span
+            className="hidden max-w-44 truncate rounded bg-white/[0.05] px-1.5 py-px font-mono text-micro text-muted-foreground sm:inline"
+            title={tag}
+          >
             {tag}
           </span>
         )}
-        {status && (
-          <span className="ml-auto flex shrink-0 items-center gap-3">
-            {status}
-          </span>
-        )}
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          {controls}
+          <WidthModeToggle
+            value={effectiveWidthMode}
+            onChange={handleWidthModeChange}
+            locale={locale}
+          />
+          {status}
+        </div>
       </header>
 
-      <div
-        ref={scroller}
-        id={panel?.id}
-        role={panel ? "tabpanel" : undefined}
-        aria-labelledby={panel?.labelledBy}
-        tabIndex={panel || keys ? 0 : undefined}
-        aria-keyshortcuts={keys ? "Escape ArrowUp ArrowDown ArrowLeft ArrowRight Enter Y N" : undefined}
-        aria-description={keys ? (armed ? keyHint(keys.to, locale) : armHint(keys.to, locale)) : undefined}
-        onKeyDown={keys ? onKeyDown : undefined}
-        onFocus={keys ? (event) => event.target === event.currentTarget && setFocused(true) : undefined}
-        // A deliberate click into the screen arms it (keys.ts clickArms): a
-        // plain primary click inside the text, not on the scrollbar, that
-        // selected nothing. A drag that selects text to copy does not, so
-        // the Esc after it still closes the drawer.
-        onClick={keys ? (event) => clickArms(clickOf(event)) && setArmed(true) : undefined}
-        // Focus leaving the panel, a click outside it included, disarms.
-        onBlur={
-          keys
-            ? (event) => {
-                if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-                setFocused(false);
-                setArmed(false);
-              }
-            : undefined
-        }
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          const atBottom =
-            element.scrollHeight - element.scrollTop - element.clientHeight <
-            24;
-          pinned.current = atBottom;
-          if (atBottom !== following) setFollowing(atBottom);
-        }}
-        data-keys={keys ? (armed ? "armed" : "off") : undefined}
-        className={cx(
-          "min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-[12px] leading-5 text-terminal-foreground",
-          // Focused but not armed: a dim dashed outline (it reads, it sends
-          // nothing). Armed: a solid outline in the info tone, beside the
-          // "Keys on" line naming the agent the keys go to. Armed implies
-          // focus (blur disarms), so both sets are `focus:` and replace the
-          // browser's own ring.
-          keys &&
-            (armed
-              ? "focus:outline-2 focus:-outline-offset-2 focus:outline-solid focus:outline-info"
-              : "focus:outline-1 focus:-outline-offset-2 focus:outline-dashed focus:outline-white/30"),
-        )}
-      >
-        {text ? (
-          <TerminalLines text={text} />
-        ) : (
-          <div className="grid h-full place-items-center text-caption text-faint-foreground">
-            {placeholder}
-          </div>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={scroller}
+          id={panel?.id}
+          role={panel ? "tabpanel" : undefined}
+          aria-labelledby={panel?.labelledBy}
+          tabIndex={panel || keys ? 0 : undefined}
+          aria-keyshortcuts={keys ? "Escape ArrowUp ArrowDown ArrowLeft ArrowRight Enter Y N" : undefined}
+          aria-description={keys ? (armed ? keyHint(keys.to, locale) : armHint(keys.to, locale)) : undefined}
+          onKeyDown={keys ? onKeyDown : undefined}
+          onFocus={keys ? (event) => event.target === event.currentTarget && setFocused(true) : undefined}
+          // A deliberate click into the screen arms it (keys.ts clickArms): a
+          // plain primary click inside the text, not on the scrollbar, that
+          // selected nothing. A drag that selects text to copy does not, so
+          // the Esc after it still closes the drawer.
+          onClick={keys ? (event) => clickArms(clickOf(event)) && setArmed(true) : undefined}
+          // Focus leaving the panel, a click outside it included, disarms.
+          onBlur={
+            keys
+              ? (event) => {
+                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                  setFocused(false);
+                  setArmed(false);
+                }
+              : undefined
+          }
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            const atBottom =
+              element.scrollHeight - element.scrollTop - element.clientHeight <
+              24;
+            pinned.current = atBottom;
+            if (atBottom !== following) setFollowing(atBottom);
+          }}
+          data-keys={keys ? (armed ? "armed" : "off") : undefined}
+          className={cx(
+            "min-h-0 flex-1 overflow-auto px-3 py-3 font-mono text-[12px] leading-5 text-terminal-foreground sm:px-4",
+            // Focused but not armed: a dim dashed outline (it reads, it sends
+            // nothing). Armed: a solid outline in the info tone, beside the
+            // "Keys on" line naming the agent the keys go to. Armed implies
+            // focus (blur disarms), so both sets are `focus:` and replace the
+            // browser's own ring.
+            keys &&
+              (armed
+                ? "focus:outline-2 focus:-outline-offset-2 focus:outline-solid focus:outline-info"
+                : "focus:outline-1 focus:-outline-offset-2 focus:outline-dashed focus:outline-white/30"),
+          )}
+        >
+          {text ? (
+            <TerminalLines text={text} fontSizePx={fontSizePx} />
+          ) : (
+            <div className="grid h-full place-items-center text-caption text-faint-foreground">
+              {placeholder}
+            </div>
+          )}
+        </div>
+        {liveLayer}
+        {!following && text && !liveLayer && (
+          <button
+            type="button"
+            onClick={() => {
+              const element = scroller.current;
+              if (!element) return;
+              pinned.current = true;
+              setFollowing(true);
+              element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
+            }}
+            className="absolute right-4 bottom-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] transition-colors hover:bg-surface-selected"
+          >
+            <ArrowDown size={12} />
+            {tr(locale, "跟随输出", "Follow output")}
+          </button>
         )}
       </div>
 
@@ -268,23 +449,6 @@ export function TerminalPanel({
           {keys.feedback ? <span className="ml-auto shrink-0 truncate">{keys.feedback}</span> : null}
         </div>
       ) : null}
-
-      {!following && text && (
-        <button
-          type="button"
-          onClick={() => {
-            const element = scroller.current;
-            if (!element) return;
-            pinned.current = true;
-            setFollowing(true);
-            element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
-          }}
-          className="absolute right-4 bottom-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] transition-colors hover:bg-surface-selected"
-        >
-          <ArrowDown size={12} />
-          {tr(locale, "跟随输出", "Follow output")}
-        </button>
-      )}
     </section>
   );
 }
