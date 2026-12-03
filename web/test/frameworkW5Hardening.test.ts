@@ -67,6 +67,9 @@ class FakeResponse {
   async json(): Promise<unknown> {
     return this.body;
   }
+  async text(): Promise<string> {
+    return JSON.stringify(this.body);
+  }
   async arrayBuffer(): Promise<ArrayBuffer> {
     return new ArrayBuffer(0);
   }
@@ -783,12 +786,18 @@ interface R3HomeCall {
   cacheControl: string | null;
 }
 
+interface R3AuthCall {
+  url: string;
+  auth: string | null;
+}
+
 interface R3IntegrationEnv {
   win: EventTarget;
   api: typeof import("../src/api.ts");
   appStore: ResourceStore;
   HOME_URL: string;
   homeCalls: R3HomeCall[];
+  logoutCalls: R3AuthCall[];
   resetHomeCalls: () => void;
   realWait: (ms: number) => Promise<void>;
   waitForLive: () => Promise<void>;
@@ -827,6 +836,7 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
     ) as unknown;
 
     const homeCalls: R3HomeCall[] = [];
+    const logoutCalls: R3AuthCall[] = [];
     const encoder = new TextEncoder();
     const readyFrame =
       'event: ready\ndata: {"latest_event_id": 101, "replayed": 0}\n\n';
@@ -852,6 +862,13 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
             return new ArrayBuffer(0);
           },
         } as unknown as Response;
+      }
+      if (u.startsWith("/api/auth/logout")) {
+        // R4 late-cleanup logout path: a successful device logout is a real
+        // sign-out epoch ("signed_out"). The body matches logoutDeviceWithFetch's
+        // strict normalizer ({signed_out, revoked} booleans).
+        logoutCalls.push({ url: u, auth: headers.authorization ?? null });
+        return new FakeResponse(200, { signed_out: true, revoked: true }) as unknown as Response;
       }
       if (u.startsWith("/api/home")) {
         homeCalls.push({
@@ -887,6 +904,7 @@ async function getR3IntegrationEnv(): Promise<R3IntegrationEnv> {
       appStore,
       HOME_URL,
       homeCalls,
+      logoutCalls,
       resetHomeCalls: () => {
         homeCalls.length = 0;
       },
@@ -994,4 +1012,249 @@ test("R3 P1-1 same-tab setServeToken(null) while live is live starts no Home rea
     api.live.stop();
     await realWait(40);
   }
+});
+
+// ---- R4 Round-4 ultra-surgical fix: signed-out epochs must never arm the
+//      0ms revalidation timer while React cleanup is still delayed ---------
+//
+// Codex Mac24 High R3's sole blocking P1: the R3 double-lock stopped SSE
+// first and mapped the terminal status to kick:false, but resetData() still
+// armed an unconditional 0ms trailing revalidation for every retained entry.
+// In the late-cleanup ordering the 0ms timer fires BEFORE React releases the
+// Home consumer; the mock (and in production the still-valid device cookie)
+// answers GET /api/home with 200 and repopulates the wiped snapshot. The R4
+// fix carries an AuthEpochReason ("signed_out" vs "updated") all the way to
+// resetData({ revalidate }), so sign-out wipes arm no timer; token swaps and
+// cookie binds keep the deferred refresh.
+
+/** Bring the real singleton appStore Home to a loaded, live-SSE, settled
+ *  state with one retained claim, and return the Home call count just before
+ *  the R4 trigger. The caller owns the returned release closure. */
+async function setupR4RetainedLiveHome(
+  env: R3IntegrationEnv,
+  token: string,
+): Promise<{ releaseHome: () => void; homeBefore: number }> {
+  const { api, appStore, HOME_URL, realWait } = env;
+  env.resetHomeCalls();
+  api.setServeToken(token);
+  const releaseHome = appStore.retain(HOME_URL);
+  await env.waitForHomeData();
+  assert.ok(appStore.getSnapshot(HOME_URL).data, "pre-signout Home must load the fixture");
+  await realWait(30); // settle the initial read's poll re-arm
+  api.live.start();
+  await env.waitForLive();
+  await realWait(60); // let the live-status kick and the ready-frame burst settle
+  await realWait(20); // drain any trailing microtask/poll re-arm
+  assert.equal(appStore.isSseConnected, true, "setup reaches the live SSE bridge state");
+  assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "Home stays populated before the trigger");
+  const homeBefore = env.homeCalls.length;
+  assert.ok(homeBefore >= 1, "the retained Home must have fetched at least once");
+  return { releaseHome, homeBefore };
+}
+
+/** Reproduce Codex's exact late-cleanup ordering: keep Home retained (the
+ *  release closure is NOT invoked), drain REAL timers for well over the old
+ *  0ms reset tick with the cookie-200 Home responder wired, assert zero new
+ *  Home fetches and a null snapshot BEFORE release; then perform the late
+ *  React cleanup release and assert the same AFTER release. */
+async function assertR4LateCleanupNoRepopulation(
+  env: R3IntegrationEnv,
+  releaseHome: () => void,
+  homeBefore: number,
+  scenario: string,
+): Promise<void> {
+  const { appStore, HOME_URL, realWait } = env;
+
+  // React's effect cleanup is delayed: Home is still retained here. A 100ms
+  // real-timer drain is far longer than the old resetData() 0ms tick.
+  await realWait(100);
+  assert.equal(
+    env.homeCalls.length,
+    homeBefore,
+    `${scenario}: zero post-wipe Home fetches while Home is still retained`,
+  );
+  assert.equal(
+    appStore.getSnapshot(HOME_URL).data,
+    null,
+    `${scenario}: snapshot.data must stay null before the late release`,
+  );
+
+  // Only now does React unmount and release the Home consumer.
+  releaseHome();
+  await flush();
+  await realWait(60);
+  assert.equal(
+    env.homeCalls.length,
+    homeBefore,
+    `${scenario}: zero Home fetches after the late release`,
+  );
+  assert.equal(
+    appStore.getSnapshot(HOME_URL).data,
+    null,
+    `${scenario}: snapshot.data must stay null after the late release`,
+  );
+}
+
+test("R4 P1 late-cleanup cross-tab signed_out: retained Home drains real timers with zero post-wipe fetches", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, win, realWait } = env;
+  const { releaseHome, homeBefore } = await setupR4RetainedLiveHome(env, "r4-cross-tab-token");
+  try {
+    // Exact cross-tab sign-out event the browser delivers to this tab.
+    const event = new Event("storage");
+    Object.defineProperty(event, "key", { value: "spawn.serve.token" });
+    Object.defineProperty(event, "newValue", { value: null });
+    Object.defineProperty(event, "oldValue", { value: "r4-cross-tab-token" });
+    win.dispatchEvent(event);
+
+    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first");
+    assert.equal(env.appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "the dispatch itself starts no Home read");
+    assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
+
+    await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "cross-tab signed_out");
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R4 P1 late-cleanup same-tab setServeToken(null): retained Home drains real timers with zero post-wipe fetches", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, realWait } = env;
+  const { releaseHome, homeBefore } = await setupR4RetainedLiveHome(env, "r4-same-tab-token");
+  try {
+    // The exact same-tab sign-out path (sign-out button -> setServeToken).
+    api.setServeToken(null);
+
+    assert.equal(api.live.status.state, "idle", "setServeToken(null) stops SSE before the epoch");
+    assert.equal(env.appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "setServeToken(null) itself starts no Home read");
+    assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
+
+    await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "same-tab setServeToken(null)");
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R4 P1 late-cleanup logoutCurrentDevice() 200: retained Home drains real timers with zero post-wipe fetches", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, realWait } = env;
+  const { releaseHome, homeBefore } = await setupR4RetainedLiveHome(env, "r4-logout-token");
+  try {
+    const logoutBefore = env.logoutCalls.length;
+    const result = await api.logoutCurrentDevice();
+    assert.equal(result.ok, true, "the mock /api/auth/logout answers signed_out+revoked 200");
+    assert.equal(env.logoutCalls.length, logoutBefore + 1, "logoutCurrentDevice issued exactly one POST");
+    assert.equal(api.live.status.state, "idle", "a successful logout stops SSE before the epoch");
+    assert.equal(env.appStore.isSseConnected, false);
+    assert.equal(env.homeCalls.length, homeBefore, "the logout epoch starts no Home read synchronously");
+    assert.equal(env.appStore.getSnapshot(env.HOME_URL).data, null, "the signed-out wipe is synchronous");
+
+    await assertR4LateCleanupNoRepopulation(env, releaseHome, homeBefore, "logoutCurrentDevice");
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R4 positive control setServeToken(null, { keepLive: true }) still revalidates and refreshes retained Home", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, appStore, HOME_URL, realWait } = env;
+  const { releaseHome, homeBefore } = await setupR4RetainedLiveHome(env, "r4-keeplive-token");
+  try {
+    // Cookie-bind completion (App session bootstrap / DeviceAuthModal): the
+    // bearer is cleared because the device cookie now authenticates, but the
+    // epoch reason stays "updated" and the live stream is kept.
+    api.setServeToken(null, { keepLive: true });
+
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the updated epoch still wipes first");
+    assert.equal(env.homeCalls.length, homeBefore, "the trigger itself starts no synchronous read");
+
+    // The default revalidate:true path arms the 0ms trailing fresh read,
+    // which must execute and fold the cookie-200 Home fixture back in.
+    await env.waitForHomeData();
+    await realWait(30);
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after the keepLive epoch");
+    assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
+    const trailing = env.homeCalls[env.homeCalls.length - 1];
+    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache");
+    assert.equal(trailing.auth, null, "the cleared bearer is absent; the mock 200 stands in for the device cookie");
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R4 positive control cross-tab token_updated still revalidates retained Home with the new credential", async () => {
+  const env = await getR3IntegrationEnv();
+  const { api, win, appStore, HOME_URL, realWait } = env;
+  const oldToken = "r4-token-before-update";
+  const newToken = "r4-token-after-update";
+  const { releaseHome, homeBefore } = await setupR4RetainedLiveHome(env, oldToken);
+  try {
+    const event = new Event("storage");
+    Object.defineProperty(event, "key", { value: "spawn.serve.token" });
+    Object.defineProperty(event, "newValue", { value: newToken });
+    Object.defineProperty(event, "oldValue", { value: oldToken });
+    win.dispatchEvent(event);
+
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the token_updated epoch wipes first");
+    assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no synchronous read");
+
+    await env.waitForHomeData();
+    await realWait(30);
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "retained Home refreshes after token_updated");
+    assert.equal(env.homeCalls.length, homeBefore + 1, "exactly one trailing revalidation fetch runs");
+    const trailing = env.homeCalls[env.homeCalls.length - 1];
+    assert.equal(trailing.cacheControl, "no-cache", "the reset trailing read is fresh no-cache");
+    assert.equal(trailing.auth, `Bearer ${newToken}`, "the revalidation carries the NEW token");
+  } finally {
+    releaseHome();
+    api.live.stop();
+    await realWait(40);
+  }
+});
+
+test("R4 ResourceStore.resetData({ revalidate: false }) arms no timer and starts no fetch while refcount > 0", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({ url: "/api/r4-no-revalidate", normalize: norm });
+  const release = handle.retain();
+
+  // The initial retained load settles and re-arms the routine poll timer.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r4-unit-etag" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(clock.pendingTimers, 1, "the settled retain read armed the routine poll");
+
+  // Sign-out wipe with revalidate:false while the consumer is STILL retained
+  // (refcount > 0): the routine timer is cleared and no 0ms tick is armed.
+  store.resetData({ revalidate: false });
+  assert.equal(handle.snapshot().data, null);
+  assert.equal(handle.snapshot().serverData, null);
+  assert.equal(handle.snapshot().status, "idle");
+  assert.equal(handle.snapshot().etag, null);
+  assert.equal(clock.pendingTimers, 0, "revalidate:false arms zero timers even with refcount > 0");
+
+  // Advancing the manual clock far past every cadence triggers no read.
+  clock.advance(100_000);
+  assert.equal(cf.calls.length, 1, "the signed-out retained entry starts no revalidation fetch");
+  assert.equal(handle.snapshot().data, null);
+
+  // A late release likewise arms nothing.
+  release();
+  clock.advance(100_000);
+  assert.equal(cf.calls.length, 1);
+  assert.equal(clock.pendingTimers, 0);
+  store.dispose();
 });

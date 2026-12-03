@@ -392,10 +392,13 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
     jump: null,
   };
 
-  // Scenario evidence follows the same candidate scoping as the gates: the
-  // failure gate's own inline log wins when non-blank; otherwise the
-  // top-level task.gate_log is used only when the scoped attempt exists
-  // (legacy shape or a scoped gate without an inline log).
+  // Scenario evidence follows the R3 P1-3 log-provenance rule above: the
+  // failure gate's own inline log wins when non-blank. The coalesced
+  // top-level task.gate_log is eligible ONLY when the task has no per-gate
+  // rows at all (`allGates.length === 0`, the legacy fold); as soon as any
+  // gates[] row exists it is never used here — even when the scoped failure
+  // gate has no inline log — because the column can retain a previous
+  // candidate's red failure text across logless rows.
   const inlineFailureLog = failureGate?.log?.trim() ? failureGate.log : null;
   const scenarioLogText: string | null = inlineFailureLog
     ? inlineFailureLog
