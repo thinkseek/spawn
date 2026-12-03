@@ -1908,18 +1908,12 @@ impl Artifacts {
         }
     }
 
-    fn bundle(
+    fn make_bundle_held(
         &self,
         repo: &Path,
         refs: &[(&str, &str)],
         args: &[&str],
-        stopped: Stopped<'_>,
-    ) -> Result<Published, String> {
-        // `repo`'s objects are read (through the refs repository borrowing
-        // them) only while it is a repository of its own, held so no
-        // publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]);
-        // the hold ends with the bundle, before its upload.
-        let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| error.to_string())?;
+    ) -> Result<PathBuf, String> {
         let dir = self.refs_repo(repo, refs)?;
         let made = self.scratch("bundle").and_then(|out| {
             let created = ran(
@@ -1941,6 +1935,22 @@ impl Artifacts {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+        made
+    }
+
+    fn bundle(
+        &self,
+        repo: &Path,
+        refs: &[(&str, &str)],
+        args: &[&str],
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        // `repo`'s objects are read (through the refs repository borrowing
+        // them) only while it is a repository of its own, held so no
+        // publication swaps it meanwhile ([`crate::sources::hold_safe_mirror`]);
+        // the hold ends with the bundle, before its upload.
+        let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| error.to_string())?;
+        let made = self.make_bundle_held(repo, refs, args);
         drop(hold);
         self.put_file(&made?, stopped)
     }
@@ -1987,45 +1997,22 @@ impl Artifacts {
         Ok(published)
     }
 
-    fn refs_repo_from_d6(
+    fn export_d6_bundle(
         &self,
         cas: &CasMerkleStore,
         ledger: &dyn RefLedger,
-        refs: &[(&str, &str)],
-    ) -> Result<PathBuf, String> {
-        let mut targets = Vec::with_capacity(refs.len());
-        for (git_ref, commit_hex) in refs {
-            let oid = GitOid::parse_hex(commit_hex)
-                .map_err(|error| format!("invalid commit {commit_hex:?} for {git_ref}: {error}"))?;
-            let snap = ledger
-                .get_snapshot_by_oid(&oid)
-                .map_err(|error| format!("ledger lookup {commit_hex}: {error}"))?
-                .ok_or_else(|| format!("commit {commit_hex} missing from D6 RefLedger"))?;
-            targets.push(BorderRefTarget {
-                git_ref: (*git_ref).to_string(),
-                snapshot: snap.id,
-            });
-        }
-        let dir = self.scratch("d6-refs")?;
-        if let Err(error) = GitBorderAdapter::new().export_refs(cas, Some(ledger), &dir, &targets) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("export D6 border refs: {error}"));
-        }
-        Ok(dir)
-    }
-
-    fn bundle_from_d6(
-        &self,
-        cas: &CasMerkleStore,
-        ledger: &dyn RefLedger,
-        refs: &[(&str, &str)],
+        targets: &[BorderRefTarget],
         args: &[&str],
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
-        let dir = self.refs_repo_from_d6(cas, ledger, refs)?;
+        let dir = self.scratch("d6-refs")?;
+        if let Err(error) = GitBorderAdapter::new().export_refs(cas, Some(ledger), &dir, targets) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("export D6 border refs: {error}"));
+        }
         let out = self.scratch("bundle");
         let result = out.and_then(|out| {
-            ran(
+            let created = ran(
                 crate::sources::controller_git()
                     .arg("--git-dir")
                     .arg(&dir)
@@ -2034,15 +2021,95 @@ impl Artifacts {
                     .args(args)
                     .stdout(Stdio::null()),
                 "git bundle create",
-            )?;
+            );
+            if let Err(error) = created {
+                let _ = std::fs::remove_file(&out);
+                return Err(error);
+            }
             self.put_file(&out, stopped)
         });
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
 
+    #[cfg(test)]
+    fn bundle_from_d6(
+        &self,
+        cas: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        refs: &[(&str, &str)],
+        args: &[&str],
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        let mut targets = Vec::with_capacity(refs.len());
+        for (git_ref, commit_hex) in refs {
+            let snap = d6_snapshot_id(ledger, commit_hex)?
+                .ok_or_else(|| format!("commit {commit_hex} missing from D6 RefLedger"))?;
+            targets.push(BorderRefTarget {
+                git_ref: (*git_ref).to_string(),
+                snapshot: snap,
+            });
+        }
+        self.export_d6_bundle(cas, ledger, &targets, args, stopped)
+    }
+
+    /// D6-native `delta_bundle` reusing preflight snapshot digests.
+    fn delta_bundle_from_d6_snapshots(
+        &self,
+        cas: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        base: &str,
+        base_snap: Digest,
+        candidate_snap: Digest,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        self.export_d6_bundle(
+            cas,
+            ledger,
+            &[
+                BorderRefTarget {
+                    git_ref: "refs/gate/base".to_string(),
+                    snapshot: base_snap,
+                },
+                BorderRefTarget {
+                    git_ref: "refs/gate/candidate".to_string(),
+                    snapshot: candidate_snap,
+                },
+            ],
+            &["refs/gate/candidate", &format!("^{base}")],
+            stopped,
+        )
+    }
+
+    /// D6-native `baseline_bundle` reusing a preflight snapshot digest, cached per `base`.
+    fn baseline_bundle_from_d6_snapshot(
+        &self,
+        cas: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        base: &str,
+        base_snap: Digest,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        if let Some(published) = self.cached("baseline", base, stopped)? {
+            return Ok(published);
+        }
+        let published = self.export_d6_bundle(
+            cas,
+            ledger,
+            &[BorderRefTarget {
+                git_ref: "refs/gate/base".to_string(),
+                snapshot: base_snap,
+            }],
+            &["refs/gate/base"],
+            stopped,
+        )?;
+        self.remember("baseline", base, &published);
+        Ok(published)
+    }
+
     /// D6-native `delta_bundle`: export `(base, candidate)` from `CasMerkleStore` + `RefLedger`
     /// via [`GitBorderAdapter`] without reading a bare mirror on disk.
+    #[cfg(test)]
     pub(super) fn delta_bundle_from_d6(
         &self,
         cas: &CasMerkleStore,
@@ -2065,6 +2132,7 @@ impl Artifacts {
 
     /// D6-native `baseline_bundle`: export `base` from `CasMerkleStore` + `RefLedger`
     /// via [`GitBorderAdapter`] without reading a bare mirror on disk, cached per `base`.
+    #[cfg(test)]
     pub(super) fn baseline_bundle_from_d6(
         &self,
         cas: &CasMerkleStore,
@@ -4228,6 +4296,57 @@ pub(super) struct Primary {
     registry: std::sync::Mutex<Option<(Instant, RegistryManifest)>>,
 }
 
+/// Bounds raw input or storage errors so diagnostic messages remain single-line
+/// and capped without echoing arbitrarily large failure details.
+fn bounded_diagnostic(text: &str, max_bytes: usize) -> String {
+    let sanitized = text.replace(['\r', '\n'], " ");
+    if sanitized.len() <= max_bytes {
+        return sanitized;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &sanitized[..end])
+}
+
+/// D6 snapshot id recorded for `commit_hex`. A malformed OID or a ledger
+/// failure is an error, not a miss: neither may be mistaken for an absent
+/// commit and silently redirected to the bare mirror.
+fn d6_snapshot_id(ledger: &dyn RefLedger, commit_hex: &str) -> Result<Option<Digest>, String> {
+    let oid = GitOid::parse_hex(commit_hex)
+        .map_err(|_| format!("invalid commit {:?}", bounded_diagnostic(commit_hex, 64)))?;
+    ledger
+        .get_snapshot_by_oid(&oid)
+        .map(|snapshot| snapshot.map(|snap| snap.id))
+        .map_err(|error| {
+            format!(
+                "ledger lookup {commit_hex}: {}",
+                bounded_diagnostic(&error.to_string(), 256)
+            )
+        })
+}
+
+/// Whether the bare mirror (already verified and shared-locked via
+/// `hold_safe_mirror`) can resolve `commit_hex` to a commit. Any failure to
+/// inspect the repository is evidence that the fallback is unavailable; the
+/// caller still fails closed with the D6 miss.
+fn bare_repo_has_commit_held(repo: &Path, commit_hex: &str) -> bool {
+    crate::sources::controller_git()
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{commit_hex}^{{commit}}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+enum MirrorBaseline {
+    Cached(Published),
+    File(PathBuf),
+}
+
 impl Primary {
     pub(super) fn new(settings: PrimarySettings, work: PathBuf) -> Self {
         let artifacts = match &settings.spool {
@@ -4303,42 +4422,188 @@ impl Primary {
         request: &PrimaryRequest<'_>,
         stopped: Stopped<'_>,
     ) -> Result<(Option<Published>, Published), String> {
-        let delta = request.base != request.candidate;
+        let needs_delta = request.base != request.candidate;
         if let Some((cas, ledger)) = &request.d6_border {
-            let delta = delta
-                .then(|| {
-                    self.artifacts.delta_bundle_from_d6(
-                        cas,
-                        ledger.as_ref(),
-                        request.base,
-                        request.candidate,
-                        stopped,
-                    )
-                })
-                .transpose()?;
-            let baseline = self.artifacts.baseline_bundle_from_d6(
-                cas,
-                ledger.as_ref(),
-                request.base,
-                stopped,
-            )?;
-            Ok((delta, baseline))
-        } else {
-            let delta = delta
-                .then(|| {
-                    self.artifacts.delta_bundle(
-                        request.repo,
-                        request.base,
-                        request.candidate,
-                        stopped,
-                    )
-                })
-                .transpose()?;
-            let baseline = self
-                .artifacts
-                .baseline_bundle(request.repo, request.base, stopped)?;
-            Ok((delta, baseline))
+            return self.publish_d6_bundles(request, cas, ledger.as_ref(), needs_delta, stopped);
         }
+        let delta = needs_delta
+            .then(|| {
+                self.artifacts
+                    .delta_bundle(request.repo, request.base, request.candidate, stopped)
+            })
+            .transpose()?;
+        let baseline = self
+            .artifacts
+            .baseline_bundle(request.repo, request.base, stopped)?;
+        Ok((delta, baseline))
+    }
+
+    fn publish_d6_bundles(
+        &self,
+        request: &PrimaryRequest<'_>,
+        cas: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        needs_delta: bool,
+        stopped: Stopped<'_>,
+    ) -> Result<(Option<Published>, Published), String> {
+        // Single D6 preflight before any mirror lock, git probe, or upload.
+        let base_snap = d6_snapshot_id(ledger, request.base)?;
+        let candidate_snap = if needs_delta {
+            d6_snapshot_id(ledger, request.candidate)?
+        } else {
+            base_snap.clone()
+        };
+        let mirror_delta = needs_delta && (base_snap.is_none() || candidate_snap.is_none());
+        let mirror_baseline = base_snap.is_none();
+
+        let (delta_file, baseline_source) = if mirror_delta || mirror_baseline {
+            self.prepare_mirror_fallback_bundles(
+                request,
+                base_snap.is_some(),
+                mirror_delta,
+                mirror_baseline,
+                stopped,
+            )?
+        } else {
+            (None, None)
+        };
+
+        let delta = if let Some(df) = delta_file {
+            match self.artifacts.put_file(&df, stopped) {
+                Ok(published) => Some(published),
+                Err(error) => {
+                    if let Some(MirrorBaseline::File(bf)) = &baseline_source {
+                        let _ = std::fs::remove_file(bf);
+                    }
+                    return Err(error);
+                }
+            }
+        } else if needs_delta {
+            Some(self.artifacts.delta_bundle_from_d6_snapshots(
+                cas,
+                ledger,
+                request.base,
+                base_snap.as_ref().expect("checked Some above").clone(),
+                candidate_snap.expect("checked Some above"),
+                stopped,
+            )?)
+        } else {
+            None
+        };
+
+        let baseline = match baseline_source {
+            Some(MirrorBaseline::Cached(published)) => published,
+            Some(MirrorBaseline::File(bf)) => {
+                let published = self.artifacts.put_file(&bf, stopped)?;
+                self.artifacts
+                    .remember("baseline", request.base, &published);
+                published
+            }
+            None => self.artifacts.baseline_bundle_from_d6_snapshot(
+                cas,
+                ledger,
+                request.base,
+                base_snap.expect("checked Some above"),
+                stopped,
+            )?,
+        };
+
+        Ok((delta, baseline))
+    }
+
+    fn prepare_mirror_fallback_bundles(
+        &self,
+        request: &PrimaryRequest<'_>,
+        base_in_d6: bool,
+        mirror_delta: bool,
+        mirror_baseline: bool,
+        stopped: Stopped<'_>,
+    ) -> Result<(Option<PathBuf>, Option<MirrorBaseline>), String> {
+        let missing_delta = if base_in_d6 {
+            request.candidate
+        } else {
+            request.base
+        };
+        let first_missing = if mirror_delta {
+            missing_delta
+        } else {
+            request.base
+        };
+
+        // Hold and validate the bare mirror (`hold_safe_mirror` rejects
+        // symlinks, alternates, and invalid layouts) BEFORE probing objects,
+        // and keep that lock continuously until local bundles are written.
+        let hold = crate::sources::hold_safe_mirror(request.repo).map_err(|error| {
+            if std::fs::symlink_metadata(request.repo).is_err() {
+                format!("commit {first_missing} missing from D6 RefLedger")
+            } else {
+                format!(
+                    "commit {first_missing} missing from D6 RefLedger (unsafe bare mirror: {})",
+                    bounded_diagnostic(&error.to_string(), 256)
+                )
+            }
+        })?;
+
+        if mirror_delta
+            && !(bare_repo_has_commit_held(request.repo, request.base)
+                && bare_repo_has_commit_held(request.repo, request.candidate))
+        {
+            drop(hold);
+            return Err(format!("commit {missing_delta} missing from D6 RefLedger"));
+        }
+        if mirror_baseline && !bare_repo_has_commit_held(request.repo, request.base) {
+            drop(hold);
+            return Err(format!("commit {} missing from D6 RefLedger", request.base));
+        }
+
+        eprintln!(
+            "remote gate: commit {} missing from D6 RefLedger, falling back to bare mirror",
+            &first_missing[..first_missing.len().min(12)]
+        );
+
+        let delta_file = if mirror_delta {
+            Some(self.artifacts.make_bundle_held(
+                request.repo,
+                &[("refs/gate/candidate", request.candidate)],
+                &["refs/gate/candidate", &format!("^{}", request.base)],
+            )?)
+        } else {
+            None
+        };
+
+        let baseline_source = if mirror_baseline {
+            match self.artifacts.cached("baseline", request.base, stopped) {
+                Ok(Some(published)) => Some(MirrorBaseline::Cached(published)),
+                Ok(None) => Some(MirrorBaseline::File(
+                    match self.artifacts.make_bundle_held(
+                        request.repo,
+                        &[("refs/gate/base", request.base)],
+                        &["refs/gate/base"],
+                    ) {
+                        Ok(file) => file,
+                        Err(error) => {
+                            if let Some(df) = &delta_file {
+                                let _ = std::fs::remove_file(df);
+                            }
+                            drop(hold);
+                            return Err(error);
+                        }
+                    },
+                )),
+                Err(error) => {
+                    if let Some(df) = &delta_file {
+                        let _ = std::fs::remove_file(df);
+                    }
+                    drop(hold);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        drop(hold);
+        Ok((delta_file, baseline_source))
     }
 
     /// The job for `request`, its artifacts written: the delta (none when
@@ -4916,6 +5181,10 @@ impl Primary {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "remote_d6_fallback_tests.rs"]
+mod d6_fallback_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
