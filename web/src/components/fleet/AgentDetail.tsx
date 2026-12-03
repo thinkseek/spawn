@@ -13,7 +13,8 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
-import { fetchSessionTail, postKey, postTaskMove, usePoll } from "../../api";
+import { fetchSessionTail, postKey, postTaskMove } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import type { SessionDetail } from "../../api";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
 import { matchAgentTerminal } from "../../agentRoster";
@@ -88,17 +89,17 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
   const sessionId = agent.session_id;
   // Who the page names, in the header, the keys line and the input box.
   const shownName = name ?? (agent.agent_id || sessionId);
-  const judgements = usePoll<JudgementRecord[]>(
+  const judgements = useStorePoll<JudgementRecord[]>(
     `judgements:${sessionId}`,
     (signal) => fetchJudgements(sessionId, signal),
     4_000,
   );
-  const commands = usePoll<CommandRecord[]>(
+  const commands = useStorePoll<CommandRecord[]>(
     `commands:${sessionId}`,
     (signal) => fetchCommands(sessionId, signal),
     5_000,
   );
-  const tail = usePoll<SessionDetail>(
+  const tail = useStorePoll<SessionDetail>(
     `tail:${sessionId}`,
     (signal) => fetchSessionTail(sessionId, TAIL_EVENTS, signal),
     5_000,
@@ -996,13 +997,13 @@ function AgentScreen({
   // A pane this host answered it cannot read (the agent runs on another
   // host), or a stopped agent's, is read every 30 s, not every 3 s.
   const [intervalMs, setIntervalMs] = useState(3_000);
-  const pane = usePoll(
+  const pane = useStorePoll(
     `pane:${sessionId}`,
     (signal) => fetchAgentPane(sessionId, signal),
     intervalMs,
     { checked: true },
   );
-  const terminals = usePoll<DiscoveredTerminal[]>(
+  const terminals = useStorePoll<DiscoveredTerminal[]>(
     `agent-terminals:${sessionId}`,
     async (signal) => {
       const res = await fetchGlobalAgents(false, signal);

@@ -96,6 +96,18 @@ test("#/sessions deep links: every detail is URI-encoded on the way out and deco
     assert.equal(hash, `#/sessions/${encodeURIComponent(id)}`, id);
     assert.deepEqual(routeFromHash(hash), { view: "sessions", detail: id }, id);
   }
+  // R2 P1-1 collision teeth: the two deep links whose decoded detail is a
+  // bare board name or a URL path must round-trip EXACTLY so App's
+  // `session:<detail>` key (plus the hook's `poll:` namespace) can never
+  // alias the `overview` poll or the pinned `/api/home` URL resource.
+  assert.deepEqual(routeFromHash("#/sessions/overview"), { view: "sessions", detail: "overview" });
+  assert.equal(hashFor(routeFromHash("#/sessions/overview")), "#/sessions/overview");
+  assert.deepEqual(routeFromHash("#/sessions/%2Fapi%2Fhome"), { view: "sessions", detail: "/api/home" });
+  assert.equal(
+    hashFor(routeFromHash("#/sessions/%2Fapi%2Fhome")),
+    "#/sessions/%2Fapi%2Fhome",
+    "the decoded /api/home detail is re-encoded on the way out",
+  );
   // The same holds for every view with a sub-path.
   assert.deepEqual(routeFromHash(hashFor({ view: "fleet", detail: "s 1/2" })), { view: "fleet", detail: "s 1/2" });
   assert.deepEqual(routeFromHash(hashFor({ view: "agents", detail: "node:w#1" })), { view: "agents", detail: "node:w#1" });
@@ -121,15 +133,60 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
   // Home and its badge read one model, the server's (`GET /api/home`).
   // Wave 5 / #472 adopts that read onto the shared ResourceStore singleton:
-  // App consumes the `useHomePoll` binding (same PollResult shape) instead of
-  // the ad-hoc `usePoll("home", fetchHome)` call, so there is still exactly
-  // one Home read and no alerts/approvals read of their own.
+  // App consumes the `useHomePoll` binding (a URL-spec registration on
+  // appStore read through `useResource`, returning the same `PollResult`
+  // shape re-exported from storePoll.ts) instead of the deleted ad-hoc
+  // api.ts board hook, so there is still exactly one Home read and no
+  // alerts/approvals read of their own.
   assert.ok(
     appSrc.includes('useHomePoll(view === "fleet" ? 5_000 : 15_000)'),
     "App reads Home's one model through useHomePoll",
   );
   assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding");
-  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
+  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the deleted ad-hoc home poll call");
+  // Wave 6 Slice 2: every remaining board poll is the unified
+  // `useStorePoll` custom-loader hook over the same appStore kernel. App
+  // owns exactly five call sites (overview, fleet, attention, the
+  // missions summary/board key, the session-tail key); the Home URL
+  // resource stays on the `useHomePoll` URL-spec binding.
+  assert.ok(
+    appSrc.includes('import { useStorePoll, type PollResult } from "./storePoll";'),
+    "App imports the unified useStorePoll hook and PollResult from storePoll",
+  );
+  assert.equal(
+    (appSrc.match(/\buseStorePoll(?:\s*<[^>]*>)?\s*\(/g) ?? []).length,
+    5,
+    "App has exactly five useStorePoll call sites (one generic)",
+  );
+  const appCallPins: Array<[RegExp, string]> = [
+    [/useStorePoll\(\s*"overview"/, "overview"],
+    [/useStorePoll\("fleet"/, "fleet"],
+    [/useStorePoll\("attention"/, "attention"],
+    [/useStorePoll<Missions>\(\s*missionsKey/, "missionsKey"],
+    [/useStorePoll(?:\s*<[^>]*>)?\(\s*sessionKey/, "sessionKey"],
+  ];
+  for (const [pattern, key] of appCallPins) {
+    assert.match(appSrc, pattern, `App polls the ${key} key through useStorePoll`);
+  }
+  // R2 P1-1: the session-tail key carries an explicit `session:` namespace
+  // (and the hook adds `poll:`), so a decoded detail like `overview` or
+  // `/api/home` can never collide with a board poll or the Home URL entry.
+  assert.ok(
+    appSrc.includes(
+      'const sessionKey = view === "sessions" ? (selectedId ? `session:${selectedId}` : "session:none") : "session:hidden";',
+    ),
+    "App namespaces the session key with session:/session:none/session:hidden",
+  );
+  assert.equal(
+    /useStorePoll(?:\s*<[^>]*>)?\(\s*selectedId\b/.test(appSrc),
+    false,
+    "App must not pass the raw selectedId as the poll key",
+  );
+  assert.equal(
+    /\busePoll\b/.test(appSrc),
+    false,
+    "App contains no bare legacy usePoll token (useStorePoll/useHomePoll are distinct identifiers)",
+  );
   const homeResourceSrc = readFileSync(new URL("../src/homeResource.ts", import.meta.url), "utf8");
   // Wave 6 Slice 1 decouples `ResourceStore` on `TSignal`/`TTopic`; the Home
   // binding threads the app-shell `LiveSignal`/`LiveTopic` generics explicitly.

@@ -75,8 +75,8 @@ function abortError(): DOMException {
 
 /** Poll cadence while visible and the SSE stream is not connected. */
 export const DEFAULT_POLL_INTERVAL_MS = 2_000;
-/** Backstop stretch while visible and SSE is healthy (the existing
- * `usePoll` uses a 4× stretch). */
+/** Backstop stretch while visible and SSE is healthy (the unified
+ * `useStorePoll` cadence helper applies the same 4× stretch). */
 export const DEFAULT_LIVE_INTERVAL_MS = DEFAULT_POLL_INTERVAL_MS * 4;
 /** Slow cadence while the tab is hidden and SSE is down. */
 export const DEFAULT_HIDDEN_INTERVAL_MS = 60_000;
@@ -101,10 +101,8 @@ export interface ResourceSnapshot<T> {
   readonly revision: number;
 }
 
-export interface ResourceOptions<T, TTopic extends string = string> {
-  url: string;
-  /** Normalize a raw server answer into the resource model. */
-  normalize: (raw: unknown) => T;
+/** Cadence and lifecycle knobs shared by both registration shapes. */
+export interface ResourceCadence<TTopic extends string = string> {
   /** SSE topics whose signals invalidate this resource. */
   topics?: readonly TTopic[];
   /** Pinned entries are never evicted by the bounded LRU (the singleton
@@ -116,8 +114,54 @@ export interface ResourceOptions<T, TTopic extends string = string> {
   liveIntervalMs?: number;
   /** Slow interval while hidden and SSE is down (default 60000 ms). */
   hiddenIntervalMs?: number;
+}
+
+/** A URL-backed resource: the kernel's injected ETag/304 reader fetches
+ * `url` and runs `normalize` on every answer. `initial` is a ready seed
+ * value (e.g. a sessionStorage peek) that counts as server truth. */
+export interface ResourceUrlSpec<T, TTopic extends string = string>
+  extends ResourceCadence<TTopic> {
+  url: string;
+  /** Normalize a raw server answer into the resource model. */
+  normalize: (raw: unknown) => T;
+  load?: undefined;
   /** Seed value (e.g. from a snapshot cache); a refresh replaces it. */
   initial?: T;
+}
+
+/** A custom-loader resource (Wave 6 Slice 2 `useStorePoll`): the caller
+ * owns the fetch (typically an api.ts `fetchX(signal)`), but the read still
+ * traverses the kernel's identical sequence/abort/fold/dedupe/LRU/
+ * fail-suppression lifecycle. The registry key is an arbitrary stable
+ * string (often the poll's dynamic key). `initial` is a synchronous
+ * hydration thunk used ONLY at first registration while idle and the store
+ * is not suspended; its result paints immediately but is NOT reconciled
+ * server truth (the first real fold replaces it). */
+export interface ResourceLoadSpec<T, TTopic extends string = string>
+  extends ResourceCadence<TTopic> {
+  key: string;
+  /** Perform the read. The signal is already fresh-marked for fresh reads
+   * (`refresh({fresh:true})`, SSE/visibility kicks and commit reads). */
+  load: (signal: AbortSignal) => Promise<T>;
+  url?: undefined;
+  normalize?: undefined;
+  /** Hydration thunk for instant first paint; cleared by `resetData`. */
+  initial?: () => T | null;
+}
+
+/** Strict discriminated registration union: either a URL + normalizer pair
+ * or a custom key + loader pair. The two forms never mix; `load` being a
+ * function is the runtime/TS branch. */
+export type ResourceSpec<T, TTopic extends string = string> =
+  | ResourceUrlSpec<T, TTopic>
+  | ResourceLoadSpec<T, TTopic>;
+
+/** The registry map key of a spec (URL form uses its URL; load form its
+ * arbitrary key). */
+export function resourceSpecKey<T, TTopic extends string>(
+  spec: ResourceSpec<T, TTopic>,
+): string {
+  return typeof spec.load === "function" ? spec.key : spec.url;
 }
 
 export interface ResourceHandle<T> {
@@ -162,6 +206,12 @@ export interface ResourceStoreDeps<
   fail?: (status: number, detail: string) => Error;
   /** Default poll interval for resources that do not name one. */
   intervalMs?: number;
+  /** Minimum gap in injected-clock milliseconds between two
+   *  invalidation-driven reads for the same entry. The app singleton uses
+   *  750 ms to enforce the legacy SSE invalidation throttle. 0 (default)
+   *  disables the gap: every idle invalidation fires immediately while
+   *  burst coalescing still applies whenever a fresh read is in flight. */
+  minInvalidationGapMs?: number;
 }
 
 interface MutationRecord {
@@ -197,19 +247,38 @@ interface ActiveRead {
   readonly seq: number;
   /** Whether the read asked for a fresh (`no-cache`) answer. */
   readonly fresh: boolean;
-  readonly promise: Promise<ReadOutcome<unknown>>;
+  /** The read's outcome promise. Mutable: the slot is published BEFORE the
+   *  async IIFE starts (R3 R2-6) and the promise is attached immediately
+   *  after the IIFE is created, so a synchronous loader throw still runs
+   *  the finally with the slot already owned by this seq. */
+  promise: Promise<ReadOutcome<unknown>>;
 }
 
 interface Entry<TTopic extends string = string> {
+  /** The registry key: the URL for URL specs, the arbitrary key for
+   * custom-loader specs. */
   readonly url: string;
-  readonly normalize: (raw: unknown) => unknown;
-  readonly topics: ReadonlySet<TTopic>;
+  /** Normalizer for URL-form reads; a passthrough for load-form entries.
+   * Refreshed on re-register so live spec updates take effect. */
+  normalize: (raw: unknown) => unknown;
+  /** Custom loader for load-form specs; null for URL-backed entries (which
+   * go through the injected `ResourceReader`). Refreshed on re-register so
+   * a stable hook delegate always calls the latest loader closure. */
+  load: ((signal: AbortSignal) => Promise<unknown>) | null;
+  /** Mutable tag set: live re-registration reconciles topic membership. */
+  topics: Set<TTopic>;
   // Cadence is registration default but may be refined at runtime by
   // configureCadence (a view switching fast/slow).
   intervalMs: number;
   liveIntervalMs: number;
   hiddenIntervalMs: number;
   refcount: number;
+  /** Monotonic claim epoch (PR #506 R3 R2-2): incremented whenever the last
+   *  retain release drops `refcount` to 0. A commit captures the epoch at
+   *  start; if the claim is released and immediately re-acquired inside the
+   *  settlement window (refcount restored to 1), the mismatch still marks
+   *  the commit's consumer claim as replaced and the commit aborts. */
+  claimEpoch: number;
   /** Monotonic-injected clock timestamp of the last register/retain/read;
    * the LRU tie-break (Map insertion order breaks equal timestamps). */
   lastUsed: number;
@@ -240,6 +309,14 @@ interface Entry<TTopic extends string = string> {
    * The burst is coalesced onto this single flag; the in-flight read's
    * finally starts exactly one trailing fresh read via a microtask. */
   pendingInvalidation: boolean;
+  /** Injected-clock timestamp of the last invalidation-driven read that
+   * actually fired for this entry (null until the first). The optional
+   * `minInvalidationGapMs` throttle compares against it. */
+  lastInvalidationAt: number | null;
+  /** The single deferred gap-throttle timer for this entry (`undefined`
+   * when none is armed). Cleared on release-to-zero, eviction, reset,
+   * dispose and tab hide. */
+  invalidationTimer: unknown;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -271,6 +348,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private readonly headers: () => Record<string, string>;
   private readonly fail: (status: number, detail: string) => Error;
   private readonly defaultIntervalMs: number;
+  private readonly minInvalidationGapMs: number;
   private visible: boolean;
   private sseConnected: boolean;
   private mutationSeq = 0;
@@ -285,6 +363,19 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    *  (`retain` with the total refcount at 0), via `resume()`, or via a
    *  revalidating epoch (`resetData({ revalidate: true })`). */
   private suspended = false;
+  /** PR #506 R3 R2-1: monotonic reset epoch. Advanced by EVERY resetData()
+   *  call — including wipes whose entries all held null/unchanged data and
+   *  therefore fired no per-entry `bump`. React components read it through
+   *  `useStoreResetCount` to epoch-gate component-local caches (the last
+   *  card kept across loads, the seen-mission ids, the picked mission) so a
+   *  reset drops them immediately instead of repainting the prior epoch. */
+  private _resetCount = 0;
+
+  /** Current reset epoch; changes once per `resetData()` and is observed by
+   *  the `useStoreResetCount` external-store hook. */
+  get resetCount(): number {
+    return this._resetCount;
+  }
 
   constructor(deps: ResourceStoreDeps<TSignal, TTopic> = {}) {
     this.reader = deps.reader ?? null;
@@ -298,6 +389,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.headers = deps.headers ?? (() => ({}));
     this.fail = deps.fail ?? defaultFail;
     this.defaultIntervalMs = deps.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.minInvalidationGapMs =
+      deps.minInvalidationGapMs && deps.minInvalidationGapMs > 0
+        ? Math.floor(deps.minInvalidationGapMs)
+        : 0;
     this.visible = deps.visible ?? true;
     this.sseConnected = deps.sseConnected ?? false;
   }
@@ -315,30 +410,84 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     return this.entries.has(url);
   }
 
-  /** Register a resource. Registration is idempotent per URL: the first
-   * definition wins (a second registration with the same URL returns the
-   * existing handle's typed view). */
-  register<T>(options: ResourceOptions<T, TTopic>): ResourceHandle<T> {
-    const existing = this.entries.get(options.url);
+  /** Register a resource. Registration is keyed by the spec's URL (URL
+   * form) or arbitrary key (custom-loader form). A first registration
+   * creates the entry and applies any synchronous hydration seed. A repeat
+   * registration with the SAME key is a live update (Wave 6 Slice 2): the
+   * loader/normalizer, topic tags and cadence are refreshed from the new
+   * spec WITHOUT resetting data, bumping the snapshot or kicking a read; a
+   * cadence change while the entry is retained and its timer armed re-arms
+   * the poll promptly. This lets a render-phase hook re-register every
+   * render with inline option objects without restarting reads. */
+  register<T>(spec: ResourceSpec<T, TTopic>): ResourceHandle<T> {
+    const key = resourceSpecKey(spec);
+    const existing = this.entries.get(key);
     if (existing) {
+      // P1-1 (R2): a key must never switch source kind. The hook namespaces
+      // its custom-loader keys (`poll:<raw>`) and App namespaces session
+      // keys (`session:<id>`) precisely so hook keys cannot collide with
+      // URL-backed registrations; this explicit throw is the kernel-level
+      // tooth for any future direct caller that does collide.
+      const existingIsLoad = existing.load !== null;
+      const nextIsLoad = typeof spec.load === "function";
+      if (existingIsLoad !== nextIsLoad) {
+        throw new Error(
+          `ResourceStore: key ${key} is already registered with a ${
+            existingIsLoad ? "custom-load" : "url"
+          } source; switching it to a ${nextIsLoad ? "custom-load" : "url"} source is not allowed`,
+        );
+      }
+      this.applySpecUpdate(existing, spec);
       return this.handleFor<T>(existing);
     }
-    const intervalMs = options.intervalMs ?? this.defaultIntervalMs;
+
+    const isLoad = typeof spec.load === "function";
+    const intervalMs = spec.intervalMs ?? this.defaultIntervalMs;
+    // Custom-loader hydration is a thunk evaluated only at first
+    // registration, only while idle and only when the store is not
+    // suspended. A non-null seed paints immediately but stays a paint
+    // seed (hasServer=false): the first real fold becomes server truth.
+    let seed: unknown = null;
+    let hasSeed = false;
+    if (isLoad) {
+      const thunk = (spec as ResourceLoadSpec<T, TTopic>).initial;
+      if (!this.suspended && typeof thunk === "function") {
+        const hydrated = thunk();
+        if (hydrated !== null && hydrated !== undefined) {
+          seed = hydrated;
+          hasSeed = true;
+        }
+      }
+    } else {
+      const seedValue = (spec as ResourceUrlSpec<T, TTopic>).initial;
+      if (seedValue !== undefined) {
+        seed = seedValue;
+        hasSeed = true;
+      }
+    }
     const entry: Entry<TTopic> = {
-      url: options.url,
-      normalize: options.normalize as (raw: unknown) => unknown,
-      topics: new Set<TTopic>(options.topics ?? []),
+      url: key,
+      normalize: isLoad
+        ? ((raw: unknown) => raw)
+        : ((spec as ResourceUrlSpec<T, TTopic>).normalize as (raw: unknown) => unknown),
+      load: isLoad
+        ? (spec.load as (signal: AbortSignal) => Promise<unknown>)
+        : null,
+      topics: new Set<TTopic>(spec.topics ?? []),
       intervalMs,
-      liveIntervalMs: options.liveIntervalMs ?? intervalMs * 4,
-      hiddenIntervalMs: options.hiddenIntervalMs ?? DEFAULT_HIDDEN_INTERVAL_MS,
+      liveIntervalMs: spec.liveIntervalMs ?? intervalMs * 4,
+      hiddenIntervalMs: spec.hiddenIntervalMs ?? DEFAULT_HIDDEN_INTERVAL_MS,
       refcount: 0,
+      claimEpoch: 0,
       lastUsed: this.now(),
-      pinned: options.pinned ?? false,
-      server: options.initial ?? null,
-      hasServer: options.initial !== undefined,
+      pinned: spec.pinned ?? false,
+      // URL-form `initial` is reconciled server truth (existing semantics);
+      // a load-form thunk seed is only an optimistic first paint.
+      server: isLoad ? undefined : seed,
+      hasServer: !isLoad && hasSeed,
       etag: null,
-      updatedAt: options.initial !== undefined ? this.now() : null,
-      status: options.initial !== undefined ? "ready" : "idle",
+      updatedAt: !isLoad && hasSeed ? this.now() : null,
+      status: !isLoad && hasSeed ? "ready" : "idle",
       error: null,
       mutations: [],
       revision: 0,
@@ -348,19 +497,93 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       controllers: new Set<AbortController>(),
       activeRead: null,
       pendingInvalidation: false,
+      lastInvalidationAt: null,
+      invalidationTimer: undefined,
     };
+    if (isLoad && hasSeed) {
+      // Paint seed lives in `server` for effectiveData but hasServer stays
+      // false so the first fold is treated as the first server answer.
+      entry.server = seed;
+    }
     entry.snapshot = this.buildSnapshot(entry);
-    this.entries.set(options.url, entry);
-    for (const topic of entry.topics) {
+    this.entries.set(key, entry);
+    this.indexTopics(entry.url, entry.topics);
+    // A1 (Wave 6 Slice 2): the entry being registered is protected from
+    // THIS capacity sweep — registration inserts at size cap+1 and the
+    // hook's immediate retain has not run yet, so without protection the
+    // brand-new refcount-0 entry would be the sole eligible victim and
+    // evict itself before its consumer claims it. Other entries are still
+    // reclaimed normally; the cap is exceeded only when every older entry
+    // is protected too.
+    this.enforceCapacity(key);
+    return this.handleFor<T>(entry);
+  }
+
+  /** Add a URL's topic tags to the reverse index. */
+  private indexTopics(url: string, topics: ReadonlySet<TTopic>): void {
+    for (const topic of topics) {
       let urls = this.topicIndex.get(topic);
       if (!urls) {
         urls = new Set<string>();
         this.topicIndex.set(topic, urls);
       }
-      urls.add(options.url);
+      urls.add(url);
     }
-    this.enforceCapacity();
-    return this.handleFor<T>(entry);
+  }
+
+  /** Refresh a live re-registration's mutable spec fields. Topic index
+   * membership is reconciled (removed tags drop the URL); cadence changes
+   * re-arm an armed timer promptly. No snapshot bump and no read kick. */
+  private applySpecUpdate<T>(
+    entry: Entry<TTopic>,
+    spec: ResourceSpec<T, TTopic>,
+  ): void {
+    const isLoad = typeof spec.load === "function";
+    entry.load = isLoad
+      ? (spec.load as (signal: AbortSignal) => Promise<unknown>)
+      : null;
+    if (!isLoad) {
+      entry.normalize = (spec as ResourceUrlSpec<T, TTopic>).normalize as (
+        raw: unknown,
+      ) => unknown;
+    }
+    // Reconcile topic tags against the reverse index.
+    const nextTopics = new Set<TTopic>(spec.topics ?? []);
+    for (const topic of [...entry.topics]) {
+      if (nextTopics.has(topic)) continue;
+      const urls = this.topicIndex.get(topic);
+      urls?.delete(entry.url);
+      if (urls && urls.size === 0) this.topicIndex.delete(topic);
+      entry.topics.delete(topic);
+    }
+    const added: TTopic[] = [];
+    for (const topic of nextTopics) {
+      if (!entry.topics.has(topic)) {
+        entry.topics.add(topic);
+        added.push(topic);
+      }
+    }
+    if (added.length > 0) this.indexTopics(entry.url, new Set(added));
+    const nextInterval = spec.intervalMs ?? this.defaultIntervalMs;
+    const nextLive = spec.liveIntervalMs ?? nextInterval * 4;
+    const nextHidden = spec.hiddenIntervalMs ?? DEFAULT_HIDDEN_INTERVAL_MS;
+    const cadenceChanged =
+      entry.intervalMs !== nextInterval ||
+      entry.liveIntervalMs !== nextLive ||
+      entry.hiddenIntervalMs !== nextHidden;
+    entry.intervalMs = nextInterval;
+    entry.liveIntervalMs = nextLive;
+    entry.hiddenIntervalMs = nextHidden;
+    if (
+      cadenceChanged &&
+      !this.suspended &&
+      !this.disposed &&
+      entry.refcount > 0 &&
+      entry.pollTimer !== undefined
+    ) {
+      this.clearPollTimer(entry);
+      this.schedulePoll(entry);
+    }
   }
 
   private handleFor<T>(entry: Entry<TTopic>): ResourceHandle<T> {
@@ -443,7 +666,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (!entry) return;
     entry.refcount = Math.max(0, entry.refcount - 1);
     if (entry.refcount === 0) {
+      // R3 R2-2: the consumer claim epoch advances on every final release.
+      // An in-flight commit that captured the previous epoch is terminal even
+      // if a synchronous re-retain restores refcount to 1 before its guard.
+      entry.claimEpoch += 1;
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
       this.enforceCapacity();
@@ -483,8 +711,85 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
     for (const url of urls) {
       const entry = this.entries.get(url);
-      if (entry && entry.refcount > 0) this.kick(entry, true);
+      if (entry) this.invalidateEntry(entry);
     }
+  }
+
+  /** Cancel a pending gap-throttle invalidation timer for one entry. */
+  private clearInvalidationTimer(entry: Entry<TTopic>): void {
+    if (entry.invalidationTimer !== undefined) {
+      this.clearTimer(entry.invalidationTimer);
+      entry.invalidationTimer = undefined;
+    }
+  }
+
+  /** Fire one invalidation-driven fresh read and stamp the gap clock.
+   *  R3 R2-4: an immediate fire first cancels any armed trailing gap timer
+   *  for this entry, so a stale overdue callback captured before the fire
+   *  cannot later issue a duplicate read. */
+  private fireInvalidation(entry: Entry<TTopic>): void {
+    this.clearInvalidationTimer(entry);
+    entry.lastInvalidationAt = this.now();
+    this.kick(entry, true);
+  }
+
+  /**
+   * Route one topic-invalidation frame through the lifecycle gates and the
+   * optional per-entry minimum-gap throttle (Wave 6 Slice 2 R2 P1-4,
+   * mirroring the legacy hook's 750 ms SSE throttle and hidden-tab silence):
+   *
+   *  - disposed / suspended / unretained / HIDDEN entries issue no read and
+   *    arm no timer (a hidden tab stays silent; `setVisibility(true)` is
+   *    the single fresh-read recovery);
+   *  - a fresh read already in flight coalesces onto `pendingInvalidation`
+   *    exactly as `kick` does — its finally emits the trailing read, which
+   *    re-enters this throttle;
+   *  - idle and inside the gap since the last invalidation read: arm ONE
+   *    deferred timer for the remaining gap (further frames while it is
+   *    armed are no-ops);
+   *  - idle and past the gap (or gap disabled / no prior invalidation):
+   *    fire immediately.
+   *
+   * Five frames at one clock instant therefore produce exactly one
+   * immediate read plus one coalesced trailing read at the gap boundary —
+   * never five reads.
+   */
+  private invalidateEntry(entry: Entry<TTopic>): void {
+    if (this.disposed || this.suspended || entry.refcount <= 0) return;
+    if (!this.visible) return;
+    if (entry.activeRead !== null && entry.activeRead.fresh) {
+      entry.pendingInvalidation = true;
+      return;
+    }
+    const gap = this.minInvalidationGapMs;
+    const lastAt = entry.lastInvalidationAt;
+    if (gap > 0 && lastAt !== null) {
+      const elapsed = this.now() - lastAt;
+      if (elapsed < gap) {
+        if (entry.invalidationTimer === undefined) {
+          const remaining = gap - elapsed;
+          entry.invalidationTimer = this.setTimer(() => {
+            entry.invalidationTimer = undefined;
+            if (
+              !this.disposed &&
+              !this.suspended &&
+              this.visible &&
+              entry.refcount > 0
+            ) {
+              // R3 R2-4: route the overdue callback back through the full
+              // throttle/gate path instead of firing directly. If an
+              // immediate frame already fired at the gap boundary (and
+              // cleared this timer), the re-check sees the fresh
+              // lastInvalidationAt, finds the elapsed time inside the gap
+              // and re-arms a trailing timer rather than duplicating read.
+              this.invalidateEntry(entry);
+            }
+          }, remaining);
+        }
+        return;
+      }
+    }
+    this.fireInvalidation(entry);
   }
 
   /** Feed an SSE `TSignal` straight in: its topics are computed by the
@@ -512,6 +817,9 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (!changed) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
+      // A pending gap-deferred invalidation must not fire while hidden; the
+      // visible transition below issues its own immediate fresh read.
+      this.clearInvalidationTimer(entry);
       if (visible) this.kick(entry, true);
       else this.schedulePoll(entry);
     }
@@ -665,9 +973,30 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
     const { entry, mutation: committed } = record;
 
+    // R3 R2-2: capture the consumer-claim epoch at commit start. The
+    // settlement window can contain a final release (refcount -> 0, which
+    // increments claimEpoch) followed by an immediate re-retain (refcount
+    // restored to 1); a refcount-only guard would then let the commit remove
+    // the overlay and publish. The epoch/identity clauses catch the replaced
+    // claim on EVERY settlement path before any bump/rethrow.
+    const startClaimEpoch = entry.claimEpoch;
+    const releasedOrReplaced = (): boolean =>
+      this.disposed ||
+      this.suspended ||
+      entry.refcount === 0 ||
+      entry.claimEpoch !== startClaimEpoch ||
+      this.entries.get(entry.url) !== entry;
+
     // R6 P1/P2 closure: a commit starting while the store is suspended (a
     // sign-out epoch) fails fast with AbortError and never issues a read.
     if (this.disposed || this.suspended) {
+      throw abortError();
+    }
+    // A2 (Wave 6 Slice 2): a commit with no live consumer is terminal too.
+    // The optimistic record may survive a release (it is not wiped), but
+    // reconciliation must not launch reads for a resource nobody holds; the
+    // caller's continuation treats AbortError as the cancelled operation.
+    if (entry.refcount <= 0) {
       throw abortError();
     }
 
@@ -680,6 +1009,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       try {
         outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
       } catch (error) {
+        // R3 R2-2: a final release / claim replacement landing in the window
+        // between the quiet read's rejection and this catch is terminal:
+        // reject AbortError and do NOT bump — the quiet-read error was
+        // recorded on the entry but suppressed, and publishing it would
+        // notify subscribers of a reconciliation whose consumer is gone.
+        if (releasedOrReplaced()) throw abortError();
         // The quiet read recorded the failure on the entry but suppressed its
         // own notification; publish the error once so the snapshot reflects
         // the failed reconciliation. The overlay is never removed here.
@@ -698,11 +1033,14 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         }
 
         if (outcome.kind === "ok") {
-          // Issue #484 item 6: suspension can engage in the same settlement
-          // window (a quiet read folding ok exactly as the sign-out wipe
-          // runs). The wipe wins: reject AbortError and never remove the
-          // overlay or publish the reconciled composition.
-          if (this.disposed || this.suspended) {
+          // Issue #484 item 6 + R2 P1-3: suspension can engage in the same
+          // settlement window (a quiet read folding ok exactly as the sign-out
+          // wipe runs), and a final release / LRU eviction can drop the
+          // consumer or identity in the same window. The terminal state
+          // wins: reject AbortError and never remove the overlay or publish
+          // the reconciled composition. The refcount/identity clauses are
+          // defense-in-depth behind readEntryOutcome's own currentness guard.
+          if (releasedOrReplaced()) {
             throw abortError();
           }
           const stillPending = entry.mutations.some(
@@ -730,13 +1068,15 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         if (
           outcome.kind === "disposed" ||
           outcome.kind === "suspended" ||
-          this.disposed ||
-          this.suspended
+          releasedOrReplaced()
         ) {
-          // Disposal or a sign-out suspension wins: keep the optimistic record
-          // and publish nothing. A `suspended` outcome (or the suspended ADT
-          // flag itself) must throw immediately — never loop the hand-off chain
-          // or start a competing read while the store is suspended.
+          // Disposal, a sign-out suspension, or a final release / claim
+          // replacement (A2 + R3 R2-2) wins: keep the optimistic record and
+          // publish nothing. A `suspended` outcome (or the suspended ADT
+          // flag itself) must throw immediately — never loop the hand-off
+          // chain or start a competing read while the store is suspended.
+          // At refcount 0 the commit is terminal too: it must not join-and-loop
+          // into a replacement read (the release aborted every controller).
           throw abortError();
         }
 
@@ -755,13 +1095,25 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
           // that superseded us) instead of starting a competing read that would
           // supersede it in turn. Any HTTP error/503 from this promise rejects
           // the commit; removal happens only on a later `ok`.
-          outcome = await active.promise;
+          try {
+            outcome = await active.promise;
+          } catch (error) {
+            // R4 R3-2: the joined replacement read can reject with its raw
+            // error while the last consumer releases in the reaction gap
+            // before this continuation runs. The claim-epoch guard must win
+            // exactly as on the first settlement catch: reject AbortError and
+            // leave the optimistic overlay record intact.
+            if (releasedOrReplaced()) throw abortError();
+            throw error;
+          }
           continue;
         }
 
         try {
           outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
         } catch (error) {
+          // R3 R2-2: same terminal-claim guard as the first settlement catch.
+          if (releasedOrReplaced()) throw abortError();
           if (!this.disposed) this.bump(entry);
           throw error;
         }
@@ -805,6 +1157,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.disposed = true;
     for (const entry of this.entries.values()) {
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
       entry.pendingInvalidation = false;
       for (const controller of entry.controllers) controller.abort();
       entry.controllers.clear();
@@ -836,17 +1189,28 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    * and do the same. */
   resetData(options?: { revalidate?: boolean }): void {
     const revalidate = options?.revalidate ?? true;
+    // R3 R2-1: advance the React-visible reset epoch for EVERY reset, before
+    // the entry loop. Components reading useStoreResetCount drop epoch-scoped
+    // local caches on the resulting notification even when this wipe changes
+    // no entry snapshot (all entries idle/null).
+    this._resetCount += 1;
     // Enter suspension for a real sign-out; a revalidating epoch (token swap /
     // cookie bind) clears any prior suspension so the trailing read runs.
     this.suspended = !revalidate;
     for (const entry of this.entries.values()) {
+      // A custom-loader hydration thunk paints a seed into `server` while
+      // `hasServer` stays false and status stays idle (it is not reconciled
+      // truth); the wipe must still rebuild/publish so that paint cannot
+      // survive the sign-out and be repainted by the next session.
+      const hadPaintSeed = entry.load !== null && !entry.hasServer && entry.server !== undefined;
       const cachedChanged =
         entry.hasServer ||
         entry.error !== null ||
         entry.status !== "idle" ||
         entry.etag !== null ||
         entry.updatedAt !== null ||
-        entry.mutations.length > 0;
+        entry.mutations.length > 0 ||
+        hadPaintSeed;
 
       entry.readSeq += 1;
       for (const controller of entry.controllers) controller.abort();
@@ -854,6 +1218,8 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       entry.activeRead = null;
       entry.pendingInvalidation = false;
       this.clearPollTimer(entry);
+      this.clearInvalidationTimer(entry);
+      entry.lastInvalidationAt = null;
 
       for (const mutation of entry.mutations) this.mutationsById.delete(mutation.id);
       entry.mutations = [];
@@ -884,6 +1250,19 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         }, 0);
       }
     }
+    // R3 R2-1: one unconditional listener notification after the whole wipe.
+    // Per-entry `bump`s already notified for changed entries; this final
+    // ping guarantees reset-count subscribers (and any external store whose
+    // snapshot did not change) observe the new resetCount even when every
+    // entry was null/unchanged and zero bumps fired.
+    this.notifyListeners();
+  }
+
+  /** Notify every subscriber without bumping any entry revision or rebuilding
+   *  a snapshot. Used by `resetData`'s epoch advance so `useStoreResetCount`
+   *  observes the new epoch on wipes that publish no entry change. */
+  private notifyListeners(): void {
+    for (const listener of [...this.listeners]) listener();
   }
 
   /** Leave the signed-out `suspended` state and immediately revalidate every
@@ -999,13 +1378,20 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    * pinned. `lastUsed` is the injected clock; Map insertion order is the
    * deterministic tie-break when timestamps are equal (manual clocks in
    * tests often do not advance between registrations). If every entry is
-   * pinned or retained, no victim exists and the cap is exceeded safely. */
-  private enforceCapacity(): void {
+   * pinned or retained, no victim exists and the cap is exceeded safely.
+   *
+   * `protectedKey` is the key of an entry being registered in the same
+   * call (A1, Wave 6 Slice 2): it is skipped as a victim even though its
+   * refcount is still 0, so a brand-new entry can never evict itself
+   * before its hook's immediate `retain()` runs. Release-driven sweeps
+   * pass no protected key and reclaim normally. */
+  private enforceCapacity(protectedKey?: string): void {
     const cap = this.maxEntries;
     if (cap === null) return;
     while (this.entries.size > cap) {
       let victim: Entry<TTopic> | null = null;
       for (const candidate of this.entries.values()) {
+        if (candidate.url === protectedKey) continue;
         if (candidate.refcount !== 0 || candidate.pinned) continue;
         if (!victim || candidate.lastUsed < victim.lastUsed) victim = candidate;
       }
@@ -1019,6 +1405,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
    * mutation index and topic-index membership. */
   private evictEntry(entry: Entry<TTopic>): void {
     this.clearPollTimer(entry);
+    this.clearInvalidationTimer(entry);
     entry.pendingInvalidation = false;
     entry.readSeq += 1;
     for (const controller of entry.controllers) controller.abort();
@@ -1151,6 +1538,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     // R6: while suspended (post-sign-out) no read may start — do not mutate
     // `readSeq`, register an `activeRead`, create a controller, or fetch.
     if (this.suspended) return Promise.resolve({ kind: "suspended" });
+    // P2-1 (R2): remember the claim state at launch. An explicit
+    // `refresh(key)` on a registered UNRETAINED custom-load entry must work
+    // with a bare `new ResourceStore()` (no reader); such a read stays
+    // current on seq/aliveness alone. A read launched while retained stays
+    // terminal when its final release drops refcount to 0 (the A2 guard).
+    const startedRetained = entry.refcount > 0;
     const seq = (entry.readSeq += 1);
     const controller = new AbortController();
     entry.controllers.add(controller);
@@ -1160,32 +1553,73 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     for (const prior of entry.controllers) {
       if (prior !== controller) prior.abort();
     }
+    // A read is current only while it owns the latest sequence and its
+    // entry still has a consumer WHEN IT STARTED RETAINED. A final
+    // `release()` at refcount 0 is terminal (A2, Wave 6 Slice 2): it aborts
+    // the controllers but does not bump readSeq, so without the refcount
+    // clause an abort-ignoring reader settling after release would still
+    // pass this predicate and run the injected `fail` builder — including
+    // the app's 401 unauthorized sync.
     const isCurrent = (): boolean =>
-      !this.disposed && !this.suspended && entry.readSeq === seq;
+      !this.disposed &&
+      !this.suspended &&
+      entry.readSeq === seq &&
+      (!startedRetained || entry.refcount > 0);
     const signal = options.fresh ? this.markFreshMarker(controller.signal) : controller.signal;
+
+    // R3 R2-6: publish the active-read slot BEFORE the async IIFE starts.
+    // A loader that throws synchronously (or whose first synchronous step
+    // rejects) runs the IIFE catch/finally while `entry.activeRead` already
+    // owns this seq, so `wasActive` clears the slot and the kick/poll
+    // settlement re-arms the retry loop. Assigning the slot only after the
+    // IIFE expression left a stale non-null slot on a synchronous throw and
+    // wedged the retry timer.
+    const slot: ActiveRead = {
+      seq,
+      fresh: options.fresh,
+      promise: null as unknown as Promise<ReadOutcome<unknown>>,
+    };
+    entry.activeRead = slot;
 
     const promise = (async (): Promise<ReadOutcome<T>> => {
       const reader = this.reader;
-      if (!reader) throw new Error("ResourceStore: no reader configured");
+      // Custom-loader specs never touch the URL reader, so a store built
+      // without one (`new ResourceStore()` + `{ key, load }`) is fully
+      // functional for load-form entries. URL specs still require it.
+      if (!entry.load && !reader) {
+        throw new Error("ResourceStore: no reader configured");
+      }
       try {
-        const data = (await reader.read(entry.url, entry.normalize, {
-          signal,
-          headers: this.headers(),
-          fail: (status: number, detail: string) => {
-            // Epoch guard around the injected failure builder too: a reader
-            // that invokes `fail` after this read was superseded or after an
-            // auth-epoch reset must not run the app's 401 side effects.
-            if (!isCurrent()) {
-              throw abortError();
-            }
-            return this.fail(status, detail);
-          },
-          isCurrent,
-        })) as T;
+        // Custom-loader specs bypass the injected URL reader but run the
+        // exact same fold/catch/finally lifecycle below: sequence, abort,
+        // currentness, snapshot folding, error recording and active-read
+        // arbitration are shared. The fresh signal is markFresh-wrapped
+        // above exactly as for URL reads.
+        const data = (
+          entry.load
+            ? await entry.load(signal)
+            : await reader!.read(entry.url, entry.normalize, {
+                signal,
+                headers: this.headers(),
+                fail: (status: number, detail: string) => {
+                  // Epoch + terminal-release guard around the injected
+                  // failure builder too: a reader that invokes `fail` after
+                  // this read was superseded, after an auth-epoch reset, or
+                  // after the last consumer released must not run the app's
+                  // side effects (e.g. the 401 unauthorized sync). Throw
+                  // AbortError so the catch folds the read as superseded.
+                  if (!isCurrent()) {
+                    throw abortError();
+                  }
+                  return this.fail(status, detail);
+                },
+                isCurrent,
+              })
+        ) as T;
         if (this.disposed) return { kind: "disposed" };
         if (this.suspended) return { kind: "suspended" };
         if (!isCurrent()) return { kind: "superseded" };
-        const etag = reader.etagOf(entry.url);
+        const etag = reader ? reader.etagOf(entry.url) : null;
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
         // A 304 confirmation returns the SAME normalized object (the
         // injected reader's structural sharing), so `dataChanged` is false;
@@ -1244,7 +1678,11 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
             }
             if (entry.pendingInvalidation && entry.activeRead === null) {
               entry.pendingInvalidation = false;
-              this.kick(entry, true);
+              // Route through the same throttle/gate path as a fresh frame:
+              // with minInvalidationGapMs configured the trailing coalesced
+              // read may be deferred to the gap boundary instead of firing
+              // in this microtask.
+              this.invalidateEntry(entry);
             }
             // If a fresh replacement still owns the slot, leave the flag
             // set: that active read's own finally arms the trailing microtask.
@@ -1253,11 +1691,9 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       }
     })();
 
-    entry.activeRead = {
-      seq,
-      fresh: options.fresh,
-      promise: promise as Promise<ReadOutcome<unknown>>,
-    };
+    // The IIFE is created above; attach its outcome promise to the slot that
+    // was already published before the IIFE ran (R3 R2-6).
+    slot.promise = promise as Promise<ReadOutcome<unknown>>;
     return promise;
   }
 }

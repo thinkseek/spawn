@@ -1,7 +1,9 @@
 // The page-wide [`ResourceStore`](./framework/store.ts) singleton adopted by
-// Wave 5 Track 5B / issue #472: the aggregate Home read (`/api/home`) and
-// the per-task gate detail (`/api/tasks/<n>/gate`) move onto the shared
-// framework store while every other board keeps `usePoll`.
+// Wave 5 Track 5B / issue #472 and unified further in Wave 6 Slice 2: the
+// aggregate Home read (`/api/home`) and the per-task gate detail
+// (`/api/tasks/<n>/gate`) are URL-backed entries, and every board poll
+// registers a custom-loader spec through `storePoll.ts`'s `useStorePoll`,
+// so all 21 polls share this one kernel, bridge and lifecycle.
 //
 // The store's reader is api.ts's one `Validated` instance (`reads`), so the
 // adopted resources keep the exact ETag / 304 / sessionStorage snapshot
@@ -31,6 +33,16 @@ import { normalizeHome, type Home } from "./homeModel.ts";
  * (a long session opening many task gates never grows the map unbounded). */
 export const APP_STORE_MAX_ENTRIES = 64;
 
+/** Minimum gap between two invalidation-driven reads for one entry on the
+ * page-wide singleton (Wave 6 Slice 2 R2 P1-4). This is the exact 750 ms
+ * SSE invalidation throttle the legacy ad-hoc `api.ts` poll hook enforced:
+ * a burst of live frames at one instant collapses to one immediate fresh
+ * read plus one coalesced trailing read at the gap boundary, and a hidden
+ * tab issues zero invalidation reads until it becomes visible again. The
+ * kernel implements the per-entry timer; `storePoll.ts` re-exports this
+ * constant as the documented cadence contract. */
+export const LIVE_MIN_GAP_MS = 750;
+
 export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
   reader: reads,
   // The framework kernel is decoupled from the app shell: inject the exact
@@ -38,6 +50,9 @@ export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
   markFresh,
   resolveTopics: topicsOf,
   maxEntries: APP_STORE_MAX_ENTRIES,
+  // Enforce the legacy 750 ms invalidation gap + hidden-tab silence for
+  // every entry on the singleton (Home URL resource and all poll: keys).
+  minInvalidationGapMs: LIVE_MIN_GAP_MS,
   headers: apiHeaders,
   // Mirror readApi's HTTP failure fold: a 401 raises the page's
   // unauthorized sync (App shows the token gate); every non-OK answer
@@ -52,10 +67,10 @@ export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
 // sessionStorage seed (`peekHome`) paints the last answer at once; the
 // store's first retained read revalidates with the ETag. Cadence is
 // refined per view by `useHomePoll` (5s on Overview, 15s elsewhere); the
-// defaults here are the fast tab values with the same 4x live stretch the
-// old `usePoll({ live })` backstop used (api.ts LIVE_STRETCH). `pinned`
-// keeps the aggregate Home entry out of the LRU even when no view holds it
-// between route switches.
+// defaults here are the fast tab values with the same 4x live stretch
+// `resolveSseIntervalMs` applies to the unified polls
+// (`storePoll.ts` `LIVE_STRETCH`). `pinned` keeps the aggregate Home entry
+// out of the LRU even when no view holds it between route switches.
 appStore.register<Home>({
   url: HOME_URL,
   normalize: normalizeHome,

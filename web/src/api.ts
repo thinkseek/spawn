@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from "react";
 import { normalizeAttention, type Attention } from "./attention.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -42,10 +41,9 @@ import {
   tokenScope,
   type SnapshotStorageLike,
 } from "./snapshotCache.ts";
-import { markFresh, pageHidden, SHARED_FOR, Validated } from "./validated.ts";
+import { SHARED_FOR, Validated } from "./validated.ts";
 import { readTail } from "./sessionWindow.ts";
-import type { LiveStatus, LiveTopic } from "./stream.ts";
-import { CHANNEL_NAME, LiveStream, topicsOf } from "./stream.ts";
+import { CHANNEL_NAME, LiveStream } from "./stream.ts";
 import type { Approvals } from "./approvals.ts";
 import { actUrl, normalizeApprovals } from "./approvals.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
@@ -736,12 +734,17 @@ export function readApi<T>(
   normalize: (raw: unknown) => T,
 ): Promise<T> {
   const requestEpoch = getAuthEpoch();
+  // PR #506 R2 P1-3: currentness includes the signal itself. A custom-loader
+  // poll's 401 response whose body settles AFTER unmount/abort or after an
+  // auth epoch change must surface AbortError and never reach
+  // reportUnauthorizedStatus (the global token-gate sync).
+  const isCurrent = () => !signal.aborted && getAuthEpoch() === requestEpoch;
   return reads.read(url, normalize, {
     signal,
     headers: apiHeaders(),
-    isCurrent: () => getAuthEpoch() === requestEpoch,
+    isCurrent,
     fail: (status, detail) => {
-      if (getAuthEpoch() !== requestEpoch) {
+      if (signal.aborted || getAuthEpoch() !== requestEpoch) {
         throw new DOMException("The operation was aborted.", "AbortError");
       }
       reportUnauthorizedStatus(status);
@@ -926,12 +929,6 @@ export const live = new LiveStream({
   online: typeof window !== "undefined" ? window : null,
 });
 
-/** A poll that names live topics polls this many times slower while the
- * stream is live: its events say when to read again. */
-export const LIVE_STRETCH = 4;
-/** The soonest a live signal reads a poll again after its last read. */
-export const LIVE_MIN_GAP_MS = 750;
-
 export async function fetchActiveAlerts(signal: AbortSignal): Promise<Alert[]> {
   return readApi("/api/alerts?active=1", signal, normalizeAlerts);
 }
@@ -976,205 +973,6 @@ export function sessionReader(id: string, signal: AbortSignal): PageReader {
         normalizeSession,
       )
     ).timeline;
-}
-
-export interface PollResult<T> {
-  data: T | null;
-  error: string | null;
-  /** When the last answer arrived, a "not modified" one included: the
-   * data held then. Kept only for a poll that asks (`checked`); null
-   * before the first answer. */
-  checkedAt?: number | null;
-}
-
-export interface PollOptions<T = unknown> {
-  /** Keep `checkedAt`: a view that says how fresh its data is. Its owner
-   * renders again on every answer, so the others do not ask. */
-  checked?: boolean;
-  /** The live topics (stream.ts `topicsOf`) that make this read stale: a
-   * signal of one reads it again at once (at most every
-   * [`LIVE_MIN_GAP_MS`]), and while the stream is live the interval is
-   * [`LIVE_STRETCH`] times longer. */
-  live?: readonly LiveTopic[];
-  /** Keep `intervalMs` as the timer backstop even while the stream is live
-   * (do not apply [`LIVE_STRETCH`]). Use for a poll whose own cadence must
-   * not stretch: Core Lines' 60 s fold would otherwise become a 4-minute
-   * backstop while the stream is healthy and other topics are quiet
-   * (ADR-003 Finding 6). Live-driven reads are unaffected. */
-  keepInterval?: boolean;
-  /** Optional synchronous hydrate reader for instant initial & tab-switch paint. */
-  initial?: () => T | null;
-}
-
-/** Whether a non-forced interval tick is skipped by the live-stretch rule.
- * The timer is only a backstop: when the stream is live and the poll names
- * topics, its events ask for reads, so the backstop stretches by
- * [`LIVE_STRETCH`]. A `keepInterval` poll (Core Lines) never stretches. */
-export function backstopTickSkipped(input: {
-  force: boolean;
-  hasLiveTopics: boolean;
-  keepInterval: boolean;
-  state: LiveStatus["state"];
-  elapsedMs: number;
-  intervalMs: number;
-}): boolean {
-  return (
-    !input.force &&
-    input.hasLiveTopics &&
-    !input.keepInterval &&
-    input.state === "live" &&
-    input.elapsedMs < input.intervalMs * LIVE_STRETCH
-  );
-}
-
-/** Poll a read endpoint every `intervalMs`, starting immediately. While
- * the page is hidden (another tab, a locked phone) it does not poll, and
- * it polls at once when the page shows again. An answer that did not
- * change is the same object, so nothing renders again. */
-export function usePoll<T>(
-  key: string,
-  load: (signal: AbortSignal) => Promise<T>,
-  intervalMs = 2_000,
-  options: PollOptions<T> = {},
-): PollResult<T> {
-  const [data, setData] = useState<T | null>(() => options.initial?.() ?? null);
-  const [error, setError] = useState<string | null>(null);
-  const [checkedAt, setCheckedAt] = useState<number | null>(null);
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  const initialRef = useRef(options.initial);
-  initialRef.current = options.initial;
-  const keyRef = useRef<string>(key);
-  const lastDataRef = useRef<T | null>(data);
-  const lastErrorRef = useRef<string | null>(error);
-  const lastCheckedAtRef = useRef<number | null>(checkedAt);
-  const checked = options.checked === true;
-  const keepInterval = options.keepInterval === true;
-  const liveTopics = (options.live ?? []).join(",");
-
-  useEffect(() => {
-    let cancelled = false;
-    let inFlight = false;
-    let controller: AbortController | null = null;
-    // A new key is a different resource: hydrate if cached, else drop the old one.
-    // A new interval for the same key keeps what is on screen.
-    if (keyRef.current !== key) {
-      keyRef.current = key;
-      const hydrated = initialRef.current?.() ?? null;
-      lastDataRef.current = hydrated;
-      lastErrorRef.current = null;
-      lastCheckedAtRef.current = null;
-      setData(hydrated);
-      setError(null);
-      setCheckedAt(null);
-    }
-
-    const topics = liveTopics === "" ? [] : liveTopics.split(",");
-    let lastAt = 0;
-    let liveTimer: number | undefined;
-    let stale = false;
-    const tick = async (force = false, fresh = false) => {
-      if (pageHidden(document)) return;
-      if (inFlight) {
-        if (force) stale = true;
-        return;
-      }
-      // While the stream is live its events say when to read; the timer
-      // is only the backstop. A `keepInterval` poll keeps its own cadence.
-      if (
-        backstopTickSkipped({
-          force,
-          hasLiveTopics: topics.length > 0,
-          keepInterval,
-          state: live.status.state,
-          elapsedMs: Date.now() - lastAt,
-          intervalMs,
-        })
-      ) {
-        return;
-      }
-      inFlight = true;
-      lastAt = Date.now();
-      controller = new AbortController();
-      // A read the live stream asked for wants the answer as it is now,
-      // not one shared from up to a second ago (validated.ts FRESH).
-      if (fresh) markFresh(controller.signal);
-      try {
-        const next = await loadRef.current(controller.signal);
-        if (!cancelled) {
-          const dataChanged = next !== lastDataRef.current;
-          if (dataChanged) {
-            lastDataRef.current = next;
-            setData(next);
-          }
-          if (lastErrorRef.current !== null) {
-            lastErrorRef.current = null;
-            setError(null);
-          }
-          if (checked) {
-            const now = Date.now();
-            if (
-              dataChanged ||
-              lastCheckedAtRef.current === null ||
-              now - lastCheckedAtRef.current >= 30_000
-            ) {
-              lastCheckedAtRef.current = now;
-              setCheckedAt(now);
-            }
-          }
-        }
-      } catch (cause) {
-        const aborted =
-          cause instanceof DOMException && cause.name === "AbortError";
-        if (!cancelled && !aborted) {
-          const message = cause instanceof Error ? cause.message : "request failed";
-          if (lastErrorRef.current !== message) {
-            lastErrorRef.current = message;
-            setError(message);
-          }
-        }
-      } finally {
-        inFlight = false;
-        if (stale && !cancelled) {
-          stale = false;
-          onLive();
-        }
-      }
-    };
-    const onVisibility = () => {
-      if (!pageHidden(document)) void tick(true);
-    };
-    // A live signal of one of its topics: read again soon, once for a
-    // burst of events.
-    function onLive() {
-      if (liveTimer !== undefined) return;
-      const wait = Math.max(0, lastAt + LIVE_MIN_GAP_MS - Date.now());
-      liveTimer = window.setTimeout(() => {
-        liveTimer = undefined;
-        void tick(true, true);
-      }, wait);
-    }
-    const unsubscribe =
-      topics.length > 0
-        ? live.subscribe((signal) => {
-            if (topicsOf(signal).some((topic) => topics.includes(topic))) onLive();
-          })
-        : () => undefined;
-
-    void tick(true);
-    const timer = window.setInterval(() => void tick(), intervalMs);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      window.clearInterval(timer);
-      window.clearTimeout(liveTimer);
-      unsubscribe();
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [key, intervalMs, checked, keepInterval, liveTopics]);
-
-  return { data, error, checkedAt };
 }
 
 /** `GET /api/auth/session`: inspect active principal, role, and bound device metadata. */

@@ -1,7 +1,8 @@
 import { Activity, ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { readApi, usePoll } from "../../api";
+import { readApi } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import type { CoreFigure, CoreLinesAnswer, CoreMark } from "../../coreLines.ts";
 import { coreLinesView, trendView } from "../../coreLines.ts";
 import { LoadingLines } from "../aui/HomeCard";
@@ -247,7 +248,7 @@ function useNow(intervalMs = 30_000): number {
  * Finding 6). */
 function CoreLinesLive() {
   const now = useNow(60_000);
-  const lines = usePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS, {
+  const lines = useStorePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS, {
     live: ["core_lines"],
     keepInterval: true,
   });

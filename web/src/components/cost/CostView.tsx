@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { CircleDollarSign, TriangleAlert } from "lucide-react";
 
-import { peekApi, readApi, usePoll } from "../../api";
+import { peekApi, readApi } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import type { CostAnswer, CostView as Figures, Fold, Row } from "../../cost.ts";
 import { costView, dashboard, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
@@ -218,7 +219,7 @@ function Breakdown({ label, figures }: { label: string; figures: Figures }) {
 export function CostView() {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<WindowId>("24h");
-  const poll = usePoll(`cost-${picked}`, (signal) => fetchCost(picked, signal), POLL_MS, {
+  const poll = useStorePoll(`cost-${picked}`, (signal) => fetchCost(picked, signal), POLL_MS, {
     initial: () => peekApi(`/api/cost?window=${picked}`, costAnswer),
   });
   const windowOptions = WINDOWS.map((id) => ({

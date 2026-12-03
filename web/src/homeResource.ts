@@ -1,12 +1,13 @@
 // React binding for the Home resource on the shared app store (Wave 5 /
-// #472): returns the same `PollResult<Home>` shape App's old `usePoll`
-// call produced, so FleetView and the sidebar badge consume it unchanged.
+// #472): returns the same `PollResult<Home>` shape the unified
+// `useStorePoll` hook produces, so FleetView and the sidebar badge consume
+// it unchanged.
 
 import { useEffect } from "react";
 
-import type { PollResult } from "./api.ts";
 import { appStore } from "./appStore.ts";
 import { useResource } from "./framework/react.ts";
+import type { PollResult } from "./storePoll.ts";
 import type { LiveSignal, LiveTopic } from "./stream.ts";
 import { HOME_URL } from "./homeApi.ts";
 import type { Home } from "./homeModel.ts";
@@ -15,10 +16,10 @@ import type { Home } from "./homeModel.ts";
  * Subscribe to `/api/home` through [`appStore`].
  *
  * `intervalMs` is the disconnected/backstop cadence (5s while the Overview
- * is on screen, 15s in every other view, matching the old App poll); the
- * healthy-SSE cadence is the same 4x stretch `usePoll` applied via
- * `LIVE_STRETCH`. Live frames of Home's six topics wake an immediate fresh
- * read through the store bridge.
+ * is on screen, 15s in every other view, matching the original App poll);
+ * the healthy-SSE cadence is the same 4x stretch `resolveSseIntervalMs`
+ * applies to every live-topic poll via `LIVE_STRETCH`. Live frames of
+ * Home's six topics wake an immediate fresh read through the store bridge.
  *
  * `checkedAt` stays `null` for the sessionStorage-seeded snapshot (revision
  * 0) until the store publishes its first read, preserving FleetView's
