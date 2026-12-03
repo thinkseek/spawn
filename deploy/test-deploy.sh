@@ -2435,6 +2435,9 @@ installed() {
     cat >"$live/bin/spawn" <<EOF
 #!/bin/sh
 # usage: spawn integrate [--once | --drain] [--root <dir>] [--gates <n>]
+# CAS probe markers (the same literal usage text the R4 binary carries):
+# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+# spawn mission release --source <path> [--expect-hold <id>]
 echo "\$*" >>"\$SPAWN_CALLS"
 if [ "\${1-} \${2-}" = "integrate --drain" ]; then
   case "\${FAKE_DRAIN-}" in
@@ -2453,9 +2456,15 @@ exec "$scratch/real-spawn" "\$@"
 EOF
   elif [ "$1" = units ]; then
     # A binary of gate v2 step 2: its startup line names the units, and it
-    # can drain too (it must not be asked to).
-    printf '#!/bin/sh\n# usage: spawn integrate [--once | --drain] [--root <dir>]\n# integrate: gates run in systemd user units (spawn-gate-*): a restart does not stop them\necho "$*" >>"$SPAWN_CALLS"\nexec "%s" "$@"\n' "$scratch/real-spawn" >"$live/bin/spawn"
+    # can drain too (it must not be asked to). The CAS marker comments make
+    # the R4 hold_bin probe prefer this live shim; the CAS argv is forwarded
+    # to the real R4 binary behind it.
+    printf '#!/bin/sh\n# usage: spawn integrate [--once | --drain] [--root <dir>]\n# integrate: gates run in systemd user units (spawn-gate-*): a restart does not stop them\n# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]\n# spawn mission release --source <path> [--expect-hold <id>]\necho "$*" >>"$SPAWN_CALLS"\nexec "%s" "$@"\n' "$scratch/real-spawn" >"$live/bin/spawn"
   else
+    # "old": deliberately NO --expect-hold/--if-unheld markers, so the R4
+    # hold_bin routing skips this marker-free live shim and uses the
+    # CAS-capable $live/bin/spawn.staged the deploy build copies before
+    # hold_landings (the first-rollout path: old live binary, new staged).
     printf '#!/bin/sh\necho "$*" >>"$SPAWN_CALLS"\nexec "%s" "$@"\n' "$scratch/real-spawn" >"$live/bin/spawn"
   fi
   chmod 755 "$live/bin/spawn"

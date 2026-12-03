@@ -276,10 +276,7 @@ impl HoldCas {
 }
 
 /// Parse `--expect-hold <id>` as a positive hold event id.
-fn expect_hold_id(flags: &Flags) -> Result<Option<i64>, String> {
-    let Some(text) = flags.get("expect-hold") else {
-        return Ok(None);
-    };
+fn parse_expect_hold_id(text: &str) -> Result<i64, String> {
     let id = text
         .parse::<i64>()
         .map_err(|_| format!("--expect-hold must be a positive whole hold id, not '{text}'"))?;
@@ -288,7 +285,17 @@ fn expect_hold_id(flags: &Flags) -> Result<Option<i64>, String> {
             "--expect-hold must be a positive whole hold id, not '{text}'"
         ));
     }
-    Ok(Some(id))
+    Ok(id)
+}
+
+/// Parse `--expect-hold <id>` from the generic flag table as a positive hold
+/// event id.
+fn expect_hold_id(flags: &Flags) -> Result<Option<i64>, String> {
+    flags
+        .get("expect-hold")
+        .as_deref()
+        .map(parse_expect_hold_id)
+        .transpose()
 }
 
 /// Read the hold CAS flags of `spawn mission hold`, rejecting
@@ -304,6 +311,185 @@ fn hold_cas(flags: &Flags) -> Result<HoldCas, String> {
         );
     }
     Ok(cas)
+}
+
+/// The fully validated, store-free intent of `spawn mission hold` (R4-2).
+#[derive(Debug)]
+pub(crate) struct HoldArgs {
+    pub(crate) source: String,
+    pub(crate) bound: i32,
+    pub(crate) reason: Option<String>,
+    pub(crate) if_unheld: bool,
+    pub(crate) expect_hold: Option<i64>,
+}
+
+/// The fully validated, store-free intent of `spawn mission release` (R4-2).
+#[derive(Debug)]
+pub(crate) struct ReleaseArgs {
+    pub(crate) source: String,
+    pub(crate) expect_hold: Option<i64>,
+}
+
+/// The value-taking flags `mission hold` accepts, in usage order.
+const HOLD_VALUE_FLAGS: &[&str] = &["source", "reason", "expect-hold"];
+/// The value-less switches `mission hold` accepts.
+const HOLD_SWITCH_FLAGS: &[&str] = &["if-unheld"];
+/// The value-taking flags `mission release` accepts.
+const RELEASE_VALUE_FLAGS: &[&str] = &["source", "expect-hold"];
+/// `mission release` accepts no value-less switches: in particular
+/// `--if-unheld` is a hold-only CAS flag and must never reach a release.
+const RELEASE_SWITCH_FLAGS: &[&str] = &[];
+
+/// Strict tokenizer for the hold/release verbs (R4-2). Unlike
+/// [`Flags::parse_with_switches`], which treats every undeclared `--name` as
+/// a value flag and silently consumes the next word (so
+/// `release --source s --if-unheld true` stored `if-unheld=true` and the
+/// release ran unconditionally), this rejects any flag outside the verb's
+/// exact allow-list, enforces each value flag's single value and each
+/// switch's no-value shape, and rejects repeated flags.
+fn strict_flag_words(
+    verb: &str,
+    words: &[String],
+    value_flags: &[&str],
+    switch_flags: &[&str],
+) -> Result<
+    (
+        std::collections::HashMap<String, String>,
+        std::collections::HashSet<String>,
+    ),
+    String,
+> {
+    let mut values = std::collections::HashMap::new();
+    let mut switches = std::collections::HashSet::new();
+    let mut iter = words.iter().peekable();
+    while let Some(word) = iter.next() {
+        let Some(name) = word.strip_prefix("--") else {
+            return Err(format!(
+                "{verb}: unexpected argument '{word}'; every argument must be a known --flag"
+            ));
+        };
+        if switch_flags.contains(&name) {
+            if let Some(next) = iter.peek()
+                && !next.starts_with("--")
+            {
+                return Err(format!("{verb}: --{name} takes no value, found '{next}'"));
+            }
+            if !switches.insert(name.to_string()) {
+                return Err(format!("{verb}: --{name} was given more than once"));
+            }
+            continue;
+        }
+        if !value_flags.contains(&name) {
+            let allowed_values = value_flags
+                .iter()
+                .map(|flag| format!("--{flag}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let allowed_switches = switch_flags
+                .iter()
+                .map(|flag| format!("--{flag}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "{verb}: unknown flag --{name}; allowed flags: {allowed_values}{}",
+                if allowed_switches.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {allowed_switches}")
+                }
+            ));
+        }
+        let Some(value) = iter.next() else {
+            return Err(format!("{verb}: --{name} needs a value"));
+        };
+        if value.starts_with("--") {
+            return Err(format!("{verb}: --{name} needs a value, found '{value}'"));
+        }
+        if values.insert(name.to_string(), value.clone()).is_some() {
+            return Err(format!("{verb}: --{name} was given more than once"));
+        }
+    }
+    Ok((values, switches))
+}
+
+/// Parse and validate every `mission hold` argument BEFORE any store is
+/// opened (R4-2): the strict allow-list, source presence, the reason length,
+/// the `SPAWN_SOURCE_HOLD_SECS` bound and the CAS exclusivity/id shape.
+pub(crate) fn parse_hold_args(words: &[String]) -> Result<HoldArgs, String> {
+    let (values, switches) =
+        strict_flag_words("mission hold", words, HOLD_VALUE_FLAGS, HOLD_SWITCH_FLAGS)?;
+    let source = values
+        .get("source")
+        .cloned()
+        .ok_or_else(|| "mission hold: --source <missions-repo> is required".to_string())?;
+    if source.is_empty() {
+        return Err("mission hold: --source must name the missions repository".to_string());
+    }
+    let bound = hold_bound(crate::config::env_value("SPAWN_SOURCE_HOLD_SECS").as_deref())?;
+    let reason = match values.get("reason") {
+        None => None,
+        Some(reason) => {
+            let chars = reason.chars().count();
+            if chars > HOLD_REASON_CHARS {
+                return Err(format!(
+                    "mission hold: --reason is at most {HOLD_REASON_CHARS} characters, not {chars}"
+                ));
+            }
+            Some(reason.clone())
+        }
+    };
+    let if_unheld = switches.contains("if-unheld");
+    let expect_hold = match values.get("expect-hold") {
+        None => None,
+        Some(text) => Some(
+            parse_expect_hold_id(text)
+                .map_err(|error| error.replace("--expect-hold", "mission hold: --expect-hold"))?,
+        ),
+    };
+    if if_unheld && expect_hold.is_some() {
+        return Err(
+            "--if-unheld and --expect-hold are mutually exclusive on `mission hold`".to_string(),
+        );
+    }
+    Ok(HoldArgs {
+        source,
+        bound,
+        reason,
+        if_unheld,
+        expect_hold,
+    })
+}
+
+/// Parse and validate every `mission release` argument BEFORE any store is
+/// opened (R4-2): the strict allow-list (only `--source` and
+/// `--expect-hold`), source presence and the positive hold id. A misplaced
+/// hold-only flag such as `--if-unheld` is rejected here, so the release can
+/// never fall through to an unconditional `source_release_if(&source, None)`.
+pub(crate) fn parse_release_args(words: &[String]) -> Result<ReleaseArgs, String> {
+    let (values, _switches) = strict_flag_words(
+        "mission release",
+        words,
+        RELEASE_VALUE_FLAGS,
+        RELEASE_SWITCH_FLAGS,
+    )?;
+    let source = values
+        .get("source")
+        .cloned()
+        .ok_or_else(|| "mission release: --source <missions-repo> is required".to_string())?;
+    if source.is_empty() {
+        return Err("mission release: --source must name the missions repository".to_string());
+    }
+    let expect_hold =
+        match values.get("expect-hold") {
+            None => None,
+            Some(text) => Some(parse_expect_hold_id(text).map_err(|error| {
+                error.replace("--expect-hold", "mission release: --expect-hold")
+            })?),
+        };
+    Ok(ReleaseArgs {
+        source,
+        expect_hold,
+    })
 }
 
 /// `spawn mission landing --source <source> [--deployed <commit>]`: what
@@ -1873,6 +2059,48 @@ fn format_mission_board_table(board: &Value) -> String {
 }
 
 pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
+    let Some((verb, args)) = rest.split_first() else {
+        return Err(USAGE.to_string());
+    };
+    // R4-2: `hold`/`release` pass a strict per-verb flag allow-list and every
+    // semantic check BEFORE the store is opened. The generic Flags parse in
+    // `split_mission` stays the mechanical parse for the store layer; the
+    // strict gate is what makes an unknown or misplaced flag fail with no
+    // database — in particular `mission release --source s --if-unheld`
+    // can no longer be swallowed as `if-unheld=true` and reach an
+    // unconditional `source_release_if(&source, None)`.
+    match verb.as_str() {
+        "hold" => {
+            // The strict parser is the single parse for this verb on the
+            // dispatch path: every flag is allow-listed and every semantic
+            // check ran before open_store() above. The validated request
+            // drives the same store seam the Flags path uses.
+            let args = parse_hold_args(args)?;
+            let store = open_store()?;
+            let cas = HoldCas {
+                if_unheld: args.if_unheld,
+                expect_hold: args.expect_hold,
+            };
+            print(&hold_source(
+                &store,
+                &args.source,
+                args.bound,
+                args.reason.as_deref(),
+                cas,
+            )?);
+            return Ok(0);
+        }
+        "release" => {
+            let args = parse_release_args(args)?;
+            let store = open_store()?;
+            let released = store
+                .source_release_if(&args.source, args.expect_hold)
+                .map_err(|error| error.to_string())?;
+            print(&released);
+            return Ok(0);
+        }
+        _ => {}
+    }
     let (verb, flags) = split_mission(rest)?;
     let store = open_store()?;
     let err = |error: spawn_core::port::StoreError| error.to_string();
@@ -4164,8 +4392,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        HoldCas, change, expect_hold_id, hold_bound, hold_cas, model, objectives_row,
-        pushes_commit, pushes_limit, split_mission, withdrawn,
+        HOLD_REASON_CHARS, HOLD_SECS_MAX, HoldCas, change, expect_hold_id, hold_bound, hold_cas,
+        model, objectives_row, parse_hold_args, parse_release_args, pushes_commit, pushes_limit,
+        split_mission, withdrawn,
     };
     use crate::Flags;
 
@@ -4737,6 +4966,131 @@ mod tests {
     fn flags(words: &[&str]) -> Flags {
         let words: Vec<String> = words.iter().map(ToString::to_string).collect();
         Flags::parse(&words).expect("valid flags")
+    }
+
+    fn owned_words(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    /// R4-2: the strict pre-store parsers reject the five CR cases as pure
+    /// parse/validation errors — no store is opened (the black-box harness
+    /// runs the same five command lines against the binary with no
+    /// reachable database).
+    #[test]
+    fn r4_2_strict_hold_release_reject_the_five_flag_cases() {
+        // Case 1: `mission release --source /repo --if-unheld true`. The
+        // hold-only switch carrying a value is an unknown flag for release;
+        // the generic parser used to store `if-unheld=true` and the release
+        // path ignored it and released unconditionally.
+        let error = parse_release_args(&owned_words(&["--source", "/repo", "--if-unheld", "true"]))
+            .expect_err("release with `--if-unheld true` is rejected");
+        assert!(error.contains("unknown flag --if-unheld"), "{error}");
+        assert!(error.contains("mission release"), "{error}");
+
+        // Case 2: `mission release --source /repo --if-unheld` (bare).
+        let error = parse_release_args(&owned_words(&["--source", "/repo", "--if-unheld"]))
+            .expect_err("release with a bare `--if-unheld` is rejected");
+        assert!(error.contains("unknown flag --if-unheld"), "{error}");
+
+        // Case 3: `mission hold --source /repo --if-unheld --expect-hold 7`.
+        let error = parse_hold_args(&owned_words(&[
+            "--source",
+            "/repo",
+            "--if-unheld",
+            "--expect-hold",
+            "7",
+        ]))
+        .expect_err("naming both CAS expectations is rejected");
+        assert!(error.contains("mutually exclusive"), "{error}");
+
+        // Case 4: `mission release --source /repo --expect-hold bad`.
+        let error =
+            parse_release_args(&owned_words(&["--source", "/repo", "--expect-hold", "bad"]))
+                .expect_err("a non-numeric expect-hold is rejected");
+        assert!(
+            error.contains("--expect-hold") && error.contains("positive"),
+            "{error}"
+        );
+
+        // Case 5: `mission hold --source /repo --bogus x`.
+        let error = parse_hold_args(&owned_words(&["--source", "/repo", "--bogus", "x"]))
+            .expect_err("an unknown hold flag is rejected");
+        assert!(error.contains("unknown flag --bogus"), "{error}");
+        assert!(
+            error.contains("--source")
+                && error.contains("--reason")
+                && error.contains("--expect-hold")
+                && error.contains("--if-unheld"),
+            "the allow-list is named: {error}"
+        );
+    }
+
+    /// R4-2: every flag shape deploy/deploy.sh and the scenarios invoke
+    /// passes the strict parser with the expected typed intent, and the
+    /// remaining semantic checks (reason length, required source) fire.
+    #[test]
+    fn r4_2_strict_parsers_accept_the_deploy_and_scenario_shapes() {
+        let plain = parse_hold_args(&owned_words(&["--source", "/s/missions/spawn.git"]))
+            .expect("a plain hold parses");
+        assert_eq!(plain.source, "/s/missions/spawn.git");
+        assert!((1..=HOLD_SECS_MAX).contains(&plain.bound));
+        assert_eq!(plain.reason, None);
+        assert!(!plain.if_unheld);
+        assert_eq!(plain.expect_hold, None);
+
+        let case1 = parse_hold_args(&owned_words(&[
+            "--source",
+            "/s",
+            "--reason",
+            "deploy: no landing while the integrator drains and stops",
+            "--if-unheld",
+        ]))
+        .expect("Case 1 `--if-unheld` hold parses");
+        assert!(case1.if_unheld);
+        assert_eq!(case1.expect_hold, None);
+        assert_eq!(
+            case1.reason.as_deref(),
+            Some("deploy: no landing while the integrator drains and stops")
+        );
+
+        let renewal = parse_hold_args(&owned_words(&[
+            "--source",
+            "/s",
+            "--reason",
+            "owner gate abc123",
+            "--expect-hold",
+            "4242",
+        ]))
+        .expect("Case 1b/2 `--expect-hold` renewal parses");
+        assert!(!renewal.if_unheld);
+        assert_eq!(renewal.expect_hold, Some(4242));
+
+        let release = parse_release_args(&owned_words(&["--source", "/s", "--expect-hold", "9"]))
+            .expect("a CAS release parses");
+        assert_eq!(release.source, "/s");
+        assert_eq!(release.expect_hold, Some(9));
+
+        let plain_release =
+            parse_release_args(&owned_words(&["--source", "/s"])).expect("a plain release parses");
+        assert_eq!(plain_release.expect_hold, None);
+
+        let long_reason = "x".repeat(HOLD_REASON_CHARS + 1);
+        let error = parse_hold_args(&owned_words(&["--source", "/s", "--reason", &long_reason]))
+            .expect_err("an over-long reason is rejected");
+        assert!(error.contains("500"), "{error}");
+
+        let error = parse_hold_args(&owned_words(&["--reason", "x"]))
+            .expect_err("a hold without --source is rejected");
+        assert!(error.contains("--source"), "{error}");
+
+        let error = parse_release_args(&owned_words(&["--expect-hold", "1"]))
+            .expect_err("a release without --source is rejected");
+        assert!(error.contains("--source"), "{error}");
+
+        // A repeated flag is refused rather than last-wins.
+        let error = parse_release_args(&owned_words(&["--source", "/a", "--source", "/b"]))
+            .expect_err("a repeated --source is rejected");
+        assert!(error.contains("given more than once"), "{error}");
     }
 
     /// `spawn mission push --withdraw` goes alone: with any other flag of a

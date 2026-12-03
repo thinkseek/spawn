@@ -2038,6 +2038,148 @@ impl Drop for LandingHold<'_> {
     }
 }
 
+/// True when a driver error is the server's `42883 undefined_function`: the
+/// R3 CAS twin the new binary calls is absent from a schema that predates
+/// the PR-B migration (the staged-binary-first rollout window).
+fn is_undefined_function_error(error: &postgres::Error) -> bool {
+    error
+        .as_db_error()
+        .is_some_and(|db| db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION)
+}
+
+/// R4-3 rollout fallback for `spawn_source_hold_if`: run the identical CAS
+/// state machine in ONE transaction on the caller's session using the
+/// pre-PR-B primitives (`mission_source_holds` read + `spawn_source_hold`).
+/// The caller already holds the session-level landing lock
+/// (`pg_advisory_lock(1399957337)` via `spawn_source_hold_lock`); the
+/// transaction takes the same NS_MISSION global xact lock
+/// (`pg_advisory_xact_lock(1399957402, 0)`) every hold SQL function takes,
+/// so the read-decide-write is atomic against the SQL twins and the
+/// integrator's other mission writes. Conflict and caller-error paths roll
+/// back with zero mutation and surface the same `40001`/`22023` text the
+/// SQL twin raises.
+fn hold_if_pre_prb_fallback(
+    client: &mut postgres::Client,
+    source: &str,
+    main: &str,
+    bound_s: i32,
+    reason: Option<&str>,
+    expect_unheld: bool,
+    expect_hold: Option<i64>,
+) -> Result<Value, StoreError> {
+    // The SQL twin rejects naming both expectations with 22023 before any
+    // lock or read; mirror that before opening the transaction.
+    if expect_unheld && expect_hold.is_some() {
+        return Err(StoreError::Backend(
+            "spawn_source_hold_if: --if-unheld and --expect-hold are mutually exclusive (22023)"
+                .to_string(),
+        ));
+    }
+    let mut tx = client.transaction().map_err(|error| backend(&error))?;
+    if let Err(error) = tx.execute("select pg_advisory_xact_lock(1399957402, 0)", &[]) {
+        let _ = tx.rollback();
+        return Err(backend(&error));
+    }
+    let active: Option<i64> = match tx.query_opt(
+        "select hold from mission_source_holds where source = $1",
+        &[&source],
+    ) {
+        Ok(Some(row)) => row.get(0),
+        Ok(None) => None,
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(backend(&error));
+        }
+    };
+    let conflict = if expect_unheld {
+        active.is_some()
+    } else if let Some(expected) = expect_hold {
+        active != Some(expected)
+    } else {
+        // No expectation: the historical unconditional hold/renew.
+        false
+    };
+    if conflict {
+        let _ = tx.rollback();
+        let render =
+            |id: Option<i64>| id.map_or_else(|| "null".to_string(), |value| value.to_string());
+        return Err(StoreError::Backend(format!(
+            "source {source} hold CAS conflict: expected unheld={expect_unheld} \
+             expect_hold={}, active hold={} (40001)",
+            render(expect_hold),
+            render(active)
+        )));
+    }
+    let held: Value = match tx.query_one(
+        "select spawn_source_hold($1, $2, $3, $4)",
+        &[&source, &main, &bound_s, &reason],
+    ) {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(backend(&error));
+        }
+    };
+    tx.commit().map_err(|error| backend(&error))?;
+    Ok(held)
+}
+
+/// R4-3 rollout fallback for `spawn_source_release_if`: the same CAS
+/// envelope in one transaction over the pre-PR-B `spawn_source_release`
+/// primitive. A missing active hold is the null envelope; a stale
+/// expectation is the `skipped_active_hold` envelope with no record and no
+/// mutation; a matching (or absent) expectation releases through the old
+/// primitive, which aggregates the waiting `landing` tasks itself.
+fn release_if_pre_prb_fallback(
+    client: &mut postgres::Client,
+    source: &str,
+    expect_hold: Option<i64>,
+) -> Result<Value, StoreError> {
+    let mut tx = client.transaction().map_err(|error| backend(&error))?;
+    if let Err(error) = tx.execute("select pg_advisory_xact_lock(1399957402, 0)", &[]) {
+        let _ = tx.rollback();
+        return Err(backend(&error));
+    }
+    let active: Option<i64> = match tx.query_opt(
+        "select hold from mission_source_holds where source = $1",
+        &[&source],
+    ) {
+        Ok(Some(row)) => row.get(0),
+        Ok(None) => None,
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(backend(&error));
+        }
+    };
+    match active {
+        None => {
+            let _ = tx.rollback();
+            Ok(json!({"source": source, "released": Value::Null, "waiting": []}))
+        }
+        Some(active_id) if expect_hold.is_some_and(|expected| expected != active_id) => {
+            let _ = tx.rollback();
+            Ok(json!({
+                "source": source,
+                "released": Value::Null,
+                "waiting": [],
+                "skipped_active_hold": active_id,
+            }))
+        }
+        Some(_) => {
+            let released: Value = match tx.query_one("select spawn_source_release($1)", &[&source])
+            {
+                Ok(row) => row.get(0),
+                Err(error) => {
+                    let _ = tx.rollback();
+                    return Err(backend(&error));
+                }
+            };
+            tx.commit().map_err(|error| backend(&error))?;
+            Ok(released)
+        }
+    }
+}
+
 /// Checked decisions.
 impl PostgresStore {
     /// Add a mission; returns its id. `origin` is ignored for the
@@ -2453,6 +2595,12 @@ impl PostgresStore {
     /// naming both (22023) and raises SQLSTATE `40001` on a mismatch, with
     /// nothing recorded. Must be called while the landing lock guard from
     /// [`Self::source_hold_lock`] is held, exactly like [`Self::source_hold`].
+    ///
+    /// R4-3 rollout compatibility: when the database predates the PR-B
+    /// migration and the `_if` twin is absent (SQLSTATE `42883`
+    /// `undefined_function`), the identical CAS state machine runs in one
+    /// transaction on this session using the pre-PR-B primitives
+    /// `spawn_source_hold` and the `mission_source_holds` table.
     pub fn source_hold_if(
         &self,
         source: &str,
@@ -2462,19 +2610,32 @@ impl PostgresStore {
         expect_unheld: bool,
         expect_hold: Option<i64>,
     ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_source_hold_if($1, $2, $3, $4, $5, $6)",
-                &[
-                    &source,
-                    &main,
-                    &bound_s,
-                    &reason.map(|reason| masked_within(reason, REASON_CHARS, true)),
-                    &expect_unheld,
-                    &expect_hold,
-                ],
-            )?
-            .get(0))
+        let reason = reason.map(|reason| masked_within(reason, REASON_CHARS, true));
+        let mut client = self.lock();
+        let outcome = client.query_one(
+            "select spawn_source_hold_if($1, $2, $3, $4, $5, $6)",
+            &[
+                &source,
+                &main,
+                &bound_s,
+                &reason,
+                &expect_unheld,
+                &expect_hold,
+            ],
+        );
+        match outcome {
+            Ok(row) => Ok(row.get(0)),
+            Err(error) if is_undefined_function_error(&error) => hold_if_pre_prb_fallback(
+                &mut client,
+                source,
+                main,
+                bound_s,
+                reason.as_deref(),
+                expect_unheld,
+                expect_hold,
+            ),
+            Err(error) => Err(backend(&error)),
+        }
     }
 
     /// Compare-and-swap twin of [`Self::source_release`] (PR#333 R3 P1-2):
@@ -2483,17 +2644,26 @@ impl PostgresStore {
     /// nothing and returns `{source, released: null, waiting: [],
     /// skipped_active_hold: <active id>}`, so a caller can leave a newer
     /// owner's hold intact. Owner only.
+    ///
+    /// R4-3 rollout compatibility: a missing `spawn_source_release_if`
+    /// (SQLSTATE `42883`) falls back to the same CAS envelope in one
+    /// transaction over the pre-PR-B `spawn_source_release` primitive.
     pub fn source_release_if(
         &self,
         source: &str,
         expect_hold: Option<i64>,
     ) -> Result<Value, StoreError> {
-        Ok(self
-            .query_one(
-                "select spawn_source_release_if($1, $2)",
-                &[&source, &expect_hold],
-            )?
-            .get(0))
+        let mut client = self.lock();
+        match client.query_one(
+            "select spawn_source_release_if($1, $2)",
+            &[&source, &expect_hold],
+        ) {
+            Ok(row) => Ok(row.get(0)),
+            Err(error) if is_undefined_function_error(&error) => {
+                release_if_pre_prb_fallback(&mut client, source, expect_hold)
+            }
+            Err(error) => Err(backend(&error)),
+        }
     }
 
     /// The active hold on `source` (its `source.held` event id), read from

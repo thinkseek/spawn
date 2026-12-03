@@ -635,3 +635,160 @@ fn source_cas_functions_deny_the_node_gateway() {
     // zero EXECUTE grants on the two CAS functions to PUBLIC and the
     // gateway role; here the call itself is the 42501 proof.
 }
+
+/// R4-3: on a schema where the R3 CAS twins do not exist (the staged-binary
+/// rollout against a pre-PR-B database, SQLSTATE 42883), the store's Rust
+/// transactional fallback must reproduce the twin's CAS state machine beat
+/// for beat over the old `spawn_source_hold` / `spawn_source_release`
+/// primitives: acquire, both-flags 22023, unheld conflict 40001, stale
+/// renewal 40001, matching renewal, stale-id skip envelope, exact release
+/// with the waiting task, and the empty null envelope.
+#[allow(clippy::too_many_lines)] // one fallback parity scenario, ordered beat by beat
+#[test]
+fn source_hold_cas_fallback_matches_the_sql_twins_when_undefined() {
+    let (store, schema) = store("holds_cas_fallback");
+    let source = "/tmp/cas-fallback.git";
+    let (_, task) = landing_task(&store, source);
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            "drop function spawn_source_hold_if(text, text, integer, text, boolean, bigint);
+             drop function spawn_source_release_if(text, bigint)",
+        )
+        .expect("the R3 CAS twins are absent on the old schema");
+    // The drop itself proves the signatures matched; the catalog now has no
+    // `_if` hold/release functions, so the store's first calls see 42883.
+    let missing: i64 = client
+        .query_one(
+            "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
+             where n.nspname = current_schema() and p.proname in \
+             ('spawn_source_hold_if', 'spawn_source_release_if')",
+            &[],
+        )
+        .expect("count the twins")
+        .get(0);
+    assert_eq!(missing, 0, "both CAS twins were dropped");
+
+    // No hold yet: the fallback's unheld expectation acquires and records.
+    let first = hold_if(
+        &store,
+        source,
+        MAIN,
+        600,
+        Some("fallback case 1"),
+        true,
+        None,
+    )
+    .expect("fallback if-unheld acquires");
+    assert!(first["renews"].is_null(), "{first}");
+    let id1 = first["hold"].as_i64().expect("hold id");
+    assert_eq!(first["source"], source);
+    assert_eq!(first["main"], MAIN);
+    assert_eq!(source_types(&mut client), ["source.held"]);
+
+    // Both expectations: the fallback's 22023 caller error, nothing recorded.
+    let both = hold_if(&store, source, MAIN, 600, None, true, Some(id1));
+    let error = refusal(both);
+    assert!(error.contains("22023"), "both expectations: {error}");
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held"],
+        "nothing recorded"
+    );
+
+    // `--if-unheld` against the active hold: fallback 40001 conflict.
+    let conflict = hold_if(&store, source, MAIN, 600, None, true, None);
+    let error = refusal(conflict);
+    assert!(
+        error.contains("40001") && error.contains("CAS conflict"),
+        "{error}"
+    );
+    assert_eq!(source_types(&mut client), ["source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // A stale `--expect-hold`: fallback 40001, no record.
+    let stale = hold_if(
+        &store,
+        source,
+        OTHER_MAIN,
+        600,
+        None,
+        false,
+        Some(id1 + 999),
+    );
+    let error = refusal(stale);
+    assert!(error.contains("40001"), "stale renewal: {error}");
+    assert_eq!(source_types(&mut client), ["source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // The matching expectation renews through the old primitive in the tx.
+    let second = hold_if(
+        &store,
+        source,
+        OTHER_MAIN,
+        60,
+        Some("fallback renewal"),
+        false,
+        Some(id1),
+    )
+    .expect("matching expect-hold renews via fallback");
+    let id2 = second["hold"].as_i64().expect("new hold id");
+    assert_ne!(id2, id1);
+    assert_eq!(second["renews"], id1, "{second}");
+    assert_eq!(second["main"], OTHER_MAIN);
+    assert_eq!(source_types(&mut client), ["source.held", "source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id2));
+    store
+        .task_held(task, id2, source)
+        .expect("the task waits behind id2");
+
+    // Releasing with the OLD id via the fallback skips and preserves id2.
+    let skipped = store
+        .source_release_if(source, Some(id1))
+        .expect("stale release is an envelope, not an error");
+    assert_eq!(
+        skipped,
+        json!({"source": source, "released": null, "waiting": [],
+               "skipped_active_hold": id2}),
+        "{skipped}"
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held"],
+        "no release record"
+    );
+    assert_eq!(
+        store.active_hold(source).expect("read"),
+        Some(id2),
+        "the newer hold survives"
+    );
+    assert_eq!(folded(&mut client)["holds"].as_array().unwrap().len(), 1);
+
+    // Exact-id release through the fallback aggregates the waiting task.
+    let released = store
+        .source_release_if(source, Some(id2))
+        .expect("matching release via fallback");
+    assert_eq!(
+        released,
+        json!({"source": source, "released": id2, "waiting": [task]}),
+        "{released}"
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held", "source.released"]
+    );
+    assert_eq!(store.active_hold(source).expect("read"), None);
+    assert_eq!(folded(&mut client)["holds"], json!([]));
+
+    // CAS release with no expectation on an empty source: null envelope.
+    let empty = store.source_release_if(source, None).expect("null release");
+    assert_eq!(
+        empty,
+        json!({"source": source, "released": null, "waiting": []})
+    );
+    assert_eq!(
+        source_types(&mut client),
+        ["source.held", "source.held", "source.released"],
+        "the empty release records nothing"
+    );
+}

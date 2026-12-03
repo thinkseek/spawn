@@ -122,6 +122,40 @@ pub(crate) fn write_gate_env(
     }
 }
 
+/// Serializes every read-modify-publish of the `.mode` marker at `path`
+/// against every read-check-unlink of [`GateModeGuard::drop`], across
+/// threads and processes. Both sides hold an exclusive `flock` on the
+/// sibling lock file `.<file_name>.lock` (created mode `0600`) for the
+/// whole critical section: the publisher's temp-sibling + rename and the
+/// guard's read-prefix + remove. Without this lock an old guard could read
+/// the successor's marker mid-publication and unlink the new marker after
+/// the rename (R4-1). The lock file itself is never removed, so the inode
+/// every contender flocks is stable.
+pub(crate) fn with_mode_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = path.with_file_name(format!(
+        ".{}.lock",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("gate-mode")
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        // The lock sibling is a stable flock inode; it is never truncated.
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    let result = f();
+    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+    result
+}
+
 /// Writes `<path>` (the deploy's `<SPAWN_GATE_ENV_FILE>.mode`) for the
 /// running persistent integrator: exactly `"<pid> units\n"` when this
 /// process runs the loop's unit-backed passes (systemd units available),
@@ -130,8 +164,14 @@ pub(crate) fn write_gate_env(
 /// grepping the installed binary's strings, so a `children` integrator is
 /// drained even when the `spawn` binary reports unit support. Like
 /// [`write_gate_env`], the file is mode `0600` from creation and written
-/// whole via a temp sibling renamed over the target.
+/// whole via a temp sibling renamed over the target. The publication runs
+/// under [`with_mode_lock`] so a concurrent old guard cannot unlink the
+/// marker this rename installs.
 pub(crate) fn write_gate_mode(path: &Path, pid: u32, units: bool) -> std::io::Result<()> {
+    with_mode_lock(path, || write_gate_mode_locked(path, pid, units))
+}
+
+fn write_gate_mode_locked(path: &Path, pid: u32, units: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let records = format!("{pid} {}\n", if units { "units" } else { "children" });
@@ -182,16 +222,23 @@ impl GateModeGuard {
 
 impl Drop for GateModeGuard {
     fn drop(&mut self) {
-        // Unreadable or already absent: nothing of ours to remove.
-        let Ok(contents) = std::fs::read_to_string(&self.path) else {
-            return;
-        };
-        // The trailing space anchors the pid as a whole token: the marker
-        // for pid 123 (`"123 units\n"`) does not start with `"12 "`, so a
-        // guard for pid 12 never deletes a newer process's marker.
-        if contents.starts_with(&format!("{} ", self.pid)) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        // The read-prefix-and-unlink runs under the same flock as
+        // [`write_gate_mode`]'s publication (R4-1): a successor's rename
+        // cannot land between this read and this remove, and a successor
+        // that already published is what the prefix check protects.
+        let _ = with_mode_lock(&self.path, || -> std::io::Result<()> {
+            // Unreadable or already absent: nothing of ours to remove.
+            let Ok(contents) = std::fs::read_to_string(&self.path) else {
+                return Ok(());
+            };
+            // The trailing space anchors the pid as a whole token: the marker
+            // for pid 123 (`"123 units\n"`) does not start with `"12 "`, so a
+            // guard for pid 12 never deletes a newer process's marker.
+            if contents.starts_with(&format!("{} ", self.pid)) {
+                std::fs::remove_file(&self.path)?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -248,4 +295,116 @@ pub(super) fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&
     env.iter()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    const OLD_PID: u32 = 424_242;
+    const NEW_PID: u32 = 424_343;
+
+    /// R4-1: the mode lock is an exclusive cross-thread mutex: closures run
+    /// by different threads on the same lock file never overlap.
+    #[test]
+    fn with_mode_lock_serializes_concurrent_closures() {
+        let dir = crate::storage::tests::scratch("r4-mode-lock-serial");
+        let path = dir.join("gate-env.mode");
+        let inside = Arc::new(AtomicBool::new(false));
+        let overlaps = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let path = path.clone();
+            let inside = inside.clone();
+            let overlaps = overlaps.clone();
+            handles.push(thread::spawn(move || {
+                for _ in 0..25 {
+                    with_mode_lock(&path, || -> std::io::Result<()> {
+                        if inside.swap(true, Ordering::AcqRel) {
+                            overlaps.fetch_add(1, Ordering::AcqRel);
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                        inside.store(false, Ordering::Release);
+                        Ok(())
+                    })
+                    .expect("the locked closure runs");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("the lock thread finishes");
+        }
+        assert_eq!(
+            overlaps.load(Ordering::Acquire),
+            0,
+            "two critical sections overlapped despite the flock"
+        );
+        let lock = dir.join(".gate-env.mode.lock");
+        assert!(lock.exists(), "the stable lock sibling is kept");
+        let lock_mode = std::fs::metadata(&lock)
+            .expect("lock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            lock_mode, 0o600,
+            "the lock file is mode 0600, got {lock_mode:o}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4-1: the ordered successor scenario — the old guard is alive while
+    /// the successor publishes its marker; when the old guard drops it must
+    /// leave the successor's exact marker in place.
+    #[test]
+    fn successor_marker_survives_the_old_guards_locked_drop() {
+        let dir = crate::storage::tests::scratch("r4-mode-lock-successor");
+        let path = dir.join("gate-env.mode");
+        write_gate_mode(&path, OLD_PID, true).expect("the old marker");
+        let old_guard = GateModeGuard::new(path.clone(), OLD_PID);
+        write_gate_mode(&path, NEW_PID, false).expect("the successor marker");
+        drop(old_guard);
+        let contents = std::fs::read_to_string(&path).expect("the successor marker remains");
+        assert_eq!(contents, format!("{NEW_PID} children\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4-1: the concurrent race invariant. Across 50 fresh directories an
+    /// old guard drops concurrently with a thread repeatedly publishing the
+    /// successor marker. Every locked interleaving ends with the successor
+    /// marker: the old drop either removes the old marker before any
+    /// successor publication (the publisher then installs the new one) or
+    /// reads the successor prefix and spares it. The pre-R4 read-then-
+    /// unlink window could remove the renamed successor marker.
+    #[test]
+    fn concurrent_publish_and_old_guard_drop_always_leave_successor() {
+        for round in 0..50 {
+            let dir = crate::storage::tests::scratch(&format!("r4-mode-lock-race-{round}"));
+            let path = dir.join("gate-env.mode");
+            write_gate_mode(&path, OLD_PID, true).expect("the old marker");
+            let old_guard = GateModeGuard::new(path.clone(), OLD_PID);
+            let publisher_path = path.clone();
+            let publisher = thread::spawn(move || {
+                for _ in 0..32 {
+                    write_gate_mode(&publisher_path, NEW_PID, false)
+                        .expect("successor publication");
+                }
+            });
+            // Drop the old guard while the publisher is hammering the lock.
+            drop(old_guard);
+            publisher.join().expect("the publisher finishes");
+            let contents = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("round {round}: marker vanished: {error}"));
+            assert!(
+                contents.starts_with(&format!("{NEW_PID} ")),
+                "round {round}: final marker is not the successor: {contents:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
