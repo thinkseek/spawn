@@ -1,0 +1,288 @@
+{
+  "schema_version": 1,
+  "name": "web-frontend-gate",
+  "version": 1,
+  "trust_floor": {
+    "protected_paths": [
+      "web/",
+      "web/package.json",
+      "web/pnpm-lock.yaml",
+      "web/pnpm-workspace.yaml"
+    ],
+    "min_sandbox": "build",
+    "require_static_audit": true,
+    "forbid_empty_tests": true,
+    "max_timeout_s": 1800
+  },
+  "plugins": [
+    {
+      "name": "web-node-toolchain",
+      "kind": "executable",
+      "entrypoint": "rsi/scenarios/check-web.sh",
+      "capabilities": [
+        "node",
+        "pnpm",
+        "tsc",
+        "vite",
+        "vitest"
+      ],
+      "sha256": "5b71bca50c1782fe4df9e816a18641d86eff8804d50d001c41041f4c16792845"
+    },
+    {
+      "name": "web-bundle-judge",
+      "kind": "http_judge",
+      "entrypoint": "https://judge.spawn.internal/v1/bundle-size",
+      "capabilities": [
+        "bundle-size",
+        "gzip",
+        "judge"
+      ],
+      "sha256": null
+    }
+  ],
+  "policies": {
+    "web_bundle_policy": [
+      {
+        "kind": "metric_guard",
+        "metric": "vite_bundle_kb",
+        "op": "le_baseline_ratio",
+        "value": 1.05
+      }
+    ],
+    "web_test_policy": [
+      {
+        "kind": "retry_on_flake",
+        "max_retries": 1
+      }
+    ],
+    "web_typecheck_policy": [
+      {
+        "kind": "pass_k_of_n",
+        "k": 1,
+        "n": 1
+      }
+    ]
+  },
+  "stages": [
+    {
+      "id": "web-static-audit",
+      "kind": "static_audit",
+      "depends_on": [],
+      "when_changed": [],
+      "sandbox": "build",
+      "timeout_s": 300,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "builtin",
+        "name": "static_audit"
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "web-typecheck",
+      "kind": "scenario",
+      "depends_on": [
+        "web-static-audit"
+      ],
+      "when_changed": [
+        "web/src/**/*.ts",
+        "web/src/**/*.tsx",
+        "web/src/**/*.css",
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/tsconfig.json"
+      ],
+      "sandbox": "build",
+      "timeout_s": 600,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/tsconfig.json",
+        "web/vite.config.ts"
+      ],
+      "env": {
+        "CI": "true",
+        "NODE_ENV": "production"
+      },
+      "action": {
+        "kind": "command",
+        "argv": [
+          "pnpm",
+          "--dir",
+          "web",
+          "exec",
+          "tsc",
+          "--noEmit"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "web-unit-tests",
+      "kind": "scenario",
+      "depends_on": [
+        "web-typecheck"
+      ],
+      "when_changed": [
+        "web/src/**/*.ts",
+        "web/src/**/*.tsx",
+        "web/test/**/*.ts"
+      ],
+      "sandbox": "build",
+      "timeout_s": 900,
+      "concurrency": "parallel",
+      "cache_inputs": [
+        "web/package.json",
+        "web/pnpm-lock.yaml"
+      ],
+      "env": {
+        "CI": "true"
+      },
+      "action": {
+        "kind": "command",
+        "argv": [
+          "pnpm",
+          "--dir",
+          "web",
+          "test",
+          "--",
+          "run"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "retry_on_flake",
+          "max_retries": 1
+        }
+      ]
+    },
+    {
+      "id": "web-build-bundle",
+      "kind": "build",
+      "depends_on": [
+        "web-typecheck"
+      ],
+      "when_changed": [
+        "web/src/**",
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/vite.config.ts"
+      ],
+      "sandbox": "build",
+      "timeout_s": 900,
+      "concurrency": "serial",
+      "cache_inputs": [
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/vite.config.ts"
+      ],
+      "env": {
+        "NODE_ENV": "production"
+      },
+      "action": {
+        "kind": "command",
+        "argv": [
+          "pnpm",
+          "--dir",
+          "web",
+          "run",
+          "build"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "web-toolchain-gate",
+      "kind": "scenario",
+      "depends_on": [
+        "web-unit-tests",
+        "web-build-bundle"
+      ],
+      "when_changed": [
+        "web/**",
+        "rsi/scenarios/check-web.sh"
+      ],
+      "sandbox": "build",
+      "timeout_s": 900,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "plugin",
+        "plugin": "web-node-toolchain",
+        "args": []
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "web-bundle-size-judge",
+      "kind": "judge",
+      "depends_on": [
+        "web-build-bundle",
+        "web-toolchain-gate"
+      ],
+      "when_changed": [
+        "web/dist/**",
+        "web/vite.config.ts"
+      ],
+      "sandbox": "build",
+      "timeout_s": 300,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "plugin",
+        "plugin": "web-bundle-judge",
+        "args": [
+          "--metric",
+          "vite_bundle_kb",
+          "--max-ratio",
+          "1.05"
+        ]
+      },
+      "policy": [
+        {
+          "kind": "metric_guard",
+          "metric": "vite_bundle_kb",
+          "op": "le_baseline_ratio",
+          "value": 1.05
+        }
+      ]
+    }
+  ],
+  "topo_order": [
+    "web-static-audit",
+    "web-typecheck",
+    "web-build-bundle",
+    "web-unit-tests",
+    "web-toolchain-gate",
+    "web-bundle-size-judge"
+  ]
+}

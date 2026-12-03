@@ -1,0 +1,95 @@
+// Dynamic Gate Pipeline for a polyglot hot-reload service (Wave 4 Track 4A
+// fixture). Three language watcher plugins fan out in parallel; a quorum of
+// their readiness verdicts plus two absolute metric guards gates the final
+// judge stage. The three plugin entrypoints are checked-in, dependency-free
+// POSIX fixtures under specs/pipelines/plugins/ with real sha256 pins.
+pipeline "polyglot-hot-reload-quorum" version 1 {
+    trust_floor {
+        protected_paths = ["services/", "deploy/", "Cargo.toml", "go.mod", "requirements.txt", "pyproject.toml"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = true;
+        max_timeout_s = 2400;
+    }
+
+    plugin "py-hot-reload" {
+        kind = "executable";
+        entrypoint = "specs/pipelines/plugins/py-hot-reload.sh";
+        capabilities = ["python3", "hot-reload", "watch"];
+        sha256 = "cf43e3d47a1538c215195916f64df9cd53cfda9f4d31db7645bb29a01b21ad22";
+    }
+
+    plugin "go-hot-reload" {
+        kind = "executable";
+        entrypoint = "specs/pipelines/plugins/go-hot-reload.sh";
+        capabilities = ["go", "hot-reload", "watch"];
+        sha256 = "12d91e57eed822c2f613fbdc70157d1ad7ab1889e063329380c588b445547982";
+    }
+
+    plugin "rust-hot-reload" {
+        kind = "executable";
+        entrypoint = "specs/pipelines/plugins/rust-hot-reload.sh";
+        capabilities = ["cargo", "rust", "hot-reload", "watch"];
+        sha256 = "b39886f69e573c2df81196e8a6385a2f83dc5f15d58c631e266e81aa05712264";
+    }
+
+    // Quorum judge service aggregates the three watcher verdicts. Addressed
+    // by an internal HTTPS DNS endpoint (no loopback/SSRF host, no sha pin).
+    plugin "poly-quorum-judge" {
+        kind = "http_judge";
+        entrypoint = "https://judge.spawn.internal/v1/polyglot-quorum";
+        capabilities = ["http", "quorum", "judge"];
+    }
+
+    // At least 2 of the 3 language reload probes must agree, hot-reload p99
+    // must stay under 250 ms (absolute threshold), and judge coverage must be
+    // at least 0.95 (absolute ratio).
+    policy poly_quorum_policy = quorum(2 of ["py-hot-reload", "go-hot-reload", "rust-hot-reload"]) + metric_guard "hot_reload_p99_ms" <= 250 + metric_guard "judge_coverage" >= 0.95;
+
+    stage "py-hot-reload" {
+        kind = "scenario";
+        when_changed = ["services/python/**", "pyproject.toml", "requirements.txt"];
+        sandbox = "build";
+        timeout_s = 600;
+        concurrency = "parallel";
+        cache_inputs = ["requirements.txt", "pyproject.toml"];
+        env HOT_RELOAD = "1";
+        action = plugin("py-hot-reload", "--watch", "services/python");
+        policy = pass(1 of 1);
+    }
+
+    stage "go-hot-reload" {
+        kind = "scenario";
+        when_changed = ["services/go/**", "go.mod", "go.sum"];
+        sandbox = "build";
+        timeout_s = 600;
+        concurrency = "parallel";
+        cache_inputs = ["go.mod", "go.sum"];
+        env HOT_RELOAD = "1";
+        action = plugin("go-hot-reload", "--watch", "services/go");
+        policy = pass(1 of 1);
+    }
+
+    stage "rust-hot-reload" {
+        kind = "scenario";
+        when_changed = ["services/rust/**", "Cargo.toml", "Cargo.lock"];
+        sandbox = "build";
+        timeout_s = 600;
+        concurrency = "parallel";
+        cache_inputs = ["Cargo.toml", "Cargo.lock"];
+        env HOT_RELOAD = "1";
+        action = plugin("rust-hot-reload", "--watch", "services/rust");
+        policy = pass(1 of 1);
+    }
+
+    stage "quorum-judge" {
+        kind = "judge";
+        depends_on = ["py-hot-reload", "go-hot-reload", "rust-hot-reload"];
+        when_changed = ["services/**", "specs/pipelines/polyglot-service.pipeline"];
+        sandbox = "strict";
+        timeout_s = 600;
+        concurrency = "serial";
+        action = plugin("poly-quorum-judge", "--required", "2");
+        policy = poly_quorum_policy;
+    }
+}
