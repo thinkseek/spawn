@@ -4186,6 +4186,43 @@ fn assert_worker_d6_reads(
     );
 }
 
+fn assert_d6_snapshot_complete<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    rev: &str,
+) {
+    let snap = d6
+        .try_resolve_snapshot(rev)
+        .expect("resolve complete snapshot")
+        .expect("snapshot row exists");
+    let missing = d6
+        .store()
+        .missing_object(&snap.id, &snap.tree, &mut std::collections::HashSet::new())
+        .expect("check snapshot content");
+    assert_eq!(missing, None, "snapshot {rev} is missing CAS content");
+}
+
+/// Real persistent GC needs two zero-grace rounds before deleting an
+/// unreachable object. The in-memory test ledger has no PostgreSQL sequence,
+/// so the synthetic fence only exercises the production GC entry point.
+fn run_test_persistent_gc<L: spawn_host::RefLedger>(d6: &spawn_host::D6Workspace<L>) {
+    let binding = spawn_cas::GcFenceBinding {
+        db_system_id: "judge-sync-test".to_string(),
+        db_oid: 1,
+        schema_name: "judge-sync-test".to_string(),
+    };
+    spawn_host::bind_store_gc_fence(d6.store().as_ref(), &binding).expect("bind test GC fence");
+    for round in 1..=2 {
+        spawn_host::run_persistent_gc_for_ledger(
+            d6.store().as_ref(),
+            d6.ledger().as_ref(),
+            &binding,
+            u64::MAX,
+            std::time::Duration::ZERO,
+        )
+        .unwrap_or_else(|error| panic!("persistent GC round {round}: {error}"));
+    }
+}
+
 /// Push a native worker to the source and run the production fetch into the
 /// judge's private tracking namespace, proving no head/tag reaches it.
 fn fetch_remote_worker_into_private_tracking(
@@ -4308,6 +4345,68 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
     ));
     assert_private_tracking_refs_absent(&store, store.project_name());
     assert_worker_d6_reads(&local, &mirror_s, &main, &worker_hex, 18);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A private tracking commit has no D6 ref pinning its CAS objects. Real GC
+/// can therefore leave its ledger row behind; a retry must rebuild from the
+/// still-live Git ref, and fail closed once that pin and the CAS are gone.
+#[test]
+fn judge_sync_rehydrates_gc_stranded_branch_then_requires_live_pin() {
+    use crate::sources::test_git as git;
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-gc-stranded-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "agent_worker_objective_gc20";
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+    let (worker, tracking_ref) =
+        fetch_remote_worker_into_private_tracking(&base, &source, &mirror, agent);
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+
+    super::Judge::sync_judge_main_into_d6(d6, &mirror, &main, Some(&worker), Some(&tracking_ref))
+        .expect("initial pinned import");
+    let worker_oid = spawn_cas::GitOid::parse_hex(&worker).expect("parse worker");
+    let worker_row = d6
+        .ledger()
+        .get_snapshot_by_oid(&worker_oid)
+        .expect("read worker row")
+        .expect("worker row exists");
+
+    run_test_persistent_gc(d6);
+    assert!(
+        !d6.store().cas().has(&worker_row.id),
+        "GC must evict the unpinned worker snapshot envelope"
+    );
+    assert_d6_snapshot_complete(d6, &main);
+    assert!(
+        d6.ledger()
+            .get_snapshot(&worker_row.id)
+            .expect("read surviving worker row")
+            .is_some(),
+        "GC must leave the worker's RefLedger row behind"
+    );
+    d6.try_resolve_snapshot(&worker)
+        .expect_err("the missing CAS envelope reproduces the retry failure");
+
+    super::Judge::sync_judge_main_into_d6(d6, &mirror, &main, Some(&worker), Some(&tracking_ref))
+        .expect("live Git tracking ref rehydrates the stranded snapshot");
+    assert_d6_snapshot_complete(d6, &worker);
+    assert_private_tracking_refs_absent(&store, &mirror_s);
+    assert_worker_d6_reads(&local, &mirror_s, &main, &worker, 20);
+
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", &tracking_ref])
+        .expect("remove live private tracking ref");
+    run_test_persistent_gc(d6);
+    assert!(
+        !d6.store().cas().has(&worker_row.id),
+        "GC must evict the rehydrated worker without a live pin or D6 ref"
+    );
+    super::Judge::sync_judge_main_into_d6(d6, &mirror, &main, Some(&worker), Some(&tracking_ref))
+        .expect_err("missing CAS content without a Git pin must fail closed");
 
     let _ = std::fs::remove_dir_all(&base);
 }
