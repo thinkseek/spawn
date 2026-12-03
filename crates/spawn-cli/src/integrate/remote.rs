@@ -7,7 +7,7 @@
 //!   (the gateway serves that directory), the `delta_bundle` (`git bundle
 //!   create` of the candidate with the base as its prerequisite), the
 //!   `baseline_bundle` (a whole bundle of the base, cached per base), the
-//!   `controller_pack` (a deterministic ustar of the controller's
+//!   `controller_pack` (a deterministic pax tar archive of the controller's
 //!   `scripts/`, its scenarios directory and `web/package-lock.json`,
 //!   cached per controller and set) and the registry pack with its
 //!   `registry-manifest.json` (`tree_sha256_v1` of `$CARGO_HOME/registry` and
@@ -2086,9 +2086,9 @@ impl Artifacts {
         Ok(published)
     }
 
-    /// The `controller_pack`: a deterministic ustar (sorted names, mtime 0,
-    /// owner and group 0) of the controller's `scripts/`, the scenario set
-    /// `scenarios` under its place in the controller `scenarios_at` (e.g.
+    /// The `controller_pack`: a deterministic pax tar archive (sorted names,
+    /// mtime 0, owner and group 0) of the controller's `scripts/`, the scenario
+    /// set `scenarios` under its place in the controller `scenarios_at` (e.g.
     /// `rsi/scenarios`), `web/package-lock.json` and `bin/spawn-gate` (when
     /// the controller revision carries the packaged gate binary). Cached
     /// under `key` when one is given (built by [`controller_pack_key`] from
@@ -2181,8 +2181,14 @@ impl Artifacts {
         self.pack(stage, &members, stopped)
     }
 
-    /// A deterministic ustar of `members` (relative to `dir`) written as
-    /// an artifact.
+    /// A deterministic POSIX pax tar archive of `members` (relative to `dir`)
+    /// written as an artifact.
+    ///
+    /// Uses `pax` rather than `ustar` so deep paths exceeding ustar's 100/155
+    /// byte limits (such as long crate/vendor paths) pack cleanly while keeping
+    /// `exthdr.name` and stripped timestamps deterministic. Requires GNU `tar`
+    /// on `PATH` (for `--pax-option`, `--sort=name`, `--mtime`, and
+    /// `--owner`/`--group`).
     fn pack(
         &self,
         dir: &Path,
@@ -2194,7 +2200,8 @@ impl Artifacts {
             Command::new("tar")
                 .env_remove("TAR_OPTIONS")
                 .args([
-                    "--format=ustar",
+                    "--format=pax",
+                    "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime",
                     "--sort=name",
                     "--mtime=@0",
                     "--owner=0",
@@ -5696,7 +5703,7 @@ pub(super) mod tests {
             assert!(line.contains(" 0/0 "), "{line}");
             assert!(line.contains("1970-01-01"), "{line}");
         }
-        // ustar.
+        // POSIX ustar/pax magic.
         let bytes = std::fs::read(artifacts.path_of(&first.digest)).unwrap();
         assert_eq!(&bytes[257..263], b"ustar\0");
         // A snapshot elsewhere, packed under the controller's place.
@@ -6100,7 +6107,7 @@ pub(super) mod tests {
         );
         assert!(
             gate_line.contains(" 0/0 "),
-            "ustar owner/group are zero: {gate_line}"
+            "tar owner/group are zero: {gate_line}"
         );
         let extracted = Command::new("tar")
             .args(["-xOf"])
@@ -7795,5 +7802,69 @@ pub(super) mod tests {
         std::fs::remove_file(ctl.join("bin/spawn-gate")).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", ctl.join("bin/spawn-gate")).unwrap();
         assert!(packaged_gate_requires(&ctl).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifacts_pack_handles_long_paths_deterministically_with_pax() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Scratch::new("pax-long-path");
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+
+        let top = "a".repeat(95);
+        let mid = "b".repeat(95);
+        let payload = b"#!/bin/sh\necho pax-long-path-ok\n";
+
+        let make_tree = |root: &Path| {
+            let nested = root.join(&top).join(&mid);
+            std::fs::create_dir_all(&nested).unwrap();
+            let file = nested.join("long_scenario.sh");
+            std::fs::write(&file, payload).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let src_a = dir.0.join("src-a");
+        let src_b = dir.0.join("src-b");
+        make_tree(&src_a);
+        // Space out writes slightly to confirm mtime/atime/ctime/PID stripping keeps PAX reproducible.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        make_tree(&src_b);
+
+        let members = [PathBuf::from(&top)];
+        let first = artifacts.pack(&src_a, &members, &|| false).unwrap();
+        // Pack from a separate directory and fresh store so tar executes again cleanly.
+        let artifacts_b = Artifacts::new(dir.0.join("artifacts-b"));
+        let second = artifacts_b.pack(&src_b, &members, &|| false).unwrap();
+        assert_eq!(
+            first.digest, second.digest,
+            "deterministic pax archive digest must match across copies and timestamps"
+        );
+        assert_eq!(first.size, second.size);
+
+        let tar_path = artifacts.path_of(&first.digest);
+        let listing = tar_list(&tar_path);
+        assert!(
+            listing
+                .iter()
+                .any(|line| line.starts_with("-rwxr-xr-x 0/0 ")
+                    && line.ends_with("long_scenario.sh")),
+            "expected executable long_scenario.sh owned by 0/0: {listing:?}"
+        );
+
+        let unpacked = dir.0.join("unpacked");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        let status = Command::new("tar")
+            .args(["-xpf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&unpacked)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let extracted = unpacked.join(&top).join(&mid).join("long_scenario.sh");
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+        let mode = std::fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 }
