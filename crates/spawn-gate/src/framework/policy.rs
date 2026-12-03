@@ -88,19 +88,26 @@ impl StageVerdict {
 
 /// Whether an attempt is a host/execution fault that must be classified as
 /// [`StageVerdict::CannotJudge`] before any attempt-driving combinator
-/// interprets its exit color: a timeout kill or the kernel's cannot-judge
-/// exit code `6` (sandbox/wrapper setup faults arrive as `Err` from the
-/// executor and are handled by the DAG directly).
+/// interprets its exit color: a timeout kill, the kernel's cannot-judge
+/// exit code `6`, or an executor-detected wrapper/drain integrity fault
+/// (`StageExecResult::host_fault`, e.g. a bwrap startup diagnostic or a
+/// pipe-drain stall with surviving descendants).
 #[must_use]
 pub fn attempt_is_host_fault(attempt: &StageExecResult) -> bool {
-    attempt.timed_out || attempt.exit_code == 6
+    attempt.timed_out || attempt.exit_code == 6 || attempt.host_fault
 }
 
 /// Human-readable description of the first host fault in an attempt list.
 #[must_use]
 pub fn first_host_fault(attempts: &[StageExecResult]) -> Option<String> {
     attempts.iter().enumerate().find_map(|(idx, attempt)| {
-        if attempt.timed_out {
+        if attempt.host_fault && !attempt.timed_out && attempt.exit_code != 6 {
+            Some(format!(
+                "attempt {} host/wrapper or drain fault (exit_code={})",
+                idx + 1,
+                attempt.exit_code
+            ))
+        } else if attempt.timed_out {
             Some(format!(
                 "attempt {} timed out after {}ms (exit_code={})",
                 idx + 1,
@@ -834,20 +841,22 @@ pub fn evaluate_stage_policies(
     };
 
     // Final fail-closed gate: a host fault in any recorded attempt can never
-    // be absorbed into an Accepted/Flaked stage verdict by another combinator.
+    // be absorbed into any other stage verdict — not Accepted/Flaked by a
+    // recovering driver, not Rejected/MainRed/MetricRegression by a
+    // combinator that interpreted the fault's exit color. Host faults are
+    // classified BEFORE the whole policy chain (the DAG short-circuits too);
+    // this keeps the pure policy evaluator airtight for library callers.
     if let Some(fault) = first_host_fault(attempts)
-        && matches!(
-            decision.verdict,
-            StageVerdict::Accepted | StageVerdict::Flaked
-        )
+        && decision.verdict != StageVerdict::CannotJudge
     {
+        let previous = decision.verdict.code();
         decision.verdict = StageVerdict::CannotJudge;
         decision.reasons.push(PolicyReason {
             combinator: "host_fault".to_string(),
             verdict: StageVerdict::CannotJudge,
             message: format!(
-                "stage evidence contains a host fault; overriding passing combinator \
-                 verdict: {fault}"
+                "stage evidence contains a host fault; overriding prior combinator verdict \
+                 `{previous}` with cannot_judge: {fault}"
             ),
         });
     }
@@ -868,6 +877,7 @@ mod tests {
             duration_ms: 1,
             timed_out: false,
             truncated: false,
+            host_fault: false,
         }
     }
 
@@ -1154,6 +1164,7 @@ mod tests {
             duration_ms: 1,
             timed_out: false,
             truncated: true,
+            host_fault: false,
         };
         let absolute = vec![PolicyCombinatorIr::MetricGuard {
             metric: "m".to_string(),
