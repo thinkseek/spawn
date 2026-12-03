@@ -1,8 +1,8 @@
 // Strict, composable runtime decoders for the web client framework (issue
-// #389). They mirror the fail-closed contracts of the generated FoldSpec
-// decoders (`web/src/generated/folds/*.ts`): safe integers only where an id
-// or count is meant, finite numbers, wire strings free of NUL bytes and lone
-// UTF-16 surrogates, a depth cap and cycle guards for nested containers.
+// #389). They enforce the fail-closed wire contracts used across the web
+// client: safe integers only where an id or count is meant, finite numbers,
+// wire strings free of NUL bytes and lone UTF-16 surrogates, a depth cap and
+// cycle guards for nested containers.
 //
 // A decoder is a pure function `(raw, ctx) => value` that throws
 // [`DecodeError`] with a JSON-pointer-ish path on the first problem. The
@@ -11,7 +11,7 @@
 // Nothing here touches the DOM or React, so the whole module runs under
 // `node --test`.
 
-/** Maximum container nesting accepted (the FoldSpec wire cap is 128). */
+/** Maximum container nesting accepted by the wire decoder cap. */
 export const MAX_DECODE_DEPTH = 128;
 
 /** A decoding failure carrying the path where it was found. */
