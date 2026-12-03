@@ -4091,6 +4091,7 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
         &mirror,
         &new_main,
         Some("0000000000000000000000000000000000000000"),
+        None,
     )
     .expect("sync for a git-only candidate is a no-op, not an error");
     assert!(matches!(
@@ -4107,6 +4108,7 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
         &mirror,
         &new_main,
         Some(&worker_hex),
+        None,
     )
     .expect("judge main sync imports the external main into D6");
 
@@ -4127,27 +4129,21 @@ fn judge_main_sync_imports_external_main_before_conflict_markers() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// The symmetric remote-return shape: `main` is already in D6, but the worker
-/// head returned by a remote node exists under `refs/heads/spawn/<agent>` in
-/// the bare mirror and has no RefLedger row. The sync must import that missing
-/// branch so conflict markers, patch sizing, and the D6 landing candidate all
-/// resolve instead of failing closed.
-#[test]
-fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
+/// Push a native worker to the source and run the production fetch into the
+/// judge's private tracking namespace, proving no head/tag reaches it.
+fn fetch_remote_worker_into_private_tracking(
+    base: &std::path::Path,
+    source: &str,
+    mirror: &std::path::Path,
+    agent: &str,
+) -> (String, String) {
     use crate::sources::test_git as git;
 
-    let tag = format!("d6-judge-branch-sync-{}", fastrand_name());
-    let (base, source, root, mirror, store) = world(&tag);
     let mirror_s = mirror.to_string_lossy().into_owned();
-    let agent = "agent_worker_objective_18";
-    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
-
-    // A native Git worker commit reaches the mirror's source branch without
-    // being committed through this D6 workspace, exactly as a remote return
-    // can leave it present in Git but absent from the local RefLedger.
+    let tracking_ref = super::integrator_ref(agent);
     let clone = base.join(format!("remote-worker-{}", fastrand_name()));
     let clone_s = clone.to_string_lossy().into_owned();
-    git(&["clone", "-q", &source, &clone_s]).expect("clone source");
+    git(&["clone", "-q", source, &clone_s]).expect("clone source");
     std::fs::write(
         clone.join("remote-worker-only.txt"),
         b"remote worker work\n",
@@ -4155,20 +4151,73 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
     .expect("write remote worker file");
     commit_in(&clone_s, "remote worker work");
     let worker_hex = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("worker oid");
-    let worker_ref = format!("refs/heads/spawn/{agent}");
+    let source_worker_ref = format!("refs/heads/spawn/{agent}");
     git(&[
         "-C",
         &clone_s,
         "push",
         "-q",
-        &mirror_s,
-        &format!("HEAD:{worker_ref}"),
+        source,
+        &format!("HEAD:{source_worker_ref}"),
     ])
-    .expect("push returned worker into mirror");
+    .expect("push returned worker to source");
+
+    let fetched = crate::sources::fetch_pushed_into(mirror, source, agent, &tracking_ref)
+        .expect("production judge fetch");
+    assert_eq!(fetched.as_deref(), Some(worker_hex.as_str()));
     assert_eq!(
-        git(&["--git-dir", &mirror_s, "rev-parse", &worker_ref]).expect("mirror worker ref"),
+        git(&["--git-dir", &mirror_s, "rev-parse", &tracking_ref]).expect("private tracking ref"),
         worker_hex
     );
+    let contained = git(&[
+        "--git-dir",
+        &mirror_s,
+        "for-each-ref",
+        "--format=%(refname)",
+        &format!("--contains={worker_hex}"),
+        "refs/heads",
+        "refs/tags",
+    ])
+    .expect("list heads/tags containing worker");
+    assert!(
+        contained.trim().is_empty(),
+        "the production fetch must not create a head/tag reaching the worker: {contained}"
+    );
+    assert!(
+        git(&[
+            "--git-dir",
+            &mirror_s,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/spawn/{agent}^{{commit}}"),
+        ])
+        .is_err(),
+        "mirror must not have refs/heads/spawn/{agent}"
+    );
+    (worker_hex, tracking_ref)
+}
+
+/// The symmetric remote-return shape: `main` is already in D6, but the worker
+/// head returned by a remote node exists only in the judge's private
+/// `refs/spawn-integrate/<agent>` tracking ref and has no RefLedger row. The
+/// pinned-commit import must unblock conflict markers, patch sizing, and the
+/// D6 landing candidate without publishing that tracking ref to D6.
+#[test]
+fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
+    use crate::sources::test_git as git;
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-branch-sync-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "agent_worker_objective_18";
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+
+    // The production judge fetch puts the worker ONLY in the private
+    // tracking ref, not refs/heads/spawn/<agent> in this mirror.
+    let (worker_hex, tracking_ref) =
+        fetch_remote_worker_into_private_tracking(&base, &source, &mirror, agent);
 
     let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
     let local = spawn_host::LocalWorkspaceStore::d6(
@@ -4197,13 +4246,29 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
         "expected the missing-worker RefLedger error, got: {pre_sync}"
     );
 
-    super::Judge::sync_judge_main_into_d6(local.d6_workspace(), &mirror, &main, Some(&worker_hex))
-        .expect("judge sync imports the missing remote branch");
+    super::Judge::sync_judge_main_into_d6(
+        local.d6_workspace(),
+        &mirror,
+        &main,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("judge sync imports the pinned remote branch");
 
     assert!(matches!(
         super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("re-lookup worker"),
         super::D6SnapshotLookup::Found(_)
     ));
+    let ledger_refs = store
+        .ledger()
+        .list_refs(Some(store.project_name()))
+        .expect("list D6 refs after pinned import");
+    assert!(
+        ledger_refs
+            .iter()
+            .all(|reference| !reference.name.starts_with("refs/spawn-integrate/")),
+        "private tracking refs must never be published to D6: {ledger_refs:?}"
+    );
     let markers = super::Judge::store_conflict_markers(&local, &mirror_s, &main, &worker_hex)
         .expect("conflict markers must resolve after importing the remote branch");
     assert!(
@@ -4276,7 +4341,7 @@ fn judge_sync_bogus_branch_is_a_fail_closed_noop() {
         super::D6SnapshotLookup::NotInD6
     ));
 
-    super::Judge::sync_judge_main_into_d6(local.d6_workspace(), &mirror, &main, Some(bogus))
+    super::Judge::sync_judge_main_into_d6(local.d6_workspace(), &mirror, &main, Some(bogus), None)
         .expect("a missing branch in the mirror is a safe no-op");
 
     assert!(matches!(
@@ -4294,6 +4359,96 @@ fn judge_sync_bogus_branch_is_a_fail_closed_noop() {
     assert!(
         post_sync.contains("missing from D6 RefLedger") && post_sync.contains(bogus),
         "expected the missing-branch RefLedger error, got: {post_sync}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A real but unpinned/dangling commit object is not authority to import a
+/// candidate. With no tracking ref and no head/tag containing it, the sync
+/// stays a no-op and conflict markers keep failing closed.
+#[test]
+fn judge_sync_unpinned_commit_stays_unimported() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-unpinned-branch-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+
+    let clone = base.join(format!("dangling-worker-{}", fastrand_name()));
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(&["clone", "-q", &source, &clone_s]).expect("clone source");
+    std::fs::write(clone.join("dangling-worker.txt"), b"unpinned work\n")
+        .expect("write dangling worker file");
+    commit_in(&clone_s, "dangling worker");
+    let worker_hex = git(&["-C", &clone_s, "rev-parse", "HEAD"]).expect("worker oid");
+
+    // Push the object into the mirror under a temporary private ref, then
+    // delete that ref without pruning: the commit remains physically present
+    // but no live ref reaches it.
+    let temporary_ref = "refs/spawn-integrate/unpinned-test";
+    git(&[
+        "-C",
+        &clone_s,
+        "push",
+        "-q",
+        &mirror_s,
+        &format!("HEAD:{temporary_ref}"),
+    ])
+    .expect("push temporary worker ref");
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", temporary_ref])
+        .expect("delete temporary worker ref");
+
+    assert!(
+        super::Judge::rev_object_is_commit(&mirror, &worker_hex)
+            .expect("probe dangling commit object"),
+        "the commit object must remain in the mirror"
+    );
+    let contained = git(&[
+        "--git-dir",
+        &mirror_s,
+        "for-each-ref",
+        "--format=%(refname)",
+        &format!("--contains={worker_hex}"),
+        "refs/heads",
+        "refs/tags",
+    ])
+    .expect("list heads/tags containing dangling worker");
+    assert!(
+        contained.trim().is_empty(),
+        "dangling worker must not be reached by a head/tag: {contained}"
+    );
+
+    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
+    let local = spawn_host::LocalWorkspaceStore::d6(
+        store.project_name().to_string(),
+        root,
+        spawn_host::workspace::D6StoreOptions::new(
+            store.store().clone(),
+            ledger_arc as spawn_host::DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+
+    super::Judge::sync_judge_main_into_d6(
+        local.d6_workspace(),
+        &mirror,
+        &main,
+        Some(&worker_hex),
+        None,
+    )
+    .expect("an unpinned commit is a safe no-op");
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("lookup dangling worker"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+
+    let error = super::Judge::store_conflict_markers(&local, &mirror_s, &main, &worker_hex)
+        .expect_err("unpinned worker must still fail closed");
+    assert!(
+        error.contains("missing from D6 RefLedger") && error.contains(&worker_hex),
+        "expected the missing-worker RefLedger error, got: {error}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
