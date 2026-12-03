@@ -2014,6 +2014,19 @@ impl WsDecoder {
         self.buf.len()
     }
 
+    /// R15-3: discard all decoder state after a fatal protocol error. A parse
+    /// error is returned BEFORE the offending frame is consumed from `buf`
+    /// (the error arm leaves the bad bytes and any trailing garbage in
+    /// place); once the abort path has armed the terminal Close the session
+    /// must never parse those bytes again, so clearing the buffer, the
+    /// in-progress fragmented message and its opcode releases the wedged
+    /// state and keeps the abort path one-way.
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.message.clear();
+        self.message_opcode = None;
+    }
+
     /// Append freshly read bytes. A buffer that would exceed
     /// [`MAX_CLIENT_BUF`] is a protocol violation answered with 1009: a peer
     /// that trickles an unbounded frame must not grow session memory.
@@ -2732,15 +2745,21 @@ fn note_write_progress(written: usize, pending: usize, since: &mut Option<Instan
 /// client `OUT` arm (`> 0`) and the herdr `IN` backpressure arm
 /// (`< OUTPUT_HIGH_WATER`).
 /// Inputs to [`session_poll_interest`], grouped so the pure mask matrix stays
-/// table-testable without a long bool parameter list. The five bools are the
-/// independent R6 P2-2/P2-3 session states (FIN, close sent, herdr EOF/dead,
-/// herdr outbound pending); each maps one-to-one to a mask arm in the table
-/// test, so collapsing them into enums would obscure the parity coverage.
+/// table-testable without a long bool parameter list. The independent R6
+/// P2-2/P2-3 session states (FIN, close sent, herdr EOF/dead, herdr outbound
+/// pending) each map one-to-one to a mask arm in the table test; R15-3 adds
+/// the fatal client-protocol-abort state as the sixth bool, so collapsing
+/// them into enums would obscure the parity coverage.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SessionPollState {
     /// The client's write side reached EOF (TCP FIN seen).
     client_read_eof: bool,
+    /// R15-3: a fatal client WS parse error was handled; the client decode
+    /// direction is permanently aborted for this session. `IN` interest is
+    /// dropped (no further reads/poll wakeups on client bytes) while `OUT`
+    /// stays whenever the terminal Close is still queued.
+    client_protocol_aborted: bool,
     /// [`WsOut::pending_bytes`] at the top of the iteration.
     client_out_bytes: usize,
     /// A WS close has been sent (our own or an echoed client close).
@@ -2757,9 +2776,12 @@ struct SessionPollState {
 ///
 /// Returns `(client_events, herdr_events, push_herdr)`:
 ///
-/// * the client fd always carries `IN` unless the client already half-closed
-///   its write side, and carries `OUT` whenever the browser queue has pending
-///   bytes (the echo/Close tail must keep draining after a FIN);
+/// * the client fd carries `IN` unless the client already half-closed its
+///   write side OR the client decode direction was aborted by a fatal
+///   protocol error (R15-3: after the terminal Close is armed there must be
+///   no further client reads/poll wakeups through the close grace), and
+///   carries `OUT` whenever the browser queue has pending bytes (the
+///   terminal Close tail must keep draining in both cases);
 /// * the herdr fd carries `IN` only while no close is in flight, the stream
 ///   is not at EOF, and the browser queue is below [`OUTPUT_HIGH_WATER`]
 ///   (backpressure) — and its `OUT` is requested whenever a close/credit
@@ -2767,13 +2789,14 @@ struct SessionPollState {
 fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool) {
     let SessionPollState {
         client_read_eof,
+        client_protocol_aborted,
         client_out_bytes,
         close_sent,
         herdr_eof,
         herdr_dead,
         herdr_outbound_pending,
     } = state;
-    let client_events = (if client_read_eof {
+    let client_events = (if client_read_eof || client_protocol_aborted {
         PollFlags::empty()
     } else {
         PollFlags::IN
@@ -2975,6 +2998,12 @@ fn run_session(
     // the relay/session). The client may still read our echo/Close, so the
     // session drains the browser-facing tail instead of returning at once.
     let mut client_read_eof = false;
+    // R15-3: a fatal client WS parse error has armed the terminal close.
+    // The client decode/live-read block is skipped for every later iteration
+    // and the poll mask drops client IN; the session exits as soon as the
+    // terminal Close is flushed instead of re-polling the wedged decoder
+    // through the 2 s CLOSE_GRACE.
+    let mut client_protocol_aborted = false;
     // Stall watchdogs (P1-3): anchors for the two 30 s no-progress windows.
     let mut ack_stall_since: Option<Instant> = None;
     let mut write_stall_since: Option<Instant> = None;
@@ -3152,6 +3181,7 @@ fn run_session(
         // every 200 ms tick with a meaningless IN).
         let (client_events, herdr_events, push_herdr) = session_poll_interest(SessionPollState {
             client_read_eof,
+            client_protocol_aborted,
             client_out_bytes: out.pending_bytes(),
             close_sent,
             herdr_eof: herdr.eof(),
@@ -3251,113 +3281,130 @@ fn run_session(
         // `decoder.push` tripped the 128 KiB cap and the session answered
         // 1009 even though every frame was well-formed and the control
         // frames should have been answered.
-        let mut event_ctx = ClientEventCtx {
-            out: &mut out,
-            herdr,
-            close_sent: &mut close_sent,
-            closing: &mut closing,
-            client_echoed_close: &mut client_echoed_close,
-            pending_ack: &mut pending_ack,
-            ack_stall_since: &mut ack_stall_since,
-            protocol_failure: &mut protocol_failure,
-            herdr_dead: &mut herdr_dead,
-        };
+        // R15-3: the whole client decode/live-read/final-sweep turn is one
+        // abortable region. After a fatal parse error the failure block below
+        // flips `client_protocol_aborted`; on every later iteration this
+        // region is skipped (and the poll mask drops client IN), so the
+        // wedged decoder and the unread client socket are never touched again.
+        if !client_protocol_aborted {
+            let mut event_ctx = ClientEventCtx {
+                out: &mut out,
+                herdr,
+                close_sent: &mut close_sent,
+                closing: &mut closing,
+                client_echoed_close: &mut client_echoed_close,
+                pending_ack: &mut pending_ack,
+                ack_stall_since: &mut ack_stall_since,
+                protocol_failure: &mut protocol_failure,
+                herdr_dead: &mut herdr_dead,
+            };
 
-        // 1) Drain every complete event already buffered (the upgrade prefix
-        // / leased trailing bytes) BEFORE issuing any live read.
-        let mut turn_failed = event_ctx.drain(&mut decoder);
+            // 1) Drain every complete event already buffered (the upgrade prefix
+            // / leased trailing bytes) BEFORE issuing any live read.
+            let mut turn_failed = event_ctx.drain(&mut decoder);
 
-        // 2) Cap-aware live read turn. Each read length is bounded by the
-        // decoder's remaining capacity; the per-turn byte budget
-        // (MAX_CLIENT_BUF) makes a continuous control-frame stream yield to
-        // the outer deadline / draining latch / flush / herdr poll.
-        let mut bytes_read_this_turn: usize = 0;
-        if !turn_failed
-            && !client_read_eof
-            && client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-        {
-            'read_turn: loop {
-                if event_ctx.protocol_failure.is_some() {
-                    turn_failed = true;
-                    break;
-                }
-                let remaining = MAX_CLIENT_BUF.saturating_sub(decoder.buffer_len());
-                if remaining == 0 {
-                    // The pre-read and per-chunk drains reclaim decoder space
-                    // after every complete event; reaching zero here means a
-                    // single event exceeds the cap or the decoder is wedged —
-                    // fail 1009 instead of overflowing the buffer. This is
-                    // DISTINCT from the per-turn budget yield below: the
-                    // decoder cap is a protocol violation, the turn budget is
-                    // a scheduling yield.
-                    *event_ctx.protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
-                    turn_failed = true;
-                    break;
-                }
-                // R14 M4: the per-turn byte budget is checked BEFORE the read
-                // and included in the requested length. A turn that has spent
-                // its 128 KiB budget yields cleanly here even though the
-                // decoder still has capacity; without this bound a final
-                // near-cap short-read accumulation could request a full
-                // 16 KiB chunk and overshoot the turn total by up to
-                // `CLIENT_READ_CHUNK - 1`.
-                let turn_remaining = MAX_CLIENT_BUF.saturating_sub(bytes_read_this_turn);
-                if turn_remaining == 0 {
-                    break 'read_turn;
-                }
-                let read_len = turn_read_len(remaining, bytes_read_this_turn, read_chunk.len());
-                match client.read(&mut read_chunk[..read_len]) {
-                    Ok(0) => {
-                        // First FIN: mark the half-close, detach the herdr
-                        // direction with a queued CLOSE and best-effort flush
-                        // it now. We do NOT return here: the drain sweep
-                        // below still processes a WS Close frame piggy-backed
-                        // on the FIN, and the half-close tail block flushes
-                        // the echo before exit.
-                        client_read_eof = true;
-                        event_ctx.on_client_half_close();
+            // 2) Cap-aware live read turn. Each read length is bounded by the
+            // decoder's remaining capacity; the per-turn byte budget
+            // (MAX_CLIENT_BUF) makes a continuous control-frame stream yield to
+            // the outer deadline / draining latch / flush / herdr poll.
+            let mut bytes_read_this_turn: usize = 0;
+            if !turn_failed
+                && !client_read_eof
+                && client_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            {
+                'read_turn: loop {
+                    if event_ctx.protocol_failure.is_some() {
+                        turn_failed = true;
                         break;
                     }
-                    Ok(read) => {
-                        bytes_read_this_turn += read;
-                        if let Err(error) = decoder.push(&read_chunk[..read]) {
-                            *event_ctx.protocol_failure = Some(error);
-                            turn_failed = true;
-                            break;
-                        }
-                        // Drain ALL complete events before reading again:
-                        // answer Pings / act on Close / reclaim decoder
-                        // capacity immediately.
-                        if event_ctx.drain(&mut decoder) {
-                            turn_failed = true;
-                            break;
-                        }
-                        if bytes_read_this_turn >= MAX_CLIENT_BUF {
-                            break 'read_turn;
-                        }
+                    let remaining = MAX_CLIENT_BUF.saturating_sub(decoder.buffer_len());
+                    if remaining == 0 {
+                        // The pre-read and per-chunk drains reclaim decoder space
+                        // after every complete event; reaching zero here means a
+                        // single event exceeds the cap or the decoder is wedged —
+                        // fail 1009 instead of overflowing the buffer. This is
+                        // DISTINCT from the per-turn budget yield below: the
+                        // decoder cap is a protocol violation, the turn budget is
+                        // a scheduling yield.
+                        *event_ctx.protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
+                        turn_failed = true;
+                        break;
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => {
-                        eprintln!("serve-attach: client read: {error}");
-                        return;
+                    // R14 M4: the per-turn byte budget is checked BEFORE the read
+                    // and included in the requested length. A turn that has spent
+                    // its 128 KiB budget yields cleanly here even though the
+                    // decoder still has capacity; without this bound a final
+                    // near-cap short-read accumulation could request a full
+                    // 16 KiB chunk and overshoot the turn total by up to
+                    // `CLIENT_READ_CHUNK - 1`.
+                    let turn_remaining = MAX_CLIENT_BUF.saturating_sub(bytes_read_this_turn);
+                    if turn_remaining == 0 {
+                        break 'read_turn;
+                    }
+                    let read_len = turn_read_len(remaining, bytes_read_this_turn, read_chunk.len());
+                    match client.read(&mut read_chunk[..read_len]) {
+                        Ok(0) => {
+                            // First FIN: mark the half-close, detach the herdr
+                            // direction with a queued CLOSE and best-effort flush
+                            // it now. We do NOT return here: the drain sweep
+                            // below still processes a WS Close frame piggy-backed
+                            // on the FIN, and the half-close tail block flushes
+                            // the echo before exit.
+                            client_read_eof = true;
+                            event_ctx.on_client_half_close();
+                            break;
+                        }
+                        Ok(read) => {
+                            bytes_read_this_turn += read;
+                            if let Err(error) = decoder.push(&read_chunk[..read]) {
+                                *event_ctx.protocol_failure = Some(error);
+                                turn_failed = true;
+                                break;
+                            }
+                            // Drain ALL complete events before reading again:
+                            // answer Pings / act on Close / reclaim decoder
+                            // capacity immediately.
+                            if event_ctx.drain(&mut decoder) {
+                                turn_failed = true;
+                                break;
+                            }
+                            if bytes_read_this_turn >= MAX_CLIENT_BUF {
+                                break 'read_turn;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => {
+                            eprintln!("serve-attach: client read: {error}");
+                            return;
+                        }
                     }
                 }
             }
-        }
 
-        // 3) Final sweep for any complete event completed after the last
-        // drain (each push already drains; this also covers the budget-break
-        // and zero-new-read paths).
-        if !turn_failed && event_ctx.drain(&mut decoder) {
-            turn_failed = true;
-        }
-        // `event_ctx`'s mutable borrows of the session locals end at this
-        // last use (NLL); the terminal close path below takes those locals
-        // directly. An explicit `drop(event_ctx)` is a no-op (the context
-        // holds only references) and is rejected by clippy::drop_non_drop.
+            // 3) Final sweep for any complete event completed after the last
+            // drain (each push already drains; this also covers the budget-break
+            // and zero-new-read paths). The drain's protocol-failure side effect
+            // (`*protocol_failure = Some(error)`) is what the terminal path
+            // consumes; the R14 dead `turn_failed = true` store was rejected by
+            // the Rust 1.95 `unused_assignments` lint in CI (R15-1).
+            if !turn_failed {
+                let _ = event_ctx.drain(&mut decoder);
+            }
+            // `event_ctx`'s mutable borrows of the session locals end at this
+            // last use (NLL); the terminal close path below takes those locals
+            // directly. An explicit `drop(event_ctx)` is a no-op (the context
+            // holds only references) and is rejected by clippy::drop_non_drop.
+        } // R15-3: end of the abortable client decode/live-read/sweep region.
 
         if let Some(error) = protocol_failure.take() {
+            // R15-3: arm the one-way client abort before the close machinery:
+            // skip all further client decoding/reads (the guard above plus the
+            // poll mask) and discard the decoder's unconsumed bad frame and
+            // any trailing garbage (a parse error is returned before the frame
+            // is consumed from `buf`).
+            client_protocol_aborted = true;
+            decoder.clear();
             herdr.queue_close();
             begin_close(
                 &mut out,
@@ -3368,6 +3415,18 @@ fn run_session(
                 Instant::now(),
                 CloseQueue::TruncateToCurrentFrame,
             );
+            // A fresh protocol-error close has `wait_echo = true` armed by
+            // begin_close; but malformed bytes can also arrive AFTER a Close
+            // was already in flight (e.g. the herdr side sent 1000 first with
+            // `wait_echo == true`). In that case begin_close is a no-op and
+            // the existing CloseDown would keep waiting for an echo that a
+            // malformed peer will never send, pinning the session to the 2 s
+            // CLOSE_GRACE (the R15-3 busy-spin finding). Clear the echo wait
+            // unconditionally so the session exits as soon as the terminal
+            // Close is flushed.
+            if let Some(down) = closing.as_mut() {
+                down.wait_echo = false;
+            }
         }
 
         if client_read_eof {
@@ -4247,6 +4306,9 @@ mod tests {
         }
     }
 
+    // R15-3: the mask table gained the client_protocol_aborted rows; the
+    // pure matrix is intentionally one exhaustive table.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn r6_session_poll_interest_mask_table() {
         use rustix::event::PollFlags;
@@ -4286,6 +4348,31 @@ mod tests {
             ..SessionPollState::default()
         });
         assert_eq!(client_events, IN | OUT);
+
+        // R15-3: a fatal client parse error aborts the client direction.
+        // With no queued output the client fd carries NO interest at all
+        // (IN dropped like a half-close; no OUT), so the loop cannot wake on
+        // the wedged client through the close grace.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_protocol_aborted: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, EMPTY);
+        // The terminal Close still queued for flush keeps OUT even though IN
+        // is gone; once flushed the run_session exit verdict returns.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_protocol_aborted: true,
+            client_out_bytes: 1,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, OUT);
+        // Abort plus a real FIN combines the same IN omission.
+        let (client_events, _, _) = session_poll_interest(SessionPollState {
+            client_read_eof: true,
+            client_protocol_aborted: true,
+            ..SessionPollState::default()
+        });
+        assert_eq!(client_events, EMPTY);
 
         // Herdr IN backpressure arm: boundary at OUTPUT_HIGH_WATER.
         let (_, herdr_events, _) = session_poll_interest(SessionPollState {
@@ -7179,5 +7266,282 @@ mod tests {
                 assert_eq!(bytes_read_this_turn, MAX_CLIENT_BUF);
             }
         }
+    }
+
+    // ───────────── R15-3: fatal client parse abort must exit promptly ─────────────
+
+    /// Collect every byte a browser peer receives until EOF/reset/timeout.
+    fn r15_spawn_wire_collector(browser: std::net::TcpStream) -> std::thread::JoinHandle<Vec<u8>> {
+        let mut stream = browser;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("collector read timeout");
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                    _ => break,
+                }
+            }
+            seen
+        })
+    }
+
+    /// Read the browser wire on a dedicated thread; the first time `trigger`
+    /// appears in the accumulated server bytes, write `malformed` through a
+    /// cloned writer (the fatal client bytes standing in for a missing Close
+    /// echo), then keep collecting until EOF/timeout.
+    fn r15_spawn_malformed_after_close_reader(
+        mut browser: std::net::TcpStream,
+        trigger: &[u8],
+        malformed: &[u8],
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        let mut writer = browser
+            .try_clone()
+            .expect("clone browser writer for the malformed reply");
+        browser
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("browser read timeout");
+        let trigger = trigger.to_vec();
+        let malformed = malformed.to_vec();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let mut sent = false;
+            loop {
+                match browser.read(&mut chunk) {
+                    Ok(read) if read > 0 => {
+                        seen.extend_from_slice(&chunk[..read]);
+                        if !sent && r6_contains(&seen, &trigger) {
+                            sent = true;
+                            let _ = writer.write_all(&malformed);
+                            let _ = writer.flush();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            seen
+        })
+    }
+
+    /// R15-3 tooth (a): an UNMASKED client frame is an immediate 1002
+    /// protocol error (RFC 6455 §5.1). With trailing garbage and the write
+    /// FIN already queued, the session must arm the 1002 Close, clear the
+    /// decoder, drop the echo wait and return in well under the 2 s
+    /// CLOSE_GRACE (the R13/R14 shape re-drained the unconsumed bad bytes
+    /// every tick and busy-spun until the grace backstop). The browser sees
+    /// exactly one Close — 1002 with the protocol-error reason — followed by
+    /// EOF; the mock herdr records a channel-7 WIRE_CLOSE.
+    #[test]
+    fn r15_run_session_fatal_unmasked_frame_exits_fast_with_1002() {
+        use std::net::{Shutdown, TcpListener};
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "r15-a", 80, 24)
+            .expect("HerdrAttachStream::open against R15-a mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let mut browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        // Fatal wire: an unmasked TEXT frame (mask bit clear) carrying
+        // "hello", followed by unread trailing garbage. The decoder rejects
+        // the frame at the mask check BEFORE consuming it from its buffer.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&[0x81, 0x05, b'h', b'e', b'l', b'l', b'o']);
+        bad.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03]);
+        browser
+            .write_all(&bad)
+            .expect("write unmasked fatal frame plus trailing garbage");
+        browser
+            .shutdown(Shutdown::Write)
+            .expect("half-close browser write side after the bad bytes");
+
+        let reader = r15_spawn_wire_collector(browser);
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "r15-a",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "fatal parse abort must exit promptly instead of riding CLOSE_GRACE; \
+             elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("wire collector joined");
+        let messages = r7_parse_ws_messages(&seen);
+        let closes: Vec<(u16, Vec<u8>)> = messages
+            .iter()
+            .filter_map(|message| match message {
+                R7WsMessage::Close(code, reason) => Some((*code, reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closes.len(),
+            1,
+            "exactly one Close frame expected: messages={messages:?} wire={seen:?}"
+        );
+        assert_eq!(
+            closes[0],
+            (CLOSE_PROTOCOL, b"websocket protocol error".to_vec()),
+            "the fatal unmasked frame must produce Close(1002, \"websocket protocol error\"); \
+             wire={seen:?}"
+        );
+        // The 1002 Close is the final server wire bytes (the session drops the
+        // client right after flushing; the collector then observes EOF). Frame
+        // is FIN+Close (0x88), unmasked payload length 26 = 2 code bytes +
+        // the 24-byte reason "websocket protocol error" (0x1A), code 1002
+        // (0x03 0xEA).
+        assert!(
+            seen.windows(4)
+                .any(|window| window == [0x88, 0x1A, 0x03, 0xEA]),
+            "the 1002 Close header/code must be on the wire: tail={:?}",
+            &seen[seen.len().saturating_sub(40)..]
+        );
+        assert!(
+            seen.ends_with(b"websocket protocol error"),
+            "the protocol-error reason must be the final wire bytes: tail={:?}",
+            &seen[seen.len().saturating_sub(40)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R15-3 tooth (b): the session has already sent the herdr-initiated
+    /// 1000 Close with `wait_echo == true` (PreserveQueued) when the peer
+    /// answers with malformed/unmasked bytes plus trailing garbage instead
+    /// of a Close echo. The abort must clear the echo wait on the EXISTING
+    /// CloseDown (`begin_close` is a no-op because `close_sent` is already
+    /// true), so the browser receives exactly one Close — the original 1000
+    /// with empty reason — followed by EOF, and `run_session` returns under
+    /// 500 ms instead of spinning to the 2 s grace.
+    #[test]
+    fn r15_run_session_closing_1000_then_malformed_bytes_single_close_fast() {
+        use std::net::TcpListener;
+
+        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+            // The herdr side closes gracefully immediately after the
+            // handshake: the session translates the channel-7 WIRE_CLOSE into
+            // the preserved empty-reason 1000 Close and arms wait_echo.
+            conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
+                .expect("mock writes the empty Herdr Close");
+            conn.flush().expect("mock flushes the Herdr Close");
+            r6_mock_read_until_close(conn, frames);
+        });
+
+        let mut herdr = HerdrAttachStream::open(&sock_path, "r15-b", 80, 24)
+            .expect("HerdrAttachStream::open against R15-b mock");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let peer_addr = listener.local_addr().expect("listener local addr");
+        let browser = std::net::TcpStream::connect(peer_addr).expect("connect browser peer");
+        browser.set_nodelay(true).expect("browser TCP_NODELAY");
+        let (client, _accepted) = listener.accept().expect("accept session client");
+        client
+            .set_nonblocking(true)
+            .expect("session client nonblocking");
+        client
+            .set_nodelay(true)
+            .expect("session client TCP_NODELAY");
+
+        // Malformed payload sent only after the reader observes the server's
+        // 1000 Close on the wire: an unmasked frame plus trailing garbage,
+        // never a masked Close echo.
+        let mut malformed = Vec::new();
+        malformed.extend_from_slice(&[0x81, 0x03, b'x', b'y', b'z']);
+        malformed.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let reader = r15_spawn_malformed_after_close_reader(
+            browser,
+            &[0x88, 0x02, 0x03, 0xE8],
+            malformed.as_slice(),
+        );
+
+        let started = Instant::now();
+        run_session(
+            client,
+            &mut herdr,
+            Vec::new(),
+            "r15-b",
+            StreamDeadline::Unbounded,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "malformed bytes arriving during an in-flight 1000 close must abort \
+             promptly instead of waiting out CLOSE_GRACE; elapsed={elapsed:?}"
+        );
+
+        let seen = reader.join().expect("trigger reader thread joined");
+        let messages = r7_parse_ws_messages(&seen);
+        let closes: Vec<(u16, Vec<u8>)> = messages
+            .iter()
+            .filter_map(|message| match message {
+                R7WsMessage::Close(code, reason) => Some((*code, reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closes.len(),
+            1,
+            "exactly one Close (the original 1000) is allowed — no duplicate 1002: \
+             messages={messages:?} wire={seen:?}"
+        );
+        assert_eq!(
+            closes[0].0, CLOSE_NORMAL,
+            "the single Close must be the original 1000, got {closes:?}"
+        );
+        assert_eq!(
+            closes[0].1,
+            Vec::<u8>::new(),
+            "the herdr empty-reason close must keep its empty reason: {closes:?}"
+        );
+        assert!(
+            seen.ends_with(&[0x88, 0x02, 0x03, 0xE8]),
+            "the 1000 Close must remain the final wire bytes (no trailing 1002): \
+             tail={:?}",
+            &seen[seen.len().saturating_sub(16)..]
+        );
+
+        drop(herdr);
+        mock.join().expect("mock herdr thread joined");
+        let recorded = mock_frames.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            recorded
+                .iter()
+                .any(|(channel, kind, _payload)| *channel == 7 && *kind == 2),
+            "the session must acknowledge the herdr Close with a channel-7 WIRE_CLOSE: \
+             {recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
