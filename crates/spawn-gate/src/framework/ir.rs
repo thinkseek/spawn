@@ -1005,12 +1005,12 @@ pub fn validate_http_judge_url(endpoint: &str) -> Result<(), String> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return reject(&format!("scheme `{scheme}` is not http or https"));
     }
-    // Authority ends at the first path/query/fragment delimiter.
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.');
+    // Authority ends at the first path/query/fragment delimiter. The
+    // authority is kept verbatim (including any terminal `.`); root-dot
+    // structure is validated inside `classify_judge_host` AFTER host/port and
+    // IPv6-bracket splitting so that `192.0.2.10.` and `[::1].` are not
+    // silently normalized into accepted literals.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
         return reject("missing host");
     }
@@ -1053,10 +1053,12 @@ pub fn validate_http_judge_url(endpoint: &str) -> Result<(), String> {
 
 /// Classify a parsed http_judge host against the SSRF/authority contract.
 fn classify_judge_host(host: &str) -> Result<(), String> {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() {
-        return Err("empty host".to_string());
-    }
+    // Round 4 R4 parity with PR #476: validate the trailing-dot/label
+    // structure and obtain the root-dot-stripped lowercase spelling plus the
+    // root-dot flag. The terminal dot must NOT be stripped before IP-literal
+    // classification (that normalization turned `192.0.2.10.` into the accepted
+    // canonical `192.0.2.10`).
+    let (lower, had_root_dot) = normalize_judge_host_dot(host)?;
     if lower == "localhost" || lower.ends_with(".localhost") {
         return Err("`localhost` names are forbidden for http_judge".to_string());
     }
@@ -1094,6 +1096,19 @@ fn classify_judge_host(host: &str) -> Result<(), String> {
         return Ok(());
     }
 
+    // A single root trailing dot on a numeric IPv4 spelling
+    // (`192.0.2.10.`, `127.0.0.1.`, `0300.0000.0002.0012.`) is a
+    // non-canonical IP literal, never an FQDN. Reject before canonical
+    // normalization so the root dot cannot turn an obfuscated/blocked literal
+    // into an accepted DNS name.
+    if had_root_dot && (parse_canonical_ipv4(&lower).is_some() || looks_numeric_ip_literal(&lower))
+    {
+        return Err(format!(
+            "root-dot form of numeric IPv4 literal `{host}` is non-canonical and rejected; \
+             a single terminal `.` is legal only on an FQDN DNS name"
+        ));
+    }
+
     // IPv4: strict canonical dotted-quad only; everything else numeric is an
     // obfuscated literal and is rejected before range classification.
     if let Some(octets) = parse_canonical_ipv4(&lower) {
@@ -1107,6 +1122,85 @@ fn classify_judge_host(host: &str) -> Result<(), String> {
     }
 
     validate_rfc1123_dns_name(&lower)
+}
+
+/// Lowercase a judge host and validate its dot structure. Returns the
+/// root-dot-stripped spelling and `true` when the original host carried
+/// exactly one terminal `.` (the DNS root label). Exactly one trailing dot
+/// is legal only as the root label of an FQDN (`judge.spawn.internal.`);
+/// two or more terminal dots (`192.0.2.10..`), a bare root (`.`), a leading
+/// dot (`.internal`), or any empty interior label (`foo..bar`) are rejected.
+fn normalize_judge_host_dot(host: &str) -> Result<(String, bool), String> {
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("empty host".to_string());
+    }
+    if let Some(trimmed) = lower.strip_suffix('.') {
+        if trimmed.is_empty() || trimmed.ends_with('.') || trimmed.split('.').any(str::is_empty) {
+            return Err(format!(
+                "invalid DNS host `{host}` (empty dot-label, multiple/leading trailing dots, \
+                 or empty interior label)"
+            ));
+        }
+        return Ok((trimmed.to_string(), true));
+    }
+    if lower.split('.').any(str::is_empty) {
+        return Err(format!("invalid DNS host `{host}` (empty dot-label)"));
+    }
+    Ok((lower, false))
+}
+
+/// Whether a single dot-separated label is an `inet_aton` numeric component
+/// under the exact Round 4 label rule:
+///
+/// * a non-empty run of ASCII decimal digits (the decimal / leading-zero
+///   octal spelling), or
+/// * a `0x`/`0X` prefix whose remainder is empty or consists solely of ASCII
+///   hex digits (the hex spelling). A `0x` prefix followed by non-hex word
+///   characters such as `0xteam` or `0xjudge` is an ordinary DNS label, not
+///   a numeric IP component.
+fn is_numeric_ip_component(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return rest.is_empty() || rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+/// Exact `inet_aton` / WHATWG numeric-label classification for a host. The
+/// host is an attempted numeric IPv4 literal ONLY when EVERY dot-separated
+/// label is a numeric component (a single decimal/hex integer
+/// (`3221225994`, `0xc000020a`), dotted decimal/octal/hex forms
+/// (`0300.0000.0002.0012`, `0xc0.0x00.0x02.0x0a`), or shortened 2/3-part
+/// forms (`192.0.522`, `127.1`)), OR when the last non-empty label (the TLD
+/// position) is a numeric component — the final component carries the
+/// high-order bits in shortened forms such as `foo.123` / `foo.0x1`.
+///
+/// This per-label rule replaces the previous whole-host hex-charset heuristic
+/// that false-rejected ordinary DNS names containing hex letters without a
+/// well-formed numeric component (`abc1.cafe`, `dead1.beef`).
+fn looks_numeric_ip_literal(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().copied().all(is_numeric_ip_component) {
+        return true;
+    }
+    labels
+        .iter()
+        .copied()
+        .rev()
+        .find(|label| !label.is_empty())
+        .is_some_and(is_numeric_ip_component)
 }
 
 /// Parse a strict canonical IPv4 dotted-quad: exactly four decimal octets
@@ -1127,26 +1221,6 @@ fn parse_canonical_ipv4(host: &str) -> Option<[u8; 4]> {
         octets[i] = part.parse::<u8>().ok()?;
     }
     Some(octets)
-}
-
-/// Heuristic for a numeric-looking host in a non-canonical inet_aton spelling
-/// (single integer, `0x` hex, leading-zero octal, shortened forms, numeric
-/// punctuation). Ordinary DNS names (including hex-word labels) stay on the
-/// DNS validation path.
-fn looks_numeric_ip_literal(host: &str) -> bool {
-    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let numeric_charset = host
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'x' | 'X' | 'a'..='f' | 'A'..='F'));
-    if !numeric_charset {
-        return false;
-    }
-    host.contains('.')
-        || host.starts_with("0x")
-        || host.starts_with("0X")
-        || host.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Classify a canonical IPv4 address against the SSRF denylist.
@@ -1900,5 +1974,114 @@ mod tests {
             "policy":[{"kind":"quorum","required":1,"stages":["w","w"]}]}"#;
         let doc = quorum_doc(&format!("{worker},{q_dup}"), "\"w\",\"q\"");
         assert!(parse_pipeline_ir(&doc).is_err());
+    }
+
+    #[test]
+    fn r4_http_judge_trailing_dot_and_exact_numeric_label_matrix() {
+        // Round 4 parity with PR #476 R4 (`r4_http_judge_trailing_dot_and_
+        // exact_numeric_label_rule`): every obfuscated/root-dot numeric
+        // spelling MUST be rejected at IR validation (rc2 at the CLI).
+        let reject = [
+            // Root trailing dot on canonical / obfuscated IPv4 literals.
+            "http://192.0.2.10./judge",
+            "http://127.0.0.1./judge",
+            "http://0300.0000.0002.0012./judge",
+            // Shortened inet_aton forms with a numeric TLD label.
+            "http://judge.123/judge",
+            "http://foo.0x1/judge",
+            // Single-integer / leading-zero octal / hex IPv4 spellings.
+            "http://3221225994/judge",
+            "http://0300.0000.0002.0012/judge",
+            "http://0xc000020a/judge",
+            // Root dot after an IPv6 bracket is a malformed bracket tail.
+            "http://[::1]./judge",
+            // IPv4-mapped / IPv4-compatible IPv6 embeddings.
+            "http://[::ffff:192.0.2.10]/judge",
+            "http://[::192.0.2.10]/judge",
+            // Dot-structure violations introduced by the R4 hardening.
+            "http://192.0.2.10../judge",
+            "http://../judge",
+            "http://.internal.example/judge",
+            "http://foo..bar.example/judge",
+            "http://[::1]../judge",
+        ];
+        for endpoint in reject {
+            assert!(
+                validate_http_judge_url(endpoint).is_err(),
+                "R4 matrix: expected rejection for `{endpoint}`"
+            );
+        }
+
+        // Ordinary DNS names (including hex-letter labels without a valid
+        // numeric component) and a single root dot on a real FQDN MUST pass.
+        let accept = [
+            "https://abc1.cafe/judge",
+            "https://dead1.beef/judge",
+            "https://judge.spawn.internal./v1/ok",
+            "https://judge.0xteam./v1/ok",
+            "https://0xjudge/v1/ok",
+            // Canonical public/documentation and LAN literals still pass.
+            "http://192.0.2.10/judge",
+            "http://10.20.30.40:8080/judge",
+            "https://judge.spawn.internal/v1/bundle-size",
+            // A root-dot FQDN with an explicit port.
+            "https://judge.spawn.internal.:8443/v1/ok",
+        ];
+        for endpoint in accept {
+            assert!(
+                validate_http_judge_url(endpoint).is_ok(),
+                "R4 matrix: expected acceptance for `{endpoint}`: {:?}",
+                validate_http_judge_url(endpoint).err()
+            );
+        }
+    }
+
+    #[test]
+    fn r4_numeric_ip_component_and_dot_normalization_units() {
+        // Exact per-label predicate.
+        assert!(is_numeric_ip_component("123"));
+        assert!(is_numeric_ip_component("0"));
+        assert!(is_numeric_ip_component("0x1"));
+        assert!(is_numeric_ip_component("0Xc000020a"));
+        assert!(is_numeric_ip_component("0x"));
+        assert!(!is_numeric_ip_component(""));
+        // Hex-prefixed labels with non-hex remainder are ordinary DNS words.
+        assert!(!is_numeric_ip_component("0xteam"));
+        assert!(!is_numeric_ip_component("0xjudge"));
+        assert!(!is_numeric_ip_component("abc1"));
+        assert!(!is_numeric_ip_component("cafe"));
+        assert!(!is_numeric_ip_component("dead1"));
+        assert!(!is_numeric_ip_component("x1"));
+
+        // Host-level classification.
+        assert!(looks_numeric_ip_literal("3221225994"));
+        assert!(looks_numeric_ip_literal("0xc000020a"));
+        assert!(looks_numeric_ip_literal("0300.0000.0002.0012"));
+        assert!(looks_numeric_ip_literal("judge.123"));
+        assert!(looks_numeric_ip_literal("foo.0x1"));
+        assert!(looks_numeric_ip_literal("127.1"));
+        assert!(!looks_numeric_ip_literal("abc1.cafe"));
+        assert!(!looks_numeric_ip_literal("dead1.beef"));
+        assert!(!looks_numeric_ip_literal("judge.0xteam"));
+        assert!(!looks_numeric_ip_literal("0xjudge"));
+        assert!(!looks_numeric_ip_literal("judge.spawn.internal"));
+
+        // Dot normalization returns the stripped spelling + root-dot flag.
+        let (dns, root_dot) = normalize_judge_host_dot("JUDGE.SPAWN.INTERNAL.").unwrap();
+        assert_eq!(dns, "judge.spawn.internal");
+        assert!(root_dot);
+        let (dns, root_dot) = normalize_judge_host_dot("abc1.cafe").unwrap();
+        assert_eq!(dns, "abc1.cafe");
+        assert!(!root_dot);
+        // A single-label FQDN with one root dot is structurally legal.
+        let (dns, root_dot) = normalize_judge_host_dot("a.").unwrap();
+        assert_eq!(dns, "a");
+        assert!(root_dot);
+        for bad in ["", ".", "..", "a..b", ".a", "a.."] {
+            assert!(
+                normalize_judge_host_dot(bad).is_err(),
+                "expected dot-structure rejection for `{bad}`"
+            );
+        }
     }
 }

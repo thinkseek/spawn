@@ -25,6 +25,7 @@
 //! [`BwrapBackend`] profile planner.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,20 +53,23 @@ pub const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 256 * 1024;
 /// even if an unkilled descendant holds a pipe fd open.
 const DRAIN_JOIN_GRACE: Duration = Duration::from_millis(800);
 
-/// Lowercased stderr markers identifying a bwrap/sandbox-wrapper startup
-/// failure that exited before the guest command ran (P1-8).
-const SANDBOX_WRAPPER_MARKERS: &[&str] = &[
+/// Strict line prefixes identifying a bwrap/sandbox-wrapper startup failure
+/// that exited before the guest command ran (Round 4 Fix 7). Matching is
+/// line-prefix based after trimming leading whitespace, and ONLY consulted for
+/// non-zero exits, so ordinary guest output that merely mentions `bubblewrap`
+/// (or an exit-0 command) is never misclassified as a host fault.
+const SANDBOX_WRAPPER_LINE_PREFIXES: &[&str] = &[
+    // Real bubblewrap diagnostics are emitted as `bwrap: <reason>` on stderr.
     "bwrap:",
-    "bwrap ",
-    "bubblewrap",
-    "can't mount",
-    "cannot mount",
-    "failed to create namespace",
-    "no permissions to create",
-    "setting up the sandbox",
-    "sandbox setup failed",
-    "sandbox launch failed",
+    // Explicit marker emitted by the gate's own fake/override bwrap launcher
+    // contract (`SPAWN_GATE_BWRAP`-configured startup failures).
+    "SPAWN_GATE_BWRAP:",
 ];
+
+/// A substring token that, when present on a stderr line, marks an explicit
+/// `SPAWN_GATE_BWRAP` startup-failure marker line. Kept as a token rather
+/// than a bare broad word so guest prose cannot trigger it.
+const SANDBOX_WRAPPER_STARTUP_TOKEN: &str = "SPAWN_GATE_BWRAP_STARTUP_FAILED";
 
 /// Errors raised while loading or reloading the plugin registry.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -268,9 +272,17 @@ pub struct SealedScript {
 /// Scenarios are sealed eagerly by the DAG before the wave loop; the root is
 /// then tightened to `0500`. On [`Drop`] the directory is temporarily restored
 /// to `0700` so the recursive removal can unlink the read-only sealed files.
+///
+/// Identical scenario sources (same canonical path and content SHA-256) are
+/// sealed ONCE and the resulting [`SealedScript`] is reused by every stage
+/// referencing them — this avoids a second `create_new` on the same vault
+/// filename (which would fail with `AlreadyExists`) when two stages run the
+/// exact same scenario script.
 #[derive(Debug)]
 pub struct ScenarioSnapshotVault {
     root: PathBuf,
+    /// Dedup cache keyed by `(canonical source path, content SHA-256)`.
+    sealed: Mutex<BTreeMap<(PathBuf, String), SealedScript>>,
 }
 
 impl ScenarioSnapshotVault {
@@ -278,6 +290,7 @@ impl ScenarioSnapshotVault {
     pub fn new() -> Result<Self, PluginError> {
         Ok(Self {
             root: allocate_snapshot_root("spawn-w4-scenario-snap")?,
+            sealed: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -288,12 +301,19 @@ impl ScenarioSnapshotVault {
     }
 
     /// Tighten the root directory to `0500` after every scenario is sealed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the `chmod` failure so callers can fail closed (Round 4
+    /// Fix 4: a vault that cannot be locked must not silently run).
     pub fn lock_root(&self) -> Result<(), PluginError> {
         lock_root_readonly(&self.root)
     }
 
     /// Confine-open `workspace/rel_path` once, verify handle-vs-path identity,
     /// hash the bytes, and seal an exclusive `0500` copy in this vault.
+    /// Repeated calls for the same canonical source + SHA-256 return the
+    /// cached sealed descriptor instead of creating a duplicate snapshot.
     pub fn seal_scenario(
         &self,
         workspace: &Path,
@@ -305,6 +325,16 @@ impl ScenarioSnapshotVault {
                 detail: format!("canonicalize workspace: {err}"),
             })?;
         let source = open_confined_source(&ws_canon, rel_path, rel_path)?;
+        let cache_key = (source.canonical.clone(), source.sha256.clone());
+        {
+            let cache = self
+                .sealed
+                .lock()
+                .expect("scenario vault cache lock poisoned");
+            if let Some(existing) = cache.get(&cache_key) {
+                return Ok(existing.clone());
+            }
+        }
         let file_name = format!(
             "scenario-{}-{}",
             sanitize_snapshot_component(&rel_path.replace('/', "_")),
@@ -314,14 +344,26 @@ impl ScenarioSnapshotVault {
             seal_file_exclusive(&self.root, &file_name, &source.bytes, 0o500)?;
         let logical_path = ws_canon.join(rel_path);
         let sh_flags = parse_posix_sh_shebang(&source.bytes);
-        Ok(SealedScript {
+        let sealed = SealedScript {
             snapshot_path,
             logical_path,
             sha256: source.sha256,
             dev,
             ino,
             sh_flags,
-        })
+        };
+        let mut cache = self
+            .sealed
+            .lock()
+            .expect("scenario vault cache lock poisoned");
+        // Re-check under the lock: a concurrent seal for the same key may have
+        // won the race (the eager loop is sequential today, but keep the
+        // cache sound for parallel callers).
+        if let Some(existing) = cache.get(&cache_key) {
+            return Ok(existing.clone());
+        }
+        cache.insert(cache_key, sealed.clone());
+        Ok(sealed)
     }
 }
 
@@ -619,10 +661,18 @@ fn sanitize_snapshot_component(name: &str) -> String {
         .collect()
 }
 
-/// Parse a POSIX `#!/bin/sh` shebang with optional simple flags
-/// (`-e`, `-u`, `-eu`, ...). Returns the validated flag tokens (possibly
-/// empty) for a supported trampoline launch, or `None` when the bytes are not
-/// a supported POSIX-sh script.
+/// Parse a POSIX `#!/bin/sh` shebang with optional standard single-letter
+/// shell option flags. Returns the validated flag tokens (possibly empty) for
+/// a supported trampoline launch, or `None` when the bytes are not a
+/// supported POSIX-sh script.
+///
+/// Round 4 Fix 9: the accepted option letters are the POSIX sh single-letter
+/// flags `a` (allexport), `C` (noclobber), `e` (errexit), `f` (noglob),
+/// `h` (hashall), `n` (noexec), `u` (nounset), `v` (verbose), `x` (xtrace).
+/// Flags may be combined in one token (`-eux`, `-eu`) or supplied as separate
+/// tokens (`-e -u -x`); every flag is forwarded verbatim to the trampoline's
+/// `/bin/sh` so e.g. `#!/bin/sh -x` traces the sourced script while `$0`
+/// remains the logical path.
 pub fn parse_posix_sh_shebang(bytes: &[u8]) -> Option<Vec<String>> {
     let first_line = bytes.split(|b| *b == b'\n').next()?;
     let line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
@@ -635,18 +685,27 @@ pub fn parse_posix_sh_shebang(bytes: &[u8]) -> Option<Vec<String>> {
     }
     let mut flags = Vec::new();
     for token in tokens {
-        let flag_bytes = token.as_bytes();
-        if flag_bytes.len() < 2
-            || flag_bytes[0] != b'-'
-            || !flag_bytes[1..]
-                .iter()
-                .all(|b| b.is_ascii_alphabetic() && matches!(b, b'e' | b'u'))
-        {
+        if !is_supported_posix_sh_flag_token(token) {
             return None;
         }
         flags.push(token.to_string());
     }
     Some(flags)
+}
+
+/// Whether a single shebang flag token is a `-`-prefixed run of supported
+/// POSIX-sh option letters (combined flags allowed, e.g. `-eux`).
+fn is_supported_posix_sh_flag_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'-' {
+        return false;
+    }
+    bytes[1..].iter().all(|b| {
+        matches!(
+            b,
+            b'a' | b'C' | b'e' | b'f' | b'h' | b'n' | b'u' | b'v' | b'x'
+        )
+    })
 }
 
 /// A source file opened once through a confined path with identity verified
@@ -662,20 +721,23 @@ struct ConfinedSource {
     sha256: String,
 }
 
-/// Canonicalize `base/entrypoint`, verify containment inside `base`, open the
-/// file ONCE, `fstat` the handle, and verify `(dev, ino)` matches a fresh
-/// `fs::metadata(&canonical)` to defeat open-vs-confinement races. All bytes
-/// are read from the single handle.
+/// Canonicalize `base/entrypoint`, verify containment inside `base`, lstat the
+/// canonical path and require a regular file BEFORE opening (so a FIFO/socket/
+/// device/directory can never block `File::open`), open the file ONCE,
+/// `fstat` the handle and verify `(dev, ino)` matches the pre-open lstat, read
+/// all bytes from that handle, hash them, and re-verify canonical containment
+/// after the read.
 fn open_confined_source(
     base: &Path,
     entrypoint: &str,
     name: &str,
 ) -> Result<ConfinedSource, PluginError> {
-    let joined = base.join(entrypoint);
-    let canonical = fs::canonicalize(&joined).map_err(|_| PluginError::NotFile {
+    let not_file = || PluginError::NotFile {
         name: name.to_string(),
         entrypoint: entrypoint.to_string(),
-    })?;
+    };
+    let joined = base.join(entrypoint);
+    let canonical = fs::canonicalize(&joined).map_err(|_| not_file())?;
     if !canonical.starts_with(base) {
         return Err(PluginError::Escape {
             name: name.to_string(),
@@ -683,19 +745,31 @@ fn open_confined_source(
             dir: base.to_path_buf(),
         });
     }
-    let file = fs::File::open(&canonical).map_err(|_| PluginError::NotFile {
-        name: name.to_string(),
-        entrypoint: entrypoint.to_string(),
-    })?;
-    let metadata = file.metadata().map_err(|_| PluginError::NotFile {
-        name: name.to_string(),
-        entrypoint: entrypoint.to_string(),
-    })?;
+    // Round 4 Fix 3: lstat (no symlink follow) the canonical path BEFORE the
+    // open and require a regular file. A FIFO with no writer would otherwise
+    // make `File::open` block indefinitely; sockets/devices/directories must
+    // be rejected fast and fail closed.
+    let lstat = fs::symlink_metadata(&canonical).map_err(|_| not_file())?;
+    if !lstat.file_type().is_file() {
+        return Err(not_file());
+    }
+    let file = fs::File::open(&canonical).map_err(|_| not_file())?;
+    let metadata = file.metadata().map_err(|_| not_file())?;
     if !metadata.is_file() {
-        return Err(PluginError::NotFile {
-            name: name.to_string(),
-            entrypoint: entrypoint.to_string(),
-        });
+        return Err(not_file());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != lstat.dev() || metadata.ino() != lstat.ino() {
+            return Err(PluginError::SourceIdentity {
+                name: name.to_string(),
+                entrypoint: entrypoint.to_string(),
+                detail: "opened handle (dev,ino) does not match the pre-open lstat; \
+                         possible swap during confinement"
+                    .to_string(),
+            });
+        }
     }
     let mut bytes = Vec::new();
     let mut handle = &file;
@@ -707,38 +781,82 @@ fn open_confined_source(
         })?;
     let sha256 = sha256_hex(&bytes);
 
+    // Re-verify canonical containment after reading so a path swap/rename
+    // cannot leave the confinement boundary unchecked (the bytes themselves
+    // came from the verified single handle).
+    let re_canonical = fs::canonicalize(&canonical).map_err(|_| not_file())?;
+    if !re_canonical.starts_with(base) {
+        return Err(PluginError::Escape {
+            name: name.to_string(),
+            entrypoint: entrypoint.to_string(),
+            dir: base.to_path_buf(),
+        });
+    }
+
+    Ok(ConfinedSource {
+        canonical,
+        metadata,
+        bytes,
+        sha256,
+    })
+}
+
+/// Stream-hash a reader to lowercase SHA-256 hex.
+pub fn sha256_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(encode_hex(&hasher.finalize()))
+}
+
+/// Hash a file through the same confined, lstat-first, identity-checked open
+/// discipline as [`open_confined_source`], but return only the hex digest.
+/// Used by the DAG cache-input expansion so cache hashing can never open a
+/// FIFO/special file or follow a path outside the workspace root.
+///
+/// `root` must be the canonical workspace root and `rel` a workspace-relative
+/// component string produced by the lstat-first walk.
+pub fn sha256_confined_rel(root: &Path, rel: &str) -> Result<String, String> {
+    let full = root.join(rel);
+    let canonical = fs::canonicalize(&full)
+        .map_err(|err| format!("canonicalize cache input `{rel}`: {err}"))?;
+    if !canonical.starts_with(root) {
+        return Err(format!(
+            "cache input `{rel}` resolves outside the workspace root"
+        ));
+    }
+    let lstat = fs::symlink_metadata(&canonical)
+        .map_err(|err| format!("lstat cache input `{rel}`: {err}"))?;
+    if !lstat.file_type().is_file() {
+        return Err(format!("cache input `{rel}` is not a regular file"));
+    }
+    let file =
+        fs::File::open(&canonical).map_err(|err| format!("open cache input `{rel}`: {err}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("fstat cache input `{rel}`: {err}"))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cache input `{rel}` is not a regular file after open"
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let path_metadata = fs::metadata(&canonical).map_err(|_| PluginError::NotFile {
-            name: name.to_string(),
-            entrypoint: entrypoint.to_string(),
-        })?;
-        if metadata.dev() != path_metadata.dev() || metadata.ino() != path_metadata.ino() {
-            return Err(PluginError::SourceIdentity {
-                name: name.to_string(),
-                entrypoint: entrypoint.to_string(),
-                detail: "opened handle (dev,ino) does not match the canonical path stat; \
-                         possible swap during confinement"
-                    .to_string(),
-            });
+        if metadata.dev() != lstat.dev() || metadata.ino() != lstat.ino() {
+            return Err(format!(
+                "cache input `{rel}` identity changed between lstat and open"
+            ));
         }
-        Ok(ConfinedSource {
-            canonical,
-            metadata,
-            bytes,
-            sha256,
-        })
     }
-    #[cfg(not(unix))]
-    {
-        Ok(ConfinedSource {
-            canonical,
-            metadata,
-            bytes,
-            sha256,
-        })
-    }
+    let mut handle = &file;
+    sha256_reader(&mut handle).map_err(|err| format!("hash cache input `{rel}`: {err}"))
 }
 
 /// Write sealed bytes exclusively (`create_new`, initial mode `0600`) inside
@@ -998,17 +1116,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Propagates filesystem read errors.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    // Heap-allocated 64 KiB streaming buffer (avoids a large stack array).
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(encode_hex(&hasher.finalize()))
+    sha256_reader(&mut file)
 }
 
 /// Validate an `http_judge` endpoint at the registry boundary.
@@ -1232,18 +1340,30 @@ impl SubprocessStageExecutor {
         // descendant), detach the readers after the grace and flag a drain
         // stall: the stage cannot be judged from complete evidence.
         let drain_deadline = Instant::now() + DRAIN_JOIN_GRACE;
-        let out_complete = join_drain_bounded(out_drain, drain_deadline);
-        let err_complete = join_drain_bounded(err_drain, drain_deadline);
+        let out_join = join_drain_bounded(out_drain, drain_deadline);
+        let err_join = join_drain_bounded(err_drain, drain_deadline);
         let stdout_bytes = lock_buffer(&stdout_buf);
         let stderr_bytes = lock_buffer(&stderr_buf);
-        let drain_stalled = !out_complete || !err_complete;
+        let drain_stalled =
+            matches!(out_join, DrainJoin::TimedOut) || matches!(err_join, DrainJoin::TimedOut);
+        // Round 4 Fix 8: a reader `read()` error or a reader panic means the
+        // captured stream is incomplete/untrustworthy; aggregate the messages
+        // and force a host fault (CannotJudge) instead of accepting exit 0
+        // with a broken capture.
+        let mut drain_errors: Vec<String> = Vec::new();
+        for (stream, join) in [("stdout", &out_join), ("stderr", &err_join)] {
+            if let DrainJoin::Finished(Err(message)) = join {
+                drain_errors.push(format!("{stream} {message}"));
+            }
+        }
+        let drain_fault = !drain_errors.is_empty();
         let truncated = stdout_bytes.len() >= self.capture_limit_bytes
             || stderr_bytes.len() >= self.capture_limit_bytes
             || drain_stalled;
         // A pipe-holding descendant that survived the group kill past the
         // drain deadline forces the host-fault/CannotJudge class even when
-        // the leader itself exited 0.
-        let host_fault = drain_stalled;
+        // the leader itself exited 0; so does a propagated pipe read/panic.
+        let host_fault = drain_stalled || drain_fault;
         let timed_out = wait_timed_out || drain_stalled;
         let exit_code = match exit_status {
             Some(status) => status.code().unwrap_or_else(|| {
@@ -1259,10 +1379,18 @@ impl SubprocessStageExecutor {
             }),
             None => 137,
         };
+        let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        if drain_fault {
+            let _ = write!(
+                stderr,
+                "\n[spawn-gate] pipe capture fault: {}\n",
+                drain_errors.join("; ")
+            );
+        }
         Ok(StageExecResult {
             exit_code: if wait_timed_out { 137 } else { exit_code },
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stderr,
             duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             timed_out,
             truncated,
@@ -1301,10 +1429,33 @@ impl SubprocessStageExecutor {
         let child = command
             .spawn()
             .map_err(|err| StageExecError::Spawn(err.to_string()))?;
-        self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))
+        let mut result =
+            self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))?;
+        // Round 4 Fix 4: in direct (`sandbox: none`) mode there is no bind
+        // protecting the snapshot inode, so re-verify `(dev,ino)` + SHA-256
+        // AFTER execution too. If the sealed artifact was altered during the
+        // run, the captured result is not trustworthy: mark a host fault so
+        // the attempt is classed CannotJudge (fail closed).
+        if let Some(reference) = &request.pre_spawn_verify
+            && let Err(err) = verify_sealed_ref(reference)
+        {
+            result.host_fault = true;
+            let _ = write!(
+                result.stderr,
+                "\n[spawn-gate] post-execution sealed snapshot re-verification failed: {err}\n"
+            );
+        }
+        Ok(result)
     }
 
     fn run_sandboxed(&self, request: &StageExecRequest) -> Result<StageExecResult, StageExecError> {
+        // Round 4 Fix 4: re-verify the sealed snapshot `(dev,ino)` + SHA-256
+        // immediately before the sandbox launch in BOTH modes (the DAG now
+        // passes `pre_spawn_verify` for sandbox stages too).
+        if let Some(reference) = &request.pre_spawn_verify {
+            verify_sealed_ref(reference)
+                .map_err(|err| StageExecError::Integrity(err.to_string()))?;
+        }
         // The scenario profile supplies the FHS read-only binds, runtime
         // shields, home shield, and the work-tree read/write bind. We use the
         // per-stage work directory as the profile tree and append the sealed
@@ -1332,13 +1483,29 @@ impl SubprocessStageExecutor {
                 .vars
                 .insert(key.clone(), std::ffi::OsString::from(value.clone()));
         }
+        // Round 4 Fix 4: every required read-only bind must have an absolute,
+        // existing source. A missing/relative bind must be a hard launch
+        // error (host_fault/CannotJudge) — NEVER silently skipped, which could
+        // leave the mutable workspace script exposed at the logical path and
+        // let the guest run un-sealed bytes.
         for bind in &request.ro_binds {
-            if bind.src.is_absolute() && bind.src.exists() {
-                profile.mounts.push(MountSpec::RoBind {
-                    src: bind.src.clone(),
-                    dst: bind.dst.clone(),
-                });
+            if !bind.src.is_absolute() {
+                return Err(StageExecError::SandboxLaunch(format!(
+                    "read-only bind source `{}` must be an absolute path",
+                    bind.src.display()
+                )));
             }
+            if !bind.src.exists() {
+                return Err(StageExecError::SandboxLaunch(format!(
+                    "required read-only bind source `{}` does not exist; refusing to launch \
+                     with an incomplete bind set",
+                    bind.src.display()
+                )));
+            }
+            profile.mounts.push(MountSpec::RoBind {
+                src: bind.src.clone(),
+                dst: bind.dst.clone(),
+            });
         }
 
         let backend = BwrapBackend {
@@ -1381,17 +1548,32 @@ impl SubprocessStageExecutor {
 }
 
 /// Detect a sandbox wrapper (bwrap) startup failure from its captured
-/// diagnostics. bwrap's own setup errors are emitted on stderr with a `bwrap:`
-/// prefix or canonical mount/namespace phrases before the guest runs; a
-/// guest process failing with its own exit code does not emit these markers.
+/// diagnostics.
+///
+/// Round 4 Fix 7: the examination is deliberately narrow and fail-safe
+/// against false positives:
+///
+/// * only a NON-ZERO exit is considered (an exit-0 guest that merely prints
+///   the word `bubblewrap` is ordinary output, not a wrapper fault);
+/// * a line must match a strict trimmed-start prefix (`bwrap:` or the
+///   explicit `SPAWN_GATE_BWRAP:` marker) or carry the explicit
+///   `SPAWN_GATE_BWRAP_STARTUP_FAILED` token;
+/// * broad substrings such as the bare word `bubblewrap` or generic mount
+///   phrases are no longer matched anywhere in stderr.
+///
+/// Timeouts and already-flagged host faults are classified by their flags and
+/// are not re-detected here.
 fn detect_sandbox_wrapper_fault(result: &StageExecResult) -> bool {
-    if result.timed_out || result.host_fault {
+    if result.timed_out || result.host_fault || result.exit_code == 0 {
         return false;
     }
-    let stderr = result.stderr.to_ascii_lowercase();
-    SANDBOX_WRAPPER_MARKERS
-        .iter()
-        .any(|marker| stderr.contains(marker))
+    result.stderr.lines().any(|line| {
+        let trimmed = line.trim_start();
+        SANDBOX_WRAPPER_LINE_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+            || trimmed.contains(SANDBOX_WRAPPER_STARTUP_TOKEN)
+    })
 }
 
 impl StageExecutor for SubprocessStageExecutor {
@@ -1403,20 +1585,35 @@ impl StageExecutor for SubprocessStageExecutor {
     }
 }
 
+/// Outcome of a bounded pipe-drain join.
+enum DrainJoin {
+    /// Reader thread finished. `Ok(())` means clean EOF; `Err(message)` means
+    /// a `read()` failure or the reader thread panicked (capture is
+    /// compromised and the attempt must be a host fault).
+    Finished(Result<(), String>),
+    /// Reader was still blocked after the grace deadline (a pipe-holding
+    /// descendant survived the group kill); the handle is detached on drop.
+    TimedOut,
+}
+
 /// Spawn a reader thread that drains a pipe into a capped shared buffer.
+///
+/// The thread returns `Err` when the underlying `read()` fails (rather than
+/// silently treating an IO error as EOF) so the caller can fail closed.
 fn spawn_capped_drain<R: Read + Send + 'static>(
     pipe: Option<R>,
     buffer: Arc<Mutex<Vec<u8>>>,
     cap: usize,
-) -> JoinHandle<()> {
+) -> JoinHandle<Result<(), String>> {
     thread::spawn(move || {
         let Some(mut pipe) = pipe else {
-            return;
+            return Ok(());
         };
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => return Ok(()),
+                Err(err) => return Err(format!("pipe read failed: {err}")),
                 Ok(read) => {
                     let mut guard = buffer
                         .lock()
@@ -1465,18 +1662,30 @@ fn kill_child_process_group(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Join a pipe-drain reader with a bounded deadline. Returns `true` when the
-/// reader finished (pipe EOF); `false` when it is still blocked after the
-/// deadline (the handle is detached on drop and the stream is marked
-/// truncated by the caller).
-fn join_drain_bounded(handle: JoinHandle<()>, deadline: Instant) -> bool {
+/// Join a pipe-drain reader with a bounded deadline.
+///
+/// Returns [`DrainJoin::Finished`] with the reader's own `Result` (including
+/// a propagated read error or a captured panic) when the thread ends, or
+/// [`DrainJoin::TimedOut`] when it is still blocked after the deadline (the
+/// handle is detached on drop and the stream is marked truncated by the
+/// caller).
+fn join_drain_bounded(handle: JoinHandle<Result<(), String>>, deadline: Instant) -> DrainJoin {
     loop {
         if handle.is_finished() {
-            let _ = handle.join();
-            return true;
+            return match handle.join() {
+                Ok(reader_result) => DrainJoin::Finished(reader_result),
+                Err(panic_payload) => {
+                    let message = panic_payload
+                        .downcast_ref::<&'static str>()
+                        .map(ToString::to_string)
+                        .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown reader panic".to_string());
+                    DrainJoin::Finished(Err(format!("drain reader panicked: {message}")))
+                }
+            };
         }
         if Instant::now() >= deadline {
-            return false;
+            return DrainJoin::TimedOut;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -1580,13 +1789,45 @@ mod tests {
             parse_posix_sh_shebang(b"#!/bin/sh -e -u\n"),
             Some(vec!["-e".to_string(), "-u".to_string()])
         );
+        // Round 4 Fix 9: the full POSIX single-letter option set is accepted,
+        // combined or separate, including `-x` (xtrace) used by the E2E.
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -x\n"),
+            Some(vec!["-x".to_string()])
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -eux\n"),
+            Some(vec!["-eux".to_string()])
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -e -u -x\n"),
+            Some(vec!["-e".to_string(), "-u".to_string(), "-x".to_string()])
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -aCefhnuvx\n"),
+            Some(vec!["-aCefhnuvx".to_string()])
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -C -f -h -n -v\n"),
+            Some(vec![
+                "-C".to_string(),
+                "-f".to_string(),
+                "-h".to_string(),
+                "-n".to_string(),
+                "-v".to_string()
+            ])
+        );
         // Non-/bin/sh interpreters and unsupported flags are not the trampoline shape.
         assert_eq!(
             parse_posix_sh_shebang(b"#!/usr/bin/python3\nprint(1)\n"),
             None
         );
         assert_eq!(parse_posix_sh_shebang(b"#!/usr/bin/env bash\n"), None);
-        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -x\n"), None);
+        // Unsupported / long / malformed flag tokens reject the trampoline.
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -z\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh --xtrace\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -exz\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -\n"), None);
         assert_eq!(parse_posix_sh_shebang(b"echo no shebang\n"), None);
     }
 
@@ -1630,6 +1871,60 @@ mod tests {
         let mut timed = guest_failure.clone();
         timed.timed_out = true;
         assert!(!detect_sandbox_wrapper_fault(&timed));
+
+        // Round 4 Fix 7: a successful guest that merely mentions the word
+        // `bubblewrap` (or a `bwrap`-like prose line) on exit 0 is NOT a
+        // wrapper fault — detection is gated on non-zero exit and strict
+        // prefixes.
+        let bubblewrap_exit0 = StageExecResult {
+            exit_code: 0,
+            stdout: "using bubblewrap backend".into(),
+            stderr: "note: bubblewrap is available on PATH".into(),
+            duration_ms: 5,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(!detect_sandbox_wrapper_fault(&bubblewrap_exit0));
+
+        // A non-zero guest whose stderr only contains the bare broad word
+        // `bubblewrap` (no `bwrap:` prefix / explicit marker) is a genuine
+        // guest failure, not a wrapper startup fault.
+        let bare_word_exit1 = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: could not find bubblewrap config for this test".into(),
+            duration_ms: 9,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(!detect_sandbox_wrapper_fault(&bare_word_exit1));
+
+        // Leading whitespace before the strict `bwrap:` prefix is tolerated.
+        let indented_prefix = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "  \tbwrap: permission denied creating namespace".into(),
+            duration_ms: 4,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(detect_sandbox_wrapper_fault(&indented_prefix));
+
+        // The explicit SPAWN_GATE_BWRAP startup marker is detected even
+        // without a literal `bwrap:` prefix.
+        let explicit_marker = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "SPAWN_GATE_BWRAP: SPAWN_GATE_BWRAP_STARTUP_FAILED fake launcher".into(),
+            duration_ms: 2,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(detect_sandbox_wrapper_fault(&explicit_marker));
     }
 
     #[test]
@@ -1881,5 +2176,117 @@ mod tests {
         drop(vault);
         assert!(!vault_root.exists(), "scenario vault root cleaned on Drop");
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn r4_confined_open_rejects_non_regular_before_open() {
+        use std::os::unix::net::UnixListener;
+        let dir = unique_temp_dir("r4-confined-special");
+        // A directory and a Unix socket are rejected by the lstat pre-check.
+        fs::create_dir_all(dir.join("adir")).unwrap();
+        let _sock = UnixListener::bind(dir.join("sock.sock")).expect("bind unix socket");
+        assert!(open_confined_source(&dir, "adir", "adir").is_err());
+        assert!(open_confined_source(&dir, "sock.sock", "sock").is_err());
+
+        // A FIFO with no writer must be rejected BEFORE `File::open` (which
+        // would block forever). Run the call behind a 5s timeout so a
+        // regression that opens the FIFO first fails the test instead of
+        // hanging the serial gate.
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.fifo"))
+            .status();
+        if matches!(mkfifo, Ok(status) if status.success()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fifo_dir = dir.clone();
+            std::thread::spawn(move || {
+                let result = open_confined_source(&fifo_dir, "pipe.fifo", "fifo");
+                let _ = tx.send(result.is_err());
+            });
+            let rejected = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("confined FIFO check returned within 5s (did File::open block?)");
+            assert!(rejected, "FIFO must be rejected as NotFile before open");
+        }
+
+        // A regular file still opens, verifies, and hashes.
+        fs::write(dir.join("ok.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+        let src = open_confined_source(&dir, "ok.sh", "ok").expect("regular file confined open");
+        assert_eq!(src.bytes, b"#!/bin/sh\necho ok\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_vault_reuses_sealed_descriptor_for_identical_scenario() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = unique_temp_dir("r4-vault-dedup");
+        let scripts = ws.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let shared = scripts.join("shared.sh");
+        fs::write(&shared, b"#!/bin/sh\necho shared\n").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let vault = ScenarioSnapshotVault::new().expect("vault root");
+        let first = vault
+            .seal_scenario(&ws, "scripts/shared.sh")
+            .expect("first seal");
+        let second = vault
+            .seal_scenario(&ws, "scripts/shared.sh")
+            .expect("second identical seal reuses cache");
+        assert_eq!(first.snapshot_path, second.snapshot_path);
+        assert_eq!(first.dev, second.dev);
+        assert_eq!(first.ino, second.ino);
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(first.sh_flags, second.sh_flags);
+        {
+            let cache = vault.sealed.lock().expect("cache lock");
+            assert_eq!(cache.len(), 1, "identical source sealed exactly once");
+        }
+        vault.lock_root().expect("root locks 0500");
+        let root = vault.root().to_path_buf();
+        drop(vault);
+        assert!(!root.exists(), "vault root cleaned on Drop");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn r4_drain_reader_propagates_read_error() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected pipe read failure"))
+            }
+        }
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let handle = spawn_capped_drain(Some(FailingReader), Arc::clone(&buffer), 1024);
+        let join = join_drain_bounded(handle, Instant::now() + Duration::from_secs(5));
+        if let DrainJoin::Finished(Err(message)) = join {
+            assert!(
+                message.contains("pipe read failed")
+                    && message.contains("injected pipe read failure"),
+                "unexpected drain error: {message}"
+            );
+        } else {
+            panic!("expected DrainJoin::Finished(Err) for a failing reader");
+        }
+    }
+
+    #[test]
+    fn r4_drain_join_reports_reader_panic() {
+        let handle = thread::spawn(|| -> Result<(), String> {
+            panic!("injected reader panic");
+        });
+        let join = join_drain_bounded(handle, Instant::now() + Duration::from_secs(5));
+        if let DrainJoin::Finished(Err(message)) = join {
+            assert!(
+                message.contains("drain reader panicked"),
+                "message={message}"
+            );
+            assert!(
+                message.contains("injected reader panic"),
+                "message={message}"
+            );
+        } else {
+            panic!("expected DrainJoin::Finished(Err) when the reader thread panics");
+        }
     }
 }
