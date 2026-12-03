@@ -1,8 +1,18 @@
 // Dynamic Gate Pipeline for the `web/` micro-framework and SPA web app
-// (Wave 4 Track 4A fixture). Demonstrates the `build` trust floor, direct
-// pnpm command actions, an inline policy, a named retry policy, and an
-// http_judge plugin for the bundle-size metric guard. Compiles to the shared
-// GatePipelineIr JSON v1 contract.
+// (Wave 4 Track 4A fixture, Round 2 contract). Demonstrates the `build`
+// trust floor, direct pnpm command actions, inline policies, a named
+// retry-on-flake policy, and an https http_judge plugin for the bundle-size
+// metric guard. Compiles to the shared GatePipelineIr JSON v1 contract.
+//
+// Round 2 alignment with the Track 4B IR v1 runtime:
+//   * every policy/stage chain has at most one attempt-driving combinator
+//     (`web_test_policy` is the sole retry driver; the inline `pass(1 of 1)`
+//     chains are single drivers);
+//   * `require_static_audit = true` is backed by an unconditional
+//     `kind = "static_audit"` stage using `builtin("static_audit")`; the
+//     TypeScript check is a separate `scenario` stage downstream;
+//   * the bundle judge is an internal HTTPS DNS endpoint (no sha256 pin and
+//     no loopback/SSRF host).
 pipeline "web-frontend-gate" version 1 {
     trust_floor {
         protected_paths = ["web/", "web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml"];
@@ -21,24 +31,41 @@ pipeline "web-frontend-gate" version 1 {
         sha256 = "5b71bca50c1782fe4df9e816a18641d86eff8804d50d001c41041f4c16792845";
     }
 
-    // Local bundle-size judge service operated by the Track 4B runner.
+    // Internal bundle-size judge service (HTTPS, DNS name under the
+    // `spawn.internal` zone). HTTP judges are addressed by URL only and must
+    // not carry a sha256 pin.
     plugin "web-bundle-judge" {
         kind = "http_judge";
-        entrypoint = "http://127.0.0.1:18091/bundle-size";
+        entrypoint = "https://judge.spawn.internal/v1/bundle-size";
         capabilities = ["bundle-size", "gzip", "judge"];
     }
 
+    // Single mandatory verdict for the audit/typecheck channels.
     policy web_typecheck_policy = pass(1 of 1);
 
-    // The Node test suite is sharded into two verdict channels; one flaky
-    // rerun is allowed before the gate fails.
-    policy web_test_policy = pass(2 of 2) + retry_on_flake(1);
+    // The Node test suite may retry one flaky run before the gate fails; this
+    // chain's sole attempt-driver is `retry_on_flake(1)` (the 1..=16 kernel
+    // cap).
+    policy web_test_policy = retry_on_flake(1);
 
     // Bundle size may grow at most 5% over the recorded baseline.
     policy web_bundle_policy = metric_guard "vite_bundle_kb" <= baseline * 1.05;
 
-    stage "web-typecheck" {
+    // Floor static audit: unconditional (empty when_changed), builtin
+    // protected-path audit dispatched by the Track 4B kernel. It is the root
+    // prerequisite of the TypeScript check and the bundle build.
+    stage "web-static-audit" {
         kind = "static_audit";
+        sandbox = "build";
+        timeout_s = 300;
+        concurrency = "serial";
+        action = builtin("static_audit");
+        policy = web_typecheck_policy;
+    }
+
+    stage "web-typecheck" {
+        kind = "scenario";
+        depends_on = ["web-static-audit"];
         when_changed = ["web/src/**/*.ts", "web/src/**/*.tsx", "web/src/**/*.css", "web/package.json", "web/pnpm-lock.yaml", "web/tsconfig.json"];
         sandbox = "build";
         timeout_s = 600;

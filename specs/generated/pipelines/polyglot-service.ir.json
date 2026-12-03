@@ -54,7 +54,7 @@
     {
       "name": "poly-quorum-judge",
       "kind": "http_judge",
-      "entrypoint": "http://127.0.0.1:18092/quorum",
+      "entrypoint": "https://judge.spawn.internal/v1/polyglot-quorum",
       "capabilities": [
         "http",
         "quorum",

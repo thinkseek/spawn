@@ -33,10 +33,11 @@ pipeline "polyglot-hot-reload-quorum" version 1 {
         sha256 = "b39886f69e573c2df81196e8a6385a2f83dc5f15d58c631e266e81aa05712264";
     }
 
-    // Quorum judge service aggregates the three watcher verdicts.
+    // Quorum judge service aggregates the three watcher verdicts. Addressed
+    // by an internal HTTPS DNS endpoint (no loopback/SSRF host, no sha pin).
     plugin "poly-quorum-judge" {
         kind = "http_judge";
-        entrypoint = "http://127.0.0.1:18092/quorum";
+        entrypoint = "https://judge.spawn.internal/v1/polyglot-quorum";
         capabilities = ["http", "quorum", "judge"];
     }
 

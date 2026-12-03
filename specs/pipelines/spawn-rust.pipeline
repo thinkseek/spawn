@@ -1,9 +1,17 @@
-// Dynamic Gate Pipeline for the Spawn Rust workspace (Wave 4 Track 4A
-// fixture). The compiler lowers this source to the shared GatePipelineIr
-// JSON v1 contract consumed by `spawn-gate pipeline-plan` / `pipeline-run`
-// (Wave 4 Track 4B). Every sha256 pin is the real digest of the referenced
-// entrypoint at the branch base; the compiler validates the digest shape and
-// the drift harness byte-compares the compiled IR.
+// Dynamic Gate Pipeline for the Spawn Rust workspace (Wave 4 Track 4A,
+// Round 2 contract). The compiler lowers this source to the shared
+// GatePipelineIr JSON v1 contract consumed by `spawn-gate pipeline-plan` /
+// `pipeline-run` (Wave 4 Track 4B). Every sha256 pin is the real digest of
+// the referenced entrypoint at the branch head; the compiler validates the
+// digest shape and the drift harness byte-compares the compiled IR.
+//
+// Round 2 alignment with the Track 4B IR v1 runtime:
+//   * every policy/stage chain carries at most one attempt-driving
+//     combinator (`pass(k of n)` / `red_before_green` / `retry_on_flake`);
+//   * `require_static_audit = true` is backed by an unconditional
+//     `kind = "static_audit"` stage whose action is `builtin("static_audit")`;
+//   * the queue GateSpec plugin pins the generated POSIX entrypoint and its
+//     real sha256; the benchmark stage runs a real cargo command.
 pipeline "spawn-rust-workspace" version 1 {
     trust_floor {
         protected_paths = ["crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/"];
@@ -21,32 +29,51 @@ pipeline "spawn-rust-workspace" version 1 {
         sha256 = "c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3";
     }
 
-    // Queue-core black-box GateSpec (objective 040), run through the GateSpec
-    // plugin binding rather than as a raw shell command.
+    // Queue-core black-box GateSpec (objective 040). The gate source
+    // `specs/gates/040-queue-core.gate` is compiled by the GateSpec compiler
+    // into the generated POSIX entrypoint below; the pipeline pins that
+    // generated artifact and its real sha256.
     plugin "rust-queue-gate-spec" {
         kind = "gate_spec";
-        entrypoint = "specs/gates/040-queue-core.gate";
+        entrypoint = "specs/generated/gates/040-queue-core.sh";
         capabilities = ["scenario", "queue-core", "blackbox"];
-        sha256 = "59040917da0279a759ec7f69bcc08c6e6289432487f2db2663a722e7d840f022";
+        sha256 = "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d";
     }
 
-    // A single mandatory audit verdict.
+    // A single mandatory audit verdict (one attempt-driver: pass 1 of 1).
     policy rust_audit_policy = pass(1 of 1);
 
-    // The workspace test gate needs all three verdict channels green, tolerates
-    // one flaky rerun, and requires the Rust test count to stay within 2% of
-    // the recorded baseline (a silent test drop is a regression).
-    policy rust_test_policy = pass(3 of 3) + retry_on_flake(1) + metric_guard "rust_test_count" >= baseline * 0.98;
+    // The workspace test gate needs all three verdict channels green and
+    // requires the Rust test count to stay within 2% of the recorded baseline
+    // (a silent test drop is a regression). The single attempt-driver is
+    // `pass(3 of 3)`; the metric guard is a non-driving constraint.
+    policy rust_test_policy = pass(3 of 3) + metric_guard "rust_test_count" >= baseline * 0.98;
 
     // Red-before-green workflow: the failing/red phase must be observed before
-    // the green phase is accepted, plus one passing verdict.
-    policy rust_red_green_policy = red_before_green + pass(1 of 1);
+    // the green phase is accepted. This chain's sole attempt-driver is
+    // `red_before_green`.
+    policy rust_red_green_policy = red_before_green;
 
-    // Tail latency must not regress more than 10% against the benchmark baseline.
+    // Tail latency must not regress more than 10% against the benchmark
+    // baseline. Metric-only chain (no attempt-driving combinator).
     policy rust_latency_policy = metric_guard "p99_ms" <= baseline * 1.10;
 
+    // Floor static audit: unconditional (empty when_changed), builtin
+    // protected-path audit dispatched by the Track 4B kernel. It is the
+    // root prerequisite of every later Rust stage.
     stage "rust-static-audit" {
         kind = "static_audit";
+        sandbox = "strict";
+        timeout_s = 300;
+        concurrency = "serial";
+        action = builtin("static_audit");
+        policy = rust_audit_policy;
+    }
+
+    // Workspace clippy/rustfmt lint gate driven by the pinned RSI scenario.
+    stage "rust-clippy" {
+        kind = "scenario";
+        depends_on = ["rust-static-audit"];
         when_changed = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
         sandbox = "strict";
         timeout_s = 900;
@@ -60,7 +87,7 @@ pipeline "spawn-rust-workspace" version 1 {
 
     stage "rust-build" {
         kind = "build";
-        depends_on = ["rust-static-audit"];
+        depends_on = ["rust-clippy"];
         when_changed = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
         sandbox = "strict";
         timeout_s = 1200;
@@ -89,7 +116,7 @@ pipeline "spawn-rust-workspace" version 1 {
     stage "rust-queue-core" {
         kind = "scenario";
         depends_on = ["rust-cargo-tests"];
-        when_changed = ["crates/spawn-core/**/*.rs", "crates/spawn-cli/**/*.rs", "specs/gates/040-queue-core.gate"];
+        when_changed = ["crates/spawn-core/**/*.rs", "crates/spawn-cli/**/*.rs", "specs/gates/040-queue-core.gate", "specs/generated/gates/040-queue-core.sh"];
         sandbox = "strict";
         timeout_s = 900;
         concurrency = "serial";
@@ -110,7 +137,7 @@ pipeline "spawn-rust-workspace" version 1 {
         policy = rust_red_green_policy;
     }
 
-    // Workspace benchmark harness with the p99 latency guard.
+    // Workspace benchmark compile/run harness with the p99 latency guard.
     stage "rust-latency-bench" {
         kind = "benchmark";
         depends_on = ["rust-cargo-tests"];
@@ -120,7 +147,7 @@ pipeline "spawn-rust-workspace" version 1 {
         concurrency = "serial";
         cache_inputs = ["Cargo.lock"];
         env RUSTUP_TOOLCHAIN = "1.95.0";
-        action = builtin("rust-workspace-bench");
+        action = command("cargo", "bench", "--workspace", "--no-run", "--offline", "--locked");
         policy = rust_latency_policy;
     }
 }

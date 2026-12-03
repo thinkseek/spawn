@@ -100,6 +100,19 @@ for spec in "$ROOT"/specs/pipelines/*.pipeline; do
     pipeline_count=$((pipeline_count + 1))
 done
 
+# Reverse orphan scan: every committed Pipeline IR golden must have a matching
+# source spec. A golden left behind after a spec rename/delete is drift even
+# though the forward compile loop never visits it.
+orphan_count=0
+for ir in "$ROOT"/specs/generated/pipelines/*.ir.json; do
+    [ -e "$ir" ] || continue
+    stem=$(basename "$ir" .ir.json)
+    if [ ! -f "$ROOT/specs/pipelines/$stem.pipeline" ]; then
+        die "orphaned Pipeline IR golden: $ir has no matching $ROOT/specs/pipelines/$stem.pipeline (restore the source spec or remove the stale golden)"
+    fi
+    orphan_count=$((orphan_count + 1))
+done
+
 # Every generated script (committed and freshly compiled) must parse under
 # POSIX sh.
 for script in "$ROOT"/specs/generated/gates/*.sh "$TMP_DIR"/gates/*.sh; do
@@ -131,4 +144,4 @@ if [ -n "${SPAWN_BIN:-}" ] && [ -x "$SPAWN_BIN" ]; then
         || die "generated check-version.sh failed against SPAWN_BIN=$SPAWN_BIN"
 fi
 
-echo "check-dsl-drift: OK — $fold_count FoldSpec(s), $gate_count GateSpec(s), and $pipeline_count PipelineSpec(s) zero-drift; generated scripts and pipeline plugin fixtures syntax-checked; check-json-metric passed"
+echo "check-dsl-drift: OK — $fold_count FoldSpec(s), $gate_count GateSpec(s), and $pipeline_count PipelineSpec(s) zero-drift; $orphan_count Pipeline IR golden(s) matched a source spec; generated scripts and pipeline plugin fixtures syntax-checked; check-json-metric passed"

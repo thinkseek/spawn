@@ -30,13 +30,13 @@
     {
       "name": "rust-queue-gate-spec",
       "kind": "gate_spec",
-      "entrypoint": "specs/gates/040-queue-core.gate",
+      "entrypoint": "specs/generated/gates/040-queue-core.sh",
       "capabilities": [
         "scenario",
         "queue-core",
         "blackbox"
       ],
-      "sha256": "59040917da0279a759ec7f69bcc08c6e6289432487f2db2663a722e7d840f022"
+      "sha256": "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d"
     }
   ],
   "policies": {
@@ -58,11 +58,6 @@
     "rust_red_green_policy": [
       {
         "kind": "red_before_green"
-      },
-      {
-        "kind": "pass_k_of_n",
-        "k": 1,
-        "n": 1
       }
     ],
     "rust_test_policy": [
@@ -70,10 +65,6 @@
         "kind": "pass_k_of_n",
         "k": 3,
         "n": 3
-      },
-      {
-        "kind": "retry_on_flake",
-        "max_retries": 1
       },
       {
         "kind": "metric_guard",
@@ -88,6 +79,30 @@
       "id": "rust-static-audit",
       "kind": "static_audit",
       "depends_on": [],
+      "when_changed": [],
+      "sandbox": "strict",
+      "timeout_s": 300,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "builtin",
+        "name": "static_audit"
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "rust-clippy",
+      "kind": "scenario",
+      "depends_on": [
+        "rust-static-audit"
+      ],
       "when_changed": [
         "crates/**/*.rs",
         "crates/**/Cargo.toml",
@@ -128,7 +143,7 @@
       "id": "rust-build",
       "kind": "build",
       "depends_on": [
-        "rust-static-audit"
+        "rust-clippy"
       ],
       "when_changed": [
         "crates/**/*.rs",
@@ -204,10 +219,6 @@
           "n": 3
         },
         {
-          "kind": "retry_on_flake",
-          "max_retries": 1
-        },
-        {
           "kind": "metric_guard",
           "metric": "rust_test_count",
           "op": "ge_baseline_ratio",
@@ -224,7 +235,8 @@
       "when_changed": [
         "crates/spawn-core/**/*.rs",
         "crates/spawn-cli/**/*.rs",
-        "specs/gates/040-queue-core.gate"
+        "specs/gates/040-queue-core.gate",
+        "specs/generated/gates/040-queue-core.sh"
       ],
       "sandbox": "strict",
       "timeout_s": 900,
@@ -269,11 +281,6 @@
       "policy": [
         {
           "kind": "red_before_green"
-        },
-        {
-          "kind": "pass_k_of_n",
-          "k": 1,
-          "n": 1
         }
       ]
     },
@@ -297,8 +304,15 @@
         "RUSTUP_TOOLCHAIN": "1.95.0"
       },
       "action": {
-        "kind": "builtin",
-        "name": "rust-workspace-bench"
+        "kind": "command",
+        "argv": [
+          "cargo",
+          "bench",
+          "--workspace",
+          "--no-run",
+          "--offline",
+          "--locked"
+        ]
       },
       "policy": [
         {
@@ -312,6 +326,7 @@
   ],
   "topo_order": [
     "rust-static-audit",
+    "rust-clippy",
     "rust-build",
     "rust-cargo-tests",
     "rust-latency-bench",

@@ -31,7 +31,7 @@
     {
       "name": "web-bundle-judge",
       "kind": "http_judge",
-      "entrypoint": "http://127.0.0.1:18091/bundle-size",
+      "entrypoint": "https://judge.spawn.internal/v1/bundle-size",
       "capabilities": [
         "bundle-size",
         "gzip",
@@ -51,11 +51,6 @@
     ],
     "web_test_policy": [
       {
-        "kind": "pass_k_of_n",
-        "k": 2,
-        "n": 2
-      },
-      {
         "kind": "retry_on_flake",
         "max_retries": 1
       }
@@ -70,9 +65,33 @@
   },
   "stages": [
     {
-      "id": "web-typecheck",
+      "id": "web-static-audit",
       "kind": "static_audit",
       "depends_on": [],
+      "when_changed": [],
+      "sandbox": "build",
+      "timeout_s": 300,
+      "concurrency": "serial",
+      "cache_inputs": [],
+      "env": {},
+      "action": {
+        "kind": "builtin",
+        "name": "static_audit"
+      },
+      "policy": [
+        {
+          "kind": "pass_k_of_n",
+          "k": 1,
+          "n": 1
+        }
+      ]
+    },
+    {
+      "id": "web-typecheck",
+      "kind": "scenario",
+      "depends_on": [
+        "web-static-audit"
+      ],
       "when_changed": [
         "web/src/**/*.ts",
         "web/src/**/*.tsx",
@@ -146,11 +165,6 @@
         ]
       },
       "policy": [
-        {
-          "kind": "pass_k_of_n",
-          "k": 2,
-          "n": 2
-        },
         {
           "kind": "retry_on_flake",
           "max_retries": 1
@@ -264,6 +278,7 @@
     }
   ],
   "topo_order": [
+    "web-static-audit",
     "web-typecheck",
     "web-build-bundle",
     "web-unit-tests",
