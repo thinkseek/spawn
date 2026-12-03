@@ -27,14 +27,29 @@ use crate::coord_cli::protected::ProtectedList;
 /// Where the feature registry is in a source's tree.
 pub(crate) const REGISTRY: &str = "docs/feature-map/registry.json";
 
+/// What a commit holds as its feature registry: its bytes, or why they
+/// are not there to read. A commit holding none, holding no regular file
+/// there, or holding one larger than a seal reads is the worker's own
+/// refusal ([`Violation::RegistryUnreadable`]); only the host failing to
+/// read at all is an error ([`Sources::registry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RegistryFile {
+    /// The registry's bytes, as the commit holds them.
+    Bytes(Vec<u8>),
+    /// The commit holds no registry a seal can read: why.
+    Unreadable(String),
+}
+
 /// Where the checks read what they read.
 pub(crate) trait Sources {
     /// The bytes stored as `digest` (a protected list), verified; none when
     /// no store holds them.
     fn object(&self, digest: &Sha256) -> Result<Option<Vec<u8>>, String>;
 
-    /// The feature registry in the commit's tree; none when it has none.
-    fn registry(&self) -> Result<Option<Vec<u8>>, String>;
+    /// The feature registry in the commit's tree, or why the commit holds
+    /// none to read. An error is the host's own (git, the store, a
+    /// deadline), never what the commit holds.
+    fn registry(&self) -> Result<RegistryFile, String>;
 }
 
 /// A broken invariant, with the paths that break it.
@@ -162,13 +177,11 @@ fn registered(
     if added.is_empty() {
         return Ok(None);
     }
-    let read = sources.registry()?;
-    let registry = read
-        .ok_or_else(|| format!("the commit has no `{REGISTRY}`"))
-        .and_then(|bytes| {
-            serde_json::from_slice::<FeatureRegistry>(&bytes)
-                .map_err(|error| format!("`{REGISTRY}` does not parse: {error}"))
-        });
+    let registry = match sources.registry()? {
+        RegistryFile::Bytes(bytes) => serde_json::from_slice::<FeatureRegistry>(&bytes)
+            .map_err(|error| format!("`{REGISTRY}` does not parse: {error}")),
+        RegistryFile::Unreadable(why) => Err(why),
+    };
     let registry = match registry {
         Ok(registry) => registry,
         Err(why) => return Ok(Some(Violation::RegistryUnreadable { why })),

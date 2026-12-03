@@ -14,7 +14,7 @@ use spawn_core::coord::{RepoPath, Sha256};
 use spawn_host::CasMerkleStore;
 use spawn_postgres::PostgresStore;
 
-use super::invariants::{REGISTRY, Sources};
+use super::invariants::{REGISTRY, RegistryFile, Sources};
 use super::seal::{CommitView, Entry};
 use crate::coord_cli::cas::digest_of;
 
@@ -188,12 +188,23 @@ impl Sources for D6Tree<'_> {
         self.read_blob(&digest_of(digest))
     }
 
-    fn registry(&self) -> Result<Option<Vec<u8>>, String> {
+    /// The registry the tree holds. What the tree holds there is the
+    /// worker's own ([`RegistryFile::Unreadable`]: none, no file, or an
+    /// object the store itself no longer holds); only the store failing
+    /// to read at all is an error.
+    fn registry(&self) -> Result<RegistryFile, String> {
         let path = RepoPath::new(REGISTRY).map_err(|error| error.to_string())?;
-        match self.entry(&path)? {
-            Some(Entry::Blob(blob)) => self.read_blob(&digest_of(&blob)),
-            Some(other) => Err(format!("`{REGISTRY}` is {}", other.kind())),
-            None => Ok(None),
-        }
+        Ok(match self.entry(&path)? {
+            Some(Entry::Blob(blob)) => match self.read_blob(&digest_of(&blob))? {
+                Some(bytes) => RegistryFile::Bytes(bytes),
+                None => {
+                    RegistryFile::Unreadable(format!("the store holds no `{REGISTRY}` ({blob})"))
+                }
+            },
+            Some(other) => {
+                RegistryFile::Unreadable(format!("`{REGISTRY}` is {}, not a file", other.kind()))
+            }
+            None => RegistryFile::Unreadable(format!("the tree holds no `{REGISTRY}`")),
+        })
     }
 }

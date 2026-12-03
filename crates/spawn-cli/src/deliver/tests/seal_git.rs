@@ -19,11 +19,11 @@ use spawn_core::coord::{
 };
 use spawn_core::id::CommitId;
 
-use super::super::invariants::{REGISTRY, Sources, Violation, added, check};
+use super::super::invariants::{REGISTRY, RegistryFile, Sources, Violation, added, check};
 use super::super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, seal};
 use super::super::seal_git::{
-    Changes, GitTree, changes, feature_slice_at, fresh_draft, holds_commit, is_ancestor, piped,
-    touched,
+    Changes, ContextAccess, GitTree, changes, feature_slice_at, fresh_draft, holds_commit,
+    is_ancestor, piped, touched,
 };
 use super::super::stub::HANDOFF;
 use super::context_files::Scratch;
@@ -38,7 +38,7 @@ fn soon() -> Instant {
 
 /// The tree of `commit` in `bare`, read within [`soon`].
 fn tree_of<'a>(bare: &'a Path, commit: &str) -> GitTree<'a> {
-    GitTree::new(bare, commit, None, soon())
+    GitTree::new(bare, commit, ContextAccess::Absent, soon())
 }
 
 /// One change a commit of [`history_of`] makes.
@@ -160,8 +160,14 @@ fn a_commit_of_a_mirror_reads_as_a_tree_of_files_directories_and_links() {
         tree.read_file(&path("src")).is_err(),
         "a directory is no file"
     );
-    // No registry in the commit: none, and no protected list without a store.
-    assert_eq!(tree.registry().expect("read"), None);
+    // No registry in the commit: what the commit holds there is its
+    // worker's own, never the host's error. No protected list, either,
+    // where no store is.
+    let unread = tree.registry().expect("read");
+    assert!(
+        matches!(&unread, RegistryFile::Unreadable(why) if why.contains("holds no")),
+        "{unread:?}"
+    );
     assert_eq!(tree.object(&blob).expect("read"), None);
     // A commit the mirror does not hold is an error, never a missing path.
     let absent = tree_of(&bare, &"0".repeat(40));
@@ -248,8 +254,8 @@ fn the_registry_of_a_commit_gives_the_slice_its_leases_fall_in() {
     assert_eq!(parsed["features"].as_array().map(Vec::len), Some(1));
     let tree = tree_of(&bare, &head);
     assert_eq!(
-        tree.registry().expect("read").as_deref(),
-        Some(registry.as_bytes())
+        tree.registry().expect("read"),
+        RegistryFile::Bytes(registry.as_bytes().to_vec())
     );
     let unleased: BTreeSet<FileLockLease> = [FileLockLease {
         path: LeasePath::Dir(path("docs/other")),
@@ -396,7 +402,7 @@ fn a_committed_spawn_file_other_than_the_handoff_is_the_tasks_own() {
             ],
         ],
     );
-    let changed = touched(&bare, &heads[0], &heads[1], 1 << 20, soon())
+    let changed = touched(&bare, None, &heads[0], &heads[1], 1 << 20, soon())
         .expect("read")
         .expect("paths");
     assert_eq!(
@@ -438,20 +444,20 @@ fn a_git_read_past_its_deadline_errs_and_an_oversized_diff_is_refused() {
     let gone = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("one second ago");
-    let past = GitTree::new(&bare, &heads[1], None, gone);
+    let past = GitTree::new(&bare, &heads[1], ContextAccess::Absent, gone);
     let read = past.entry(&path("src/fix.rs"));
     assert!(
         matches!(&read, Err(why) if why.contains("deadline")),
         "{read:?}"
     );
-    let diffed = touched(&bare, &heads[0], &heads[1], 1 << 20, gone);
+    let diffed = touched(&bare, None, &heads[0], &heads[1], 1 << 20, gone);
     assert!(
         matches!(&diffed, Err(why) if why.contains("deadline")),
         "{diffed:?}"
     );
     // Within a cap of one byte, the names of its changed paths are more
     // than a turn may hand back: refused, and the pass goes on.
-    let over = touched(&bare, &heads[0], &heads[1], 1, soon()).expect("read");
+    let over = touched(&bare, None, &heads[0], &heads[1], 1, soon()).expect("read");
     assert!(
         matches!(&over, Err(why) if why.contains("changes more paths")),
         "{over:?}"
@@ -550,9 +556,15 @@ fn branched(scratch: &Scratch) -> Branched {
 
 /// What a return changed, measured against the contract's base `base`.
 fn changed_from(mirror: &Path, base: &str, head: &str) -> Changes {
-    changes(mirror, base, &tree_of(mirror, head), None, soon())
-        .expect("read")
-        .expect("measured")
+    changes(
+        mirror,
+        base,
+        &tree_of(mirror, head),
+        ContextAccess::Absent,
+        soon(),
+    )
+    .expect("read")
+    .expect("measured")
 }
 
 /// The paths of a changed set, as text, in order.
@@ -733,6 +745,25 @@ fn a_run_is_stopped_at_its_deadline_whatever_holds_its_pipes() {
     assert_eq!(run.read(), (true, b"done".as_slice()));
 }
 
+/// A child that writes past its cap and is gone before the run is looked
+/// in on again is over its cap, never a run that ended well with nothing
+/// to show: its own drain sets that flag before it hands its output over,
+/// and the flag is read after. Read the other way round, a `diff-tree` of
+/// a huge return would report no changed path at all.
+#[test]
+fn a_fast_child_past_its_cap_is_over_it_and_no_empty_success() {
+    let child = Command::new("/bin/sh")
+        .args(["-c", "printf 12345"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("a child");
+    let run = piped(child, "writes past its cap", 1, soon()).expect("the run answers");
+    let (ended_well, out) = run.read();
+    assert!(!ended_well, "over its cap, never a success");
+    assert!(out.is_empty(), "and what it wrote is not kept: {out:?}");
+}
+
 /// A registry the host could not read at all is no violation of the
 /// worker's: the check hands back an error and the seal waits for a later
 /// pass, where a registry read but not understood refuses the draft.
@@ -749,7 +780,7 @@ fn a_registry_the_host_cannot_read_leaves_the_seal_for_a_later_pass() {
     let gone = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("one second ago");
-    let past = GitTree::new(&bare, &head, None, gone);
+    let past = GitTree::new(&bare, &head, ContextAccess::Absent, gone);
     let unread = check(&contracted.contract, &touched, &touched, &past);
     assert!(
         matches!(&unread, Err(why) if why.contains("deadline")),
@@ -765,5 +796,143 @@ fn a_registry_the_host_cannot_read_leaves_the_seal_for_a_later_pass() {
     assert!(
         matches!(read.as_slice(), [Violation::RegistryUnreadable { .. }]),
         "{read:?}"
+    );
+}
+
+/// A branched history where both sides changed one file, each on lines of
+/// its own: `main` holds `src/shared.rs` (twenty lines) and
+/// `src/base.rs`, the task's branch tip (the base its contract names)
+/// rewrites that file's first line, the main that moved since rewrites
+/// its last, and the controller's merge `M` carries both. On `M` the
+/// worker's `W` touches only `src/work.rs`; the `W2` after it also
+/// rewrites the file's tenth line.
+struct SharedLines {
+    bare: PathBuf,
+    tip: String,
+    work: String,
+    wrote_shared: String,
+}
+
+/// [`SharedLines`] built with real git in `scratch`.
+fn shared_lines(scratch: &Scratch) -> SharedLines {
+    let seed = scratch.0.join("seed");
+    let seed_text = seed.to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &seed_text]).expect("init");
+    let wrote = |name: &str, bytes: &[u8]| {
+        let file = seed.join(name);
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+        std::fs::write(&file, bytes).expect("write");
+    };
+    // One line of a file rewritten, the rest of it kept: what each side
+    // of the merge does, and what the worker does after it.
+    let edit = |name: &str, which: usize, text: &str| {
+        let file = seed.join(name);
+        let held = std::fs::read_to_string(&file).expect("read");
+        let mut lines: Vec<String> = held.lines().map(ToString::to_string).collect();
+        lines[which - 1] = text.to_string();
+        std::fs::write(&file, lines.join("\n") + "\n").expect("write");
+    };
+    let run = |arguments: &[&str]| {
+        let mut all = vec!["-C", seed_text.as_str()];
+        all.extend_from_slice(arguments);
+        git(&all).expect("git")
+    };
+    let commit = |message: &str| {
+        run(&["add", "-A"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            message,
+        ]);
+        run(&["rev-parse", "HEAD"])
+    };
+    let twenty: String = (1..=20).map(|line| format!("line {line}\n")).collect();
+    wrote("src/shared.rs", twenty.as_bytes());
+    wrote("src/base.rs", b"the base\n");
+    commit("main 0");
+    run(&["checkout", "-q", "-b", "task"]);
+    edit("src/shared.rs", 1, "line 1, as the branch tip wrote it");
+    let tip = commit("the resident's branch tip");
+    run(&["checkout", "-q", "main"]);
+    edit("src/shared.rs", 20, "line 20, as main wrote it");
+    commit("main 1");
+    run(&["checkout", "-q", "task"]);
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        "--no-gpg-sign",
+        "-q",
+        "main",
+    ]);
+    wrote("src/work.rs", b"the turn's own\n");
+    let work = commit("W");
+    edit("src/shared.rs", 10, "line 10, as the worker wrote it");
+    let wrote_shared = commit("W2");
+    let bare = scratch.0.join("mirror.git");
+    let bare_text = bare.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &seed_text, &bare_text]).expect("a bare clone");
+    SharedLines {
+        bare,
+        tip,
+        work,
+        wrote_shared,
+    }
+}
+
+/// A file both sides of the controller's merge changed, each on lines of
+/// its own, is no change of the worker's turn: what the task touched is
+/// what its return holds over the very merge the controller made, so the
+/// merge of two disjoint edits is neither side's doing and the turn keeps
+/// its one leased file. The worker's own edit of that file is its own
+/// change, and outside its lease it is refused.
+#[test]
+fn a_clean_merge_of_disjoint_lines_is_no_change_of_the_turn() {
+    let scratch = Scratch::new("seal-git-merged-lines");
+    let repo = shared_lines(&scratch);
+    let changed = changed_from(&repo.bare, &repo.tip, &repo.work);
+    assert_eq!(
+        names(&changed.touched),
+        ["src/work.rs"],
+        "`src/shared.rs` merged clean: neither side's lines are the turn's"
+    );
+    assert_eq!(names(&changed.added), ["src/work.rs"]);
+    let mut held = super::stub::held(612, None);
+    held.contract.leases = [FileLockLease {
+        path: LeasePath::File(path("src/work.rs")),
+        mode: LeaseMode::Exclusive,
+    }]
+    .into();
+    held.contract.invariants = [Invariant::LeasesRespected].into();
+    let turn = tree_of(&repo.bare, &repo.work);
+    assert!(
+        check(&held.contract, &changed.touched, &changed.added, &turn)
+            .expect("checked")
+            .is_empty(),
+        "the turn keeps its lease"
+    );
+    // The worker's own edit of that file, after the same merge, is its
+    // own change and nobody else's.
+    let own = changed_from(&repo.bare, &repo.tip, &repo.wrote_shared);
+    assert_eq!(names(&own.touched), ["src/shared.rs", "src/work.rs"]);
+    assert_eq!(names(&own.added), ["src/work.rs"]);
+    let after = tree_of(&repo.bare, &repo.wrote_shared);
+    let violations = check(&held.contract, &own.touched, &own.added, &after).expect("checked");
+    let [Violation::OutsideLeases { paths }] = violations.as_slice() else {
+        panic!("outside its leases: {violations:?}");
+    };
+    assert_eq!(
+        paths.iter().map(RepoPath::as_str).collect::<Vec<_>>(),
+        ["src/shared.rs"]
     );
 }

@@ -13121,6 +13121,28 @@ begin
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
     end if;
 
+    -- Phase 2A: a successor carries its predecessor's context pack. A
+    -- contracted task's agent is given its contract and its records as a
+    -- pack (`inputs.context_digest`, the pack itself among
+    -- `artifact_urls`), and `spawn_node_admits` places such a job only on
+    -- a node that unpacks one. A recovery spec that drops that digest, or
+    -- names another, would run the recovered turn without the task's own
+    -- contract: refused here, before anything is fenced and with zero
+    -- mutation. A contracted task recovered with no pack at all is
+    -- refused likewise, whatever its predecessor carried.
+    if (v_old.spec #>> '{inputs,context_digest}') is not null
+       and (v_spec #>> '{inputs,context_digest}')
+           is distinct from (v_old.spec #>> '{inputs,context_digest}') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'context_digest');
+    end if;
+    if v_old.task_id is not null
+       and (v_spec #>> '{inputs,context_digest}') is null
+       and exists (select 1 from coord_contracts c where c.task = v_old.task_id) then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'context_digest');
+    end if;
+
     -- R3-2: the pin carried inside `p_recovery_spec` must be a JSON string
     -- (or JSON null) and non-empty; when the explicit parameter is also
     -- present the two must name the same node. The effective pin is the

@@ -1148,10 +1148,17 @@ impl Store {
         Ok(())
     }
 
-    /// Remove `pins/<owner>/<name>`; a missing pin is no error.
+    /// Remove `pins/<owner>/<name>`; a missing pin is no error. Taken
+    /// under the pin/GC lock, as [`Store::pin`] and [`Store::pin_add`]
+    /// are: an unpin that landed between `pin_add`'s read of a pin and
+    /// its replacement would be undone by that replacement, and no GC
+    /// pass sees a pin half-removed. Never called while that lock is
+    /// already held (`spawn-cli`'s IPC pin writer holds it and writes the
+    /// pin file itself for the same reason).
     pub fn unpin(&self, owner: &str, name: &str) -> Result<(), CasError> {
         check_name("pin owner", owner)?;
         check_name("pin name", name)?;
+        let _lock = self.lock_gc()?;
         remove_missing_ok(&self.root.join("pins").join(owner).join(name))?;
         Ok(())
     }

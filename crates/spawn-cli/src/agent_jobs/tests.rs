@@ -855,7 +855,7 @@ impl World {
 
     /// [`Self::contract`] whose bundle names `decisions` too.
     fn contract(&self, leases: &[FileLockLease], stored: bool) -> spawn_postgres::HeldContract {
-        self.contract_naming(leases, stored, &[])
+        self.contract_naming(leases, stored, &[], &[Invariant::LeasesRespected])
     }
 
     /// The task contracted on its source (Phase 2A), holding `leases`
@@ -867,6 +867,7 @@ impl World {
         leases: &[FileLockLease],
         stored: bool,
         decisions: &[spawn_core::coord::Sha256],
+        invariants: &[Invariant],
     ) -> spawn_postgres::HeldContract {
         let cas = self.cas();
         let mission = self.facts().mission_id;
@@ -884,7 +885,7 @@ impl World {
         contract.mission = mission;
         contract.source = Text::new(self.source.as_str()).expect("a source");
         contract.leases = leases.iter().cloned().collect();
-        contract.invariants = [Invariant::LeasesRespected].into();
+        contract.invariants = invariants.iter().cloned().collect();
         contract.context.bundle = if stored {
             cas.put(&bundle).expect("the bundle")
         } else {
@@ -2020,6 +2021,160 @@ fn a_return_behind_its_delivery_base_is_refused_and_never_sealed() {
     );
 }
 
+/// A registry the returned commit holds as no file a seal can read — a
+/// symlink, or one larger than a seal reads — refuses the return and
+/// tells its worker. Only git itself failing is the host's own error, so
+/// a commit like this is never retried forever against the same mirror.
+#[test]
+fn a_registry_that_is_no_readable_file_refuses_the_return() {
+    for link in [true, false] {
+        let world = World::new(
+            if link {
+                "registry_link"
+            } else {
+                "registry_big"
+            },
+            "Fix the parser.",
+        );
+        let contract = world.contract_naming(
+            &[dir_lease("src")],
+            true,
+            &[],
+            &[Invariant::RegistryCoversFiles],
+        );
+        let mirror = world.mirror();
+        let mirror_path = mirror.to_string_lossy().to_string();
+        let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+        let clone = world.dir.0.join("registry-work");
+        let path = clone.to_string_lossy().to_string();
+        git(&["clone", "-q", &world.source, &path]);
+        git(&["-C", &path, "checkout", "-q", "-b", "registry"]);
+        let wrote = |name: &str, bytes: &[u8]| {
+            let file = clone.join(name);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+            std::fs::write(file, bytes).expect("write");
+        };
+        // A file it added, so the registry is read at all, and the
+        // handoff it wrote for this delivery.
+        wrote("src/fix.rs", b"pub fn fixed() {}\n");
+        wrote(
+            ".spawn/handoff.json",
+            handoff_draft(&contract, "Fixed the parser.").as_bytes(),
+        );
+        let registry = clone.join("docs/feature-map/registry.json");
+        std::fs::create_dir_all(registry.parent().expect("a parent")).expect("dirs");
+        if link {
+            std::os::unix::fs::symlink("../../src/fix.rs", &registry).expect("a symlink");
+        } else {
+            // Over `MAX_SEAL_BLOB_BYTES`, what a seal reads of any one
+            // file (`deliver::seal`).
+            std::fs::write(&registry, vec![b'x'; 4 * 1024 * 1024 + 1]).expect("write");
+        }
+        commit_in(&path, "the worker's turn");
+        let head = git(&["-C", &path, "rev-parse", "HEAD"]);
+        git(&["-C", &path, "push", "-q", &world.source, "registry"]);
+        git(&[
+            "--git-dir",
+            &mirror_path,
+            "fetch",
+            "-q",
+            &world.source,
+            "+refs/heads/registry:refs/heads/registry",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let report = crate::deliver::remote_report(
+            &world.store,
+            &world.root(),
+            &mirror,
+            world.task,
+            Some(main.as_str()),
+            &head,
+            deadline,
+        );
+        assert!(
+            matches!(&report, Ok(RemoteReport::Refused(why)) if why.contains("feature registry")),
+            "{link}: {report:?}"
+        );
+        assert!(world.records("task.reported").is_empty(), "never sealed");
+    }
+}
+
+/// A context store that is there and cannot be opened is the host's own
+/// failure: a contract whose protected list is read through it leaves the
+/// return for a later pass, and is never refused for a list nobody could
+/// have read. With the store open, the very same return is refused and
+/// its worker told.
+#[test]
+fn a_context_store_that_cannot_be_opened_leaves_the_return_for_a_later_pass() {
+    let world = World::new("store_unopenable", "Fix the parser.");
+    let list = spawn_core::coord::Sha256::of(b"a protected list no store holds");
+    let contract = world.contract_naming(
+        &[dir_lease("src")],
+        true,
+        &[],
+        &[Invariant::ProtectedPathsUntouched { list }],
+    );
+    let mirror = world.mirror();
+    let mirror_path = mirror.to_string_lossy().to_string();
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+    let clone = world.dir.0.join("protected-work");
+    let path = clone.to_string_lossy().to_string();
+    git(&["clone", "-q", &world.source, &path]);
+    git(&["-C", &path, "checkout", "-q", "-b", "protected"]);
+    let wrote = |name: &str, bytes: &[u8]| {
+        let file = clone.join(name);
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("dirs");
+        std::fs::write(file, bytes).expect("write");
+    };
+    wrote("src/fix.rs", b"pub fn fixed() {}\n");
+    wrote(
+        ".spawn/handoff.json",
+        handoff_draft(&contract, "Fixed the parser.").as_bytes(),
+    );
+    commit_in(&path, "the worker's turn");
+    let head = git(&["-C", &path, "rev-parse", "HEAD"]);
+    git(&["-C", &path, "push", "-q", &world.source, "protected"]);
+    git(&[
+        "--git-dir",
+        &mirror_path,
+        "fetch",
+        "-q",
+        &world.source,
+        "+refs/heads/protected:refs/heads/protected",
+    ]);
+    let report = || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        crate::deliver::remote_report(
+            &world.store,
+            &world.root(),
+            &mirror,
+            world.task,
+            Some(main.as_str()),
+            &head,
+            deadline,
+        )
+    };
+    // The store is open and holds no such list: the worker is told.
+    let told = report();
+    assert!(
+        matches!(&told, Ok(RemoteReport::Refused(why)) if why.contains("protected list")),
+        "{told:?}"
+    );
+    // The store's own directory replaced by a file: it is configured and
+    // cannot be opened, which is the host's error and no answer at all.
+    let dir = crate::config::D6RuntimeConfig::from_env()
+        .expect("the D6 settings")
+        .effective_cas_dir(&world.root());
+    std::fs::remove_dir_all(&dir).expect("the store goes");
+    std::fs::write(&dir, b"not a store\n").expect("a file in its place");
+    let unopened = report();
+    assert!(
+        matches!(&unopened, Err(why) if why.contains("context store")),
+        "{unopened:?}"
+    );
+    assert!(world.records("task.reported").is_empty(), "never sealed");
+}
+
 /// A sealed handoff holding credential-shaped text is refused before
 /// anything is kept: a person is told, and the context store holds none of
 /// what it cites.
@@ -2185,7 +2340,12 @@ fn a_contracted_revision_is_redispatched_with_its_context_pack() {
 fn a_decision_evicted_since_the_contract_is_restored_from_the_log() {
     let world = World::new("decision_restored", "Fix the parser.");
     let decision = world.decide("Seal every remote handoff.");
-    let contract = world.contract_naming(&[dir_lease("src")], true, &[decision]);
+    let contract = world.contract_naming(
+        &[dir_lease("src")],
+        true,
+        &[decision],
+        &[Invariant::LeasesRespected],
+    );
     let entry = format!("records/{}.json", {
         let text = decision.to_string();
         text.strip_prefix("sha256:").expect("a sha256").to_string()

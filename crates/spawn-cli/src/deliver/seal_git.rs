@@ -25,10 +25,10 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -39,9 +39,9 @@ use spawn_core::coord::{
 use spawn_core::id::CommitId;
 use spawn_postgres::PostgresStore;
 
-use super::context_files::context_store;
+use super::context_files::{context_dir, context_store};
 use super::context_pack::{Record, feature_slice};
-use super::invariants::{self, REGISTRY, Sources, Violation};
+use super::invariants::{self, REGISTRY, RegistryFile, Sources, Violation};
 use super::seal::{
     CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, parse_draft, seal,
 };
@@ -68,6 +68,61 @@ const POLL: Duration = Duration::from_millis(5);
 /// How long a pipe is drained for once git is gone: a descendant that
 /// still holds one open is let go rather than waited on.
 const PIPE_DRAIN_CAP: Duration = Duration::from_millis(250);
+
+/// How many scratch object directories this process has made.
+static MERGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Where a write-free merge puts the objects it builds: a directory of
+/// this process's own, whose `info/alternates` names the mirror's
+/// objects, so git reads everything it needs from the mirror and writes
+/// the tree it builds here. Removed whole when it is dropped, however the
+/// run it was made for ended.
+pub(super) struct MergeObjects {
+    /// The directory git writes to (`GIT_OBJECT_DIRECTORY`).
+    dir: PathBuf,
+    /// The mirror's own objects, read through
+    /// (`GIT_ALTERNATE_OBJECT_DIRECTORIES` and `info/alternates`).
+    alternate: PathBuf,
+}
+
+impl MergeObjects {
+    /// A scratch object directory reading `mirror`'s objects, made fresh:
+    /// a path something already holds is never taken over.
+    fn beside(mirror: &Path) -> Result<Self, String> {
+        let alternate = std::fs::canonicalize(mirror.join("objects"))
+            .map_err(|error| format!("the objects of {}: {error}", mirror.display()))?;
+        let dir = loop {
+            let seq = MERGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("spawn-merge-{}-{seq:x}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("make {}: {error}", dir.display())),
+            }
+        };
+        let made = std::fs::create_dir(dir.join("info")).and_then(|()| {
+            let mut line = alternate.clone().into_os_string();
+            line.push("\n");
+            std::fs::write(dir.join("info").join("alternates"), line.as_encoded_bytes())
+        });
+        let objects = Self { dir, alternate };
+        match made {
+            Ok(()) => Ok(objects),
+            Err(error) => Err(format!(
+                "name {} as the objects of {}: {error}",
+                objects.alternate.display(),
+                objects.dir.display()
+            )),
+        }
+    }
+}
+
+impl Drop for MergeObjects {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 /// What a bounded git read handed back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,22 +151,28 @@ fn stop(child: &mut Child) {
 }
 
 /// `reader` read to its end, at most `cap` bytes; `over` is set, and
-/// reading stops, past that. What was read.
-fn read_capped(mut reader: impl std::io::Read, cap: usize, over: &AtomicBool) -> Vec<u8> {
+/// reading stops, past that. What was read, where a pipe that could not
+/// be read at all is an error of its own: a short read is never taken for
+/// the whole of a run's output.
+fn read_capped(
+    mut reader: impl std::io::Read,
+    cap: usize,
+    over: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     let mut buffer = vec![0u8; CHUNK];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return bytes,
+            Ok(0) => return Ok(bytes),
             Ok(read) => {
                 if bytes.len() + read > cap {
                     over.store(true, Ordering::Relaxed);
-                    return bytes;
+                    return Ok(bytes);
                 }
                 bytes.extend_from_slice(&buffer[..read]);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return bytes,
+            Err(error) => return Err(format!("read git output: {error}")),
         }
     }
 }
@@ -125,8 +186,9 @@ struct Drained {
     /// Set once more than the cap was written: the run may be stopped
     /// there, before it writes the rest.
     over: Arc<AtomicBool>,
-    /// What was read, handed over once the pipe ends.
-    pipe: Receiver<Vec<u8>>,
+    /// What was read, handed over once the pipe ends, or why it could
+    /// not be.
+    pipe: Receiver<Result<Vec<u8>, String>>,
 }
 
 /// `reader` drained within `cap` on a thread of its own, so a git that
@@ -134,7 +196,7 @@ struct Drained {
 /// nobody reads.
 fn drain(reader: impl std::io::Read + Send + 'static, cap: usize) -> Drained {
     let over = Arc::new(AtomicBool::new(false));
-    let (send, pipe) = sync_channel::<Vec<u8>>(1);
+    let (send, pipe) = sync_channel::<Result<Vec<u8>, String>>(1);
     let flag = Arc::clone(&over);
     std::thread::spawn(move || {
         let _ = send.send(read_capped(reader, cap, &flag));
@@ -145,7 +207,7 @@ fn drain(reader: impl std::io::Read + Send + 'static, cap: usize) -> Drained {
 impl Drained {
     /// What was read, waited for until `until` only: a pipe a descendant
     /// of the run still holds open is never waited on past it.
-    fn taken(&self, until: Instant) -> Option<Vec<u8>> {
+    fn taken(&self, until: Instant) -> Option<Result<Vec<u8>, String>> {
         self.pipe
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .ok()
@@ -254,10 +316,33 @@ pub(super) fn piped(
             "git {named} left its output held open past its deadline"
         ));
     };
+    // Its own drain sets the flag before it hands its output over, so the
+    // flag is read here, after that: a run that wrote past its cap and
+    // ended before [`waited`] looked in on it again is over its cap, not
+    // a run that ended well with nothing to show.
+    let ended = if out.over.load(Ordering::Relaxed) {
+        Ended::Over
+    } else {
+        ended
+    };
+    let over = matches!(ended, Ended::Over);
+    let read = match read {
+        Ok(read) => read,
+        // Over its cap: what it wrote is not kept whatever the pipe did.
+        Err(_) if over => Vec::new(),
+        Err(why) => return Err(format!("git {named}: {why}")),
+    };
+    // A pipe that could not be read is said in its place, so a run that
+    // ended badly is never reported with nothing said.
+    let said = match err.taken(until) {
+        Some(Ok(said)) => said,
+        Some(Err(why)) => why.into_bytes(),
+        None => Vec::new(),
+    };
     Ok(Run {
         ended,
         out: read,
-        err: err.taken(until).unwrap_or_default(),
+        err: said,
     })
 }
 
@@ -265,8 +350,17 @@ pub(super) fn piped(
 /// controller runs git, read only, read and waited for within `cap` and
 /// `deadline` ([`piped`]). A git that could not run, or had no time left
 /// to start, is an error too.
+///
+/// With `objects`, the run writes the objects it builds there and reads
+/// the mirror's through it ([`MergeObjects`]), so a run that builds a
+/// tree leaves the mirror exactly as it is. Neither git command clears
+/// the environment (`spawn_host::git_command` sets `LC_ALL` and removes
+/// `LANGUAGE`; [`crate::sources::controller_git`] adds the protocol
+/// allowance and an empty standard input), so both variables reach git
+/// as they are set here.
 fn git_run(
     mirror: &Path,
+    objects: Option<&MergeObjects>,
     arguments: &[&str],
     cap: usize,
     deadline: Instant,
@@ -278,11 +372,18 @@ fn git_run(
             mirror.display()
         ));
     }
-    let child = crate::sources::controller_git()
+    let mut command = crate::sources::controller_git();
+    command
         .arg("--literal-pathspecs")
         .arg("--git-dir")
         .arg(mirror)
-        .args(arguments)
+        .args(arguments);
+    if let Some(objects) = objects {
+        command
+            .env("GIT_OBJECT_DIRECTORY", &objects.dir)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects.alternate);
+    }
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -295,12 +396,13 @@ fn git_run(
 /// that ended without success is an error, with what it said.
 fn git_bytes(
     mirror: &Path,
+    objects: Option<&MergeObjects>,
     arguments: &[&str],
     cap: usize,
     deadline: Instant,
 ) -> Result<Bounded, String> {
     let named = arguments.first().copied().unwrap_or_default();
-    let run = git_run(mirror, arguments, cap, deadline)?;
+    let run = git_run(mirror, objects, arguments, cap, deadline)?;
     match run.ended {
         Ended::Over => Ok(Bounded::Over),
         Ended::Status(status) if status.success() => Ok(Bounded::Read(run.out)),
@@ -318,6 +420,7 @@ fn git_bytes(
 pub(super) fn holds_commit(mirror: &Path, commit: &str, deadline: Instant) -> Result<bool, String> {
     let run = git_run(
         mirror,
+        None,
         &["cat-file", "-t", commit],
         LISTING_BYTES_CAP,
         deadline,
@@ -347,6 +450,7 @@ pub(super) fn is_ancestor(
 ) -> Result<bool, String> {
     let run = git_run(
         mirror,
+        None,
         &["merge-base", "--is-ancestor", ancestor, descendant],
         LISTING_BYTES_CAP,
         deadline,
@@ -369,14 +473,26 @@ pub(super) fn is_ancestor(
 /// Where `a` and `b` meet in `mirror` (`git merge-base`): the commit, as
 /// 40 lowercase hex.
 fn merge_base(mirror: &Path, a: &str, b: &str, deadline: Instant) -> Result<String, String> {
-    let found = git_bytes(mirror, &["merge-base", a, b], LISTING_BYTES_CAP, deadline)?
-        .whole("merge-base", LISTING_BYTES_CAP)?;
+    let found = git_bytes(
+        mirror,
+        None,
+        &["merge-base", a, b],
+        LISTING_BYTES_CAP,
+        deadline,
+    )?
+    .whole("merge-base", LISTING_BYTES_CAP)?;
     let commit = String::from_utf8_lossy(&found).trim().to_string();
-    if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if is_object_name(&commit) {
         Ok(commit)
     } else {
         Err(format!("git merge-base of {a} and {b} said {commit:?}"))
     }
+}
+
+/// Whether `name` is an object name git wrote: 40 hex digits, or 64 of
+/// them in a repository git keeps as sha256.
+fn is_object_name(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether `size` bytes are within `cap`.
@@ -415,7 +531,8 @@ fn stream_blob(
     // time, so a git that stalls mid-blob is waited for until the deadline
     // only, never forever, and the sink stays here (it hashes, or holds a
     // bounded record).
-    let (send, recv) = sync_channel::<Vec<u8>>(2);
+    let (send, recv) = sync_channel::<Result<Vec<u8>, String>>(2);
+    let blob = oid.to_string();
     std::thread::spawn(move || {
         let mut reader = stdout;
         let mut buffer = vec![0u8; CHUNK];
@@ -423,12 +540,17 @@ fn stream_blob(
             match reader.read(&mut buffer) {
                 Ok(0) => return,
                 Ok(read) => {
-                    if send.send(buffer[..read].to_vec()).is_err() {
+                    if send.send(Ok(buffer[..read].to_vec())).is_err() {
                         return;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return,
+                // Said in place of the rest: a blob read this far and no
+                // further is never handed over as the whole of it.
+                Err(error) => {
+                    let _ = send.send(Err(format!("read git cat-file blob {blob}: {error}")));
+                    return;
+                }
             }
         }
     });
@@ -439,13 +561,14 @@ fn stream_blob(
             break Err(format!("git cat-file blob {oid} ran past its deadline"));
         }
         match recv.recv_timeout(left) {
-            Ok(chunk) => {
+            Ok(Ok(chunk)) => {
                 total += chunk.len();
                 if total > cap {
                     break Err(format!("blob {oid} is over {cap} bytes"));
                 }
                 sink(&chunk);
             }
+            Ok(Err(why)) => break Err(why),
             Err(RecvTimeoutError::Timeout) => {
                 break Err(format!("git cat-file blob {oid} ran past its deadline"));
             }
@@ -539,13 +662,29 @@ impl Found {
     }
 }
 
+/// How a tree reaches the host's context store, where a contract's
+/// protected lists are: open, there and not opened, or none at all. Told
+/// apart because only the middle one is the host's own failure: a list
+/// read through a store that could not be opened is an error the pass
+/// tries again, never a violation its worker is refused for, and a host
+/// with no store at all holds no such object to begin with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ContextAccess<'a> {
+    /// The store, open.
+    Open(&'a ContextCas),
+    /// A store is configured and could not be opened: why.
+    Unopened(&'a str),
+    /// No store is there: every read of one is none.
+    Absent,
+}
+
 /// The tree of one commit in a bare mirror, every git run of it bounded by
 /// the deadline the collection gave.
 pub(crate) struct GitTree<'a> {
     mirror: &'a Path,
     commit: String,
     /// The context store a protected list is read from.
-    cas: Option<&'a ContextCas>,
+    cas: ContextAccess<'a>,
     /// When every git run of this tree must be over.
     deadline: Instant,
     /// Every blob hashed, by the sha256 of its bytes: its object id and
@@ -560,7 +699,7 @@ impl<'a> GitTree<'a> {
     pub(crate) fn new(
         mirror: &'a Path,
         commit: &str,
-        cas: Option<&'a ContextCas>,
+        cas: ContextAccess<'a>,
         deadline: Instant,
     ) -> Self {
         Self {
@@ -576,6 +715,7 @@ impl<'a> GitTree<'a> {
     fn listed(&self, path: &str) -> Result<Option<Listed>, String> {
         let listed = git_bytes(
             self.mirror,
+            None,
             &["ls-tree", "-l", "-z", &self.commit, "--", path],
             LISTING_BYTES_CAP,
             self.deadline,
@@ -716,17 +856,43 @@ impl CommitView for GitTree<'_> {
 }
 
 impl Sources for GitTree<'_> {
-    /// A protected list, from the context store a contract put it in.
+    /// A protected list, from the context store a contract put it in: a
+    /// store that is there and could not be opened is the host's own
+    /// error, so the pass tries again instead of refusing the return for
+    /// a list nobody could have read.
     fn object(&self, digest: &Sha256) -> Result<Option<Vec<u8>>, String> {
         match self.cas {
-            Some(cas) => cas.get(digest),
-            None => Ok(None),
+            ContextAccess::Open(cas) => cas.get(digest),
+            ContextAccess::Absent => Ok(None),
+            ContextAccess::Unopened(why) => Err(format!("open the context store: {why}")),
         }
     }
 
-    fn registry(&self) -> Result<Option<Vec<u8>>, String> {
+    /// The registry the commit holds. What the commit holds there is the
+    /// worker's own ([`RegistryFile::Unreadable`]: none, no regular file,
+    /// or larger than a seal reads); only git itself failing is an error.
+    fn registry(&self) -> Result<RegistryFile, String> {
         let path = RepoPath::new(REGISTRY).map_err(|error| error.to_string())?;
-        self.read_file(&path)
+        let commit = &self.commit;
+        Ok(match self.find(&path)? {
+            Some(Found::File { oid, size }) if fits(size, MAX_SEAL_BLOB_BYTES) => {
+                RegistryFile::Bytes(read_blob(
+                    self.mirror,
+                    &oid,
+                    MAX_SEAL_BLOB_BYTES,
+                    self.deadline,
+                )?)
+            }
+            Some(Found::File { size, .. }) => RegistryFile::Unreadable(format!(
+                "`{REGISTRY}` is {size} bytes in the commit {commit}, over the \
+                 {MAX_SEAL_BLOB_BYTES} a seal reads"
+            )),
+            Some(other) => RegistryFile::Unreadable(format!(
+                "`{REGISTRY}` is {} in the commit {commit}, not a file",
+                other.kind()
+            )),
+            None => RegistryFile::Unreadable(format!("the commit {commit} holds no `{REGISTRY}`")),
+        })
     }
 }
 
@@ -751,10 +917,17 @@ fn measured_from(
     mirror: &Path,
     from: &str,
     turn: &GitTree<'_>,
-    cas: Option<&ContextCas>,
+    cas: ContextAccess<'_>,
     deadline: Instant,
 ) -> Result<Result<Changes, String>, String> {
-    let touched = match touched(mirror, from, &turn.commit, DIFF_TREE_BYTES_CAP, deadline)? {
+    let touched = match touched(
+        mirror,
+        None,
+        from,
+        &turn.commit,
+        DIFF_TREE_BYTES_CAP,
+        deadline,
+    )? {
         Ok(touched) => touched,
         Err(why) => return Ok(Err(why)),
     };
@@ -763,19 +936,87 @@ fn measured_from(
     Ok(Ok(Changes { touched, added }))
 }
 
-/// The paths `mirror` changes from `from` to `to`, where more of them than
-/// one diff may hand back is the host's own error: the controller's own
-/// history, never a worker's return, is read this way.
-fn history_touched(
+/// What the controller's own merge of two commits builds: the merged
+/// tree, and the paths the merge conflicts on.
+struct Merged {
+    tree: String,
+    conflicted: BTreeSet<RepoPath>,
+}
+
+/// The merge of `main_mb` into the contract's base `contract_base` in
+/// `mirror`, made again here and read only (`git merge-tree
+/// --write-tree`, a real merge): the tree it builds goes to `objects` and
+/// the mirror receives nothing. Exit 0 is a clean merge and exit 1 one
+/// with conflicts, whose paths follow the tree (its own
+/// `.spawn/handoff.json` left out, as a diff leaves it out); any other
+/// status, more output than the cap, a name that is no repository path,
+/// and a tree that is no object name are all the host's own error, since
+/// this is the controller's own merge and no worker's return.
+fn merge_tree(
     mirror: &Path,
-    from: &str,
-    to: &str,
+    objects: &MergeObjects,
+    contract_base: &str,
+    main_mb: &str,
     deadline: Instant,
-) -> Result<BTreeSet<RepoPath>, String> {
-    match touched(mirror, from, to, DIFF_TREE_BYTES_CAP, deadline)? {
-        Ok(paths) => Ok(paths),
-        Err(why) => Err(format!("the controller's history {from}..{to}: {why}")),
+) -> Result<Merged, String> {
+    let named = format!(
+        "merge-tree of {contract_base} and {main_mb} in {}",
+        mirror.display()
+    );
+    let run = git_run(
+        mirror,
+        Some(objects),
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            contract_base,
+            main_mb,
+        ],
+        DIFF_TREE_BYTES_CAP,
+        deadline,
+    )?;
+    let clean = match run.ended {
+        Ended::Status(status) if status.success() => true,
+        Ended::Status(status) if status.code() == Some(1) => false,
+        Ended::Status(status) => {
+            return Err(format!("git {named} ended {status}: {}", run.said()));
+        }
+        Ended::Over => {
+            return Err(format!(
+                "git {named} wrote more than {DIFF_TREE_BYTES_CAP} bytes"
+            ));
+        }
+    };
+    // `<tree> NUL` alone when it merged clean; otherwise the conflicted
+    // paths follow it and an empty name ends them, git's own
+    // informational messages coming after that.
+    let mut parts = run.out.split(|byte| *byte == 0);
+    let tree = parts
+        .next()
+        .map(|part| String::from_utf8_lossy(part).trim().to_string())
+        .unwrap_or_default();
+    if !is_object_name(&tree) {
+        return Err(format!("git {named} said {tree:?}"));
     }
+    let mut conflicted = BTreeSet::new();
+    if !clean {
+        for part in parts {
+            if part.is_empty() {
+                break;
+            }
+            let text = std::str::from_utf8(part)
+                .map_err(|_| format!("git {named} named a path that is not UTF-8"))?;
+            if text == HANDOFF {
+                continue;
+            }
+            let path = RepoPath::new(text)
+                .map_err(|error| format!("git {named} named `{text}`: {error}"))?;
+            conflicted.insert(path);
+        }
+    }
+    Ok(Merged { tree, conflicted })
 }
 
 /// The paths in both `left` and `right`.
@@ -786,35 +1027,38 @@ fn shared(left: &BTreeSet<RepoPath>, right: &BTreeSet<RepoPath>) -> BTreeSet<Rep
 /// What the return `turn` changed where its contract's base `contract_base`
 /// and the main it met (`main_mb`) have diverged: the task started on a
 /// branch ahead of main, and the controller merged a main that had moved
-/// since into its work. Neither side's own changes are the task's, so the
-/// paths kept are those the return changed against both (its own work),
-/// those it changed against its contract's base that the branch had
-/// changed before it (it edited or reverted one of those), and those it
-/// changed against main that main had moved (likewise). A file added is
-/// one neither side holds a leaf at.
+/// since into its work. What the task changed is what its return holds
+/// over the merge of those two sides — the very merge the controller
+/// made — so neither side's own changes are the task's, and two changes
+/// to one file that merged cleanly (each side's own lines of it) are
+/// neither. The merge is made again here and read only ([`merge_tree`]:
+/// its tree goes to a scratch object directory, the mirror receives
+/// nothing). A path the merge conflicts on holds no one merged side, so
+/// it counts among the return's own changes. A file added is one neither
+/// side holds a leaf at.
 fn measured_across(
     mirror: &Path,
     contract_base: &str,
     main_mb: &str,
     turn: &GitTree<'_>,
-    cas: Option<&ContextCas>,
+    cas: ContextAccess<'_>,
     deadline: Instant,
 ) -> Result<Result<Changes, String>, String> {
     let head = turn.commit.as_str();
-    let from_contract = match touched(mirror, contract_base, head, DIFF_TREE_BYTES_CAP, deadline)? {
+    let objects = MergeObjects::beside(mirror)?;
+    let merged = merge_tree(mirror, &objects, contract_base, main_mb, deadline)?;
+    let mut touched = match touched(
+        mirror,
+        Some(&objects),
+        &merged.tree,
+        head,
+        DIFF_TREE_BYTES_CAP,
+        deadline,
+    )? {
         Ok(paths) => paths,
         Err(why) => return Ok(Err(why)),
     };
-    let from_main = match touched(mirror, main_mb, head, DIFF_TREE_BYTES_CAP, deadline)? {
-        Ok(paths) => paths,
-        Err(why) => return Ok(Err(why)),
-    };
-    let began = merge_base(mirror, contract_base, main_mb, deadline)?;
-    let prior_branch = history_touched(mirror, &began, contract_base, deadline)?;
-    let moved_main = history_touched(mirror, &began, main_mb, deadline)?;
-    let mut touched = shared(&from_contract, &from_main);
-    touched.extend(shared(&from_contract, &prior_branch));
-    touched.extend(shared(&from_main, &moved_main));
+    touched.extend(merged.conflicted);
     let branch_tree = GitTree::new(mirror, contract_base, cas, deadline);
     let main_tree = GitTree::new(mirror, main_mb, cas, deadline);
     let added = shared(
@@ -844,7 +1088,7 @@ pub(super) fn changes(
     mirror: &Path,
     contract_base: &str,
     turn: &GitTree<'_>,
-    cas: Option<&ContextCas>,
+    cas: ContextAccess<'_>,
     deadline: Instant,
 ) -> Result<Result<Changes, String>, String> {
     let head = turn.commit.as_str();
@@ -916,7 +1160,18 @@ pub(crate) fn remote_report(
              `{HANDOFF}` with its work for each delivery"
         )));
     }
-    let cas = context_store(root).ok();
+    let opened = context_store(root);
+    // A host with no context store at all holds no object a contract
+    // could name: every read of one is none, as before. One that is
+    // configured and could not be opened is the host's own failure, so
+    // the lists read through it are errors a later pass tries again.
+    let cas = match &opened {
+        Ok(cas) => ContextAccess::Open(cas),
+        Err(why) => match context_dir(root) {
+            Ok(dir) if !dir.exists() => ContextAccess::Absent,
+            _ => ContextAccess::Unopened(why.as_str()),
+        },
+    };
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
         .map_err(|error| error.to_string())?;
     // A return that does not descend from the base it was delivered on
@@ -930,14 +1185,14 @@ pub(crate) fn remote_report(
              an unchanged conflicted return commits no resolution"
         )));
     }
-    let turn = GitTree::new(mirror, head, cas.as_ref(), deadline);
-    let delivered = GitTree::new(mirror, base, None, deadline);
+    let turn = GitTree::new(mirror, head, cas, deadline);
+    let delivered = GitTree::new(mirror, base, ContextAccess::Absent, deadline);
     let draft = match fresh_draft(&turn, &delivered)? {
         Ok(draft) => draft,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
     let contract_base = contracted.contract.base.commit.as_str();
-    let changed = match changes(mirror, contract_base, &turn, cas.as_ref(), deadline)? {
+    let changed = match changes(mirror, contract_base, &turn, cas, deadline)? {
         Ok(changed) => changed,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
@@ -967,7 +1222,7 @@ pub(crate) fn remote_report(
     if let Err(error) = spawn_postgres::credential_free("handoff", &packet) {
         return Ok(RemoteReport::Refused(error.to_string()));
     }
-    if let Some(cas) = &cas
+    if let ContextAccess::Open(cas) = cas
         && let Err(error) = keep_sealed(cas, task, &packet, &turn)
     {
         eprintln!(
@@ -1035,6 +1290,7 @@ pub(super) fn fresh_draft(
 /// path names ([`DIFF_TREE_BYTES_CAP`] for a return).
 pub(super) fn touched(
     mirror: &Path,
+    objects: Option<&MergeObjects>,
     from: &str,
     head: &str,
     cap: usize,
@@ -1042,10 +1298,12 @@ pub(super) fn touched(
 ) -> Result<Result<BTreeSet<RepoPath>, String>, String> {
     let read = git_bytes(
         mirror,
+        objects,
         &[
             "diff-tree",
             "-r",
             "-z",
+            "--no-commit-id",
             "--no-renames",
             "--name-only",
             from,
@@ -1126,7 +1384,7 @@ pub(crate) fn feature_slice_at(
 ) -> Option<Record> {
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline).ok()?;
     let path = RepoPath::new(REGISTRY).ok()?;
-    let registry = GitTree::new(mirror, commit, None, deadline)
+    let registry = GitTree::new(mirror, commit, ContextAccess::Absent, deadline)
         .read_file(&path)
         .ok()??;
     feature_slice(&registry, leases)
