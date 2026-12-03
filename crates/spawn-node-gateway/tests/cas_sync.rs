@@ -16,7 +16,7 @@ use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use spawn_cas::{
     CHUNK_MAX, ChunkIndex, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest,
-    ExtraGcRoots, GitOid, GitOidCache, NS_BLOB, Snapshot, Store, Tree, TreeEntry,
+    ExtraGcRoots, GitOid, GitOidCache, NS_BLOB, NS_TREE, Snapshot, Store, Tree, TreeEntry,
     project_snapshot_oid, sha256_of,
 };
 use spawn_host::{
@@ -25,7 +25,8 @@ use spawn_host::{
 };
 use spawn_node_gateway::StagingLimits;
 use spawn_node_proto::agent::{
-    AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, HERDR_VERSION, SANDBOX_LABEL, SANDBOX_POOL,
+    AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, HERDR_VERSION, SANDBOX_LABEL,
+    SANDBOX_POOL,
 };
 use spawn_node_proto::cas_sync::{
     CasHaveResponse, CasObjectKind, CasObjectPutResponse, CheckpointResponse, cas_object_path,
@@ -33,9 +34,15 @@ use spawn_node_proto::cas_sync::{
 };
 use spawn_node_proto::enroll::EnrollToken;
 use spawn_node_proto::heartbeat::Ack;
+use spawn_node_proto::recovery::{
+    HostHealth, NodeCandidate, RemoteCheckpointState, RemoteRecoveryPlan, plan_recovery,
+};
+use spawn_node_proto::spec::NodeSpec;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey, codec, json as wire_json};
 use spawn_postgres::testing::{TestSchema, test_passfile};
-use spawn_postgres::{ConnectOptions, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{
+    ConnectOptions, NodeStatus, PostgresStore, RefKind, RemoteJobKind, RemoteJobSpec,
+};
 
 use common::{Harness, Reply, boot_id, node_id, now_ms, primary_key, signer, v};
 
@@ -4765,4 +4772,669 @@ fn pr399_r7_same_digest_repair_refunds_charge_and_checkpoint_zero() {
     let journal = gw_cas.read_ref_journal().expect("read refs.journal");
     let last = journal.last().expect("non-empty refs journal");
     assert_eq!(last.new_snapshot, built.snap_digest);
+}
+
+// ===========================================================================
+// PR #400 (`feat/remote-agent-recovery-and-dispatch`) cross-host minimal
+// bandwidth failover, ported onto current `main`.
+//
+// Adaptations required by the merged mainline contract:
+//  * AR-5C runtime-2 fixtures: every unattended agent job speaks
+//    agent-runtime "2", `sandbox:namespace` + a non-empty jail, a 40-hex
+//    workspace base, terminal == job id, an `agent_<engine>` slot and one
+//    L0/L1 tier charge.
+//  * PR#399 strict CAS closure authorization: the large payload is 3.6 MiB
+//    (under the 4 MiB plain-PUT ceiling) and the ENTIRE base closure is
+//    observed through node A's authenticated PUTs before the delta
+//    checkpoint, so every lineage digest is in the per-job observed-upload
+//    set (pre-seeded duplicates still commit the upload slot).
+//  * The agent-events terminal is the job id, so the SQL cost chain resolves
+//    `execution_id = exec_<job_id>` (no `_e1` suffix).
+// ===========================================================================
+
+struct SharedWorkspace {
+    large_payload: Vec<u8>,
+    lib_payload: Vec<u8>,
+    readme_payload: Vec<u8>,
+    large_digest: Digest,
+    lib_digest: Digest,
+    readme_digest: Digest,
+    base_tree_bytes: Vec<u8>,
+    base_tree_digest: Digest,
+    base_snap: Digest,
+    base_snap_bytes: Vec<u8>,
+    total_bytes: u64,
+}
+
+fn build_shared_workspace() -> SharedWorkspace {
+    // 3,600,000 bytes stays below CAS_MAX_OBJECT_BYTES (4,194,304) so the
+    // weights blob travels the plain-object PUT path (chunked coverage is
+    // exercised by the PR#399 three-node test in this same file).
+    let large_payload = deterministic_large_blob(3_600_000);
+    let lib_payload = deterministic_large_blob(614_400);
+    let readme_payload = b"# Spawn Repo v1\ninitial base content\n".to_vec();
+    let large_digest = sha256_of(&large_payload);
+    let lib_digest = sha256_of(&lib_payload);
+    let readme_digest = sha256_of(&readme_payload);
+    let base_tree = Tree::from_entries(vec![
+        TreeEntry::file(
+            b"README.md".to_vec(),
+            &readme_digest,
+            u64::try_from(readme_payload.len()).unwrap(),
+        ),
+        TreeEntry::file(
+            b"src_lib.rs".to_vec(),
+            &lib_digest,
+            u64::try_from(lib_payload.len()).unwrap(),
+        ),
+        TreeEntry::file(
+            b"weights.bin".to_vec(),
+            &large_digest,
+            u64::try_from(large_payload.len()).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let base_tree_bytes = base_tree.encode().unwrap();
+    // `Store::put_tree` returns sha256_of(encoded tree bytes); computing the
+    // digest directly keeps the PUT body and the path digest identical.
+    let base_tree_digest = sha256_of(&base_tree_bytes);
+    let base_snapshot = Snapshot {
+        tree: base_tree_digest.clone(),
+        parents: vec![],
+        commit_body: b"author Test <t@example.com> 1700000000 +0000\n\nbase\n".to_vec(),
+    };
+    let base_snap_bytes = base_snapshot.encode().unwrap();
+    let base_snap = sha256_of(&base_snap_bytes);
+    let total_bytes =
+        u64::try_from(large_payload.len() + lib_payload.len() + readme_payload.len()).unwrap();
+    SharedWorkspace {
+        large_payload,
+        lib_payload,
+        readme_payload,
+        large_digest,
+        lib_digest,
+        readme_digest,
+        base_tree_bytes,
+        base_tree_digest,
+        base_snap,
+        base_snap_bytes,
+        total_bytes,
+    }
+}
+
+/// Seeds the same base workspace into a node-local CAS store (the test
+/// shortcut for "both hosts already hold the base checkout"). The gateway
+/// store is seeded too; the authenticated re-PUTs below are verified
+/// duplicates that still register the digests as observed uploads.
+fn seed_workspace_store(store: &Store, base: &SharedWorkspace) {
+    assert_eq!(
+        store.put_bytes(NS_BLOB, &base.large_payload).unwrap(),
+        base.large_digest
+    );
+    assert_eq!(
+        store.put_bytes(NS_BLOB, &base.lib_payload).unwrap(),
+        base.lib_digest
+    );
+    assert_eq!(
+        store.put_bytes(NS_BLOB, &base.readme_payload).unwrap(),
+        base.readme_digest
+    );
+    assert_eq!(
+        store.put_bytes(NS_TREE, &base.base_tree_bytes).unwrap(),
+        base.base_tree_digest
+    );
+    assert_eq!(
+        store.put_bytes(NS_TREE, &base.base_snap_bytes).unwrap(),
+        base.base_snap
+    );
+}
+
+/// Publishes the five base-closure objects through node A's authenticated
+/// client (blobs first, then tree, then snapshot). Every reply is 200;
+/// pre-existing objects answer `stored:false` but commit the upload slot.
+fn upload_base_closure(client: &mut NodeClient<'_>, base: &SharedWorkspace) {
+    let objects: [(&Digest, CasObjectKind, &[u8]); 5] = [
+        (
+            &base.readme_digest,
+            CasObjectKind::Blob,
+            base.readme_payload.as_slice(),
+        ),
+        (
+            &base.lib_digest,
+            CasObjectKind::Blob,
+            base.lib_payload.as_slice(),
+        ),
+        (
+            &base.large_digest,
+            CasObjectKind::Blob,
+            base.large_payload.as_slice(),
+        ),
+        (
+            &base.base_tree_digest,
+            CasObjectKind::Tree,
+            base.base_tree_bytes.as_slice(),
+        ),
+        (
+            &base.base_snap,
+            CasObjectKind::Snapshot,
+            base.base_snap_bytes.as_slice(),
+        ),
+    ];
+    for (digest, kind, bytes) in objects {
+        let reply = client.put_object(digest, kind, bytes);
+        assert_eq!(
+            reply.status,
+            200,
+            "base closure PUT {digest}: {}",
+            reply.json()
+        );
+    }
+}
+
+/// Enqueues the runtime-2 unattended agent job pinned to `signer`'s node
+/// (the #400 `target_node_id` pin filter) and runs the granting timer beat.
+fn grant_pinned_agent_job(
+    owner: &PostgresStore,
+    h: &Harness,
+    signer: &NodeSigner,
+    spec_sha: &str,
+    seq: &mut u64,
+    job_id: &str,
+) -> u64 {
+    let spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({
+            "timeout_s": 3600,
+            "attendance": "unattended",
+            "target_node_id": signer.node_id,
+            "inputs": {
+                "engine": "claude",
+                // Runtime 2 ties usage/execution to the job: terminal == job id.
+                "terminal": job_id,
+                "workspace": {"repo": "spawn", "base": RUNTIME2_BASE},
+                "prompt_mode": "oneshot",
+                "initial_prompt": "run cross-host failover task",
+                "model": "claude-opus-5-5",
+                "turn_timeout_s": 900
+            },
+            "env": {"LANG": "C.UTF-8"},
+            "requires": {}
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            (SANDBOX_POOL.to_string(), 1),
+            ("agent_claude".to_string(), 1),
+            // One L0 tier charge; the beat reports a 64 GiB tmpfs budget.
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(RUNTIME2_BASE.to_string()),
+        attended_on: None,
+        max_attempts: Some(2),
+        queue_wait_ms: Some(60_000),
+    };
+    owner
+        .remote_job_enqueue(&spec)
+        .expect("enqueue pinned agent job");
+    grant_from_beat(h, signer, spec_sha, seq)
+}
+
+/// A timer beat carrying the runtime-2 capacities; asserts exactly one grant
+/// and returns its opened lease epoch.
+fn grant_from_beat(h: &Harness, signer: &NodeSigner, spec_sha: &str, seq: &mut u64) -> u64 {
+    let beat_bytes = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "state": "idle",
+        "spec_sha256": spec_sha,
+        "capacities": {
+            SANDBOX_POOL: {"free": 4, "total": 4},
+            "agent_claude": {"free": 2, "total": 2}
+        },
+        "tmpfs_budget_mb": {"free": 65_536, "total": 65_536},
+        "edge": "timer"
+    }));
+    let s = *seq;
+    *seq += 1;
+    let reply = h.post(signer, "/node/v1/heartbeat", s, &beat_bytes);
+    assert_eq!(reply.status, 200, "{}", reply.json());
+    reply.verify(&signer.node_id, &signer.boot_id, s);
+    let ack = Ack::parse(&reply.body).expect("beat ack");
+    assert_eq!(ack.grants.len(), 1, "expected 1 grant: {}", reply.json());
+    let (_, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &signer.node_id, now_ms())
+        .expect("open grant");
+    grant.lease_epoch
+}
+
+/// Pushes one `model_usage` agent event under `terminal` (which must equal the
+/// owning job id for the SQL execution resolution).
+fn push_turn_usage(
+    h: &Harness,
+    signer: &NodeSigner,
+    seq: &mut u64,
+    terminal: &str,
+    msg_id: &str,
+    tokens: (u64, u64),
+) {
+    let (input_tokens, output_tokens) = tokens;
+    let payload = wire_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "terminal": terminal,
+        "fidelity": "session_enriched",
+        "latest_key": msg_id,
+        "events": [{
+            "source_event_id": format!("{terminal}:{msg_id}"),
+            "kind": {
+                "name": "agent.observed",
+                "detail": {
+                    "terminal_address": terminal,
+                    "engine": "claude",
+                    "native_session_id": "nat-xhost",
+                    "fidelity": "session_enriched",
+                    "origins": ["native_session"],
+                    "event_kind": "model_usage",
+                    "observed_at_ms": now_ms(),
+                    "metadata": {
+                        "message_id": msg_id,
+                        "model": "claude-opus-5-5",
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0
+                    }
+                }
+            }
+        }]
+    }));
+    let s = *seq;
+    *seq += 1;
+    let reply = h.post(signer, "/node/v1/agent-events", s, &payload);
+    assert_eq!(
+        reply.status,
+        200,
+        "agent-events {}: {}",
+        msg_id,
+        reply.json()
+    );
+    reply.verify(&signer.node_id, &signer.boot_id, s);
+}
+
+/// Node A edits README.md, builds the delta tree/snapshot on top of the base
+/// closure, proves `have` sees exactly the three new objects missing, PUTs
+/// only the delta (< 5% of the workspace), and posts the turn-end checkpoint.
+fn push_node_a_delta_checkpoint(
+    client_a: &mut NodeClient<'_>,
+    store_a: &Store,
+    base: &SharedWorkspace,
+    edited_readme: &[u8],
+) -> Digest {
+    let edited_digest = store_a.put_bytes(NS_BLOB, edited_readme).unwrap();
+    let new_tree = Tree::from_entries(vec![
+        TreeEntry::file(
+            b"README.md".to_vec(),
+            &edited_digest,
+            u64::try_from(edited_readme.len()).unwrap(),
+        ),
+        TreeEntry::file(
+            b"src_lib.rs".to_vec(),
+            &base.lib_digest,
+            u64::try_from(base.lib_payload.len()).unwrap(),
+        ),
+        TreeEntry::file(
+            b"weights.bin".to_vec(),
+            &base.large_digest,
+            u64::try_from(base.large_payload.len()).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let tree_bytes = new_tree.encode().unwrap();
+    let tree_digest = store_a.put_tree(&new_tree).unwrap();
+    let snap = Snapshot {
+        tree: tree_digest.clone(),
+        parents: vec![base.base_snap.clone()],
+        commit_body: b"author Test <t@example.com> 1700000010 +0000\n\ndelta\n".to_vec(),
+    };
+    let snap_bytes = snap.encode().unwrap();
+    let snap_digest = store_a.put_merkle_snapshot(&snap).unwrap();
+
+    let have = client_a.post_have(&[
+        base.large_digest.to_string(),
+        base.lib_digest.to_string(),
+        edited_digest.to_string(),
+        tree_digest.to_string(),
+        snap_digest.to_string(),
+    ]);
+    assert_eq!(
+        have.missing.len(),
+        3,
+        "only edited blob, new tree, new snap"
+    );
+
+    let mut uploaded: u64 = 0;
+    for (d, kind, bytes) in [
+        (&edited_digest, CasObjectKind::Blob, edited_readme),
+        (&tree_digest, CasObjectKind::Tree, tree_bytes.as_slice()),
+        (&snap_digest, CasObjectKind::Snapshot, snap_bytes.as_slice()),
+    ] {
+        let put = client_a.put_object(d, kind, bytes);
+        assert_eq!(put.status, 200, "{}", put.json());
+        uploaded += u64::try_from(bytes.len()).unwrap();
+    }
+    assert!(
+        uploaded * 20 < base.total_bytes,
+        "delta upload {uploaded} must be <5% of {}",
+        base.total_bytes
+    );
+
+    let (ckpt_seq, ckpt) = client_a.post_checkpoint(&json!({
+        "lease_epoch": client_a.epoch,
+        "turn_seq": 1,
+        "parent_snapshot": base.base_snap.to_string(),
+        "snapshot": snap_digest.to_string(),
+        "source_event_id": format!("node-a:{}:ckpt-1", client_a.job_id),
+        "idempotency_key": "idem-xhost-1",
+        "delta_bytes": uploaded,
+        "reason": "turn_end"
+    }));
+    assert_eq!(ckpt.status, 200, "{}", ckpt.json());
+    ckpt.verify(&client_a.signer.node_id, &client_a.signer.boot_id, ckpt_seq);
+    snap_digest
+}
+
+/// Node B pulls the delta snapshot/tree and every tree entry it does not
+/// already hold. The kind-less GET is the strict Go-parity whole-object route.
+fn pull_delta_for_node_b(
+    client_b: &mut NodeClient<'_>,
+    store_b: &Store,
+    snap_digest: &Digest,
+) -> (Snapshot, u64) {
+    let mut downloaded: u64 = 0;
+    if !store_b.has(snap_digest) {
+        let r = client_b.get_object(snap_digest);
+        assert_eq!(
+            r.status,
+            200,
+            "snap GET: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        downloaded += u64::try_from(r.body.len()).unwrap();
+        assert_eq!(store_b.put_bytes(NS_TREE, &r.body).unwrap(), *snap_digest);
+    }
+    let snap = store_b.read_merkle_snapshot(snap_digest).unwrap();
+    if !store_b.has(&snap.tree) {
+        let r = client_b.get_object(&snap.tree);
+        assert_eq!(
+            r.status,
+            200,
+            "tree GET: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        downloaded += u64::try_from(r.body.len()).unwrap();
+        assert_eq!(store_b.put_bytes(NS_TREE, &r.body).unwrap(), snap.tree);
+    }
+    let tree = store_b.read_tree(&snap.tree).unwrap();
+    let entry_digests: Vec<String> = tree
+        .entries
+        .iter()
+        .map(|e| Digest::from_raw_sha256(e.id).to_string())
+        .collect();
+    let have = client_b.post_have(&entry_digests);
+    assert!(have.missing.is_empty(), "hub must have full tree closure");
+
+    for entry in &tree.entries {
+        let d = Digest::from_raw_sha256(entry.id);
+        if !store_b.has_blob(&d) {
+            let r = client_b.get_object(&d);
+            assert_eq!(
+                r.status,
+                200,
+                "blob GET {d}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            downloaded += u64::try_from(r.body.len()).unwrap();
+            assert_eq!(store_b.put_bytes(NS_BLOB, &r.body).unwrap(), d);
+        }
+    }
+    (snap, downloaded)
+}
+
+/// Projects the ledger's `nodes_v1()` rows into recovery planner candidates.
+fn build_recovery_candidates(owner: &PostgresStore) -> Vec<NodeCandidate> {
+    owner
+        .nodes_v1()
+        .unwrap()
+        .into_iter()
+        .filter_map(|n| {
+            let nid = n.node_id?;
+            let spec: NodeSpec = serde_json::from_value(n.spec?).ok()?;
+            Some(NodeCandidate {
+                node_id: nid,
+                name: n.name,
+                status_active: matches!(n.status, NodeStatus::Active),
+                drained: n.drained,
+                degraded: n.degraded,
+                spec,
+                warm_bases: n.warm_bases,
+                free_engine_slots: 2,
+                load1_milli: n.load1_milli.unwrap_or(100),
+                mem_available_mb: n.mem_available_mb.unwrap_or(65_536),
+            })
+        })
+        .collect()
+}
+
+/// Plans the cross-host failover to `to_node_id` and runs the owner-only
+/// `spawn_remote_job_recover` with a COMPLETE runtime-2 recovery spec (the
+/// SQL top-level jsonb merge replaces `inputs` wholesale). The snapshot
+/// digest is carried by the durable checkpoint row the recover function
+/// embeds into the successor spec; it must NOT appear under `inputs`, where
+/// the R3 strict runtime-2 allowlist rejects unknown keys.
+fn plan_and_recover_to_node_b(
+    owner: &PostgresStore,
+    from_node_id: &str,
+    to_node_id: &str,
+    old_job: &str,
+    new_job: &str,
+) {
+    let ckpt = owner
+        .remote_job_latest_checkpoint(old_job)
+        .unwrap()
+        .expect("latest checkpoint");
+    let ckpt_state = RemoteCheckpointState {
+        job_id: ckpt.job_id,
+        lease_epoch: u64::try_from(ckpt.lease_epoch).unwrap(),
+        turn_seq: u64::try_from(ckpt.turn_seq).unwrap(),
+        node_id: ckpt.node_id,
+        snapshot_digest: ckpt.snapshot_digest,
+        tree_digest: ckpt.tree_digest,
+        context_bundle_digest: ckpt.context_bundle_digest,
+        transcript_tail_digest: ckpt.transcript_tail_digest,
+        native_session_id: ckpt.native_session_id,
+        summary: ckpt.summary,
+        recorded_at_ms: ckpt.recorded_at_ms,
+    };
+    let candidates = build_recovery_candidates(owner);
+    let plan = plan_recovery(
+        from_node_id,
+        HostHealth::LostOrRevoked,
+        Some(&ckpt_state),
+        &candidates,
+        "claude",
+        Attendance::Unattended,
+        None,
+    );
+    match &plan {
+        RemoteRecoveryPlan::CrossHostCheckpointFailover { target, .. } => {
+            assert_eq!(target.node_id, to_node_id);
+        }
+        other => panic!("expected failover plan, got {other:?}"),
+    }
+
+    let rec = owner
+        .remote_job_recover(
+            old_job,
+            new_job,
+            Some(to_node_id),
+            &json!({
+                "inputs": {
+                    "engine": "claude",
+                    "terminal": new_job,
+                    "workspace": {"repo": "spawn", "base": RUNTIME2_BASE},
+                    "prompt_mode": "oneshot",
+                    "initial_prompt": "resume cross-host failover",
+                    "model": "claude-opus-5-5",
+                    "turn_timeout_s": 900
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(rec["ok"], true, "recover must commit: {rec}");
+}
+
+/// After recovery fences A's epoch, both a stale PUT and a stale checkpoint
+/// must be refused 409 `lease_fenced` before any CAS work.
+fn verify_stale_node_a_fencing(client_a: &mut NodeClient<'_>, snap_digest: &Digest) {
+    let stale_put = client_a.put_object(&sha256_of(b"stale"), CasObjectKind::Blob, b"stale");
+    assert_eq!(
+        (stale_put.status, stale_put.json()["error"].as_str()),
+        (409, Some("lease_fenced"))
+    );
+    let (_s, stale_ckpt) = client_a.post_checkpoint(&json!({
+        "lease_epoch": client_a.epoch,
+        "turn_seq": 2,
+        "snapshot": snap_digest.to_string(),
+        "source_event_id": "evt-stale-xhost",
+        "idempotency_key": "idem-stale-xhost"
+    }));
+    assert_eq!(
+        (stale_ckpt.status, stale_ckpt.json()["error"].as_str()),
+        (409, Some("lease_fenced"))
+    );
+}
+
+/// Folds both nodes' usage through the owner-only `spawn_cost_record` and
+/// asserts exactly the two messages with the summed token counts and a
+/// positive USD value under the test prices. Execution ids are
+/// `exec_<job_id>` (the SQL resolves `exec_` + job id, no suffix).
+fn assert_failover_cost_folded(
+    schema: &TestSchema,
+    owner: &PostgresStore,
+    job_a: &str,
+    job_b: &str,
+) {
+    let prices = json!({"claude-opus-5-5": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_write": 5.0,
+        "cache_read": 0.2
+    }});
+    let folded = owner.cost_record(&prices).expect("spawn_cost_record fold");
+    assert_eq!(folded, 2, "two distinct model.usage messages must fold");
+    let mut admin = admin_client(schema);
+    let row = admin
+        .query_one(
+            "select count(*)::bigint, \
+                    coalesce(sum(input_tokens), 0)::bigint, \
+                    coalesce(sum(output_tokens), 0)::bigint, \
+                    coalesce(sum(usd)::float8, 0.0) \
+               from spawn_cost_messages \
+              where execution_id in ($1, $2)",
+            &[&format!("exec_{job_a}"), &format!("exec_{job_b}")],
+        )
+        .unwrap();
+    let msg_count: i64 = row.get(0);
+    let in_tok: i64 = row.get(1);
+    let out_tok: i64 = row.get(2);
+    let usd: f64 = row.get(3);
+    assert_eq!((msg_count, in_tok, out_tok), (2, 2_000, 550));
+    assert!(usd > 0.0, "combined cost must be positive, got {usd}");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cross_host_minimal_bandwidth_failover_reconstructs_workspace_and_folds_usage() {
+    let (schema, owner, h) = setup("gw_xhost_failover");
+    let gw_cas = Store::open(h.cas_dir.clone()).expect("gw cas");
+    let (_sa, store_a) = Scratch::open_store("xhost-a");
+    let (_sb, store_b) = Scratch::open_store("xhost-b");
+    let base = build_shared_workspace();
+    seed_workspace_store(&gw_cas, &base);
+    seed_workspace_store(&store_a, &base);
+    seed_workspace_store(&store_b, &base);
+
+    // Node A uses the golden fixture key (common signer); it produces the
+    // delta checkpoint and the first usage episode.
+    let signer_a = signer();
+    let (spec_a, mut seq_a) = enroll_and_beat_agent(
+        &owner,
+        &h,
+        &signer_a,
+        &v("node_pubkey_b64u"),
+        "node-xhost-a",
+    );
+    // Node B has a distinct deterministic key and is the recovery target.
+    let signer_b = r2_node_signer(&[0x11; 32]);
+    let spec_b = enroll_r2_node(&owner, &h, &signer_b, "node-xhost-b", [0x45; 32]);
+    let mut seq_b = 2u64;
+
+    let job_a = "agent-xhost-0001";
+    let epoch_a = grant_pinned_agent_job(&owner, &h, &signer_a, &spec_a, &mut seq_a, job_a);
+    let edited_readme = b"# Spawn Repo v2\nfixed cross-host recovery\n";
+    let mut client_a = NodeClient {
+        h: &h,
+        signer: &signer_a,
+        job_id: job_a,
+        epoch: epoch_a,
+        seq: seq_a,
+    };
+    // The full base closure is observed via A before the delta checkpoint,
+    // satisfying the PR#399 closure authorization for the whole lineage.
+    upload_base_closure(&mut client_a, &base);
+    let snap_digest = push_node_a_delta_checkpoint(&mut client_a, &store_a, &base, edited_readme);
+    seq_a = client_a.seq;
+    push_turn_usage(&h, &signer_a, &mut seq_a, job_a, "msg-a-1", (1_200, 340));
+
+    let job_b = "agent-xhost-0002";
+    plan_and_recover_to_node_b(&owner, &signer_a.node_id, &signer_b.node_id, job_a, job_b);
+
+    // Recovery fences A's epoch; all further A CAS operations are refused.
+    client_a.seq = seq_a;
+    verify_stale_node_a_fencing(&mut client_a, &snap_digest);
+
+    // B beats, wins the target-pinned recovered job, and pulls the delta.
+    let epoch_b = grant_from_beat(&h, &signer_b, &spec_b, &mut seq_b);
+    let mut client_b = NodeClient {
+        h: &h,
+        signer: &signer_b,
+        job_id: job_b,
+        epoch: epoch_b,
+        seq: seq_b,
+    };
+    let (pulled_snap, downloaded) = pull_delta_for_node_b(&mut client_b, &store_b, &snap_digest);
+    assert!(
+        downloaded * 20 < base.total_bytes,
+        "delta download {downloaded} must be <5% of workspace {}",
+        base.total_bytes
+    );
+    let tree_b = store_b.read_tree(&pulled_snap.tree).unwrap();
+    let find_blob = |name: &[u8]| {
+        let entry = tree_b.entries.iter().find(|e| e.name == name).unwrap();
+        store_b
+            .read_blob(&Digest::from_raw_sha256(entry.id))
+            .unwrap()
+    };
+    assert_eq!(find_blob(b"README.md"), edited_readme);
+    assert_eq!(find_blob(b"src_lib.rs"), base.lib_payload);
+    assert_eq!(find_blob(b"weights.bin"), base.large_payload);
+
+    seq_b = client_b.seq;
+    push_turn_usage(&h, &signer_b, &mut seq_b, job_b, "msg-b-2", (800, 210));
+    assert_failover_cost_folded(&schema, &owner, job_a, job_b);
 }

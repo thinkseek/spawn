@@ -751,6 +751,7 @@
         "crates/spawn-core/src/node_proto/grant.rs",
         "crates/spawn-core/src/node_proto/json.rs",
         "crates/spawn-core/src/node_proto/mod.rs",
+        "crates/spawn-core/src/node_proto/recovery.rs",
         "crates/spawn-core/src/node_proto/refusal.rs",
         "crates/spawn-core/src/node_proto/result.rs",
         "crates/spawn-core/src/node_proto/spec.rs",
