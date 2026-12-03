@@ -8516,3 +8516,295 @@ fn r5_1_require_lease_expired_guard() {
     assert_eq!(successor_count(&mut client), 1);
     assert_eq!(recovery_events(&mut client), 1);
 }
+
+/// R6-1A (PR#400 R6 P1/P2): `spawn_remote_job_recover` re-samples
+/// `spawn_now_ms()` ONLY AFTER acquiring the `FOR UPDATE` job row lock. A call
+/// that blocks behind a transaction holding the row while the lease's short
+/// remaining lifetime elapses must judge expiry against the post-wait clock:
+/// with `require_lease_expired` it then fences (epoch advances to 2 and the
+/// successor is inserted) instead of falsely answering `lease_still_live`
+/// from the function-entry clock sampled before the lock wait. The
+/// `lease_still_live` echo also carries `native_session_id` from the SAME
+/// locked latest checkpoint row (`v_ckpt`), including a newer turn-2
+/// checkpoint with a different native id.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (owner, schema) = store("rj_r61_clock_wait");
+    let mut client = admin(&schema);
+    let sha = "e".repeat(64);
+    let node = enroll_agent_sandbox_node_cell(&owner, "r61_origin", 122, "c0", &sha);
+
+    // An attended c0 job granted epoch 1 on the origin, with a turn-1
+    // checkpoint carrying its engine-native session id.
+    let job = "agent-r61-j1-0001";
+    owner
+        .remote_job_enqueue(&agent_job(job, Some("r61_origin")))
+        .expect("enqueue attended j1");
+    let granted = grants(&beat_once(
+        &owner,
+        &node,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(granted, vec![(job.to_string(), 1)]);
+    r2_checkpoint(&owner, &node, job, 1, 1, "r61-j1");
+    assert_eq!(
+        client
+            .execute(
+                "update spawn_remote_checkpoints \
+                    set native_session_id = 'nat-r61-live-1' \
+                  where job_id = $1 and turn_seq = 1",
+                &[&job],
+            )
+            .unwrap(),
+        1
+    );
+
+    let successor_count = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select count(*) from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+                &[&job],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let recovery_events = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+
+    // (a) Live matching lease + opt-in -> `lease_still_live` echoing turn 1
+    // AND the native session id of the same locked checkpoint row.
+    let live1 = owner
+        .remote_job_recover(
+            job,
+            "agent-r61-live-0002",
+            Some(&node),
+            &json!({"require_lease_expired": true}),
+        )
+        .unwrap();
+    assert_eq!(live1["ok"], false, "{live1}");
+    assert_eq!(live1["error"], "lease_still_live");
+    assert_eq!(live1["node_id"], node);
+    assert_eq!(live1["lease_epoch"], 1);
+    assert_eq!(live1["turn_seq"], 1);
+    assert_eq!(live1["native_session_id"], "nat-r61-live-1");
+    assert!(owner.remote_job("agent-r61-live-0002").unwrap().is_none());
+    assert_eq!(successor_count(&mut client), 0);
+    assert_eq!(recovery_events(&mut client), 0);
+
+    // (b) A newer committed checkpoint at turn 2 with a different native id is
+    // the row the guard echoes (latest ordering: recorded desc, epoch desc,
+    // turn desc). Both fields must come from that one row.
+    let digest_a = format!("sha256:{}", "f".repeat(64));
+    let digest_b = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(
+        client
+            .execute(
+                "insert into spawn_remote_checkpoints \
+                    (job_id, lease_epoch, turn_seq, node_id, \
+                     snapshot_digest, tree_digest, native_session_id, \
+                     source_event_id, idempotency_key, recorded_at_ms) \
+                 values ($1, 1, 2, $2, $3, $4, 'nat-r61-live-2', \
+                         'evt-r61-live2', 'idem-r61-live2', spawn_now_ms())",
+                &[&job, &node, &digest_a, &digest_b],
+            )
+            .unwrap(),
+        1
+    );
+    let live2 = owner
+        .remote_job_recover(
+            job,
+            "agent-r61-live-0003",
+            Some(&node),
+            &json!({"require_lease_expired": true}),
+        )
+        .unwrap();
+    assert_eq!(live2["ok"], false, "{live2}");
+    assert_eq!(live2["error"], "lease_still_live");
+    assert_eq!(live2["lease_epoch"], 1);
+    assert_eq!(live2["turn_seq"], 2);
+    assert_eq!(live2["native_session_id"], "nat-r61-live-2");
+    assert!(owner.remote_job("agent-r61-live-0003").unwrap().is_none());
+    assert_eq!(successor_count(&mut client), 0);
+    assert_eq!(recovery_events(&mut client), 0);
+
+    // (c) The R6-1A clock-refresh race. Tx1 acquires FOR UPDATE on the job and
+    // sets a ~150 ms-future expiry, then keeps the transaction open until
+    // that expiry has genuinely elapsed on the volatile ledger clock before
+    // committing. Tx2's opt-in recover starts (and samples `v_now` at
+    // function entry) BEFORE the wait, then blocks on the row lock; the
+    // watcher proves the block is the transactionid wait. After tx1 commits,
+    // the post-lock `v_now := spawn_now_ms()` re-sample sees the expiry past
+    // and the call must fence + create the successor — never return
+    // `lease_still_live` on the stale pre-wait clock.
+    let wait_successor = "agent-r61-r6wait-0004";
+    let schema_name = schema.name().to_string();
+    let schema_url = schema.url().to_string();
+    // Tx2 inputs live in the test frame so the scoped `move` closure owns
+    // them (scoped spawn requires the closure captures to outlive the spawn).
+    let tx2_owner = &owner;
+    let tx2_job = job.to_string();
+    let tx2_successor = wait_successor.to_string();
+    let tx2_node = node.clone();
+
+    let outcome = std::thread::scope(|scope| {
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let (pid_tx, pid_rx) = mpsc::channel::<i32>();
+
+        // Tx1: the lock-holding transaction that ages the short lease out.
+        let tx1_job = job.to_string();
+        let tx1_schema = schema_name.clone();
+        let tx1_url = schema_url.clone();
+        let tx1 = scope.spawn(move || {
+            let mut tx1_client = Client::connect(&tx1_url, postgres::NoTls).expect("tx1 connect");
+            tx1_client
+                .batch_execute(&format!("set search_path to {tx1_schema}"))
+                .expect("tx1 search_path");
+            let tx1_pid: i32 = tx1_client
+                .query_one("select pg_backend_pid()", &[])
+                .expect("tx1 pid")
+                .get(0);
+            pid_tx.send(tx1_pid).expect("pid signal");
+            tx1_client.batch_execute("begin").expect("tx1 begin");
+            assert_eq!(
+                tx1_client
+                    .execute(
+                        "select 1 from spawn_remote_jobs where job_id = $1 for update",
+                        &[&tx1_job],
+                    )
+                    .expect("tx1 row lock"),
+                1
+            );
+            assert_eq!(
+                tx1_client
+                    .execute(
+                        "update spawn_remote_jobs \
+                            set lease_expires_ms = \
+                                (extract(epoch from clock_timestamp()) * 1000 + 150)::bigint \
+                          where job_id = $1",
+                        &[&tx1_job],
+                    )
+                    .expect("tx1 short-expiry update"),
+                1
+            );
+            locked_tx.send(()).expect("locked signal");
+            proceed_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("proceed signal");
+            // Wait until the 150 ms window has elapsed on the ledger clock;
+            // the row value read here is this transaction's own uncommitted
+            // write, while `spawn_now_ms()` is volatile clock time.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let elapsed: bool = tx1_client
+                    .query_one(
+                        "select lease_expires_ms <= spawn_now_ms() \
+                           from spawn_remote_jobs where job_id = $1",
+                        &[&tx1_job],
+                    )
+                    .expect("expiry poll")
+                    .get(0);
+                if elapsed || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx1_client.batch_execute("commit").expect("tx1 commit");
+        });
+
+        locked_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("tx1 locked signal");
+        let tx1_pid = pid_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("tx1 pid signal");
+
+        // Tx2: the opt-in recover through the real store; its SQL call blocks
+        // inside `spawn_remote_job_recover` on tx1's row lock.
+        let tx2 = scope.spawn(move || {
+            tx2_owner.remote_job_recover(
+                &tx2_job,
+                &tx2_successor,
+                Some(&tx2_node),
+                &json!({"require_lease_expired": true}),
+            )
+        });
+
+        // Deterministically observe tx2 waiting on tx1's transactionid
+        // (an ungranted transactionid lock joined to tx1's granted xid lock;
+        // this wait has no relation entry under PG16).
+        let mut watcher = admin(&schema);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut saw_wait = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            let waiting: i64 = watcher
+                .query_one(
+                    "select count(*) from pg_locks w \
+                     where w.locktype = 'transactionid' and not w.granted \
+                       and exists ( \
+                         select 1 from pg_locks b \
+                          where b.locktype = 'transactionid' and b.granted \
+                            and b.transactionid = w.transactionid \
+                            and b.pid = $1)",
+                    &[&tx1_pid],
+                )
+                .expect("lock poll")
+                .get(0);
+            if waiting > 0 {
+                saw_wait = true;
+                break;
+            }
+        }
+        assert!(
+            saw_wait,
+            "tx2 spawn_remote_job_recover blocked on tx1's row/transactionid lock"
+        );
+
+        // Let tx1 age the lease out and commit; tx2's post-lock clock then
+        // sees the expiry and fences.
+        proceed_tx.send(()).expect("proceed send");
+        let tx2_result = tx2.join().expect("tx2 thread join");
+        tx1.join().expect("tx1 thread join");
+        tx2_result
+    })
+    .expect("tx2 recover call must not return a transport error");
+
+    assert_eq!(
+        outcome["ok"], true,
+        "expected the expired lease to fence: {outcome}"
+    );
+    assert!(outcome["error"].is_null(), "unexpected error: {outcome}");
+    assert_eq!(outcome["fenced_epoch"], 2);
+    assert_eq!(outcome["new_job_id"], wait_successor);
+    // The fence embeds the latest locked checkpoint (turn 2 / nat-2).
+    assert_eq!(outcome["checkpoint"]["turn_seq"], 2);
+    assert_eq!(outcome["checkpoint"]["native_session_id"], "nat-r61-live-2");
+
+    let old_after = r2_job_json(&mut client, job);
+    assert_eq!(old_after["state"], "cancelled");
+    assert_eq!(old_after["lease_epoch"], 2);
+    assert!(old_after["node_id"].is_null());
+    assert!(old_after["lease_expires_ms"].is_null());
+
+    let succ = r2_job_json(&mut client, wait_successor);
+    assert_eq!(succ["spec"]["recovered_from_job_id"], job);
+    assert!(succ["spec"].get("require_lease_expired").is_none());
+    assert_eq!(successor_count(&mut client), 1);
+    assert_eq!(recovery_events(&mut client), 1);
+}

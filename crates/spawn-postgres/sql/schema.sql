@@ -12825,6 +12825,20 @@ begin
         return jsonb_build_object('ok', false, 'error', 'unknown_job');
     end if;
 
+    -- R6-1A (PR#400 R6 P1): re-sample the ledger clock ONLY AFTER the FOR
+    -- UPDATE row lock is acquired. The `v_now` initializer at function entry
+    -- uses volatile `spawn_now_ms()` (`clock_timestamp()`), but this call can
+    -- block on the row lock behind a renewing/fencing transaction for longer
+    -- than the lease's remaining lifetime. Judging
+    -- `v_old.lease_expires_ms > v_now` against the pre-wait sample would
+    -- falsely return `lease_still_live` for a lease that expired while this
+    -- call waited. Every timestamp written below (fence `finished_at_ms`,
+    -- successor `enqueued_at_ms`/`queue_deadline_ms`) likewise uses this
+    -- post-lock sample. Under READ COMMITTED the locked `v_old` row is also
+    -- the latest committed version (EvalPlanQual), so the guard compares the
+    -- renewed/expired row against a clock taken after the wait.
+    v_now := spawn_now_ms();
+
     -- R2-5: a job that already reached its successful terminal state is not
     -- recovered. The ledger's success state is `completed`; `succeeded` is
     -- accepted as well for callers using the CR's vocabulary.
@@ -12886,6 +12900,11 @@ begin
     -- no event. The CLI converts this into a SameHostHotAdopt report. The
     -- conjunction on node_id + lease_epoch means a checkpoint from an older
     -- epoch (or another node) never blocks a legitimate failover.
+    -- R6-1A (P2): `turn_seq` AND `native_session_id` are both echoed from the
+    -- SAME locked `v_ckpt` row (the latest checkpoint read after the job row
+    -- lock), so the CLI pairs one checkpoint's turn with its own native
+    -- session id and never mixes a stale pre-lock CLI checkpoint read with a
+    -- newer SQL turn_seq.
     if v_require_lease_expired
        and v_old.state = 'leased'
        and v_old.lease_expires_ms > v_now
@@ -12896,7 +12915,8 @@ begin
             'error', 'lease_still_live',
             'node_id', v_old.node_id,
             'lease_epoch', v_old.lease_epoch,
-            'turn_seq', v_ckpt.turn_seq
+            'turn_seq', v_ckpt.turn_seq,
+            'native_session_id', v_ckpt.native_session_id
         );
     end if;
 

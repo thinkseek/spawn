@@ -703,6 +703,31 @@ fn origin_health_for_job(
     }
 }
 
+/// R6-1B (PR#400 R6 P1): the SECOND-sample liveness confirmation for the
+/// Case A `SameHostHotAdopt` return. The initial health classification judged
+/// the job against `now_before`, sampled BEFORE the job read; this
+/// confirmation clock is sampled AFTER the job row (and the checkpoint/node
+/// reads), immediately before the in-place `Adopted` report. A lease that was
+/// unexpired at the first sample but reaches `lease_expires_ms <= now_confirm`
+/// in the window between the two samples must NOT be adopted on the stale
+/// verdict: the caller reclassifies the origin `Online { terminal_alive: false }`
+/// and re-plans so execution falls through to the locked SQL recover path with
+/// `require_lease_expired: true`; SQL's post-`FOR UPDATE` clock then decides
+/// fence-vs-`lease_still_live`.
+///
+/// The comparison is strict (`lease_expires_ms > now_confirm`), exactly
+/// matching [`origin_health_for_job`] and the SQL guard
+/// `v_old.lease_expires_ms > v_now`. Any non-`Leased` progress (or a row
+/// whose expiry has been reached) fails the confirmation.
+fn confirm_hot_adopt_live(progress: &RemoteJobProgress, now_confirm_ms: i64) -> bool {
+    matches!(
+        progress,
+        RemoteJobProgress::Leased {
+            lease_expires_ms, ..
+        } if *lease_expires_ms > now_confirm_ms
+    )
+}
+
 /// Resolve an explicit `recover --target-node <name-or-id>` to its node id
 /// (R2-2). The target must exist, sit in the old job's exact cell, and pass
 /// the same closed eligibility rank gate as a planner-chosen target — active,
@@ -814,36 +839,63 @@ pub(crate) enum RecoverReport {
     CanonicalDedup { response: Value },
 }
 
-/// Orchestration seam for `spawn remote-agent recover`. `run_recover` only
-/// parses flags and renders the report; the ledger tests call this directly.
-///
-/// Order (R3-4/R3-5, R5-1/R5-2): sample the ledger clock BEFORE the job read
-/// (so the clock value is `<=` the read's commit time and a stale expired
-/// read can be detected against a heartbeat renewal) -> load old job ->
-/// Completed exact error -> early canonical-successor dedup -> checkpoint /
-/// node table / health classification / planner -> Case A in-place HotAdopt
-/// with the R5-2 same-cell + attendance + exact-origin guard -> resolve the
-/// explicit target against the exclusion/cell/eligibility gates -> Case C
-/// same-host native resume SQL -> Cases B/D cross-host failover SQL. The
-/// no-explicit-target `Online { terminal_alive: false }` arms (Case C and
-/// automatic Case D) send `require_lease_expired: true`; a SQL
-/// `lease_still_live` answer is converted into the same in-place Adopted
-/// report instead of fencing the renewed lease.
-#[allow(clippy::too_many_lines)] // the four R3 recovery cases are one ordered seam; each arm is documented
+/// Production entry point for `spawn remote-agent recover`. `run_recover`
+/// only parses flags and renders the report; the ledger tests call
+/// [`recover_report_with_confirm`] (or this wrapper) directly. The pre-read
+/// clock (`now_before`) is sampled here, immediately before the job read that
+/// happens inside the seam, preserving the R5-1 ordering.
 pub(crate) fn recover_report(
     store: &PostgresStore,
     args: &RecoverArgs,
+) -> Result<RecoverReport, String> {
+    // R5-1/R6-1B: sample the ledger clock BEFORE the job read. The health gate
+    // must judge the row against a clock taken no later than the read;
+    // otherwise a renewal committing between the clock sample and the read
+    // could be misclassified against a newer clock. This is the same
+    // `spawn_now_ms()` the SQL lease guard evaluates under the row lock.
+    let now_before_ms = store.now_ms().map_err(|error| error.to_string())?;
+    recover_report_with_confirm(store, args, now_before_ms, None)
+}
+
+/// Orchestration seam for `spawn remote-agent recover` with injectable clock
+/// samples (R6-1B).
+///
+/// `now_before_ms` drives the initial health classification (production passes
+/// the sample taken before the job read). `confirm_now_ms` overrides the
+/// SECOND sample taken immediately before the Case A Adopted return; `None`
+/// samples the ledger clock at that point. The in-file ledger tests pass
+/// deterministic values to pin the
+/// `now_before < lease_expires_ms <= now_confirm` window without sleeping.
+///
+/// Order (R3-4/R3-5, R5-1/R5-2, R6-1B): sample the ledger clock BEFORE the
+/// job read (so the clock value is `<=` the read's commit time and a stale
+/// expired read can be detected against a heartbeat renewal) -> load old job ->
+/// Completed exact error -> early canonical-successor dedup -> checkpoint /
+/// node table / health classification / planner -> Case A in-place HotAdopt
+/// with the R5-2 same-cell + attendance + exact-origin guard -> R6-1B
+/// two-sample confirmation; a lease that expired between the samples is
+/// reclassified terminal-dead and re-planned instead of adopted -> resolve the
+/// explicit target against the exclusion/cell/eligibility gates -> Case C
+/// same-host native resume SQL -> Cases B/D cross-host failover SQL. Every
+/// terminal-dead recovery that stays on the origin (no explicit target, or an
+/// explicit target resolving to THIS origin) sends
+/// `require_lease_expired: true`; a SQL `lease_still_live` answer is
+/// converted into the same in-place Adopted report, pairing the SQL-locked
+/// `turn_seq` with the SQL-locked `native_session_id`.
+#[allow(clippy::too_many_lines)] // the four R3 recovery cases are one ordered seam; each arm is documented
+fn recover_report_with_confirm(
+    store: &PostgresStore,
+    args: &RecoverArgs,
+    now_before_ms: i64,
+    confirm_now_ms: Option<i64>,
 ) -> Result<RecoverReport, String> {
     let old_job_id = args
         .job_id
         .clone()
         .ok_or_else(|| format!("--job-id is required\n{USAGE}"))?;
-    // R5-1: sample the ledger clock before the job read. The health gate must
-    // judge the row against a clock taken no later than the read; otherwise a
-    // renewal committing between the clock sample and the read could be
-    // misclassified against a newer clock. This is the same
-    // `spawn_now_ms()` the SQL lease guard evaluates under the row lock.
-    let now_ms = store.now_ms().map_err(|error| error.to_string())?;
+    // The pre-read sample supplied by the caller (production:
+    // `store.now_ms()` immediately before this seam's job read).
+    let now_ms = now_before_ms;
     let old_job = store
         .remote_job(&old_job_id)
         .map_err(|error| error.to_string())?
@@ -924,7 +976,9 @@ pub(crate) fn recover_report(
     // R4-1: the liveness conjunction is evaluated against the Postgres ledger
     // clock (`spawn_now_ms()`, sampled before the job read above) — the exact
     // clock the SQL lease gates use — and the checkpoint/current lease epochs.
-    let origin_health = origin_health_for_job(
+    // `mut` because R6-1B may downgrade a stale HotAdopt verdict to
+    // `Online { terminal_alive: false }` after the second clock sample fails.
+    let mut origin_health = origin_health_for_job(
         &nodes,
         origin_id,
         &old_job.progress,
@@ -933,21 +987,7 @@ pub(crate) fn recover_report(
         ckpt_row.as_ref().map(|row| row.lease_epoch),
         now_ms,
     );
-    // R5-1: only the no-explicit-target automatic arms opt into the SQL
-    // never-fence-a-renewed-lease guard. An explicit `--target-node` is an
-    // operator-directed override and keeps the exact R4 fence semantics;
-    // direct SQL callers omitting the flag are likewise unchanged. The
-    // `Online { terminal_alive: false }` classification covers both the Case C
-    // same-host native resume arm and the automatic Case D cross-host
-    // checkpoint failover arm.
-    let require_lease_expired_guard = args.target_node.is_none()
-        && matches!(
-            origin_health,
-            HostHealth::Online {
-                terminal_alive: false
-            }
-        );
-    let plan = plan_recovery(
+    let mut plan = plan_recovery(
         origin_id,
         origin_health,
         ckpt_state.as_ref(),
@@ -1006,13 +1046,49 @@ pub(crate) fn recover_report(
     if let Some((node_id, lease_epoch, turn_seq, same_hot_origin)) = hot_adopt_origin
         && same_hot_origin
     {
-        return Ok(RecoverReport::Adopted {
-            plan,
-            old_job_id,
-            node_id,
-            lease_epoch,
-            turn_seq,
-        });
+        // R6-1B (P1): sample the ledger clock a SECOND time, AFTER the job row
+        // (and the checkpoint/node reads above) and immediately before the
+        // in-place Adopted return. The initial HotAdopt verdict only proved
+        // `lease_expires_ms > now_before`; the lease can expire in the window
+        // between the two samples (or a heartbeat can renew it — the SQL lock
+        // path resolves that). A failed confirmation must NOT return Adopted
+        // on the stale verdict: downgrade the origin to terminal-dead and
+        // re-run the planner so execution falls through to the SQL arms with
+        // `require_lease_expired: true`. The seam's `confirm_now_ms` override
+        // makes the window deterministic in tests without sleeping.
+        let now_confirm = match confirm_now_ms {
+            Some(ms) => ms,
+            None => store.now_ms().map_err(|error| error.to_string())?,
+        };
+        if confirm_hot_adopt_live(&old_job.progress, now_confirm) {
+            return Ok(RecoverReport::Adopted {
+                plan,
+                old_job_id,
+                node_id,
+                lease_epoch,
+                turn_seq,
+            });
+        }
+        // The lease reached its expiry between the pre-read sample and this
+        // confirmation. Reclassify and re-plan: an attended job with a native
+        // checkpoint takes Case C SameHostNativeResume; an unattended (or
+        // native-less) job takes Case D CrossHostCheckpointFailover — both
+        // carry the R6 `require_lease_expired` guard below. Under SQL's
+        // FOR UPDATE lock + post-lock `spawn_now_ms()`, a heartbeat renewal
+        // returns `lease_still_live` -> Adopted; a genuinely expired lease is
+        // fenced and the successor created.
+        origin_health = HostHealth::Online {
+            terminal_alive: false,
+        };
+        plan = plan_recovery(
+            origin_id,
+            origin_health,
+            ckpt_state.as_ref(),
+            &candidates,
+            engine,
+            attendance,
+            old_job.base_commit.as_deref(),
+        );
     }
 
     // R3-4: parse/resolve the explicit target first; its exclusion, cell and
@@ -1030,6 +1106,24 @@ pub(crate) fn recover_report(
         )?),
         None => None,
     };
+
+    // R6-1B: the locked SQL never-fence guard arms for every terminal-dead
+    // classification that stays on the origin — the automatic no-target arms
+    // (Case C same-host native resume and Case D cross-host failover) AND an
+    // explicit `--target-node` that resolves to THIS origin (including the
+    // R5-2 same-origin HotAdopt match whose second confirmation just failed).
+    // An explicit override to a DIFFERENT cross-host node is an
+    // operator-directed failover and keeps the exact R4 fence semantics (no
+    // guard); direct SQL callers omitting the flag are unchanged. The guard
+    // is computed here, after explicit-target resolution, so the
+    // `explicit_target_id == Some(origin_id)` clause is exact.
+    let require_lease_expired_guard = matches!(
+        origin_health,
+        HostHealth::Online {
+            terminal_alive: false
+        }
+    ) && (args.target_node.is_none()
+        || explicit_target_id.as_deref() == Some(origin_id));
 
     // Case C: a non-leased attended/origin job with a native session resumes
     // on the planned host. An explicit target equal to that host is the same
@@ -1078,7 +1172,7 @@ pub(crate) fn recover_report(
             .map_err(|error| error.to_string())?;
         if outcome["ok"] != true {
             if outcome["error"] == "lease_still_live" {
-                return lease_still_live_adoption(&outcome, &old_job_id, ckpt_row.as_ref());
+                return lease_still_live_adoption(&outcome, &old_job_id);
             }
             return Err(recover_rejected_error(&outcome));
         }
@@ -1143,7 +1237,7 @@ pub(crate) fn recover_report(
         .map_err(|error| error.to_string())?;
     if outcome["ok"] != true {
         if outcome["error"] == "lease_still_live" {
-            return lease_still_live_adoption(&outcome, &old_job_id, ckpt_row.as_ref());
+            return lease_still_live_adoption(&outcome, &old_job_id);
         }
         return Err(recover_rejected_error(&outcome));
     }
@@ -1211,20 +1305,23 @@ fn recover_rejected_error(outcome: &Value) -> String {
     }
 }
 
-/// R5-1: convert a SQL `lease_still_live` refusal into the in-place adoption
-/// report the race means. The SQL guard ran under the job row's `FOR UPDATE`
-/// lock after the renewing heartbeat committed, and it returned the exact
-/// live `node_id` / `lease_epoch` / checkpoint `turn_seq`; because the guard
-/// returns before any fence or successor write, the job is still leased to
-/// this origin and the correct outcome is `RecoverReport::Adopted` with a
-/// `SameHostHotAdopt` plan (including the checkpoint's native session id when
-/// one exists). This is the same report the Case A arm returns for a
-/// non-racing live lease.
-fn lease_still_live_adoption(
-    outcome: &Value,
-    old_job_id: &str,
-    ckpt_row: Option<&RemoteCheckpointRow>,
-) -> Result<RecoverReport, String> {
+/// R5-1/R6-1B: convert a SQL `lease_still_live` refusal into the in-place
+/// adoption report the race means. The SQL guard ran under the job row's
+/// `FOR UPDATE` lock after the renewing heartbeat committed, and it returned
+/// the exact live `node_id` / `lease_epoch` plus the `turn_seq` AND
+/// `native_session_id` of the SAME locked latest checkpoint row (`v_ckpt`);
+/// because the guard returns before any fence or successor write, the job is
+/// still leased to this origin and the correct outcome is
+/// `RecoverReport::Adopted` with a `SameHostHotAdopt` plan.
+///
+/// R6 P2: both `turn_seq` and `native_session_id` are read from the SQL
+/// outcome so they always describe one checkpoint. The CLI's earlier
+/// pre-lock `ckpt_row` read can be stale when a heartbeat concurrently
+/// commits a newer checkpoint (newer `turn_seq` + a different native id);
+/// pairing SQL's newer turn with the stale CLI native id would corrupt the
+/// adopted session. A JSON null/missing `native_session_id` becomes `None`.
+/// This is the same report the Case A arm returns for a non-racing live lease.
+fn lease_still_live_adoption(outcome: &Value, old_job_id: &str) -> Result<RecoverReport, String> {
     let node_id = outcome
         .get("node_id")
         .and_then(Value::as_str)
@@ -1244,12 +1341,16 @@ fn lease_still_live_adoption(
         .ok_or_else(|| {
             format!("lease_still_live response missing non-negative turn_seq: {outcome}")
         })?;
+    let native_session_id = outcome
+        .get("native_session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let plan = RemoteRecoveryPlan::SameHostHotAdopt {
         node_id: node_id.clone(),
         job_id: old_job_id.to_string(),
         lease_epoch,
         turn_seq,
-        native_session_id: ckpt_row.and_then(|row| row.native_session_id.clone()),
+        native_session_id,
     };
     Ok(RecoverReport::Adopted {
         plan,
@@ -5230,5 +5331,522 @@ mod tests {
         assert_eq!(srow["state"], "leased");
         assert_eq!(srow["lease_epoch"], 1);
         assert_eq!(srow["node_id"], sop);
+    }
+
+    /// R6-1B (PR#400 R6): the Case A `SameHostHotAdopt` return takes a SECOND
+    /// clock sample after the job read. A lease live at the pre-read sample
+    /// but at/past expiry at the confirmation must NOT be adopted on the stale
+    /// verdict: the seam downgrades the origin to `Online { terminal_alive:
+    /// false }`, re-plans and falls through to the locked SQL recover with
+    /// `require_lease_expired: true`. Injectable clocks pin the
+    /// `now_before < lease_expires_ms <= now_confirm` window deterministically
+    /// (no 30 s sleep). Part A drives both SQL outcomes: a genuinely expired
+    /// row fences + creates the successor; a still-live row answers
+    /// `lease_still_live` and converts to Adopted. Part B races a
+    /// lock-holding transaction that renews the lease AND commits a newer
+    /// turn-2 checkpoint with a different native id; the Adopted report must
+    /// pair SQL's `turn_seq = 2` with SQL's `native_session_id` (the same
+    /// locked `v_ckpt` row), never the stale pre-lock CLI checkpoint's
+    /// turn 1 / native id.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r6_cli_expired_between_read_and_confirm_falls_through_and_pairs_sql_native_id() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // ---- Pure seam predicate: strict second-sample boundary ----------
+        let leased = |expires: i64| RemoteJobProgress::Leased {
+            node_id: "r6-origin".to_string(),
+            leased_at_ms: 1000,
+            lease_expires_ms: expires,
+        };
+        assert!(super::confirm_hot_adopt_live(&leased(5000), 4999));
+        // Equality is already expired: the SQL guard uses the same strict
+        // `lease_expires_ms > now` comparison.
+        assert!(!super::confirm_hot_adopt_live(&leased(5000), 5000));
+        assert!(!super::confirm_hot_adopt_live(&leased(5000), 5001));
+        // Any non-Leased progress fails the confirmation.
+        assert!(!super::confirm_hot_adopt_live(
+            &RemoteJobProgress::Queued {
+                queue_deadline_ms: None
+            },
+            0
+        ));
+
+        // ---- Part A1: window expires at confirm; SQL sees a really expired
+        // lease and fences + creates the successor through Case C. ----------
+        let a = Ledger::new("ra400_r6cli_a");
+        let opa = a.node_agent_cell("cli-r6a-op", 131, "c0", 8);
+        let marker_a = "r6cli-a-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &a.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r6a-op".into(),
+                    "--prompt".into(),
+                    marker_a.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("Part A enqueue"),
+            0
+        );
+        let ida = a.job_id_by_prompt(marker_a);
+        let grant_a = a
+            .store
+            .node_gw_beat(&opa, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("Part A grant beat");
+        assert!(grant_a.committed, "{}", grant_a.answer);
+        assert_eq!(r3_grant_pairs(&grant_a.answer), vec![(ida.clone(), 1)]);
+        r3_checkpoint(&a, &opa, &ida, 1, 1, "r6cli-a", Some("nat-r6a-exp-1"));
+
+        // Age the committed lease past the REAL ledger clock so SQL's
+        // post-lock guard takes the fence branch.
+        assert_eq!(
+            a.admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set lease_expires_ms = spawn_now_ms() - 5000 \
+                      where job_id = $1",
+                    &[&ida],
+                )
+                .unwrap(),
+            1
+        );
+        let expires_a = a.job_row(&ida)["lease_expires_ms"]
+            .as_i64()
+            .expect("stored expiry");
+        // The injected pre-read sample is well before the (already past)
+        // expiry, so the initial classification is HotAdopt; the injected
+        // confirmation sits exactly at the expiry and fails the strict check.
+        let before_a = expires_a - 60_000;
+        let args_a = super::parse_recover_args(&["--job-id".into(), ida.clone(), "--json".into()])
+            .expect("Part A args");
+        let report_a =
+            super::recover_report_with_confirm(&a.store, &args_a, before_a, Some(expires_a))
+                .expect("Part A1 seam must return a report");
+        match report_a {
+            super::RecoverReport::Recovered {
+                plan,
+                outcome,
+                intended_target_id,
+            } => {
+                assert!(
+                    matches!(plan, RemoteRecoveryPlan::SameHostNativeResume { .. }),
+                    "re-planned attended origin must be SameHostNativeResume: {plan:?}"
+                );
+                assert_eq!(outcome["ok"], true, "{outcome}");
+                assert_eq!(outcome["fenced_epoch"], 2);
+                assert_eq!(intended_target_id, opa);
+                let successor_id = a
+                    .admin()
+                    .query_one(
+                        "select job_id from spawn_remote_jobs \
+                          where spec ->> 'recovered_from_job_id' = $1",
+                        &[&ida],
+                    )
+                    .unwrap()
+                    .get::<_, String>(0);
+                assert_eq!(outcome["new_job_id"], successor_id);
+                let succ = a.job_row(&successor_id);
+                assert_eq!(succ["spec"]["recovered_from_job_id"], ida);
+                assert!(
+                    succ["spec"].get("require_lease_expired").is_none(),
+                    "the control flag must not be persisted: {succ}"
+                );
+            }
+            other => panic!("Part A1 expected Recovered fence/successor, got {other:?}"),
+        }
+        assert_eq!(a.successor_count(&ida), 1);
+        let row_a = a.job_row(&ida);
+        assert_eq!(row_a["state"], "cancelled");
+        assert_eq!(row_a["lease_epoch"], 2);
+        assert!(row_a["node_id"].is_null());
+        let events_a: i64 = a
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            events_a, 1,
+            "the fence + enqueue emit exactly one recovery event"
+        );
+
+        // ---- Part A2: the confirmation window fails on an injected boundary
+        // while the REAL row is still live; SQL's guard answers
+        // lease_still_live and the CLI converts it to Adopted, pairing the
+        // SQL-echoed turn/native ids. ---------------------------------------
+        let b = Ledger::new("ra400_r6cli_b");
+        let opb = b.node_agent_cell("cli-r6b-op", 132, "c0", 8);
+        let marker_b = "r6cli-b-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &b.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r6b-op".into(),
+                    "--prompt".into(),
+                    marker_b.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("Part B-live enqueue"),
+            0
+        );
+        let idb = b.job_id_by_prompt(marker_b);
+        let grant_b = b
+            .store
+            .node_gw_beat(&opb, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("Part B-live grant beat");
+        assert_eq!(r3_grant_pairs(&grant_b.answer), vec![(idb.clone(), 1)]);
+        r3_checkpoint(&b, &opb, &idb, 1, 1, "r6cli-b", Some("nat-r6b-live-1"));
+        assert_eq!(
+            b.admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set lease_expires_ms = spawn_now_ms() + 120000 \
+                      where job_id = $1",
+                    &[&idb],
+                )
+                .unwrap(),
+            1
+        );
+        let expires_b = b.job_row(&idb)["lease_expires_ms"]
+            .as_i64()
+            .expect("live expiry");
+        let before_b = expires_b - 30_000;
+        let args_b = super::parse_recover_args(&["--job-id".into(), idb.clone(), "--json".into()])
+            .expect("Part B-live args");
+        let report_b =
+            super::recover_report_with_confirm(&b.store, &args_b, before_b, Some(expires_b))
+                .expect("Part A2 seam must return a report");
+        match report_b {
+            super::RecoverReport::Adopted {
+                plan,
+                node_id,
+                lease_epoch,
+                turn_seq,
+                ..
+            } => {
+                assert_eq!(node_id, opb);
+                assert_eq!(lease_epoch, 1);
+                assert_eq!(turn_seq, 1);
+                match plan {
+                    RemoteRecoveryPlan::SameHostHotAdopt {
+                        native_session_id, ..
+                    } => {
+                        assert_eq!(native_session_id.as_deref(), Some("nat-r6b-live-1"));
+                    }
+                    other => panic!("expected SameHostHotAdopt plan, got {other:?}"),
+                }
+            }
+            other => panic!("Part A2 expected Adopted via SQL lease_still_live, got {other:?}"),
+        }
+        assert_eq!(b.successor_count(&idb), 0);
+        let row_b = b.job_row(&idb);
+        assert_eq!(row_b["state"], "leased");
+        assert_eq!(row_b["lease_epoch"], 1);
+        assert_eq!(row_b["node_id"], opb);
+
+        // ---- Part B (race): a lock-holding tx renews the lease and commits
+        // a turn-2 checkpoint with a NEW native id while the CLI seam has
+        // already read the stale turn-1 checkpoint. The R6 injected clocks
+        // force the second confirmation to fail, so the CLI reaches SQL and
+        // blocks on the lock; after the commit SQL returns lease_still_live
+        // with turn 2 / nat-r6c-new-2 and the adoption must pair exactly
+        // those two SQL values. ---------------------------------------------
+        let c = Ledger::new("ra400_r6cli_c");
+        let opc = c.node_agent_cell("cli-r6c-op", 133, "c0", 8);
+        let marker_c = "r6cli-c-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &c.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r6c-op".into(),
+                    "--prompt".into(),
+                    marker_c.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("Part C enqueue"),
+            0
+        );
+        let idc = c.job_id_by_prompt(marker_c);
+        let grant_c = c
+            .store
+            .node_gw_beat(&opc, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("Part C grant beat");
+        assert_eq!(r3_grant_pairs(&grant_c.answer), vec![(idc.clone(), 1)]);
+        r3_checkpoint(&c, &opc, &idc, 1, 1, "r6cli-c", Some("nat-r6c-old-1"));
+        assert_eq!(
+            c.admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set lease_expires_ms = spawn_now_ms() + 30000 \
+                      where job_id = $1",
+                    &[&idc],
+                )
+                .unwrap(),
+            1
+        );
+        let expires_c = c.job_row(&idc)["lease_expires_ms"]
+            .as_i64()
+            .expect("Part C expiry");
+        // The CLI's in-memory progress copy carries this committed E_c; the
+        // injected confirmation at exactly E_c fails the strict check. The
+        // renewer's uncommitted +120 s renewal is invisible to the CLI read.
+        let before_c = expires_c - 10_000;
+        let confirm_c = Some(expires_c);
+        let digest_c1 = format!("sha256:{}", "f".repeat(64));
+        let digest_c2 = format!("sha256:{}", "0".repeat(64));
+
+        let report_c = std::thread::scope(|scope| {
+            let (locked_tx, locked_rx) = mpsc::channel::<()>();
+            let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+            let (pid_tx, pid_rx) = mpsc::channel::<i32>();
+
+            // The renewer/CKPT tx: lock the job, renew the lease, insert the
+            // newer turn-2 checkpoint (same epoch 1, different native id),
+            // all uncommitted until the CLI is observed waiting.
+            let ren_old = idc.clone();
+            let ren_node = opc.clone();
+            let ren_schema = c.schema.name().to_string();
+            let ren_url = c.schema.url().to_string();
+            let ren_d1 = digest_c1.clone();
+            let ren_d2 = digest_c2.clone();
+            let renewer = scope.spawn(move || {
+                let mut client =
+                    postgres::Client::connect(&ren_url, postgres::NoTls).expect("renewer connect");
+                client
+                    .batch_execute(&format!("set search_path to {ren_schema}"))
+                    .expect("renewer schema");
+                let ren_pid: i32 = client
+                    .query_one("select pg_backend_pid()", &[])
+                    .expect("renewer pid")
+                    .get(0);
+                pid_tx.send(ren_pid).expect("renewer pid signal");
+                client.batch_execute("begin").expect("renewer begin");
+                assert_eq!(
+                    client
+                        .execute(
+                            "select 1 from spawn_remote_jobs where job_id = $1 for update",
+                            &[&ren_old],
+                        )
+                        .expect("renewer row lock"),
+                    1
+                );
+                assert_eq!(
+                    client
+                        .execute(
+                            "update spawn_remote_jobs \
+                                set lease_expires_ms = spawn_now_ms() + 120000 \
+                              where job_id = $1",
+                            &[&ren_old],
+                        )
+                        .expect("renewal update"),
+                    1
+                );
+                assert_eq!(
+                    client
+                        .execute(
+                            "insert into spawn_remote_checkpoints \
+                                (job_id, lease_epoch, turn_seq, node_id, \
+                                 snapshot_digest, tree_digest, native_session_id, \
+                                 source_event_id, idempotency_key, recorded_at_ms) \
+                             values ($1, 1, 2, $2, $3, $4, 'nat-r6c-new-2', \
+                                     'evt-r6c-new2', 'idem-r6c-new2', spawn_now_ms())",
+                            &[&ren_old, &ren_node, &ren_d1, &ren_d2],
+                        )
+                        .expect("turn-2 checkpoint insert"),
+                    1
+                );
+                locked_tx.send(()).expect("locked signal");
+                proceed_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("proceed signal");
+                client.batch_execute("commit").expect("renewer commit");
+            });
+
+            locked_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("renewer locked");
+            let ren_pid = pid_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("renewer pid");
+
+            // The R6 seam on a scoped thread: its plain reads see the
+            // committed turn-1 checkpoint and E_c; the injected confirmation
+            // fails; the Case C SQL call blocks on the renewer's lock.
+            let cli_old = idc.clone();
+            let cli = scope.spawn(|| {
+                let args =
+                    super::parse_recover_args(&["--job-id".into(), cli_old, "--json".into()])
+                        .expect("Part C args");
+                super::recover_report_with_confirm(&c.store, &args, before_c, confirm_c)
+            });
+
+            // Deterministic lock-wait observation (ungranted transactionid
+            // joined to the renewer's granted xid lock; no relation entry).
+            let mut watcher = c.admin();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut saw_wait = false;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                let waiting: i64 = watcher
+                    .query_one(
+                        "select count(*) from pg_locks w \
+                         where w.locktype = 'transactionid' and not w.granted \
+                           and exists ( \
+                             select 1 from pg_locks b \
+                              where b.locktype = 'transactionid' and b.granted \
+                                and b.transactionid = w.transactionid \
+                                and b.pid = $1)",
+                        &[&ren_pid],
+                    )
+                    .expect("lock poll")
+                    .get(0);
+                if waiting > 0 {
+                    saw_wait = true;
+                    break;
+                }
+            }
+            if !saw_wait {
+                let mut diag = c.admin();
+                if let Ok(rows) = diag.query(
+                    "select pid, state, coalesce(wait_event_type, ''), coalesce(wait_event, ''), \
+                            left(regexp_replace(query, '[[:space:]]+', ' ', 'g'), 140) \
+                       from pg_stat_activity \
+                      where wait_event_type = 'Lock' or query like '%spawn_remote_job_recover%'",
+                    &[],
+                ) {
+                    for row in &rows {
+                        eprintln!(
+                            "R6CLI_DIAG pid={} state={} wait={}/{} query={}",
+                            row.get::<_, i32>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                            row.get::<_, String>(3),
+                            row.get::<_, String>(4),
+                        );
+                    }
+                }
+            }
+            assert!(
+                saw_wait,
+                "the R6 seam's SQL recover blocked on the renewer lock"
+            );
+
+            proceed_tx.send(()).expect("proceed send");
+            let report = cli.join().expect("CLI thread joined");
+            renewer.join().expect("renewer thread joined");
+            report
+        })
+        .expect("Part C seam must return a report");
+
+        // Capture the full Debug rendering before the match moves the report
+        // fields out; the stale CLI checkpoint native id must never appear.
+        let report_debug = format!("{report_c:?}");
+        assert!(
+            !report_debug.contains("nat-r6c-old-1"),
+            "the stale CLI checkpoint native id must not leak into the adoption: {report_debug}"
+        );
+
+        match report_c {
+            super::RecoverReport::Adopted {
+                plan,
+                old_job_id,
+                node_id,
+                lease_epoch,
+                turn_seq,
+            } => {
+                assert_eq!(old_job_id, idc);
+                assert_eq!(node_id, opc);
+                assert_eq!(lease_epoch, 1);
+                // The SQL outcome's newer turn wins over the CLI's stale
+                // pre-lock checkpoint read (turn 1).
+                assert_eq!(turn_seq, 2);
+                match plan {
+                    RemoteRecoveryPlan::SameHostHotAdopt {
+                        node_id: plan_node,
+                        job_id: plan_job,
+                        lease_epoch: plan_epoch,
+                        turn_seq: plan_turn,
+                        native_session_id,
+                    } => {
+                        assert_eq!(plan_node, opc);
+                        assert_eq!(plan_job, idc);
+                        assert_eq!(plan_epoch, 1);
+                        assert_eq!(plan_turn, 2);
+                        // The native id is paired with the SAME SQL-locked
+                        // turn-2 row, never the stale nat-r6c-old-1.
+                        assert_eq!(native_session_id.as_deref(), Some("nat-r6c-new-2"));
+                    }
+                    other => {
+                        panic!("expected SameHostHotAdopt plan paired from SQL, got {other:?}")
+                    }
+                }
+            }
+            other => panic!("Part C expected Adopted paired with SQL turn2/nat-new, got {other:?}"),
+        }
+
+        // Zero mutation: the renewed lease is still epoch 1 on the origin,
+        // no successor and no recovery event; the latest checkpoint is the
+        // turn-2 row the SQL guard echoed.
+        assert_eq!(c.successor_count(&idc), 0);
+        let row_c = c.job_row(&idc);
+        assert_eq!(row_c["state"], "leased");
+        assert_eq!(row_c["lease_epoch"], 1);
+        assert_eq!(row_c["node_id"], opc);
+        let latest = c
+            .admin()
+            .query_one(
+                "select turn_seq, native_session_id from spawn_remote_checkpoints \
+                  where job_id = $1 \
+                  order by recorded_at_ms desc, lease_epoch desc, turn_seq desc limit 1",
+                &[&idc],
+            )
+            .unwrap();
+        assert_eq!(latest.get::<_, i64>(0), 2);
+        assert_eq!(
+            latest.get::<_, Option<String>>(1),
+            Some("nat-r6c-new-2".to_string())
+        );
+        let events_c: i64 = c
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            events_c, 0,
+            "lease_still_live performs no recovery write/event"
+        );
     }
 }
