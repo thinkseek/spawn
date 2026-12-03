@@ -608,6 +608,8 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
                 // PR #395 added loopback admin bridge HTTP/1.1 transport in integrate/remote.rs.
                 "crates/spawn-cli/src/integrate/remote.rs",
                 "crates/spawn-cli/src/serve.rs",
+                // PR #460 added WebSocket observe attach upgrade and per-peer IpAddr/TcpStream slots.
+                "crates/spawn-cli/src/serve/attach.rs",
                 // PR #299 added direct TcpListener transport and Forwarded IP checks under serve/.
                 "crates/spawn-cli/src/serve/device_auth.rs",
                 "crates/spawn-cli/src/serve/transport.rs",
