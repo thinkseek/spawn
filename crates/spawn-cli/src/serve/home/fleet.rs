@@ -183,7 +183,7 @@ impl Context {
         if let Placement::Local { .. } = placement
             && let Some(reason) = missing_reason(row)
         {
-            return ResidentState::Down(reason);
+            return ResidentState::Down { reason };
         }
         let mine = |session: Option<&String>, agent: Option<&String>| {
             (session.is_some() && session == resident.session_id.as_ref())
@@ -877,9 +877,10 @@ pub(in crate::serve) enum MissingReason {
     Unreachable,
 }
 
-/// What a resident is doing ([`Context::resident_state`]).
+/// What a resident is doing ([`Context::resident_state`]), tagged by
+/// `kind` on the wire as Home's other closed states are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(in crate::serve) enum ResidentState {
     /// It holds no open task and none of its missions' tasks is open.
     Idle,
@@ -889,7 +890,7 @@ pub(in crate::serve) enum ResidentState {
     /// resident of.
     Waiting { children: Vec<i64> },
     /// Placed here, and its terminal does not run.
-    Down(MissingReason),
+    Down { reason: MissingReason },
 }
 
 /// One resident of `always_on`: where it runs and what it is doing.
@@ -1003,7 +1004,7 @@ pub(in crate::serve) fn always_on(
         let placement = Context::placement(resident, &id);
         let state = context.resident_state(resident, row, &placement);
         let down = match &state {
-            ResidentState::Down(reason) => Some(*reason),
+            ResidentState::Down { reason } => Some(*reason),
             ResidentState::Idle | ResidentState::Working { .. } | ResidentState::Waiting { .. } => {
                 None
             }

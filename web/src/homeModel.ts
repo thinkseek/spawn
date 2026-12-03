@@ -125,11 +125,27 @@ export interface SupervisorSummary {
 export type AlwaysOnRole = "supervisor" | "resident";
 export type MissingReason = "no_session" | "ended" | "unreachable";
 
+/** What a resident is doing (serve/home/fleet.rs `ResidentState`). */
+export type ResidentState =
+  | { kind: "idle" }
+  | { kind: "working"; task: number }
+  | { kind: "waiting"; children: number[] }
+  | { kind: "down"; reason: MissingReason };
+
+/** One expected resident: where it runs (`remote`: placed on nodes, no
+ * terminal on the control plane) and what it is doing. */
+export interface AlwaysOnResident {
+  name: string;
+  remote: boolean;
+  state: ResidentState;
+}
+
 export interface AlwaysOnSummary {
   running: number;
   expected: number;
   restarts_24h: number;
   missing: Array<{ id: string; role: AlwaysOnRole; name: string; reason: MissingReason }>;
+  residents: AlwaysOnResident[];
 }
 
 export type AgentLiveBucket = "running" | "waiting_human" | "idle" | "unreachable";
@@ -569,7 +585,36 @@ function alwaysOn(value: unknown): AlwaysOnSummary {
         reason: oneOf(missing.reason, ["no_session", "ended", "unreachable"] as const, `${path}.reason`),
       };
     }),
+    residents: arr(raw.residents, "always_on.residents").map((entry, index) => {
+      const path = `always_on.residents[${index}]`;
+      const resident = obj(entry, path);
+      return {
+        name: str(resident.name, `${path}.name`),
+        remote: bool(resident.remote, `${path}.remote`),
+        state: residentState(resident.state, `${path}.state`),
+      };
+    }),
   };
+}
+
+function residentState(value: unknown, path: string): ResidentState {
+  const raw = obj(value, path);
+  const kind = oneOf(raw.kind, ["idle", "working", "waiting", "down"] as const, `${path}.kind`);
+  switch (kind) {
+    case "idle":
+      return { kind };
+    case "working":
+      return { kind, task: num(raw.task, `${path}.task`) };
+    case "waiting":
+      return {
+        kind,
+        children: arr(raw.children, `${path}.children`).map((child, index) => num(child, `${path}.children[${index}]`)),
+      };
+    case "down":
+      return { kind, reason: oneOf(raw.reason, ["no_session", "ended", "unreachable"] as const, `${path}.reason`) };
+    default:
+      return unknownKind(path, kind);
+  }
 }
 
 function taskRef(value: unknown, path: string): HomeTaskRef | null {

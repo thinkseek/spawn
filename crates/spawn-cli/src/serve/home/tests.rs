@@ -1217,7 +1217,9 @@ fn a_remote_resident_is_never_missing_for_want_of_a_terminal() {
             (
                 "acme_local",
                 false,
-                ResidentState::Down(MissingReason::NoSession)
+                ResidentState::Down {
+                    reason: MissingReason::NoSession
+                }
             ),
             (
                 "acme_web",
