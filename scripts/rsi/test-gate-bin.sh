@@ -27,7 +27,12 @@ self_dir=$(cd "$(dirname "$0")" && pwd)
 . "$self_dir/gate-bin.sh"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pr450-gate-bin-test.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT INT TERM
+# Cache ancestry and inode fixtures sit under /tmp rather than TMPDIR: inside
+# check-test-gate.sh, TMPDIR is $HOME/test-gate/tmp, and under unprivileged
+# Bubblewrap host-root-owned /home appears as UID 65534 while /tmp is the
+# sandbox-owned scratch mount.
+cache_work=$(mktemp -d "/tmp/pr450-gate-cache-test.XXXXXX")
+trap 'rm -rf -- "$work" "$cache_work"' EXIT INT TERM
 
 # Preserve the caller's environment before the cases mutate these variables.
 saved_cargo_target_dir=${CARGO_TARGET_DIR-}
@@ -605,13 +610,24 @@ if [ -n "$release_ready" ]; then
 
     # A non-T mv would descend into this directory and create the asset name.
     # The helper must instead reject the directory and leave it untouched.
+    # Derive the pinned release asset filename from host OS/arch independently of
+    # SPAWN_GATE_BIN's basename (check-test-gate.sh stages the pin as spawn-gate).
+    case "$(uname -s):$(uname -m)" in
+    Linux:x86_64 | Linux:amd64) release_asset=spawn-gate-linux-x86_64 ;;
+    Linux:aarch64 | Linux:arm64) release_asset=spawn-gate-linux-aarch64 ;;
+    *)
+        bad "unsupported host platform for cache fixtures: $(uname -s):$(uname -m)"
+        release_asset=spawn-gate-linux-x86_64
+        ;;
+    esac
+    release_bin_name=$(basename "$release_bin")
+
     install_dir=$work/existing-destination-directory
     mkdir -p "$install_dir"
-    release_asset=$(basename "$release_bin")
     directory_status=0
     SPAWN_GATE_BIN=$release_bin "$release_fetcher" --install-to spawn-gate "$install_dir" >"$work/install-dir.out" 2>"$work/install-dir.err" || directory_status=$?
     assert_status "--install-to rejects an existing directory" 1 "$directory_status"
-    if [ ! -e "$install_dir/$release_asset" ]; then
+    if [ ! -e "$install_dir/$release_asset" ] && [ ! -e "$install_dir/$release_bin_name" ]; then
         ok "directory rejection never descends into the destination"
     else
         bad "installation descended into an existing directory"
@@ -622,13 +638,13 @@ if [ -n "$release_ready" ]; then
     link_status=0
     SPAWN_GATE_BIN=$release_bin "$release_fetcher" --install-to spawn-gate "$install_link" >"$work/install-link.out" 2>"$work/install-link.err" || link_status=$?
     assert_status "--install-to rejects a symlink-to-directory" 1 "$link_status"
-    if [ ! -e "$install_dir/$release_asset" ] && [ -L "$install_link" ]; then
+    if [ ! -e "$install_dir/$release_asset" ] && [ ! -e "$install_dir/$release_bin_name" ] && [ -L "$install_link" ]; then
         ok "symlink rejection preserves the link and never descends into its target"
     else
         bad "symlink-to-directory installation changed the destination target"
     fi
 
-    unsafe_parent=$work/unsafe-cache-parent
+    unsafe_parent=$cache_work/unsafe-cache-parent
     mkdir -p "$unsafe_parent"
     chmod 0777 -- "$unsafe_parent"
     unsafe_status=0
@@ -641,8 +657,8 @@ if [ -n "$release_ready" ]; then
         bad "unsafe cache error unexpected: $(cat "$work/unsafe-cache.err")"
     fi
 
-    real_cache=$work/real-cache-target
-    linked_cache=$work/linked-cache-component
+    real_cache=$cache_work/real-cache-target
+    linked_cache=$cache_work/linked-cache-component
     mkdir -p "$real_cache"
     ln -s -- "$real_cache" "$linked_cache"
     cache_link_status=0
@@ -655,24 +671,37 @@ if [ -n "$release_ready" ]; then
         bad "cache symlink error unexpected: $(cat "$work/cache-link.err")"
     fi
 
-    cache_dir_dest=$work/cache-directory-destination
+    cache_dir_dest=$cache_work/cache-directory-destination
     mkdir -p "$cache_dir_dest/v0.1.0/$release_asset"
+    chmod 0700 "$cache_dir_dest/v0.1.0"
     cache_dir_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_dir_dest \
         "$release_fetcher" spawn-gate >"$work/cache-dir.out" 2>"$work/cache-dir.err" || cache_dir_status=$?
     assert_status "the cache asset destination rejects an existing directory" 1 "$cache_dir_status"
-    cache_link_dest=$work/cache-symlink-destination
+    if grep -Fq 'must not be a directory or symlink' "$work/cache-dir.err"; then
+        ok "cache directory destination names the non-directory rule"
+    else
+        bad "cache directory destination error unexpected: $(cat "$work/cache-dir.err")"
+    fi
+
+    cache_link_dest=$cache_work/cache-symlink-destination
     mkdir -p "$cache_link_dest/v0.1.0"
+    chmod 0700 "$cache_link_dest/v0.1.0"
     ln -s -- "$install_dir" "$cache_link_dest/v0.1.0/$release_asset"
     cache_symlink_status=0
     SPAWN_GATE_BIN= SPAWN_GATE_CACHE=$cache_link_dest \
         "$release_fetcher" spawn-gate >"$work/cache-symlink.out" 2>"$work/cache-symlink.err" || cache_symlink_status=$?
     assert_status "the cache asset destination rejects a symlink-to-directory" 1 "$cache_symlink_status"
+    if grep -Fq 'must not be a directory or symlink' "$work/cache-symlink.err"; then
+        ok "cache symlink destination names the non-symlink rule"
+    else
+        bad "cache symlink destination error unexpected: $(cat "$work/cache-symlink.err")"
+    fi
 
     # The final version directory is a trust boundary, not a sticky ancestor.
     # An existing writable directory must be rejected before any chmod or open.
     for cache_mode in 1777 0777; do
-        unsafe_final=$work/unsafe-final-$cache_mode
+        unsafe_final=$cache_work/unsafe-final-$cache_mode
         mkdir -p "$unsafe_final/v0.1.0"
         chmod "$cache_mode" "$unsafe_final/v0.1.0"
         unsafe_final_status=0
@@ -686,7 +715,7 @@ if [ -n "$release_ready" ]; then
         fi
     done
 
-    writable_asset_cache=$work/writable-asset-cache
+    writable_asset_cache=$cache_work/writable-asset-cache
     mkdir -p "$writable_asset_cache/v0.1.0"
     chmod 0700 "$writable_asset_cache/v0.1.0"
     cp -- "$release_bin" "$writable_asset_cache/v0.1.0/$release_asset"
@@ -701,7 +730,7 @@ if [ -n "$release_ready" ]; then
         bad "writable cached asset error unexpected: $(cat "$work/writable-asset.err")"
     fi
 
-    hardlink_asset_cache=$work/hardlink-asset-cache
+    hardlink_asset_cache=$cache_work/hardlink-asset-cache
     mkdir -p "$hardlink_asset_cache/v0.1.0"
     chmod 0700 "$hardlink_asset_cache/v0.1.0"
     cp -- "$release_bin" "$hardlink_asset_cache/v0.1.0/$release_asset"
@@ -717,6 +746,7 @@ if [ -n "$release_ready" ]; then
         bad "hardlinked cached asset error unexpected: $(cat "$work/hardlink-asset.err")"
     fi
 
+    if [ -z "${SPAWN_GATE_BIN_TEST_NESTED-}" ]; then
     # Minimal copy of the real scenario: its nested test-gate is a small probe,
     # not the 17-minute suite. The outer bwrap removes network access, the cache
     # path does not exist, and the host release is rebound read-only. Success
@@ -864,6 +894,8 @@ OFFLINE_PROBE_EOF
     cp -- "$release_bin" "$production_pin_dir/spawn-gate"
     chmod 0500 "$production_pin_dir/spawn-gate"
     cp -- "$release_fetcher" "$production_tree/scripts/rsi/"
+    cp -- "$release_root/scripts/rsi/gate-bin.sh" "$production_tree/scripts/rsi/"
+    cp -- "$release_root/scripts/rsi/test-gate-bin.sh" "$production_tree/scripts/rsi/"
     cp -- "$release_root/rsi/scenarios/check-test-gate.sh" "$production_tree/rsi/scenarios/"
     cp -- "$release_manifest" "$production_tree/deploy/gate/"
     : >"$production_work/gitconfig"
@@ -878,6 +910,10 @@ set -eu
 [ -f /tmp/spawn-gate-pin/spawn-gate ] && [ -x /tmp/spawn-gate-pin/spawn-gate ] || exit 84
 cmp -s -- "$SPAWN_GATE_BIN" /tmp/spawn-gate-pin/spawn-gate || exit 85
 "$SPAWN_GATE_BIN" --version >/dev/null || exit 86
+# Exercise the full cache-ancestry, inode, and platform-asset fixtures through
+# the real offline scenario with SPAWN_GATE_BIN=$HOME/test-gate/bin/spawn-gate
+# and TMPDIR=$HOME/test-gate/tmp.
+SPAWN_GATE_BIN_TEST_NESTED=1 sh "$(dirname "$0")/test-gate-bin.sh"
 printf 'production-sandbox-ok\n' >"$PWD/production-sandbox-success"
 PRODUCTION_SANDBOX_PROBE_EOF
     awk '
@@ -917,6 +953,7 @@ PRODUCTION_SANDBOX_PROBE_EOF
         ok "production sandbox_once runs the offline nested check through /tmp/spawn-gate-pin/spawn-gate"
     else
         bad "production sandbox_once nested probe failed: $(cat "$work/production-sandbox.err")"
+    fi
     fi
 fi
 
