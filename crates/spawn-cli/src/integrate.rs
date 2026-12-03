@@ -5288,6 +5288,18 @@ impl Integrator {
     }
 }
 
+/// How a missing candidate commit is pinned by live refs in the held mirror.
+enum JudgeBranchPin {
+    /// Reached by this task's private tracking ref (`refs/spawn-integrate/<agent>`),
+    /// whose direct commit tip OID in `mirror` is `tip_oid` (`tip_oid == branch` or descendant).
+    TrackingRef {
+        ref_name: String,
+        tip_oid: spawn_cas::GitOid,
+    },
+    /// Reached by a public ref (`refs/heads/*` or `refs/tags/*`) in `mirror`.
+    PublicRef,
+}
+
 pub(super) enum D6SnapshotLookup {
     Found(spawn_host::LedgerSnapshot),
     NotInD6,
@@ -5896,43 +5908,59 @@ impl Judge {
         Ok(())
     }
 
-    /// Import a missing candidate only when a live ref pins it. The tracking
-    /// ref may name a later checkpoint; otherwise a branch or tag containing
-    /// the exact candidate is sufficient.
+    /// Import a missing candidate only when a live ref pins it. A tracking
+    /// ref imports its direct tip so this project's mirror reaches reused
+    /// canonical ancestors; a public head/tag gets the full ref import.
     fn import_missing_branch<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         mirror: &Path,
         branch: &str,
         tracking_ref: Option<&str>,
     ) -> Result<(), String> {
-        let Ok(branch_oid) = spawn_cas::GitOid::parse_hex(branch) else {
+        if spawn_cas::GitOid::parse_hex(branch).is_err() {
             return Ok(());
-        };
+        }
         let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
         if !Self::rev_object_is_commit(mirror, branch)? {
             drop(hold);
             return Ok(());
         }
-        let Some(pinned_ref) = Self::pinned_judge_branch_ref(mirror, branch, tracking_ref)? else {
+        let Some(pinned) = Self::pinned_judge_branch_ref(mirror, branch, tracking_ref)? else {
             drop(hold);
             return Ok(());
         };
-        spawn_host::GitBorderAdapter::new()
-            .import_bare_commit(
-                d6.store(),
-                d6.ledger().as_ref(),
-                d6.project_name(),
-                mirror,
-                branch_oid,
-                &pinned_ref,
-            )
-            .map_err(|error| {
-                format!(
-                    "import judge d6 sync branch {branch} from {pinned_ref} into D6 project {}: \
-                     {error}",
-                    d6.project_name()
+        let pin_name = match &pinned {
+            JudgeBranchPin::TrackingRef { ref_name, .. } => ref_name.clone(),
+            JudgeBranchPin::PublicRef => "refs/heads or refs/tags".to_string(),
+        };
+        let adapter = spawn_host::GitBorderAdapter::new();
+        let imported = match pinned {
+            JudgeBranchPin::TrackingRef { ref_name, tip_oid } => adapter
+                .import_bare_commit(
+                    d6.store(),
+                    d6.ledger().as_ref(),
+                    d6.project_name(),
+                    mirror,
+                    tip_oid,
+                    &ref_name,
                 )
-            })?;
+                .map(|_| ()),
+            JudgeBranchPin::PublicRef => adapter
+                .import_bare_repo(
+                    d6.store(),
+                    d6.ledger().as_ref(),
+                    d6.project_name(),
+                    mirror,
+                    "judge d6 sync",
+                )
+                .map(|_| ()),
+        };
+        imported.map_err(|error| {
+            format!(
+                "import judge d6 sync branch {branch} from {pin_name} into D6 project {}: {error}",
+                d6.project_name()
+            )
+        })?;
         drop(hold);
         Ok(())
     }
@@ -5949,25 +5977,34 @@ impl Judge {
         Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit")
     }
 
-    /// A live ref that reaches `branch`: the judge's own tracking ref first,
-    /// then any head or tag. An unreachable or unpinned object returns `None`.
+    /// A live ref that reaches `branch`: the judge's own commit tracking ref
+    /// first, then any head or tag. An unreachable or unpinned object is `None`.
     fn pinned_judge_branch_ref(
         mirror: &Path,
         branch: &str,
         tracking_ref: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<JudgeBranchPin>, String> {
         if let Some(tracking) = tracking_ref {
-            let spec = format!("{tracking}^{{commit}}");
-            let out = sources::controller_git()
-                .arg("--git-dir")
-                .arg(mirror)
-                .args(["rev-parse", "--verify", "--quiet"])
-                .arg(&spec)
-                .output()
-                .map_err(|error| format!("resolve judge tracking ref {tracking}: {error}"))?;
-            if out.status.success() {
-                let tracking_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let reaches_branch = tracking_oid == branch
+            let rev_parse = |spec: &str| -> Result<Option<String>, String> {
+                let out = sources::controller_git()
+                    .arg("--git-dir")
+                    .arg(mirror)
+                    .args(["rev-parse", "--verify", "--quiet"])
+                    .arg(spec)
+                    .output()
+                    .map_err(|error| format!("resolve judge tracking ref {tracking}: {error}"))?;
+                Ok(out
+                    .status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+            };
+            let peeled_spec = format!("{tracking}^{{commit}}");
+            if let (Some(direct_oid), Some(peeled_oid)) =
+                (rev_parse(tracking)?, rev_parse(&peeled_spec)?)
+                && direct_oid == peeled_oid
+                && let Ok(tip_oid) = spawn_cas::GitOid::parse_hex(&direct_oid)
+            {
+                let reaches_branch = direct_oid == branch
                     || sources::controller_git()
                         .arg("--git-dir")
                         .arg(mirror)
@@ -5977,7 +6014,10 @@ impl Judge {
                         .status()
                         .is_ok_and(|status| status.success());
                 if reaches_branch {
-                    return Ok(Some(tracking.to_string()));
+                    return Ok(Some(JudgeBranchPin::TrackingRef {
+                        ref_name: tracking.to_string(),
+                        tip_oid,
+                    }));
                 }
             }
         }
@@ -5995,11 +6035,8 @@ impl Judge {
             ])
             .output()
             .map_err(|error| format!("find a head or tag containing {branch}: {error}"))?;
-        if out.status.success() {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !name.is_empty() {
-                return Ok(Some(name));
-            }
+        if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            return Ok(Some(JudgeBranchPin::PublicRef));
         }
         Ok(None)
     }
