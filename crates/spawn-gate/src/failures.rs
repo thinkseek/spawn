@@ -14,6 +14,26 @@
 //! - `shared` writes the verbatim first-run `FAILED` lines whose test also
 //!   failed in the second run to a destination file and exits `0` iff that
 //!   file is non-empty (the shell `[ -s "$3" ]`).
+//!
+//! Exit-code contract (the shell cut-over treats anything other than the
+//! documented codes as a fail-closed infrastructure abort):
+//!
+//! - `0` — success. For `shared`, the intersection was non-empty and the
+//!   destination was written; for `new`/`crashed`/`names` the output was
+//!   produced.
+//! - `1` — `shared` only: the two runs have a valid, empty intersection
+//!   (genuinely disjoint failures → a flake, not a main-red). The empty
+//!   destination is still created.
+//! - `2` — CLI usage/parse error (wrong subcommand or argument count).
+//! - `3` — infrastructure I/O error: an input log cannot be read or the
+//!   `shared` destination cannot be created/written. Callers MUST abort the
+//!   gate instead of treating empty output as "no failures".
+//!
+//! Logs are read as raw bytes and decoded with [`String::from_utf8_lossy`]:
+//! scenario logs may contain arbitrary bytes (test binaries print them), and
+//! non-UTF-8 content must never turn a classification into an I/O failure.
+//! The ASCII markers (`FAILED `, `CRASHED `) and test tokens survive lossy
+//! decoding unchanged; invalid bytes become U+FFFD inside message text.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -183,16 +203,24 @@ fn dedup_lines_lf(lines: &[String]) -> String {
     out
 }
 
-fn read_text_file(path: &str) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|err| format!("cannot read `{path}`: {err}"))
+/// Read a scenario log as raw bytes and decode it lossily.
+///
+/// A log is evidence text produced by arbitrary test binaries and may contain
+/// non-UTF-8 bytes; such bytes are replaced with U+FFFD rather than failing
+/// the classification. Only an actual filesystem I/O error (missing file,
+/// permission denied, …) is an error, and the CLI maps that to exit `3`.
+fn read_log_lossy(path: &str) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|err| format!("cannot read `{path}`: {err}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// `spawn-gate classify-failures <new|crashed|names|shared> …` entrypoint.
 ///
 /// Exit codes: `0` success (for `shared`, also when the destination is
 /// non-empty); `1` when `shared` finds no common failure (the shell
-/// `[ -s "$3" ]` result) or an input file is unreadable; `2` for usage
-/// errors.
+/// `[ -s "$3" ]` result — a valid empty intersection); `2` for usage errors;
+/// `3` for infrastructure I/O errors (unreadable input, unwritable
+/// destination).
 #[allow(clippy::too_many_lines)]
 pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -208,20 +236,20 @@ pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
                 eprintln!("classify-failures new requires <main-red> <out>...");
                 return ExitCode::from(2);
             };
-            let red_text = match read_text_file(red_path) {
+            let red_text = match read_log_lossy(red_path) {
                 Ok(text) => text,
                 Err(err) => {
                     eprintln!("classify-failures new: {err}");
-                    return ExitCode::from(1);
+                    return ExitCode::from(3);
                 }
             };
             let mut out_texts = Vec::with_capacity(out_paths.len());
             for path in out_paths {
-                match read_text_file(path) {
+                match read_log_lossy(path) {
                     Ok(text) => out_texts.push(text),
                     Err(err) => {
                         eprintln!("classify-failures new: {err}");
-                        return ExitCode::from(1);
+                        return ExitCode::from(3);
                     }
                 }
             }
@@ -235,11 +263,11 @@ pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
             }
             let mut out_texts = Vec::with_capacity(rest.len());
             for path in rest {
-                match read_text_file(path) {
+                match read_log_lossy(path) {
                     Ok(text) => out_texts.push(text),
                     Err(err) => {
                         eprintln!("classify-failures crashed: {err}");
-                        return ExitCode::from(1);
+                        return ExitCode::from(3);
                     }
                 }
             }
@@ -255,11 +283,11 @@ pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
                 eprintln!("classify-failures names takes exactly one <out>");
                 return ExitCode::from(2);
             }
-            let text = match read_text_file(path) {
+            let text = match read_log_lossy(path) {
                 Ok(text) => text,
                 Err(err) => {
                     eprintln!("classify-failures names: {err}");
-                    return ExitCode::from(1);
+                    return ExitCode::from(3);
                 }
             };
             // No trailing newline: the shell helper's `printf` emits none and
@@ -273,18 +301,18 @@ pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             let (first_path, second_path, dest_path) = (&rest[0], &rest[1], &rest[2]);
-            let first = match read_text_file(first_path) {
+            let first = match read_log_lossy(first_path) {
                 Ok(text) => text,
                 Err(err) => {
                     eprintln!("classify-failures shared: {err}");
-                    return ExitCode::from(1);
+                    return ExitCode::from(3);
                 }
             };
-            let second = match read_text_file(second_path) {
+            let second = match read_log_lossy(second_path) {
                 Ok(text) => text,
                 Err(err) => {
                     eprintln!("classify-failures shared: {err}");
-                    return ExitCode::from(1);
+                    return ExitCode::from(3);
                 }
             };
             let lines = shared_raw_lines(&first, &second);
@@ -292,13 +320,13 @@ pub fn cmd_classify_failures(args: &[String]) -> ExitCode {
                 Ok(file) => file,
                 Err(err) => {
                     eprintln!("classify-failures shared: cannot create `{dest_path}`: {err}");
-                    return ExitCode::from(2);
+                    return ExitCode::from(3);
                 }
             };
             for line in &lines {
                 if let Err(err) = writeln!(dest, "{line}") {
                     eprintln!("classify-failures shared: write `{dest_path}`: {err}");
-                    return ExitCode::from(2);
+                    return ExitCode::from(3);
                 }
             }
             if lines.is_empty() {

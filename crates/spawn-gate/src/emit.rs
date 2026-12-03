@@ -381,16 +381,21 @@ pub fn cmd_emit_verdict(args: &[String]) -> ExitCode {
     };
     let line = fact.to_json_line();
 
+    // P1-2: a failed verdict-file write is an infrastructure failure, not a
+    // warning. The integrator (spawn-cli gate decision) reads the verdict
+    // file at $SPAWN_GATE_VERDICT and would otherwise see a stale accepted
+    // file; the gate shell's `verdict()` propagates this exit 3 and aborts.
+    // The fact line is still written to stdout (the CLI's normal framing and
+    // the R1 contract), but the process exits 3.
     if let Some(out) = resolve_out(&flags)
         && let Err(err) = write_verdict_atomic(&out, &line)
     {
-        // The shell treated a verdict-file write failure as non-fatal
-        // (the JSON still goes to stdout, which the integrator reads as
-        // the last line); warn and preserve the fact exit code.
         eprintln!(
             "emit-verdict: cannot write verdict to {}: {err}",
             out.display()
         );
+        println!("{line}");
+        return ExitCode::from(3);
     }
     println!("{line}");
     ExitCode::from(exit_code_byte(fact.exit_code()))

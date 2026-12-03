@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use spawn_gate::{
     BaseCacheKey, BaseCacheKeyInputs, BaseCacheResult, CacheFingerprints, EXIT_BASE_DISAGREES,
-    EXIT_HOST_FAULT, EXIT_NO_ROOM, EXIT_OK, GateFact, GateOutcome, GateRequest, ProtectedRules,
-    RunOutcome, RunTree, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, VerdictKind,
+    EXIT_HOST_FAULT, EXIT_OK, GateFact, GateOutcome, GateRequest, ProtectedRules, RunOutcome,
+    RunTree, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, VerdictKind,
     check_protected_and_build, extract_metric_line, gate_base_cache_key, run_gate,
 };
 
@@ -249,15 +249,8 @@ fn cannot_judge_of(out: GateOutcome) -> spawn_gate::CannotJudgeFact {
     }
 }
 
-fn no_room_of(out: GateOutcome) -> spawn_gate::NoRoomFact {
-    match out.fact {
-        Some(GateFact::NoRoom(f)) => f,
-        other => panic!("expected NoRoom fact, got {other:?}"),
-    }
-}
-
-/// NoRoom facts mirror the shell disk/slot schema and carry no `runs`
-/// field; the chronological run codes are pinned in the gate log line.
+/// Whether any emitted log line contains `needle` (the chronological run
+/// labels are pinned in the human-readable `| ...` lines).
 fn log_has(out: &GateOutcome, needle: &str) -> bool {
     out.log_lines.iter().any(|line| line.contains(needle))
 }
@@ -488,15 +481,28 @@ fn task_base_exit6_is_cannot_judge_and_carries_base_check() {
 }
 
 #[test]
-fn task_base_exit5_is_no_room() {
+fn task_base_exit5_is_cannot_judge() {
+    // P1-3: a bare scenario exit 5 in `run --spec` carries no measured
+    // disk/slot evidence, so the engine must NOT emit the evidence-less
+    // NoRoom shape (spawn-cli's `facts::no_room` would reject it and the
+    // decision would silently degrade to Aborted). It routes to a
+    // schema-valid CannotJudge fact at exit 6 with runs "5".
     let req = task_only_req(None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "180.sh", 5, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_NO_ROOM);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert!(log_has(&out, "(runs 5)"));
-    let nr = no_room_of(out);
-    assert_eq!(nr.base_check, None);
+    let line = out.fact.as_ref().expect("fact").to_json_line();
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.scenario, "180.sh");
+    assert_eq!(cj.runs, "5");
+    assert_eq!(cj.base_check, None);
+    assert!(cj.reason.unwrap_or_default().contains("exit 5"));
+    // The serialized line must pass the spawn-cli parity reader (see
+    // p1_fact_parity.rs for the ported rules).
+    assert!(line.contains("\"cannot_judge\":true"));
+    assert!(!line.contains("\"no_room\":true"));
 }
 
 #[test]
@@ -512,15 +518,17 @@ fn task_base_exit2_is_host_fault_with_code() {
 }
 
 #[test]
-fn task_base_one_then_five_routes_no_room() {
+fn task_base_one_then_five_routes_cannot_judge() {
     let req = task_only_req(None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "180.sh", 1, "");
     exec.push(RunTree::Base, "180.sh", 5, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_NO_ROOM);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert!(log_has(&out, "(runs 1,5)"));
-    no_room_of(out);
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.runs, "1,5");
+    assert!(cj.reason.unwrap_or_default().contains("exit 5"));
 }
 
 #[test]
@@ -620,7 +628,7 @@ fn objective_uncached_base_0_then_candidate_default_0_passes() {
 fn objective_base_first_code_6_5_2_route_to_facts() {
     for (code, expected_exit, kind) in [
         (6, EXIT_HOST_FAULT, "cannot"),
-        (5, EXIT_NO_ROOM, "room"),
+        (5, EXIT_HOST_FAULT, "cannot5"),
         (2, EXIT_HOST_FAULT, "fault"),
     ] {
         let req = single_scenario_req(ScenarioKind::Objective, None, None);
@@ -630,9 +638,11 @@ fn objective_base_first_code_6_5_2_route_to_facts() {
         assert_eq!(out.exit_code, expected_exit, "code {code}");
         match kind {
             "cannot" => assert_eq!(cannot_judge_of(out).runs, code.to_string()),
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {code})")));
-                no_room_of(out);
+            // P1-3: bare exit 5 -> CannotJudge with runs "5", never NoRoom.
+            "cannot5" => {
+                let cj = cannot_judge_of(out);
+                assert_eq!(cj.runs, "5");
+                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
             }
             _ => assert_eq!(host_fault_of(out).runs, code.to_string()),
         }
@@ -642,7 +652,7 @@ fn objective_base_first_code_6_5_2_route_to_facts() {
 #[test]
 fn objective_base_1_then_5_6_2_route_with_full_runs() {
     for (second, expected_exit, kind) in [
-        (5, EXIT_NO_ROOM, "room"),
+        (5, EXIT_HOST_FAULT, "cannot5"),
         (6, EXIT_HOST_FAULT, "cannot"),
         (2, EXIT_HOST_FAULT, "fault"),
     ] {
@@ -654,9 +664,10 @@ fn objective_base_1_then_5_6_2_route_with_full_runs() {
         assert_eq!(out.exit_code, expected_exit, "second code {second}");
         let runs = format!("1,{second}");
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {runs})")));
-                no_room_of(out);
+            "cannot5" => {
+                let cj = cannot_judge_of(out);
+                assert_eq!(cj.runs, runs);
+                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
             }
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
             _ => assert_eq!(host_fault_of(out).runs, runs),
@@ -983,7 +994,7 @@ fn check_pair_1_1_base_1_1_disjoint_base_names_is_unstable_cannot_judge() {
 #[test]
 fn check_pair_1_1_base_5_6_2_route_to_facts() {
     for (base_code, expected_exit, kind, runs) in [
-        (5, EXIT_NO_ROOM, "room", "1,1,5"),
+        (5, EXIT_HOST_FAULT, "cannot5", "1,1,5"),
         (6, EXIT_HOST_FAULT, "cannot", "1,1,6"),
         (2, EXIT_HOST_FAULT, "fault", "1,1,2"),
     ] {
@@ -995,50 +1006,76 @@ fn check_pair_1_1_base_5_6_2_route_to_facts() {
         let out = run_gate(&req, &mut exec);
         assert_eq!(out.exit_code, expected_exit, "base code {base_code}");
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {runs})")));
-                let nr = no_room_of(out);
-                assert_eq!(nr.base_check.as_deref(), Some("check-tests.sh"));
+            // P1-3: bare base exit 5 -> CannotJudge carrying the
+            // base_check name (the verdict file's first key).
+            "cannot5" => {
+                let cj = cannot_judge_of(out);
+                assert_eq!(cj.runs, runs);
+                assert_eq!(cj.base_check.as_deref(), Some("check-tests.sh"));
+                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
             }
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
-            _ => assert_eq!(host_fault_of(out).runs, runs),
+            _ => {
+                let hf = host_fault_of(out);
+                assert_eq!(hf.runs, runs);
+                // Base confirmation code 2 rides the valid
+                // `candidate and base` host-fault shape.
+                assert_eq!(hf.on, "candidate and base");
+            }
         }
     }
 }
 
 #[test]
 fn check_first_or_second_non_vote_codes_route_through_router() {
-    // First candidate code 5/6/127.
-    for (code, expected_exit, kind) in [
-        (5, EXIT_NO_ROOM, "room"),
-        (6, EXIT_HOST_FAULT, "cannot"),
-        (127, EXIT_HOST_FAULT, "fault"),
-    ] {
+    // First candidate code 5/6/127: EVERY non-vote harness code routes to a
+    // schema-valid CannotJudge at exit 6 (P1-3/P1-4). In particular 127 no
+    // longer produces the invalid `on:"candidate"` HostFault that
+    // spawn-cli's `facts::host_fault` rejects (silent Aborted).
+    for (code, kind) in [(5, "exit5"), (6, "exit6"), (127, "harness")] {
         let req = single_scenario_req(ScenarioKind::Check, None, None);
         let mut exec = ScriptedExec::new();
         exec.push(RunTree::Candidate, "001.sh", code, "");
         let out = run_gate(&req, &mut exec);
-        assert_eq!(out.exit_code, expected_exit, "first code {code}");
+        assert_eq!(out.exit_code, EXIT_HOST_FAULT, "first code {code}");
+        let line = out.fact.as_ref().expect("fact").to_json_line();
+        let cj = cannot_judge_of(out);
+        assert_eq!(cj.runs, code.to_string(), "first code {code}");
+        assert_eq!(cj.scenario, "001.sh");
+        let reason = cj.reason.unwrap_or_default();
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {code})")));
-                no_room_of(out);
-            }
-            "cannot" => assert_eq!(cannot_judge_of(out).runs, code.to_string()),
-            _ => assert_eq!(host_fault_of(out).runs, code.to_string()),
+            "exit5" => assert!(reason.contains("exit 5"), "{reason}"),
+            "exit6" => assert!(reason.contains("cannot be judged"), "{reason}"),
+            _ => assert!(reason.contains(&format!("exited {code}")), "{reason}"),
         }
+        // The serialized fact must be accepted by the spawn-cli parity reader
+        // as a CannotJudge (covered exhaustively in p1_fact_parity.rs).
+        assert!(line.contains("\"cannot_judge\":true"));
         assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
     }
 
-    // Pair 1,5 on the candidate routes to NoRoom without a base call.
+    // Pair 1,5 on the candidate routes to CannotJudge with the full label
+    // and without any base call.
     let req = single_scenario_req(ScenarioKind::Check, None, None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 5, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_NO_ROOM);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert!(log_has(&out, "(runs 1,5)"));
-    no_room_of(out);
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.runs, "1,5");
+    assert!(cj.reason.unwrap_or_default().contains("exit 5"));
+    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+
+    // Pair 1,127 (second-run harness code) likewise -> CannotJudge "1,127".
+    let req = single_scenario_req(ScenarioKind::Check, None, None);
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Candidate, "001.sh", 1, "");
+    exec.push(RunTree::Candidate, "001.sh", 127, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    assert_eq!(cannot_judge_of(out).runs, "1,127");
     assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
 }
 
@@ -1095,10 +1132,14 @@ fn objective_1_0_base0_third1_rejects_two_of_three() {
 
 #[test]
 fn objective_1_0_base0_third_5_6_2_route() {
-    for (third, expected_exit, kind, runs) in [
-        (5, EXIT_NO_ROOM, "room", "1,0,5"),
-        (6, EXIT_HOST_FAULT, "cannot", "1,0,6"),
-        (2, EXIT_HOST_FAULT, "fault", "1,0,2"),
+    // The decisive THIRD candidate run is candidate-side: codes 5/6/2 all
+    // route to schema-valid CannotJudge at exit 6. Code 2 used to emit the
+    // invalid `on:"candidate"` HostFault (P1-4).
+    for (third, kind, runs) in [
+        (5, "exit5", "1,0,5"),
+        (6, "exit6", "1,0,6"),
+        (2, "harness", "1,0,2"),
+        (127, "harness", "1,0,127"),
     ] {
         let req = single_scenario_req(ScenarioKind::Objective, None, None);
         let mut exec = ScriptedExec::new();
@@ -1109,14 +1150,14 @@ fn objective_1_0_base0_third_5_6_2_route() {
         exec.push(RunTree::Candidate, "001.sh", 0, "");
         exec.push(RunTree::Candidate, "001.sh", third, "");
         let out = run_gate(&req, &mut exec);
-        assert_eq!(out.exit_code, expected_exit, "third code {third}");
+        assert_eq!(out.exit_code, EXIT_HOST_FAULT, "third code {third}");
+        let cj = cannot_judge_of(out);
+        assert_eq!(cj.runs, runs, "third code {third}");
+        let reason = cj.reason.unwrap_or_default();
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {runs})")));
-                no_room_of(out);
-            }
-            "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
-            _ => assert_eq!(host_fault_of(out).runs, runs),
+            "exit5" => assert!(reason.contains("exit 5"), "{reason}"),
+            "exit6" => assert!(reason.contains("cannot be judged"), "{reason}"),
+            _ => assert!(reason.contains(&format!("exited {third}")), "{reason}"),
         }
     }
 }
@@ -1140,7 +1181,7 @@ fn objective_1_0_base_1_is_validator_defect() {
 #[test]
 fn objective_1_0_base_5_6_2_route_with_combined_runs() {
     for (base_code, expected_exit, kind, runs) in [
-        (5, EXIT_NO_ROOM, "room", "1,0,5"),
+        (5, EXIT_HOST_FAULT, "cannot5", "1,0,5"),
         (6, EXIT_HOST_FAULT, "cannot", "1,0,6"),
         (2, EXIT_HOST_FAULT, "fault", "1,0,2"),
     ] {
@@ -1156,12 +1197,20 @@ fn objective_1_0_base_5_6_2_route_with_combined_runs() {
             "base confirm code {base_code}"
         );
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {runs})")));
-                no_room_of(out);
+            "cannot5" => {
+                let cj = cannot_judge_of(out);
+                assert_eq!(cj.runs, runs);
+                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
             }
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
-            _ => assert_eq!(host_fault_of(out).runs, runs),
+            _ => {
+                let hf = host_fault_of(out);
+                assert_eq!(hf.runs, runs);
+                // A late BASE run with code 2 is the valid
+                // `candidate and base` host-fault shape (no evidence needed
+                // unless it is the validator-defect arm).
+                assert_eq!(hf.on, "candidate and base");
+            }
         }
     }
 }
@@ -1202,24 +1251,30 @@ fn objective_pair_1_1_uses_shared_base_confirm_matrix() {
 
 #[test]
 fn objective_candidate_non_vote_codes_never_quietly_reject() {
-    // First candidate code 127 -> HostFault with the raw code.
+    // First candidate code 127 -> schema-valid CannotJudge with the raw
+    // code in the runs label (P1-4: the old `on:"candidate"` HostFault was
+    // rejected by spawn-cli's reader and degraded to Aborted).
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "001.sh", 0, "");
     exec.push(RunTree::Candidate, "001.sh", 127, "");
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    assert_eq!(host_fault_of(out).runs, "127");
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.runs, "127");
+    assert!(cj.reason.unwrap_or_default().contains("exited 127"));
 
-    // First code 5 -> NoRoom.
+    // First code 5 (no measured shortfall) -> CannotJudge, exit 6.
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "001.sh", 0, "");
     exec.push(RunTree::Candidate, "001.sh", 5, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_NO_ROOM);
+    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert!(log_has(&out, "(runs 5)"));
-    no_room_of(out);
+    let cj = cannot_judge_of(out);
+    assert_eq!(cj.runs, "5");
+    assert!(cj.reason.unwrap_or_default().contains("exit 5"));
 
     // Pair 1,6 -> CannotJudge.
     let req = single_scenario_req(ScenarioKind::Objective, None, None);
@@ -1247,13 +1302,27 @@ fn launch_error_with_marker_sentinel_becomes_sandbox_never_started_fault() {
     );
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_HOST_FAULT);
+    let line = out.fact.as_ref().expect("fact").to_json_line();
     let hf = host_fault_of(out);
+    // P1-4: every executor Err is a sandbox-never-started fact with the
+    // exact evidence sentinel and a valid tree, regardless of the error
+    // text's own sentinel.
+    assert_eq!(hf.on, "sandbox");
     assert_eq!(hf.evidence.as_deref(), Some("sandbox_never_started"));
+    assert_eq!(hf.tree.as_deref(), Some("candidate"));
     assert_eq!(hf.scenario, "001.sh");
+    assert!(hf.reason.contains("sandbox_never_started"));
+    assert!(line.contains("\"on\":\"sandbox\""));
+    assert!(line.contains("\"evidence\":\"sandbox_never_started\""));
+    assert!(line.contains("\"tree\":\"candidate\""));
 }
 
 #[test]
-fn generic_executor_error_is_host_fault_without_evidence_sentinel() {
+fn generic_executor_error_also_maps_to_valid_sandbox_never_started_fault() {
+    // P1-4: an executor error whose text carries NO sentinel (e.g. a profile
+    // validation failure or a bwrap plan error) must STILL produce the
+    // schema-valid `on:"sandbox"` + `sandbox_never_started` + tree shape;
+    // the mapping is unconditional on the error string.
     let req = single_scenario_req(ScenarioKind::Check, None, None);
     let mut exec = ScriptedExec::new();
     exec.push_error(
@@ -1264,8 +1333,41 @@ fn generic_executor_error_is_host_fault_without_evidence_sentinel() {
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     let hf = host_fault_of(out);
-    assert!(hf.evidence.is_none());
+    assert_eq!(hf.on, "sandbox");
+    assert_eq!(hf.evidence.as_deref(), Some("sandbox_never_started"));
+    assert_eq!(hf.tree.as_deref(), Some("candidate"));
+    assert_eq!(hf.scenario, "001.sh");
     assert!(hf.reason.contains("bad profile"));
+    assert!(hf.reason.contains("candidate tree"));
+}
+
+#[test]
+fn executor_error_on_base_tree_maps_to_sandbox_fault_with_base_tree() {
+    // Base-tree executor failures (with and without the sentinel in the
+    // error text) map to `tree:"base"` — also accepted by facts::host_fault.
+    for message in [
+        "sandbox_never_started: marker missing",
+        "bwrap: creating namespace failed: Operation not permitted",
+    ] {
+        let req = single_scenario_req(ScenarioKind::Objective, None, None);
+        let mut exec = ScriptedExec::new();
+        // The objective's first engine call is the base classification run.
+        exec.push_error(RunTree::Base, "001.sh", message);
+        let out = run_gate(&req, &mut exec);
+        assert_eq!(out.exit_code, EXIT_HOST_FAULT, "message: {message}");
+        let hf = host_fault_of(out);
+        assert_eq!(hf.on, "sandbox", "message: {message}");
+        assert_eq!(
+            hf.evidence.as_deref(),
+            Some("sandbox_never_started"),
+            "message: {message}"
+        );
+        assert_eq!(hf.tree.as_deref(), Some("base"), "message: {message}");
+        assert_eq!(hf.scenario, "001.sh");
+        assert!(hf.reason.contains(message), "reason must preserve err text");
+        assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
+        assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,7 +1501,7 @@ fn objective_1_0_late_base_0_1_is_validator_defect_without_third_candidate() {
 #[test]
 fn objective_1_0_late_base_0_x_routes_with_full_label() {
     for (late_code, expected_exit, kind, runs) in [
-        (5, EXIT_NO_ROOM, "room", "1,0,0,5"),
+        (5, EXIT_HOST_FAULT, "cannot5", "1,0,0,5"),
         (6, EXIT_HOST_FAULT, "cannot", "1,0,0,6"),
         (2, EXIT_HOST_FAULT, "fault", "1,0,0,2"),
     ] {
@@ -1413,12 +1515,17 @@ fn objective_1_0_late_base_0_x_routes_with_full_label() {
         let out = run_gate(&req, &mut exec);
         assert_eq!(out.exit_code, expected_exit, "late b4 code {late_code}");
         match kind {
-            "room" => {
-                assert!(log_has(&out, &format!("(runs {runs})")));
-                no_room_of(out);
+            "cannot5" => {
+                let cj = cannot_judge_of(out);
+                assert_eq!(cj.runs, runs);
+                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
             }
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
-            _ => assert_eq!(host_fault_of(out).runs, runs),
+            _ => {
+                let hf = host_fault_of(out);
+                assert_eq!(hf.runs, runs);
+                assert_eq!(hf.on, "candidate and base");
+            }
         }
         assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
         assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);

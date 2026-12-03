@@ -5,7 +5,8 @@
 //! after the legacy control-character deletion, atomic `--out` writing,
 //! `SPAWN_GATE_VERDICT` precedence and the fact exit codes (`0` accepted /
 //! rejected, `5` no-room, `6` host-fault / main-red / cannot-judge; `2` for
-//! usage errors). The expected literals are the same shell-shaped lines
+//! usage errors; `3` when the verdict file cannot be written). The expected
+//! literals are the same shell-shaped lines
 //! `scripts/rsi/gate.sh` wrote and `crates/spawn-cli/src/gate/decision.rs`
 //! / `facts.rs` read.
 
@@ -837,7 +838,7 @@ fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
 }
 
 #[test]
-fn out_write_failure_warns_but_stdout_and_exit_code_remain() {
+fn out_write_failure_exits_3_but_still_prints_fact_line() {
     let tmp = TempDir::new("out-bad");
     let bad_out = tmp.path("no-such-dir").join("verdict.json");
 
@@ -859,10 +860,58 @@ fn out_write_failure_warns_but_stdout_and_exit_code_remain() {
         "--out",
         bad_out.to_str().unwrap(),
     ]);
-    // Fact exit code is preserved even though the file write failed.
-    assert_eq!(out.status.code(), Some(6));
+    // P1-2: a failed verdict write is infrastructure rc3, never the fact's
+    // own exit 6 (and never 0, which would let spawn-cli read a stale file).
+    assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+    // The fact line is still framed on stdout for diagnostics.
     assert!(out.stdout.starts_with(b"{\"v\":1,\"host_fault\":true"));
+    // Nothing was written at the bad destination.
+    assert!(!bad_out.exists());
+}
+
+#[test]
+fn verdict_env_destination_write_failure_exits_3() {
+    let tmp = TempDir::new("env-out-bad");
+    let bad_env = tmp.path("no-such-dir").join("verdict.json");
+
+    // `SPAWN_GATE_VERDICT` is the destination the shell exports and
+    // spawn-cli reads; an unwritable parent must fail closed with rc3.
+    let out = run_env(
+        &[
+            "emit-verdict",
+            "accepted",
+            "--base",
+            BASE,
+            "--candidate",
+            CAND,
+        ],
+        &[("SPAWN_GATE_VERDICT", bad_env.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+    assert!(out.stdout.starts_with(b"{\"v\":1,\"verdict\":\"accepted\""));
+    assert!(!bad_env.exists());
+}
+
+#[test]
+fn verdict_out_is_an_existing_directory_exits_3() {
+    let tmp = TempDir::new("out-dir");
+    let dir_dest = tmp.path("is-a-dir");
+    fs::create_dir_all(&dir_dest).unwrap();
+
+    let out = run(&[
+        "emit-verdict",
+        "accepted",
+        "--base",
+        BASE,
+        "--candidate",
+        CAND,
+        "--out",
+        dir_dest.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
 }
 
 #[test]
