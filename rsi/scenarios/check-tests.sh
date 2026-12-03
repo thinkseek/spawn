@@ -61,10 +61,11 @@ for tool in cargo psql od find du; do
     command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
 done
 controller=$(cd "$(dirname "$0")/../.." && pwd)
-# Shared setup and exit-policy helpers; not a discovered scenario.
-. "$controller/rsi/scenarios/lib/blackbox-common.sh"
-# Configure this scenario's private PostgreSQL server.
-bb_scenario_pg_url
+# shellcheck source=scripts/pg-url.sh
+. "$controller/scripts/pg-url.sh"
+pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
+    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
+server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
 # The run's own TMPDIR is $scratch, one level under the given one (tests
 # make sockets under it, and a socket's path is short); the log and the
 # lists taken before the run are in $work.
