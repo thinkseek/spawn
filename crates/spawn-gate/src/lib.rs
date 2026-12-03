@@ -11,7 +11,10 @@
 
 pub mod cache;
 pub mod cargo_targets;
+pub mod emit;
+pub mod failures;
 pub mod protected;
+pub mod run_spec;
 pub mod runner;
 pub mod static_checks;
 pub mod verdict;
@@ -21,9 +24,12 @@ pub use cargo_targets::{
     CrateTarget, CrateTargetKind, discover_crate_root_paths, discover_crate_targets,
     explicit_file_is_crate_root,
 };
+pub use emit::{cmd_emit_verdict, cmd_load_sensitive_record};
+pub use failures::cmd_classify_failures;
 pub use protected::{
     ProtectedError, ProtectedRules, ProtectedViolation, check_protected_and_build,
 };
+pub use run_spec::{ExecutorConfig, RunSpec, cmd_run};
 pub use runner::{
     BaseCacheResult, CacheFingerprints, GateOutcome, GateRequest, ProcessExecutor, RunOutcome,
     RunTree, STARTUP_ACK_DEADLINE, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec,

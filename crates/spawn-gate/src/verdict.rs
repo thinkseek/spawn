@@ -34,11 +34,48 @@ pub struct RedFailure {
     pub message: String,
 }
 
-/// Scenario marked load-sensitive inside a `cannot_judge` record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One load-sensitive scenario record embedded in a `cannot_judge` fact.
+///
+/// The field order is the exact order of the JSON object written by
+/// `gate.sh`'s `solo_run` (`{"scenario","runs","base","solo_ms","base_ms"}`)
+/// and produced by `spawn-gate load-sensitive-record`; serde serializes
+/// struct fields in declaration order, so reordering would break byte
+/// parity with the shell line. All fields except `scenario` default so
+/// legacy shell lines carrying only `{"scenario":"…"}` still parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LoadSensitiveEntry {
     /// Scenario file name.
     pub scenario: String,
+    /// Run summary under load and alone (the shell `runs` expansion).
+    #[serde(default)]
+    pub runs: String,
+    /// Base run summary (the shell `base` expansion).
+    #[serde(default)]
+    pub base: String,
+    /// Candidate solo run elapsed milliseconds.
+    #[serde(default)]
+    pub solo_ms: u64,
+    /// Base run elapsed milliseconds, one per base run.
+    #[serde(default)]
+    pub base_ms: Vec<u64>,
+}
+
+/// Apply the character-deletion half of the legacy `json_string` shell rule
+/// (`tr -d '\000-\010\013-\037'`) before serde performs RFC 8259 escaping.
+///
+/// The shell pipeline deletes U+0000–U+0008 and U+000B–U+001F (which keeps
+/// TAB `0x09` and LF `0x0A`), then `sed`/`awk` escape `\`, `"`, TAB and LF.
+/// Feeding the filtered string to serde_json yields the identical JSON body:
+/// serde escapes `"`/`\`/TAB/LF the same way and preserves UTF-8 and DEL
+/// (`U+007F`) exactly as the byte-oriented shell pipeline did.
+pub fn shell_json_safe(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            let code = *c as u32;
+            code > 0x08 && !(0x0B..=0x1F).contains(&code)
+        })
+        .collect()
 }
 
 /// Terminal v1 verdict JSON line (`"v":1,"verdict":"accepted"|"rejected",...`).
@@ -96,6 +133,15 @@ pub struct HostFaultFact {
     pub runs: String,
     /// Explanation.
     pub reason: String,
+    /// Named failing tests when `on == "main"`.
+    ///
+    /// Declared immediately after `reason` (and skipped when empty) so the
+    /// serialized order matches `gate.sh main_red`:
+    /// `…,"reason":…,"failures":[…],"base_check":…,…`. Generic host faults
+    /// leave this empty and the key is omitted, so their next key is
+    /// `evidence` exactly as in `gate.sh host_fault`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<RedFailure>,
     /// Optional structured evidence sentinel (`validator_defect`, `sandbox_never_started`, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
@@ -111,9 +157,6 @@ pub struct HostFaultFact {
     /// Optional scenarios already red on main.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub main_red_scenarios: Vec<String>,
-    /// Named failing tests when `on == "main"`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failures: Vec<RedFailure>,
     /// Baseline commit SHA.
     pub base: String,
     /// Candidate commit SHA.
@@ -121,6 +164,10 @@ pub struct HostFaultFact {
 }
 
 /// Cannot-judge JSON line (`exit 6`).
+///
+/// Field order matches `gate.sh cannot_judge` byte-for-byte:
+/// `v,cannot_judge,scenario,runs,prerequisite?,reason?,load_sensitive?,
+/// base_check?,main_red_scenarios?,base,candidate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CannotJudgeFact {
     /// Fact schema version (always `1`).
@@ -131,47 +178,82 @@ pub struct CannotJudgeFact {
     pub scenario: String,
     /// Run codes observed.
     pub runs: String,
-    /// Load-sensitive scenarios encountered.
+    /// Optional prerequisite the host lacks (the shell `$3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite: Option<String>,
+    /// Why the gate itself cannot judge (the shell `$4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Load-sensitive scenarios encountered (raw shell JSON objects).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_sensitive: Vec<LoadSensitiveEntry>,
     /// Recovered base check name when the fact was produced while running a
     /// `check` scenario with `SPAWN_GATE_BASE_CHECK` set (for example
     /// `check-tests.sh`). Omitted from JSON when absent so older consumers
     /// keep parsing the fact.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_check: Option<String>,
+    /// Scenarios already red on `main` accumulated during this gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_red_scenarios: Vec<String>,
+    /// Baseline commit SHA (always emitted by the cutover CLI; defaulted for
+    /// legacy shell lines that omitted it).
+    #[serde(default)]
+    pub base: String,
+    /// Candidate commit SHA (see [`Self::base`]).
+    #[serde(default)]
+    pub candidate: String,
 }
 
 /// No-room JSON line (`exit 5`).
+///
+/// Two shell shapes share this type. The disk preflight line
+/// (`gate.sh` disk-room case) is `v,no_room,free_kb,min_gb,tmpdir` with no
+/// commits; the slot-wait line (`slot_no_room`) is
+/// `v,no_room,check,waited_ms,budget,scenario,base_check?,
+/// main_red_scenarios?,base,candidate`. Fields are ordered so each shape
+/// serializes in its exact shell order once absent fields are skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoRoomFact {
     /// Fact schema version (always `1`).
     pub v: u64,
     /// Always `true`.
     pub no_room: bool,
-    /// Optional check name (`"host scenario slot"`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check: Option<String>,
-    /// Available KiB on disk.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Available KiB on disk (disk preflight shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_kb: Option<u64>,
-    /// Configured minimum GiB.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Configured minimum GiB (disk preflight shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_gb: Option<u64>,
-    /// Measured directory.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Measured directory (disk preflight shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmpdir: Option<String>,
+    /// Optional check name (`"host scenario slot"` for the slot shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// Milliseconds waited for scenario slot.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waited_ms: Option<u64>,
-    /// Slot wait budget in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Slot wait budget in milliseconds (`$gate_slots` in the shell line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
+    /// Scenario basename that gave up waiting for a slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
     /// Recovered base check name when the no-room fact was produced while
     /// running a `check` scenario with `SPAWN_GATE_BASE_CHECK` set. Omitted
     /// from JSON when absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_check: Option<String>,
+    /// Scenarios already red on `main` accumulated during this gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_red_scenarios: Vec<String>,
+    /// Baseline commit SHA (slot shape only; `None` for the disk line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Candidate commit SHA (slot shape only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
 }
 
 /// Unified typed gate fact written to `SPAWN_GATE_VERDICT`.
