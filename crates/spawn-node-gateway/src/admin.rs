@@ -1336,10 +1336,8 @@ fn rpc_timeout(command: &BridgeRpcCommand) -> Duration {
         BridgeRpcCommand::Send {
             wait_timeout_ms: Some(ms),
             ..
-        }
-        | BridgeRpcCommand::Interrupt {
-            timeout_ms: Some(ms),
         } => *ms,
+        BridgeRpcCommand::Interrupt { timeout_ms } => timeout_ms.unwrap_or(10_000),
         BridgeRpcCommand::Wait { timeout_ms, .. } => *timeout_ms,
         _ => return Duration::from_secs(10),
     };
