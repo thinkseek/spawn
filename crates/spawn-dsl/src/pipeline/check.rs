@@ -1112,7 +1112,9 @@ fn transitive_prerequisite_ids<'a>(stage_id: &str, ast: &'a PipelineAst) -> BTre
 // ---------------------------------------------------------------------------
 
 /// Enforce the structural teeth behind `require_static_audit` and
-/// `forbid_empty_tests`.
+/// `forbid_empty_tests`. The two floor requirements are independent and both
+/// must run when both flags are set: a conforming static audit must never
+/// short-circuit the empty-tests check (Round 3 Codex R2 P1).
 fn check_floor_stage_requirements(ast: &PipelineAst) -> Result<(), DslError> {
     let floor = &ast.trust_floor;
 
@@ -1133,9 +1135,10 @@ fn check_floor_stage_requirements(ast: &PipelineAst) -> Result<(), DslError> {
         }
         // Find one fully conforming audit stage; report the first defect if none.
         let mut first_defect: Option<DslError> = None;
+        let mut has_conforming_audit = false;
         for audit in &audits {
             match check_static_audit_stage(audit, ast) {
-                Ok(()) => return Ok(()),
+                Ok(()) => has_conforming_audit = true,
                 Err(err) => {
                     if first_defect.is_none() {
                         first_defect = Some(err);
@@ -1143,7 +1146,11 @@ fn check_floor_stage_requirements(ast: &PipelineAst) -> Result<(), DslError> {
                 }
             }
         }
-        return Err(first_defect.expect("audits non-empty and each produced a defect or success"));
+        if !has_conforming_audit {
+            return Err(
+                first_defect.expect("audits non-empty and each produced a defect or success")
+            );
+        }
     }
 
     if floor.forbid_empty_tests
@@ -1356,18 +1363,19 @@ fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Re
         match lower.parse::<Ipv6Addr>() {
             Ok(addr) => {
                 let o = addr.octets();
-                // IPv4-mapped (`::ffff:a.b.c.d` / `::ffff:7f00:1`) and
-                // IPv4-compatible (`::a.b.c.d`) suffixes embed an IPv4 literal
-                // in the final four octets; both spellings share extraction.
+                // IPv4-mapped (`::ffff:a.b.c.d` / `::ffff:c000:020a`,
+                // `::ffff:7f00:1`) occupies `::ffff:0:0/96`; IPv4-compatible
+                // (`::a.b.c.d`) occupies `::0.0.0.0/96`. Round 3 Codex R2 P1:
+                // BOTH spellings are rejected unconditionally — the compiler
+                // must not normalize dual-stack embeddings whose interpretation
+                // depends on the resolver/runtime, even when the embedded IPv4
+                // is public or documentation-only. `::` (unspecified) and `::1`
+                // (loopback) are the all-zero/loopback members of the
+                // compatible range and are blocked by the checks below.
                 let is_mapped_v4 = o[0..10] == [0u8; 10] && o[10] == 0xff && o[11] == 0xff;
                 let is_compat_v4 = o[0..12] == [0u8; 12];
-                let embedded_v4 = if is_mapped_v4 || is_compat_v4 {
-                    Some([o[12], o[13], o[14], o[15]])
-                } else {
-                    None
-                };
-                if let Some(v4) = embedded_v4 {
-                    classify_ipv4_octets(name, endpoint, span, v4)?;
+                if is_mapped_v4 || (is_compat_v4 && !addr.is_unspecified() && !addr.is_loopback()) {
+                    return Err(non_canonical_ipv6_embedded_err(name, endpoint, host, span));
                 }
                 if addr.is_loopback() {
                     return Err(ssrf_err(name, endpoint, span, "IPv6 loopback `::1`"));
@@ -1421,19 +1429,20 @@ fn classify_judge_host(name: &str, endpoint: &str, host: &str, span: Span) -> Re
         }
     }
 
-    // IPv4 literals in any inet_aton spelling (dotted decimal/octal/hex,
-    // single-integer decimal/hex, and shortened 2/3-part forms).
-    if let Some(octets) = parse_lenient_ipv4(&lower) {
+    // IPv4 literals: ONLY the strict canonical dotted-quad decimal spelling
+    // (four decimal octets, no leading zeros) is normalized and range-checked.
+    // Round 3 Codex R2 P1: every other inet_aton spelling — a single decimal
+    // integer (`3221225994`), leading-zero octal octets (`0300.0000.0002.0012`),
+    // `0x` hex octets (`0xc000020a`), or shortened 2/3-part forms
+    // (`192.0.522`) — is rejected unconditionally regardless of the embedded
+    // address, because non-canonical spellings are interpreted differently by
+    // resolvers and runtimes and must not be silently normalized here.
+    if let Some(octets) = parse_canonical_ipv4(&lower) {
         return classify_ipv4_octets(name, endpoint, span, octets);
     }
-    // A numeric-looking host that failed the lenient parse is malformed.
-    if looks_numeric_host(&lower) {
-        return Err(DslError::new(
-            span,
-            format!(
-                "http_judge plugin `{name}` entrypoint `{endpoint}` has an invalid IPv4 literal host `{host}`"
-            ),
-        ));
+    // Any other numeric-looking host is an obfuscated/malformed IPv4 literal.
+    if looks_numeric_ip_literal(&lower) {
+        return Err(non_canonical_ipv4_err(name, endpoint, host, span));
     }
 
     // Ordinary DNS name: conservative charset (letters, digits, `.`, `-`, `_`).
@@ -1457,6 +1466,38 @@ fn ssrf_err(name: &str, endpoint: &str, span: Span, reason: &str) -> DslError {
         format!(
             "http_judge plugin `{name}` entrypoint `{endpoint}` is blocked by the SSRF contract: \
              {reason}; use a public or RFC1918 LAN judge host (e.g. `https://judge.spawn.internal/...`)"
+        ),
+    )
+}
+
+/// Diagnostic for a non-canonical/obfuscated IPv4 host spelling. These forms
+/// are rejected before any range classification so the compiler never
+/// normalizes an inet_aton spelling that a downstream resolver might decode
+/// differently.
+fn non_canonical_ipv4_err(name: &str, endpoint: &str, host: &str, span: Span) -> DslError {
+    DslError::new(
+        span,
+        format!(
+            "http_judge plugin `{name}` entrypoint `{endpoint}` uses a non-canonical/obfuscated \
+             IPv4 literal host `{host}`; only the strict dotted-quad decimal form (four decimal \
+             octets without leading zeros, e.g. `192.0.2.10`) is accepted — single-integer, \
+             leading-zero octal, `0x` hex, and shortened 2/3-part spellings are rejected \
+             unconditionally"
+        ),
+    )
+}
+
+/// Diagnostic for an IPv4-mapped (`::ffff:0:0/96`) or IPv4-compatible
+/// (`::0.0.0.0/96`) IPv6 host literal, which embeds an IPv4 address in a
+/// dual-stack spelling.
+fn non_canonical_ipv6_embedded_err(name: &str, endpoint: &str, host: &str, span: Span) -> DslError {
+    DslError::new(
+        span,
+        format!(
+            "http_judge plugin `{name}` entrypoint `{endpoint}` uses an IPv4-mapped or \
+             IPv4-compatible IPv6 literal host `{host}`; write the embedded IPv4 address as a \
+             canonical dotted-quad decimal literal instead (e.g. `192.0.2.10`); such dual-stack \
+             spellings are rejected unconditionally"
         ),
     )
 }
@@ -1524,88 +1565,54 @@ fn classify_ipv4_octets(
     Ok(())
 }
 
-/// Heuristic: a host string that is clearly an attempted numeric IP literal
-/// (digits/dots plus optional `0x` hex).
-fn looks_numeric_host(s: &str) -> bool {
-    if s.is_empty() {
+/// Heuristic for a host that is clearly an attempted numeric IPv4 literal in
+/// some non-canonical inet_aton spelling: a single decimal integer
+/// (`3221225994`), a `0x` hex integer (`0xc000020a`), dotted decimal with
+/// leading-zero octal octets (`0300.0000.0002.0012`), dotted hex components
+/// (`0xc0.0x00.0x02.0x0a`), shortened forms (`192.0.522`), or malformed
+/// numeric punctuation (`1..2`). The character net covers digits, dots, and
+/// hex/`x` characters; an IP-literal signal (a dot, a `0x` prefix, or an
+/// all-digit single component) keeps ordinary DNS names — including labels
+/// that happen to be hex words — on the DNS validation path.
+fn looks_numeric_ip_literal(s: &str) -> bool {
+    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_digit()) {
         return false;
     }
-    if s.starts_with("0x") || s.starts_with("0X") {
-        return s[2..].chars().all(|c| c.is_ascii_hexdigit() || c == '.');
+    let numeric_charset = s
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'x' | 'X' | 'a'..='f' | 'A'..='F'));
+    if !numeric_charset {
+        return false;
     }
-    s.chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == 'x' || c == 'X')
-        && s.bytes().any(|b| b.is_ascii_digit())
+    s.contains('.')
+        || s.starts_with("0x")
+        || s.starts_with("0X")
+        || s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Parse an inet_aton-style IPv4 literal into four octets, accepting decimal,
-/// leading-zero octal, and `0x` hex components plus 1/2/3/4-part shortened
-/// forms. Returns `None` when the string is not a numeric IPv4 literal.
-fn parse_lenient_ipv4(s: &str) -> Option<[u8; 4]> {
+/// Parse a STRICT canonical IPv4 dotted-quad: exactly four dot-separated
+/// decimal octets (`0`–`255`) with no leading zeros (a lone `0` is canonical).
+/// Returns `None` for every other numeric spelling (single integer, octal/hex
+/// components, leading-zero octets, or shortened 2/3-part forms); callers
+/// reject those as obfuscated literals. The strict decimal parse mirrors
+/// `Ipv4Addr::from_str` plus the explicit leading-zero rejection the canonical
+/// contract requires.
+fn parse_canonical_ipv4(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
+    if parts.len() != 4 {
         return None;
     }
-    match parts.len() {
-        1 => {
-            let value = u32::try_from(parse_numeric_component(parts[0], 32)?).ok()?;
-            Some(value.to_be_bytes())
+    let mut octets = [0u8; 4];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        2 => {
-            let a = parse_octet(parts[0])?;
-            let rest = u32::try_from(parse_numeric_component(parts[1], 24)?).ok()?;
-            let addr = (u32::from(a) << 24) | rest;
-            Some(addr.to_be_bytes())
+        // `01`/`00` are non-canonical (inet_aton would read them as octal);
+        // a single `0` is the canonical zero octet.
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
         }
-        3 => {
-            let a = parse_octet(parts[0])?;
-            let b = parse_octet(parts[1])?;
-            let c = u16::try_from(parse_numeric_component(parts[2], 16)?).ok()?;
-            let addr = (u32::from(a) << 24) | (u32::from(b) << 16) | u32::from(c);
-            Some(addr.to_be_bytes())
-        }
-        4 => {
-            let mut octets = [0u8; 4];
-            for (i, part) in parts.iter().enumerate() {
-                octets[i] = parse_octet(part)?;
-            }
-            Some(octets)
-        }
-        _ => None,
+        octets[i] = part.parse::<u8>().ok()?;
     }
-}
-
-/// Parse one 8-bit inet_aton component (decimal / leading-zero octal / `0x` hex).
-fn parse_octet(p: &str) -> Option<u8> {
-    u8::try_from(parse_numeric_component(p, 8)?).ok()
-}
-
-/// Parse one inet_aton numeric component with auto base detection: `0x`/`0X`
-/// hex, a leading-zero all-octal component octal, otherwise decimal. The value
-/// must fit in `max_bits` bits.
-fn parse_numeric_component(p: &str, max_bits: u32) -> Option<u64> {
-    if p.is_empty() {
-        return None;
-    }
-    let (radix, digits): (u32, &str) =
-        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            (16, hex)
-        } else if p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-            (8, p)
-        } else {
-            (10, p)
-        };
-    if digits.is_empty() {
-        return None;
-    }
-    let value = u64::from_str_radix(digits, radix).ok()?;
-    let max_value = if max_bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << max_bits) - 1
-    };
-    if value > max_value {
-        return None;
-    }
-    Some(value)
+    Some(octets)
 }

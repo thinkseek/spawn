@@ -11,7 +11,9 @@
 //   * `require_static_audit = true` is backed by an unconditional
 //     `kind = "static_audit"` stage whose action is `builtin("static_audit")`;
 //   * the queue GateSpec plugin pins the generated POSIX entrypoint and its
-//     real sha256; the benchmark stage runs a real cargo command.
+//     real sha256; the latency-bench stage runs the pinned
+//     `rust-latency-bench.sh` plugin, which compiles the workspace benches
+//     and emits the real `METRIC p99_ms <elapsed-ms>` probe metric.
 pipeline "spawn-rust-workspace" version 1 {
     trust_floor {
         protected_paths = ["crates/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/"];
@@ -38,6 +40,18 @@ pipeline "spawn-rust-workspace" version 1 {
         entrypoint = "specs/generated/gates/040-queue-core.sh";
         capabilities = ["scenario", "queue-core", "blackbox"];
         sha256 = "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d";
+    }
+
+    // Workspace benchmark compile probe (Round 3 Codex R2 P1 closure for the
+    // `rust-latency-bench` stage): the executable POSIX plugin runs the locked
+    // offline `cargo bench --workspace --no-run` probe and emits
+    // `METRIC p99_ms <positive-ms>` for the p99 baseline guard. The sha256
+    // is the real digest of the checked-in entrypoint.
+    plugin "rust-latency-bench-probe" {
+        kind = "executable";
+        entrypoint = "specs/pipelines/plugins/rust-latency-bench.sh";
+        capabilities = ["cargo", "bench", "metric"];
+        sha256 = "2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727";
     }
 
     // A single mandatory audit verdict (one attempt-driver: pass 1 of 1).
@@ -137,7 +151,10 @@ pipeline "spawn-rust-workspace" version 1 {
         policy = rust_red_green_policy;
     }
 
-    // Workspace benchmark compile/run harness with the p99 latency guard.
+    // Workspace benchmark compile probe through the pinned POSIX plugin:
+    // the plugin runs `cargo bench --workspace --no-run --offline --locked`
+    // and emits the `p99_ms` metric that the latency guard compares against
+    // the baseline.
     stage "rust-latency-bench" {
         kind = "benchmark";
         depends_on = ["rust-cargo-tests"];
@@ -147,7 +164,7 @@ pipeline "spawn-rust-workspace" version 1 {
         concurrency = "serial";
         cache_inputs = ["Cargo.lock"];
         env RUSTUP_TOOLCHAIN = "1.95.0";
-        action = command("cargo", "bench", "--workspace", "--no-run", "--offline", "--locked");
+        action = plugin("rust-latency-bench-probe");
         policy = rust_latency_policy;
     }
 }
