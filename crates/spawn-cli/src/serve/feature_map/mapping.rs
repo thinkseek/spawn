@@ -65,20 +65,37 @@ fn binding_of(features: &[Value], mission_id: i64, declared: &Declared) -> Objec
     }
 }
 
+/// The objectives `sources` names, in their own order, duplicates and all:
+/// a registry may claim one objective on a parent and a child both.
+fn objectives_named(sources: &[Source]) -> Vec<u32> {
+    sources
+        .iter()
+        .filter_map(|source| match &source.native {
+            Some(Native::Objective { objective, .. }) => Some(*objective),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `sources` with what the mission's own objectives declare of capability
-/// `id` ([`Declared`]), and the objectives the result names, sorted and
-/// distinct.
+/// `id` ([`Declared`]), and the objectives the result names.
 ///
 /// A native claim on an objective that names another capability is dropped
 /// (whether the registry wrote it bare, `<n>`, or with this mission's
 /// prefix), and an objective that names this capability is bound as a
-/// native `objective` source, with its title.
+/// native `objective` source, with its title. Since that mixes two orders,
+/// the declarations' and the mapping's, the result is then sorted and made
+/// distinct; a mapping nothing is declared over keeps its own order
+/// ([`objectives_named`]) untouched.
 fn declared_objectives(
     sources: &mut Vec<Source>,
     id: &str,
     mission_id: i64,
     declared: &Declared,
 ) -> Vec<u32> {
+    if declared.is_empty() {
+        return objectives_named(sources);
+    }
     sources.retain(|source| match &source.native {
         Some(Native::Objective { objective, .. }) => declared.allows(id, *objective),
         _ => true,
@@ -99,13 +116,7 @@ fn declared_objectives(
             }),
         });
     }
-    let mut objectives: Vec<u32> = sources
-        .iter()
-        .filter_map(|source| match &source.native {
-            Some(Native::Objective { objective, .. }) => Some(*objective),
-            _ => None,
-        })
-        .collect();
+    let mut objectives = objectives_named(sources);
     objectives.sort_unstable();
     objectives.dedup();
     objectives
