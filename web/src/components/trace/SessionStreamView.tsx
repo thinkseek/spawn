@@ -14,9 +14,11 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
+import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
+import { VirtualLayout } from "../../framework/virtualList.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
@@ -101,15 +103,25 @@ function stepVisual(kind: StreamStepKind, locale: Locale): {
   }
 }
 
-function StepRow({ step, locale }: { step: StreamStep; locale: Locale }) {
-  const [expanded, setExpanded] = useState(false);
+function StepRow({
+  step,
+  locale,
+  expanded,
+  onToggle,
+}: {
+  step: StreamStep;
+  locale: Locale;
+  /** Expansion is owned by the feed so it survives virtual unmount/remount. */
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   const vis = stepVisual(step.kind, locale);
 
   return (
     <li className="group border-b border-surface-border/70 last:border-b-0">
       <button
         type="button"
-        onClick={() => setExpanded((v) => !v)}
+        onClick={onToggle}
         aria-expanded={expanded}
         className={cx(
           "flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-hover sm:px-4",
@@ -263,10 +275,14 @@ function TurnSection({
   turn,
   filter,
   locale,
+  expandedSteps,
+  onToggleStep,
 }: {
   turn: StreamTurn;
   filter: StreamFilter;
   locale: Locale;
+  expandedSteps: ReadonlySet<string>;
+  onToggleStep: (id: string) => void;
 }) {
   const visible = useMemo(() => filterStreamSteps(turn.steps, filter), [turn.steps, filter]);
 
@@ -347,11 +363,79 @@ function TurnSection({
       ) : (
         <ol>
           {visible.map((step) => (
-            <StepRow key={step.id} step={step} locale={locale} />
+            <StepRow
+              key={step.id}
+              step={step}
+              locale={locale}
+              expanded={expandedSteps.has(step.id)}
+              onToggle={() => onToggleStep(step.id)}
+            />
           ))}
         </ol>
       )}
     </section>
+  );
+}
+
+/** Vertical gap between turn cards (the original `gap-3`). */
+const TURN_GAP_PX = 12;
+/** Rough first-paint card heights; ResizeObserver replaces these with the
+ * measured border-box height as soon as each slot mounts. */
+const TURN_HEADER_ESTIMATE = 40;
+const TURN_PROMPT_ESTIMATE = 48;
+const STEP_ROW_ESTIMATE = 58;
+const TURN_EMPTY_ESTIMATE = 44;
+
+function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter): number {
+  const visible = filterStreamSteps(turn.steps, filter);
+  let height = TURN_HEADER_ESTIMATE;
+  if (turn.prompt) height += TURN_PROMPT_ESTIMATE;
+  height += visible.length === 0 ? TURN_EMPTY_ESTIMATE : visible.length * STEP_ROW_ESTIMATE;
+  return height;
+}
+
+/** One absolutely-positioned turn card. A ResizeObserver reports the real
+ * card height (including inline-expanded step details) to the feed, which
+ * feeds the variable-height layout. */
+function TurnCardSlot({
+  turn,
+  top,
+  filter,
+  locale,
+  expandedSteps,
+  onToggleStep,
+  onMeasure,
+}: {
+  turn: StreamTurn;
+  top: number;
+  filter: StreamFilter;
+  locale: Locale;
+  expandedSteps: ReadonlySet<string>;
+  onToggleStep: (id: string) => void;
+  onMeasure: (id: string, height: number) => void;
+}) {
+  const slotRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const element = slotRef.current;
+    if (!element) return;
+    const report = () => onMeasure(turn.id, element.offsetHeight);
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(report);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [turn.id, onMeasure]);
+
+  return (
+    <div ref={slotRef} className="absolute inset-x-0" style={{ top }}>
+      <TurnSection
+        turn={turn}
+        filter={filter}
+        locale={locale}
+        expandedSteps={expandedSteps}
+        onToggleStep={onToggleStep}
+      />
+    </div>
   );
 }
 
@@ -383,6 +467,41 @@ export function SessionStreamView({
     [events, now, executions, commands, to],
   );
   const s = model.summary;
+
+  // Expanded step details are owned here (keyed by globally unique event
+  // ids) so expanding a step survives the card being virtualized out and
+  // back.
+  const [expandedSteps, setExpandedSteps] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleStep = useCallback((id: string) => {
+    setExpandedSteps((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  // Measured turn-card heights by turn id; unmeasured turns use the
+  // deterministic estimate. The layout stride adds the original 12 px gap
+  // between cards (not after the last one).
+  const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, number>>(new Map());
+  const measureTurn = useCallback((id: string, height: number) => {
+    setCardHeights((current) => {
+      if (current.get(id) === height) return current;
+      const next = new Map(current);
+      next.set(id, height);
+      return next;
+    });
+  }, []);
+  const turnHeights = useMemo(
+    () =>
+      model.turns.map((turn, index) => {
+        const cardHeight = cardHeights.get(turn.id) ?? estimateTurnHeight(turn, filter);
+        return cardHeight + (index < model.turns.length - 1 ? TURN_GAP_PX : 0);
+      }),
+    [model.turns, cardHeights, filter],
+  );
+  const layout = useMemo(() => VirtualLayout.variable(turnHeights), [turnHeights]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -460,20 +579,33 @@ export function SessionStreamView({
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
-        {model.turns.length === 0 ? (
+      <VirtualViewport
+        layout={layout}
+        scrollClassName="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4"
+        contentClassName="mx-auto max-w-[1000px]"
+        emptyContent={
           <EmptyState
             title={tr(locale, "暂无步骤", "No steps yet")}
             hint={tr(locale, "可切换到「原始事件」查看", "See them in List")}
           />
-        ) : (
-          <div className="mx-auto flex max-w-[1000px] flex-col gap-3">
-            {model.turns.map((turn) => (
-              <TurnSection key={turn.id} turn={turn} filter={filter} locale={locale} />
-            ))}
-          </div>
-        )}
-      </div>
+        }
+        renderRow={(index) => {
+          const turn = model.turns[index];
+          if (!turn) return null;
+          return (
+            <TurnCardSlot
+              key={turn.id}
+              turn={turn}
+              top={layout.offsetAt(index)}
+              filter={filter}
+              locale={locale}
+              expandedSteps={expandedSteps}
+              onToggleStep={toggleStep}
+              onMeasure={measureTurn}
+            />
+          );
+        }}
+      />
     </div>
   );
 }
