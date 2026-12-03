@@ -15,9 +15,9 @@ use postgres::Client;
 use serde_json::{Value, json};
 use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
-    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction, NodeEnroll,
-    NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind, RemoteJobProgress,
-    RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
+    Committed, DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction,
+    NodeEnroll, NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind,
+    RemoteJobProgress, RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -188,6 +188,289 @@ fn node_records(client: &mut Client) -> BTreeMap<String, i64> {
         .collect()
 }
 
+// ── Slim Wave 2 compact builders ──────────────────────────────────────────
+// File-private extractions of the repeated canonical gateway shapes. Each is
+// behaviour-preserving: it issues exactly the same gateway call with the same
+// boot id / body the inline sites used, so scenarios state only what differs.
+
+/// The canonical ready idle agent beat: `boot(1)`, `seq`, and
+/// [`agent_beat`]'s standard ready body (8 free `agent_claude` slots, 1 TiB
+/// L0 tmpfs, no L1 scratch, no held leases).
+fn idle_beat(store: &PostgresStore, node: &str, seq: i64) -> Value {
+    beat_once(
+        store,
+        node,
+        &boot(1),
+        seq,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    )
+}
+
+/// The canonical R2/R3 recovery-sandbox beat: the cluster spec SHA, 8 free
+/// agent slots and no leases, at `boot(1)` and `seq`.
+fn r2_idle_beat(store: &PostgresStore, node: &str, spec_sha: &str, seq: i64) -> Value {
+    beat_once(store, node, &boot(1), seq, &r2_agent_beat(spec_sha, 8, &[]))
+}
+
+/// Send the canonical ready R2 agent beat ([`r2_idle_beat`]) on `node` at
+/// `seq` and assert the beat's sole grant is exactly `(job, epoch)`. This
+/// folds the repeated `grants(&beat_once(...))` + `assert_eq!` pair used by
+/// the R2/R3/R4/R5/R6 recovery clusters.
+fn assert_r2_grant(
+    store: &PostgresStore,
+    node: &str,
+    spec_sha: &str,
+    seq: i64,
+    job: &str,
+    epoch: i64,
+) {
+    let granted = grants(&r2_idle_beat(store, node, spec_sha, seq));
+    assert_eq!(granted, vec![(job.to_string(), epoch)]);
+}
+
+/// The minimal gate beat used by the reference/strike/sweep clusters: one
+/// gate sandbox, zero tmpfs, no leases and no pending results.
+fn gate_min_beat(store: &PostgresStore, node: &str, seq: i64) -> Value {
+    beat_once(store, node, &boot(1), seq, &beat(&[], &[], 1, 0))
+}
+
+/// A committed gateway checkpoint with the standard `ok` answer check. The
+/// returned [`Committed`] envelope keeps `.answer`/`.committed` access
+/// identical to the inline call; negative/refusal paths still call
+/// `node_gw_checkpoint` directly and assert the error.
+fn ckpt(
+    store: &PostgresStore,
+    node: &str,
+    job: &str,
+    epoch: i64,
+    payload: &Value,
+    what: &str,
+) -> Committed<Value> {
+    store
+        .node_gw_checkpoint(node, &boot(1), job, epoch, payload, |v| v["ok"] == true)
+        .expect(what)
+}
+
+/// A committed gateway CAS-auth call with the standard `ok` answer check;
+/// the returned [`Committed`] envelope keeps `.answer`/`.committed` access
+/// identical to the inline call.
+fn cas_auth(
+    store: &PostgresStore,
+    node: &str,
+    job: &str,
+    epoch: i64,
+    attended: bool,
+    what: &str,
+) -> Committed<Value> {
+    store
+        .node_gw_cas_auth(node, &boot(1), job, epoch, attended, |v| v["ok"] == true)
+        .expect(what)
+}
+
+/// Scalar `count(*)` over an admin client with the given params, using the
+/// same `&[&(dyn ToSql + Sync)]` shape as `Client::query_one` so mixed
+/// `&str`/`&String` parameter slices coerce exactly as at inline call sites.
+fn count_sql(
+    client: &mut Client,
+    what: &str,
+    sql: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+) -> i64 {
+    client.query_one(sql, params).expect(what).get(0)
+}
+
+// ── R2 deep-pass kit ─────────────────────────────────────────────────────
+// Shared readers and gateway-call wrappers for the v1-projection, usage and
+// agent-result clusters. Each wrapper issues the exact call the inline sites
+// did (same `boot(1)`, same predicate, same expect) and returns the same
+// value, so every scenario keeps its own assertions and comments.
+
+/// The typed `node_v1` row for `name`, through the same two-stage expect
+/// chain (`node_v1` lookup, then the row) every v1 projection site used.
+fn v1_row(
+    store: &PostgresStore,
+    name: &str,
+    node_what: &str,
+    row_what: &str,
+) -> spawn_postgres::NodeV1 {
+    store.node_v1(name).expect(node_what).expect(row_what)
+}
+
+/// The `nodes_v1()` listing row named `name`; folds the repeated
+/// `nodes_v1().expect(...)` + `iter().find(...).expect(name)` pair that
+/// every v1 reader-parity assertion repeats.
+fn v1_listed(store: &PostgresStore, name: &str) -> spawn_postgres::NodeV1 {
+    store
+        .nodes_v1()
+        .expect("nodes_v1")
+        .into_iter()
+        .find(|row| row.name == name)
+        .expect(name)
+}
+
+/// A `node_gw_agent_events` ingest at the canonical `boot(1)` with the
+/// standard `ok` answer predicate; returns the committed answer JSON. Both
+/// success and business-refusal answers come back through this wrapper (the
+/// gateway envelope stays `Ok`; callers assert on the answer fields).
+fn agent_events_ok(
+    store: &PostgresStore,
+    node: &str,
+    terminal: &str,
+    payload: &Value,
+    what: &str,
+) -> Value {
+    store
+        .node_gw_agent_events(node, &boot(1), terminal, payload, |answer| {
+            answer["ok"] == true
+        })
+        .expect(what)
+        .answer
+}
+
+/// A `node_gw_result` at epoch `epoch` with the standard `|done| *done`
+/// answer predicate; returns the committed bool answer. The caller keeps
+/// every `assert!` on the accepted/refused value and its message.
+fn gw_result_answer(
+    store: &PostgresStore,
+    node: &str,
+    job: &str,
+    epoch: i64,
+    body: &Value,
+    what: &str,
+) -> bool {
+    store
+        .node_gw_result(node, job, epoch, body, |done| *done)
+        .expect(what)
+        .answer
+}
+
+/// The `(job_id, lease_epoch)` pairs of all completed agent jobs in the
+/// listing order; folds the repeated `remote_agent_jobs_completed()` +
+/// `iter().map(...)` pair-map assertions.
+fn agent_completed_pairs(store: &PostgresStore) -> Vec<(String, i64)> {
+    store
+        .remote_agent_jobs_completed()
+        .expect("list")
+        .into_iter()
+        .map(|job| (job.job_id, job.lease_epoch))
+        .collect()
+}
+
+/// The job ids held by active remote-job refs (the GC retention set the
+/// unjudged-result and epoch-stamp scenarios assert on).
+fn active_ref_ids(store: &PostgresStore, what: &str) -> BTreeSet<String> {
+    store.active_remote_job_refs().expect(what).job_ids
+}
+
+/// The standard single-agent opening shared by the usage/result/GC scenarios:
+/// enroll one agent node (`agent_spec(name)` with the seed key), enqueue the
+/// agent job `job`, send the canonical ready idle beat at seq 1, and assert
+/// the beat's sole grant is exactly `(job, 1)`. Returns the enrolled node id.
+/// Scenarios with two jobs, per-job beats or a custom grant message keep
+/// their own prelude and grant assertion.
+fn agent_granted_once(store: &PostgresStore, node: &str, seed: u8, job: &str) -> String {
+    let node_id = enroll_with(store, node, seed, &agent_spec(node));
+    store
+        .remote_job_enqueue(&agent_job(job, None))
+        .expect("enqueue");
+    let answer = idle_beat(store, &node_id, 1);
+    assert_eq!(grants(&answer), vec![(job.to_string(), 1)]);
+    node_id
+}
+// ── R2-B deep-pass kit ───────────────────────────────────────────────────
+// Further file-private extractions of repeated canonical shapes: typed
+// scalar reads, the agent-job delivery prelude, admission-table loops,
+// two-job grant preludes and mutated bad telemetry beats. Each helper
+// issues exactly the calls the inline sites did (same SQL, expect labels,
+// boot id and body); scenarios keep every table, assertion and comment.
+
+/// A scalar `query_one` read with the same expect label and param-slice
+/// shape as the inline `.query_one(sql, params).expect(what).get(0)` sites.
+fn sql_scalar<T>(
+    client: &mut Client,
+    what: &str,
+    sql: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+) -> T
+where
+    T: for<'a> postgres::types::FromSql<'a>,
+{
+    client.query_one(sql, params).expect(what).get(0)
+}
+
+/// Set an agent job's task/mission ids and deliver it through the same
+/// revision-fence path every inline agent-delivery prelude used: read the
+/// task's remote facts, build the fence, and assert the delivery committed.
+/// Returns the task's `(revisions, agent_id, session_id)` worker facts so a
+/// site that reuses the fence afterwards keeps the exact same value.
+fn deliver_agent_job(
+    store: &PostgresStore,
+    task: i64,
+    mission: i64,
+    job: &mut RemoteJobSpec,
+) -> (i32, String, String) {
+    job.task_id = Some(task);
+    job.mission_id = Some(mission);
+    let worker = worker_of(store, task);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), job)
+            .expect("delivered")
+    );
+    worker
+}
+
+/// A non-capturing mutation of an agent job for one admission arm.
+type AgentChange = fn(&mut RemoteJobSpec);
+
+/// Run every `(case, change)` admission arm: each mutated job must be
+/// refused at enqueue (`remote_job_enqueue` returns `Err`), with the case
+/// name carried in the panic message. Folds the four identical loop tails
+/// that each kept its own `let cases: [(&str, Change); N]` table.
+fn assert_agent_admission_arms(store: &PostgresStore, prefix: &str, cases: &[(&str, AgentChange)]) {
+    for (n, (case, change)) in cases.iter().enumerate() {
+        let mut bad = agent_job(&format!("{prefix}-{n:04}"), None);
+        change(&mut bad);
+        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
+    }
+}
+
+/// Enroll `node` with `seed` under the canonical agent spec, enqueue the
+/// two named agent jobs and send one ready idle beat at seq 1; assert the
+/// beat grants exactly both jobs (queue order). Returns the enrolled node id.
+fn agent_pair_granted_once(
+    store: &PostgresStore,
+    node: &str,
+    seed: u8,
+    first: &str,
+    second: &str,
+) -> String {
+    let node_id = enroll_with(store, node, seed, &agent_spec(node));
+    for id in [first, second] {
+        store
+            .remote_job_enqueue(&agent_job(id, None))
+            .expect("enqueue");
+    }
+    let answer = idle_beat(store, &node_id, 1);
+    assert_eq!(grants(&answer).len(), 2, "{answer}");
+    node_id
+}
+
+/// Build the canonical ready idle agent beat with an empty lease set,
+/// overwrite one JSON field with `value`, and send it at `seq`; returns the
+/// beat answer so the caller keeps its exact error assertion and message.
+fn telemetry_bad_answer(
+    store: &PostgresStore,
+    node: &str,
+    seq: i64,
+    field: &str,
+    value: &Value,
+) -> Value {
+    let held: [(String, i64); 0] = [];
+    let mut bad = agent_beat("idle", &[], 8, 1_000_000, 0, &held);
+    bad[field] = value.clone();
+    beat_once(store, node, &boot(1), seq, &bad)
+}
 /// §5.3's run, step by step: enrollment and a reused token, need_sync and
 /// no events from idle beats, capacity, a lost grant given back, renewals
 /// and `not_held`, results fenced by epoch and idempotent, a new boot, a
@@ -422,15 +705,14 @@ fn a_call_the_gateway_does_not_commit_changes_nothing() {
         state(&store, "gate-rollback-0001").state(),
         RemoteJobState::Queued
     );
-    let seq: i64 = admin(&schema)
-        .query_one(
-            "select beat_seq from spawn_node_state where name = 'n1'",
-            &[],
-        )
-        .expect("the node")
-        .get(0);
+    let seq: i64 = sql_scalar(
+        &mut admin(&schema),
+        "the node",
+        "select beat_seq from spawn_node_state where name = 'n1'",
+        &[],
+    );
     assert_eq!(seq, 0, "the replay window did not move");
-    let granted = beat_once(&store, &node, &boot(1), 1, &beat(&[], &[], 1, 0));
+    let granted = gate_min_beat(&store, &node, 1);
     assert_eq!(grants(&granted).len(), 1, "the same beat, believed, grants");
 }
 
@@ -443,13 +725,12 @@ fn an_idle_node_still_beats_every_five_seconds() {
     let (store, schema) = store("rj_idle_beat");
     let mut client = admin(&schema);
     let node = enroll(&store, "n252", 21, &json!({"pg": "16"}));
-    let queued: i64 = client
-        .query_one(
-            "select count(*) from spawn_remote_jobs where state = 'queued'",
-            &[],
-        )
-        .expect("count the queue")
-        .get(0);
+    let queued = count_sql(
+        &mut client,
+        "count the queue",
+        "select count(*) from spawn_remote_jobs where state = 'queued'",
+        &[],
+    );
     assert_eq!(queued, 0, "nothing is queued");
     let b1 = boot(1);
     for seq in 1..=2 {
@@ -624,13 +905,7 @@ fn a_job_faulting_on_two_nodes_is_the_poison_and_refunds_the_strike() {
     store
         .remote_job_enqueue(&job(id, &[], &[("gate_sandbox", 1)]))
         .expect("enqueue");
-    let granted = grants(&beat_once(
-        &store,
-        &first,
-        &boot(1),
-        1,
-        &beat(&[], &[], 1, 0),
-    ));
+    let granted = grants(&gate_min_beat(&store, &first, 1));
     assert_eq!(granted, [(id.to_string(), 1)]);
     complete(&store, &first, id, 1);
     let fault = store
@@ -644,21 +919,9 @@ fn a_job_faulting_on_two_nodes_is_the_poison_and_refunds_the_strike() {
             strike: FaultStrike::new(1),
         }
     );
-    let excluded = grants(&beat_once(
-        &store,
-        &first,
-        &boot(1),
-        2,
-        &beat(&[], &[], 1, 0),
-    ));
+    let excluded = grants(&gate_min_beat(&store, &first, 2));
     assert_eq!(excluded, [], "the node it faulted on is excluded");
-    let granted = grants(&beat_once(
-        &store,
-        &second,
-        &boot(1),
-        1,
-        &beat(&[], &[], 1, 0),
-    ));
+    let granted = grants(&gate_min_beat(&store, &second, 1));
     assert_eq!(granted, [(id.to_string(), 3)]);
     complete(&store, &second, id, 3);
     let poison = store
@@ -672,13 +935,7 @@ fn a_job_faulting_on_two_nodes_is_the_poison_and_refunds_the_strike() {
             strike: None,
         }
     );
-    let strikes = |name: &str| {
-        store
-            .node_v1(name)
-            .expect("a node")
-            .expect("the node")
-            .host_fault_strikes
-    };
+    let strikes = |name: &str| v1_row(&store, name, "a node", "the node").host_fault_strikes;
     assert_eq!(
         (strikes("np1"), strikes("np2")),
         (0, 0),
@@ -707,13 +964,7 @@ fn three_strikes_degrade_a_node_and_an_undrain_clears_them() {
     let mut seq = 1;
     for n in 0..3 {
         let id = format!("gate-strike-{n:04}");
-        let granted = grants(&beat_once(
-            &store,
-            &node,
-            &boot(1),
-            seq,
-            &beat(&[], &[], 1, 0),
-        ));
+        let granted = grants(&gate_min_beat(&store, &node, seq));
         seq += 1;
         assert_eq!(granted, [(id.clone(), 1)]);
         complete(&store, &node, &id, 1);
@@ -733,10 +984,10 @@ fn three_strikes_degrade_a_node_and_an_undrain_clears_them() {
             "a completion is judged once"
         );
     }
-    let row = store.node_v1("nd").expect("a node").expect("the node");
+    let row = v1_row(&store, "nd", "a node", "the node");
     assert!(row.degraded);
     assert_eq!(row.host_fault_strikes, 3);
-    let refused = beat_once(&store, &node, &boot(1), seq, &beat(&[], &[], 1, 0));
+    let refused = gate_min_beat(&store, &node, seq);
     seq += 1;
     assert_eq!(grants(&refused), [], "a degraded node gets no grants");
     assert!(
@@ -744,7 +995,7 @@ fn three_strikes_degrade_a_node_and_an_undrain_clears_them() {
             .node_admin("nd", NodeAction::Undrain)
             .expect("undrain")
     );
-    let row = store.node_v1("nd").expect("a node").expect("the node");
+    let row = v1_row(&store, "nd", "a node", "the node");
     assert_eq!((row.degraded, row.host_fault_strikes), (false, 0));
     assert!(
         !store
@@ -752,13 +1003,7 @@ fn three_strikes_degrade_a_node_and_an_undrain_clears_them() {
             .expect("undrain"),
         "nothing left to undrain"
     );
-    let granted = grants(&beat_once(
-        &store,
-        &node,
-        &boot(1),
-        seq,
-        &beat(&[], &[], 1, 0),
-    ));
+    let granted = grants(&gate_min_beat(&store, &node, seq));
     assert_eq!(granted, [("gate-strike-0003".to_string(), 1)]);
 }
 
@@ -782,13 +1027,7 @@ fn a_valid_run_resets_the_strikes_once_and_leaves_degraded() {
     }
     for (seq, n) in (1..).zip(0..4) {
         let id = format!("gate-valid-{n:04}");
-        let granted = grants(&beat_once(
-            &store,
-            &node,
-            &boot(1),
-            seq,
-            &beat(&[], &[], 1, 0),
-        ));
+        let granted = grants(&gate_min_beat(&store, &node, seq));
         assert_eq!(granted, [(id.clone(), 1)]);
         complete(&store, &node, &id, 1);
     }
@@ -804,36 +1043,32 @@ fn a_valid_run_resets_the_strikes_once_and_leaves_degraded() {
             .expect("a fault");
         assert_eq!(fault.strike().map(FaultStrike::strikes), Some(n + 1));
     }
-    let node_row = |store: &PostgresStore| store.node_v1("nv").expect("a node").expect("the node");
-    assert_eq!(node_row(&store).host_fault_strikes, 2);
+    assert_eq!(
+        v1_row(&store, "nv", "a node", "the node").host_fault_strikes,
+        2
+    );
 
     // Refused: a faulted job (its node excluded), a wrong epoch, a job not
     // completed. Nothing changes.
-    assert!(
-        !store
-            .remote_job_valid("gate-valid-0000", 1)
-            .expect("excluded")
+    for (id, epoch, why) in [
+        ("gate-valid-0000", 1_i64, "excluded"),
+        ("gate-valid-0002", 2, "wrong epoch"),
+        ("gate-valid-0004", 0, "queued"),
+        ("gate-none-000000", 1, "unknown"),
+    ] {
+        assert!(
+            !store.remote_job_valid(id, epoch).expect(why),
+            "{why}: {id}"
+        );
+    }
+    assert_eq!(
+        v1_row(&store, "nv", "a node", "the node").host_fault_strikes,
+        2
     );
-    assert!(
-        !store
-            .remote_job_valid("gate-valid-0002", 2)
-            .expect("wrong epoch")
-    );
-    assert!(
-        !store
-            .remote_job_valid("gate-valid-0004", 0)
-            .expect("queued")
-    );
-    assert!(
-        !store
-            .remote_job_valid("gate-none-000000", 1)
-            .expect("unknown")
-    );
-    assert_eq!(node_row(&store).host_fault_strikes, 2);
 
     // A valid run: 2 -> 0, the row still completed at the next epoch.
     assert!(store.remote_job_valid("gate-valid-0002", 1).expect("valid"));
-    let row = node_row(&store);
+    let row = v1_row(&store, "nv", "a node", "the node");
     assert_eq!((row.host_fault_strikes, row.degraded), (0, false));
     let judged = state(&store, "gate-valid-0002");
     assert_eq!(judged.state(), RemoteJobState::Completed);
@@ -852,7 +1087,10 @@ fn a_valid_run_resets_the_strikes_once_and_leaves_degraded() {
         FaultOutcome::NotApplied,
         "a fault after a valid judging is refused"
     );
-    assert_eq!(node_row(&store).host_fault_strikes, 0);
+    assert_eq!(
+        v1_row(&store, "nv", "a node", "the node").host_fault_strikes,
+        0
+    );
 
     // A degraded node's valid run clears its strikes, never `degraded`.
     let mut client = admin(&schema);
@@ -863,7 +1101,7 @@ fn a_valid_run_resets_the_strikes_once_and_leaves_degraded() {
         )
         .expect("degrade");
     assert!(store.remote_job_valid("gate-valid-0003", 1).expect("valid"));
-    let row = node_row(&store);
+    let row = v1_row(&store, "nv", "a node", "the node");
     assert_eq!((row.host_fault_strikes, row.degraded), (0, true));
     let answer: Value = client
         .query_one("select spawn_remote_job_valid('gate-valid-0003', 1)", &[])
@@ -882,14 +1120,13 @@ fn a_valid_run_resets_the_strikes_once_and_leaves_degraded() {
             "{login}: {error}"
         );
     }
-    let public: bool = client
-        .query_one(
-            "select has_function_privilege('public', 'spawn_remote_job_valid(text, bigint)',
-                                           'execute')",
-            &[],
-        )
-        .expect("public's privilege")
-        .get(0);
+    let public: bool = sql_scalar(
+        &mut client,
+        "public's privilege",
+        "select has_function_privilege('public', 'spawn_remote_job_valid(text, bigint)',
+                                       'execute')",
+        &[],
+    );
     assert!(!public, "closed to PUBLIC");
 }
 
@@ -912,8 +1149,7 @@ fn a_result_upload_racing_take_local_has_exactly_one_winner() {
         let (node_won, local_won) = std::thread::scope(|scope| {
             let upload = scope.spawn(|| {
                 start.wait();
-                let answer =
-                    beat_once(&uploader, &node, &boot(1), round + 1, &beat(&[], &[], 1, 0));
+                let answer = gate_min_beat(&uploader, &node, round + 1);
                 grants(&answer).into_iter().any(|(job_id, epoch)| {
                     job_id == id
                         && uploader
@@ -1028,13 +1264,12 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(relations, ["agent_commands:INSERT"], "no table privilege");
-    let creates: bool = client
-        .query_one(
-            "select has_schema_privilege($1, current_schema(), 'CREATE')",
-            &[&role],
-        )
-        .expect("schema privilege")
-        .get(0);
+    let creates: bool = sql_scalar(
+        &mut client,
+        "schema privilege",
+        "select has_schema_privilege($1, current_schema(), 'CREATE')",
+        &[&role],
+    );
     assert!(!creates);
 
     // As the login itself.
@@ -1143,7 +1378,7 @@ fn a_second_migration_changes_nothing() {
     store
         .remote_job_enqueue(&job("gate-twice-0001", &[], &[("gate_sandbox", 1)]))
         .expect("enqueue");
-    beat_once(&store, &node, &boot(1), 1, &beat(&[], &[], 1, 0));
+    gate_min_beat(&store, &node, 1);
     let mut client = admin(&schema);
     let before = catalog(&mut client);
     assert!(
@@ -1345,19 +1580,13 @@ fn v1_beat_power_projects_into_node_v1_and_nodes_v1() {
     let n2 = enroll(&store, "npow2", 42, &json!({}));
     let b1 = boot(1);
 
-    assert_eq!(
-        store.node_v1("npow1").expect("node_v1").expect("row").power,
-        None
-    );
+    assert_eq!(v1_row(&store, "npow1", "node_v1", "row").power, None);
 
     // Beat without power keeps `power: None`.
     let plain_beat = beat(&[], &[], 2, 1024);
     let ans1 = beat_once(&store, &n1, &b1, 1, &plain_beat);
     assert_eq!(ans1["ok"], true);
-    assert_eq!(
-        store.node_v1("npow1").expect("node_v1").expect("row").power,
-        None
-    );
+    assert_eq!(v1_row(&store, "npow1", "node_v1", "row").power, None);
 
     // Beat carrying power projects into both `node_v1` and `nodes_v1`.
     let power_payload = json!({
@@ -1371,14 +1600,14 @@ fn v1_beat_power_projects_into_node_v1_and_nodes_v1() {
     let ans2 = beat_once(&store, &n1, &b1, 2, &beat_with_power);
     assert_eq!(ans2["ok"], true);
 
-    let single = store.node_v1("npow1").expect("node_v1").expect("row");
+    let single = v1_row(&store, "npow1", "node_v1", "row");
     assert_eq!(single.power.as_ref(), Some(&power_payload));
 
     beat_once(&store, &n2, &b1, 1, &plain_beat);
     let listed = store.nodes_v1().expect("nodes_v1");
     assert_eq!(listed.len(), 2);
-    let npow1_row = listed.iter().find(|n| n.name == "npow1").expect("npow1");
-    let npow2_row = listed.iter().find(|n| n.name == "npow2").expect("npow2");
+    let npow1_row = v1_listed(&store, "npow1");
+    let npow2_row = v1_listed(&store, "npow2");
     assert_eq!(npow1_row.power.as_ref(), Some(&power_payload));
     assert_eq!(npow2_row.power, None);
 
@@ -1386,10 +1615,7 @@ fn v1_beat_power_projects_into_node_v1_and_nodes_v1() {
     let mut beat_null_power = beat(&[], &[], 2, 1024);
     beat_null_power["power"] = Value::Null;
     beat_once(&store, &n1, &b1, 3, &beat_null_power);
-    assert_eq!(
-        store.node_v1("npow1").expect("node_v1").expect("row").power,
-        None
-    );
+    assert_eq!(v1_row(&store, "npow1", "node_v1", "row").power, None);
 }
 
 #[test]
@@ -1401,13 +1627,13 @@ fn v1_beat_build_sha_and_node_version_project_into_node_v1_and_nodes_v1() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
 
     // Before any beat, and after a beat from a daemon that sends neither.
-    let row = store.node_v1("nbld1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nbld1", "node_v1", "row");
     assert_eq!((row.build_sha, row.node_version), (None, None));
     assert_eq!(
         beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
         true
     );
-    let row = store.node_v1("nbld1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nbld1", "node_v1", "row");
     assert_eq!((row.build_sha, row.node_version), (None, None));
 
     // A beat carrying both projects into node_v1 and nodes_v1.
@@ -1415,13 +1641,12 @@ fn v1_beat_build_sha_and_node_version_project_into_node_v1_and_nodes_v1() {
     with_build["build_sha"] = json!(sha);
     with_build["node_version"] = json!("0.1.0");
     assert_eq!(beat_once(&store, &n1, &b1, 2, &with_build)["ok"], true);
-    let row = store.node_v1("nbld1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nbld1", "node_v1", "row");
     assert_eq!(row.build_sha.as_deref(), Some(sha));
     assert_eq!(row.node_version.as_deref(), Some("0.1.0"));
     beat_once(&store, &n2, &b1, 1, &beat(&[], &[], 2, 1024));
-    let listed = store.nodes_v1().expect("nodes_v1");
-    let one = listed.iter().find(|n| n.name == "nbld1").expect("nbld1");
-    let two = listed.iter().find(|n| n.name == "nbld2").expect("nbld2");
+    let one = v1_listed(&store, "nbld1");
+    let two = v1_listed(&store, "nbld2");
     assert_eq!(one.build_sha.as_deref(), Some(sha));
     assert_eq!(one.node_version.as_deref(), Some("0.1.0"));
     assert_eq!(
@@ -1447,14 +1672,13 @@ fn v1_beat_build_sha_and_node_version_project_into_node_v1_and_nodes_v1() {
                 &[&bad_sha, &bad_version],
             )
             .expect("write a malformed beat");
-        let row = store.node_v1("nbld1").expect("node_v1").expect("row");
+        let row = v1_row(&store, "nbld1", "node_v1", "row");
         assert_eq!(
             (row.build_sha, row.node_version),
             (None, None),
             "{bad_sha} {bad_version}"
         );
-        let listed = store.nodes_v1().expect("nodes_v1");
-        let one = listed.iter().find(|n| n.name == "nbld1").expect("nbld1");
+        let one = v1_listed(&store, "nbld1");
         assert_eq!(
             (one.build_sha.as_deref(), one.node_version.as_deref()),
             (None, None)
@@ -1466,7 +1690,7 @@ fn v1_beat_build_sha_and_node_version_project_into_node_v1_and_nodes_v1() {
         beat_once(&store, &n1, &b1, 3, &beat(&[], &[], 2, 1024))["ok"],
         true
     );
-    let row = store.node_v1("nbld1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nbld1", "node_v1", "row");
     assert_eq!((row.build_sha, row.node_version), (None, None));
 }
 
@@ -1482,7 +1706,7 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
         beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
         true
     );
-    let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nmem1", "node_v1", "row");
     assert_eq!(memory(&row), (None, None));
 
     // The flat memory block projects into node_v1 and nodes_v1.
@@ -1494,11 +1718,10 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
     with_memory["ephemeral_ram_budget_bytes"] = json!(0);
     with_memory["mem_available_mb"] = json!(avail / (1024 * 1024));
     assert_eq!(beat_once(&store, &n1, &b1, 2, &with_memory)["ok"], true);
-    let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nmem1", "node_v1", "row");
     assert_eq!(memory(&row), (Some(total), Some(avail)));
-    let listed = store.nodes_v1().expect("nodes_v1");
-    let one = listed.iter().find(|n| n.name == "nmem1").expect("nmem1");
-    assert_eq!(memory(one), (Some(total), Some(avail)));
+    let one = v1_listed(&store, "nmem1");
+    assert_eq!(memory(&one), (Some(total), Some(avail)));
 
     // Malformed values (written around the gateway) read as none.
     let mut client = admin(&schema);
@@ -1512,7 +1735,7 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
                 &[&bad],
             )
             .expect("write a malformed beat");
-        let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+        let row = v1_row(&store, "nmem1", "node_v1", "row");
         assert_eq!(memory(&row), (None, None), "{bad}");
     }
 }
@@ -1527,7 +1750,7 @@ fn v1_beat_disks_and_ram_budget_project_into_node_v1_and_nodes_v1() {
         beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
         true
     );
-    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "ndisk1", "node_v1", "row");
     assert_eq!(row.ephemeral_ram_budget_bytes, None);
     assert!(row.disks.is_empty());
 
@@ -1573,15 +1796,14 @@ fn v1_beat_disks_and_ram_budget_project_into_node_v1_and_nodes_v1() {
         }
     ]);
     assert_eq!(beat_once(&store, &n1, &b1, 2, &with_disks)["ok"], true);
-    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "ndisk1", "node_v1", "row");
     assert_eq!(row.ephemeral_ram_budget_bytes, Some(budget));
     assert_eq!(row.disks.len(), 4);
     assert_eq!(row.disks[0].mount_point, "/");
     assert_eq!(row.disks[1].mount_point, "/data00");
     assert_eq!(row.disks[2].mount_point, "/data01");
     assert_eq!(row.disks[3].role, spawn_postgres::NodeDiskRole::Memory);
-    let listed = store.nodes_v1().expect("nodes_v1");
-    let one = listed.iter().find(|n| n.name == "ndisk1").expect("ndisk1");
+    let one = v1_listed(&store, "ndisk1");
     assert_eq!(one.disks, row.disks);
 
     // Malformed entries written around the gateway are dropped cleanly without crashing SQL casts.
@@ -1605,7 +1827,7 @@ fn v1_beat_disks_and_ram_budget_project_into_node_v1_and_nodes_v1() {
             ])],
         )
         .expect("write malformed disks");
-    let row = store.node_v1("ndisk1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "ndisk1", "node_v1", "row");
     assert_eq!(row.ephemeral_ram_budget_bytes, None);
     assert_eq!(row.disks.len(), 1);
     assert_eq!(row.disks[0].mount_point, "/valid");
@@ -1628,13 +1850,13 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
     };
 
     // Before any beat, and after a beat without them: ready, no advisory.
-    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nrdy1", "node_v1", "row");
     assert_eq!(readiness(&row), (Vec::new(), false, None, None));
     assert_eq!(
         beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
         true
     );
-    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nrdy1", "node_v1", "row");
     assert_eq!(readiness(&row), (Vec::new(), false, None, None));
 
     // Stored beats (written around the gateway) with every shape: only
@@ -1693,15 +1915,14 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
                 &[&reasons, &misuse, &scratch],
             )
             .expect("write a beat");
-        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        let row = v1_row(&store, "nrdy1", "node_v1", "row");
         assert_eq!(readiness(&row), want, "{reasons} {misuse} {scratch}");
-        let listed = store.nodes_v1().expect("nodes_v1");
-        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
-        assert_eq!(readiness(one), want, "{reasons} {misuse} {scratch}");
+        let one = v1_listed(&store, "nrdy1");
+        assert_eq!(readiness(&one), want, "{reasons} {misuse} {scratch}");
     }
 
     // The beat's state, as the node said it; `unknown` when it said none.
-    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nrdy1", "node_v1", "row");
     assert_eq!(row.beat_state.as_deref(), Some("idle"));
     assert!(row.spec_matched, "the beat names the ledger's spec");
     // A beat naming another spec (the grant's `v_need_spec`): not matched,
@@ -1709,15 +1930,14 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
     let mut other_spec = beat(&[], &[], 2, 1024);
     other_spec["spec_sha256"] = json!("c".repeat(64));
     beat_once(&store, &n1, &b1, 2, &other_spec);
-    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nrdy1", "node_v1", "row");
     assert!(!row.spec_matched);
-    let listed = store.nodes_v1().expect("nodes_v1");
-    let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+    let one = v1_listed(&store, "nrdy1");
     assert!(!one.spec_matched);
     let mut draining = beat(&[], &[], 2, 1024);
     draining["state"] = json!("draining");
     assert_eq!(beat_once(&store, &n1, &b1, 3, &draining)["ok"], true);
-    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "nrdy1", "node_v1", "row");
     assert_eq!(row.beat_state.as_deref(), Some("draining"));
     assert!(row.spec_matched, "the spec is the ledger's again");
     assert!(row.unready_reasons.is_empty(), "self-draining, no reason");
@@ -1729,7 +1949,7 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
                 &[&bad],
             )
             .expect("write a beat state");
-        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        let row = v1_row(&store, "nrdy1", "node_v1", "row");
         assert_eq!(row.beat_state.as_deref(), Some("unknown"), "{bad}");
     }
 
@@ -1746,12 +1966,11 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
         ),
     ] {
         client.execute(sql, &[]).expect("clear the beat");
-        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        let row = v1_row(&store, "nrdy1", "node_v1", "row");
         assert_eq!(row.beat_state, None, "{what}");
         assert!(!row.spec_matched, "no beat names no spec: {what}");
         assert_eq!(readiness(&row), (Vec::new(), false, None, None), "{what}");
-        let listed = store.nodes_v1().expect("nodes_v1");
-        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+        let one = v1_listed(&store, "nrdy1");
         assert_eq!(one.beat_state, None, "{what}");
     }
 }
@@ -1764,15 +1983,14 @@ fn a_pending_node_never_beat_has_no_matched_spec() {
     store
         .node_enroll_token("npend1", None, &[91; 32], 600_000)
         .expect("a token");
-    let row = store.node_v1("npend1").expect("node_v1").expect("row");
+    let row = v1_row(&store, "npend1", "node_v1", "row");
     assert_eq!(row.status, NodeStatus::Pending);
     assert_eq!(
         (row.spec_sha256.as_deref(), row.beat_state.as_deref()),
         (None, None)
     );
     assert!(!row.spec_matched, "node_v1");
-    let listed = store.nodes_v1().expect("nodes_v1");
-    let one = listed.iter().find(|n| n.name == "npend1").expect("npend1");
+    let one = v1_listed(&store, "npend1");
     assert!(!one.spec_matched, "nodes_v1");
     assert_eq!(one.beat_state, None);
 }
@@ -1845,7 +2063,7 @@ fn adt_decoders_enforce_node_status_and_remote_job_progress_invariants() {
         RemoteJobProgress::Queued { .. }
     ));
 
-    let grants_out = grants(&beat_once(&store, &n1, &boot(1), 1, &beat(&[], &[], 1, 0)));
+    let grants_out = grants(&gate_min_beat(&store, &n1, 1));
     assert_eq!(grants_out, [(shadow_id.to_string(), 1)]);
     assert!(matches!(
         state(&store, shadow_id).progress,
@@ -2392,13 +2610,7 @@ fn agent_jobs_go_by_5a_and_only_to_a_ready_node() {
     assert_eq!(fact["mem_avail_bytes"], json!(2_138_391_445_504_u64));
 
     // Ready again: `node.ready` once, and the unattended job on L0.
-    let ready = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        3,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
+    let ready = idle_beat(&store, &n252, 3);
     assert_eq!(
         granted_costs(&ready),
         [("agent-unattended-0001".to_string(), unattended)]
@@ -2584,19 +2796,18 @@ fn an_attended_job_for_a_name_not_yet_enrolled_never_outlives_its_revoke() {
         let mut seen_waiting = false;
         while !seen_waiting && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            seen_waiting = watcher
-                .query_one(
-                    "select exists (select 1 from pg_locks l
+            seen_waiting = sql_scalar(
+                &mut watcher,
+                "the locks",
+                "select exists (select 1 from pg_locks l
                                      where l.locktype = 'advisory' and not l.granted
                                        and l.classid = 1399957403::oid
                                        and (l.objid::bigint
                                             - case when l.objid::bigint >= 2147483648
                                                    then 4294967296 else 0 end)::integer
                                            = hashtext($1))",
-                    &[&key],
-                )
-                .expect("the locks")
-                .get(0);
+                &[&key],
+            );
         }
         // Committed whatever was seen, so the other connection never waits
         // past this test.
@@ -2626,14 +2837,7 @@ fn a_remotely_delivered_task_is_never_restarted_locally() {
         .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
         .expect("a task");
     let mut agent = agent_job("agent-task-restart1", None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    let worker = worker_of(&store, task);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(&store, task, mission, &mut agent);
     let error = store
         .task_restart(task, Some("stalled"))
         .expect_err("a remote task is not restarted here");
@@ -2653,14 +2857,13 @@ fn a_remotely_delivered_task_is_never_restarted_locally() {
         Some("55000"),
         "{direct}"
     );
-    let restarted: i64 = client
-        .query_one(
-            "select count(*) from spawn_events
+    let restarted = count_sql(
+        &mut client,
+        "the records",
+        "select count(*) from spawn_events
               where kind #>> '{detail,record,type}' = 'task.restarted'",
-            &[],
-        )
-        .expect("the records")
-        .get(0);
+        &[],
+    );
     assert_eq!(restarted, 0);
 }
 
@@ -2802,13 +3005,7 @@ fn a_residents_sibling_delivery_waits_while_its_task_is_on_a_node() {
         "before"
     );
     let mut agent = agent_job("agent-task-sibling1", None);
-    agent.task_id = Some(remote);
-    agent.mission_id = Some(mission);
-    assert!(
-        store
-            .task_delivered_remote(remote, &worker_fence(&worker_of(&store, remote)), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(&store, remote, mission, &mut agent);
     assert_eq!(
         deliver(&format!("deliver-{sibling}-0-retry-1")),
         None,
@@ -2867,13 +3064,12 @@ fn a_sessions_outstanding_command_holds_off_a_node_delivery() {
             .expect("judged"),
         "while a worker holds the sibling's delivery"
     );
-    let queued_jobs: i64 = admin(&schema)
-        .query_one(
-            "select count(*) from spawn_remote_jobs where task_id = $1",
-            &[&remote],
-        )
-        .expect("count")
-        .get(0);
+    let queued_jobs = count_sql(
+        &mut admin(&schema),
+        "count",
+        "select count(*) from spawn_remote_jobs where task_id = $1",
+        &[&remote],
+    );
     assert_eq!(queued_jobs, 0, "nothing queued");
     assert!(
         store
@@ -2901,13 +3097,7 @@ fn a_task_sent_back_from_a_node_is_never_delivered_here() {
         .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
         .expect("a task");
     let mut agent = agent_job("agent-task-revise01", None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(&store, task, mission, &mut agent);
     assert!(
         store
             .task_reported_remote(task, &agent.job_id, "done", &"c".repeat(40))
@@ -3010,14 +3200,13 @@ fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
             .remote_return_release(task, job, 2, &ours)
             .expect("released")
     );
-    let cancelled: i64 = client
-        .query_one(
-            "select count(*) from spawn_events
+    let cancelled = count_sql(
+        &mut client,
+        "the records",
+        "select count(*) from spawn_events
               where kind #>> '{detail,record,type}' = 'task.cancelled'",
-            &[],
-        )
-        .expect("the records")
-        .get(0);
+        &[],
+    );
     assert_eq!(cancelled, 0, "nothing recorded while held");
     store
         .task_reassign(task, Some("to a fresh worker"))
@@ -3027,10 +3216,12 @@ fn a_publication_under_way_holds_off_a_cancel_and_a_reassign() {
         Reservation::Stale,
         "no longer delivered as the job"
     );
-    let reservations: i64 = client
-        .query_one("select count(*) from spawn_remote_return_locks", &[])
-        .expect("the reservations")
-        .get(0);
+    let reservations = count_sql(
+        &mut client,
+        "the reservations",
+        "select count(*) from spawn_remote_return_locks",
+        &[],
+    );
     assert_eq!(reservations, 0);
 }
 
@@ -3079,13 +3270,7 @@ fn completed_remote(store: &PostgresStore, schema: &str, job: &str) -> (i64, i64
         .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
         .expect("a task");
     let mut agent = agent_job(job, None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker_of(store, task)), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(store, task, mission, &mut agent);
     completed_at(schema, job, 1);
     (mission, task, agent.job_id)
 }
@@ -3183,13 +3368,7 @@ fn a_publication_under_way_holds_off_every_closer_of_its_task() {
         .task_assign(mission, "resident", "core", "fix it remotely", "default")
         .expect("a task");
     let mut agent = agent_job("agent-task-closers1", None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker_of(&store, task)), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(&store, task, mission, &mut agent);
     completed_at(&schema, &agent.job_id, 1);
     let ours = writer("collector-a");
     let head = "d".repeat(40);
@@ -3225,10 +3404,12 @@ fn a_publication_under_way_holds_off_every_closer_of_its_task() {
         let error = store.integrator_record(&record).expect_err("held off");
         assert!(error.to_string().contains("(55000)"), "{record}: {error}");
     }
-    let state: String = client
-        .query_one("select state from mission_tasks where id = $1", &[&task])
-        .expect("the task")
-        .get(0);
+    let state: String = sql_scalar(
+        &mut client,
+        "the task",
+        "select state from mission_tasks where id = $1",
+        &[&task],
+    );
     assert_eq!(state, "delivered", "nothing moved");
     assert!(
         store
@@ -3272,9 +3453,6 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
             })
             .expect("committed or not")
     };
-    let counted = |client: &mut Client, sql: &str| -> i64 {
-        client.query_one(sql, &[]).expect("a count").get(0)
-    };
     let checkpoints = "select count(*) from spawn_events
                         where event_name = 'artifact.committed'";
     let reservations = "select count(*) from spawn_remote_return_locks";
@@ -3292,9 +3470,13 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
         matches!(commit(1, &first), Publication::Stale),
         "an epoch moved past"
     );
-    assert_eq!(counted(&mut client, checkpoints), 0, "nothing appended");
     assert_eq!(
-        counted(&mut client, reservations),
+        count_sql(&mut client, "a count", checkpoints, &[]),
+        0,
+        "nothing appended"
+    );
+    assert_eq!(
+        count_sql(&mut client, "a count", reservations, &[]),
         0,
         "its reservation released"
     );
@@ -3310,9 +3492,13 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
         "taken over"
     );
     assert!(matches!(commit(2, &first), Publication::Busy), "taken over");
-    assert_eq!(counted(&mut client, checkpoints), 0, "nothing appended");
     assert_eq!(
-        counted(&mut client, reservations),
+        count_sql(&mut client, "a count", checkpoints, &[]),
+        0,
+        "nothing appended"
+    );
+    assert_eq!(
+        count_sql(&mut client, "a count", reservations, &[]),
         1,
         "the other writer's kept"
     );
@@ -3320,8 +3506,8 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
         matches!(commit(2, &second), Publication::Recorded(Ok(true))),
         "its writer's commit"
     );
-    assert_eq!(counted(&mut client, checkpoints), 1);
-    assert_eq!(counted(&mut client, reservations), 0);
+    assert_eq!(count_sql(&mut client, "a count", checkpoints, &[]), 1);
+    assert_eq!(count_sql(&mut client, "a count", reservations, &[]), 0);
 }
 
 /// An agent job is never judged while a publication of its return is
@@ -3527,10 +3713,12 @@ fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
         .expect("sent");
     let sent = i64::try_from(sent.0).expect("an id");
     store.task_delivered(sibling, sent).expect("recorded");
-    let delivered: String = admin(&schema)
-        .query_one("select state from mission_tasks where id = $1", &[&sibling])
-        .expect("the sibling")
-        .get(0);
+    let delivered: String = sql_scalar(
+        &mut admin(&schema),
+        "the sibling",
+        "select state from mission_tasks where id = $1",
+        &[&sibling],
+    );
     assert_eq!(delivered, "delivered");
     let claimed = store
         .claim("w1", std::time::Duration::from_mins(1))
@@ -3539,10 +3727,12 @@ fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
     store
         .finish(&claimed, &spawn_core::command::Outcome::Succeeded)
         .expect("typed");
-    let state: String = admin(&schema)
-        .query_one("select state from spawn_commands where id = $1", &[&sent])
-        .expect("the command")
-        .get(0);
+    let state: String = sql_scalar(
+        &mut admin(&schema),
+        "the command",
+        "select state from spawn_commands where id = $1",
+        &[&sent],
+    );
     assert_eq!(state, "finished");
     let mut agent = agent_job("agent-task-sibling2", None);
     agent.task_id = Some(remote);
@@ -3555,13 +3745,12 @@ fn a_session_with_a_delivered_sibling_takes_no_node_delivery() {
             .expect("judged"),
         "while its sibling is delivered"
     );
-    let queued: i64 = admin(&schema)
-        .query_one(
-            "select count(*) from spawn_remote_jobs where task_id = $1",
-            &[&remote],
-        )
-        .expect("count")
-        .get(0);
+    let queued = count_sql(
+        &mut admin(&schema),
+        "count",
+        "select count(*) from spawn_remote_jobs where task_id = $1",
+        &[&remote],
+    );
     assert_eq!(queued, 0, "nothing queued");
     store.task_cancel(sibling).expect("the sibling cancelled");
     assert!(
@@ -3628,13 +3817,12 @@ fn a_typed_delivery_not_yet_recorded_holds_off_its_siblings() {
             .expect("judged"),
         "while the sibling's typed delivery is unrecorded"
     );
-    let queued: i64 = admin(&schema)
-        .query_one(
-            "select count(*) from spawn_remote_jobs where task_id = $1",
-            &[&remote],
-        )
-        .expect("count")
-        .get(0);
+    let queued = count_sql(
+        &mut admin(&schema),
+        "count",
+        "select count(*) from spawn_remote_jobs where task_id = $1",
+        &[&remote],
+    );
     assert_eq!(queued, 0, "nothing queued");
     store.task_cancel(local).expect("the local task cancelled");
     assert!(
@@ -4101,18 +4289,13 @@ fn a_dead_letter_its_task_waits_on_outlives_gc_until_its_alert() {
         .expect("a task");
     let id = "agent-task-dead-gc1";
     let mut agent = agent_job(id, Some("mac24"));
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    let worker = worker_of(&store, task);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker), &agent)
-            .expect("delivered")
+    deliver_agent_job(&store, task, mission, &mut agent);
+    let long_ago: i64 = sql_scalar(
+        &mut client,
+        "now",
+        "select spawn_now_ms() - 40::bigint * 86400000",
+        &[],
     );
-    let long_ago: i64 = client
-        .query_one("select spawn_now_ms() - 40::bigint * 86400000", &[])
-        .expect("now")
-        .get(0);
     client
         .execute(
             "update spawn_remote_jobs set enqueued_at_ms = $2 where job_id = $1",
@@ -4205,9 +4388,7 @@ fn a_beat_with_bad_hardware_telemetry_is_refused_whole() {
             json!({"paths": ["tmpdir", "cas"], "recommend": "/data01"}),
         ),
     ] {
-        let mut bad = agent_beat("idle", &[], 8, 1_000_000, 0, &held);
-        bad[field] = value.clone();
-        let answer = beat_once(&store, &n252, &boot(1), 4, &bad);
+        let answer = telemetry_bad_answer(&store, &n252, 4, field, &value);
         assert_eq!(answer["error"], "bad_request", "{field}: {value}");
     }
     let mut partial = agent_beat("idle", &[], 8, 1_000_000, 0, &held);
@@ -4253,9 +4434,7 @@ fn members_of_the_wrong_json_type_are_refused_not_an_error() {
         ("mem_total_bytes", json!(true)),
         ("scratch_budget_mb", json!({"free": "1", "total": 2})),
     ] {
-        let mut bad = agent_beat("idle", &[], 8, 1_000_000, 0, &held);
-        bad[field] = value.clone();
-        let answer = beat_once(&store, &n252, &boot(1), 1, &bad);
+        let answer = telemetry_bad_answer(&store, &n252, 1, field, &value);
         assert_eq!(answer["error"], "bad_request", "{field}: {value}");
     }
     let ok = beat_once(
@@ -4477,25 +4656,11 @@ fn usage_entry(key: &str) -> Value {
 #[test]
 fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
     let (store, _schema) = store("rj_agent_late_usage");
-    let n252 = enroll_with(&store, "n252", 38, &agent_spec("n252"));
     let id = "agent-late-usage-01";
-    store
-        .remote_job_enqueue(&agent_job(id, None))
-        .expect("enqueue");
-    let first = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&first), [(id.to_string(), 1)]);
+    let n252 = agent_granted_once(&store, "n252", 38, id);
     let late = |key: &str| -> Value {
         let payload = json!({"events": [], "usage": [usage_entry(key)]});
-        store
-            .node_gw_agent_events(&n252, &boot(1), id, &payload, |answer| answer["ok"] == true)
-            .expect("agent events")
-            .answer
+        agent_events_ok(&store, &n252, id, &payload, "agent events")
     };
     let landed = |answer: &Value| {
         assert_eq!(
@@ -4550,16 +4715,13 @@ fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
         1,
         &agent_beat("idle", &[], 0, 0, 0, &[]),
     );
-    let stranger = store
-        .node_gw_agent_events(
-            &n199,
-            &boot(1),
-            id,
-            &json!({"events": [], "usage": [usage_entry("n199:late-3")]}),
-            |answer| answer["ok"] == true,
-        )
-        .expect("agent events")
-        .answer;
+    let stranger = agent_events_ok(
+        &store,
+        &n199,
+        id,
+        &json!({"events": [], "usage": [usage_entry("n199:late-3")]}),
+        "agent events",
+    );
     assert_eq!(stranger["execution_id"], Value::Null, "{stranger}");
 }
 
@@ -4570,19 +4732,8 @@ fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
 #[test]
 fn an_observation_keyed_like_usage_never_shadows_the_usage_record() {
     let (store, schema) = store("rj_usage_namespace");
-    let n252 = enroll_with(&store, "n252", 41, &agent_spec("n252"));
     let id = "agent-usage-keys-01";
-    store
-        .remote_job_enqueue(&agent_job(id, None))
-        .expect("enqueue");
-    let leased = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&leased), [(id.to_string(), 1)]);
+    let n252 = agent_granted_once(&store, "n252", 41, id);
     let observed = |key: &str, event_kind: &str| {
         json!({"source_event_id": key,
                "kind": {"name": "agent.observed",
@@ -4592,10 +4743,7 @@ fn an_observation_keyed_like_usage_never_shadows_the_usage_record() {
         "events": [observed("k:usage", "tool_started"), observed("k", "model_usage")],
         "usage": [usage_entry("k")]
     });
-    let answer = store
-        .node_gw_agent_events(&n252, &boot(1), id, &payload, |answer| answer["ok"] == true)
-        .expect("agent events")
-        .answer;
+    let answer = agent_events_ok(&store, &n252, id, &payload, "agent events");
     assert_eq!(
         (
             &answer["inserted"],
@@ -4702,11 +4850,7 @@ fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
             j.spec["inputs"]["resume_native_session_id"] = json!("nat-1");
         }),
     ];
-    for (n, (case, change)) in cases.iter().enumerate() {
-        let mut bad = agent_job(&format!("agent-refused-{n:04}"), None);
-        change(&mut bad);
-        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
-    }
+    assert_agent_admission_arms(&store, "agent-refused", &cases);
     let mut attended_tmpfs = agent_job("agent-attended-l0", Some("mac24"));
     attended_tmpfs.cost.insert("tmpfs_mb".into(), 1);
     assert!(
@@ -4771,11 +4915,7 @@ fn an_agent_job_the_gateway_cannot_grant_is_never_queued() {
             j.spec["inputs"]["initial_prompt"] = json!("x".repeat(8192));
         }),
     ];
-    for (n, (case, change)) in cases.iter().enumerate() {
-        let mut bad = agent_job(&format!("agent-ungrantable-{n:04}"), None);
-        change(&mut bad);
-        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
-    }
+    assert_agent_admission_arms(&store, "agent-ungrantable", &cases);
     // Not vacuous: the same inputs in bounds are queued.
     let mut fine = agent_job("agent-grantable-0001", None);
     fine.spec["inputs"]["model"] = json!("claude-opus-5-5");
@@ -4857,11 +4997,7 @@ fn an_agent_jobs_holds_artifacts_tiers_and_id_are_the_gateways() {
             j.spec["artifact_urls"] = Value::Array(vec![artifact(&long); 4]);
         }),
     ];
-    for (n, (case, change)) in cases.iter().enumerate() {
-        let mut bad = agent_job(&format!("agent-specfield-{n:04}"), None);
-        change(&mut bad);
-        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
-    }
+    assert_agent_admission_arms(&store, "agent-specfield", &cases);
     // Not vacuous: holds and artifacts in bounds are queued, both URL kinds.
     let mut fine = agent_job("agent-specfield-ok01", None);
     fine.spec["requires"] = json!({"toolchain": "1.95", "pg": null});
@@ -4891,13 +5027,7 @@ fn jobs_pinned_elsewhere_never_starve_the_ones_behind_them() {
     store
         .remote_job_enqueue(&agent_job("agent-behind-0001", None))
         .expect("enqueue");
-    let answer = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
+    let answer = idle_beat(&store, &n252, 1);
     let mut granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
     granted.sort();
     assert_eq!(
@@ -4919,13 +5049,7 @@ fn an_agent_return_is_an_agent_jobs_and_waits_for_collection() {
     store
         .remote_job_enqueue(&agent_job("agent-return-0001", None))
         .expect("enqueue");
-    let answer = beat_once(
-        &store,
-        &node,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
+    let answer = idle_beat(&store, &node, 1);
     assert_eq!(
         grants(&answer),
         [
@@ -4933,24 +5057,24 @@ fn an_agent_return_is_an_agent_jobs_and_waits_for_collection() {
             ("agent-return-0001".to_string(), 1)
         ]
     );
-    let mut returned = result(0, 'a');
-    returned["lease_epoch"] = json!(1);
-    returned["agent_return"] = json!({"base": "c".repeat(40), "head": "d".repeat(40),
-                                      "bundle_bytes": 81, "bundle_sha256": "b".repeat(64),
-                                      "report": "done"});
-    let refused = store
-        .node_gw_result(&node, "gate-return-0001", 1, &returned, |done| *done)
-        .expect("a result");
-    assert!(!refused.answer, "a gate returns no agent work");
+    let returned = result_at_1('a', true);
+    assert!(
+        !gw_result_answer(&store, &node, "gate-return-0001", 1, &returned, "a result"),
+        "a gate returns no agent work"
+    );
     assert_eq!(
         state(&store, "gate-return-0001").state(),
         RemoteJobState::Leased
     );
     assert_eq!(store.remote_agent_jobs_completed().expect("list"), []);
-    let done = store
-        .node_gw_result(&node, "agent-return-0001", 1, &returned, |done| *done)
-        .expect("a result");
-    assert!(done.answer);
+    assert!(gw_result_answer(
+        &store,
+        &node,
+        "agent-return-0001",
+        1,
+        &returned,
+        "a result"
+    ));
     assert_eq!(
         store.remote_agent_jobs_completed().expect("list"),
         [spawn_postgres::RemoteAgentCompleted {
@@ -5022,13 +5146,12 @@ fn the_agent_kind_migrates_in_place_and_attended_on_is_an_agents() {
             "{name:?}"
         );
     }
-    let stored: Option<String> = client
-        .query_one(
-            "select attended_on from spawn_remote_jobs where job_id = 'agent-kind-00001'",
-            &[],
-        )
-        .expect("the job")
-        .get(0);
+    let stored: Option<String> = sql_scalar(
+        &mut client,
+        "the job",
+        "select attended_on from spawn_remote_jobs where job_id = 'agent-kind-00001'",
+        &[],
+    );
     assert_eq!(stored.as_deref(), Some("n252"));
 }
 
@@ -5113,14 +5236,7 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
         .expect("a task");
     let id = "agent-activity-0001";
     let mut agent = agent_job(id, None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    let worker = worker_of(&store, task);
-    assert!(
-        store
-            .task_delivered_remote(task, &worker_fence(&worker), &agent)
-            .expect("delivered")
-    );
+    deliver_agent_job(&store, task, mission, &mut agent);
     let other = "agent-activity-0002";
     store
         .remote_job_enqueue(&agent_job(other, None))
@@ -5134,13 +5250,7 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
     );
 
     let n252 = enroll_with(&store, "n252", 42, &agent_spec("n252"));
-    let granted = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
+    let granted = idle_beat(&store, &n252, 1);
     assert_eq!(grants(&granted).len(), 2, "{granted}");
     let observed = |key: &str| {
         json!({"source_event_id": key,
@@ -5150,10 +5260,7 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
                                    "summary": "ran check", "metadata": {}}}})
     };
     let push = |terminal: &str, payload: &Value| {
-        let answer = store
-            .node_gw_agent_events(&n252, &boot(1), terminal, payload, |a| a["ok"] == true)
-            .expect("agent events")
-            .answer;
+        let answer = agent_events_ok(&store, &n252, terminal, payload, "agent events");
         assert_eq!(answer["ok"], true, "{answer}");
     };
     // The other job's events: never this task's.
@@ -5267,37 +5374,13 @@ fn an_agent_jobs_terminal_sizes_and_tier_charges_are_exact() {
 #[test]
 fn a_kept_agent_fault_is_never_collected_or_judged_again() {
     let (store, _schema) = store("rj_agent_kept_fault");
-    let node = enroll_with(&store, "n252", 43, &agent_spec("n252"));
     let id = "agent-kept-000001";
-    store
-        .remote_job_enqueue(&agent_job(id, None))
-        .expect("enqueue");
-    let answer = beat_once(
-        &store,
-        &node,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&answer), [(id.to_string(), 1)]);
-    let mut returned = result(0, 'a');
-    returned["lease_epoch"] = json!(1);
-    returned["agent_return"] = json!({"base": "c".repeat(40), "head": "d".repeat(40),
-                                      "bundle_bytes": 81, "bundle_sha256": "b".repeat(64),
-                                      "report": "done"});
-    let done = store
-        .node_gw_result(&node, id, 1, &returned, |done| *done)
-        .expect("a result");
-    assert!(done.answer);
-    assert_eq!(
-        store
-            .remote_agent_jobs_completed()
-            .expect("list")
-            .iter()
-            .map(|job| (job.job_id.as_str(), job.lease_epoch))
-            .collect::<Vec<_>>(),
-        [(id, 1)]
-    );
+    let node = agent_granted_once(&store, "n252", 43, id);
+    let returned = result_at_1('a', true);
+    assert!(gw_result_answer(
+        &store, &node, id, 1, &returned, "a result"
+    ));
+    assert_eq!(agent_completed_pairs(&store), vec![(id.to_string(), 1)]);
     let kept = store
         .remote_job_fault(id, 1, "unreadable_result", false, FaultNext::Keep)
         .expect("a fault");
@@ -5355,11 +5438,7 @@ fn an_agent_jobs_inputs_and_every_charge_have_the_grants_types() {
             j.cost.insert("gpu".into(), -1);
         }),
     ];
-    for (n, (case, change)) in cases.iter().enumerate() {
-        let mut bad = agent_job(&format!("agent-wiretype-{n:04}"), None);
-        change(&mut bad);
-        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
-    }
+    assert_agent_admission_arms(&store, "agent-wiretype", &cases);
 
     // The cost as JSON text, exponents as written.
     let mut client = admin(&schema);
@@ -5422,40 +5501,36 @@ fn result_at_1(digest: char, agent: bool) -> Value {
 #[test]
 fn an_unjudged_agent_result_is_kept_from_gc_until_judged() {
     let (store, _schema) = store("rj_agent_gc_refs");
-    let node = enroll_with(&store, "n252", 44, &agent_spec("n252"));
     let (valid, kept) = ("agent-gcref-000001", "agent-gcref-000002");
-    for id in [valid, kept] {
-        store
-            .remote_job_enqueue(&agent_job(id, None))
-            .expect("enqueue");
-    }
-    let answer = beat_once(
-        &store,
-        &node,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    let node = agent_pair_granted_once(&store, "n252", 44, valid, kept);
+    assert_eq!(
+        active_ref_ids(&store, "refs"),
+        BTreeSet::from([valid.into(), kept.into()])
     );
-    assert_eq!(grants(&answer).len(), 2, "{answer}");
-    let refs = |store: &PostgresStore| store.active_remote_job_refs().expect("refs").job_ids;
-    assert_eq!(refs(&store), BTreeSet::from([valid.into(), kept.into()]));
     for id in [valid, kept] {
-        let done = store
-            .node_gw_result(&node, id, 1, &result_at_1('a', true), |done| *done)
-            .expect("a result");
-        assert!(done.answer);
+        assert!(gw_result_answer(
+            &store,
+            &node,
+            id,
+            1,
+            &result_at_1('a', true),
+            "a result"
+        ));
     }
     assert_eq!(
-        refs(&store),
+        active_ref_ids(&store, "refs"),
         BTreeSet::from([valid.into(), kept.into()]),
         "completed, not judged: still in use"
     );
     assert!(store.remote_job_valid(valid, 1).expect("valid"));
-    assert_eq!(refs(&store), BTreeSet::from([kept.into()]));
+    assert_eq!(
+        active_ref_ids(&store, "refs"),
+        BTreeSet::from([kept.into()])
+    );
     store
         .remote_job_fault(kept, 1, "unreadable_result", false, FaultNext::Keep)
         .expect("kept");
-    assert_eq!(refs(&store), BTreeSet::<String>::new());
+    assert_eq!(active_ref_ids(&store, "refs"), BTreeSet::<String>::new());
 }
 
 /// A node's result retry whose answer was lost is acknowledged even once
@@ -5481,18 +5556,16 @@ fn a_result_retry_after_its_judging_is_acknowledged() {
     for (n, (spec, agent)) in jobs.iter().enumerate() {
         store.remote_job_enqueue(spec).expect("enqueue");
         let seq = i64::try_from(n).unwrap() + 1;
-        let answer = beat_once(
+        let answer = idle_beat(&store, &node, seq);
+        assert_eq!(grants(&answer), [(spec.job_id.clone(), 1)], "{answer}");
+        assert!(gw_result_answer(
             &store,
             &node,
-            &boot(1),
-            seq,
-            &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-        );
-        assert_eq!(grants(&answer), [(spec.job_id.clone(), 1)], "{answer}");
-        let done = store
-            .node_gw_result(&node, &spec.job_id, 1, &result_at_1('a', *agent), |d| *d)
-            .expect("a result");
-        assert!(done.answer);
+            &spec.job_id,
+            1,
+            &result_at_1('a', *agent),
+            "a result"
+        ));
         granted.push((spec.job_id.as_str(), *agent));
     }
     // The last agent judged valid, every other kept.
@@ -5508,10 +5581,7 @@ fn a_result_retry_after_its_judging_is_acknowledged() {
     }
     for (id, agent) in granted {
         let retry = |digest: char| {
-            store
-                .node_gw_result(&node, id, 1, &result_at_1(digest, agent), |d| *d)
-                .expect("a retry")
-                .answer
+            gw_result_answer(&store, &node, id, 1, &result_at_1(digest, agent), "a retry")
         };
         assert!(retry('a'), "{id}: the same result");
         assert!(!retry('f'), "{id}: another result");
@@ -5526,26 +5596,17 @@ fn a_result_retry_after_its_judging_is_acknowledged() {
 #[test]
 fn the_row_sweep_spares_an_unjudged_agent_result() {
     let (store, schema) = store("rj_agent_gc_rows");
-    let node = enroll_with(&store, "n252", 46, &agent_spec("n252"));
     let (valid, kept) = ("agent-gcrow-000001", "agent-gcrow-000002");
+    let node = agent_pair_granted_once(&store, "n252", 46, valid, kept);
     for id in [valid, kept] {
-        store
-            .remote_job_enqueue(&agent_job(id, None))
-            .expect("enqueue");
-    }
-    let answer = beat_once(
-        &store,
-        &node,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&answer).len(), 2, "{answer}");
-    for id in [valid, kept] {
-        let done = store
-            .node_gw_result(&node, id, 1, &result_at_1('a', true), |done| *done)
-            .expect("a result");
-        assert!(done.answer);
+        assert!(gw_result_answer(
+            &store,
+            &node,
+            id,
+            1,
+            &result_at_1('a', true),
+            "a result"
+        ));
     }
     admin(&schema)
         .batch_execute("update spawn_remote_jobs set finished_at_ms = 1")
@@ -5580,65 +5641,31 @@ fn the_row_sweep_spares_an_unjudged_agent_result() {
 #[test]
 fn a_result_names_its_calls_epoch_or_is_stamped_with_it() {
     let (store, schema) = store("rj_result_epoch_stamp");
-    let node = enroll_with(&store, "n252", 47, &agent_spec("n252"));
     let id = "agent-stamp-000001";
-    store
-        .remote_job_enqueue(&agent_job(id, None))
-        .expect("enqueue");
-    let answer = beat_once(
-        &store,
-        &node,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&answer), [(id.to_string(), 1)]);
+    let node = agent_granted_once(&store, "n252", 47, id);
     for named in [json!(2), json!("1"), json!(1.0), Value::Null] {
         let mut body = result_at_1('a', true);
         body["lease_epoch"] = named.clone();
-        let done = store
-            .node_gw_result(&node, id, 1, &body, |done| *done)
-            .expect("an answer");
-        assert!(!done.answer, "lease_epoch {named}");
+        assert!(
+            !gw_result_answer(&store, &node, id, 1, &body, "an answer"),
+            "lease_epoch {named}"
+        );
         assert_eq!(state(&store, id).state(), RemoteJobState::Leased, "{named}");
     }
     let mut unnamed = result_at_1('a', true);
     unnamed.as_object_mut().unwrap().remove("lease_epoch");
-    let done = store
-        .node_gw_result(&node, id, 1, &unnamed, |done| *done)
-        .expect("a result");
-    assert!(done.answer);
-    let stamped: Option<String> = admin(&schema)
-        .query_one(
-            "select result ->> 'lease_epoch' from spawn_remote_jobs where job_id = $1",
-            &[&id],
-        )
-        .expect("the row")
-        .get(0);
+    assert!(gw_result_answer(&store, &node, id, 1, &unnamed, "a result"));
+    let stamped: Option<String> = sql_scalar(
+        &mut admin(&schema),
+        "the row",
+        "select result ->> 'lease_epoch' from spawn_remote_jobs where job_id = $1",
+        &[&id],
+    );
     assert_eq!(stamped.as_deref(), Some("1"));
-    assert_eq!(
-        store
-            .remote_agent_jobs_completed()
-            .expect("list")
-            .iter()
-            .map(|job| (job.job_id.as_str(), job.lease_epoch))
-            .collect::<Vec<_>>(),
-        [(id, 1)]
-    );
-    assert!(
-        store
-            .active_remote_job_refs()
-            .expect("refs")
-            .job_ids
-            .contains(id)
-    );
+    assert_eq!(agent_completed_pairs(&store), vec![(id.to_string(), 1)]);
+    assert!(active_ref_ids(&store, "refs").contains(id));
     // Its retry, unnamed as it was: acknowledged.
-    assert!(
-        store
-            .node_gw_result(&node, id, 1, &unnamed, |done| *done)
-            .expect("a retry")
-            .answer
-    );
+    assert!(gw_result_answer(&store, &node, id, 1, &unnamed, "a retry"));
 }
 
 /// `len` hex bytes of a xorshift stream: text no compressor shrinks much
@@ -5664,25 +5691,11 @@ fn noise(len: usize) -> String {
 #[test]
 fn an_oversized_usage_id_or_model_is_refused_and_never_wedges_the_cost_fold() {
     let (store, schema) = store("rj_usage_key_bounds");
-    let n252 = enroll_with(&store, "n252", 48, &agent_spec("n252"));
     let id = "agent-usage-bound-01";
-    store
-        .remote_job_enqueue(&agent_job(id, None))
-        .expect("enqueue");
-    let granted = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&granted), [(id.to_string(), 1)]);
+    let n252 = agent_granted_once(&store, "n252", 48, id);
     let push = |entry: Value| {
         let payload = json!({"events": [], "usage": [entry]});
-        store
-            .node_gw_agent_events(&n252, &boot(1), id, &payload, |a| a["ok"] == true)
-            .expect("an answer")
-            .answer
+        agent_events_ok(&store, &n252, id, &payload, "an answer")
     };
     for (field, bad) in [
         ("message_id", noise(3000)),
@@ -5729,22 +5742,9 @@ fn an_oversized_usage_id_or_model_is_refused_and_never_wedges_the_cost_fold() {
 fn a_results_preflight_tells_accept_acked_conflict_and_fenced_apart() {
     use spawn_postgres::ResultPreflight::{Accept, Acked, Conflict, Fenced};
     let (store, _schema) = store("rj_result_preflight");
-    let n252 = enroll_with(&store, "n252", 49, &agent_spec("n252"));
     let n199 = enroll_with(&store, "n199", 50, &agent_spec("n199"));
     let (spilled, judged) = ("agent-preflight-01", "agent-preflight-02");
-    for id in [spilled, judged] {
-        store
-            .remote_job_enqueue(&agent_job(id, None))
-            .expect("enqueue");
-    }
-    let answer = beat_once(
-        &store,
-        &n252,
-        &boot(1),
-        1,
-        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
-    );
-    assert_eq!(grants(&answer).len(), 2, "{answer}");
+    let n252 = agent_pair_granted_once(&store, "n252", 49, spilled, judged);
     let (same, other) = ("a".repeat(64), "f".repeat(64));
     let preflight = |node: &str, id: &str, epoch: i64, sha: &str| {
         store
@@ -5756,10 +5756,14 @@ fn a_results_preflight_tells_accept_acked_conflict_and_fenced_apart() {
     assert_eq!(preflight(&n199, spilled, 1, &same), Fenced, "another node");
     assert_eq!(preflight(&n252, "agent-preflight-99", 1, &same), Fenced);
     for id in [spilled, judged] {
-        let done = store
-            .node_gw_result(&n252, id, 1, &result_at_1('a', true), |done| *done)
-            .expect("a result");
-        assert!(done.answer);
+        assert!(gw_result_answer(
+            &store,
+            &n252,
+            id,
+            1,
+            &result_at_1('a', true),
+            "a result"
+        ));
     }
     assert_eq!(preflight(&n252, spilled, 1, &same), Acked);
     assert_eq!(preflight(&n252, spilled, 1, &other), Conflict);
@@ -5841,32 +5845,48 @@ fn an_agent_job_naming_a_gates_inputs_is_never_queued() {
         .expect("an agent's members only");
 }
 
+// ── CAS auth + checkpoint gateway cluster (PR#399 D6) ─────────────────────
+// Every scenario starts from the same harness: one enrolled gate node with
+// its spec ensured, one mttr gate job enqueued and granted at epoch 1 via
+// the canonical `beat(&[], &[], 1, 1000)` beat. The verbose gateway calls go
+// through [`ckpt`] / [`cas_auth`]; refusal paths that surface an `Err`
+// (23505 / 55000) keep the direct call and `expect_err`.
+
+/// Standard CAS/checkpoint harness. Returns `(store, schema, node_id, epoch)`
+/// with the single job granted to `node` at lease epoch 1.
+fn cas_harness(
+    case: &str,
+    node: &str,
+    seed: u8,
+    job: &RemoteJobSpec,
+    grant_label: &str,
+) -> (PostgresStore, common::Schema, String, i64) {
+    let (owner, schema) = store(case);
+    let node_id = enroll(&owner, node, seed, &json!({}));
+    beat_and_ensure_spec(&owner, &node_id, 1);
+    owner.remote_job_enqueue(job).expect("enqueue");
+    let granted = beat_once(&owner, &node_id, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted).first().map(|g| g.1).expect(grant_label);
+    (owner, schema, node_id, epoch)
+}
+
 #[test]
 fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() {
-    let (owner, schema) = store("rj_gw_cas_ckpt");
-    let node_a = enroll(&owner, "n_cas_a", 26, &json!({}));
+    let job_id = "job-ckpt-0001";
+    let (owner, schema, node_a, epoch) = cas_harness(
+        "rj_gw_cas_ckpt",
+        "n_cas_a",
+        26,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
     let node_b = enroll(&owner, "n_cas_b", 27, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
     beat_and_ensure_spec(&owner, &node_b, 1);
 
-    owner
-        .remote_job_enqueue(&mttr_job("job-ckpt-0001"))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
-
-    let auth_ok = owner
-        .node_gw_cas_auth(&node_a, &boot(1), "job-ckpt-0001", epoch, true, |v| {
-            v["ok"] == true
-        })
-        .expect("auth node a");
+    let auth_ok = cas_auth(&owner, &node_a, job_id, epoch, true, "auth node a");
     assert!(auth_ok.committed);
 
-    let wrong_node = owner
-        .node_gw_cas_auth(&node_b, &boot(1), "job-ckpt-0001", epoch, true, |v| {
-            v["ok"] == true
-        })
-        .expect("auth node b");
+    let wrong_node = cas_auth(&owner, &node_b, job_id, epoch, true, "auth node b");
     assert!(!wrong_node.committed);
     assert_eq!(wrong_node.answer["error"], "lease_fenced");
 
@@ -5882,11 +5902,7 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         "reason": "periodic",
         "delta_bytes": 512,
     });
-    let c1 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), "job-ckpt-0001", epoch, &payload1, |v| {
-            v["ok"] == true
-        })
-        .expect("ckpt 1");
+    let c1 = ckpt(&owner, &node_a, job_id, epoch, &payload1, "ckpt 1");
     assert!(c1.committed);
     assert_eq!(c1.answer["dedup"], false);
     let recorded_ms = c1.answer["recorded_at_ms"]
@@ -5894,11 +5910,7 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         .expect("recorded_at_ms");
 
     // Identical retry deduplicates cleanly.
-    let c1_retry = owner
-        .node_gw_checkpoint(&node_a, &boot(1), "job-ckpt-0001", epoch, &payload1, |v| {
-            v["ok"] == true
-        })
-        .expect("ckpt 1 retry");
+    let c1_retry = ckpt(&owner, &node_a, job_id, epoch, &payload1, "ckpt 1 retry");
     assert!(c1_retry.committed);
     assert_eq!(c1_retry.answer["dedup"], true);
     assert_eq!(c1_retry.answer["recorded_at_ms"], recorded_ms);
@@ -5909,16 +5921,14 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
     // verify-then-commit callback signs the refusal.
     let mut conflicting = payload1.clone();
     conflicting["snapshot_digest"] = json!(format!("sha256:{}", "33".repeat(32)));
-    let c1_conflict = owner
-        .node_gw_checkpoint(
-            &node_a,
-            &boot(1),
-            "job-ckpt-0001",
-            epoch,
-            &conflicting,
-            |v| v["ok"] == true,
-        )
-        .expect("ckpt conflict");
+    let c1_conflict = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &conflicting,
+        "ckpt conflict",
+    );
     assert!(!c1_conflict.committed);
     assert_eq!(c1_conflict.answer["error"], "idempotency_conflict");
     assert!(
@@ -5938,21 +5948,12 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
         "source_event_id": "evt-002",
         "idempotency_key": "idem-002",
     });
-    let non_mono = owner
-        .node_gw_checkpoint(
-            &node_a,
-            &boot(1),
-            "job-ckpt-0001",
-            epoch,
-            &stale_turn,
-            |v| v["ok"] == true,
-        )
-        .expect("non-monotonic");
+    let non_mono = ckpt(&owner, &node_a, job_id, epoch, &stale_turn, "non-monotonic");
     assert!(!non_mono.committed);
     assert_eq!(non_mono.answer["error"], "bad_request");
 
     // Force lease expiration & sweep -> epoch moves, old epoch gets `lease_fenced`.
-    assert_fenced_cas_and_checkpoint(&owner, &schema, &node_a, "job-ckpt-0001", epoch);
+    assert_fenced_cas_and_checkpoint(&owner, &schema, &node_a, job_id, epoch);
 }
 
 /// PR#399 R2 P1 #6: one idempotency key names one exact checkpoint
@@ -5961,17 +5962,16 @@ fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() 
 /// answer `idempotency_conflict` with the caller pubkey, insert no extra row,
 /// while the byte-identical retry dedups with the same recorded_at_ms.
 #[test]
-#[expect(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
-    let (owner, schema) = store("rj_ckpt_idem_fields");
-    let node_a = enroll(&owner, "n_idem_fields", 31, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
     let job_id = "job-idem-fields-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
+    let (owner, schema, node_a, epoch) = cas_harness(
+        "rj_ckpt_idem_fields",
+        "n_idem_fields",
+        31,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
 
     let digest = |byte: u8| format!("sha256:{}", format!("{byte:02x}").repeat(32));
     let snap0 = digest(0x11);
@@ -5995,11 +5995,14 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
         "summary": "baseline summary",
         "delta_bytes": 4096,
     });
-    let first = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &baseline, |v| {
-            v["ok"] == true
-        })
-        .expect("baseline checkpoint");
+    let first = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &baseline,
+        "baseline checkpoint",
+    );
     assert!(first.committed);
     assert_eq!(first.answer["dedup"], false);
     let recorded_ms = first.answer["recorded_at_ms"]
@@ -6023,11 +6026,14 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
     for (field, value) in mutations {
         let mut mutated = baseline.clone();
         mutated[field] = value;
-        let res = owner
-            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &mutated, |v| {
-                v["ok"] == true
-            })
-            .expect("conflict checkpoint call");
+        let res = ckpt(
+            &owner,
+            &node_a,
+            job_id,
+            epoch,
+            &mutated,
+            "conflict checkpoint call",
+        );
         assert!(!res.committed, "{field} drift must not commit");
         assert_eq!(
             res.answer["error"], "idempotency_conflict",
@@ -6054,11 +6060,14 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
     ] {
         let mut stripped = baseline.clone();
         stripped.as_object_mut().expect("json object").remove(field);
-        let res = owner
-            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &stripped, |v| {
-                v["ok"] == true
-            })
-            .expect("stripped conflict call");
+        let res = ckpt(
+            &owner,
+            &node_a,
+            job_id,
+            epoch,
+            &stripped,
+            "stripped conflict call",
+        );
         assert_eq!(
             res.answer["error"], "idempotency_conflict",
             "omitting {field} must be an idempotency conflict"
@@ -6076,11 +6085,7 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
         "source_event_id": "evt-idem-fields-sparse",
         "idempotency_key": idem_sparse,
     });
-    let sparse_first = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &sparse, |v| {
-            v["ok"] == true
-        })
-        .expect("sparse baseline");
+    let sparse_first = ckpt(&owner, &node_a, job_id, epoch, &sparse, "sparse baseline");
     assert!(sparse_first.committed);
     assert_eq!(sparse_first.answer["dedup"], false);
     for (field, value) in [
@@ -6091,31 +6096,26 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
     ] {
         let mut added = sparse.clone();
         added[field] = value;
-        let res = owner
-            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &added, |v| {
-                v["ok"] == true
-            })
-            .expect("sparse add conflict call");
+        let res = ckpt(
+            &owner,
+            &node_a,
+            job_id,
+            epoch,
+            &added,
+            "sparse add conflict call",
+        );
         assert_eq!(
             res.answer["error"], "idempotency_conflict",
             "adding {field} to a sparse key must conflict"
         );
     }
     // The sparse key's identical retry dedups.
-    let sparse_retry = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &sparse, |v| {
-            v["ok"] == true
-        })
-        .expect("sparse retry");
+    let sparse_retry = ckpt(&owner, &node_a, job_id, epoch, &sparse, "sparse retry");
     assert!(sparse_retry.committed);
     assert_eq!(sparse_retry.answer["dedup"], true);
 
     // The full baseline's byte-identical retry dedups with the same timestamp.
-    let retry = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &baseline, |v| {
-            v["ok"] == true
-        })
-        .expect("identical retry");
+    let retry = ckpt(&owner, &node_a, job_id, epoch, &baseline, "identical retry");
     assert!(retry.committed);
     assert_eq!(retry.answer["dedup"], true);
     assert_eq!(retry.answer["recorded_at_ms"].as_i64(), Some(recorded_ms));
@@ -6123,14 +6123,15 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
     // Exactly two durable rows (one per idempotency key); every conflict was
     // rejected before insert and the baseline row keeps its original values.
     let mut client = admin(&schema);
-    let count: i64 = client
-        .query_one(
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count",
             "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 2);
+            &[&job_id]
+        ),
+        2
+    );
     let row = client
         .query_one(
             "select snapshot_digest, reason, summary, delta_bytes, parent_snapshot_digest \
@@ -6160,22 +6161,17 @@ fn gateway_checkpoint_idempotency_conflict_covers_every_metadata_field() {
 /// finds the stored 1 <> 3 and returns `idempotency_conflict`.
 #[test]
 fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
-    let (owner, schema) = store("rj_ckpt_epoch_drift");
-    let node_a = enroll(&owner, "n_idem_epoch_a", 32, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
+    let job_id = "job-idem-epoch-01";
+    let (owner, schema, node_a, epoch1) = cas_harness(
+        "rj_ckpt_epoch_drift",
+        "n_idem_epoch_a",
+        32,
+        &job(job_id, &[], &[("gate_sandbox", 1)]),
+        "epoch-1 grant",
+    );
+    assert_eq!(epoch1, 1);
     let node_b = enroll(&owner, "n_idem_epoch_b", 33, &json!({}));
     beat_and_ensure_spec(&owner, &node_b, 1);
-    let job_id = "job-idem-epoch-01";
-    owner
-        .remote_job_enqueue(&job(job_id, &[], &[("gate_sandbox", 1)]))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch1 = grants(&granted)
-        .into_iter()
-        .find(|(id, _)| id == job_id)
-        .map(|(_, epoch)| epoch)
-        .expect("epoch-1 grant");
-    assert_eq!(epoch1, 1);
 
     let payload = json!({
         "turn_seq": 1,
@@ -6186,11 +6182,14 @@ fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
         "idempotency_key": "idem-epoch-drift",
         "reason": "periodic",
     });
-    let c1 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch1, &payload, |v| {
-            v["ok"] == true
-        })
-        .expect("epoch-1 checkpoint");
+    let c1 = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch1,
+        &payload,
+        "epoch-1 checkpoint",
+    );
     assert!(c1.committed);
     assert_eq!(c1.answer["dedup"], false);
 
@@ -6231,11 +6230,14 @@ fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
 
     // Same key + identical payload at B's epoch: the stored checkpoint names
     // epoch 1, so the lease_epoch compare mismatches -> idempotency_conflict.
-    let c2 = owner
-        .node_gw_checkpoint(&node_b, &boot(1), job_id, epoch2, &payload, |v| {
-            v["ok"] == true
-        })
-        .expect("epoch-drift same-key checkpoint");
+    let c2 = ckpt(
+        &owner,
+        &node_b,
+        job_id,
+        epoch2,
+        &payload,
+        "epoch-drift same-key checkpoint",
+    );
     assert!(!c2.committed);
     assert_eq!(c2.answer["error"], "idempotency_conflict");
     assert!(
@@ -6244,14 +6246,16 @@ fn gateway_checkpoint_same_key_across_lease_epoch_is_idempotency_conflict() {
             .is_some_and(|pubkey| !pubkey.is_empty())
     );
 
-    let count: i64 = admin(&schema)
-        .query_one(
+    assert_eq!(
+        count_sql(
+            &mut admin(&schema),
+            "count",
             "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count")
-        .get(0);
-    assert_eq!(count, 1, "the epoch-drift conflict must not insert a row");
+            &[&job_id]
+        ),
+        1,
+        "the epoch-drift conflict must not insert a row"
+    );
 }
 
 fn assert_fenced_cas_and_checkpoint(
@@ -6290,17 +6294,11 @@ fn assert_fenced_cas_and_checkpoint(
         "source_event_id": "evt-003",
         "idempotency_key": "idem-003",
     });
-    let fenced_res = owner
-        .node_gw_checkpoint(node_a, &boot(1), job_id, epoch, &fenced_turn, |v| {
-            v["ok"] == true
-        })
-        .expect("fenced ckpt");
+    let fenced_res = ckpt(owner, node_a, job_id, epoch, &fenced_turn, "fenced ckpt");
     assert!(!fenced_res.committed);
     assert_eq!(fenced_res.answer["error"], "lease_fenced");
 
-    let fenced_auth = owner
-        .node_gw_cas_auth(node_a, &boot(1), job_id, epoch, false, |v| v["ok"] == true)
-        .expect("fenced auth");
+    let fenced_auth = cas_auth(owner, node_a, job_id, epoch, false, "fenced auth");
     assert!(!fenced_auth.committed);
     assert_eq!(fenced_auth.answer["error"], "lease_fenced");
 }
@@ -6315,15 +6313,14 @@ fn assert_fenced_cas_and_checkpoint(
 #[test]
 #[allow(clippy::too_many_lines)]
 fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
-    let (owner, schema) = store("rj_r6_canonical");
-    let node_a = enroll(&owner, "n_r6_canon", 41, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
     let job_id = "job-r6-canon-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
+    let (owner, schema, node_a, epoch) = cas_harness(
+        "rj_r6_canonical",
+        "n_r6_canon",
+        41,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
 
     let canonical_id = format!("sha256:{}", "aa".repeat(32));
     let wire_snapshot = format!("sha256:{}", "cc".repeat(32));
@@ -6354,11 +6351,14 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
         "idempotency_key": "idem-r6-canon-1",
         "reason": "periodic",
     });
-    let c1 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload1, |v| {
-            v["ok"] == true
-        })
-        .expect("canonicalizing checkpoint");
+    let c1 = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &payload1,
+        "canonicalizing checkpoint",
+    );
     assert!(c1.committed);
     assert_eq!(c1.answer["dedup"], false);
     assert_eq!(c1.answer["ref_snapshot"], canonical_id);
@@ -6427,11 +6427,14 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
         "idempotency_key": "idem-r6-canon-2",
         "reason": "turn_end",
     });
-    let c2 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload2, |v| {
-            v["ok"] == true
-        })
-        .expect("parent-list checkpoint");
+    let c2 = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &payload2,
+        "parent-list checkpoint",
+    );
     assert!(c2.committed);
     assert_eq!(c2.answer["ref_snapshot"], snap2);
     let row2 = owner
@@ -6454,9 +6457,7 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
         p["idempotency_key"] = json!(format!("idem-r6-canon-bad-{i}"));
         p["source_event_id"] = json!(format!("evt-r6-canon-bad-{i}"));
         p["snapshot_parents"] = bad.clone();
-        let res = owner
-            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &p, |v| v["ok"] == true)
-            .expect("malformed parents call");
+        let res = ckpt(&owner, &node_a, job_id, epoch, &p, "malformed parents call");
         assert!(!res.committed, "bad parents {bad} must not commit");
         assert_eq!(
             res.answer["error"], "bad_request",
@@ -6487,15 +6488,14 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
         "unexpected error: {err}"
     );
 
-    let count: i64 = client
-        .query_one(
-            "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count")
-        .get(0);
     assert_eq!(
-        count, 2,
+        count_sql(
+            &mut client,
+            "count",
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id]
+        ),
+        2,
         "the 23505 transaction must roll its checkpoint row back"
     );
 }
@@ -6510,15 +6510,14 @@ fn gateway_checkpoint_r6_canonical_ref_snapshot_parents_and_23505() {
 /// carry the fallback.
 #[test]
 fn gateway_checkpoint_snapshot_parents_json_null_falls_back() {
-    let (owner, schema) = store("rj_r6b_parents_null");
-    let node_a = enroll(&owner, "n_r6b_pnull", 43, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
     let job_id = "job-r6b-pnull-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
+    let (owner, schema, node_a, epoch) = cas_harness(
+        "rj_r6b_parents_null",
+        "n_r6b_pnull",
+        43,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
 
     // Turn 1: explicit JSON null parents together with a scalar
     // `parent_snapshot_digest` -> canonical parents must be exactly [parent].
@@ -6537,11 +6536,14 @@ fn gateway_checkpoint_snapshot_parents_json_null_falls_back() {
         "idempotency_key": "idem-r6b-pnull-1",
         "reason": "periodic",
     });
-    let c1 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload1, |v| {
-            v["ok"] == true
-        })
-        .expect("explicit null parents with a scalar parent must succeed");
+    let c1 = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &payload1,
+        "explicit null parents with a scalar parent must succeed",
+    );
     assert!(c1.committed, "answer: {}", c1.answer);
     assert!(
         c1.answer.get("error").is_none(),
@@ -6569,11 +6571,14 @@ fn gateway_checkpoint_snapshot_parents_json_null_falls_back() {
         "idempotency_key": "idem-r6b-pnull-2",
         "reason": "turn_end",
     });
-    let c2 = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload2, |v| {
-            v["ok"] == true
-        })
-        .expect("explicit null parents without a scalar parent must succeed");
+    let c2 = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &payload2,
+        "explicit null parents without a scalar parent must succeed",
+    );
     assert!(c2.committed, "answer: {}", c2.answer);
     assert!(
         c2.answer.get("error").is_none(),
@@ -6617,15 +6622,14 @@ fn gateway_checkpoint_snapshot_parents_json_null_falls_back() {
 /// echoed in the answer.
 #[test]
 fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
-    let (owner, schema) = store("rj_r6_gitoid");
-    let node_a = enroll(&owner, "n_r6_gitoid", 42, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
     let job_id = "job-r6-gitoid-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
+    let (owner, schema, node_a, epoch) = cas_harness(
+        "rj_r6_gitoid",
+        "n_r6_gitoid",
+        42,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
 
     let base = json!({
         "turn_seq": 1,
@@ -6635,9 +6639,14 @@ fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
         "idempotency_key": "idem-r6-gitoid-1",
         "reason": "periodic",
     });
-    let missing = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &base, |v| v["ok"] == true)
-        .expect("missing git_oid call");
+    let missing = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &base,
+        "missing git_oid call",
+    );
     assert!(!missing.committed);
     assert_eq!(missing.answer["error"], "bad_request");
 
@@ -6654,9 +6663,7 @@ fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
         p["turn_seq"] = json!(2 + i64::try_from(i).expect("enumerate index fits i64"));
         p["idempotency_key"] = json!(format!("idem-r6-gitoid-bad-{i}"));
         p["source_event_id"] = json!(format!("evt-r6-gitoid-bad-{i}"));
-        let res = owner
-            .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &p, |v| v["ok"] == true)
-            .expect("bad git_oid call");
+        let res = ckpt(&owner, &node_a, job_id, epoch, &p, "bad git_oid call");
         assert!(!res.committed, "git_oid {bad_oid} must be rejected");
         assert_eq!(
             res.answer["error"], "bad_request",
@@ -6669,62 +6676,77 @@ fn gateway_checkpoint_r6_git_oid_is_mandatory_40_hex() {
     let valid_oid = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
     let mut ok = base.clone();
     ok["git_oid"] = json!(valid_oid);
-    let committed = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &ok, |v| v["ok"] == true)
-        .expect("valid git_oid checkpoint");
+    let committed = ckpt(
+        &owner,
+        &node_a,
+        job_id,
+        epoch,
+        &ok,
+        "valid git_oid checkpoint",
+    );
     assert!(committed.committed);
     assert_eq!(committed.answer["git_oid"], valid_oid);
 
-    let count: i64 = admin(&schema)
-        .query_one(
-            "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count")
-        .get(0);
     assert_eq!(
-        count, 1,
+        count_sql(
+            &mut admin(&schema),
+            "count",
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id]
+        ),
+        1,
         "only the valid git_oid submission may persist a row"
     );
 }
 
-/// PR#399 R7 P1-1 (conflict branch 1): the checkpoint's wire snapshot id
-/// already exists as a `collected` row with the same git_oid/tree/parents
-/// (the shape `spawn_snapshot_mark_collected` leaves behind). The canonical
-/// select `where id = v_snapshot` must raise SQLSTATE 55000
-/// `snapshot % is %, not live`; the exception rolls the whole checkpoint
-/// transaction back — zero `spawn_remote_checkpoints` rows and no
-/// `remote-ckpt/<job>` ref or journal entry.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
-    let (owner, schema) = store("rj_r7_collected_id");
-    let node_a = enroll(&owner, "n_r7_coll_id", 47, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
-    let job_id = "job-r7-coll-id-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
-
-    let wire_snapshot = format!("sha256:{}", "a7".repeat(32));
-    let tree = format!("sha256:{}", "b8".repeat(32));
-    let git_oid = "01".repeat(20);
-
+/// Shared R7 55000 rollback harness for the two `collected`-snapshot branches.
+/// Seeds a `collected` snapshot row under `seed_id` (branch 1 seeds the wire
+/// id itself; branch 2 seeds a distinct alias sharing `git_oid`/`tree`),
+/// then proves the raw SQL RPC raises SQLSTATE 55000 `not live`, the typed
+/// store maps it to `StoreError::Backend` with the `(55000)` marker, and the
+/// checkpoint / `spawn_refs` / `spawn_ref_log` rows all roll back while the
+/// single seeded snapshot with that git_oid is untouched.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn assert_collected_snapshot_55000(
+    case: &str,
+    node_name: &str,
+    seed: u8,
+    job_id: &str,
+    wire_snapshot: &str,
+    seed_id: &str,
+    tree: &str,
+    git_oid: &str,
+    event_id: &str,
+    idem_key: &str,
+    seed_label: &str,
+    direct_label: &str,
+) {
+    let (owner, schema, node_a, epoch) = cas_harness(
+        case,
+        node_name,
+        seed,
+        &mttr_job(job_id),
+        "cas harness grant",
+    );
+    let mut admin = admin(&schema);
     // Seed the canonical row directly in the collected state. The snapshot
     // guard trigger only constrains UPDATE/DELETE, so an owner INSERT with
     // state='collected' is accepted.
-    let mut admin = admin(&schema);
+    //
+    // Branch 1 passes `seed_id == wire_snapshot`: the wire id itself is the
+    // collected row. Branch 2 passes a distinct alias id.
+    //
+    // The collected canonical row lives under the alias id; the checkpoint's
+    // wire id is a not-yet-recorded digest of the same Git content.
     admin
         .execute(
             "insert into spawn_snapshots \
                  (id, git_oid, tree, parents, project, state, created_at_ms) \
              values ($1, $2, $3, '{}'::text[], '_remote_checkpoints', \
                      'collected', 1_700_000_000_000)",
-            &[&wire_snapshot, &git_oid, &tree],
+            &[&seed_id, &git_oid, &tree],
         )
-        .expect("seed collected snapshot under the wire id");
+        .expect(seed_label);
 
     let payload = json!({
         "turn_seq": 1,
@@ -6732,8 +6754,8 @@ fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
         "tree_digest": tree,
         "git_oid": git_oid,
         "snapshot_parents": [],
-        "source_event_id": "evt-r7-coll-id-1",
-        "idempotency_key": "idem-r7-coll-id-1",
+        "source_event_id": event_id,
+        "idempotency_key": idem_key,
         "reason": "turn_end",
     });
 
@@ -6743,7 +6765,7 @@ fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
             "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5::jsonb)",
             &[&node_a, &boot(1), &job_id, &epoch, &payload],
         )
-        .expect_err("collected direct-id canonicalization must raise 55000");
+        .expect_err(direct_label);
     let db_err = direct
         .as_db_error()
         .expect("checkpoint canonicalization failure must be a server DB error");
@@ -6768,38 +6790,76 @@ fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
         "{err:?}"
     );
 
-    let ckpt_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count checkpoints")
-        .get(0);
     assert_eq!(
-        ckpt_count, 0,
+        count_sql(
+            &mut admin,
+            "count checkpoints",
+            "select count(*) from spawn_remote_checkpoints where job_id = $1",
+            &[&job_id]
+        ),
+        0,
         "the 55000 exception must roll the checkpoint insert back"
     );
-
     let ref_name = format!("remote-ckpt/{job_id}");
-    let ref_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_refs where project = $1 and name = $2",
-            &[&"_remote_checkpoints", &ref_name],
-        )
-        .expect("count refs")
-        .get(0);
-    assert_eq!(ref_count, 0, "no remote-ckpt ref may survive the rollback");
-
-    let log_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_ref_log where project = $1 and name = $2",
-            &[&"_remote_checkpoints", &ref_name],
-        )
-        .expect("count ref log")
-        .get(0);
     assert_eq!(
-        log_count, 0,
+        count_sql(
+            &mut admin,
+            "count refs",
+            "select count(*) from spawn_refs where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name]
+        ),
+        0,
+        "no remote-ckpt ref may survive the rollback"
+    );
+    assert_eq!(
+        count_sql(
+            &mut admin,
+            "count ref log",
+            "select count(*) from spawn_ref_log where project = $1 and name = $2",
+            &[&"_remote_checkpoints", &ref_name]
+        ),
+        0,
         "no ref journal entry may survive the rollback"
+    );
+    // The seeded collected alias row itself is untouched (no state flip, no
+    // duplicate row): exactly one snapshot with that git_oid.
+    assert_eq!(
+        count_sql(
+            &mut admin,
+            "count snapshots by oid",
+            "select count(*) from spawn_snapshots where git_oid = $1",
+            &[&git_oid]
+        ),
+        1,
+        "the failed checkpoint must not insert the wire id"
+    );
+}
+
+/// PR#399 R7 P1-1 (conflict branch 1): the checkpoint's wire snapshot id
+/// already exists as a `collected` row with the same git_oid/tree/parents
+/// (the shape `spawn_snapshot_mark_collected` leaves behind). The canonical
+/// select `where id = v_snapshot` must raise SQLSTATE 55000
+/// `snapshot % is %, not live`; the exception rolls the whole checkpoint
+/// transaction back — zero `spawn_remote_checkpoints` rows and no
+/// `remote-ckpt/<job>` ref or journal entry.
+#[test]
+fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
+    let wire = format!("sha256:{}", "a7".repeat(32));
+    let tree = format!("sha256:{}", "b8".repeat(32));
+    let git_oid = "01".repeat(20);
+    assert_collected_snapshot_55000(
+        "rj_r7_collected_id",
+        "n_r7_coll_id",
+        47,
+        "job-r7-coll-id-01",
+        &wire,
+        &wire,
+        &tree,
+        &git_oid,
+        "evt-r7-coll-id-1",
+        "idem-r7-coll-id-1",
+        "seed collected snapshot under the wire id",
+        "collected direct-id canonicalization must raise 55000",
     );
 }
 
@@ -6810,122 +6870,26 @@ fn gateway_checkpoint_r7_collected_direct_id_raises_55000() {
 /// `where git_oid = v_git_oid` select must raise 55000, and the whole
 /// checkpoint transaction rolls back exactly as in branch 1.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn gateway_checkpoint_r7_collected_git_oid_alias_raises_55000() {
-    let (owner, schema) = store("rj_r7_collected_oid");
-    let node_a = enroll(&owner, "n_r7_coll_oid", 48, &json!({}));
-    beat_and_ensure_spec(&owner, &node_a, 1);
-    let job_id = "job-r7-coll-oid-01";
-    owner
-        .remote_job_enqueue(&mttr_job(job_id))
-        .expect("enqueue");
-    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
-    let epoch = grants(&granted)[0].1;
-
-    let wire_snapshot = format!("sha256:{}", "d1".repeat(32));
-    let alias_id = format!("sha256:{}", "e2".repeat(32));
+    let wire = format!("sha256:{}", "d1".repeat(32));
+    let alias = format!("sha256:{}", "e2".repeat(32));
     let tree = format!("sha256:{}", "f3".repeat(32));
     let git_oid = "a1".repeat(20);
-
-    // The collected canonical row lives under the alias id; the checkpoint's
-    // wire id is a not-yet-recorded digest of the same Git content.
-    let mut admin = admin(&schema);
-    admin
-        .execute(
-            "insert into spawn_snapshots \
-                 (id, git_oid, tree, parents, project, state, created_at_ms) \
-             values ($1, $2, $3, '{}'::text[], '_remote_checkpoints', \
-                     'collected', 1_700_000_000_000)",
-            &[&alias_id, &git_oid, &tree],
-        )
-        .expect("seed collected alias snapshot");
-
-    let payload = json!({
-        "turn_seq": 1,
-        "snapshot_digest": wire_snapshot,
-        "tree_digest": tree,
-        "git_oid": git_oid,
-        "snapshot_parents": [],
-        "source_event_id": "evt-r7-coll-oid-1",
-        "idempotency_key": "idem-r7-coll-oid-1",
-        "reason": "turn_end",
-    });
-
-    let direct = admin
-        .query_one(
-            "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5::jsonb)",
-            &[&node_a, &boot(1), &job_id, &epoch, &payload],
-        )
-        .expect_err("collected git_oid alias canonicalization must raise 55000");
-    let db_err = direct
-        .as_db_error()
-        .expect("checkpoint canonicalization failure must be a server DB error");
-    assert_eq!(db_err.code().code(), "55000", "{direct}");
-    assert!(
-        db_err.message().contains("not live"),
-        "unexpected SQL message: {}",
-        db_err.message()
-    );
-
-    let err = owner
-        .node_gw_checkpoint(&node_a, &boot(1), job_id, epoch, &payload, |v| {
-            v["ok"] == true
-        })
-        .expect_err("owner checkpoint must surface the 55000 backend error");
-    assert!(
-        matches!(&err, StoreError::Backend(m) if m.contains("(55000)") && m.contains("not live")),
-        "{err:?}"
-    );
-
-    let ckpt_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_remote_checkpoints where job_id = $1",
-            &[&job_id],
-        )
-        .expect("count checkpoints")
-        .get(0);
-    assert_eq!(
-        ckpt_count, 0,
-        "the 55000 exception must roll the checkpoint insert back"
-    );
-
-    let ref_name = format!("remote-ckpt/{job_id}");
-    let ref_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_refs where project = $1 and name = $2",
-            &[&"_remote_checkpoints", &ref_name],
-        )
-        .expect("count refs")
-        .get(0);
-    assert_eq!(ref_count, 0, "no remote-ckpt ref may survive the rollback");
-
-    let log_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_ref_log where project = $1 and name = $2",
-            &[&"_remote_checkpoints", &ref_name],
-        )
-        .expect("count ref log")
-        .get(0);
-    assert_eq!(
-        log_count, 0,
-        "no ref journal entry may survive the rollback"
-    );
-
-    // The seeded collected alias row itself is untouched (no state flip, no
-    // duplicate row): exactly one snapshot with that git_oid.
-    let snap_count: i64 = admin
-        .query_one(
-            "select count(*) from spawn_snapshots where git_oid = $1",
-            &[&git_oid],
-        )
-        .expect("count snapshots by oid")
-        .get(0);
-    assert_eq!(
-        snap_count, 1,
-        "the failed checkpoint must not insert the wire id"
+    assert_collected_snapshot_55000(
+        "rj_r7_collected_oid",
+        "n_r7_coll_oid",
+        48,
+        "job-r7-coll-oid-01",
+        &wire,
+        &alias,
+        &tree,
+        &git_oid,
+        "evt-r7-coll-oid-1",
+        "idem-r7-coll-oid-1",
+        "seed collected alias snapshot",
+        "collected git_oid alias canonicalization must raise 55000",
     );
 }
-
 #[test]
 fn remote_job_latest_checkpoint_and_recover_pin_target_node_and_enforce_rbac() {
     let (owner, schema) = store("rj_recover_pin");
@@ -6967,17 +6931,15 @@ fn remote_job_latest_checkpoint_and_recover_pin_target_node_and_enforce_rbac() {
         "summary": "partial fix ready"
     });
     assert!(
-        owner
-            .node_gw_checkpoint(
-                &node_a,
-                &boot(1),
-                "agent-rec-0001",
-                epoch,
-                &ckpt_payload,
-                |v| { v["ok"] == true }
-            )
-            .unwrap()
-            .committed
+        ckpt(
+            &owner,
+            &node_a,
+            "agent-rec-0001",
+            epoch,
+            &ckpt_payload,
+            "checkpoint committed"
+        )
+        .committed
     );
     let row = owner
         .remote_job_latest_checkpoint("agent-rec-0001")
@@ -7148,6 +7110,23 @@ fn r2_job_json(client: &mut Client, id: &str) -> Value {
         .get("j")
 }
 
+/// The four J6 pin-rejection target states exercised by
+/// `r2_recover_rewrites_terminal_and_enforces_target_eligibility`. Each row
+/// in `j6_reject_cases` keeps its original setup and rationale comment.
+enum J6TargetBad {
+    /// Cross-cell target (c1 node): rejected, J6 untouched.
+    CrossCell,
+    /// Revoked target: rejected, J6 untouched; the node-admin call names the
+    /// enrolled node name (`r21_d`).
+    RevokeName(&'static str),
+    /// Drained target: rejected, J6 untouched; node-admin drain names
+    /// `r21_e`.
+    DrainName(&'static str),
+    /// Degraded target (the three-strike flag): rejected; the flag is set
+    /// directly via SQL on the target node.
+    Degrade,
+}
+
 /// R2-1 + R2-2 (SQL half): a recovered successor carries
 /// `inputs.terminal == its own job id` and passes the runtime-2 problem
 /// validator; an explicit pin is rejected (`ineligible_target`) for a
@@ -7171,14 +7150,7 @@ fn r2_recover_rewrites_terminal_and_enforces_target_eligibility() {
     owner
         .remote_job_enqueue(&agent_job(j1, None))
         .expect("enqueue j1");
-    let g1 = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g1, vec![(j1.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 2, j1, 1);
     r2_checkpoint(&owner, &node_a, j1, 1, 2, "r21-j1");
 
     // R2-1: J1 -> J2 pinned to the healthy c0 node B.
@@ -7228,63 +7200,76 @@ fn r2_recover_rewrites_terminal_and_enforces_target_eligibility() {
     owner
         .remote_job_enqueue(&agent_job(j6, None))
         .expect("enqueue j6");
-    let g6 = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        3,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g6, vec![(j6.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 3, j6, 1);
     r2_checkpoint(&owner, &node_a, j6, 1, 1, "r21-j6");
 
-    // Cross-cell target (c1 node): rejected, J6 untouched.
-    let cross = owner
-        .remote_job_recover(j6, "agent-r21-j7-0007", Some(&node_c1), &json!({}))
-        .unwrap();
-    assert_eq!(cross["error"], "ineligible_target");
-    assert_eq!(state(&owner, j6).state(), RemoteJobState::Leased);
-    assert_eq!(state(&owner, j6).lease_epoch, 1);
-    assert!(owner.remote_job("agent-r21-j7-0007").unwrap().is_none());
-
-    // Revoked target: rejected, J6 untouched.
-    assert!(
-        owner
-            .node_admin("r21_d", NodeAction::Revoke)
-            .expect("revoke d")
-    );
-    let revoked = owner
-        .remote_job_recover(j6, "agent-r21-j8-0008", Some(&node_d), &json!({}))
-        .unwrap();
-    assert_eq!(revoked["error"], "ineligible_target");
-    assert_eq!(state(&owner, j6).state(), RemoteJobState::Leased);
-    assert_eq!(state(&owner, j6).lease_epoch, 1);
-
-    // Drained target: rejected, J6 untouched.
-    assert!(
-        owner
-            .node_admin("r21_e", NodeAction::Drain)
-            .expect("drain e")
-    );
-    let drained = owner
-        .remote_job_recover(j6, "agent-r21-j9-0009", Some(&node_e), &json!({}))
-        .unwrap();
-    assert_eq!(drained["error"], "ineligible_target");
-    assert_eq!(state(&owner, j6).state(), RemoteJobState::Leased);
-    assert_eq!(state(&owner, j6).lease_epoch, 1);
-
-    // Degraded target (the three-strike flag): rejected.
-    client
-        .execute(
-            "update spawn_node_state set degraded = true where node_id = $1",
-            &[&node_b],
-        )
-        .unwrap();
-    let degraded = owner
-        .remote_job_recover(j6, "agent-r21-j10-0010", Some(&node_b), &json!({}))
-        .unwrap();
-    assert_eq!(degraded["error"], "ineligible_target");
-    assert_eq!(state(&owner, j6).state(), RemoteJobState::Leased);
+    // Every target-rejection arm performs its exact original preparation,
+    // then asserts the same refusal and J6-untouched invariants; the
+    // successor-id absence check holds for each fresh proposed id.
+    let j6_reject_cases: [(&str, &str, &str, J6TargetBad); 4] = [
+        // Cross-cell target (c1 node): rejected, J6 untouched.
+        (
+            "cross-cell c1",
+            &node_c1,
+            "agent-r21-j7-0007",
+            J6TargetBad::CrossCell,
+        ),
+        // Revoked target: rejected, J6 untouched.
+        (
+            "revoked d",
+            &node_d,
+            "agent-r21-j8-0008",
+            J6TargetBad::RevokeName("r21_d"),
+        ),
+        // Drained target: rejected, J6 untouched.
+        (
+            "drained e",
+            &node_e,
+            "agent-r21-j9-0009",
+            J6TargetBad::DrainName("r21_e"),
+        ),
+        // Degraded target (the three-strike flag): rejected.
+        (
+            "degraded b",
+            &node_b,
+            "agent-r21-j10-0010",
+            J6TargetBad::Degrade,
+        ),
+    ];
+    for case in &j6_reject_cases {
+        let (label, target, succ, bad_kind) = case;
+        match bad_kind {
+            J6TargetBad::CrossCell => {}
+            J6TargetBad::RevokeName(name) => {
+                assert!(
+                    owner
+                        .node_admin(name, NodeAction::Revoke)
+                        .expect("revoke d")
+                );
+            }
+            J6TargetBad::DrainName(name) => {
+                assert!(owner.node_admin(name, NodeAction::Drain).expect("drain e"));
+            }
+            J6TargetBad::Degrade => {
+                client
+                    .execute(
+                        "update spawn_node_state set degraded = true where node_id = $1",
+                        &[target],
+                    )
+                    .unwrap();
+            }
+        }
+        let rejected = owner
+            .remote_job_recover(j6, succ, Some(target), &json!({}))
+            .unwrap();
+        assert_eq!(rejected["error"], "ineligible_target", "{label}");
+        assert_eq!(state(&owner, j6).state(), RemoteJobState::Leased, "{label}");
+        assert_eq!(state(&owner, j6).lease_epoch, 1, "{label}");
+        assert!(
+            owner.remote_job(succ).unwrap().is_none(),
+            "{label}: rejected recovery must insert no successor"
+        );
+    }
 
     // Attended J_A on operator `r21_a`: a pin to another operator's node is
     // rejected by the name gate; the matching operator recovers cleanly and
@@ -7336,14 +7321,7 @@ fn r2_recover_is_single_successor_idempotent_chains_and_rejects_completed() {
     owner
         .remote_job_enqueue(&agent_job(j1, None))
         .expect("enqueue j1");
-    let g1 = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g1, vec![(j1.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 2, j1, 1);
     r2_checkpoint(&owner, &node_a, j1, 1, 2, "r25-j1");
 
     // First recovery J1 -> J2.
@@ -7420,14 +7398,7 @@ fn r2_recover_is_single_successor_idempotent_chains_and_rejects_completed() {
     );
 
     // Chained recovery J2 -> J3: grant J2 on its pin B, checkpoint it, recover.
-    let g2 = grants(&beat_once(
-        &owner,
-        &node_b,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g2, vec![(j2.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_b, &sha, 2, j2, 1);
     r2_checkpoint(&owner, &node_b, j2, 1, 3, "r25-j2");
     let j3 = "agent-r25-j3-0003";
     let rec3 = owner
@@ -7445,14 +7416,7 @@ fn r2_recover_is_single_successor_idempotent_chains_and_rejects_completed() {
     owner
         .remote_job_enqueue(&agent_job(j4, None))
         .expect("enqueue j4");
-    let g4 = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        3,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g4, vec![(j4.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 3, j4, 1);
     complete(&owner, &node_a, j4, 1);
     assert_eq!(state(&owner, j4).state(), RemoteJobState::Completed);
     let done = owner
@@ -7490,14 +7454,7 @@ fn r2_3_pinned_host_fault_dead_letters_while_unpinned_fails_over() {
     owner
         .remote_job_enqueue(&pinned)
         .expect("enqueue pinned job");
-    let gp = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gp, vec![(jp.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 2, jp, 1);
     complete(&owner, &node_a, jp, 1);
     let fault = owner
         .remote_job_fault(jp, 1, "host_crash", false, FaultNext::Queued)
@@ -7529,14 +7486,7 @@ fn r2_3_pinned_host_fault_dead_letters_while_unpinned_fails_over() {
     owner
         .remote_job_enqueue(&agent_job(ju, None))
         .expect("enqueue unpinned job");
-    let gu = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        3,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gu, vec![(ju.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 3, ju, 1);
     complete(&owner, &node_a, ju, 1);
     let fault2 = owner
         .remote_job_fault(ju, 1, "host_crash", false, FaultNext::Queued)
@@ -7556,14 +7506,7 @@ fn r2_3_pinned_host_fault_dead_letters_while_unpinned_fails_over() {
     assert_eq!(requeued.excluded_nodes, vec![node_a.clone()]);
     // B (same cell, not excluded) wins the failover grant. The fault moved
     // the epoch 1 -> 2 and the grant assigns 3.
-    let gb = grants(&beat_once(
-        &owner,
-        &node_b,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gb, vec![(ju.to_string(), 3)]);
+    assert_r2_grant(&owner, &node_b, &sha, 2, ju, 3);
 }
 
 // ── PR#400 R3: merged-spec gate, pin normalization and pre-fence target
@@ -7580,6 +7523,98 @@ fn r3_valid_inputs(new_job: &str) -> Value {
         "workspace": {"repo": "spawn", "base": "c".repeat(40)},
         "prompt_mode": "oneshot",
     })
+}
+// ── PR#400 R3/R4 recovery clusters (2026-12-02/03) ───────────────────────
+// File-private builders and table-driven folds for the R3 merged-spec gate,
+// exclusion/dedup failover and the R4-3/R4-4 attended lost-node gates. Every
+// scenario comment from the pristine slice stays with its arm/block.
+
+/// The runtime-2 problem validator's verdict for `job`: `None` when the row
+/// passes (`spawn_remote_agent_job_problem` returns NULL), otherwise the
+/// predicate reason string.
+fn job_problem(client: &mut Client, job: &str) -> Option<String> {
+    client
+        .query_one(
+            "select spawn_remote_agent_job_problem(to_jsonb(j)) \
+               from spawn_remote_jobs j where job_id = $1",
+            &[&job],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// The canonical R3 cross-host checkpoint failover plan embedded in a
+/// recovery spec and echoed by dedup answers: the first successor's pin,
+/// the aa/bb snapshot/tree digests, `turn_seq = 1` and a cold target.
+fn cross_host_failover_plan(target_node: &str, target_name: &str, summary: &str) -> Value {
+    json!({
+        "kind": "cross_host_checkpoint_failover",
+        "target": {"node_id": target_node, "name": target_name, "warm_hit": false},
+        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+        "turn_seq": 1,
+        "summary": summary,
+    })
+}
+
+/// Seed one attended-operator recovery scenario exactly as the inline setup
+/// did: enqueue an `interactive` agent job whose `attended_on` is the operator
+/// NAME (`operator_name`, resolved by name through the attended gate), grant
+/// it epoch 1 on the enrolled node id `node` via the canonical R2 beat at
+/// seq 2, and record its durable checkpoint at `turn_seq` under
+/// `checkpoint_key`.
+#[allow(clippy::too_many_arguments)]
+fn seed_attended_granted(
+    owner: &PostgresStore,
+    node: &str,
+    operator_name: &str,
+    spec_sha: &str,
+    job: &str,
+    turn_seq: i64,
+    checkpoint_key: &str,
+    label: &str,
+) {
+    owner
+        .remote_job_enqueue(&agent_job(job, Some(operator_name)))
+        .expect(label);
+    assert_r2_grant(owner, node, spec_sha, 2, job, 1);
+    r2_checkpoint(owner, node, job, 1, turn_seq, checkpoint_key);
+}
+
+/// The exact answer shape an R3 spec/pin rejection arm must return.
+enum R3SpecArmExpect {
+    /// `{"ok": false, "error": "bad_request", "problem": <reason>}`.
+    Problem(&'static str),
+    /// The exact bare `{"ok": false, "error": "bad_request"}` answer.
+    BareBadRequest,
+    /// A business refusal `{"ok": false, "error": "ineligible_target", ...}`.
+    Ineligible,
+}
+
+/// Optional fixture mutation of a node's advertised spec before the
+/// eligibility arm runs (the two runtime-2 gate arms).
+enum R3SpecArmMutate {
+    None,
+    /// Advertise `agent-runtime` version 1 on `r3s_rt`.
+    WeakRuntime,
+    /// Remove `agent-jail` and reduce labels to `["os:linux"]` on `r3s_jail`.
+    WeakJail,
+}
+
+/// One rejection arm of `r3_recover_validates_merged_spec_and_pins_before_fence`.
+/// `param` is the explicit `p_target_node_id` argument; `payload` is the
+/// recovery spec JSON; rows run in the pristine arm order.
+struct R3SpecArm<'a> {
+    /// Scenario label used in assertion failure messages.
+    label: &'static str,
+    /// The proposed successor job id (unique per arm).
+    successor: &'static str,
+    /// The explicit target parameter (`None` for the spec-only arms).
+    param: Option<&'a str>,
+    /// The recovery spec payload.
+    payload: Value,
+    expect: R3SpecArmExpect,
+    mutate: R3SpecArmMutate,
 }
 
 /// R3-1/R3-2 (SQL half): the merged successor spec passes the strict
@@ -7607,163 +7642,174 @@ fn r3_recover_validates_merged_spec_and_pins_before_fence() {
     owner
         .remote_job_enqueue(&agent_job(j0, None))
         .expect("enqueue j0");
-    let g0 = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g0, vec![(j0.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 2, j0, 1);
     r2_checkpoint(&owner, &node_a, j0, 1, 1, "r3s-j0");
 
-    // R3-1: `{"inputs":{}}` merges over the old inputs wholesale; the
-    // terminal rewrite leaves an object without an engine -> 'engine'.
-    let no_engine = owner
-        .remote_job_recover(j0, "agent-r3s-bad-in-01", None, &json!({"inputs": {}}))
-        .unwrap();
-    assert_eq!(no_engine["ok"], false, "{no_engine}");
-    assert_eq!(no_engine["error"], "bad_request");
-    assert_eq!(no_engine["problem"], "engine");
+    let arms: [R3SpecArm<'_>; 9] = [
+        // R3-1: `{"inputs":{}}` merges over the old inputs wholesale; the
+        // terminal rewrite leaves an object without an engine -> 'engine'.
+        R3SpecArm {
+            label: "{no_engine}", // pristine arm token; R2-B human label: no engine
+            successor: "agent-r3s-bad-in-01",
+            param: None,
+            payload: json!({"inputs": {}}),
+            expect: R3SpecArmExpect::Problem("engine"),
+            mutate: R3SpecArmMutate::None,
+        },
+        // A non-object merged inputs is caught by the R3 object guard with the
+        // explicit 'inputs' reason before the predicate runs.
+        R3SpecArm {
+            label: "{non_object}", // pristine arm token; R2-B human label: non-object inputs
+            successor: "agent-r3s-bad-typ-02",
+            param: None,
+            payload: json!({"inputs": "not-an-object"}),
+            expect: R3SpecArmExpect::Problem("inputs"),
+            mutate: R3SpecArmMutate::None,
+        },
+        // A complete inputs object with an unknown prompt mode reaches the
+        // predicate's prompt_mode clause.
+        R3SpecArm {
+            label: "{bad_mode}", // pristine arm token; R2-B human label: bad prompt mode
+            successor: "agent-r3s-bad-mode-03",
+            param: None,
+            payload: json!({
+                "inputs": {
+                    "engine": "claude",
+                    "terminal": "agent-r3s-bad-mode-03",
+                    "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                    "prompt_mode": "bogus",
+                }
+            }),
+            expect: R3SpecArmExpect::Problem("prompt_mode"),
+            mutate: R3SpecArmMutate::None,
+        },
+        // R3-2: an empty string pin inside the recovery spec is a bare
+        // bad_request (no problem payload).
+        R3SpecArm {
+            label: "{empty_pin}", // pristine arm token; R2-B human label: empty spec pin
+            successor: "agent-r3s-bad-pin-04",
+            param: None,
+            payload: json!({
+                "target_node_id": "",
+                "inputs": r3_valid_inputs("agent-r3s-bad-pin-04"),
+            }),
+            expect: R3SpecArmExpect::BareBadRequest,
+            mutate: R3SpecArmMutate::None,
+        },
+        // A non-empty explicit parameter disagreeing with the spec pin is a
+        // bare bad_request.
+        R3SpecArm {
+            label: "{mismatch}", // pristine arm token; R2-B human label: pin mismatch
+            successor: "agent-r3s-bad-mis-05",
+            param: Some(node_a.as_str()),
+            payload: json!({
+                "target_node_id": node_b.as_str(),
+                "inputs": r3_valid_inputs("agent-r3s-bad-mis-05"),
+            }),
+            expect: R3SpecArmExpect::BareBadRequest,
+            mutate: R3SpecArmMutate::None,
+        },
+        // An empty explicit target parameter is rejected before the row load.
+        R3SpecArm {
+            label: "{empty_param}", // pristine arm token; R2-B human label: empty target param
+            successor: "agent-r3s-bad-ptg-06",
+            param: Some(""),
+            payload: json!({}),
+            expect: R3SpecArmExpect::BareBadRequest,
+            mutate: R3SpecArmMutate::None,
+        },
+        // R3-2 eligibility arms (plain reads, pre-fence): a spec pin naming a
+        // cross-cell node is ineligible.
+        R3SpecArm {
+            label: "{cross_cell}", // pristine arm token; R2-B human label: cross-cell spec pin
+            successor: "agent-r3s-xcell-07",
+            param: None,
+            payload: json!({
+                "target_node_id": node_c1.as_str(),
+                "inputs": r3_valid_inputs("agent-r3s-xcell-07"),
+            }),
+            expect: R3SpecArmExpect::Ineligible,
+            mutate: R3SpecArmMutate::None,
+        },
+        // A same-cell node advertising agent-runtime 1 fails the runtime-2 gate.
+        R3SpecArm {
+            label: "{weak_runtime}", // pristine arm token; R2-B human label: agent-runtime 1
+            successor: "agent-r3s-wrt-08",
+            param: Some(node_rt.as_str()),
+            payload: json!({"inputs": r3_valid_inputs("agent-r3s-wrt-08")}),
+            expect: R3SpecArmExpect::Ineligible,
+            mutate: R3SpecArmMutate::WeakRuntime,
+        },
+        // A same-cell node without agent-jail and without the
+        // sandbox:namespace label fails the unattended isolation gate.
+        R3SpecArm {
+            label: "{weak_isolation}", // pristine arm token; R2-B human label: missing agent-jail
+            successor: "agent-r3s-wjail-09",
+            param: Some(node_jail.as_str()),
+            payload: json!({"inputs": r3_valid_inputs("agent-r3s-wjail-09")}),
+            expect: R3SpecArmExpect::Ineligible,
+            mutate: R3SpecArmMutate::WeakJail,
+        },
+    ];
 
-    // A non-object merged inputs is caught by the R3 object guard with the
-    // explicit 'inputs' reason before the predicate runs.
-    let non_object = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-bad-typ-02",
-            None,
-            &json!({"inputs": "not-an-object"}),
-        )
-        .unwrap();
-    assert_eq!(non_object["ok"], false, "{non_object}");
-    assert_eq!(non_object["error"], "bad_request");
-    assert_eq!(non_object["problem"], "inputs");
+    for arm in &arms {
+        match arm.mutate {
+            R3SpecArmMutate::None => {}
+            R3SpecArmMutate::WeakRuntime => {
+                let mut weak_rt = agent_spec("r3s_rt");
+                weak_rt["versions"]["agent-runtime"] = json!("1");
+                client
+                    .execute(
+                        "update spawn_node_state set spec = $1 where node_id = $2",
+                        &[&weak_rt, &node_rt],
+                    )
+                    .unwrap();
+            }
+            R3SpecArmMutate::WeakJail => {
+                let mut weak_jail = agent_spec("r3s_jail");
+                assert!(
+                    weak_jail["versions"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("agent-jail")
+                        .is_some()
+                );
+                weak_jail["labels"] = json!(["os:linux"]);
+                client
+                    .execute(
+                        "update spawn_node_state set spec = $1 where node_id = $2",
+                        &[&weak_jail, &node_jail],
+                    )
+                    .unwrap();
+            }
+        }
 
-    // A complete inputs object with an unknown prompt mode reaches the
-    // predicate's prompt_mode clause.
-    let bad_mode = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-bad-mode-03",
-            None,
-            &json!({"inputs": {
-                "engine": "claude",
-                "terminal": "agent-r3s-bad-mode-03",
-                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
-                "prompt_mode": "bogus",
-            }}),
-        )
-        .unwrap();
-    assert_eq!(bad_mode["ok"], false, "{bad_mode}");
-    assert_eq!(bad_mode["error"], "bad_request");
-    assert_eq!(bad_mode["problem"], "prompt_mode");
-
-    // R3-2: an empty string pin inside the recovery spec is a bare
-    // bad_request (no problem payload).
-    let empty_pin = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-bad-pin-04",
-            None,
-            &json!({"target_node_id": "",
-                     "inputs": r3_valid_inputs("agent-r3s-bad-pin-04")}),
-        )
-        .unwrap();
-    assert_eq!(
-        empty_pin,
-        json!({"ok": false, "error": "bad_request"}),
-        "{empty_pin}"
-    );
-
-    // A non-empty explicit parameter disagreeing with the spec pin is a
-    // bare bad_request.
-    let mismatch = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-bad-mis-05",
-            Some(&node_a),
-            &json!({"target_node_id": node_b,
-                     "inputs": r3_valid_inputs("agent-r3s-bad-mis-05")}),
-        )
-        .unwrap();
-    assert_eq!(
-        mismatch,
-        json!({"ok": false, "error": "bad_request"}),
-        "{mismatch}"
-    );
-
-    // An empty explicit target parameter is rejected before the row load.
-    let empty_param = owner
-        .remote_job_recover(j0, "agent-r3s-bad-ptg-06", Some(""), &json!({}))
-        .unwrap();
-    assert_eq!(
-        empty_param,
-        json!({"ok": false, "error": "bad_request"}),
-        "{empty_param}"
-    );
-
-    // R3-2 eligibility arms (plain reads, pre-fence): a spec pin naming a
-    // cross-cell node is ineligible.
-    let cross_cell = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-xcell-07",
-            None,
-            &json!({"target_node_id": node_c1,
-                     "inputs": r3_valid_inputs("agent-r3s-xcell-07")}),
-        )
-        .unwrap();
-    assert_eq!(cross_cell["error"], "ineligible_target", "{cross_cell}");
-
-    // A same-cell node advertising agent-runtime 1 fails the runtime-2 gate.
-    let mut weak_rt = agent_spec("r3s_rt");
-    weak_rt["versions"]["agent-runtime"] = json!("1");
-    client
-        .execute(
-            "update spawn_node_state set spec = $1 where node_id = $2",
-            &[&weak_rt, &node_rt],
-        )
-        .unwrap();
-    let weak_runtime = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-wrt-08",
-            Some(&node_rt),
-            &json!({"inputs": r3_valid_inputs("agent-r3s-wrt-08")}),
-        )
-        .unwrap();
-    assert_eq!(weak_runtime["error"], "ineligible_target", "{weak_runtime}");
-
-    // A same-cell node without agent-jail and without the
-    // sandbox:namespace label fails the unattended isolation gate.
-    let mut weak_jail = agent_spec("r3s_jail");
-    assert!(
-        weak_jail["versions"]
-            .as_object_mut()
-            .unwrap()
-            .remove("agent-jail")
-            .is_some()
-    );
-    weak_jail["labels"] = json!(["os:linux"]);
-    client
-        .execute(
-            "update spawn_node_state set spec = $1 where node_id = $2",
-            &[&weak_jail, &node_jail],
-        )
-        .unwrap();
-    let weak_isolation = owner
-        .remote_job_recover(
-            j0,
-            "agent-r3s-wjail-09",
-            Some(&node_jail),
-            &json!({"inputs": r3_valid_inputs("agent-r3s-wjail-09")}),
-        )
-        .unwrap();
-    assert_eq!(
-        weak_isolation["error"], "ineligible_target",
-        "{weak_isolation}"
-    );
+        let answer = owner
+            .remote_job_recover(j0, arm.successor, arm.param, &arm.payload)
+            .unwrap();
+        match arm.expect {
+            R3SpecArmExpect::Problem(problem) => {
+                assert_eq!(answer["ok"], false, "{}: {answer}", arm.label);
+                assert_eq!(answer["error"], "bad_request", "{}: {answer}", arm.label);
+                assert_eq!(answer["problem"], problem, "{}: {answer}", arm.label);
+            }
+            R3SpecArmExpect::BareBadRequest => {
+                assert_eq!(
+                    answer,
+                    json!({"ok": false, "error": "bad_request"}),
+                    "{}: {answer}",
+                    arm.label
+                );
+            }
+            R3SpecArmExpect::Ineligible => {
+                assert_eq!(
+                    answer["error"], "ineligible_target",
+                    "{}: {answer}",
+                    arm.label
+                );
+            }
+        }
+    }
 
     // Zero mutation across the whole cluster: J0 is still leased at epoch 1
     // on A and it is the only job row in the schema.
@@ -7771,19 +7817,20 @@ fn r3_recover_validates_merged_spec_and_pins_before_fence() {
     assert_eq!(j0_now.state(), RemoteJobState::Leased);
     assert_eq!(j0_now.lease_epoch, 1);
     assert_eq!(j0_now.progress.node_id(), Some(node_a.as_str()));
-    let total: i64 = client
-        .query_one("select count(*) from spawn_remote_jobs", &[])
-        .unwrap()
-        .get(0);
+    let total = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs",
+        &[],
+    );
     assert_eq!(total, 1, "all rejection calls wrote no job");
-    let recovery_events: i64 = client
-        .query_one(
-            "select count(*) from spawn_events \
+    let recovery_events = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_events \
               where source_event_id like 'remote_job:%:recovery'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
+        &[],
+    );
     assert_eq!(recovery_events, 0);
 }
 
@@ -7813,14 +7860,7 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
     owner
         .remote_job_enqueue(&pinned)
         .expect("enqueue pinned jp");
-    let gp = grants(&beat_once(
-        &owner,
-        &node_f,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gp, vec![(jp.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_f, &sha, 2, jp, 1);
     r2_checkpoint(&owner, &node_f, jp, 1, 1, "r3x-jp");
     complete(&owner, &node_f, jp, 1);
     assert!(
@@ -7865,14 +7905,7 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
     owner
         .remote_job_enqueue(&agent_job(ju, None))
         .expect("enqueue ju");
-    let gu = grants(&beat_once(
-        &owner,
-        &node_f,
-        &boot(1),
-        3,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gu, vec![(ju.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_f, &sha, 3, ju, 1);
     r2_checkpoint(&owner, &node_f, ju, 1, 1, "r3x-ju");
     complete(&owner, &node_f, ju, 1);
     assert!(
@@ -7894,14 +7927,7 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
 
     // Recover JU onto healthy B with a canonical cross-host plan embedded.
     let ju2 = "agent-r3x-ju2-0003";
-    let cross_plan = json!({
-        "kind": "cross_host_checkpoint_failover",
-        "target": {"node_id": node_b, "name": "r3x_b", "warm_hit": false},
-        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
-        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
-        "turn_seq": 1,
-        "summary": "R3 exclusion failover"
-    });
+    let cross_plan = cross_host_failover_plan(&node_b, "r3x_b", "R3 exclusion failover");
     let rec_ju = owner
         .remote_job_recover(
             ju,
@@ -7924,15 +7950,8 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
     assert_eq!(row_ju2["spec"]["inputs"]["terminal"], ju2);
     assert_eq!(row_ju2["spec"]["target_node_id"], node_b);
     assert_eq!(row_ju2["spec"]["recovery_plan"], cross_plan);
-    assert_eq!(row_ju2["excluded_nodes"], json!([node_f]));
-    let problem: Option<String> = client
-        .query_one(
-            "select spawn_remote_agent_job_problem(to_jsonb(j)) \
-               from spawn_remote_jobs j where job_id = $1",
-            &[&ju2],
-        )
-        .unwrap()
-        .get(0);
+    assert_eq!(row_ju2["excluded_nodes"], json!([node_f.as_str()]));
+    let problem = job_problem(&mut client, ju2);
     assert!(
         problem.is_none(),
         "JU2 must pass the runtime-2 gate: {problem:?}"
@@ -7940,24 +7959,16 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
     let ju_done = state(&owner, ju);
     assert_eq!(ju_done.state(), RemoteJobState::Cancelled);
     assert_eq!(ju_done.lease_epoch, 3, "queued epoch-2 lease fences to 3");
-    let ju2_events: i64 = client
-        .query_one(
-            "select count(*) from spawn_events where source_event_id = $1",
-            &[&format!("remote_job:{ju2}:recovery")],
-        )
-        .unwrap()
-        .get(0);
+    let ju2_events = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_events where source_event_id = $1",
+        &[&format!("remote_job:{ju2}:recovery")],
+    );
     assert_eq!(ju2_events, 1);
 
     // B's next beat wins the pinned JU2 grant at epoch 1.
-    let gb = grants(&beat_once(
-        &owner,
-        &node_b,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(gb, vec![(ju2.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_b, &sha, 2, ju2, 1);
 
     // A retry naming the excluded F hits the dedup branch and returns the
     // canonical JU2/B successor (the p_target=F is never validated).
@@ -7973,19 +7984,20 @@ fn r3_recover_excluded_origin_rejected_and_unattended_failover_succeeds() {
         retry["recovery_plan"]["kind"],
         "cross_host_checkpoint_failover"
     );
-    let successor_count: i64 = client
-        .query_one(
-            "select count(*) from spawn_remote_jobs \
+    let successor_count = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs \
               where spec ->> 'recovered_from_job_id' = $1",
-            &[&ju],
-        )
-        .unwrap()
-        .get(0);
+        &[&ju],
+    );
     assert_eq!(successor_count, 1);
-    let total: i64 = client
-        .query_one("select count(*) from spawn_remote_jobs", &[])
-        .unwrap()
-        .get(0);
+    let total = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs",
+        &[],
+    );
     assert_eq!(
         total, 3,
         "JP, JU and JU2 only; every rejected/retry id wrote none"
@@ -8008,26 +8020,12 @@ fn r3_recover_dedup_returns_canonical_target_and_plan() {
     owner
         .remote_job_enqueue(&agent_job(jd, None))
         .expect("enqueue jd");
-    let g = grants(&beat_once(
-        &owner,
-        &node_a,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g, vec![(jd.to_string(), 1)]);
+    assert_r2_grant(&owner, &node_a, &sha, 2, jd, 1);
     r2_checkpoint(&owner, &node_a, jd, 1, 1, "r3d-jd");
 
     // First recovery JD -> JD2 pinned to B with the canonical plan embedded.
     let jd2 = "agent-r3d-jd2-0002";
-    let canonical_plan = json!({
-        "kind": "cross_host_checkpoint_failover",
-        "target": {"node_id": node_b, "name": "r3d_b", "warm_hit": false},
-        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
-        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
-        "turn_seq": 1,
-        "summary": "canonical R3 dedup plan"
-    });
+    let canonical_plan = cross_host_failover_plan(&node_b, "r3d_b", "canonical R3 dedup plan");
     let rec1 = owner
         .remote_job_recover(
             jd,
@@ -8061,19 +8059,20 @@ fn r3_recover_dedup_returns_canonical_target_and_plan() {
     assert_eq!(retry["new_job_id"], jd2);
     assert_eq!(retry["target_node_id"], node_b);
     assert_eq!(retry["recovery_plan"], canonical_plan);
-    let successor_count: i64 = client
-        .query_one(
-            "select count(*) from spawn_remote_jobs \
+    let successor_count = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs \
               where spec ->> 'recovered_from_job_id' = $1",
-            &[&jd],
-        )
-        .unwrap()
-        .get(0);
+        &[&jd],
+    );
     assert_eq!(successor_count, 1);
-    let total: i64 = client
-        .query_one("select count(*) from spawn_remote_jobs", &[])
-        .unwrap()
-        .get(0);
+    let total = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs",
+        &[],
+    );
     assert_eq!(total, 2, "JD and JD2 only");
 }
 
@@ -8105,18 +8104,16 @@ fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
     // The R4-3 fix resolves `r43_ok` by name before the exclusion set is
     // computed and must NOT append the operator's own origin.
     let j1 = "agent-r43-att-0001";
-    owner
-        .remote_job_enqueue(&agent_job(j1, Some("r43_ok")))
-        .expect("enqueue attended j1");
-    let g1 = grants(&beat_once(
+    seed_attended_granted(
         &owner,
         &op_ok,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g1, vec![(j1.to_string(), 1)]);
-    r2_checkpoint(&owner, &op_ok, j1, 1, 1, "r43-j1");
+        "r43_ok",
+        &sha,
+        j1,
+        1,
+        "r43-j1",
+        "enqueue attended j1",
+    );
 
     let j2 = "agent-r43-att-0002";
     let rec = owner.remote_job_recover(j1, j2, None, &json!({})).unwrap();
@@ -8138,14 +8135,7 @@ fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
         json!([]),
         "the healthy operator's own origin must not be self-excluded"
     );
-    let problem: Option<String> = client
-        .query_one(
-            "select spawn_remote_agent_job_problem(to_jsonb(j)) \
-               from spawn_remote_jobs j where job_id = $1",
-            &[&j2],
-        )
-        .unwrap()
-        .get(0);
+    let problem = job_problem(&mut client, j2);
     assert!(
         problem.is_none(),
         "recovered attended job must be valid: {problem:?}"
@@ -8156,18 +8146,16 @@ fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
     // Scenario B: an explicit pin naming the healthy operator takes the
     // identical success path with no self-exclusion.
     let j3 = "agent-r43-pin-0003";
-    owner
-        .remote_job_enqueue(&agent_job(j3, Some("r43_pin")))
-        .expect("enqueue attended j3");
-    let g3 = grants(&beat_once(
+    seed_attended_granted(
         &owner,
         &op_pin,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g3, vec![(j3.to_string(), 1)]);
-    r2_checkpoint(&owner, &op_pin, j3, 1, 1, "r43-j3");
+        "r43_pin",
+        &sha,
+        j3,
+        1,
+        "r43-j3",
+        "enqueue attended j3",
+    );
     let j4 = "agent-r43-pin-0004";
     let rec4 = owner
         .remote_job_recover(j3, j4, Some(&op_pin), &json!({}))
@@ -8186,18 +8174,16 @@ fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
     // explicit pin gate (`effective_target = any(excluded)`) reject with
     // ineligible_target and ZERO mutation.
     let j5 = "agent-r43-fault-0005";
-    owner
-        .remote_job_enqueue(&agent_job(j5, Some("r43_fault")))
-        .expect("enqueue attended j5");
-    let g5 = grants(&beat_once(
+    seed_attended_granted(
         &owner,
         &op_fault,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(g5, vec![(j5.to_string(), 1)]);
-    r2_checkpoint(&owner, &op_fault, j5, 1, 1, "r43-j5");
+        "r43_fault",
+        &sha,
+        j5,
+        1,
+        "r43-j5",
+        "enqueue attended j5",
+    );
     assert_eq!(
         client
             .execute(
@@ -8226,14 +8212,13 @@ fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
     assert_eq!(row5["node_id"], op_fault);
     assert!(owner.remote_job("agent-r43-fault-0006").unwrap().is_none());
     assert!(owner.remote_job("agent-r43-fault-0007").unwrap().is_none());
-    let rejected_events: i64 = client
-        .query_one(
-            "select count(*) from spawn_events \
+    let rejected_events = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_events \
               where source_event_id like 'remote_job:agent-r43-fault-000%:recovery'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
+        &[],
+    );
     assert_eq!(rejected_events, 0);
 }
 
@@ -8263,13 +8248,7 @@ fn r4_4_lost_node_rejected_pinned_and_unpinned_attended_zero_mutation() {
     owner
         .remote_job_enqueue(&agent_job(j_att, Some("r44_lost")))
         .expect("enqueue attended j_att");
-    let grants_now = grants(&beat_once(
-        &owner,
-        &lost,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
+    let grants_now = grants(&r2_idle_beat(&owner, &lost, &sha, 2));
     assert_eq!(
         grants_now,
         vec![(j_un.to_string(), 1), (j_att.to_string(), 1)],
@@ -8343,15 +8322,41 @@ fn r4_4_lost_node_rejected_pinned_and_unpinned_attended_zero_mutation() {
             "rejected recovery must not insert {proposed}"
         );
     }
-    let rejected_events: i64 = client
-        .query_one(
-            "select count(*) from spawn_events \
+    let rejected_events = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_events \
               where source_event_id like 'remote_job:agent-r44-%:recovery'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
+        &[],
+    );
     assert_eq!(rejected_events, 0);
+}
+// ── PR#400 R5/R6: the never-fence-a-renewed-lease guard and the
+// post-lock clock refresh race (2026-12-02) ───────────────────────────────
+
+/// Count successor rows whose spec records `recovered_from_job_id = job`.
+/// The R5-1 and R6-1 tests each carried an identical closure for this query;
+/// the shared helper issues the same SQL with the same `$1` parameter.
+fn recovery_successor_count(client: &mut Client, job: &str) -> i64 {
+    count_sql(
+        client,
+        "count query",
+        "select count(*) from spawn_remote_jobs \
+                  where spec ->> 'recovered_from_job_id' = $1",
+        &[&job],
+    )
+}
+
+/// Count recovery events across the schema (`remote_job:*:recovery`). The
+/// R5-1 and R6-1 tests each carried an identical closure for this query.
+fn recovery_event_count(client: &mut Client) -> i64 {
+    count_sql(
+        client,
+        "count query",
+        "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+        &[],
+    )
 }
 
 /// R5-1 (PR#400) SQL pin for the never-fence-a-renewed-lease guard.
@@ -8375,18 +8380,16 @@ fn r5_1_require_lease_expired_guard() {
     // An attended c0 job granted epoch 1 on the origin, with a checkpoint at
     // turn 3 carrying the same node/epoch.
     let job = "agent-r51-j1-0001";
-    owner
-        .remote_job_enqueue(&agent_job(job, Some("r51_origin")))
-        .expect("enqueue attended j1");
-    let granted = grants(&beat_once(
+    seed_attended_granted(
         &owner,
         &node,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(granted, vec![(job.to_string(), 1)]);
-    r2_checkpoint(&owner, &node, job, 1, 3, "r51-j1");
+        "r51_origin",
+        &sha,
+        job,
+        3,
+        "r51-j1",
+        "enqueue attended j1",
+    );
 
     let before = r2_job_json(&mut client, job);
     assert_eq!(before["state"], "leased");
@@ -8397,27 +8400,6 @@ fn r5_1_require_lease_expired_guard() {
         lease_expires_before.as_i64().is_some_and(|ms| ms > 0),
         "the grant set a live lease expiry: {before}"
     );
-
-    let successor_count = |client: &mut Client| -> i64 {
-        client
-            .query_one(
-                "select count(*) from spawn_remote_jobs \
-                  where spec ->> 'recovered_from_job_id' = $1",
-                &[&job],
-            )
-            .unwrap()
-            .get(0)
-    };
-    let recovery_events = |client: &mut Client| -> i64 {
-        client
-            .query_one(
-                "select count(*) from spawn_events \
-                  where source_event_id like 'remote_job:%:recovery'",
-                &[],
-            )
-            .unwrap()
-            .get(0)
-    };
 
     // (a) Live matching lease + opt-in -> lease_still_live with the exact
     // node/epoch/turn echo.
@@ -8443,8 +8425,8 @@ fn r5_1_require_lease_expired_guard() {
     assert_eq!(after_live["lease_expires_ms"], lease_expires_before);
     assert!(after_live["spec"].get("require_lease_expired").is_none());
     assert!(owner.remote_job("agent-r51-j2-0002").unwrap().is_none());
-    assert_eq!(successor_count(&mut client), 0);
-    assert_eq!(recovery_events(&mut client), 0);
+    assert_eq!(recovery_successor_count(&mut client, job), 0);
+    assert_eq!(recovery_event_count(&mut client), 0);
 
     // (b) A string flag is bad_request before any mutation.
     let bad_flag = owner
@@ -8461,7 +8443,7 @@ fn r5_1_require_lease_expired_guard() {
     assert_eq!(after_bad["lease_epoch"], 1);
     assert_eq!(after_bad["lease_expires_ms"], lease_expires_before);
     assert!(owner.remote_job("agent-r51-j3-0003").unwrap().is_none());
-    assert_eq!(successor_count(&mut client), 0);
+    assert_eq!(recovery_successor_count(&mut client, job), 0);
 
     // A numeric flag is likewise rejected (the accepted types are null and
     // boolean only).
@@ -8475,7 +8457,7 @@ fn r5_1_require_lease_expired_guard() {
         .unwrap();
     assert_eq!(bad_number, json!({"ok": false, "error": "bad_request"}));
     assert!(owner.remote_job("agent-r51-j3b-003b").unwrap().is_none());
-    assert_eq!(successor_count(&mut client), 0);
+    assert_eq!(recovery_successor_count(&mut client, job), 0);
 
     // (c) Once the lease is expired on the ledger clock, the SAME opt-in
     // call proceeds: the fence advances the epoch to 2 and the successor is
@@ -8513,8 +8495,8 @@ fn r5_1_require_lease_expired_guard() {
     let succ = r2_job_json(&mut client, "agent-r51-j4-0004");
     assert_eq!(succ["spec"]["recovered_from_job_id"], job);
     assert!(succ["spec"].get("require_lease_expired").is_none());
-    assert_eq!(successor_count(&mut client), 1);
-    assert_eq!(recovery_events(&mut client), 1);
+    assert_eq!(recovery_successor_count(&mut client, job), 1);
+    assert_eq!(recovery_event_count(&mut client), 1);
 }
 
 /// R6-1A (PR#400 R6 P1/P2): `spawn_remote_job_recover` re-samples
@@ -8541,18 +8523,16 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
     // An attended c0 job granted epoch 1 on the origin, with a turn-1
     // checkpoint carrying its engine-native session id.
     let job = "agent-r61-j1-0001";
-    owner
-        .remote_job_enqueue(&agent_job(job, Some("r61_origin")))
-        .expect("enqueue attended j1");
-    let granted = grants(&beat_once(
+    seed_attended_granted(
         &owner,
         &node,
-        &boot(1),
-        2,
-        &r2_agent_beat(&sha, 8, &[]),
-    ));
-    assert_eq!(granted, vec![(job.to_string(), 1)]);
-    r2_checkpoint(&owner, &node, job, 1, 1, "r61-j1");
+        "r61_origin",
+        &sha,
+        job,
+        1,
+        "r61-j1",
+        "enqueue attended j1",
+    );
     assert_eq!(
         client
             .execute(
@@ -8564,27 +8544,6 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
             .unwrap(),
         1
     );
-
-    let successor_count = |client: &mut Client| -> i64 {
-        client
-            .query_one(
-                "select count(*) from spawn_remote_jobs \
-                  where spec ->> 'recovered_from_job_id' = $1",
-                &[&job],
-            )
-            .unwrap()
-            .get(0)
-    };
-    let recovery_events = |client: &mut Client| -> i64 {
-        client
-            .query_one(
-                "select count(*) from spawn_events \
-                  where source_event_id like 'remote_job:%:recovery'",
-                &[],
-            )
-            .unwrap()
-            .get(0)
-    };
 
     // (a) Live matching lease + opt-in -> `lease_still_live` echoing turn 1
     // AND the native session id of the same locked checkpoint row.
@@ -8603,8 +8562,8 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
     assert_eq!(live1["turn_seq"], 1);
     assert_eq!(live1["native_session_id"], "nat-r61-live-1");
     assert!(owner.remote_job("agent-r61-live-0002").unwrap().is_none());
-    assert_eq!(successor_count(&mut client), 0);
-    assert_eq!(recovery_events(&mut client), 0);
+    assert_eq!(recovery_successor_count(&mut client, job), 0);
+    assert_eq!(recovery_event_count(&mut client), 0);
 
     // (b) A newer committed checkpoint at turn 2 with a different native id is
     // the row the guard echoes (latest ordering: recorded desc, epoch desc,
@@ -8639,8 +8598,8 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
     assert_eq!(live2["turn_seq"], 2);
     assert_eq!(live2["native_session_id"], "nat-r61-live-2");
     assert!(owner.remote_job("agent-r61-live-0003").unwrap().is_none());
-    assert_eq!(successor_count(&mut client), 0);
-    assert_eq!(recovery_events(&mut client), 0);
+    assert_eq!(recovery_successor_count(&mut client, job), 0);
+    assert_eq!(recovery_event_count(&mut client), 0);
 
     // (c) The R6-1A clock-refresh race. Tx1 acquires FOR UPDATE on the job and
     // sets a ~150 ms-future expiry, then keeps the transaction open until
@@ -8805,8 +8764,27 @@ fn r6_1_require_lease_expired_refreshes_clock_after_lock_wait() {
     let succ = r2_job_json(&mut client, wait_successor);
     assert_eq!(succ["spec"]["recovered_from_job_id"], job);
     assert!(succ["spec"].get("require_lease_expired").is_none());
-    assert_eq!(successor_count(&mut client), 1);
-    assert_eq!(recovery_events(&mut client), 1);
+    assert_eq!(recovery_successor_count(&mut client, job), 1);
+    assert_eq!(recovery_event_count(&mut client), 1);
+}
+/// The enrollment spec for a platform-label worker: the stock default worker
+/// shape (`v`/`name`/`cell_id` `c0`) carrying explicit `labels` and `holds`.
+fn label_worker_spec(name: &str, labels: &Value, holds: &Value) -> Value {
+    json!({"v": 1, "name": name, "cell_id": "c0",
+           "labels": labels, "holds": holds})
+}
+
+/// Enroll a platform-label worker with [`label_worker_spec`] and the seed key;
+/// returns its node id. The placement workers and the registry worker differ
+/// only in name/seed/labels/holds, so every enrollment site shares this.
+fn enroll_label_worker(
+    store: &PostgresStore,
+    name: &str,
+    seed: u8,
+    labels: &Value,
+    holds: &Value,
+) -> String {
+    enroll_with(store, name, seed, &label_worker_spec(name, labels, holds))
 }
 
 /// R3 P1 #3, SQL half: `spawn_node_effective_holds` normalizes the default
@@ -8904,37 +8882,28 @@ fn label_only_workers_lease_platform_jobs_and_exclude_incompatible() {
         ))
         .expect("enqueue the platform-constrained gate job");
 
-    let px86 = enroll_with(
+    let px86 = enroll_label_worker(
         &store,
         "px86",
         31,
-        &json!({"v": 1, "name": "px86", "cell_id": "c0",
-                "labels": ["linux", "x86_64"],
-                "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+        &json!(["linux", "x86_64"]),
+        &json!({"pg": "17", "toolchain": "1.95.0"}),
     );
-    let parm = enroll_with(
+    let parm = enroll_label_worker(
         &store,
         "parm",
         32,
-        &json!({"v": 1, "name": "parm", "cell_id": "c0",
-                "labels": ["linux", "aarch64"],
-                "holds": {"pg": "17"}}),
+        &json!(["linux", "aarch64"]),
+        &json!({"pg": "17"}),
     );
-    let pbad = enroll_with(
+    let pbad = enroll_label_worker(
         &store,
         "pbad",
         33,
-        &json!({"v": 1, "name": "pbad", "cell_id": "c0",
-                "labels": ["linux", "x86_64", "aarch64"],
-                "holds": {}}),
+        &json!(["linux", "x86_64", "aarch64"]),
+        &json!({}),
     );
-    let pnone = enroll_with(
-        &store,
-        "pnone",
-        34,
-        &json!({"v": 1, "name": "pnone", "cell_id": "c0",
-                "labels": [], "holds": {}}),
-    );
+    let pnone = enroll_label_worker(&store, "pnone", 34, &json!([]), &json!({}));
 
     let body = beat(&[], &[], 4, 262_144);
     for node in [&parm, &pbad, &pnone] {
@@ -8982,13 +8951,12 @@ fn matching_label_worker_missing_registry_gets_stripped_need_sync_then_leases() 
         ))
         .expect("enqueue the platform+registry job");
 
-    let pxreg = enroll_with(
+    let pxreg = enroll_label_worker(
         &store,
         "pxreg",
         35,
-        &json!({"v": 1, "name": "pxreg", "cell_id": "c0",
-                "labels": ["linux", "x86_64"],
-                "holds": {"pg": "17", "toolchain": "1.95.0"}}),
+        &json!(["linux", "x86_64"]),
+        &json!({"pg": "17", "toolchain": "1.95.0"}),
     );
 
     let answer1 = beat_once(&store, &pxreg, &boot(1), 1, &beat(&[], &[], 4, 262_144));
@@ -9000,10 +8968,11 @@ fn matching_label_worker_missing_registry_gets_stripped_need_sync_then_leases() 
     );
 
     let new_sha = "c".repeat(64);
-    let new_spec = json!({"v": 1, "name": "pxreg", "cell_id": "c0",
-                           "labels": ["linux", "x86_64"],
-                           "holds": {"pg": "17", "toolchain": "1.95.0",
-                                     "registry": "r1"}});
+    let new_spec = label_worker_spec(
+        "pxreg",
+        &json!(["linux", "x86_64"]),
+        &json!({"pg": "17", "toolchain": "1.95.0", "registry": "r1"}),
+    );
     let registered = store
         .node_gw_spec(&pxreg, &boot(1), &new_sha, &new_spec, |answer| {
             answer["ok"] == true
@@ -9055,11 +9024,7 @@ fn revision_candidate(
         )
         .expect("a task");
     let mut agent = agent_job(job, None);
-    agent.task_id = Some(task);
-    agent.mission_id = Some(mission);
-    store
-        .task_delivered_remote(task, &worker_fence(&worker_of(store, task)), &agent)
-        .expect("delivered");
+    deliver_agent_job(store, task, mission, &mut agent);
     store
         .task_reported_remote(task, job, "done", &"c".repeat(40))
         .expect("reported");
@@ -9143,13 +9108,12 @@ fn block_revision_candidate(
                 .expect("close the mission");
         }
         RevisionBlocker::SiblingDelivered => {
-            let session: String = client
-                .query_one(
-                    "select session_id from mission_tasks where id = $1",
-                    &[&task],
-                )
-                .expect("the candidate session")
-                .get(0);
+            let session: String = sql_scalar(
+                client,
+                "the candidate session",
+                "select session_id from mission_tasks where id = $1",
+                &[&task],
+            );
             client
                 .execute(
                     "insert into mission_tasks
@@ -9379,10 +9343,13 @@ fn mission_remote_dispatch_open_tracks_live_mission_state() {
     let mission = store
         .mission_add("Dispatch open", &json!([]), "human")
         .expect("a mission");
-    assert!(
+    let open = |id: i64| {
         store
-            .mission_remote_dispatch_open(mission)
-            .expect("the predicate reads"),
+            .mission_remote_dispatch_open(id)
+            .expect("the predicate reads")
+    };
+    assert!(
+        open(mission),
         "a fresh open mission with no pause or halt is dispatch-open"
     );
     client
@@ -9391,40 +9358,20 @@ fn mission_remote_dispatch_open_tracks_live_mission_state() {
             &[&mission],
         )
         .expect("pause the mission");
-    assert!(
-        !store
-            .mission_remote_dispatch_open(mission)
-            .expect("the predicate reads"),
-        "a paused mission is not dispatch-open"
-    );
+    assert!(!open(mission), "a paused mission is not dispatch-open");
     client
         .execute(
             "update mission_missions set pause_event = null, halted = 'halted by test' where id = $1",
             &[&mission],
         )
         .expect("halt the mission");
-    assert!(
-        !store
-            .mission_remote_dispatch_open(mission)
-            .expect("the predicate reads"),
-        "a halted mission is not dispatch-open"
-    );
+    assert!(!open(mission), "a halted mission is not dispatch-open");
     client
         .execute(
             "update mission_missions set halted = null, state = 'done' where id = $1",
             &[&mission],
         )
         .expect("close the mission");
-    assert!(
-        !store
-            .mission_remote_dispatch_open(mission)
-            .expect("the predicate reads"),
-        "a terminal mission is not dispatch-open"
-    );
-    assert!(
-        !store
-            .mission_remote_dispatch_open(9_999_999)
-            .expect("the predicate reads"),
-        "a missing mission is not dispatch-open"
-    );
+    assert!(!open(mission), "a terminal mission is not dispatch-open");
+    assert!(!open(9_999_999), "a missing mission is not dispatch-open");
 }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use postgres::{Client, NoTls};
+use serde_json::{Value, json};
 use spawn_core::bridge::{Bridge, BridgeConfig, BridgeShard, ShardCoveragePolicy};
 use spawn_core::command::{Claimed, CommandAction, Outcome, Submission};
 use spawn_core::contract;
@@ -222,9 +223,12 @@ fn message(kind: EventKind) -> NewEvent {
     }
 }
 
-fn start(submission_session: SessionId, key: &str) -> Submission {
+/// The canonical `agent_one`/`session_one` Start submission used by the
+/// contract-level cases; `start_as` names any agent while keeping the same
+/// start action (engine, prompt and absent charter/model).
+fn start_as(agent_name: &str, submission_session: SessionId, key: &str) -> Submission {
     Submission {
-        agent_id: agent(),
+        agent_id: AgentId::new(agent_name).expect("valid agent"),
         session_id: submission_session,
         idempotency_key: IdempotencyKey::new(key).expect("valid key"),
         action: CommandAction::Start {
@@ -237,6 +241,385 @@ fn start(submission_session: SessionId, key: &str) -> Submission {
             model_label: None,
         },
     }
+}
+
+fn start(submission_session: SessionId, key: &str) -> Submission {
+    start_as("agent_one", submission_session, key)
+}
+
+/// The standard tester principal used by nearly every case.
+fn tester() -> Principal {
+    Principal::new("tester").expect("valid principal")
+}
+
+/// Submit the canonical `agent_one`/`session_one` start under the tester.
+fn submit_start(store: &PostgresStore, key: &str) -> CommandId {
+    store
+        .submit(&tester(), &start(session(), key))
+        .expect("submit succeeds")
+}
+
+/// Claim one ready command for `worker` for `mins` minutes, failing if the
+/// queue is empty; `ready_label` is the original site's second expect text
+/// (the `Option<Claimed>` unwrap), preserved verbatim at the call site.
+fn claim_ready(store: &PostgresStore, worker: &str, mins: u64, ready_label: &str) -> Claimed {
+    store
+        .claim(worker, Duration::from_mins(mins))
+        .expect("claim succeeds")
+        .expect(ready_label)
+}
+
+/// The single dispatch-facts row for the case's session.
+fn fact_row(store: &PostgresStore) -> Value {
+    store.dispatch_facts().expect("facts")[0].clone()
+}
+
+/// A connection logged in as the schema's `spawn_reader` restricted login.
+fn reader(schema: &str) -> Client {
+    common::as_login(schema, "spawn_reader")
+}
+
+/// Count rows of a no-parameter SQL query; `label` is the original
+/// call-site expect text for the count query, threaded verbatim.
+fn count0(client: &mut Client, sql: &str, label: &str) -> i64 {
+    client.query_one(sql, &[]).expect(label).get(0)
+}
+
+/// Open an additional `PostgresStore` on an existing case schema using the
+/// same test connect options as `common::store`; `what` labels the expect
+/// context for the specific second connection.
+fn store_in_schema(schema: &str, what: &str) -> PostgresStore {
+    PostgresStore::connect_in_schema_with_options(
+        &url(),
+        schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect(what)
+}
+
+/// Connect as the schema's restricted `spawn_reader` login (passfile-derived
+/// password) through the reader role URL, for watermark/visibility cases
+/// that must observe through a non-owner connection.
+fn reader_store(schema: &str) -> PostgresStore {
+    let reader_url =
+        spawn_postgres::role_url_with_passfile(&common::schema_url(schema), "spawn_reader", None)
+            .expect("reader url");
+    PostgresStore::connect_with_options(&reader_url, &spawn_postgres::ConnectOptions::default())
+        .expect("reader connect")
+}
+
+/// Build an Observer-source event on an arbitrary agent/session, with no
+/// execution link; `source_event_id` is the append idempotency key.
+fn observer_event(
+    agent: &str,
+    session: &str,
+    source_event_id: Option<&str>,
+    kind: EventKind,
+) -> NewEvent {
+    NewEvent {
+        agent_id: AgentId::new(agent).expect("valid agent"),
+        session_id: SessionId::new(session).expect("valid session"),
+        execution_id: None,
+        source: Source::Observer,
+        source_event_id: source_event_id.map(str::to_string),
+        kind,
+    }
+}
+
+/// Build a `GlobalPosition` from a spawn event/command id stored as `i64`.
+fn pos_id(id: i64) -> GlobalPosition {
+    GlobalPosition(u64::try_from(id).expect("event id fits u64"))
+}
+
+/// Assert the global event log exposes exactly `expected` positions after
+/// `cursor` (the 100-row watermark read batch used by the XID cases).
+/// `label` restores the original per-site read expect and assertion message.
+fn assert_global_positions(
+    store: &PostgresStore,
+    cursor: GlobalPosition,
+    expected: &[GlobalPosition],
+    label: &str,
+) {
+    let got: Vec<GlobalPosition> = store
+        .read_global(cursor, 100)
+        .expect(label)
+        .into_iter()
+        .map(|record| record.position)
+        .collect();
+    assert_eq!(got.as_slice(), expected, "{label}");
+}
+
+/// Assert the restricted reader's session log exposes exactly `expected`
+/// positions after `cursor`. `label` restores the original per-site read
+/// expect and assertion message.
+fn assert_log_positions(
+    reader: &PostgresStore,
+    cursor: GlobalPosition,
+    expected: &[GlobalPosition],
+    label: &str,
+) {
+    let got: Vec<GlobalPosition> = reader
+        .log_after(cursor, 100)
+        .expect(label)
+        .into_iter()
+        .map(|event| event.position)
+        .collect();
+    assert_eq!(got.as_slice(), expected, "{label}");
+}
+
+/// Hold the L3 per-session append advisory lock (`1399957401`, keyed by
+/// `hashtext(session)`) on `tx`, the same lock `spawn_append` takes, so
+/// lock-contention races can be staged deterministically. `label` restores
+/// the original staging-site expect text.
+fn hold_session_append_lock(tx: &mut postgres::Transaction<'_>, session: &str, label: &str) {
+    tx.execute(
+        "select pg_advisory_xact_lock(1399957401, hashtext($1))",
+        &[&session],
+    )
+    .expect(label);
+}
+
+/// The standard `finish_ta` callback for the XID watermark matrix: append
+/// the T_a event in `session_a` under `key_a` and return its event id.
+fn append_session_a_event(key_a: &str) -> impl FnOnce(&mut postgres::Transaction<'_>) -> i64 + '_ {
+    move |ta| {
+        ta.query_one(
+            "select out_id from spawn_append(
+                 'agent_a', 'session_a', null, 'observer', $1,
+                 '{\"name\":\"message.received\"}'::jsonb)",
+            &[&key_a],
+        )
+        .expect("ta append")
+        .get(0)
+    }
+}
+
+/// Names for a generated shard-topology session: `{prefix}_{seq:05}` with
+/// the matching `agent_{suffix}_{seq:05}` agent name; `prefix` is the
+/// `session_...` form used by the topology cases.
+fn generated_names(prefix: &str, seq: u64) -> (String, SessionId) {
+    let suffix = &prefix["session_".len()..];
+    let sid = SessionId::new(format!("{prefix}_{seq:05}")).expect("valid session");
+    let agent = format!("agent_{suffix}_{seq:05}");
+    (agent, sid)
+}
+
+/// Scan generated `{prefix}_{n:05}` names from `seq` until one is owned by
+/// `shard`; return the agent/session and the next counter.
+fn generated_owned_session(prefix: &str, seq: u64, shard: BridgeShard) -> (String, SessionId, u64) {
+    let mut seq = seq;
+    loop {
+        let (agent, sid) = generated_names(prefix, seq);
+        seq += 1;
+        if shard.owns_session(&sid) {
+            return (agent, sid, seq);
+        }
+    }
+}
+
+/// Seed `foreign` queued start commands on generated sessions owned by
+/// `foreign_shard`; idempotency keys are `{key_prefix}-{name_seq + key_offset}`.
+/// `key_offset` reproduces the two pristine loop phases exactly: the pg1025
+/// loop advanced its counter before formatting the key (offset 1, so its
+/// first key was `pg-foreign-2` against the first name
+/// `session_pg1025_00001`), while the idle loop formatted the key before
+/// advancing (offset 0, first key `idle-foreign-0`). Returns the command ids
+/// in creation order and the next sequence counter.
+// Test fixture with one parameter per seeded identity plus the preserved
+// expect label and the pristine key-phase offset; clippy's argument-count
+// heuristic does not fit this builder, so the count lint is allowed here.
+#[allow(clippy::too_many_arguments)]
+fn seed_generated_foreign_commands(
+    store: &PostgresStore,
+    principal: &Principal,
+    prefix: &str,
+    key_prefix: &str,
+    key_offset: u64,
+    foreign_shard: BridgeShard,
+    foreign: usize,
+    start_seq: u64,
+    submit_label: &str,
+) -> (Vec<CommandId>, u64) {
+    let mut ids = Vec::with_capacity(foreign);
+    let mut seq = start_seq;
+    while ids.len() < foreign {
+        let (agent, sid) = generated_names(prefix, seq);
+        let key_seq = seq + key_offset;
+        let key = format!("{key_prefix}-{key_seq}");
+        seq += 1;
+        if foreign_shard.owns_session(&sid) {
+            let id = store
+                .submit(principal, &start_as(&agent, sid, &key))
+                .expect(submit_label);
+            ids.push(id);
+        }
+    }
+    (ids, seq)
+}
+
+/// Find a generated session name (`{prefix}_{n}`) owned by `shard`, scanning
+/// a bounded counter the same way the topology cases; `label` is the original
+/// `.find(...).expect(...)` diagnostic (`0/2 session` at every topology arm).
+fn shard_session(shard: BridgeShard, prefix: &str, label: &str) -> SessionId {
+    (1..10_000_u64)
+        .map(|n| SessionId::new(format!("{prefix}_{n}")).expect("valid session"))
+        .find(|sid| shard.owns_session(sid))
+        .expect(label)
+}
+
+/// Poll `pg_locks` until the contender thread's ungranted L0 migration
+/// waiter is visible: the advisory lock with classid `1399957400`,
+/// objsubid `2`, keyed by the schema regnamespace (`objid`), requested in
+/// `ShareLock` and not yet granted. Fails after five seconds if the
+/// contender never blocked; `contender` names it in the diagnostic. The
+/// caller's contender thread must still be running when this returns.
+fn wait_for_l0_lock_waiter(watcher: &mut Client, schema_name: &str, contender: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let waiting: bool = watcher
+            .query_one(
+                "select exists (
+                     select 1 from pg_locks l
+                      where l.locktype = 'advisory'
+                        and l.database = (select oid from pg_database where datname = current_database())
+                        and l.classid = 1399957400::oid
+                        and l.objsubid = 2
+                        and l.objid = quote_ident($1)::regnamespace
+                        and l.mode = 'ShareLock'
+                        and not l.granted
+                 )",
+                &[&schema_name],
+            )
+            .expect("poll L0 waiter")
+            .get(0);
+        if waiting {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "concurrent {contender} never waited on L0 exclusive lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A worker's session with a command helper: `send(principal, key,
+/// action, outcome)` submits and, given an outcome, claims and finishes it.
+struct Worker<'a> {
+    store: &'a PostgresStore,
+    agent: AgentId,
+    session: SessionId,
+}
+
+impl<'a> Worker<'a> {
+    fn new(store: &'a PostgresStore, agent: &str, session: &str) -> Self {
+        Self {
+            store,
+            agent: AgentId::new(agent).expect("valid agent"),
+            session: SessionId::new(session).expect("valid session"),
+        }
+    }
+
+    fn send(
+        &self,
+        principal: &str,
+        key: &str,
+        action: CommandAction,
+        outcome: Option<Outcome>,
+    ) -> i64 {
+        let submission = Submission {
+            agent_id: self.agent.clone(),
+            session_id: self.session.clone(),
+            idempotency_key: IdempotencyKey::new(key).expect("valid key"),
+            action,
+        };
+        let id = self
+            .store
+            .submit(
+                &Principal::new(principal).expect("valid principal"),
+                &submission,
+            )
+            .expect("submit succeeds");
+        if let Some(outcome) = outcome {
+            let claimed = self
+                .store
+                .claim("w1", Duration::from_mins(1))
+                .expect("claim succeeds")
+                .expect("the command waits");
+            assert_eq!(claimed.command_id, id, "{key} is the one waiting");
+            self.store
+                .finish(&claimed, &outcome)
+                .expect("finish succeeds");
+        }
+        i64::try_from(id.0).expect("small id")
+    }
+
+    fn input(&self, principal: &str, key: &str, outcome: Option<Outcome>) -> i64 {
+        let action = CommandAction::Input {
+            text: key.to_string(),
+            tags: Vec::new(),
+        };
+        self.send(principal, key, action, outcome)
+    }
+
+    fn event(&self, execution: &str, key: &str, kind: EventKind) {
+        self.store
+            .append(NewEvent {
+                agent_id: self.agent.clone(),
+                session_id: self.session.clone(),
+                execution_id: Some(ExecutionId::new(execution).expect("valid execution")),
+                source: Source::Bridge,
+                source_event_id: Some(key.to_string()),
+                kind,
+            })
+            .expect("append succeeds");
+    }
+
+    fn started(&self, execution: &str, command: i64) {
+        self.event(
+            execution,
+            &format!("{execution}:started"),
+            EventKind::ExecutionStarted {
+                engine: ENGINE.to_string(),
+                workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
+                command_id: CommandId(u64::try_from(command).expect("positive")),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: None,
+            },
+        );
+    }
+
+    fn ended(&self, execution: &str) {
+        self.event(
+            execution,
+            &format!("{execution}:ended"),
+            EventKind::ExecutionEnded {
+                cause: EndCause::Stopped,
+                exit_code: None,
+                signal: None,
+                evidence: None,
+            },
+        );
+    }
+}
+
+/// Send a supervisor `digest` Input command carrying `tags` and the given
+/// outcome. The two digest scenarios differ only in the tag collection
+/// shape (`Vec<String>` from formatted keys vs `&[&str]` literals) and in
+/// whether the returned command id is later dated; the action text and the
+/// spawn-dispatch principal are identical. Returns the new command id.
+fn send_digest<T: AsRef<str>>(worker: &Worker<'_>, key: &str, tags: &[T], outcome: Outcome) -> i64 {
+    worker.send(
+        "spawn-dispatch",
+        key,
+        CommandAction::Input {
+            text: "digest".to_string(),
+            tags: tags.iter().map(|tag| tag.as_ref().to_string()).collect(),
+        },
+        Some(outcome),
+    )
 }
 
 #[test]
@@ -287,7 +670,7 @@ fn session_sequences_are_dense_and_positions_increase() {
 #[test]
 fn submit_is_idempotent_and_accepts_once() {
     let (store, _schema) = store("submit");
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let submission = start(session(), "key_one");
     let first = store
         .submit(&principal, &submission)
@@ -314,19 +697,18 @@ fn committed_duplicates_do_not_wait_for_the_append_lock() {
     let mut keyed = message(EventKind::MessageReceived);
     keyed.source_event_id = Some("hook:prompt_1".to_string());
     let kept = store.append(keyed).expect("append succeeds");
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let command = store
         .submit(&principal, &start(session(), "key_duplicate"))
         .expect("submit succeeds");
 
     let mut holder = admin(&schema);
     let mut holding = holder.transaction().expect("begin");
-    holding
-        .execute(
-            "select pg_advisory_xact_lock(1399957401, hashtext('session_one'))",
-            &[],
-        )
-        .expect("hold session_one L3 append lock");
+    hold_session_append_lock(
+        &mut holding,
+        "session_one",
+        "hold session_one L3 append lock",
+    );
 
     let worker_schema = schema.to_string();
     let worker = std::thread::spawn(move || -> Result<_, postgres::Error> {
@@ -375,7 +757,7 @@ fn committed_duplicates_do_not_wait_for_the_append_lock() {
 #[test]
 fn one_session_runs_one_command_at_a_time() {
     let (store, _schema) = store("serial");
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let older = store
         .submit(&principal, &start(session(), "key_a"))
         .expect("submit succeeds");
@@ -428,12 +810,11 @@ fn two_commands_of_a_session_are_never_leased_at_once_when_their_submissions_rac
     // Another writer holds the append lock.
     let mut holder = admin(&schema);
     let mut holding = holder.transaction().expect("begin");
-    holding
-        .execute(
-            "select pg_advisory_xact_lock(1399957401, hashtext('session_one'))",
-            &[],
-        )
-        .expect("hold session_one L3 append lock");
+    hold_session_append_lock(
+        &mut holding,
+        "session_one",
+        "hold session_one L3 append lock",
+    );
 
     // A submission starts and waits for it, in a transaction it keeps open.
     let (submitted_tx, submitted) = std::sync::mpsc::channel::<(i32, Option<i64>)>();
@@ -507,7 +888,7 @@ fn two_commands_of_a_session_are_never_leased_at_once_when_their_submissions_rac
 #[test]
 fn an_expired_lease_is_taken_again_with_a_new_attempt() {
     let (store, schema) = store("lease");
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let id = store
         .submit(&principal, &start(session(), "key_lease"))
         .expect("submit succeeds");
@@ -571,7 +952,7 @@ fn worker_ownership_is_not_reentrant_on_one_store() {
 fn a_bridge_without_worker_recovery_takes_no_ownership_and_keeps_live_leases() {
     let (store, schema) = store("tick_no_recovery");
     let store = Arc::new(store);
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let id = store
         .submit(&principal, &start(session(), "key_tick"))
         .expect("submit succeeds");
@@ -609,12 +990,7 @@ fn a_bridge_without_worker_recovery_takes_no_ownership_and_keeps_live_leases() {
     // With the tick still alive, a resident loop takes the worker on another
     // server session (no advisory lock held) and on the tick's own store (no
     // local claim).
-    let loop_store = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        schema.name(),
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("loop store");
+    let loop_store = store_in_schema(schema.name(), "loop store");
     let (loop_owner, recovered) = loop_store
         .recover_worker("spawn-worker")
         .expect("the tick holds no server-side ownership");
@@ -646,14 +1022,7 @@ fn sigkill_claim_helper() {
         return;
     }
     let schema = std::env::var("SPAWN_SIGKILL_CLAIM_SCHEMA").expect("helper schema");
-    let store = Arc::new(
-        PostgresStore::connect_in_schema_with_options(
-            &url(),
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("helper store"),
-    );
+    let store = Arc::new(store_in_schema(&schema, "helper store"));
     let host = Arc::new(MemoryStore::new("crash-helper", Arc::new(SystemClock)));
     let mut bridge = Bridge::new(
         store.clone(),
@@ -677,14 +1046,7 @@ fn sigkill_claim_helper() {
 
 #[cfg(unix)]
 fn new_postgres_bridge(schema: &str, host_name: &str) -> (Arc<PostgresStore>, Bridge) {
-    let store = Arc::new(
-        PostgresStore::connect_in_schema_with_options(
-            &url(),
-            schema,
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("bridge store"),
-    );
+    let store = Arc::new(store_in_schema(schema, "bridge store"));
     let host = Arc::new(MemoryStore::new(host_name, Arc::new(SystemClock)));
     let bridge = Bridge::new(
         store.clone(),
@@ -746,7 +1108,7 @@ fn sigkill_recovers_a_claim_without_waiting_for_its_ttl() {
 
     let (store, schema) = store("sigkill_recovery");
     let store = Arc::new(store);
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let submission = start(session(), "key_sigkill");
     let id = store
         .submit(&principal, &submission)
@@ -832,6 +1194,97 @@ fn sigkill_recovers_a_claim_without_waiting_for_its_ttl() {
     );
 }
 
+fn row_event_id(schema: &str) -> i64 {
+    admin(schema)
+        .query_one(
+            "select id from spawn_events where event_name = 'observation.recorded'",
+            &[],
+        )
+        .expect("observation event")
+        .get(0)
+}
+
+fn lifecycle(execution: &ExecutionId, source: Source, key: &str, kind: EventKind) -> NewEvent {
+    NewEvent {
+        agent_id: agent(),
+        session_id: session(),
+        execution_id: Some(execution.clone()),
+        source,
+        source_event_id: Some(key.to_string()),
+        kind,
+    }
+}
+
+/// A bridge `execution.started` lifecycle event on the canonical workspace.
+fn started_lifecycle(
+    execution: &ExecutionId,
+    key: &str,
+    command: CommandId,
+    workspace: &str,
+) -> NewEvent {
+    lifecycle(
+        execution,
+        Source::Bridge,
+        key,
+        EventKind::ExecutionStarted {
+            engine: ENGINE.to_string(),
+            workspace: WorkspaceId::new(workspace).expect("valid workspace"),
+            command_id: command,
+            fork: None,
+            model: ModelProfile::Default,
+            transcript_from: None,
+            launch: None,
+        },
+    )
+}
+
+/// An `execution.ended` lifecycle event; the source distinguishes the bridge
+/// event that closes an execution from a runner report that does not.
+fn ended_lifecycle(
+    execution: &ExecutionId,
+    source: Source,
+    key: &str,
+    cause: EndCause,
+    exit_code: Option<i32>,
+) -> NewEvent {
+    lifecycle(
+        execution,
+        source,
+        key,
+        EventKind::ExecutionEnded {
+            cause,
+            exit_code,
+            signal: None,
+            evidence: None,
+        },
+    )
+}
+
+fn tool_event(execution: &ExecutionId, key: &str, kind: EventKind) -> NewEvent {
+    lifecycle(execution, Source::Claude, key, kind)
+}
+
+/// A `tool.started` event with the summary shape the redaction assertions read.
+fn tool_start(
+    execution: &ExecutionId,
+    key: &str,
+    tool_name: &str,
+    tool_use_id: &str,
+    summary: Option<&str>,
+    summary_whole: bool,
+) -> NewEvent {
+    tool_event(
+        execution,
+        key,
+        EventKind::ToolStarted {
+            tool_name: tool_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+            summary: summary.map(str::to_string),
+            summary_whole,
+        },
+    )
+}
+
 #[test]
 fn views_answer_from_the_event_log() {
     let (store, schema) = store("views");
@@ -902,11 +1355,15 @@ fn views_answer_from_the_event_log() {
         )
         .expect("agent_timeline answers");
     assert!(judgements.is_empty());
-    let judged: i64 = admin(&schema)
-        .query_one("select count(*) from agent_judgements", &[])
-        .expect("agent_judgements answers")
-        .get(0);
-    assert_eq!(judged, 1, "the judgement view holds the observation");
+    assert_eq!(
+        count0(
+            &mut admin(&schema),
+            "select count(*) from agent_judgements",
+            "agent_judgements answers"
+        ),
+        1,
+        "the judgement view holds the observation"
+    );
 
     let fresh = store
         .freshness(&session())
@@ -923,37 +1380,10 @@ fn views_answer_from_the_event_log() {
     );
 }
 
-fn row_event_id(schema: &str) -> i64 {
-    admin(schema)
-        .query_one(
-            "select id from spawn_events where event_name = 'observation.recorded'",
-            &[],
-        )
-        .expect("observation event")
-        .get(0)
-}
-
-fn lifecycle(execution: &ExecutionId, source: Source, key: &str, kind: EventKind) -> NewEvent {
-    NewEvent {
-        agent_id: agent(),
-        session_id: session(),
-        execution_id: Some(execution.clone()),
-        source,
-        source_event_id: Some(key.to_string()),
-        kind,
-    }
-}
-
 #[test]
 fn an_execution_ends_on_the_bridge_event_not_the_runner_report() {
     let (store, schema) = store("executions");
     let execution = ExecutionId::new("exec_1").expect("valid execution");
-    let ended = |cause| EventKind::ExecutionEnded {
-        cause,
-        exit_code: Some(0),
-        signal: None,
-        evidence: None,
-    };
     let row = |label: &str| {
         let row = admin(&schema)
             .query_one(
@@ -970,29 +1400,23 @@ fn an_execution_ends_on_the_bridge_event_not_the_runner_report() {
     };
 
     store
-        .append(lifecycle(
+        .append(started_lifecycle(
             &execution,
-            Source::Bridge,
             "exec_1:started",
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("9:/workspaces/9").expect("valid workspace"),
-                command_id: CommandId(1),
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
+            CommandId(1),
+            "9:/workspaces/9",
         ))
         .expect("append succeeds");
     assert_eq!(row("started"), (false, None, false));
 
+    // A runner report (Source::Claude) records the exit but does not end the row.
     store
-        .append(lifecycle(
+        .append(ended_lifecycle(
             &execution,
             Source::Claude,
             "exec_1:exited",
-            ended(EndCause::Exited),
+            EndCause::Exited,
+            Some(0),
         ))
         .expect("append succeeds");
     assert_eq!(
@@ -1002,11 +1426,12 @@ fn an_execution_ends_on_the_bridge_event_not_the_runner_report() {
     );
 
     store
-        .append(lifecycle(
+        .append(ended_lifecycle(
             &execution,
             Source::Bridge,
             "exec_1:ended",
-            ended(EndCause::Exited),
+            EndCause::Exited,
+            Some(0),
         ))
         .expect("append succeeds");
     assert_eq!(row("ended"), (true, Some("exited".to_string()), true));
@@ -1023,26 +1448,13 @@ fn an_execution_ends_on_the_bridge_event_not_the_runner_report() {
 #[test]
 fn two_connections_racing_to_start_one_session_record_one_execution() {
     let (first, schema) = store("one_execution");
-    let second = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-        &url(),
-        &schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("a second Bridge's connection");
+    let second = store_in_schema(&schema, "a second Bridge's connection");
     let started = |name: &str| {
-        lifecycle(
+        started_lifecycle(
             &ExecutionId::new(name).expect("valid execution"),
-            Source::Bridge,
             &format!("{name}:started"),
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("9:/workspaces/9").expect("valid workspace"),
-                command_id: CommandId(1),
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
+            CommandId(1),
+            "9:/workspaces/9",
         )
     };
     let outcomes: Vec<Result<_, _>> = std::thread::scope(|scope| {
@@ -1059,14 +1471,14 @@ fn two_connections_racing_to_start_one_session_record_one_execution() {
         )),
         "{outcomes:?}"
     );
-    let live: i64 = admin(&schema)
-        .query_one(
+    assert_eq!(
+        count0(
+            &mut admin(&schema),
             "select count(*) from agent_executions where ended_at_ms is null",
-            &[],
-        )
-        .expect("executions read")
-        .get(0);
-    assert_eq!(live, 1);
+            "executions read"
+        ),
+        1
+    );
 
     // The lost-execution path: the Bridge's end frees the session, and the
     // next start (a resume) is taken on either connection.
@@ -1076,25 +1488,17 @@ fn two_connections_racing_to_start_one_session_record_one_execution() {
         "exec_b"
     };
     first
-        .append(lifecycle(
+        .append(ended_lifecycle(
             &ExecutionId::new(winner).expect("valid execution"),
             Source::Bridge,
             &format!("{winner}:ended"),
-            EventKind::ExecutionEnded {
-                cause: EndCause::Lost,
-                exit_code: None,
-                signal: None,
-                evidence: None,
-            },
+            EndCause::Lost,
+            None,
         ))
         .expect("the end of a lost execution");
     second
         .append(started("exec_c"))
         .expect("a start after the end");
-}
-
-fn tool_event(execution: &ExecutionId, key: &str, kind: EventKind) -> NewEvent {
-    lifecycle(execution, Source::Claude, key, kind)
 }
 
 /// A tool call's summary goes through the real store as the event's detail,
@@ -1106,46 +1510,40 @@ fn a_tool_calls_summary_is_stored_redacted_and_read_back() {
     let (store, _schema) = store("tool_summary");
     let execution = ExecutionId::new("exec_1").expect("valid execution");
     store
-        .append(tool_event(
+        .append(tool_start(
             &execution,
             "a:start",
-            EventKind::ToolStarted {
-                tool_name: "Bash".to_string(),
-                tool_use_id: "a".to_string(),
-                summary: Some("PGPASSWORD=s3cret psql -h db".to_string()),
-                // A writer's claim the store's redaction makes untrue.
-                summary_whole: true,
-            },
+            "Bash",
+            "a",
+            Some("PGPASSWORD=s3cret psql -h db"),
+            // A writer's claim the store's redaction makes untrue.
+            true,
         ))
         .expect("append succeeds");
     store
-        .append(tool_event(
+        .append(tool_start(
             &execution,
             "b:start",
-            EventKind::ToolStarted {
-                tool_name: "ScheduleWakeup".to_string(),
-                tool_use_id: "b".to_string(),
-                summary: None,
-                summary_whole: false,
-            },
+            "ScheduleWakeup",
+            "b",
+            None,
+            false,
         ))
         .expect("append succeeds");
     store
-        .append(tool_event(
+        .append(tool_start(
             &execution,
             "c:start",
-            EventKind::ToolStarted {
-                tool_name: "Bash".to_string(),
-                tool_use_id: "c".to_string(),
-                summary: Some("git status".to_string()),
-                summary_whole: true,
-            },
+            "Bash",
+            "c",
+            Some("git status"),
+            true,
         ))
         .expect("append succeeds");
     let timeline = store
         .timeline(&session(), SessionSeq(0), 100)
         .expect("timeline read");
-    let started: Vec<&serde_json::Value> = timeline
+    let started: Vec<&Value> = timeline
         .iter()
         .filter(|entry| entry.event_name == "tool.started")
         .filter_map(|entry| entry.detail.as_ref())
@@ -1171,17 +1569,11 @@ fn a_tool_calls_summary_is_stored_redacted_and_read_back() {
 fn open_tools_are_started_minus_finished_in_live_executions() {
     let (store, _schema) = store("open_tools");
     let execution = ExecutionId::new("exec_1").expect("valid execution");
-    let started = |id: &str| EventKind::ToolStarted {
-        tool_name: "Bash".to_string(),
-        tool_use_id: id.to_string(),
-        summary: None,
-        summary_whole: false,
-    };
     store
-        .append(tool_event(&execution, "a:start", started("a")))
+        .append(tool_start(&execution, "a:start", "Bash", "a", None, false))
         .expect("append succeeds");
     store
-        .append(tool_event(&execution, "b:start", started("b")))
+        .append(tool_start(&execution, "b:start", "Bash", "b", None, false))
         .expect("append succeeds");
     store
         .append(tool_event(
@@ -1199,16 +1591,12 @@ fn open_tools_are_started_minus_finished_in_live_executions() {
     assert_eq!(ids, vec!["b"]);
 
     store
-        .append(lifecycle(
+        .append(ended_lifecycle(
             &execution,
             Source::Bridge,
             "exec_1:ended",
-            EventKind::ExecutionEnded {
-                cause: EndCause::Exited,
-                exit_code: Some(0),
-                signal: None,
-                evidence: None,
-            },
+            EndCause::Exited,
+            Some(0),
         ))
         .expect("append succeeds");
     assert!(
@@ -1251,29 +1639,15 @@ fn lineage_follows_links_to_every_ancestor() {
 #[test]
 fn a_task_lists_its_command_and_execution_events() {
     let (store, schema) = store("task_events");
-    let principal = Principal::new("tester").expect("valid principal");
-    let command = store
-        .submit(&principal, &start(session(), "key_1"))
-        .expect("submit succeeds");
-    let claimed = store
-        .claim("worker", Duration::from_mins(1))
-        .expect("claim succeeds")
-        .expect("one command");
+    let command = submit_start(&store, "key_1");
+    let claimed = claim_ready(&store, "worker", 1, "one command");
     let execution = ExecutionId::new("exec_1").expect("valid execution");
     store
-        .append(lifecycle(
+        .append(started_lifecycle(
             &execution,
-            Source::Bridge,
             "exec_1:started",
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("9:/workspaces/9").expect("valid workspace"),
-                command_id: command,
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
+            command,
+            "9:/workspaces/9",
         ))
         .expect("append succeeds");
     store
@@ -1364,14 +1738,8 @@ fn artifact_and_relation_views_read_their_events() {
 #[test]
 fn finish_reports_missing_stale_done_and_already() {
     let (store, schema) = store("finish");
-    let principal = Principal::new("tester").expect("valid principal");
-    let id = store
-        .submit(&principal, &start(session(), "key_finish"))
-        .expect("submit succeeds");
-    let claimed = store
-        .claim("worker", Duration::from_mins(1))
-        .expect("claim succeeds")
-        .expect("one command is ready");
+    let id = submit_start(&store, "key_finish");
+    let claimed = claim_ready(&store, "worker", 1, "one command is ready");
     let command = i64::try_from(id.0).expect("small id");
     let attempt = i32::try_from(claimed.attempt).expect("small attempt");
     let mut client = admin(&schema);
@@ -1388,6 +1756,76 @@ fn finish_reports_missing_stale_done_and_already() {
     assert_eq!(finish(command, attempt + 1), "stale");
     assert_eq!(finish(command, attempt), "done");
     assert_eq!(finish(command, attempt), "already");
+}
+
+/// Assert a database error carries the expected SQLSTATE.
+fn assert_sqlcode(error: &postgres::Error, expected: &postgres::error::SqlState, what: &str) {
+    assert_eq!(error.code(), Some(expected), "{what}: {error}");
+}
+
+/// Build a test `Principal` from a name known to pass `Principal::new`.
+fn principal_named(name: &str) -> Principal {
+    Principal::new(name).expect("valid principal")
+}
+
+/// Session ids returned by `spawn_read_freshness()`, ordered by session id:
+/// the owner connection sees every agent; a grant-filtered reader sees only
+/// the agents its principal holds grants for.
+fn freshness_sessions(client: &mut Client) -> Vec<String> {
+    client
+        .query(
+            "select session_id from spawn_read_freshness() order by session_id",
+            &[],
+        )
+        .expect("spawn_read_freshness answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Create the cluster-global password login `role` with USAGE on `schema`
+/// and connect a client as that role. Roles are server objects, not schema
+/// objects, so callers derive `role` from this run's unique schema name.
+/// `drop_first` first drops a same-named leftover role (idempotent re-runs
+/// after an interrupted earlier case).
+fn create_login_role(schema: &str, role: &str, drop_first: bool, create_label: &str) -> Client {
+    let password = common::password();
+    let drop_prefix = if drop_first {
+        format!("drop role if exists {role}; ")
+    } else {
+        String::new()
+    };
+    admin(schema)
+        .batch_execute(&format!(
+            "{drop_prefix}create role {role} login password '{password}'; \
+             grant usage on schema {schema} to {role}"
+        ))
+        .expect(create_label);
+    common::connect_as(schema, role, &password)
+}
+
+/// Revoke schema usage from `role` and drop the cluster-global login.
+fn drop_login_role(schema: &str, role: &str) {
+    admin(schema)
+        .batch_execute(&format!(
+            "revoke usage on schema {schema} from {role}; drop role {role}"
+        ))
+        .expect("clean up the role");
+}
+
+/// Run every `(query, label)` row as `client` and assert each is refused
+/// with SQLSTATE 42501 (`INSUFFICIENT_PRIVILEGE`); the query text is the
+/// `assert_sqlcode` context, while `label` is the original per-arm
+/// `expect_err` diagnostic (shared view prose or the query itself).
+fn assert_all_denied(client: &mut Client, rows: &[(&str, &str)]) {
+    for &(query, label) in rows {
+        let error = client.query(query, &[]).expect_err(label);
+        assert_sqlcode(
+            &error,
+            &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE,
+            query,
+        );
+    }
 }
 
 #[test]
@@ -1409,12 +1847,7 @@ fn the_gateway_view_rejects_a_principal_without_a_grant() {
         .to_string();
     assert_eq!(code, "42501", "the trigger raises insufficient privilege");
     assert!(
-        store
-            .submit(
-                &Principal::new("tester").expect("valid principal"),
-                &start(session(), "key_ok"),
-            )
-            .is_ok(),
+        store.submit(&tester(), &start(session(), "key_ok")).is_ok(),
         "the sanctioned path still works"
     );
 }
@@ -1433,34 +1866,26 @@ fn a_granted_principal_inserts_and_reads_only_its_agents() {
             ..message(EventKind::MessageReceived)
         })
         .expect("append succeeds");
-    let readable = |client: &mut Client| -> Vec<String> {
-        client
-            .query(
-                "select session_id from spawn_read_freshness() order by session_id",
-                &[],
-            )
-            .expect("spawn_read_freshness answers")
-            .iter()
-            .map(|row| row.get(0))
-            .collect()
-    };
     assert_eq!(
-        readable(&mut client),
+        freshness_sessions(&mut client),
         vec!["session_one", "session_two"],
         "the owner reads every agent"
     );
 
     // Another login reads only the agents its principal holds a grant for:
     // this database's reader login acts as `spawn_reader`.
-    let mut reader = common::as_login(&schema, "spawn_reader");
-    assert!(readable(&mut reader).is_empty(), "no grant reads nothing");
+    let mut reader = reader(&schema);
+    assert!(
+        freshness_sessions(&mut reader).is_empty(),
+        "no grant reads nothing"
+    );
     client
         .execute(
             "insert into spawn_grants (principal, agent_id) values ('spawn_reader', 'agent_one')",
             &[],
         )
         .expect("grant");
-    assert_eq!(readable(&mut reader), vec!["session_one"]);
+    assert_eq!(freshness_sessions(&mut reader), vec!["session_one"]);
     let timeline: i64 = reader
         .query_one(
             "select count(*) from spawn_read_timeline('session_two')",
@@ -1720,19 +2145,11 @@ fn status_joins_the_judgement_and_the_latest_execution() {
     let execution = ExecutionId::new("exec_status").expect("valid execution");
     store.append(observed(1)).expect("append succeeds");
     store
-        .append(lifecycle(
+        .append(started_lifecycle(
             &execution,
-            Source::Bridge,
             "exec_status:started",
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("1:/workspaces/1").expect("valid workspace"),
-                command_id: CommandId(1),
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
+            CommandId(1),
+            "1:/workspaces/1",
         ))
         .expect("append succeeds");
     let row = admin(&schema)
@@ -1777,9 +2194,10 @@ fn the_gateway_refuses_a_session_another_agent_owns() {
             &[],
         )
         .expect_err("a worker grant does not reach agent_one's session");
-    assert_eq!(
-        error.code(),
-        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    assert_sqlcode(
+        &error,
+        &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE,
+        "worker grant on another session",
     );
     client
         .execute(
@@ -1818,44 +2236,38 @@ fn a_gateway_submission_returns_its_own_command() {
 fn views_are_closed_to_other_roles() {
     let _budget = ApiBudgetGuard::exclusive();
     let (_store, schema) = store("revoke");
-    let mut client = admin(&schema);
     // Roles are the server's, not the schema's: named by the schema, which
     // is this run's alone (the pid alone is the same in every gate's PID
     // namespace, and two gates on one server would share the role).
     let role = format!("{schema}_reader");
-    let password = common::password();
-    client
-        .batch_execute(&format!(
-            "drop role if exists {role}; create role {role} login password '{password}'; \
-             grant usage on schema {schema} to {role}"
-        ))
-        .expect("a plain role");
-    let mut plain = common::connect_as(&schema, &role, &password);
-    for view in [
-        "agent_state",
-        "agent_status",
-        "agent_timeline",
-        "agent_tasks",
-    ] {
-        let error = plain
-            .query(&format!("select * from {view}"), &[])
-            .expect_err("a plain role cannot read a view");
-        assert_eq!(
-            error.code(),
-            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
-            "{view}"
-        );
-    }
+    let mut plain = create_login_role(&schema, &role, true, "a plain role");
+    assert_all_denied(
+        &mut plain,
+        &[
+            (
+                "select * from agent_state",
+                "a plain role cannot read a view",
+            ),
+            (
+                "select * from agent_status",
+                "a plain role cannot read a view",
+            ),
+            (
+                "select * from agent_timeline",
+                "a plain role cannot read a view",
+            ),
+            (
+                "select * from agent_tasks",
+                "a plain role cannot read a view",
+            ),
+        ],
+    );
     let rows = plain
         .query("select * from spawn_read_status()", &[])
         .expect("the read function answers");
     assert!(rows.is_empty(), "no grant reads nothing");
     drop(plain);
-    client
-        .batch_execute(&format!(
-            "revoke usage on schema {schema} from {role}; drop role {role}"
-        ))
-        .expect("clean up the role");
+    drop_login_role(&schema, &role);
 }
 
 #[test]
@@ -1864,34 +2276,33 @@ fn a_login_without_grants_reads_no_command_ids() {
     let (store, schema) = store("public_ids");
     store
         .submit(
-            &Principal::new("human").expect("valid principal"),
+            &principal_named("human"),
             &start(session(), "someone_elses"),
         )
         .expect("a command");
-    let mut client = admin(&schema);
     let role = common::schema_name("plain").replace("spawn_test_", "spawn_plain_");
-    let password = common::password();
-    client
-        .batch_execute(&format!(
-            "create role {role} login password '{password}'; \
-             grant usage on schema {schema} to {role}"
-        ))
-        .expect("a login with no grants");
-    let mut owner = client;
-    let mut client = common::connect_as(&schema, &role, &password);
-    for query in [
-        "select id from agent_commands",
-        "select count(*) from agent_commands",
-        "select max(id) from spawn_commands",
-        "select last_value from spawn_commands_id_seq",
-    ] {
-        let error = client.query(query, &[]).expect_err(query);
-        assert_eq!(
-            error.code(),
-            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
-            "{query}"
-        );
-    }
+    let mut client = create_login_role(&schema, &role, false, "a login with no grants");
+    assert_all_denied(
+        &mut client,
+        &[
+            (
+                "select id from agent_commands",
+                "select id from agent_commands",
+            ),
+            (
+                "select count(*) from agent_commands",
+                "select count(*) from agent_commands",
+            ),
+            (
+                "select max(id) from spawn_commands",
+                "select max(id) from spawn_commands",
+            ),
+            (
+                "select last_value from spawn_commands_id_seq",
+                "select last_value from spawn_commands_id_seq",
+            ),
+        ],
+    );
     let tasks = client
         .query("select command_id from spawn_read_tasks()", &[])
         .expect("the reader answers");
@@ -1902,16 +2313,13 @@ fn a_login_without_grants_reads_no_command_ids() {
             &[],
         )
         .expect_err("no grant submits nothing");
-    assert_eq!(
-        error.code(),
-        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    assert_sqlcode(
+        &error,
+        &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE,
+        "gateway submit without grant",
     );
     drop(client);
-    owner
-        .batch_execute(&format!(
-            "revoke usage on schema {schema} from {role}; drop role {role}"
-        ))
-        .expect("clean up the role");
+    drop_login_role(&schema, &role);
 }
 
 /// What every role may do in the schema, from the access lists themselves
@@ -2001,116 +2409,97 @@ fn view_columns_match_the_snapshot() {
     assert_eq!(actual, expected);
 }
 
+/// Age every command in the case schema two days, past the window the
+/// dispatch facts keep for ordinary commands (deliveries and cancel stops
+/// are retained regardless of age).
+fn age_commands_two_days(client: &mut Client) {
+    client
+        .execute(
+            "update spawn_commands set created_at_ms = created_at_ms - 2 * 86400000",
+            &[],
+        )
+        .expect("age the commands");
+}
+
+/// Append the worker's own opening event for the dispatch-facts session.
+fn worker_opening(store: &PostgresStore, agent: &str, session: &str, kind: EventKind) {
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new(agent).expect("valid agent"),
+            session_id: SessionId::new(session).expect("valid session"),
+            ..message(kind)
+        })
+        .expect("append succeeds");
+}
+
 #[test]
 fn a_delivered_task_starts_a_new_episode_and_a_nudge_does_not() {
     let (store, _schema) = store("episode");
-    let worker = AgentId::new("agent_worker_a").expect("valid agent");
-    let session = SessionId::new("session_worker_a").expect("valid session");
-    store
-        .append(NewEvent {
-            agent_id: worker.clone(),
-            session_id: session.clone(),
-            ..message(EventKind::TurnStopped {
-                input_tokens: None,
-                output_tokens: None,
-            })
-        })
-        .expect("append succeeds");
-    let submit = |principal: &str, key: &str| {
-        let submission = Submission {
-            agent_id: worker.clone(),
-            idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-            action: CommandAction::Input {
-                text: key.to_string(),
-                tags: Vec::new(),
-            },
-            ..start(session.clone(), key)
-        };
-        let id = store
-            .submit(
-                &Principal::new(principal).expect("valid principal"),
-                &submission,
-            )
-            .expect("submit succeeds");
-        i64::try_from(id.0).expect("small id")
-    };
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
+    worker_opening(
+        &store,
+        "agent_worker_a",
+        "session_worker_a",
+        EventKind::TurnStopped {
+            input_tokens: None,
+            output_tokens: None,
+        },
+    );
     let episode = || {
-        let facts = store.dispatch_facts().expect("facts");
-        let row = &facts.as_array().expect("rows")[0];
+        let row = fact_row(&store);
         (
             row["episode"].as_i64(),
             row["episode_action"].as_str().map(str::to_string),
         )
     };
-    let human = submit("human", "human-1");
-    submit("spawn-dispatch", "dispatch-nudge-session_worker_a-1");
+    let human = worker.input("human", "human-1", None);
+    worker.input("spawn-dispatch", "dispatch-nudge-session_worker_a-1", None);
     assert_eq!(episode(), (Some(human), Some("input".to_string())));
-    let delivered = submit("spawn-dispatch", "deliver-4-0");
+    let delivered = worker.input("spawn-dispatch", "deliver-4-0", None);
     assert_eq!(episode().0, Some(delivered), "a new task is a new episode");
 }
 
+// The restored diagnostic keeps the pristine positional `{}` template and
+// its `latest` argument verbatim; the inline-capture suggestion would
+// rewrite the restored literal, so the lint is scoped to this test.
 #[test]
+#[allow(clippy::uninlined_format_args)]
 fn dispatch_facts_name_the_latest_delivery_however_old() {
     let (store, schema) = store("facts_delivery");
-    let worker = AgentId::new("agent_worker_a").expect("valid agent");
-    let session = SessionId::new("session_worker_a").expect("valid session");
-    store
-        .append(NewEvent {
-            agent_id: worker.clone(),
-            session_id: session.clone(),
-            ..message(EventKind::MessageReceived)
-        })
-        .expect("append succeeds");
-    let submit = |principal: &str, key: &str| {
-        let submission = Submission {
-            agent_id: worker.clone(),
-            idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-            action: CommandAction::Input {
-                text: key.to_string(),
-                tags: Vec::new(),
-            },
-            ..start(session.clone(), key)
-        };
-        store
-            .submit(
-                &Principal::new(principal).expect("valid principal"),
-                &submission,
-            )
-            .expect("submit succeeds")
-    };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
-    assert!(row()["last_delivery"].is_null(), "nothing delivered yet");
-    submit("spawn-dispatch", "deliver-4-0");
-    let latest = submit("spawn-dispatch", "deliver-7-1");
-    submit("spawn-dispatch", "dispatch-nudge-session_worker_a-1");
-    submit("human", "deliver-9-0");
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
+    worker_opening(
+        &store,
+        "agent_worker_a",
+        "session_worker_a",
+        EventKind::MessageReceived,
+    );
+    assert!(
+        fact_row(&store)["last_delivery"].is_null(),
+        "nothing delivered yet"
+    );
+    worker.input("spawn-dispatch", "deliver-4-0", None);
+    let latest = worker.input("spawn-dispatch", "deliver-7-1", None);
+    worker.input("spawn-dispatch", "dispatch-nudge-session_worker_a-1", None);
+    worker.input("human", "deliver-9-0", None);
     // A failed command carries its error (what a retried start looks at).
-    let claimed = store
-        .claim("w1", Duration::from_mins(1))
-        .expect("claim succeeds")
-        .expect("a command waits");
+    let claimed = claim_ready(&store, "w1", 1, "a command waits");
     store
         .finish(
             &claimed,
             &Outcome::Failed("the source did not answer".to_string()),
         )
         .expect("finish succeeds");
-    let failed = row()["dispatched"]
+    let failed = fact_row(&store)["dispatched"]
         .as_array()
         .expect("dispatched")
         .iter()
-        .find(|sent| sent["succeeded"] == serde_json::json!(false))
+        .find(|sent| sent["succeeded"] == json!(false))
         .cloned()
         .expect("the failed command is among the dispatched");
     assert_eq!(failed["error"].as_str(), Some("the source did not answer"));
     // Two days ago: out of the window `dispatched` keeps for other commands.
-    admin(&schema)
-        .execute(
-            "update spawn_commands set created_at_ms = created_at_ms - 2 * 86400000",
-            &[],
-        )
-        .expect("age the commands");
-    let facts = row();
+    age_commands_two_days(&mut admin(&schema));
+    let facts = fact_row(&store);
     let kept: Vec<&str> = facts["dispatched"]
         .as_array()
         .expect("dispatched")
@@ -2130,7 +2519,7 @@ fn dispatch_facts_name_the_latest_delivery_however_old() {
         facts["last_delivery"].as_str(),
         Some("deliver-7-1"),
         "the dispatcher's latest delivery (command {}), not a nudge or another principal's",
-        latest.0
+        latest
     );
 }
 
@@ -2146,50 +2535,24 @@ fn dispatch_facts_name_the_latest_delivery_however_old() {
 #[test]
 fn a_dispatchers_cancel_notices_stay_among_its_facts_however_old() {
     let (store, schema) = store("facts_cancel_notice");
-    let worker = AgentId::new("agent_resident_core").expect("valid agent");
-    let session = SessionId::new("session_resident_core").expect("valid session");
-    store
-        .append(NewEvent {
-            agent_id: worker.clone(),
-            session_id: session.clone(),
-            ..message(EventKind::MessageReceived)
-        })
-        .expect("append succeeds");
-    let submit = |key: &str| {
-        store
-            .submit(
-                &Principal::new("spawn-dispatch").expect("valid principal"),
-                &Submission {
-                    agent_id: worker.clone(),
-                    idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-                    action: CommandAction::Input {
-                        text: key.to_string(),
-                        tags: Vec::new(),
-                    },
-                    ..start(session.clone(), key)
-                },
-            )
-            .expect("submit succeeds")
-    };
-    let notice = submit("cancel-notice-4-0");
-    let claimed = store
-        .claim("w1", Duration::from_mins(1))
-        .expect("claim succeeds")
-        .expect("a command waits");
+    let worker = Worker::new(&store, "agent_resident_core", "session_resident_core");
+    worker_opening(
+        &store,
+        "agent_resident_core",
+        "session_resident_core",
+        EventKind::MessageReceived,
+    );
+    let notice = worker.input("spawn-dispatch", "cancel-notice-4-0", None);
+    let claimed = claim_ready(&store, "w1", 1, "a command waits");
     store
         .finish(&claimed, &Outcome::Failed("pane not ready".to_string()))
         .expect("finish succeeds");
-    submit("cancel-stop-4-exec_1");
-    submit("stop-exec_1-retry-1");
-    submit("stop-exec_2-retry-1");
-    submit("stop-exec_1");
-    admin(&schema)
-        .execute(
-            "update spawn_commands set created_at_ms = created_at_ms - 2 * 86400000",
-            &[],
-        )
-        .expect("age the commands");
-    let facts = store.dispatch_facts().expect("facts")[0].clone();
+    worker.input("spawn-dispatch", "cancel-stop-4-exec_1", None);
+    worker.input("spawn-dispatch", "stop-exec_1-retry-1", None);
+    worker.input("spawn-dispatch", "stop-exec_2-retry-1", None);
+    worker.input("spawn-dispatch", "stop-exec_1", None);
+    age_commands_two_days(&mut admin(&schema));
+    let facts = fact_row(&store);
     let kept: Vec<(&str, Option<bool>)> = facts["dispatched"]
         .as_array()
         .expect("dispatched")
@@ -2207,7 +2570,7 @@ fn a_dispatchers_cancel_notices_stay_among_its_facts_however_old() {
          stay, two days old; another execution's retry and another stop do not"
     );
     assert_eq!(
-        submit("cancel-notice-4-0"),
+        worker.input("spawn-dispatch", "cancel-notice-4-0", None),
         notice,
         "a key already used makes no new command"
     );
@@ -2219,52 +2582,26 @@ fn a_dispatchers_cancel_notices_stay_among_its_facts_however_old() {
 #[test]
 fn a_delivery_that_never_reached_the_worker_is_not_its_last() {
     let (store, _schema) = store("facts_unreached");
-    let worker = AgentId::new("agent_resident_core").expect("valid agent");
-    let session = SessionId::new("session_resident_core").expect("valid session");
-    store
-        .append(NewEvent {
-            agent_id: worker.clone(),
-            session_id: session.clone(),
-            ..message(EventKind::MessageReceived)
-        })
-        .expect("append succeeds");
+    let worker = Worker::new(&store, "agent_resident_core", "session_resident_core");
+    worker_opening(
+        &store,
+        "agent_resident_core",
+        "session_resident_core",
+        EventKind::MessageReceived,
+    );
     // Submit `key` as the dispatcher and finish it with `outcome` (none:
     // left open).
-    let deliver = |key: &str, outcome: Option<Outcome>| {
-        let submission = Submission {
-            agent_id: worker.clone(),
-            idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-            action: CommandAction::Input {
-                text: key.to_string(),
-                tags: Vec::new(),
-            },
-            ..start(session.clone(), key)
-        };
-        let id = store
-            .submit(
-                &Principal::new("spawn-dispatch").expect("valid principal"),
-                &submission,
-            )
-            .expect("submit succeeds");
-        if let Some(outcome) = outcome {
-            let claimed = store
-                .claim("w1", Duration::from_mins(1))
-                .expect("claim succeeds")
-                .expect("the command waits");
-            assert_eq!(claimed.command_id, id, "{key} is the one waiting");
-            store.finish(&claimed, &outcome).expect("finish succeeds");
-        }
-        i64::try_from(id.0).expect("small id")
-    };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
-    let reached = deliver("deliver-24-0", Some(Outcome::Succeeded));
-    deliver(
+    // `Worker::input` performs the same claim/fence as the case's original
+    // closure.
+    let reached = worker.input("spawn-dispatch", "deliver-24-0", Some(Outcome::Succeeded));
+    worker.input(
+        "spawn-dispatch",
         "deliver-25-0",
         Some(Outcome::Failed(
             "pane state Busy does not accept input".to_string(),
         )),
     );
-    let facts = row();
+    let facts = fact_row(&store);
     assert_eq!(
         facts["last_delivery"].as_str(),
         Some("deliver-24-0"),
@@ -2279,7 +2616,8 @@ fn a_delivery_that_never_reached_the_worker_is_not_its_last() {
             .any(|sent| sent["key"] == "deliver-25-0" && sent["succeeded"] == false),
         "the refusal stays among the attempts, for the retry"
     );
-    deliver(
+    worker.input(
+        "spawn-dispatch",
         "deliver-25-0-retry-1",
         Some(Outcome::Failed(format!(
             "the text {}",
@@ -2287,112 +2625,18 @@ fn a_delivery_that_never_reached_the_worker_is_not_its_last() {
         ))),
     );
     assert_eq!(
-        row()["last_delivery"].as_str(),
+        fact_row(&store)["last_delivery"].as_str(),
         Some("deliver-25-0-retry-1"),
         "one that may have typed may have reached the worker"
     );
-    let open = deliver("deliver-26-0", None);
-    let facts = row();
+    let open = worker.input("spawn-dispatch", "deliver-26-0", None);
+    let facts = fact_row(&store);
     assert_eq!(
         facts["last_delivery"].as_str(),
         Some("deliver-26-0"),
         "in flight"
     );
     assert_eq!(facts["episode"].as_i64(), Some(open));
-}
-
-/// A worker's session with a command helper: `send(principal, key,
-/// action, outcome)` submits and, given an outcome, claims and finishes it.
-struct Worker<'a> {
-    store: &'a spawn_postgres::PostgresStore,
-    agent: AgentId,
-    session: SessionId,
-}
-
-impl Worker<'_> {
-    fn send(
-        &self,
-        principal: &str,
-        key: &str,
-        action: CommandAction,
-        outcome: Option<Outcome>,
-    ) -> i64 {
-        let submission = Submission {
-            agent_id: self.agent.clone(),
-            session_id: self.session.clone(),
-            idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-            action,
-        };
-        let id = self
-            .store
-            .submit(
-                &Principal::new(principal).expect("valid principal"),
-                &submission,
-            )
-            .expect("submit succeeds");
-        if let Some(outcome) = outcome {
-            let claimed = self
-                .store
-                .claim("w1", Duration::from_mins(1))
-                .expect("claim succeeds")
-                .expect("the command waits");
-            assert_eq!(claimed.command_id, id, "{key} is the one waiting");
-            self.store
-                .finish(&claimed, &outcome)
-                .expect("finish succeeds");
-        }
-        i64::try_from(id.0).expect("small id")
-    }
-
-    fn input(&self, principal: &str, key: &str, outcome: Option<Outcome>) -> i64 {
-        let action = CommandAction::Input {
-            text: key.to_string(),
-            tags: Vec::new(),
-        };
-        self.send(principal, key, action, outcome)
-    }
-
-    fn event(&self, execution: &str, key: &str, kind: EventKind) {
-        self.store
-            .append(NewEvent {
-                agent_id: self.agent.clone(),
-                session_id: self.session.clone(),
-                execution_id: Some(ExecutionId::new(execution).expect("valid execution")),
-                source: Source::Bridge,
-                source_event_id: Some(key.to_string()),
-                kind,
-            })
-            .expect("append succeeds");
-    }
-
-    fn started(&self, execution: &str, command: i64) {
-        self.event(
-            execution,
-            &format!("{execution}:started"),
-            EventKind::ExecutionStarted {
-                engine: ENGINE.to_string(),
-                workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
-                command_id: CommandId(u64::try_from(command).expect("positive")),
-                fork: None,
-                model: ModelProfile::Default,
-                transcript_from: None,
-                launch: None,
-            },
-        );
-    }
-
-    fn ended(&self, execution: &str) {
-        self.event(
-            execution,
-            &format!("{execution}:ended"),
-            EventKind::ExecutionEnded {
-                cause: EndCause::Stopped,
-                exit_code: None,
-                signal: None,
-                evidence: None,
-            },
-        );
-    }
 }
 
 /// Audit #2 and #3: every Stop and Discard sent during the live execution,
@@ -2402,12 +2646,7 @@ impl Worker<'_> {
 #[test]
 fn dispatch_facts_list_the_stops_of_the_live_execution() {
     let (store, _schema) = store("facts_stops");
-    let worker = Worker {
-        store: &store,
-        agent: AgentId::new("agent_worker_a").expect("valid agent"),
-        session: SessionId::new("session_worker_a").expect("valid session"),
-    };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
     worker.send(
         "human",
         "old-stop",
@@ -2421,7 +2660,7 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
         Some(Outcome::Succeeded),
     );
     worker.started("exec_1", start);
-    assert_eq!(row()["stops"], serde_json::json!([]));
+    assert_eq!(fact_row(&store)["stops"], json!([]));
     let switch = worker.send(
         "spawn-dispatch",
         "switch-model-4-0",
@@ -2435,7 +2674,7 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
         CommandAction::Discard,
         None,
     );
-    let stops = row()["stops"].clone();
+    let stops = fact_row(&store)["stops"].clone();
     let listed: Vec<(i64, &str, &str, &str)> = stops
         .as_array()
         .expect("stops")
@@ -2461,7 +2700,7 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
     assert!(stops[0]["finished_at_ms"].is_i64());
     assert!(stops[1]["succeeded"].is_null(), "in flight");
     worker.ended("exec_1");
-    assert_eq!(row()["stops"], serde_json::json!([]), "nothing is live");
+    assert_eq!(fact_row(&store)["stops"], json!([]), "nothing is live");
 }
 
 /// Audit #16: what a decision rests on is kept however old: the nudges of
@@ -2471,11 +2710,7 @@ fn dispatch_facts_list_the_stops_of_the_live_execution() {
 #[test]
 fn dispatch_facts_keep_the_current_episodes_nudges_however_old() {
     let (store, schema) = store("facts_window");
-    let worker = Worker {
-        store: &store,
-        agent: AgentId::new("agent_worker_a").expect("valid agent"),
-        session: SessionId::new("session_worker_a").expect("valid session"),
-    };
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
     let start = worker.send(
         "human",
         "start",
@@ -2494,13 +2729,8 @@ fn dispatch_facts_keep_the_current_episodes_nudges_however_old() {
     ] {
         worker.input("spawn-dispatch", &key, Some(Outcome::Succeeded));
     }
-    admin(&schema)
-        .execute(
-            "update spawn_commands set created_at_ms = created_at_ms - 2 * 86400000",
-            &[],
-        )
-        .expect("age the commands");
-    let facts = store.dispatch_facts().expect("facts")[0].clone();
+    age_commands_two_days(&mut admin(&schema));
+    let facts = fact_row(&store);
     assert_eq!(facts["episode"].as_i64(), Some(episode));
     let kept: Vec<&str> = facts["dispatched"]
         .as_array()
@@ -2524,18 +2754,16 @@ fn dispatch_facts_keep_the_current_episodes_nudges_however_old() {
 #[test]
 fn a_closed_ephemeral_task_stays_a_delivery_row_while_its_worker_runs() {
     let (store, schema) = store("rows_live");
-    let mission = store
-        .mission_add("One", &serde_json::json!([]), "human")
-        .expect("add");
+    let mission = store.mission_add("One", &json!([]), "human").expect("add");
     let task = store
         .task_assign(mission, "ephemeral", "w", "brief", "default")
         .expect("assign");
     store.task_cancel(task).expect("cancel");
-    let worker = Worker {
-        store: &store,
-        agent: AgentId::new(format!("agent_worker_w_{task}")).expect("valid agent"),
-        session: SessionId::new(format!("session_worker_w_{task}")).expect("valid session"),
-    };
+    let worker = Worker::new(
+        &store,
+        &format!("agent_worker_w_{task}"),
+        &format!("session_worker_w_{task}"),
+    );
     let start = worker.send(
         "spawn-dispatch",
         &format!("deliver-{task}-0"),
@@ -2570,23 +2798,12 @@ fn a_closed_ephemeral_task_stays_a_delivery_row_while_its_worker_runs() {
 #[test]
 fn mission_news_reports_human_commands_with_their_outcome_until_told() {
     let (store, schema) = store("news_told");
-    let worker = Worker {
-        store: &store,
-        agent: AgentId::new("agent_worker_a").expect("valid agent"),
-        session: SessionId::new("session_worker_a").expect("valid session"),
-    };
-    let supervisor = Worker {
-        store: &store,
-        agent: AgentId::new("agent_supervisor").expect("valid agent"),
-        session: SessionId::new("session_supervisor").expect("valid session"),
-    };
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
+    let supervisor = Worker::new(&store, "agent_supervisor", "session_supervisor");
     let human = || store.mission_news().expect("news")["human"].clone();
     let refused = worker.input("human", "use eu", None);
-    assert_eq!(human(), serde_json::json!([]), "not finished yet");
-    let claimed = store
-        .claim("w1", Duration::from_mins(1))
-        .expect("claim")
-        .expect("waits");
+    assert_eq!(human(), json!([]), "not finished yet");
+    let claimed = claim_ready(&store, "w1", 1, "waits");
     store
         .finish(
             &claimed,
@@ -2612,30 +2829,21 @@ fn mission_news_reports_human_commands_with_their_outcome_until_told() {
     assert_eq!(news[1]["succeeded"], true);
     assert_eq!(
         store.mission_news().expect("news")["approved"],
-        serde_json::json!([{"name": "core"}]),
+        json!([{"name": "core"}]),
         "an approval two days old not told yet"
     );
     // A digest that carried the refusal and the approval reached the
     // supervisor; one that failed told nothing.
-    let digest = |key: &str, tags: Vec<String>, outcome: Outcome| {
-        supervisor.send(
-            "spawn-dispatch",
-            key,
-            CommandAction::Input {
-                text: "digest".to_string(),
-                tags,
-            },
-            Some(outcome),
-        );
-    };
-    digest(
+    send_digest(
+        &supervisor,
         "digest-1",
-        vec![format!("session_worker_a human-{said}")],
+        &[format!("session_worker_a human-{said}")],
         Outcome::Failed("pane state Busy does not accept input".to_string()),
     );
-    digest(
+    send_digest(
+        &supervisor,
         "digest-2",
-        vec![
+        &[
             format!("session_worker_a human-{refused}"),
             "session_resident_core approved-core".to_string(),
         ],
@@ -2644,10 +2852,7 @@ fn mission_news_reports_human_commands_with_their_outcome_until_told() {
     let news = human();
     assert_eq!(news.as_array().map(Vec::len), Some(1), "{news}");
     assert_eq!(news[0]["command_id"].as_i64(), Some(said));
-    assert_eq!(
-        store.mission_news().expect("news")["approved"],
-        serde_json::json!([])
-    );
+    assert_eq!(store.mission_news().expect("news")["approved"], json!([]));
 }
 
 /// The attention view (`GET /api/attention`) reads when each told
@@ -2657,33 +2862,25 @@ fn mission_news_reports_human_commands_with_their_outcome_until_told() {
 #[test]
 fn the_attention_view_reads_when_each_tag_was_first_told() {
     let (store, schema) = store("told_at");
-    let supervisor = Worker {
-        store: &store,
-        agent: AgentId::new("agent_supervisor").expect("valid agent"),
-        session: SessionId::new("session_supervisor").expect("valid session"),
-    };
-    let digest = |key: &str, tags: &[&str], outcome: Outcome| {
-        supervisor.send(
-            "spawn-dispatch",
-            key,
-            CommandAction::Input {
-                text: "digest".to_string(),
-                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
-            },
-            Some(outcome),
-        )
-    };
-    digest(
+    let supervisor = Worker::new(&store, "agent_supervisor", "session_supervisor");
+    send_digest(
+        &supervisor,
         "digest-1",
         &["session_worker_a 7"],
         Outcome::Failed("pane state Busy does not accept input".to_string()),
     );
-    let landed = digest(
+    let landed = send_digest(
+        &supervisor,
         "digest-2",
         &["session_worker_a 7", "host disk-3"],
         Outcome::Succeeded,
     );
-    let again = digest("digest-3", &["host disk-3"], Outcome::Succeeded);
+    let again = send_digest(
+        &supervisor,
+        "digest-3",
+        &["host disk-3"],
+        Outcome::Succeeded,
+    );
     let mut admin = admin(&schema);
     admin
         .execute(
@@ -2704,11 +2901,11 @@ fn the_attention_view_reads_when_each_tag_was_first_told() {
     ];
     assert_eq!(
         store.told_at("session_supervisor", &tags).expect("told at"),
-        serde_json::json!({"session_worker_a 7": 1000, "host disk-3": 1000})
+        json!({"session_worker_a 7": 1000, "host disk-3": 1000})
     );
     assert_eq!(
         store.told_at("session_worker_a", &tags).expect("told at"),
-        serde_json::json!({}),
+        json!({}),
         "another session's digests"
     );
 }
@@ -2745,8 +2942,7 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
         input_tokens: None,
         output_tokens: None,
     };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
-    let based_on = |row: &serde_json::Value| row["observation"]["based_on_seq"].clone();
+    let based_on = |row: &Value| row["observation"]["based_on_seq"].clone();
 
     store
         .append(of_supervisor(lifecycle(
@@ -2764,14 +2960,14 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
             },
         )))
         .expect("an execution starts");
-    assert!(row()["turn_seq"].is_null(), "no turn yet");
+    assert!(fact_row(&store)["turn_seq"].is_null(), "no turn yet");
     turn("message-1", EventKind::MessageReceived);
     let asked = turn("turn-1", stopped());
     // The Observer judges the turn that ended.
     store
         .append(of_supervisor(observed(asked)))
         .expect("judged");
-    let facts = row();
+    let facts = fact_row(&store);
     assert_eq!(facts["turn_ended"], true);
     assert_eq!(facts["turn_seq"], asked);
     assert_eq!(
@@ -2782,11 +2978,11 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
 
     // A person answers: a new turn runs, then ends, not judged yet.
     let answer = turn("message-2", EventKind::MessageReceived);
-    let facts = row();
+    let facts = fact_row(&store);
     assert_eq!(facts["turn_ended"], false);
     assert_eq!(facts["turn_seq"], answer);
     let ended = turn("turn-2", stopped());
-    let facts = row();
+    let facts = fact_row(&store);
     assert_eq!(facts["turn_ended"], true);
     assert_eq!(facts["turn_seq"], ended);
     assert!(
@@ -2796,7 +2992,7 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
     store
         .append(of_supervisor(observed(ended)))
         .expect("judged again");
-    let facts = row();
+    let facts = fact_row(&store);
     assert_eq!(based_on(&facts), facts["turn_seq"]);
 }
 
@@ -2806,17 +3002,13 @@ fn the_facts_place_the_latest_turn_so_an_earlier_turns_judgement_is_told_apart()
 #[test]
 fn the_attention_view_reads_the_supervisors_transcript_and_latest_turn() {
     let (store, schema) = store("latest_turn");
-    let supervisor = Worker {
-        store: &store,
-        agent: AgentId::new("agent_supervisor").expect("valid agent"),
-        session: SessionId::new("session_supervisor").expect("valid session"),
-    };
+    let supervisor = Worker::new(&store, "agent_supervisor", "session_supervisor");
     let none = store
         .latest_turn("session_supervisor")
         .expect("latest turn");
     assert_eq!(
         none,
-        serde_json::json!({"transcript": null, "workspace": null, "turn_ended_at_ms": null})
+        json!({"transcript": null, "workspace": null, "turn_ended_at_ms": null})
     );
     let start = supervisor.input("human", "start-1", None);
     supervisor.started("exec_1", start);
@@ -2859,7 +3051,7 @@ fn the_attention_view_reads_the_supervisors_transcript_and_latest_turn() {
         .get(0);
     assert_eq!(
         turn,
-        serde_json::json!({
+        json!({
             "transcript": "/home/owner/.claude/projects/p/native-1.jsonl",
             "workspace": "1:/workspaces/1",
             "turn_ended_at_ms": stopped,
@@ -2876,16 +3068,8 @@ fn the_attention_view_reads_the_supervisors_transcript_and_latest_turn() {
 #[allow(clippy::too_many_lines)]
 fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     let (store, _schema) = store("facts_charter");
-    let supervisor = Worker {
-        store: &store,
-        agent: AgentId::new("agent_supervisor").expect("valid agent"),
-        session: SessionId::new("session_supervisor").expect("valid session"),
-    };
-    let worker = Worker {
-        store: &store,
-        agent: AgentId::new("agent_worker_a").expect("valid agent"),
-        session: SessionId::new("session_worker_a").expect("valid session"),
-    };
+    let supervisor = Worker::new(&store, "agent_supervisor", "session_supervisor");
+    let worker = Worker::new(&store, "agent_worker_a", "session_worker_a");
     let start = |key: &str, charter: Option<&str>| {
         supervisor.send(
             "spawn-liveness",
@@ -2945,7 +3129,7 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     native("exec_1", "exec_1:native", "native-1");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": first, "given": "aa", "inputs": [], "compacted": null,
+        json!({"start": first, "given": "aa", "inputs": [], "compacted": null,
                            "contexts": []})
     );
 
@@ -3048,7 +3232,7 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     native("exec_3", "exec_3:native", "native-3");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": handoff, "given": "bb", "inputs": [], "compacted": null,
+        json!({"start": handoff, "given": "bb", "inputs": [], "compacted": null,
                            "contexts": []})
     );
 
@@ -3059,7 +3243,7 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     native("exec_4", "exec_4:native", "native-4");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": plain, "given": null, "inputs": [], "compacted": null,
+        json!({"start": plain, "given": null, "inputs": [], "compacted": null,
                            "contexts": []})
     );
 }
@@ -3721,68 +3905,22 @@ fn migrations_racing_on_one_server_all_succeed() {
     );
 }
 
-/// M15: a revival whose engine dies right after it launched counts as a
-/// failure though its command succeeded, so the backoff and the handoff
-/// after three failed resumes engage; a revival that stayed up past the
-/// grace minute starts the count over.
-#[test]
-fn m15_a_revival_that_dies_at_once_counts_as_a_failure() {
-    let (store, schema) = store("revival_storm");
-    let reviver = "spawn-supervise";
-    let run = |number: u64, command: CommandId| {
-        let execution = ExecutionId::new(format!("exec_{number}")).expect("valid execution");
-        store
-            .append(lifecycle(
-                &execution,
-                Source::Bridge,
-                &format!("exec_{number}:started"),
-                EventKind::ExecutionStarted {
-                    engine: ENGINE.to_string(),
-                    workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
-                    command_id: command,
-                    fork: None,
-                    model: ModelProfile::Default,
-                    transcript_from: None,
-                    launch: None,
-                },
-            ))
-            .expect("started");
-        store
-            .append(lifecycle(
-                &execution,
-                Source::Bridge,
-                &format!("exec_{number}:ended"),
-                EventKind::ExecutionEnded {
-                    cause: EndCause::Lost,
-                    exit_code: None,
-                    signal: None,
-                    evidence: None,
-                },
-            ))
-            .expect("ended");
-    };
-    let revive = |key: &str| {
-        let command = store
-            .submit(
-                &Principal::new(reviver).expect("valid principal"),
-                &Submission {
-                    action: CommandAction::Resume {
-                        prompt: None,
-                        model: None,
-                    },
-                    ..start(session(), key)
-                },
-            )
-            .expect("submit");
-        let claimed = store
-            .claim("bridge", Duration::from_mins(1))
-            .expect("claim")
-            .expect("the resume");
-        store
-            .finish(&claimed, &Outcome::Succeeded)
-            .expect("the engine launched");
-        command
-    };
+/// An execution's start on the default profile, from `command`.
+fn started_by(command: CommandId) -> EventKind {
+    EventKind::ExecutionStarted {
+        engine: ENGINE.to_string(),
+        workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
+        command_id: command,
+        fork: None,
+        model: ModelProfile::Default,
+        transcript_from: None,
+        launch: None,
+    }
+}
+
+/// Submit the canonical human `first` start (`agent_one`/`session_one`),
+/// claim it on the `bridge` worker and launch it successfully.
+fn launch_first_start(store: &PostgresStore) -> CommandId {
     let first = store
         .submit(
             &Principal::new("human").expect("valid"),
@@ -3794,11 +3932,160 @@ fn m15_a_revival_that_dies_at_once_counts_as_a_failure() {
         .expect("claim")
         .expect("start");
     store.finish(&claimed, &Outcome::Succeeded).expect("finish");
-    run(1, first);
+    first
+}
+
+/// Submit a `spawn-supervise` resume for the canonical session, claim it on
+/// the `bridge` worker and finish the launch successfully; returns its id.
+fn supervise_revive(store: &PostgresStore, key: &str) -> CommandId {
+    let command = store
+        .submit(
+            &Principal::new("spawn-supervise").expect("valid principal"),
+            &Submission {
+                action: CommandAction::Resume {
+                    prompt: None,
+                    model: None,
+                },
+                ..start(session(), key)
+            },
+        )
+        .expect("submit");
+    let claimed = store
+        .claim("bridge", Duration::from_mins(1))
+        .expect("claim")
+        .expect("the resume");
+    store
+        .finish(&claimed, &Outcome::Succeeded)
+        .expect("the engine launched");
+    command
+}
+
+/// Append `exec_{number}` started (default profile bound to `command`) and
+/// ended `Lost` on an explicit agent/session; with `worked`, a
+/// `ToolCompleted` progress event sits between them (a revival that made
+/// progress before the fault).
+fn append_lost_revival_on(
+    store: &PostgresStore,
+    agent: &str,
+    session_name: &str,
+    number: u64,
+    command: CommandId,
+    worked: bool,
+) {
+    let execution = ExecutionId::new(format!("exec_{number}")).expect("valid execution");
+    let agent_id = AgentId::new(agent).expect("valid agent");
+    let session_id = SessionId::new(session_name).expect("valid session");
+    store
+        .append(NewEvent {
+            agent_id: agent_id.clone(),
+            session_id: session_id.clone(),
+            ..lifecycle(
+                &execution,
+                Source::Bridge,
+                &format!("exec_{number}:started"),
+                started_by(command),
+            )
+        })
+        .expect("started");
+    if worked {
+        store
+            .append(NewEvent {
+                agent_id: agent_id.clone(),
+                session_id: session_id.clone(),
+                ..lifecycle(
+                    &execution,
+                    Source::Bridge,
+                    &format!("exec_{number}:tool"),
+                    EventKind::ToolCompleted {
+                        tool_use_id: format!("toolu_{number}"),
+                        duration_ms: Some(5),
+                        output_preview: None,
+                    },
+                )
+            })
+            .expect("progress");
+    }
+    store
+        .append(NewEvent {
+            agent_id,
+            session_id,
+            ..lifecycle(
+                &execution,
+                Source::Bridge,
+                &format!("exec_{number}:ended"),
+                EventKind::ExecutionEnded {
+                    cause: EndCause::Lost,
+                    exit_code: None,
+                    signal: None,
+                    evidence: None,
+                },
+            )
+        })
+        .expect("ended");
+}
+
+/// The canonical `agent_one`/`session_one` lost-revival pair used by the M15
+/// storm cases.
+fn append_lost_revival(store: &PostgresStore, number: u64, command: CommandId, worked: bool) {
+    append_lost_revival_on(store, "agent_one", "session_one", number, command, worked);
+}
+
+/// One M15/progress revival-storm arm: submit and successfully launch the
+/// resume keyed `revive-{number}` on the canonical session, then append the
+/// `exec_{number}` start/optional-progress/lost-end event trio. `worked`
+/// inserts the ToolCompleted progress event between start and end.
+fn revival_arm(store: &PostgresStore, number: u64, key: &str, worked: bool) {
+    let command = supervise_revive(store, key);
+    append_lost_revival(store, number, command, worked);
+}
+
+/// Submit a Resume for `agent_worker_a`/`session_worker_a` under `principal`
+/// with an optional prompt, claim it on `bridge` and launch successfully.
+fn worker_a_resume_launched(
+    store: &PostgresStore,
+    principal: &str,
+    key: &str,
+    prompt: Option<&str>,
+) -> CommandId {
+    let command = store
+        .submit(
+            &Principal::new(principal).expect("valid principal"),
+            &Submission {
+                agent_id: AgentId::new("agent_worker_a").expect("valid agent"),
+                action: CommandAction::Resume {
+                    prompt: prompt.map(str::to_string),
+                    model: None,
+                },
+                ..start(
+                    SessionId::new("session_worker_a").expect("valid session"),
+                    key,
+                )
+            },
+        )
+        .expect("submit");
+    let claimed = store
+        .claim("bridge", Duration::from_mins(1))
+        .expect("claim")
+        .expect("the command");
+    store
+        .finish(&claimed, &Outcome::Succeeded)
+        .expect("the engine launched");
+    command
+}
+
+/// M15: a revival whose engine dies right after it launched counts as a
+/// failure though its command succeeded, so the backoff and the handoff
+/// after three failed resumes engage; a revival that stayed up past the
+/// grace minute starts the count over.
+#[test]
+fn m15_a_revival_that_dies_at_once_counts_as_a_failure() {
+    let (store, schema) = store("revival_storm");
+    let reviver = "spawn-supervise";
+    let first = launch_first_start(&store);
+    append_lost_revival(&store, 1, first, false);
     // Three revivals, each lost the moment it launched.
     for attempt in 2..=4 {
-        let command = revive(&format!("revive-{attempt}"));
-        run(attempt, command);
+        revival_arm(&store, attempt, &format!("revive-{attempt}"), false);
     }
     let facts = store.liveness_facts(&session(), reviver).expect("facts");
     assert_eq!(
@@ -3808,8 +4095,7 @@ fn m15_a_revival_that_dies_at_once_counts_as_a_failure() {
     );
     assert!(facts.last_failure_ms.is_some(), "the backoff has a start");
     // A fourth revival whose engine ran two minutes before it was lost.
-    let command = revive("revive-5");
-    run(5, command);
+    revival_arm(&store, 5, "revive-5", false);
     admin(&schema)
         .execute(
             "update spawn_events set recorded_at_ms = recorded_at_ms - 120000
@@ -3829,99 +4115,15 @@ fn m15_a_revival_that_dies_at_once_counts_as_a_failure() {
 /// command succeeded and its engine worked. The liveness rule counts none
 /// of them, so it revives at once instead of backing off; revivals that
 /// never got to work are still failures.
-/// An execution's start on the default profile, from `command`.
-fn started_by(command: CommandId) -> EventKind {
-    EventKind::ExecutionStarted {
-        engine: ENGINE.to_string(),
-        workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
-        command_id: command,
-        fork: None,
-        model: ModelProfile::Default,
-        transcript_from: None,
-        launch: None,
-    }
-}
-
 #[test]
 fn a_revival_that_worked_before_it_was_lost_is_not_a_failure() {
     let (store, _schema) = store("revival_progress");
     let reviver = "spawn-supervise";
-    let run = |number: u64, command: CommandId, worked: bool| {
-        let execution = ExecutionId::new(format!("exec_{number}")).expect("valid execution");
-        store
-            .append(lifecycle(
-                &execution,
-                Source::Bridge,
-                &format!("exec_{number}:started"),
-                started_by(command),
-            ))
-            .expect("started");
-        if worked {
-            store
-                .append(lifecycle(
-                    &execution,
-                    Source::Bridge,
-                    &format!("exec_{number}:tool"),
-                    EventKind::ToolCompleted {
-                        tool_use_id: format!("toolu_{number}"),
-                        duration_ms: Some(5),
-                        output_preview: None,
-                    },
-                ))
-                .expect("progress");
-        }
-        store
-            .append(lifecycle(
-                &execution,
-                Source::Bridge,
-                &format!("exec_{number}:ended"),
-                EventKind::ExecutionEnded {
-                    cause: EndCause::Lost,
-                    exit_code: None,
-                    signal: None,
-                    evidence: None,
-                },
-            ))
-            .expect("ended");
-    };
-    let revive = |key: &str| {
-        let command = store
-            .submit(
-                &Principal::new(reviver).expect("valid principal"),
-                &Submission {
-                    action: CommandAction::Resume {
-                        prompt: None,
-                        model: None,
-                    },
-                    ..start(session(), key)
-                },
-            )
-            .expect("submit");
-        let claimed = store
-            .claim("bridge", Duration::from_mins(1))
-            .expect("claim")
-            .expect("the resume");
-        store
-            .finish(&claimed, &Outcome::Succeeded)
-            .expect("the engine launched");
-        command
-    };
-    let first = store
-        .submit(
-            &Principal::new("human").expect("valid"),
-            &start(session(), "first"),
-        )
-        .expect("submit");
-    let claimed = store
-        .claim("bridge", Duration::from_mins(1))
-        .expect("claim")
-        .expect("start");
-    store.finish(&claimed, &Outcome::Succeeded).expect("finish");
-    run(1, first, false);
+    let first = launch_first_start(&store);
+    append_lost_revival(&store, 1, first, false);
     // Three revivals that each worked a unit, then were lost: none failed.
     for attempt in 2..=4 {
-        let command = revive(&format!("revive-{attempt}"));
-        run(attempt, command, true);
+        revival_arm(&store, attempt, &format!("revive-{attempt}"), true);
     }
     let facts = store.liveness_facts(&session(), reviver).expect("facts");
     assert_eq!(
@@ -3931,8 +4133,7 @@ fn a_revival_that_worked_before_it_was_lost_is_not_a_failure() {
     );
     // Revivals after it that never got to work are failures.
     for attempt in 5..=6 {
-        let command = revive(&format!("revive-{attempt}"));
-        run(attempt, command, false);
+        revival_arm(&store, attempt, &format!("revive-{attempt}"), false);
     }
     let facts = store.liveness_facts(&session(), reviver).expect("facts");
     assert_eq!(
@@ -3998,85 +4199,37 @@ fn a_restarted_databases_broken_connection_is_unreachable_and_a_fresh_store_read
 #[test]
 fn dispatch_facts_count_resumes_lost_again_at_once() {
     let (store, schema) = store("facts_resumed_young");
-    let worker = AgentId::new("agent_worker_a").expect("valid agent");
-    let session = SessionId::new("session_worker_a").expect("valid session");
-    let run = |number: u64, command: CommandId| {
-        let execution = ExecutionId::new(format!("exec_{number}")).expect("valid execution");
-        for (key, kind) in [
-            (
-                "started",
-                EventKind::ExecutionStarted {
-                    engine: ENGINE.to_string(),
-                    workspace: WorkspaceId::new("1:/workspaces/1").expect("valid"),
-                    command_id: command,
-                    fork: None,
-                    model: ModelProfile::Default,
-                    transcript_from: None,
-                    launch: None,
-                },
-            ),
-            (
-                "ended",
-                EventKind::ExecutionEnded {
-                    cause: EndCause::Lost,
-                    exit_code: None,
-                    signal: None,
-                    evidence: None,
-                },
-            ),
-        ] {
-            store
-                .append(NewEvent {
-                    agent_id: worker.clone(),
-                    session_id: session.clone(),
-                    ..lifecycle(
-                        &execution,
-                        Source::Bridge,
-                        &format!("exec_{number}:{key}"),
-                        kind,
-                    )
-                })
-                .expect("append");
-        }
-    };
-    let send = |principal: &str, key: &str| {
-        let command = store
-            .submit(
-                &Principal::new(principal).expect("valid principal"),
-                &Submission {
-                    agent_id: worker.clone(),
-                    action: CommandAction::Resume {
-                        prompt: None,
-                        model: None,
-                    },
-                    ..start(session.clone(), key)
-                },
-            )
-            .expect("submit");
-        let claimed = store
-            .claim("bridge", Duration::from_mins(1))
-            .expect("claim")
-            .expect("the command");
-        store
-            .finish(&claimed, &Outcome::Succeeded)
-            .expect("the engine launched");
-        command
-    };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
-    run(1, send("human", "first"));
-    assert_eq!(
-        row()["resumed_young"],
-        serde_json::json!(0),
-        "no resume yet"
+    append_lost_revival_on(
+        &store,
+        "agent_worker_a",
+        "session_worker_a",
+        1,
+        worker_a_resume_launched(&store, "human", "first", None),
+        false,
     );
-    run(2, send("spawn-dispatch", "dispatch-resume-exec_1"));
+    assert_eq!(fact_row(&store)["resumed_young"], json!(0), "no resume yet");
+    append_lost_revival_on(
+        &store,
+        "agent_worker_a",
+        "session_worker_a",
+        2,
+        worker_a_resume_launched(&store, "spawn-dispatch", "dispatch-resume-exec_1", None),
+        false,
+    );
     assert_eq!(
-        row()["resumed_young"],
-        serde_json::json!(1),
+        fact_row(&store)["resumed_young"],
+        json!(1),
         "the resumed engine was lost at once"
     );
     // A later execution that ran two minutes before it was lost.
-    run(3, send("human", "again"));
+    append_lost_revival_on(
+        &store,
+        "agent_worker_a",
+        "session_worker_a",
+        3,
+        worker_a_resume_launched(&store, "human", "again", None),
+        false,
+    );
     admin(&schema)
         .execute(
             "update spawn_events set recorded_at_ms = recorded_at_ms - 120000
@@ -4085,8 +4238,8 @@ fn dispatch_facts_count_resumes_lost_again_at_once() {
         )
         .expect("age all but the last end");
     assert_eq!(
-        row()["resumed_young"],
-        serde_json::json!(0),
+        fact_row(&store)["resumed_young"],
+        json!(0),
         "an engine that stayed up starts the count over"
     );
 }
@@ -4197,7 +4350,6 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     let finish = |(_, claimed, outcome): &(CommandId, spawn_core::command::Claimed, Outcome)| {
         store.finish(claimed, outcome).expect("finish");
     };
-    let row = || store.dispatch_facts().expect("facts")[0].clone();
     let never_ready = || Outcome::Failed("pane never became ready, last state Unknown".to_string());
     let abandoned = "its start failed: pane never became ready, last state Unknown";
 
@@ -4208,8 +4360,8 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     age(1_800_000);
     lose(1, "the engine's terminal is gone");
     assert_eq!(
-        row()["failed_resume"],
-        serde_json::Value::Null,
+        fact_row(&store)["failed_resume"],
+        Value::Null,
         "no resume yet"
     );
 
@@ -4218,17 +4370,17 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     begin(2, resume.0, Ready::Never);
     lose(2, abandoned);
     finish(&resume);
-    let failed = row()["failed_resume"].clone();
+    let failed = fact_row(&store)["failed_resume"].clone();
     assert_eq!(failed["execution_id"], "exec_2", "{failed}");
-    assert_eq!(failed["command_id"], serde_json::json!(resume.0.0));
+    assert_eq!(failed["command_id"], json!(resume.0.0));
     assert_eq!(failed["evidence"], abandoned);
     assert_eq!(
         failed["error"],
         "pane never became ready, last state Unknown"
     );
     assert_eq!(
-        row()["resumed_young"],
-        serde_json::json!(0),
+        fact_row(&store)["resumed_young"],
+        json!(0),
         "its command failed"
     );
 
@@ -4237,7 +4389,7 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     begin(3, again.0, Ready::Never);
     lose(3, abandoned);
     finish(&again);
-    assert_eq!(row()["failed_resume"]["execution_id"], "exec_2");
+    assert_eq!(fact_row(&store)["failed_resume"]["execution_id"], "exec_2");
 
     // One whose engine became ready and stayed up two minutes starts over.
     let fixed = send("human", "fixed", Outcome::Succeeded);
@@ -4246,8 +4398,8 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     age(120_000);
     lose(4, "the engine's terminal is gone");
     assert_eq!(
-        row()["failed_resume"],
-        serde_json::Value::Null,
+        fact_row(&store)["failed_resume"],
+        Value::Null,
         "an engine that stayed up starts over"
     );
 
@@ -4262,11 +4414,11 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     finish(&resume);
     lose(5, "the engine's terminal is gone");
     assert_eq!(
-        row()["failed_resume"],
-        serde_json::Value::Null,
+        fact_row(&store)["failed_resume"],
+        Value::Null,
         "it became ready"
     );
-    assert_eq!(row()["resumed_young"], serde_json::json!(1));
+    assert_eq!(fact_row(&store)["resumed_young"], json!(1));
 
     // A resume lost before ready whose end took two minutes still counts.
     let slow = send("spawn-dispatch", "dispatch-resume-exec_5", never_ready());
@@ -4274,7 +4426,7 @@ fn dispatch_facts_name_the_resume_lost_before_its_engine_became_ready() {
     age(120_000);
     lose(6, abandoned);
     finish(&slow);
-    assert_eq!(row()["failed_resume"]["execution_id"], "exec_6");
+    assert_eq!(fact_row(&store)["failed_resume"]["execution_id"], "exec_6");
 }
 
 #[test]
@@ -4572,7 +4724,7 @@ fn run_concurrent_session_workload(
         expected_events,
     );
 
-    let principal = Principal::new("tester").expect("valid principal");
+    let principal = tester();
     let writer_handles: Vec<_> = writers
         .into_iter()
         .map(|client| {
@@ -4708,24 +4860,15 @@ fn different_sessions_and_missions_append_concurrently_without_blocking() {
 #[test]
 fn xid8_watermark_recovers_out_of_order_lower_id_commit_without_gaps_or_duplicates() {
     let (store, schema) = store("xid8_ooo_lower_id");
-    let reader_url =
-        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
-            .expect("reader url");
-    let reader = PostgresStore::connect_with_options(
-        &reader_url,
-        &spawn_postgres::ConnectOptions::default(),
-    )
-    .expect("reader connect");
+    let reader = reader_store(&schema);
 
     let anchor = store
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_anchor").expect("agent"),
-            session_id: SessionId::new("session_anchor").expect("session"),
-            execution_id: None,
-            source: Source::Observer,
-            source_event_id: None,
-            kind: EventKind::MessageReceived,
-        })
+        .append(observer_event(
+            "agent_anchor",
+            "session_anchor",
+            None,
+            EventKind::MessageReceived,
+        ))
         .expect("anchor append");
     let mut cursor = anchor.record.position;
 
@@ -4761,19 +4904,13 @@ fn xid8_watermark_recovers_out_of_order_lower_id_commit_without_gaps_or_duplicat
     assert!(id_t1 < id_t2, "expected T1 id {id_t1} < T2 id {id_t2}");
 
     // Global reader reads once after T2 commits -> MUST get id_t2 cleanly.
-    let g1 = store.read_global(cursor, 100).expect("read_global 1");
-    let l1 = reader.log_after(cursor, 100).expect("log_after 1");
-    let pos_t2 = GlobalPosition(u64::try_from(id_t2).expect("u64"));
-    assert_eq!(g1.iter().map(|r| r.position).collect::<Vec<_>>(), [pos_t2]);
-    assert_eq!(l1.iter().map(|e| e.position).collect::<Vec<_>>(), [pos_t2]);
+    let pos_t2 = pos_id(id_t2);
+    assert_global_positions(&store, cursor, &[pos_t2], "read_global 1");
+    assert_log_positions(&reader, cursor, &[pos_t2], "log_after 1");
     cursor = pos_t2;
 
     // Now T1 assigns commit_xid > T2's commit_xid, inserts the lower id_t1 row, and commits.
-    t1.execute(
-        "select pg_advisory_xact_lock(1399957401, hashtext('session_a'))",
-        &[],
-    )
-    .expect("t1 session lock");
+    hold_session_append_lock(&mut t1, "session_a", "t1 session lock");
     t1.execute(
         "insert into spawn_agent_sessions (agent_id, session_id)
          values ('agent_a', 'session_a') on conflict do nothing",
@@ -4796,11 +4933,9 @@ fn xid8_watermark_recovers_out_of_order_lower_id_commit_without_gaps_or_duplicat
     t1.commit().expect("t1 commit");
 
     // Global reader reads again after T1 commits -> MUST recover lower id_t1 with zero misses.
-    let pos_t1 = GlobalPosition(u64::try_from(id_t1).expect("u64"));
-    let g2 = store.read_global(cursor, 100).expect("read_global 2");
-    let l2 = reader.log_after(cursor, 100).expect("log_after 2");
-    assert_eq!(g2.iter().map(|r| r.position).collect::<Vec<_>>(), [pos_t1]);
-    assert_eq!(l2.iter().map(|e| e.position).collect::<Vec<_>>(), [pos_t1]);
+    let pos_t1 = pos_id(id_t1);
+    assert_global_positions(&store, cursor, &[pos_t1], "read_global 2");
+    assert_log_positions(&reader, cursor, &[pos_t1], "log_after 2");
     cursor = pos_t1;
 
     // Subsequent read must return empty -> zero duplicates.
@@ -4821,24 +4956,15 @@ fn xid8_watermark_recovers_out_of_order_lower_id_commit_without_gaps_or_duplicat
 #[test]
 fn xid8_watermark_holds_back_higher_xid_while_lower_xid_is_uncommitted() {
     let (store, schema) = store("xid8_xmin_barrier");
-    let reader_url =
-        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
-            .expect("reader url");
-    let reader = PostgresStore::connect_with_options(
-        &reader_url,
-        &spawn_postgres::ConnectOptions::default(),
-    )
-    .expect("reader connect");
+    let reader = reader_store(&schema);
 
     let anchor = store
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_base").expect("agent"),
-            session_id: SessionId::new("session_base").expect("session"),
-            execution_id: None,
-            source: Source::Observer,
-            source_event_id: None,
-            kind: EventKind::MessageReceived,
-        })
+        .append(observer_event(
+            "agent_base",
+            "session_base",
+            None,
+            EventKind::MessageReceived,
+        ))
         .expect("anchor append");
     let cursor = anchor.record.position;
 
@@ -4887,16 +5013,9 @@ fn xid8_watermark_holds_back_higher_xid_while_lower_xid_is_uncommitted() {
 
     t1.commit().expect("t1 commit");
 
-    let p1 = GlobalPosition(u64::try_from(id_1).expect("u64"));
-    let p2 = GlobalPosition(u64::try_from(id_2).expect("u64"));
-    let g = store
-        .read_global(cursor, 100)
-        .expect("read_global after commit");
-    let l = reader
-        .log_after(cursor, 100)
-        .expect("log_after after commit");
-    assert_eq!(g.iter().map(|r| r.position).collect::<Vec<_>>(), [p1, p2]);
-    assert_eq!(l.iter().map(|e| e.position).collect::<Vec<_>>(), [p1, p2]);
+    let (p1, p2) = (pos_id(id_1), pos_id(id_2));
+    assert_global_positions(&store, cursor, &[p1, p2], "read_global after commit");
+    assert_log_positions(&reader, cursor, &[p1, p2], "log_after after commit");
     assert!(store.read_global(p2, 100).expect("tail empty").is_empty());
 }
 
@@ -4955,18 +5074,9 @@ fn assert_early_xid_watermark_held_and_recovered<A, F>(
     ta.commit().expect("ta commit");
     assert!(id_a > id_b);
 
-    let pos_a = GlobalPosition(u64::try_from(id_a).expect("u64"));
-    let pos_b = GlobalPosition(u64::try_from(id_b).expect("u64"));
-    let g = store.read_global(cursor0, 100).expect("rg after commit");
-    let l = reader.log_after(cursor0, 100).expect("la after commit");
-    assert_eq!(
-        g.iter().map(|r| r.position).collect::<Vec<_>>(),
-        [pos_a, pos_b]
-    );
-    assert_eq!(
-        l.iter().map(|e| e.position).collect::<Vec<_>>(),
-        [pos_a, pos_b]
-    );
+    let (pos_a, pos_b) = (pos_id(id_a), pos_id(id_b));
+    assert_global_positions(store, cursor0, &[pos_a, pos_b], "rg after commit");
+    assert_log_positions(reader, cursor0, &[pos_a, pos_b], "la after commit");
     assert!(store.read_global(pos_b, 100).expect("rg tail").is_empty());
     assert!(reader.log_after(pos_b, 100).expect("la tail").is_empty());
 }
@@ -4975,23 +5085,14 @@ fn setup_anchor_and_reader(
     case: &str,
 ) -> (PostgresStore, PostgresStore, ApiSchema, GlobalPosition) {
     let (store, schema) = store(case);
-    let reader_url =
-        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
-            .expect("reader url");
-    let reader = PostgresStore::connect_with_options(
-        &reader_url,
-        &spawn_postgres::ConnectOptions::default(),
-    )
-    .expect("reader connect");
+    let reader = reader_store(&schema);
     let anchor = store
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_anchor").expect("agent"),
-            session_id: SessionId::new("session_anchor").expect("session"),
-            execution_id: None,
-            source: Source::Observer,
-            source_event_id: None,
-            kind: EventKind::MessageReceived,
-        })
+        .append(observer_event(
+            "agent_anchor",
+            "session_anchor",
+            None,
+            EventKind::MessageReceived,
+        ))
         .expect("anchor append");
     let cursor0 = anchor.record.position;
     (store, reader, schema, cursor0)
@@ -5018,30 +5119,14 @@ fn xid8_watermark_holds_back_commit_during_for_update_row_lock_on_spawn_events()
                 .get(0);
             assert_eq!(locked, cursor0_i64);
         },
-        |ta| {
-            ta.query_one(
-                "select out_id from spawn_append(
-                     'agent_a', 'session_a', null, 'observer', 'k_for_upd_a',
-                     '{\"name\":\"message.received\"}'::jsonb)",
-                &[],
-            )
-            .expect("ta append")
-            .get(0)
-        },
+        append_session_a_event("k_for_upd_a"),
     );
 }
 
 #[test]
 fn xid8_watermark_holds_back_commit_during_spawn_commands_for_update_and_spawn_finish() {
     let (store, schema) = store("xid8_for_update_commands");
-    let reader_url =
-        spawn_postgres::role_url_with_passfile(&common::schema_url(&schema), "spawn_reader", None)
-            .expect("reader url");
-    let reader = PostgresStore::connect_with_options(
-        &reader_url,
-        &spawn_postgres::ConnectOptions::default(),
-    )
-    .expect("reader connect");
+    let reader = reader_store(&schema);
 
     let mut setup = admin(&schema);
     let cmd_a: i64 = setup
@@ -5061,7 +5146,7 @@ fn xid8_watermark_holds_back_commit_during_spawn_commands_for_update_and_spawn_f
         )
         .expect("accepted event id")
         .get(0);
-    let cursor0 = GlobalPosition(u64::try_from(accepted_id).expect("u64"));
+    let cursor0 = pos_id(accepted_id);
     drop(setup);
 
     assert_early_xid_watermark_held_and_recovered(
@@ -5129,16 +5214,7 @@ fn xid8_watermark_holds_back_commit_during_bare_pg_current_xact_id_without_relat
                 "bare pg_current_xact_id must hold zero non-AccessShare relation locks"
             );
         },
-        |ta| {
-            ta.query_one(
-                "select out_id from spawn_append(
-                     'agent_a', 'session_a', null, 'observer', 'k_bare_xact_a',
-                     '{\"name\":\"message.received\"}'::jsonb)",
-                &[],
-            )
-            .expect("ta append")
-            .get(0)
-        },
+        append_session_a_event("k_bare_xact_a"),
     );
 }
 
@@ -5160,16 +5236,7 @@ fn xid8_watermark_holds_back_commit_during_create_temp_table_and_insert_before_a
             )
             .expect("create temp table and insert");
         },
-        |ta| {
-            ta.query_one(
-                "select out_id from spawn_append(
-                     'agent_a', 'session_a', null, 'observer', 'k_temp_table_a',
-                     '{\"name\":\"message.received\"}'::jsonb)",
-                &[],
-            )
-            .expect("ta append")
-            .get(0)
-        },
+        append_session_a_event("k_temp_table_a"),
     );
 }
 
@@ -5190,16 +5257,7 @@ fn xid8_watermark_holds_back_commit_during_create_table_in_schema_before_append(
             )
             .expect("create uncommitted table in schema");
         },
-        |ta| {
-            ta.query_one(
-                "select out_id from spawn_append(
-                     'agent_a', 'session_a', null, 'observer', 'k_new_table_a',
-                     '{\"name\":\"message.received\"}'::jsonb)",
-                &[],
-            )
-            .expect("ta append")
-            .get(0)
-        },
+        append_session_a_event("k_new_table_a"),
     );
 }
 
@@ -5225,20 +5283,16 @@ fn init_db_migration_lock_excludes_concurrent_append_without_blocking_other_sche
         .expect("acquire L0 exclusive and assign xid in schema_a");
 
     let appended_b = store_b
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_b").expect("agent"),
-            session_id: SessionId::new("session_b").expect("session"),
-            execution_id: None,
-            source: Source::Observer,
-            source_event_id: Some("k_l0_other_schema".to_string()),
-            kind: EventKind::MessageReceived,
-        })
+        .append(observer_event(
+            "agent_b",
+            "session_b",
+            Some("k_l0_other_schema"),
+            EventKind::MessageReceived,
+        ))
         .expect("schema_b append must not block on schema_a L0");
     let pos_b = appended_b.record.position;
-    let g_b = store_b.read_global(cursor_b, 100).expect("rg schema_b");
-    let l_b = reader_b.log_after(cursor_b, 100).expect("la schema_b");
-    assert_eq!(g_b.iter().map(|r| r.position).collect::<Vec<_>>(), [pos_b]);
-    assert_eq!(l_b.iter().map(|e| e.position).collect::<Vec<_>>(), [pos_b]);
+    assert_global_positions(&store_b, cursor_b, &[pos_b], "rg schema_b");
+    assert_log_positions(&reader_b, cursor_b, &[pos_b], "la schema_b");
     drop(reader_b);
     drop(store_b);
     drop(schema_b);
@@ -5258,33 +5312,7 @@ fn init_db_migration_lock_excludes_concurrent_append_without_blocking_other_sche
     });
 
     let mut watcher = admin(&schema_a_name);
-    let started = std::time::Instant::now();
-    loop {
-        let waiting: bool = watcher
-            .query_one(
-                "select exists (
-                     select 1 from pg_locks l
-                      where l.locktype = 'advisory'
-                        and l.database = (select oid from pg_database where datname = current_database())
-                        and l.classid = 1399957400::oid
-                        and l.objsubid = 2
-                        and l.objid = quote_ident($1)::regnamespace
-                        and l.mode = 'ShareLock'
-                        and not l.granted
-                 )",
-                &[&schema_a_name],
-            )
-            .expect("poll L0 waiter")
-            .get(0);
-        if waiting {
-            break;
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "concurrent spawn_append never waited on L0 exclusive lock"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for_l0_lock_waiter(&mut watcher, &schema_a_name, "spawn_append");
     assert!(
         !appender.is_finished(),
         "concurrent spawn_append must remain blocked until L0 migration commits"
@@ -5292,11 +5320,9 @@ fn init_db_migration_lock_excludes_concurrent_append_without_blocking_other_sche
 
     mig_tx.commit().expect("commit L0 migration");
     let id_a = appender.join().expect("join blocked appender");
-    let pos_a = GlobalPosition(u64::try_from(id_a).expect("u64"));
-    let g_a = store_a.read_global(cursor_a, 100).expect("rg schema_a");
-    let l_a = reader_a.log_after(cursor_a, 100).expect("la schema_a");
-    assert_eq!(g_a.iter().map(|r| r.position).collect::<Vec<_>>(), [pos_a]);
-    assert_eq!(l_a.iter().map(|e| e.position).collect::<Vec<_>>(), [pos_a]);
+    let pos_a = pos_id(id_a);
+    assert_global_positions(&store_a, cursor_a, &[pos_a], "rg schema_a");
+    assert_log_positions(&reader_a, cursor_a, &[pos_a], "la schema_a");
 }
 
 fn collect_rs_paths(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -5631,28 +5657,11 @@ fn assert_sql_shard_parity(client: &mut Client, sessions: &[SessionId]) {
     }
 }
 
-fn start_for(agent_name: &str, submission_session: SessionId, key: &str) -> Submission {
-    Submission {
-        agent_id: AgentId::new(agent_name).expect("valid agent"),
-        session_id: submission_session,
-        idempotency_key: IdempotencyKey::new(key).expect("valid key"),
-        action: CommandAction::Start {
-            engine: ENGINE.to_string(),
-            prompt: "hello".to_string(),
-            parent_session_id: None,
-            from: None,
-            model: None,
-            charter: None,
-            model_label: None,
-        },
-    }
-}
-
 #[test]
 fn sharded_claim_matches_rust_ownership_across_1050_sessions() {
     let (store, schema) = store("shard_parity");
     let mut client = admin(&schema);
-    let principal = Principal::new("tester").expect("principal");
+    let principal = tester();
     let sessions = build_parity_sessions(1_050);
     assert_sql_shard_parity(&mut client, &sessions);
 
@@ -5661,7 +5670,7 @@ fn sharded_claim_matches_rust_ownership_across_1050_sessions() {
         let cmd_id = store
             .submit(
                 &principal,
-                &start_for(
+                &start_as(
                     &format!("agent_parity_{idx}"),
                     sess.clone(),
                     &format!("parity-{idx}"),
@@ -5704,7 +5713,7 @@ fn sharded_claim_matches_rust_ownership_across_1050_sessions() {
             "unexpected error for {idx}/{total}: {err}"
         );
     }
-    let mut reader = common::as_login(&schema, "spawn_reader");
+    let mut reader = reader(&schema);
     let reader_err = reader
         .query_opt(
             "select out_id from spawn_claim_shard('w', 60000, 0, 2)",
@@ -5722,38 +5731,27 @@ fn shard_zero_claims_owned_command_behind_1025_foreign_commands_in_one_tick() {
     let (store, schema) = store("shard_1025");
     let store = Arc::new(store);
     let mut client = admin(&schema);
-    let principal = Principal::new("tester").expect("principal");
+    let principal = tester();
     let shard_zero = BridgeShard::partition(0, 2).expect("0/2");
     let shard_one = BridgeShard::partition(1, 2).expect("1/2");
 
-    let mut foreign_ids = Vec::with_capacity(1_025);
-    let mut n: u64 = 1;
-    while foreign_ids.len() < 1_025 {
-        let sid = SessionId::new(format!("session_pg1025_{n:05}")).expect("session");
-        let agent_name = format!("agent_pg1025_{n:05}");
-        n += 1;
-        if shard_one.owns_session(&sid) {
-            let id = store
-                .submit(
-                    &principal,
-                    &start_for(&agent_name, sid, &format!("pg-foreign-{n}")),
-                )
-                .expect("submit foreign");
-            foreign_ids.push(id);
-        }
-    }
-    let (target_agent, target_session) = loop {
-        let sid = SessionId::new(format!("session_pg1025_{n:05}")).expect("session");
-        let agent_name = format!("agent_pg1025_{n:05}");
-        n += 1;
-        if shard_zero.owns_session(&sid) {
-            break (agent_name, sid);
-        }
-    };
+    let (foreign_ids, n) = seed_generated_foreign_commands(
+        &store,
+        &principal,
+        "session_pg1025",
+        "pg-foreign",
+        1,
+        shard_one,
+        1_025,
+        1,
+        "submit foreign",
+    );
+    let (target_agent, target_session, _n) =
+        generated_owned_session("session_pg1025", n, shard_zero);
     let target_cmd_id = store
         .submit(
             &principal,
-            &start_for(&target_agent, target_session, "pg-owned-tail"),
+            &start_as(&target_agent, target_session, "pg-owned-tail"),
         )
         .expect("submit owned");
 
@@ -5802,14 +5800,11 @@ fn shard_zero_claims_owned_command_behind_1025_foreign_commands_in_one_tick() {
 fn spawn_claim_shard_respects_exclusive_l0_migration_lock() {
     let _budget = ApiBudgetGuard::exclusive();
     let (store, schema) = store("l0_claim_shard");
-    let principal = Principal::new("tester").expect("principal");
+    let principal = tester();
     let shard_zero = BridgeShard::partition(0, 2).expect("0/2");
-    let session = (1..1_000_u64)
-        .map(|n| SessionId::new(format!("session_l0_shard_{n}")).expect("session"))
-        .find(|sid| shard_zero.owns_session(sid))
-        .expect("0/2 session");
+    let session = shard_session(shard_zero, "session_l0_shard", "0/2 session");
     let expected_id = store
-        .submit(&principal, &start_for("agent_l0_shard", session, "l0-key"))
+        .submit(&principal, &start_as("agent_l0_shard", session, "l0-key"))
         .expect("submit command");
     drop(store);
 
@@ -5841,33 +5836,7 @@ fn spawn_claim_shard_respects_exclusive_l0_migration_lock() {
     });
 
     let mut watcher = admin(&schema_name);
-    let started = std::time::Instant::now();
-    loop {
-        let waiting: bool = watcher
-            .query_one(
-                "select exists (
-                     select 1 from pg_locks l
-                      where l.locktype = 'advisory'
-                        and l.database = (select oid from pg_database where datname = current_database())
-                        and l.classid = 1399957400::oid
-                        and l.objsubid = 2
-                        and l.objid = quote_ident($1)::regnamespace
-                        and l.mode = 'ShareLock'
-                        and not l.granted
-                 )",
-                &[&schema_name],
-            )
-            .expect("poll L0 waiter")
-            .get(0);
-        if waiting {
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "concurrent spawn_claim_shard never waited on L0 exclusive lock"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_l0_lock_waiter(&mut watcher, &schema_name, "spawn_claim_shard");
     assert!(
         !claimer.is_finished(),
         "concurrent spawn_claim_shard must stay blocked until L0 migration commits"
@@ -5975,24 +5944,21 @@ fn assert_idle_shard_explain_zero_scan(client: &mut Client) {
 fn idle_shard_empty_claim_uses_partial_shard_index_without_scanning_foreign_backlog() {
     let _budget = ApiBudgetGuard::exclusive();
     let (store, schema) = store("idle_shard_index");
-    let principal = Principal::new("tester").expect("principal");
+    let principal = tester();
     let shard_zero = BridgeShard::partition(0, 2).expect("0/2");
     let shard_one = BridgeShard::partition(1, 2).expect("1/2");
 
-    let mut foreign_count = 0_usize;
-    let mut seq = 0_u64;
-    while foreign_count < 1_025 {
-        let sid = SessionId::new(format!("session_idle_idx_{seq:05}")).expect("session");
-        let agent = format!("agent_idle_idx_{seq:05}");
-        let idemp = format!("idle-foreign-{seq}");
-        seq += 1;
-        if shard_one.owns_session(&sid) {
-            store
-                .submit(&principal, &start_for(&agent, sid, &idemp))
-                .expect("submit 1/2");
-            foreign_count += 1;
-        }
-    }
+    let (_, seq) = seed_generated_foreign_commands(
+        &store,
+        &principal,
+        "session_idle_idx",
+        "idle-foreign",
+        0,
+        shard_one,
+        1_025,
+        0,
+        "submit 1/2",
+    );
 
     let _own0 = store
         .recover_worker_for_shard("idle-s0", shard_zero)
@@ -6010,18 +5976,12 @@ fn idle_shard_empty_claim_uses_partial_shard_index_without_scanning_foreign_back
     );
     assert_idle_shard_explain_zero_scan(&mut client);
 
-    let (owned_agent, owned_session) = loop {
-        let sid = SessionId::new(format!("session_idle_idx_{seq:05}")).expect("session");
-        let agent = format!("agent_idle_idx_{seq:05}");
-        seq += 1;
-        if shard_zero.owns_session(&sid) {
-            break (agent, sid);
-        }
-    };
+    let (owned_agent, owned_session, _seq) =
+        generated_owned_session("session_idle_idx", seq, shard_zero);
     let owned_id = store
         .submit(
             &principal,
-            &start_for(&owned_agent, owned_session, "idle-owned-0"),
+            &start_as(&owned_agent, owned_session, "idle-owned-0"),
         )
         .expect("submit 0/2 after topology");
     let tag_row = client
@@ -6051,12 +6011,7 @@ fn assert_sigkill_pruning_and_reshard(
     use spawn_core::port::StoreError;
 
     let mut client = admin(schema);
-    let store_kill = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        schema,
-        &spawn_postgres::testing::test_connect_options(),
-    )
-    .expect("connect store_kill");
+    let store_kill = store_in_schema(schema, "connect store_kill");
     let own_kill = store_kill
         .recover_worker_for_shard("pg-kill-1", shard_one)
         .expect("recover before simulated kill");
@@ -6145,27 +6100,14 @@ fn sharded_bridge_rejects_mixed_totals_duplicate_slots_and_missing_shards_fail_c
     let _budget = ApiBudgetGuard::exclusive();
     let (store_a, schema) = store("shard_guards");
     let store_a = Arc::new(store_a);
-    let store_b = Arc::new(
-        PostgresStore::connect_in_schema_with_options(
-            &url(),
-            schema.name(),
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("connect store_b"),
-    );
+    let store_b = Arc::new(store_in_schema(schema.name(), "connect store_b"));
     let shard_zero = BridgeShard::partition(0, 2).expect("0/2");
     let shard_one = BridgeShard::partition(1, 2).expect("1/2");
     let shard_four = BridgeShard::partition(0, 4).expect("0/4");
-    let principal = Principal::new("tester").expect("principal");
-    let s0_session = (1..1_000_u64)
-        .map(|n| SessionId::new(format!("session_pg_guard_{n}")).expect("session"))
-        .find(|sid| shard_zero.owns_session(sid))
-        .expect("0/2 session");
+    let principal = tester();
+    let s0_session = shard_session(shard_zero, "session_pg_guard", "0/2 session");
     let _cmd = store_a
-        .submit(
-            &principal,
-            &start_for("agent_guard", s0_session, "guard-k1"),
-        )
+        .submit(&principal, &start_as("agent_guard", s0_session, "guard-k1"))
         .expect("submit");
 
     let host = Arc::new(MemoryStore::new("pg-guard-host", Arc::new(SystemClock)));
@@ -6236,24 +6178,20 @@ fn concurrent_first_claim_with_mixed_shard_totals_rejects_cleanly_without_deadlo
 
     let _budget = ApiBudgetGuard::exclusive();
     let shard_zero_of_2 = BridgeShard::partition(0, 2).expect("0/2");
-    let principal = Principal::new("tester").expect("principal");
+    let principal = tester();
 
     for round in 0..4_u32 {
         let (store_a, schema) = store(&format!("concurrent_first_claim_{round}"));
-        let store_b = PostgresStore::connect_in_schema_with_options(
-            &url(),
-            schema.name(),
-            &spawn_postgres::testing::test_connect_options(),
-        )
-        .expect("connect store_b");
-        let session = (1..1_000_u64)
-            .map(|n| SessionId::new(format!("session_conc_{round}_{n}")).expect("session"))
-            .find(|sid| shard_zero_of_2.owns_session(sid))
-            .expect("0/2 session");
+        let store_b = store_in_schema(schema.name(), "connect store_b");
+        let session = shard_session(
+            shard_zero_of_2,
+            &format!("session_conc_{round}"),
+            "0/2 session",
+        );
         let _cmd = store_a
             .submit(
                 &principal,
-                &start_for("agent_conc", session, &format!("conc-k-{round}")),
+                &start_as("agent_conc", session, &format!("conc-k-{round}")),
             )
             .expect("submit open command before topology initialization");
 
