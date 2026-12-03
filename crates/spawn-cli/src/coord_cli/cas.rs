@@ -9,6 +9,7 @@
 //! record that is evicted is written again from the log
 //! ([`super::show`]).
 
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -152,7 +153,10 @@ impl ContextCas {
     }
 
     /// The digests task `task`'s pin names; none when it has no pin. A line
-    /// that does not parse pins nothing, as the store reads it.
+    /// that does not parse pins nothing, as the store reads it. What a
+    /// test reads of a pin; the store itself unions a pin under its own
+    /// lock ([`Store::pin_add`]).
+    #[cfg(test)]
     pub(crate) fn pinned(&self, task: i64) -> Result<BTreeSet<Digest>, String> {
         let path = self.pin_path(task);
         match std::fs::read_to_string(&path) {

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use spawn_core::node_proto::VERSION;
-use spawn_core::node_proto::agent::{Attendance, read_grant};
+use spawn_core::node_proto::agent::{Attendance, read_grant, supports_context_pack};
 use spawn_core::node_proto::codec::is_lower_hex;
 use spawn_core::node_proto::grant::{
     AgentInputs, AgentWorkspace, Grant, GrantInputs, JobKind, PromptMode, TMPFS_MB, is_engine,
@@ -759,6 +759,7 @@ fn resolve_explicit_recovery_target(
     base_commit: Option<&str>,
     excluded_nodes: &[String],
     currently_leased_origin: Option<&str>,
+    needs_context_pack: bool,
 ) -> Result<String, String> {
     let node = nodes
         .iter()
@@ -790,6 +791,17 @@ fn resolve_explicit_recovery_target(
     }
     let mut candidate = node_v1_to_candidate(node, engine)
         .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+    // Phase 2A: an explicit target is held to the same context-pack gate as
+    // a ranked one. A node older than Phase 2A unpacks no pack, so it would
+    // run the recovered turn without the task's contract. Refuse it here,
+    // before any SQL/fence, exactly as `spawn_node_admits` refuses the grant.
+    if needs_context_pack && !supports_context_pack(&candidate.spec) {
+        return Err(format!(
+            "target node {wanted:?} ({node_id}) unpacks no context pack \
+             (versions[context-pack] != 1) and job {old_job_id} carries one; \
+             refusing to recover onto it"
+        ));
+    }
     // R7-1: the old job's own live lease occupies this origin's last engine
     // slot. Credit that one held slot so the closed rank gate (which requires
     // `free_engine_slots > 0` for a NEW placement) admits the lease-holding
@@ -991,9 +1003,18 @@ fn recover_report_with_confirm(
                 .is_none_or(|id| !excluded.iter().any(|excluded_id| excluded_id == id))
         })
         .collect();
+    // Phase 2A: a job whose inputs name a context pack
+    // (`inputs.context_digest`) is granted only to a node that unpacks one
+    // (`versions["context-pack"] == "1"`, the gate `spawn_node_admits`
+    // applies to every grant). A node older than Phase 2A would fetch no
+    // pack and run the recovered turn without the task's contract, so it is
+    // never a recovery candidate for such a job; a job carrying no pack
+    // ranks every node of the cell exactly as before.
+    let needs_context_pack = old_job.spec["inputs"]["context_digest"].is_string();
     let mut candidates: Vec<NodeCandidate> = cell_nodes
         .iter()
         .filter_map(|node| node_v1_to_candidate(node, engine))
+        .filter(|candidate| !needs_context_pack || supports_context_pack(&candidate.spec))
         .collect();
     let ckpt_state = ckpt_row.as_ref().map(checkpoint_row_to_state).transpose()?;
     let origin_id = ckpt_state
@@ -1162,6 +1183,7 @@ fn recover_report_with_confirm(
             old_job.base_commit.as_deref(),
             excluded,
             currently_leased_origin,
+            needs_context_pack,
         )?),
         None => None,
     };
@@ -2245,6 +2267,88 @@ mod tests {
         assert_eq!(
             agent::eligible(&older, "claude", Attendance::Unattended),
             Ok(())
+        );
+    }
+
+    /// Phase 2A recovery: a job carrying a context pack is recovered only
+    /// onto a node that unpacks one. The planner's candidates drop a node
+    /// older than Phase 2A (agent runtime 2, jail and sandbox label and all,
+    /// but no `versions["context-pack"]`), and an explicit `--target-node`
+    /// naming it is refused before any SQL; the same job carrying no pack
+    /// recovers onto it exactly as before. `rank_nodes_for_agent` itself is
+    /// pack-blind (it reads `agent::eligible`), which is why the recovery
+    /// seam applies the gate.
+    #[test]
+    fn recovery_takes_a_pack_bearing_job_only_to_a_node_that_unpacks_one() {
+        let linux = [SANDBOX_LABEL, "os:linux"];
+        let packing =
+            serde_json::to_value(spec_of("n252", 12, 8, &linux, &PROBED)).expect("a spec");
+        let older =
+            serde_json::to_value(spec_of("n199", 12, 8, &linux, &PROBED[..4])).expect("a spec");
+        let packing_id = "a".repeat(64);
+        let older_id = "b".repeat(64);
+        let nodes = vec![
+            health_node_fixture(
+                &packing_id,
+                "n252",
+                NodeStatus::Active,
+                false,
+                false,
+                false,
+                Some(packing),
+            ),
+            health_node_fixture(
+                &older_id,
+                "n199",
+                NodeStatus::Active,
+                false,
+                false,
+                false,
+                Some(older),
+            ),
+        ];
+        // What `recover_report` ranks: the cell's candidates, filtered by
+        // whether the old job carries a pack of its own.
+        let ranked = |needs_context_pack: bool| -> Vec<String> {
+            nodes
+                .iter()
+                .filter_map(|node| super::node_v1_to_candidate(node, "claude"))
+                .filter(|candidate| {
+                    !needs_context_pack || agent::supports_context_pack(&candidate.spec)
+                })
+                .map(|candidate| candidate.name.clone())
+                .collect()
+        };
+        assert_eq!(ranked(false), ["n252", "n199"], "no pack ranks both");
+        assert_eq!(
+            ranked(true),
+            ["n252"],
+            "a pack ranks the node that unpacks it"
+        );
+        // The same gate on an explicit `--target-node`, before any SQL.
+        let explicit = |wanted: &str, needs_context_pack: bool| {
+            super::resolve_explicit_recovery_target(
+                &nodes,
+                wanted,
+                "agent-with-a-pack-01",
+                "c0",
+                "claude",
+                Attendance::Unattended,
+                Some(BASE),
+                &[],
+                None,
+                needs_context_pack,
+            )
+        };
+        let refused = explicit("n199", true).expect_err("the older node is refused");
+        assert!(refused.contains("unpacks no context pack"), "{refused}");
+        assert_eq!(
+            explicit("n199", false).expect("a job with no pack, as before"),
+            older_id
+        );
+        assert_eq!(
+            explicit("n252", true).expect("the node that unpacks one"),
+            packing_id
         );
     }
 
