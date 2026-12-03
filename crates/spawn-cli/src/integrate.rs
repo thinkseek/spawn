@@ -2054,6 +2054,10 @@ pub(crate) struct AgentBase {
     pub(crate) repo: String,
     pub(crate) base: String,
     pub(crate) baseline: spawn_core::node_proto::grant::ArtifactUrl,
+    /// How the source's moved `main` was folded into this revision base
+    /// (always [`crate::remote_main_sync::MainSync::UpToDate`] for a new
+    /// task); rendered into the dispatch prompt.
+    pub(crate) main_sync: crate::remote_main_sync::MainSync,
 }
 
 /// The repository's name a node's mirror has for the source mirror at
@@ -2094,23 +2098,33 @@ pub(crate) fn publish_agent_base(
     let path = mirror.to_string_lossy().to_string();
     let tip = sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
         .map_err(|error| error.to_string())?;
-    // The base is read, and checked, under one hold of the mirror while it
-    // is a mirror of its own ([`sources::hold_safe_mirror`]), taken once
-    // the fetches above (which hold it themselves) are done: no
-    // publication swaps it between the reads.
+    // The base is read, merged and checked under one hold of the mirror
+    // while it is a mirror of its own ([`sources::hold_safe_mirror`]),
+    // taken once the fetches above (which hold it themselves) are done: no
+    // publication swaps it between the reads, and the revision merge's
+    // fetch/publish of the dedicated base ref happens under the same hold.
     let hold = sources::hold_safe_mirror(&mirror).map_err(|error| error.to_string())?;
-    let base = match tip {
-        Some(tip) if revise => tip,
-        None if revise => return Err(format!("{source} has no spawn/{agent} to revise")),
-        tip => {
-            let main = git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?
-                .trim()
-                .to_string();
-            match tip {
-                Some(tip) if !crate::agent_jobs::is_ancestor(&path, &tip, &main)? => tip,
-                _ => main,
-            }
-        }
+    let main = git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?
+        .trim()
+        .to_string();
+    let (base, main_sync) = if revise {
+        // A revision starts from the agent's recorded branch tip, which
+        // must exist; fold the source's moved `main` into that base so the
+        // node's session starts on current main (clean merge, or a
+        // controller-committed marked merge the prompt tells the agent to
+        // resolve).
+        let tip = tip.ok_or_else(|| format!("{source} has no spawn/{agent} to revise"))?;
+        crate::remote_main_sync::prepare_revision_base(root, &mirror, source, agent, &tip, &main)?
+    } else {
+        // A new task keeps the historical selection: the agent's branch
+        // head when it holds work main does not (ahead of it, or apart
+        // after main moved on), else current main. A first delivery has no
+        // sync block.
+        let base = match tip {
+            Some(tip) if !crate::agent_jobs::is_ancestor(&path, &tip, &main)? => tip,
+            _ => main,
+        };
+        (base, crate::remote_main_sync::MainSync::UpToDate)
     };
     gate::validate_revision("base", &base)?;
     if let Some(commit) = returned
@@ -2133,6 +2147,7 @@ pub(crate) fn publish_agent_base(
         repo: remote::repo_slug(&mirror),
         base,
         baseline: published.url(spawn_core::node_proto::grant::ArtifactRole::BaselineBundle),
+        main_sync,
     })
 }
 
@@ -2902,6 +2917,10 @@ struct Integrator {
     /// (once, at the first pass, before any judging of this integrator
     /// starts; only with the primary path on).
     remote_reclaimed: std::cell::Cell<bool>,
+    /// Per-task backoff and cap-exhaustion state for the automatic
+    /// re-dispatch of unattended remote `revise` tasks, advanced once per
+    /// pass in [`Integrator::pass_on`].
+    redispatch: RefCell<crate::remote_redispatch::RedispatchState>,
 }
 
 /// A drain: no gate, owner judging or base warm starts any more; the
@@ -3317,6 +3336,7 @@ impl Integrator {
             drain: RefCell::new(None),
             unlanded: std::cell::Cell::new(false),
             remote_reclaimed: std::cell::Cell::new(false),
+            redispatch: RefCell::new(crate::remote_redispatch::RedispatchState::default()),
         }
     }
 
@@ -4260,6 +4280,19 @@ impl Integrator {
         // The remote agents' returns (AR-5C §3.5), every pass while a
         // remote spool is configured (shared directories or the bridge).
         crate::agent_jobs::collect_from_env(store, &self.judge.root);
+        // Unattended remote `revise` tasks the judging sent back are
+        // re-dispatched through the same delivery path as `spawn task
+        // remote`, preserving the prior engine/model/timeout; per-key
+        // backoff and the revision cap keep a broken task from spinning.
+        // This never errors the pass: every failure is logged and retried.
+        {
+            let mut redispatch_state = self.redispatch.borrow_mut();
+            crate::remote_redispatch::redispatch_revisions_from_env(
+                store,
+                &self.judge.root,
+                &mut redispatch_state,
+            );
+        }
         steps
     }
 
@@ -6149,10 +6182,25 @@ impl Judge {
                     "integrate: task {}: main into its workspace: {merge:?}",
                     task.id
                 );
-                return gated(
-                    "conflict",
-                    json!({"note": main_merge::conflict_note(main, &merge), "merge": merge.kind()}),
-                );
+                // A remote task's main fold already happened at dispatch and
+                // its prompt carries the sync block; the local-workspace
+                // merge (normally `NotMounted` for a node session) must not
+                // append the resident-worker paragraph.
+                let remote_job = store
+                    .task_remote_facts(task.id)
+                    .map_err(|error| error.to_string())?
+                    .and_then(|facts| {
+                        facts
+                            .get("remote_job")
+                            .and_then(Value::as_str)
+                            .filter(|job| !job.is_empty())
+                            .map(str::to_string)
+                    });
+                let note = match remote_job {
+                    Some(_) => main_merge::conflict_note_remote(main, &merge),
+                    None => main_merge::conflict_note(main, &merge),
+                };
+                return gated("conflict", json!({"note": note, "merge": merge.kind()}));
             };
             if let Err(error) = gate::validate_revision("candidate", &candidate) {
                 return gated("aborted", aborted(&GateFailure::Parameter(error)));

@@ -103,6 +103,8 @@ mod provenance;
 mod push;
 mod recover;
 mod remote_agent;
+mod remote_main_sync;
+mod remote_redispatch;
 mod resolve;
 mod rewrite_guard;
 mod runtime;
