@@ -156,6 +156,12 @@ pub(in crate::serve) enum ActionSubject {
         alert_kind: String,
         subject: String,
         text: String,
+        /// The owner's verdict when this alert was already judged
+        /// (`right`/`false`/`stale`/`duplicate`). Absent (or blank) means
+        /// still judgeable. Skipped in the JSON when `None` so the
+        /// home-answer parity fixture stays byte-stable (R2 P1-5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<String>,
     },
     /// A prompt on a live pane, with answers.
     Prompt {
@@ -490,6 +496,11 @@ fn alerts(sources: &Sources, halted_missions: &BTreeSet<String>) -> Vec<HomeActi
                     alert_kind: kind.to_string(),
                     subject: subject.to_string(),
                     text: text(alert, "text").unwrap_or_default().to_string(),
+                    // R2 P1-5: carry the owner's verdict to the web triage
+                    // layer; a whitespace-only value is no verdict.
+                    verdict: text(alert, "verdict")
+                        .filter(|value| !value.trim().is_empty())
+                        .map(str::to_string),
                 },
                 capability: session_capability(session, command),
             })

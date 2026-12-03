@@ -6,6 +6,7 @@ import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
 import type { VirtualRange } from "../../framework/virtualList.ts";
+import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import { clockTime, formatDuration } from "../../format";
 import {
@@ -339,6 +340,14 @@ export function MissionTimeline({
     () => new Map(rows.list.map((row, index) => [row.key, index])),
     [rows],
   );
+  // Stable-key scroll preservation (#472): folding/expanding a lane or
+  // section and live row updates change heights above the viewport; the
+  // anchored row stays put across the commit.
+  const keyAnchor = useKeyScrollAnchor<string>();
+  const rowKeys = useMemo(() => rows.list.map((row) => row.key), [rows]);
+  useLayoutEffect(() => {
+    keyAnchor.restore(scrollRef.current, rowKeys, layout);
+  }, [keyAnchor, rowKeys, layout]);
   const revealRow = useCallback(
     (row: Row) => {
       const element = scrollRef.current;
@@ -347,8 +356,12 @@ export function MissionTimeline({
       if (index === undefined) return;
       const target = scrollTopForIndex(layout, index, element.scrollTop, element.clientHeight);
       if (target !== null) element.scrollTop = target;
+      // The programmatic reveal is itself the new anchor: the restore effect
+      // after the selection commit must not pull the list back to the old
+      // scroll position.
+      keyAnchor.capture(element, rowKeys, layout);
     },
-    [layout, rowIndexByKey],
+    [layout, rowIndexByKey, keyAnchor, rowKeys],
   );
   // Rows carry a title beside the id, so the label column grows on wide screens.
   const labelW = width < 640 ? 132 : width >= 1200 ? 330 : 236;
@@ -665,6 +678,7 @@ export function MissionTimeline({
                 scrollRef={scrollRef}
                 contentRef={rowsRef}
                 scrollClassName="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6"
+                onScroll={(event) => keyAnchor.handleScroll(event, rowKeys, layout)}
                 emptyContent={
                   <p className="px-5 py-10 text-center text-caption text-faint-foreground">
                     {tr(locale, "没有符合筛选条件的任务", "No task matches these filters")}

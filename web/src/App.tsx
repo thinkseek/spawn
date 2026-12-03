@@ -46,7 +46,7 @@ import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missio
 import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
-import { fetchHome, peekHome } from "./homeApi";
+import { useHomePoll } from "./homeResource";
 import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
@@ -410,14 +410,12 @@ function DashboardShell({
     },
   );
   // Home's one read model (`GET /api/home`): Home draws it, and the
-  // sidebar's badge is its `act_count`, so the two never disagree. Polled in
-  // every view, fast while Home shows; the live stream's events read it at
-  // once.
-  const home = usePoll("home", fetchHome, view === "fleet" ? 5_000 : 15_000, {
-    live: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
-    checked: true,
-    initial: peekHome,
-  });
+  // sidebar's badge is its `act_count`, so the two never disagree. It is
+  // adopted onto the shared ResourceStore singleton (#472): ETag/304 and
+  // sessionStorage seed go through api.ts's `reads`, the six Home topics
+  // wake it from the live stream, and the cadence switches fast (Overview)
+  // vs slow (every other view). The returned PollResult shape is unchanged.
+  const home = useHomePoll(view === "fleet" ? 5_000 : 15_000);
   // The board and the dispatcher's view (which agents are escalated) are
   // read fast only where they are shown: the Agents and Show views, and
   // Home's agent drawer. Elsewhere they keep the names and marks true, 5x
