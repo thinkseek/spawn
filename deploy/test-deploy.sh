@@ -42,8 +42,13 @@
 # (objective 037): a binary that can drain is drained before the stop, and
 # the stop follows within the unit's restart delay; a binary that cannot is
 # never asked (no --drain, no SIGUSR1); a binary whose gates run in units of
-# their own (gate v2 step 2) is stopped at once, never drained, and the
-# deploy says its gates keep running; a drain past SPAWN_DEPLOY_DRAIN_SECS
+# their own (gate v2 step 2) is stopped with a plain `systemctl --user stop
+# spawn-integrate` only: the same SIGTERM is the integrator's graceful drain
+# (KillMode=mixed, SPAWN_INTEGRATE_TERM=drain) under a hold sized
+# SPAWN_DEPLOY_DRAIN_SECS+600 (clamped 86400), never SIGKILL-first, and the
+# deploy says its gates keep running; if the strict MainPID/marker read drifts
+# or the unit is inactive at the stop decision the deploy refuses before any
+# stop/kill; a drain past SPAWN_DEPLOY_DRAIN_SECS
 # or one that fails falls back to the stop and the deploy goes on, the
 # owner's hold released; so does a drain that ignores TERM (timeout's
 # --kill-after, status 137); an integrator whose own bound
@@ -1794,6 +1799,174 @@ check "sync_node_edge_env is a no-op when spawn.env has no SPAWN_SERVE_TOKEN (st
 p2_reset_state
 rm -rf "$p2"
 
+# ===========================================================================
+# R5 static contract (always runs: no PG URL and no web/node_modules needed).
+# Pins the Round 5 CR fixes in deploy/deploy.sh and systemd/README.md by
+# exact text and ordering; the behavioral teeth live in the heavy suite
+# below (R5 section) and in the dedicated fast harness.
+# ===========================================================================
+r5_deploy="$repo/deploy/deploy.sh"
+r5_readme="$repo/deploy/systemd/README.md"
+
+# Extract a top-level `name() { ... }` function body (the closing brace is
+# column 0) to a temp file; callers grep/awk it.
+r5_func_body() { # <function-name> <out-file>
+  awk -v fn="$1" '
+    index($0, fn "() {") == 1 { in_fn=1; print; next }
+    in_fn { print; if ($0 == "}") { exit } }
+  ' "$r5_deploy" >"$2"
+}
+r5_tmpd=$(mktemp -d "${TMPDIR:-/tmp}/spawn-r5-static.XXXXXX")
+# NOTE: the framework's `trap cleanup EXIT` above owns the EXIT trap; remove
+# this block's temp dir explicitly at the end of the static section.
+
+# --- R5-5: the owned-hold failure hint suggests the exact CAS release ------
+check "R5-5 owned-hold hint format carries --source/--expect-hold" \
+  grep -qF 'spawn mission release --source %s --expect-hold %s' "$r5_deploy"
+check "R5-5 owned-hold printf passes deploy_hold_id as the expect-hold arg" \
+  grep -qF '"$missions" "$deploy_hold_id" >&2' "$r5_deploy"
+
+# --- R5-2: on_exit ordering: export/cutover rm -> failure restart block ->
+# release_hold -> four .staged rm -> record_finished ------------------------
+r5_oe_start=$(grep -n '^on_exit() {' "$r5_deploy" | head -1 | cut -d: -f1)
+r5_oe_end=$(awk -v s="$r5_oe_start" 'NR>=s && $0=="}" { print NR; exit }' "$r5_deploy")
+r5_oe_line() { # <fixed substring> -> first absolute line in on_exit or empty
+  awk -v s="$r5_oe_start" -v e="$r5_oe_end" -v pat="$1" \
+    'NR>=s && NR<=e && index($0,pat) { print NR; exit }' "$r5_deploy"
+}
+r5_oe_export=$(r5_oe_line 'rm -rf "$export_dir"')
+r5_oe_cutover=$(r5_oe_line 'rm -rf "$cutover_dir"')
+r5_oe_failblock=$(r5_oe_line 'if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]')
+r5_oe_complete=$(r5_oe_line 'complete_pending')
+r5_oe_release=$(r5_oe_line 'release_hold')
+r5_oe_stagedrm=$(r5_oe_line 'rm -rf "$live/bin/spawn.staged"')
+r5_oe_record=$(r5_oe_line 'record_finished "$status"')
+check "R5-2 on_exit has every ordered step" \
+  bash -c 'for v in "$1" "$2" "$3" "$4" "$5" "$6" "$7"; do [ -n "$v" ] || exit 1; done' \
+  _ "$r5_oe_export" "$r5_oe_cutover" "$r5_oe_failblock" "$r5_oe_complete" \
+  "$r5_oe_release" "$r5_oe_stagedrm" "$r5_oe_record"
+check "R5-2 on_exit: export/cutover cleanup precedes the failure block" \
+  bash -c '[ "$1" -lt "$3" ] && [ "$2" -lt "$3" ]' \
+  _ "$r5_oe_export" "$r5_oe_cutover" "$r5_oe_failblock"
+check "R5-2 on_exit: failure block precedes release_hold" \
+  bash -c '[ "$1" -lt "$2" ]' _ "$r5_oe_failblock" "$r5_oe_release"
+check "R5-2 on_exit: release_hold precedes the four staged-artifact rm" \
+  bash -c '[ "$1" -lt "$2" ]' _ "$r5_oe_release" "$r5_oe_stagedrm"
+check "R5-2 on_exit: staged rm precedes record_finished" \
+  bash -c '[ "$1" -lt "$2" ]' _ "$r5_oe_stagedrm" "$r5_oe_record"
+
+# --- R5-4a: units_mode_pid strict read order and exactly one MainPID query -
+r5_func_body units_mode_pid "$r5_tmpd/units_mode_pid.fn"
+check "R5-4a units_mode_pid makes exactly one MainPID show query" \
+  bash -c '[ "$(grep -cF "systemctl --user show -p MainPID --value spawn-integrate" "$1")" -eq 1 ]' \
+  _ "$r5_tmpd/units_mode_pid.fn"
+r5_ump_show=$(grep -nF 'systemctl --user show -p MainPID --value spawn-integrate' "$r5_tmpd/units_mode_pid.fn" | cut -d: -f1)
+r5_ump_regex=$(grep -nF '[[ $pid =~ ^[1-9][0-9]*$ ]]' "$r5_tmpd/units_mode_pid.fn" | cut -d: -f1)
+r5_ump_read=$(grep -nF 'IFS= read -r content <"$mode_file"' "$r5_tmpd/units_mode_pid.fn" | cut -d: -f1)
+r5_ump_match=$(grep -nF '[ "$content" = "$pid units" ]' "$r5_tmpd/units_mode_pid.fn" | cut -d: -f1)
+r5_ump_active=$(grep -nF 'systemctl --user is-active --quiet spawn-integrate' "$r5_tmpd/units_mode_pid.fn" | cut -d: -f1)
+check "R5-4a units_mode_pid order: MainPID -> regex -> marker read -> exact match -> is-active" \
+  bash -c '
+    [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ -n "$4" ] && [ -n "$5" ] || exit 1
+    [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$3" -lt "$4" ] && [ "$4" -lt "$5" ]' \
+  _ "$r5_ump_show" "$r5_ump_regex" "$r5_ump_read" "$r5_ump_match" "$r5_ump_active"
+
+# --- R5-4b: units hold need is drain_secs + 600 (now keeps 600) -------------
+check "R5-4b hold_landings sizes both units and drain needs as drain_secs+600" \
+  bash -c '[ "$(grep -cF "need_secs=\$((drain_secs + 600))" "$1")" -eq 2 ]' _ "$r5_deploy"
+check "R5-4b the now path keeps the 600s need" \
+  grep -qF 'need_secs=600' "$r5_deploy"
+
+# --- R5-4c: stop_integrator units branch re-verifies first, refuses before
+# any action, and uses a plain stop only (never stop_unit_now/SIGKILL) ------
+r5_si_start=$(grep -n '^stop_integrator() {' "$r5_deploy" | head -1 | cut -d: -f1)
+r5_si_branch=$(awk -v s="$r5_si_start" '
+  NR>=s && $0 ~ /if \[ "\$deploy_stop_mode" = units \]/ { inb=1; start=NR }
+  inb && NR>start && $0 == "  fi" { print start":"NR; exit }
+' "$r5_deploy")
+r5_si_bs=${r5_si_branch%%:*}; r5_si_be=${r5_si_branch##*:}
+check "R5-4c stop_integrator has the units branch" \
+  bash -c '[ -n "$1" ] && [ -n "$2" ]' _ "$r5_si_bs" "$r5_si_be"
+awk -v s="$r5_si_bs" -v e="$r5_si_be" 'NR>=s && NR<=e' "$r5_deploy" >"$r5_tmpd/units-branch.fn"
+check "R5-4c units branch re-runs units_mode_pid before any stop" \
+  grep -qF 'current_pid=$(units_mode_pid 2>/dev/null) || current_pid=""' "$r5_tmpd/units-branch.fn"
+check "R5-4c units drift refusal keeps the R3-H mode-change substring" \
+  grep -qF "the integrator's gate mode changed between the hold decision and the stop" "$r5_tmpd/units-branch.fn"
+check "R5-4c units branch issues exactly one plain systemctl stop" \
+  bash -c '[ "$(grep -cF "systemctl --user stop spawn-integrate" "$1")" -eq 1 ]' _ "$r5_tmpd/units-branch.fn"
+check "R5-4c units branch never calls stop_unit_now (no SIGKILL-first)" \
+  bash -c '! grep -E "^[[:space:]]*stop_unit_now([[:space:]]|$)" "$1"' _ "$r5_tmpd/units-branch.fn"
+check "R5-4c units branch keeps the gates-survive success phrase" \
+  grep -qF "its gates run in systemd units of their own and keep running" "$r5_tmpd/units-branch.fn"
+check "R5-4c units branch pins the strict marker MainPID in its say" \
+  grep -qF 'strict marker match, MainPID $current_pid' "$r5_tmpd/units-branch.fn"
+# The drain/now paths still use stop_unit_now (SIGKILL-first) exactly as before.
+check "R5-4c drain/now paths retain stop_unit_now" \
+  bash -c '[ "$(grep -cF "stop_unit_now" "$1")" -ge 3 ]' _ "$r5_deploy"
+
+# --- R5-3: pending CAS staging helper and its guarded invocation ------------
+check "R5-3 stage_pending_cas_binary helper is defined" \
+  grep -qE '^stage_pending_cas_binary\(\) \{' "$r5_deploy"
+r5_func_body stage_pending_cas_binary "$r5_tmpd/stage.fn"
+check "R5-3 helper reads the two pending commits" \
+  grep -qF 'read -r pending_from pending_head <"$pending"' "$r5_tmpd/stage.fn"
+check "R5-3 helper refuses a dirty tree" \
+  grep -qF 'the tree has uncommitted changes' "$r5_tmpd/stage.fn"
+check "R5-3 helper archives the pending head" \
+  grep -qF 'git archive "$pending_head" | tar -x -m -C "$export_dir"' "$r5_tmpd/stage.fn"
+check "R5-3 helper runs the host cargo fetch" \
+  grep -qF '( cd "$export_dir" && cargo fetch --locked -q )' "$r5_tmpd/stage.fn"
+check "R5-3 helper registers sandbox rw/target and build SHA in a subshell" \
+  bash -c '
+    grep -qF "sandbox_rw \"\$export_dir\" \"\$target\"" "$1" &&
+    grep -qF "sandbox_env CARGO_TARGET_DIR \"\$target\"" "$1" &&
+    grep -qF "sandbox_env SPAWN_BUILD_SHA \"\$pending_short\"" "$1"' _ "$r5_tmpd/stage.fn"
+check "R5-3 helper runs the release build through the sandbox" \
+  grep -qF 'sandbox_run "$export_dir" cargo build --release -q' "$r5_tmpd/stage.fn"
+check "R5-3 helper copies the built binary to spawn.staged" \
+  grep -qF 'cp "$target/release/spawn" "$live/bin/spawn.staged"' "$r5_tmpd/stage.fn"
+# The helper's sandbox_run is indented inside its subshell: the repo-wide
+# column-0 `sandbox_run "$export_dir` count stays exactly two (main build + web).
+check "R5-3 exactly two column-0 sandbox_run export calls (guard count)" \
+  bash -c '[ "$(grep -c "^sandbox_run \"\$export_dir" "$1")" -eq 2 ]' _ "$r5_deploy"
+# The pending block invokes the helper only when hold_bin cannot resolve CAS,
+# immediately before `hold_landings now`.
+r5_pending_start=$(grep -n '^if \[ -f "\$pending" \]; then' "$r5_deploy" | head -1 | cut -d: -f1)
+# Match the CALL lines only (leading whitespace + name + boundary), not the
+# helper definition or the explanatory comments that mention the names.
+r5_pending_stage=$(awk -v s="$r5_pending_start" 'NR>=s && $0 ~ /^[[:space:]]*stage_pending_cas_binary([[:space:]]|$)/ { print NR; exit }' "$r5_deploy")
+r5_pending_holdnow=$(awk -v s="$r5_pending_start" 'NR>=s && $0 ~ /^[[:space:]]*hold_landings now([[:space:]]|$)/ { print NR; exit }' "$r5_deploy")
+r5_pending_cond=$(awk -v s="$r5_pending_start" -v e="$r5_pending_stage" 'NR>=s && NR<=e && index($0,"if ! hold_bin >/dev/null 2>&1; then") { print NR; exit }' "$r5_deploy")
+check "R5-3 pending block calls the staging helper before hold_landings now" \
+  bash -c '[ -n "$1" ] && [ -n "$2" ] && [ "$1" -lt "$2" ]' \
+  _ "$r5_pending_stage" "$r5_pending_holdnow"
+check "R5-3 staging is conditioned on hold_bin failing (condition line precedes the call)" \
+  bash -c '[ -n "$1" ] && [ -n "$2" ] && [ "$1" -lt "$2" ]' \
+  _ "$r5_pending_cond" "$r5_pending_stage"
+
+# --- R5-4d: the systemd README documents the new units semantics ------------
+check "R5-4d README documents the strict units_mode_pid read order" \
+  grep -qF 'units_mode_pid' "$r5_readme"
+check "R5-4d README documents one MainPID show query" \
+  grep -qF 'systemctl --user show -p MainPID --value spawn-integrate' "$r5_readme"
+check "R5-4d README documents the drain_secs+600 units need" \
+  grep -qF 'SPAWN_DEPLOY_DRAIN_SECS + 600' "$r5_readme"
+check "R5-4d README documents the plain units stop (no SIGKILL)" \
+  grep -qF 'issues only a plain' "$r5_readme"
+check "R5-4d README states the units stop is the graceful TERM drain" \
+  grep -qF 'graceful SIGTERM' "$r5_readme"
+check "R5-4d README documents drift/inactive refusal before touching the unit" \
+  grep -qF 'issues **no** `systemctl stop`/`kill` at all' "$r5_readme"
+
+# --- The heavy R5 behavioral section is present in this file ----------------
+check "R5 test-deploy.sh contains the heavy units stop-only scenario" \
+  grep -qF 'r5-heavy-units-stop-only' "$repo/deploy/test-deploy.sh"
+check "R5 test-deploy.sh contains the heavy drift/inactive refusal scenario" \
+  grep -qF 'r5-heavy-units-drift' "$repo/deploy/test-deploy.sh"
+check "R5 test-deploy.sh contains the heavy pending-staging scenario" \
+  grep -qF 'r5-heavy-pending-stage' "$repo/deploy/test-deploy.sh"
+rm -rf "$r5_tmpd"
+
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL
 # (a reviewer's own server; the file, never the URL, goes in the environment).
 test_url_file=${SPAWN_DEPLOY_TEST_URL_FILE:-$real_home/.config/spawn/test-database.url}
@@ -1863,7 +2036,20 @@ case "$*" in "--user show -p MainPID --value spawn-integrate")
     [ -z "${FAKE_INTEGRATOR_PID-}" ] || echo "$FAKE_INTEGRATOR_PID"
   fi ;;
 esac
-case "$*" in "--user is-active --quiet spawn-integrate") [ -z "${FAKE_INTEGRATOR_INACTIVE-}" ] || exit 3 ;; esac
+case "$*" in "--user is-active --quiet spawn-integrate")
+  # R5 heavy inactive beat: FAKE_ACTIVE_SEQ="0 3" plus FAKE_ACTIVE_SEQ_STATE
+  # makes successive is-active calls return the next exit status (the
+  # decision-time read is active, the stop re-verify finds the unit gone).
+  if [ -n "${FAKE_ACTIVE_SEQ-}" ]; then
+    active_state=${FAKE_ACTIVE_SEQ_STATE:-/tmp/fake-active-seq.state}
+    active_n=0; [ -f "$active_state" ] && active_n=$(cat "$active_state" 2>/dev/null || echo 0)
+    active_rc=$(printf '%s\n' $FAKE_ACTIVE_SEQ | sed -n "$((active_n + 1))p")
+    echo $((active_n + 1)) >"$active_state"
+    exit "${active_rc:-0}"
+  fi
+  [ -z "${FAKE_INTEGRATOR_INACTIVE-}" ] || exit 3
+  ;;
+esac
 case "$*" in "--user is-active --quiet spawn-core.service" | "--user is-active --quiet spawn-node-edge.service" | "--user is-active --quiet spawn-node-gw.service" | "--user is-active --quiet spawn-node-out.service")
   [ -n "${FAKE_PHASE2_ACTIVE-}" ] || exit 3
   ;;
@@ -3142,6 +3328,206 @@ check "R3-H: the hold is gone" [ -z "$(missions_hold)" ]
 check "R3-H: main did not move" [ "$(main)" = "$base" ]
 
 echo "== R2 hold/mode scenarios done =="
+
+# ===========================================================================
+# R5 heavy behavioral section (only reached in the full PG + web suite).
+# The always-run R5 static block above pins the exact text/order; these
+# scenarios drive the edited deploy.sh against the same fake systemctl/git
+# and the ephemeral database. The dedicated fast harness
+# (/data01/t3-evidence/pr333-r5-author/scripts/fast-harness-r5.sh) runs the
+# same contracts with cargo/bwrap seams in seconds.
+# ===========================================================================
+echo "== R5: Round 5 CR fixes (units plain-stop + drain+600, drift/inactive refusal, pending CAS staging) =="
+r5=$scratch/r5
+mkdir -p "$r5"
+# r5_snapshot <tag>: keep copies of the shared output/logs for post-mortem.
+r5_snapshot() {
+  cp "$out" "$r5/$1.out" 2>/dev/null || true
+  cp "$SYSTEMCTL_LOG" "$r5/$1.systemctl.log" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# r5-heavy-units-stop-only: a strict "<pid> units" record with
+# SPAWN_DEPLOY_DRAIN_SECS=30 sizes the hold need at 630s and stops the
+# integrator with exactly ONE plain `systemctl --user stop` — never the
+# SIGKILL-first stop_unit_now path.
+# ---------------------------------------------------------------------------
+echo "-- r5-heavy-units-stop-only: units mode = one plain stop under the 630s need"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r5_u_dir=$r5/u-unit
+r2_mode_fixture "$r5_u_dir" 4242 units
+installed units
+: >"$SYSTEMCTL_LOG"
+r5_u_calls=$SPAWN_CALLS
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r5_u_dir/gate-env" SPAWN_DEPLOY_DRAIN_SECS=30 \
+  FAKE_SYSTEMD_RUN_LOG="$r5/u-warm.args"
+r5_snapshot u-stop
+check "R5 units: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R5 units: pins the 630s need (drain 30 + 600) and stop mode units" \
+  grep -qF "covers the 630s need; stop mode units" "$out"
+check "R5 units: says the gates survive and the next integrator adopts them" \
+  grep -qF "its gates run in systemd units of their own and keep running; the integrator that starts next adopts them" "$out"
+check "R5 units: pins the strict marker MainPID 4242" \
+  grep -qF "strict marker match, MainPID 4242" "$out"
+check "R5 units: exactly one plain --user stop spawn-integrate argv line" \
+  bash -c '[ "$(grep -cx -- "--user stop spawn-integrate" "$1")" -eq 1 ]' _ "$SYSTEMCTL_LOG"
+check "R5 units: ZERO SIGKILL-by-main kills of spawn-integrate" \
+  bash -c '[ "$(grep -Fxc -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$1")" -eq 0 ]' _ "$SYSTEMCTL_LOG"
+check "R5 units: no kill argv of any kind targets spawn-integrate" \
+  bash -c '! grep -E "^--user kill .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R5 units: never asked the integrator to --drain" \
+  bash -c '! grep -cx -- "integrate --drain" "$1"' _ "$r5_u_calls"
+check "R5 units: the strict MainPID reader ran at least twice (decision + re-verify)" \
+  bash -c '[ "$(grep -cx -- "--user show -p MainPID --value spawn-integrate" "$1")" -ge 2 ]' _ "$SYSTEMCTL_LOG"
+check "R5 units: main moved to HEAD" [ "$(main)" = "$head" ]
+check "R5 units: the deploy hold was released" [ -z "$(missions_hold)" ]
+check "R5 units: on_exit removed the four staged artifacts" \
+  bash -c 'for p in spawn.staged spawn-hc.staged spawn-node-gateway.staged; do [ ! -e "$1/bin/$p" ] || exit 1; done; [ ! -e "$1/web.staged" ]' _ "$live"
+
+# ---------------------------------------------------------------------------
+# r5-heavy-units-drift: the MainPID sequence flips 4242 -> 4243 between the
+# decision read and the stop re-verify. The R5 branch refuses with the
+# R3-H substring BEFORE any stop/kill; the exit trap still releases the
+# exact decision-time hold id.
+# ---------------------------------------------------------------------------
+echo "-- r5-heavy-units-drift: MainPID flip at the stop re-verify refuses untouched"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r5_d_dir=$r5/drift
+r2_mode_fixture "$r5_d_dir" 4242 units
+r5_d_calls=$r5/d-calls.log
+r2_shim "$r5_d_calls" "$r5/d-ttl.log"
+rm -f "$r5/d-seq.state"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  FAKE_MAINPID_SEQ="4242 4243" FAKE_MAINPID_SEQ_STATE="$r5/d-seq.state" \
+  SPAWN_GATE_ENV_FILE="$r5_d_dir/gate-env" FAKE_SYSTEMD_RUN_LOG="$r5/d-warm.args"
+r5_snapshot d-drift
+check "R5 drift: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R5 drift: names the mode-change refusal" \
+  grep -qF "the integrator's gate mode changed between the hold decision and the stop" "$out"
+check "R5 drift: die records the recorded pid and the strict-read placeholder" \
+  grep -qF "recorded MainPID 4242 units; now <no strict units record:" "$out"
+check "R5 drift: exactly two MainPID reads happened (decision + re-verify)" \
+  [ "$(cat "$r5/d-seq.state" 2>/dev/null || echo 0)" = "2" ]
+check "R5 drift: no stop or kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+check "R5 drift: no drain was run" bash -c '! grep -q -- "--drain" "$1"' _ "$r5_d_calls"
+r5_d_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R5 drift: the decision-time hold was acquired (hold ${r5_d_hold:-none})" [ -n "$r5_d_hold" ]
+check "R5 drift: the exit trap released the acquired hold by its exact id" \
+  grep -Fqx "mission release --source $missions --expect-hold $r5_d_hold" "$r5_d_calls"
+check "R5 drift: the hold is gone" [ -z "$(missions_hold)" ]
+check "R5 drift: main did not move" [ "$(main)" = "$base" ]
+
+# ---------------------------------------------------------------------------
+# r5-heavy-units-inactive: the decision-time is-active says active (rc 0)
+# but the stop re-verify says inactive (rc 3). Same refusal contract with
+# the explicit inactive wording; no stop/kill is issued.
+# ---------------------------------------------------------------------------
+echo "-- r5-heavy-units-inactive: the stop re-verify finds the unit inactive"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r5_i_dir=$r5/inactive
+r2_mode_fixture "$r5_i_dir" 4242 units
+r5_i_calls=$r5/i-calls.log
+r2_shim "$r5_i_calls" "$r5/i-ttl.log"
+rm -f "$r5/i-active.state"
+: >"$SYSTEMCTL_LOG"
+deploy PATH="$r2_warm_path" FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  FAKE_ACTIVE_SEQ="0 3" FAKE_ACTIVE_SEQ_STATE="$r5/i-active.state" \
+  SPAWN_GATE_ENV_FILE="$r5_i_dir/gate-env" FAKE_SYSTEMD_RUN_LOG="$r5/i-warm.args"
+r5_snapshot i-inactive
+check "R5 inactive: deploy refused (status $status)" [ "$status" -ne 0 ]
+check "R5 inactive: names the mode-change refusal" \
+  grep -qF "the integrator's gate mode changed between the hold decision and the stop" "$out"
+check "R5 inactive: covers the inactive/drift wording" \
+  grep -qF "the unit may be inactive or its MainPID/marker drifted" "$out"
+check "R5 inactive: exactly two is-active reads happened (decision + re-verify)" \
+  [ "$(cat "$r5/i-active.state" 2>/dev/null || echo 0)" = "2" ]
+check "R5 inactive: no stop or kill reached the integrator" \
+  bash -c '! grep -E "^--user (stop|kill) .*spawn-integrate" "$1"' _ "$SYSTEMCTL_LOG"
+r5_i_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R5 inactive: the decision-time hold was acquired (hold ${r5_i_hold:-none})" [ -n "$r5_i_hold" ]
+check "R5 inactive: the exit trap released the acquired hold by its exact id" \
+  grep -Fqx "mission release --source $missions --expect-hold $r5_i_hold" "$r5_i_calls"
+check "R5 inactive: the hold is gone" [ -z "$(missions_hold)" ]
+check "R5 inactive: main did not move" [ "$(main)" = "$base" ]
+
+# ---------------------------------------------------------------------------
+# r5-heavy-pending-stage: a synthetic deploy.pending from an interrupted
+# first rollout (<base> <head>, main still at <base>) plus a marker-free
+# live `old` shim and no spawn.staged makes the pending block call
+# stage_pending_cas_binary. A fake cargo seam (first on PATH for this
+# deploy only) answers fetch/build and emits a CAS-marker observing spawn
+# that delegates to the real built binary, so the pending `now` hold and
+# the exit release run against the ephemeral database for real.
+# ---------------------------------------------------------------------------
+echo "-- r5-heavy-pending-stage: R5-3 stages the pending head CAS binary before hold_landings now"
+git --git-dir="$missions" update-ref refs/heads/main "$base"
+verdict_over "$base"
+spawn_live mission release --source "$missions" >/dev/null 2>&1 || true
+r5_pf=$r5/pending-fakebin
+r5_pt=$r5/pending-target
+mkdir -p "$r5_pf" "$r5_pt"
+rm -f "$live/bin/spawn.staged" "$r5/pending-cargo.log" "$r5/pending-calls.log"
+installed old
+: >"$SPAWN_CALLS"
+: >"$SYSTEMCTL_LOG"
+printf '%s %s\n' "$base" "$head" >"$pending"
+cat >"$r5_pf/cargo" <<R5_CARGO_EOF
+#!/bin/sh
+echo "cargo \$*" >>"$r5/pending-cargo.log"
+case "\${1-}" in
+  fetch) exit 0 ;;
+  build)
+    out=\${CARGO_TARGET_DIR:-$r5_pt}
+    mkdir -p "\$out/release"
+    cat >"\$out/release/spawn" <<'R5_STAGED_EOF'
+#!/bin/sh
+# CAS probe markers (R5 pending seam):
+# spawn mission hold --source <path> [--reason <text>] [--if-unheld | --expect-hold <id>]
+# spawn mission release --source <path> [--expect-hold <id>]
+echo "\$*" >>"$r5/pending-calls.log"
+exec "$scratch/real-spawn" "\$@"
+R5_STAGED_EOF
+    chmod 0755 "\$out/release/spawn"
+    exit 0 ;;
+esac
+exit 0
+R5_CARGO_EOF
+chmod 755 "$r5_pf/cargo"
+deploy PATH="$r5_pf:$r2_warm_path" SPAWN_DEPLOY_TARGET="$r5_pt" \
+  FAKE_INTEGRATOR_INACTIVE= FAKE_INTEGRATOR_PID=4242 \
+  SPAWN_GATE_ENV_FILE="$r5/pending-gate-env" FAKE_SYSTEMD_RUN_LOG="$r5/pending-warm.args"
+r5_snapshot p-stage
+check "R5 pending: deploy succeeded (status $status)" [ "$status" -eq 0 ]
+check "R5 pending: helper announced staging from the exact pending head" \
+  grep -qF "staging the pending deploy's CAS-capable spawn binary from $head" "$out"
+check "R5 pending: helper announced the staged binary path" \
+  grep -qF "pending CAS binary staged at $live/bin/spawn.staged" "$out"
+check "R5 pending: fake cargo recorded the locked fetch" \
+  grep -qF "cargo fetch --locked -q" "$r5/pending-cargo.log"
+check "R5 pending: fake cargo recorded the release build" \
+  grep -qF "cargo build --release -q" "$r5/pending-cargo.log"
+check "R5 pending: spawn.staged exists, is executable and carries both CAS markers" \
+  bash -c '[ -x "$1" ] && grep -aqF -- "--expect-hold" "$1" && grep -aqF -- "--if-unheld" "$1"' _ "$live/bin/spawn.staged"
+check "R5 pending: the pending record was completed and removed" [ ! -e "$pending" ]
+r5_p_hold=$(sed -n 's/.*(hold \([0-9][0-9]*\), TTL.*/\1/p' "$out" | head -n1)
+check "R5 pending: the now-path acquired a hold (hold ${r5_p_hold:-none})" [ -n "$r5_p_hold" ]
+check "R5 pending: the staged CAS shim logged the exact exit release" \
+  grep -Fqx "mission release --source $missions --expect-hold $r5_p_hold" "$r5/pending-calls.log"
+check "R5 pending: the hold is gone" [ -z "$(missions_hold)" ]
+check "R5 pending: main moved to HEAD" [ "$(main)" = "$head" ]
+check "R5 pending: the now/pending path keeps stop_unit_now SIGKILL-first (units-only plain-stop exception)" \
+  bash -c '[ "$(grep -Fxc -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$1")" -ge 1 ]' _ "$SYSTEMCTL_LOG"
+
+echo "== R5 heavy scenarios done =="
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-deploy: all passed"; else echo "test-deploy: $failures failed"; exit 1; fi

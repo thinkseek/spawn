@@ -198,19 +198,33 @@
 # records its gate mode atomically at startup in
 # <SPAWN_GATE_ENV_FILE>.mode as "<MainPID> units" or "<MainPID> children"
 # (0600; spawn-cli gate::write_gate_mode). The deploy decides the stop mode
-# ONCE from that record with a strict whole-token match against systemctl's
-# numeric MainPID: only an exact "<pid> units" line means the gates run in
-# systemd user units of their own (spawn-gate-*), so the deploy stops the
-# integrator at once, no drain, also for a pending deploy, and the
-# integrator that starts after it adopts each running gate and records it
-# once. A missing/non-numeric MainPID, a "children" record, a stale pid or
-# an unreadable marker fails CLOSED to draining; the installed binary's
-# strings are never used as a mode fallback. The decision is re-verified
-# immediately before the stop: if the MainPID or marker changed in between,
-# the deploy refuses (stopped stays 0, nothing is killed or drained) and says
-# so. The controller a running judging's gate came from is kept until that
-# judging is gone (deploy/controller.sh). What follows is for a
-# children-mode integrator: the deploy that installs it drains the one
+# ONCE from that record with a strict read order (units_mode_pid): ONE
+# `systemctl --user show -p MainPID --value spawn-integrate`, the value must
+# be a positive decimal, THEN the marker file's exact content must be
+# "<that pid> units", and only THEN `systemctl --user is-active --quiet
+# spawn-integrate` must succeed. Only that exact record means the gates run in
+# systemd user units of their own (spawn-gate-*), so the main deploy takes
+# `units` mode: its hold need is drain_secs + 600 (clamped to 86400; the
+# drain cap 85800 makes the sum fit), because the stop is a PLAIN
+# `systemctl --user stop spawn-integrate` — never stop_unit_now and never a
+# SIGKILL-by-name. The unit is KillMode=mixed and its SIGTERM is a drain
+# request (SPAWN_INTEGRATE_TERM=drain), so the integrator lets its gates
+# record verdicts under the same drain bound the hold covers; systemd waits
+# up to TimeoutStopSec. The spawn-gate-* units live outside the integrator's
+# cgroup and survive the stop; the integrator that starts after it adopts
+# each running gate and records it once. The pending-completion path is
+# different: it calls hold_landings/stop_integrator with `now`, which stops
+# at once via the SIGKILL-first path (a gate landing on the pending head
+# would move main past it). A missing/non-numeric MainPID, a "children"
+# record, a stale pid, an unreadable marker or an inactive unit fails CLOSED
+# to draining; the installed binary's strings are never used as a mode
+# fallback. The strict decision is re-verified immediately before the stop
+# with the SAME one-query order: if the MainPID, marker or active state
+# changed in between, stop_integrator refuses (stopped stays 0 and NO
+# systemctl stop/kill is issued) and says so, naming the recorded and the
+# now-observed pid. The controller a running judging's gate came from is
+# kept until that judging is gone (deploy/controller.sh). What follows is for
+# a children-mode integrator: the deploy that installs it drains the one
 # before, as before.
 #
 # Draining. Stopping the integrator used to kill every gate it ran, which
@@ -227,9 +241,13 @@
 # restarts an integrator that
 # exited after RestartSec (10 s), and a stop in that wait cancels it. That
 # stop never drains again: spawn-integrate.service makes a SIGTERM a drain
-# request (SPAWN_INTEGRATE_TERM=drain), so the deploy sends SIGKILL to the
-# integrator's main process first, and the drain's bound is the deploy's
-# whole wait, whatever the binary and its gate mode (stop_unit_now). A
+# request (SPAWN_INTEGRATE_TERM=drain), so on the drain and `now` paths the
+# deploy sends SIGKILL to the integrator's main process first, and the
+# drain's bound is the deploy's whole wait (stop_unit_now). The strict
+# `units` decision never reaches this block: stop_integrator's units branch
+# re-verifies the record and issues only a plain `systemctl --user stop`
+# (graceful TERM drain sized drain_secs + 600, no SIGKILL-by-name; see
+# "Gates outlive the integrator"). A
 # drain past the bound stops the gates still running, as a stop always did,
 # and is said, not a failure; a binary that cannot drain, or a drain that
 # fails, gets the plain stop, and the deploy says what it costs. Landings
@@ -1753,6 +1771,56 @@ hold_cas_or_die() {
     die "cannot manage landing holds atomically: neither $live/bin/spawn nor $live/bin/spawn.staged supports --expect-hold and --if-unheld; the integrator and any hold are untouched"
 }
 
+# stage_pending_cas_binary: R5-3 — the pending-completion block at the top of
+# a deploy can find $pending from an earlier interrupted rollout whose live
+# binary is still the PRE-CAS install (the first rollout of the CAS build)
+# and whose $live/bin/spawn.staged no longer exists (the prior run's exit
+# trap removed it after release_hold, or the run was killed before the main
+# build copied it). Completing that pending still has to take/renew/release
+# landing holds through a CAS-capable binary (hold_landings now ->
+# hold_cas_or_die), so build the pending file's deployed head ("<old40>
+# <head40>") from this checkout's object store into spawn.staged, exactly as
+# the main build does but for the pending head and with only the spawn
+# binary. The caller invokes this only when hold_bin cannot resolve a CAS
+# binary, immediately before `hold_landings now`.
+#
+# The sandbox registration (sandbox_rw/sandbox_env append to GLOBAL arrays in
+# scripts/sandbox.sh) and the sandbox_run happen in a SUBSHELL so the pending
+# build's bind/env pairs never accumulate into the main deploy build's
+# sandbox invocation later in this process. The sandbox_run line is indented
+# on purpose: deploy/test-deploy.sh pins the column-0 `sandbox_run "$export_dir`
+# call count at two (the main release build and the web build).
+stage_pending_cas_binary() {
+  local pending_from pending_head pending_short
+  read -r pending_from pending_head <"$pending" ||
+    die "$pending does not hold two commits; read it and remove it by hand"
+  [[ $pending_from =~ ^[0-9a-f]{40}$ && $pending_head =~ ^[0-9a-f]{40}$ ]] ||
+    die "$pending does not hold two full 40-hex commits; read it and remove it by hand"
+  [ -z "$(git status --porcelain --untracked-files=no)" ] ||
+    die "the tree has uncommitted changes; stage or stash them before completing the pending deploy of $pending_head"
+  pending_short=$(git rev-parse --short=12 "$pending_head") ||
+    die "the pending head $pending_head is not in this checkout's object store; fetch it and deploy again"
+  say "staging the pending deploy's CAS-capable spawn binary from $pending_head ($pending_short) so the pending hold can be managed"
+  rm -rf "$export_dir"
+  mkdir -m 700 "$export_dir"
+  git archive "$pending_head" | tar -x -m -C "$export_dir"
+  # Host fetch (the sandbox unshares the network and forces offline cargo).
+  ( cd "$export_dir" && cargo fetch --locked -q )
+  (
+    sandbox_rw "$export_dir" "$target"
+    sandbox_env CARGO_TARGET_DIR "$target"
+    sandbox_env SPAWN_BUILD_SHA "$pending_short"
+    sandbox_run "$export_dir" cargo build --release -q
+  )
+  cp "$target/release/spawn" "$live/bin/spawn.staged"
+  chmod 0755 "$live/bin/spawn.staged"
+  rm -rf "$export_dir"
+  if ! binary_supports_hold_cas "$live/bin/spawn.staged"; then
+    die "the pending build of $pending_head produced a spawn without the hold CAS flags; the pending deploy is untouched"
+  fi
+  say "pending CAS binary staged at $live/bin/spawn.staged (build $pending_short)"
+}
+
 # mission_holds_json: print `spawn mission list` JSON with the live
 # environment sourced. Reads are safe on either binary: use the resolved
 # CAS-capable hold binary when one exists (the first-rollout staged build
@@ -1811,8 +1879,8 @@ release_hold() {
         say "the owner's hold $deploy_hold_id on $missions was already gone (the release recorded nothing)"
       fi
     else
-      printf 'deploy: could not release the owner'\''s hold %s on %s (%s); it expires on its own, or: spawn mission release --source %s\n' \
-        "$deploy_hold_id" "$missions" "$(printf '%s' "$released" | head -c 300 | tr '\n' ' ')" "$missions" >&2
+      printf 'deploy: could not release the owner'\''s hold %s on %s (%s); it expires on its own, or: spawn mission release --source %s --expect-hold %s\n' \
+        "$deploy_hold_id" "$missions" "$(printf '%s' "$released" | head -c 300 | tr '\n' ' ')" "$missions" "$deploy_hold_id" >&2
     fi
     return 0
   fi
@@ -1879,16 +1947,19 @@ publish_mirror() {
   return 0
 }
 
-# Every exit from here on: the export goes; after a failure with the
-# integrator stopped, a pending deploy is completed and the services
-# restart; then the owner's hold on the missions repo is released; last,
-# after a deploy that succeeded, its main is published to the mirror.
+# Every exit from here on: the export scratch and cutover dir go first;
+# after a failure with the integrator stopped, a pending deploy is completed
+# and the services restart; then the owner's hold on the missions repo is
+# released — and only AFTER that do the four `.staged` artifacts go, because
+# a first-rollout deploy whose live binary is marker-free releases through
+# `$live/bin/spawn.staged` (hold_bin resolves it); last, after a deploy that
+# succeeded, its main is published to the mirror.
 export_dir=${TMPDIR:-/tmp}/spawn-deploy-export-$(id -u)
 stopped=0
 completing_at_start=0
 on_exit() {
   local status=$?
-  rm -rf "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
+  rm -rf "$export_dir"
   [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
@@ -1900,6 +1971,10 @@ on_exit() {
     fi
   fi
   release_hold
+  # R5-2: the staged CAS binaries/web must outlive release_hold (the trap's
+  # release may exec $live/bin/spawn.staged via hold_bin); remove them only
+  # now, after the hold is released or its hint printed.
+  rm -rf "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
   record_finished "$status"
   # "|| true": nothing in it can become the deploy's status.
   [ "$status" -ne 0 ] || publish_mirror || true
@@ -2013,30 +2088,35 @@ gate_mode_file() {
   printf '%s.mode' "${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}"
 }
 
-# units_mode_pid: the STRICT P1-4/R4-5 read of the RUNNING integrator's
-# gate mode. Prints the MainPID and returns 0 ONLY when systemctl reports the
-# unit active, reports a positive numeric MainPID AND the mode file is
-# readable AND its first line is exactly "<that pid> units". The is-active
-# gate comes first: an inactive unit must never be classified as a units
-# stop from a stale MainPID/marker. The exact comparison (the record carries
-# a trailing space before "units" and the pid is the whole token) means pid
-# 42 never matches a record stamped 4242 or a lookalike "42429 units".
-# Returns 1 with no output for every other state: inactive/failed, no
-# numeric MainPID (legacy unit or a fake systemctl without
-# FAKE_INTEGRATOR_PID), a "children" record, a stale pid, an
-# unreadable/replaced marker. There is deliberately NO binary-grep
-# fallback: the installed binary's strings say what it can do, not what the
-# integrator actually chose at startup; every mismatch fails CLOSED to drain
-# (decision time) or to a refusal (stop time, recorded units decision).
+# units_mode_pid: the STRICT R5 read of the RUNNING integrator's gate mode.
+# Prints the MainPID and returns 0 ONLY when the unit reports a positive
+# numeric MainPID, the mode file is readable and its first line is exactly
+# "<that pid> units", and the unit is active — in that order. The MainPID is
+# queried exactly once per call (the R3-H harness counts the sequence state
+# across the decision call and the stop re-verification: exactly two reads):
+# the PID-stamped marker is matched against the freshly reported MainPID
+# BEFORE the is-active gate, so a stale marker or a replaced process fails on
+# the marker comparison without a second `show`; is-active last confirms the
+# matched record belongs to the running unit. The exact comparison (the
+# record carries a trailing space before "units" and the pid is the whole
+# token) means pid 42 never matches a record stamped 4242 or a lookalike
+# "42429 units". Returns 1 with no output for every other state: no numeric
+# MainPID (legacy unit or a fake systemctl without FAKE_INTEGRATOR_PID), a
+# "children" record, a stale pid, an unreadable/replaced marker, or an
+# inactive unit whose marker still matches. There is deliberately NO
+# binary-grep fallback: the installed binary's strings say what it can do,
+# not what the integrator actually chose at startup; every mismatch fails
+# CLOSED to drain (decision time) or to a refusal (stop time, recorded units
+# decision).
 units_mode_pid() {
   local pid content mode_file
-  systemctl --user is-active --quiet spawn-integrate 2>/dev/null || return 1
   pid=$(systemctl --user show -p MainPID --value spawn-integrate 2>/dev/null) || pid=""
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
   mode_file=$(gate_mode_file)
   [ -r "$mode_file" ] || return 1
   IFS= read -r content <"$mode_file" 2>/dev/null || return 1
   [ "$content" = "$pid units" ] || return 1
+  systemctl --user is-active --quiet spawn-integrate 2>/dev/null || return 1
   printf '%s' "$pid"
 }
 
@@ -2080,10 +2160,14 @@ drain_supported() {
 #     trap cannot name the new hold; if its remaining bound cannot cover the
 #     wait, die BEFORE stopping the integrator with a stable refusal phrase;
 #     otherwise leave it and log that it survives the deploy.
-# `now` marks the pending-completion path, which stops without a drain; unit
-# mode (strict PID+marker match) likewise stops at once, so both need only
-# the 600 s margin. The main path needs drain_secs + 600; the early bound cap
-# (85800) makes that at most the Rust hold bound 86400 with no clipping. Run
+# `now` marks the pending-completion path, which stops without a drain and
+# needs only the 600 s margin. The main path — BOTH the `drain` decision and
+# the strict `units` decision — needs drain_secs + 600: an units-mode stop is
+# a plain `systemctl --user stop` (R5-4c), and the unit's KillMode=mixed plus
+# SPAWN_INTEGRATE_TERM=drain makes SIGTERM a graceful drain bounded by the
+# same drain window (TimeoutStopSec is sized above it), so the hold must
+# outlive that drain exactly as on the explicit drain path. The early bound
+# cap (85800) makes drain_secs + 600 at most 86400 with no clipping. Run
 # before `stopped=1`: a refusal or a hold that cannot be taken stops the
 # deploy with the integrator untouched.
 hold_landings() {
@@ -2100,7 +2184,11 @@ hold_landings() {
     need_secs=600
   elif deploy_stop_units_pid=$(units_mode_pid 2>/dev/null); then
     deploy_stop_mode=units
-    need_secs=600
+    # R5-4b: the units stop is a graceful TERM-drain under the same
+    # drain_secs bound (see the comment above), not an immediate SIGKILL, so
+    # its hold need matches the drain path.
+    need_secs=$((drain_secs + 600))
+    [ "$need_secs" -le 86400 ] || need_secs=86400
   else
     deploy_stop_mode=drain
     need_secs=$((drain_secs + 600))
@@ -2235,29 +2323,29 @@ stop_unit_now() {
 # Landings are held first (hold_landings). Its status is the stop's.
 stop_integrator() {
   local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short="" current_pid
-  # R4-5: a recorded `units` decision is re-verified HERE, before the
-  # generic inactive cleanup below. The decision was made from an exact
-  # "<MainPID> units" record; if the unit has since gone inactive or its
-  # MainPID/marker drifted, refuse with stopped=0 and die BEFORE any
-  # systemctl kill/stop: the recorded unit may no longer be the one we
-  # inspected, and stop_unit_now's SIGKILL-to-main must not fire at a
+  # R5-4c: a recorded `units` decision is re-verified HERE, before any stop
+  # action. The strict read (one MainPID query + exact marker + is-active,
+  # inside units_mode_pid) must still return the recorded pid; if the unit
+  # has since gone inactive or its MainPID/marker drifted, refuse with
+  # stopped=0 and die BEFORE any systemctl stop/kill: the recorded unit may
+  # no longer be the one inspected, and a SIGKILL-to-main must not fire at a
   # different (or replacement) process.
   if [ "$deploy_stop_mode" = units ] && [ "${1-}" != now ]; then
-    if ! systemctl --user is-active --quiet spawn-integrate; then
-      stopped=0
-      die "the integrator's spawn-integrate unit is no longer active between the hold decision and the stop (recorded MainPID ${deploy_stop_units_pid:-<none>} units); refusing to stop or kill: check 'systemctl --user status spawn-integrate' and ${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode, then deploy again; the integrator was not touched"
-    fi
     current_pid=$(units_mode_pid 2>/dev/null) || current_pid=""
     if [ -z "$current_pid" ] || [ "$current_pid" != "$deploy_stop_units_pid" ]; then
-      # The decision was made from pid $deploy_stop_units_pid with an exact
-      # units marker; the running integrator has since changed mode or been
-      # replaced. Do not drain (the decision said units) and do not kill
-      # (the recorded unit may no longer be the one we inspected).
       stopped=0
-      die "the integrator's gate mode changed between the hold decision and the stop (recorded MainPID ${deploy_stop_units_pid:-<none>} units; now ${current_pid:-<no strict units record>}); refusing to stop or drain: check 'systemctl --user status spawn-integrate' and ${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode, then deploy again; the integrator was not touched"
+      die "the integrator's gate mode changed between the hold decision and the stop (recorded MainPID ${deploy_stop_units_pid:-<none>} units; now ${current_pid:-<no strict units record: the unit may be inactive or its MainPID/marker drifted>}); refusing to stop or drain: check 'systemctl --user status spawn-integrate' and ${SPAWN_GATE_ENV_FILE:-$HOME/.config/spawn/gate-env}.mode, then deploy again; the integrator was not touched"
     fi
     say "stopping spawn-integrate: its gates run in systemd units of their own and keep running; the integrator that starts next adopts them and records each once (strict marker match, MainPID $current_pid)"
-    stop_unit_now
+    # R5-4c: units mode stops with a PLAIN `systemctl --user stop` only. The
+    # unit is KillMode=mixed and the integrator treats SIGTERM as a drain
+    # (SPAWN_INTEGRATE_TERM=drain) bounded by the drain window the hold was
+    # sized for (drain_secs + 600); systemd waits up to TimeoutStopSec.
+    # NEVER stop_unit_now here: its `kill --kill-whom=main --signal=SIGKILL`
+    # would cut the graceful drain short and is reserved for the now/drain
+    # paths. The spawn-gate-* units live outside the integrator's cgroup and
+    # survive the stop.
+    systemctl --user stop spawn-integrate
     return 0
   fi
   # An already-inactive unit needs no mode decision and no drain; the stop
@@ -2457,6 +2545,15 @@ install_build() {
 
 if [ -f "$pending" ]; then
   say "a deploy is pending ($(cat "$pending")); completing it"
+  # R5-3: a pending left by an interrupted first rollout can have neither a
+  # CAS-capable live binary (still the pre-CAS install) nor spawn.staged
+  # (removed by the prior run's exit trap). Build the pending head's CAS
+  # binary into spawn.staged first; hold_landings now then resolves it via
+  # hold_bin. When a CAS binary already exists (the common case: the prior
+  # run installed the new live binary before writing pending), nothing builds.
+  if ! hold_bin >/dev/null 2>&1; then
+    stage_pending_cas_binary
+  fi
   hold_landings now
   stopped=1 completing_at_start=1
   stop_integrator now

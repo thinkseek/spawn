@@ -2047,17 +2047,83 @@ fn is_undefined_function_error(error: &postgres::Error) -> bool {
         .is_some_and(|db| db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION)
 }
 
+/// True when `main` matches the SQL hold twin's commit grammar
+/// `^[0-9a-f]{40}([0-9a-f]{24})?$`: exactly 40 lowercase hex characters (a
+/// full commit id) or 64 (the 40-char id plus a 24-char object suffix). The
+/// SQL regex is case-sensitive, so uppercase hex is refused too.
+fn is_lower_hex_commit_main(main: &str) -> bool {
+    (main.len() == 40 || main.len() == 64)
+        && main
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Open a pre-PR-B fallback transaction with the exact lock/authorization
+/// order every PR-B hold/release SQL function uses (schema.sql
+/// `spawn_source_hold_if` / `spawn_source_release_if` / `spawn_source_hold`
+/// / `spawn_source_release`):
+///
+/// 1. `select spawn_lock_migrate_shared()` — the schema-namespaced shared
+///    migration lock L0 (`pg_advisory_xact_lock_shared(1399957400,
+///    <schema-oid key>)`), the first lock in the cluster's global order that
+///    the `lock_order_guard` gate audits in schema.sql;
+/// 2. `select pg_advisory_xact_lock(1399957402, 0)` — the global mission
+///    xact lock L2 that serializes the hold/read/write state machines;
+/// 3. `select spawn_mission_caller()` must be `'owner'`, else rollback and
+///    the same 42501 verdict the SQL functions raise.
+///
+/// Opening L0 first is load-bearing for restricted logins: the L0 helper is
+/// `revoke execute ... from public` and is absent from the supervisor's
+/// EXECUTE allow-list, so a supervisor connection fails at statement 1 with
+/// 42501 before any read of `mission_source_holds` — including a no-op or
+/// stale release. The explicit caller check is defense in depth for roles
+/// that may execute the lock helper.
+fn fallback_owner_tx(
+    client: &mut postgres::Client,
+) -> Result<postgres::Transaction<'_>, StoreError> {
+    let mut tx = client.transaction().map_err(|error| backend(&error))?;
+    if let Err(error) = tx.execute("select spawn_lock_migrate_shared()", &[]) {
+        let _ = tx.rollback();
+        return Err(backend(&error));
+    }
+    if let Err(error) = tx.execute("select pg_advisory_xact_lock(1399957402, 0)", &[]) {
+        let _ = tx.rollback();
+        return Err(backend(&error));
+    }
+    let caller: Option<String> = match tx.query_one("select spawn_mission_caller()", &[]) {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(backend(&error));
+        }
+    };
+    if caller.as_deref() != Some("owner") {
+        let _ = tx.rollback();
+        return Err(StoreError::Backend(
+            "only the owner holds/releases a source (42501)".to_string(),
+        ));
+    }
+    Ok(tx)
+}
+
 /// R4-3 rollout fallback for `spawn_source_hold_if`: run the identical CAS
 /// state machine in ONE transaction on the caller's session using the
 /// pre-PR-B primitives (`mission_source_holds` read + `spawn_source_hold`).
 /// The caller already holds the session-level landing lock
 /// (`pg_advisory_lock(1399957337)` via `spawn_source_hold_lock`); the
-/// transaction takes the same NS_MISSION global xact lock
-/// (`pg_advisory_xact_lock(1399957402, 0)`) every hold SQL function takes,
-/// so the read-decide-write is atomic against the SQL twins and the
-/// integrator's other mission writes. Conflict and caller-error paths roll
-/// back with zero mutation and surface the same `40001`/`22023` text the
-/// SQL twin raises.
+/// transaction opener ([`fallback_owner_tx`]) takes L0 then the same NS_MISSION
+/// global xact lock (`pg_advisory_xact_lock(1399957402, 0)`) every hold SQL
+/// function takes and checks the owner caller, so the read-decide-write is
+/// atomic against the SQL twins and the integrator's other mission writes.
+///
+/// R5-1: every argument/state validation runs in the exact precedence of
+/// `spawn_source_hold_if` (source holdable -> landing-lock predicate ->
+/// commit grammar -> bound range -> reason length -> mutual exclusion) and
+/// BEFORE the active-hold read / CAS conflict, so a caller naming a stale
+/// expectation together with an invalid argument gets the same 22023 the SQL
+/// twin would raise rather than a 40001. Conflict and caller-error paths roll
+/// back with zero mutation and surface the same `40001`/`22023` text the SQL
+/// twin raises.
 fn hold_if_pre_prb_fallback(
     client: &mut postgres::Client,
     source: &str,
@@ -2067,18 +2133,69 @@ fn hold_if_pre_prb_fallback(
     expect_unheld: bool,
     expect_hold: Option<i64>,
 ) -> Result<Value, StoreError> {
-    // The SQL twin rejects naming both expectations with 22023 before any
-    // lock or read; mirror that before opening the transaction.
+    let mut tx = fallback_owner_tx(client)?;
+    // Precedence 1 (schema.sql `spawn_source_hold_if`): the source must be
+    // an absolute local path a mission names; the SQL helper raises 22023
+    // with the same messages as the twin.
+    if let Err(error) = tx.execute("select spawn_source_holdable($1)", &[&source]) {
+        let _ = tx.rollback();
+        return Err(backend(&error));
+    }
+    // Precedence 2: the session-level landing lock L1
+    // (`pg_advisory_lock(1399957337)`, single-bigint form -> classid 0 /
+    // objid 1399957337 / objsubid 1) must be held by this backend.
+    let under_landing_lock: bool = match tx.query_one(
+        "select exists (select 1 from pg_locks
+                          where locktype = 'advisory' and pid = pg_backend_pid() and granted
+                            and classid = 0 and objid = 1399957337 and objsubid = 1)",
+        &[],
+    ) {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(backend(&error));
+        }
+    };
+    if !under_landing_lock {
+        let _ = tx.rollback();
+        return Err(StoreError::Backend(
+            "a hold is recorded under the landing lock (spawn_source_hold_lock)".to_string(),
+        ));
+    }
+    // Precedence 3: the main must be a full lowercase commit id (40 hex, or
+    // 64 with the 24-hex object suffix).
+    if !is_lower_hex_commit_main(main) {
+        let _ = tx.rollback();
+        return Err(StoreError::Backend(format!(
+            "a hold names the source's main as a full commit id, not {main} (22023)"
+        )));
+    }
+    // Precedence 4: the bound is a whole number of seconds in 1..=86400.
+    if !(1..=86_400).contains(&bound_s) {
+        let _ = tx.rollback();
+        return Err(StoreError::Backend(format!(
+            "SPAWN_SOURCE_HOLD_SECS is a whole number of seconds from 1 to 86400, not {bound_s} (22023)"
+        )));
+    }
+    // Precedence 5: the reason is at most 500 characters (the store already
+    // masked it; SQL `length(p_reason)` counts characters).
+    if let Some(reason) = reason {
+        let reason_len = reason.chars().count();
+        if reason_len > REASON_CHARS {
+            let _ = tx.rollback();
+            return Err(StoreError::Backend(format!(
+                "a hold's reason is at most 500 characters, not {reason_len} (22023)"
+            )));
+        }
+    }
+    // Precedence 6: naming both expectations is a caller error (mirrors the
+    // twin's exact text and code).
     if expect_unheld && expect_hold.is_some() {
+        let _ = tx.rollback();
         return Err(StoreError::Backend(
             "spawn_source_hold_if: --if-unheld and --expect-hold are mutually exclusive (22023)"
                 .to_string(),
         ));
-    }
-    let mut tx = client.transaction().map_err(|error| backend(&error))?;
-    if let Err(error) = tx.execute("select pg_advisory_xact_lock(1399957402, 0)", &[]) {
-        let _ = tx.rollback();
-        return Err(backend(&error));
     }
     let active: Option<i64> = match tx.query_opt(
         "select hold from mission_source_holds where source = $1",
@@ -2130,16 +2247,18 @@ fn hold_if_pre_prb_fallback(
 /// expectation is the `skipped_active_hold` envelope with no record and no
 /// mutation; a matching (or absent) expectation releases through the old
 /// primitive, which aggregates the waiting `landing` tasks itself.
+///
+/// R5-1: the transaction opens through [`fallback_owner_tx`], so it takes
+/// L0 `spawn_lock_migrate_shared()` before L2 `(1399957402, 0)` and checks
+/// the owner caller — the same order and authorization as the SQL release
+/// twin. A supervisor therefore gets 42501 at the L0 helper even on the
+/// `None`/stale paths that would otherwise only read.
 fn release_if_pre_prb_fallback(
     client: &mut postgres::Client,
     source: &str,
     expect_hold: Option<i64>,
 ) -> Result<Value, StoreError> {
-    let mut tx = client.transaction().map_err(|error| backend(&error))?;
-    if let Err(error) = tx.execute("select pg_advisory_xact_lock(1399957402, 0)", &[]) {
-        let _ = tx.rollback();
-        return Err(backend(&error));
-    }
+    let mut tx = fallback_owner_tx(client)?;
     let active: Option<i64> = match tx.query_opt(
         "select hold from mission_source_holds where source = $1",
         &[&source],

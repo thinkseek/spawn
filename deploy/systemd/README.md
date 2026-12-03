@@ -99,30 +99,62 @@ reload, naming it; a restart applies it. Set reloadable values in
 `spawn.env`: its values win over the unit's `Environment=` lines.
 
 `spawn-integrate` drains on a stop or restart: `KillMode=mixed` sends SIGTERM
-to the integrator alone, and `SPAWN_INTEGRATE_TERM=drain` makes it ask its
-drain, as SIGUSR1 does, while its gates are its own children (no user
-manager answers). It then starts no gate, lets the running ones record their
-verdicts, and exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by
-default); `TimeoutStopSec=7260` leaves that bound a minute. Raising the
-bound above 7200 s needs a drop-in raising `TimeoutStopSec` too. With gates
-in units of their own (the usual case under a user manager) TERM still ends
-the integrator at once, and the next one adopts them. `deploy/deploy.sh`
-decides which mode the **running** integrator is in from its PID-stamped
-`<SPAWN_GATE_ENV_FILE>.mode` record: only an exact first line
-`<systemctl MainPID> units` (whole-token match) selects the unit stop; a
-missing/non-numeric MainPID, a `children` record, a stale pid or an
-unreadable marker fails closed to a drain. The decision is made once while
-holding landings and re-verified immediately before the stop; a PID/marker
-change in between refuses the deploy with the integrator untouched. It
-holds landings first (`spawn mission hold` under the integrator's landing
-lock: `--if-unheld` for a fresh hold and `--expect-hold <id>` for renewals;
-the hold this deploy owns is released by its exact id on every exit, and a
-newer replacement hold is left intact), runs its own drain within
-`SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus the
-600 s hold margin must fit the 86400 s hold cap), then sends SIGKILL to the
-integrator's main process before `systemctl --user stop`, so the drain's
-bound is its whole wait; completing a pending deploy stops it the same way,
-without a drain.
+to the integrator alone (the control group's other processes are not killed
+with it), and `SPAWN_INTEGRATE_TERM=drain` makes it ask its drain, as
+SIGUSR1 does, while its gates are its own children (no user manager answers).
+It then starts no gate, lets the running ones record their verdicts, and
+exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by default);
+`TimeoutStopSec=7260` leaves that bound a minute. Raising the bound above
+7200 s needs a drop-in raising `TimeoutStopSec` too.
+
+With gates in units of their own (the usual case under a user manager,
+`spawn-gate-*` units outside the integrator's cgroup), the same SIGTERM is
+still a graceful drain of the integrator itself: it stops starting gates
+and exits after its drain, while the `spawn-gate-*` units keep running and
+the next integrator adopts them. It does **not** end the integrator at once.
+
+`deploy/deploy.sh` decides which mode the **running** integrator is in from
+its PID-stamped `<SPAWN_GATE_ENV_FILE>.mode` record. The strict read
+(`units_mode_pid`) happens in this order and makes exactly one
+`systemctl --user show -p MainPID --value spawn-integrate` query per call:
+the MainPID must be a positive decimal, the marker file's exact content must
+be `"<that MainPID> units"`, and only then
+`systemctl --user is-active --quiet spawn-integrate` must succeed. Only that
+exact record selects `units` mode; a missing/non-numeric MainPID, a
+`children` record, a stale pid, an unreadable marker or an inactive unit
+fails closed to the draining path. The decision is made once while holding
+landings and re-verified immediately before the stop with the same order;
+if the MainPID, marker or active state changed in between, the deploy
+refuses (`stopped=0`) and issues **no** `systemctl stop`/`kill` at all,
+naming the recorded and the now-observed pid.
+
+The stop action differs by mode:
+
+- **`units` (the strict record above):** the hold's TTL need is
+  `SPAWN_DEPLOY_DRAIN_SECS + 600` (the drain cap 85800 makes the sum at
+  most the 86400 s hold cap), because `stop_integrator` issues only a plain
+  `systemctl --user stop spawn-integrate`. That is the graceful SIGTERM
+  drain described above, bounded by the same drain window the hold covers;
+  the deploy never sends `kill --kill-whom=main --signal=SIGKILL` in this
+  mode. The `spawn-gate-*` units survive.
+- **`drain` (children mode / fail-closed) and `now` (completing a pending
+  deploy):** the deploy first runs `spawn integrate --drain` and waits up
+  to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus
+  the 600 s hold margin must fit the 86400 s hold cap), then sends SIGKILL
+  to the integrator's main process before `systemctl --user stop`
+  (`stop_unit_now`), so the drain's bound is its whole wait. The pending
+  path stops immediately without a drain: a gate landing on the pending
+  deploy's head would move main past it.
+
+In every mode the deploy holds landings first (`spawn mission hold` under
+the integrator's landing lock: `--if-unheld` for a fresh hold and
+`--expect-hold <id>` for renewals; the hold this deploy owns is released by
+its exact id on every exit, and a newer replacement hold is left intact).
+On a first rollout whose live binary still lacks the hold-CAS flags, the
+freshly built `spawn.staged` provides them; a pending completion that finds
+neither a CAS-capable live nor staged binary builds the pending head's
+binary into `spawn.staged` before taking the pending hold.
+
 A plain `systemctl --user restart spawn-integrate` (self-upgrade.sh's,
 after its own `--drain`) still drains whatever the integrator runs then,
 for up to `TimeoutStopSec`.

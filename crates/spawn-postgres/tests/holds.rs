@@ -8,7 +8,7 @@
 
 use postgres::Client;
 use serde_json::{Value, json};
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ConnectOptions, PostgresStore};
 
 mod common;
 use common::{admin, store};
@@ -790,5 +790,352 @@ fn source_hold_cas_fallback_matches_the_sql_twins_when_undefined() {
         source_types(&mut client),
         ["source.held", "source.held", "source.released"],
         "the empty release records nothing"
+    );
+}
+
+/// R5-1: on a schema where the R3 CAS twins are dropped (the staged-binary
+/// rollout against a pre-PR-B database, 42883 dispatch into the Rust
+/// fallback), the fallback opens its transaction in the SQL order — L0
+/// `spawn_lock_migrate_shared()` first, then L2 `(1399957402, 0)`, then the
+/// owner caller check. A restricted supervisor login is refused with 42501
+/// at the L0 helper before any hold read: the raw helper call is 42501, and
+/// supervisor `PostgresStore` calls to unconditional release, stale-id
+/// release and hold-if all surface `42501`, while the owner's seeded hold
+/// stays readable on the supervisor's SELECT grant.
+#[test]
+fn r5_fallback_supervisor_refused_at_migrate_shared_before_hold_reads() {
+    let (store, schema) = store("holds_r5_supervisor_42501");
+    let source = "/tmp/r5-supervisor.git";
+    landing_task(&store, source);
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            "drop function spawn_source_hold_if(text, text, integer, text, boolean, bigint);
+             drop function spawn_source_release_if(text, bigint)",
+        )
+        .expect("the R3 CAS twins are absent on the old schema");
+
+    // The owner seeds one active hold through the reordered fallback.
+    let seeded = hold_if(&store, source, MAIN, 600, Some("r5 owner seed"), true, None)
+        .expect("owner seeds the hold via fallback");
+    let id1 = seeded["hold"].as_i64().expect("hold id");
+
+    // The supervisor role has no EXECUTE on the L0 migration-lock helper
+    // (revoked from PUBLIC, absent from its grant allow-list): the fallback's
+    // very first statement is a 42501.
+    let mut supervisor = common::as_login(&schema, "spawn_supervisor");
+    let helper_error = supervisor
+        .query_one("select spawn_lock_migrate_shared()", &[])
+        .expect_err("the supervisor cannot take the migrate shared lock");
+    assert_eq!(
+        helper_error.code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "{helper_error}"
+    );
+    drop(supervisor);
+
+    // A supervisor PostgresStore reaches the same fallback (twins absent)
+    // and is refused on every CAS entry — including the None/stale release
+    // paths that in R4 could return an envelope after only a table read.
+    let sup_url = spawn_postgres::role_url_with_passfile(
+        &common::schema_url(&schema),
+        "spawn_supervisor",
+        None,
+    )
+    .expect("the supervisor role URL");
+    let sup_store = PostgresStore::connect_with_options(&sup_url, &ConnectOptions::default())
+        .expect("the supervisor store connects");
+    for refused in [
+        refusal(sup_store.source_release_if(source, None)),
+        refusal(sup_store.source_release_if(source, Some(id1 + 999))),
+        refusal(sup_store.source_hold_if(source, MAIN, 60, None, true, None)),
+    ] {
+        assert!(refused.contains("42501"), "{refused}");
+    }
+    // The supervisor may still read the board: the owner hold survived all
+    // the refused calls untouched.
+    assert_eq!(
+        sup_store
+            .active_hold(source)
+            .expect("supervisor reads the hold"),
+        Some(id1)
+    );
+    drop(sup_store);
+    assert_eq!(
+        store.active_hold(source).expect("owner reads the hold"),
+        Some(id1)
+    );
+    assert_eq!(source_types(&mut client), ["source.held"]);
+}
+
+/// R5-1: the hold fallback validates in the exact precedence of the SQL
+/// twin `spawn_source_hold_if` BEFORE the active-hold read and CAS conflict.
+/// A stale expectation paired with an invalid bound/main/reason therefore
+/// yields the argument's 22023, never the conflict's 40001; every failed
+/// beat rolls back with zero records. The landing-lock predicate is checked
+/// too: a direct `source_hold_if` without `source_hold_lock` is refused.
+#[allow(clippy::too_many_lines)] // ordered precedence beats, one per SQL check
+#[test]
+fn r5_fallback_validation_precedence_is_22023_before_40001() {
+    let (store, schema) = store("holds_r5_precedence");
+    let source = "/tmp/r5-precedence.git";
+    landing_task(&store, source);
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            "drop function spawn_source_hold_if(text, text, integer, text, boolean, bigint);
+             drop function spawn_source_release_if(text, bigint)",
+        )
+        .expect("the R3 CAS twins are absent on the old schema");
+
+    let seeded = hold_if(
+        &store,
+        source,
+        MAIN,
+        600,
+        Some("r5 precedence seed"),
+        true,
+        None,
+    )
+    .expect("owner seeds the active hold");
+    let id1 = seeded["hold"].as_i64().expect("hold id");
+
+    // Stale expectation + out-of-range bounds: the bound check (precedence 4)
+    // beats the CAS conflict (after the read), so 22023 with the value and
+    // no 40001 anywhere in the rendered error.
+    for (bound, value) in [(0_i32, "0"), (86_401_i32, "86401"), (-1_i32, "-1")] {
+        let error = refusal(hold_if(
+            &store,
+            source,
+            MAIN,
+            bound,
+            None,
+            false,
+            Some(id1 + 999),
+        ));
+        assert!(
+            error.contains("SPAWN_SOURCE_HOLD_SECS") && error.contains("22023"),
+            "bound {bound}: {error}"
+        );
+        assert!(
+            error.contains(&format!("not {value}")),
+            "bound {bound}: {error}"
+        );
+        assert!(
+            !error.contains("40001"),
+            "bound {bound} must not reach CAS: {error}"
+        );
+    }
+
+    // Bad mains (precedence 3), each with the stale expectation that would
+    // otherwise be a 40001 conflict: non-hex text, uppercase hex, 41 chars,
+    // and valid hex but the wrong length (8).
+    for bad_main in ["not-a-commit", &"A".repeat(40), &"a".repeat(41), "deadbeef"] {
+        let error = refusal(hold_if(
+            &store,
+            source,
+            bad_main,
+            600,
+            None,
+            false,
+            Some(id1 + 999),
+        ));
+        assert!(
+            error.contains("full commit id") && error.contains("22023"),
+            "main {bad_main}: {error}"
+        );
+        assert!(
+            !error.contains("40001"),
+            "main {bad_main} must not reach CAS: {error}"
+        );
+    }
+
+    // A 501-character reason (precedence 5) with a stale expectation: the
+    // count is rendered, matching SQL `length(p_reason)`.
+    let long_reason = "x".repeat(501);
+    let error = refusal(hold_if(
+        &store,
+        source,
+        MAIN,
+        600,
+        Some(&long_reason),
+        false,
+        Some(id1 + 999),
+    ));
+    assert!(
+        error.contains("reason is at most 500")
+            && error.contains("not 501")
+            && error.contains("22023"),
+        "long reason: {error}"
+    );
+    assert!(
+        !error.contains("40001"),
+        "long reason must not reach CAS: {error}"
+    );
+
+    // Both expectations (precedence 6) with otherwise valid arguments keeps
+    // the exact caller-error text and code.
+    let both = refusal(hold_if(&store, source, MAIN, 600, None, true, Some(id1)));
+    assert!(
+        both.contains("mutually exclusive") && both.contains("22023"),
+        "{both}"
+    );
+
+    // Every beat above failed before the write: the seeded hold is the only
+    // source record and id1 is still active.
+    assert_eq!(source_types(&mut client), ["source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // Without the landing lock (no `source_hold_lock` guard), the fallback's
+    // L1 predicate refuses before any validation that needs the lock.
+    let no_lock = refusal(store.source_hold_if(source, MAIN, 60, None, true, None));
+    assert!(no_lock.contains("landing lock"), "{no_lock}");
+    assert_eq!(source_types(&mut client), ["source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id1));
+
+    // A 64-hex main (40 + 24 suffix) passes the fallback grammar and the old
+    // primitive's identical regex; the matching expectation renews id1.
+    let main64 = format!("{MAIN}{}", "3".repeat(24));
+    let renewed = hold_if(
+        &store,
+        source,
+        &main64,
+        600,
+        Some("r5 64-hex main"),
+        false,
+        Some(id1),
+    )
+    .expect("a 64-hex main renews through the fallback");
+    let id2 = renewed["hold"].as_i64().expect("new hold id");
+    assert_ne!(id2, id1);
+    assert_eq!(renewed["main"], main64);
+    assert_eq!(renewed["renews"], id1);
+    assert_eq!(source_types(&mut client), ["source.held", "source.held"]);
+    assert_eq!(store.active_hold(source).expect("read"), Some(id2));
+}
+
+/// R5-1 runtime lock order: a separate owner session holding the L0 pair
+/// `(1399957400, <schema-oid key>)` EXCLUSIVELY parks the fallback's first
+/// statement (`spawn_lock_migrate_shared` requests the shared L0) on a
+/// `granted=f` wait row. While parked, the worker backend has NO row for the
+/// L2 control lock `(1399957402, 0)` — proving L0 is acquired before L2 in the
+/// Rust fallback exactly as `lock_order_guard` audits for schema.sql.
+/// Committing the blocker releases L0; the fallback then completes the
+/// empty-source release as the null envelope.
+#[test]
+fn r5_fallback_acquires_migrate_shared_before_control_lock_at_runtime() {
+    let (store, schema) = store("holds_r5_lock_order");
+    let source = "/tmp/r5-lock-order.git";
+    landing_task(&store, source);
+    let mut poller = admin(&schema);
+    poller
+        .batch_execute(
+            "drop function spawn_source_hold_if(text, text, integer, text, boolean, bigint);
+             drop function spawn_source_release_if(text, bigint)",
+        )
+        .expect("the R3 CAS twins are absent on the old schema");
+
+    // The schema-oid-derived L0 key the migrate helper computes (same
+    // expression as schema.sql), evaluated without taking the lock.
+    let ns_key: i32 = poller
+        .query_one(
+            "select (
+                (quote_ident(current_schema())::regnamespace)::oid::bigint
+                - case when (quote_ident(current_schema())::regnamespace)::oid::bigint >= 2147483648
+                       then 4294967296 else 0 end
+            )::integer",
+            &[],
+        )
+        .expect("compute the schema L0 key")
+        .get(0);
+
+    // A second owner session holds the L0 pair exclusively (the migrate
+    // transaction's own lock shape), so the fallback's L0 shared request
+    // blocks at statement one.
+    let mut blocker = admin(&schema);
+    blocker
+        .batch_execute(&format!(
+            "begin; select pg_advisory_xact_lock(1399957400, {ns_key})"
+        ))
+        .expect("the blocker holds exclusive L0");
+    let blocker_pid: i32 = blocker
+        .query_one("select pg_backend_pid()", &[])
+        .expect("the blocker's pid")
+        .get(0);
+
+    // Probe while the worker is parked, then release the blocker and join
+    // BEFORE asserting: a probe failure must fail the test, never leave the
+    // scope joining a worker that is waiting on a blocker this thread still
+    // holds (an open idle-in-transaction blocker would also park a parallel
+    // `create index concurrently` migration of another case).
+    let (waiter_pid, l2_count, worker_outcome) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| store.source_release_if(source, None));
+
+        // Wait for the fallback's waiting L0 row (a waiter that is not the
+        // blocker itself). pg_locks.classid/objid are `oid` (unsigned); bind
+        // the schema key as bigint and cast the columns, exactly as
+        // recovery.rs's bridge_lock_holders does.
+        let mut found_pid: Option<i32> = None;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let rows = poller
+                .query(
+                    "select pid from pg_locks
+                      where locktype = 'advisory' and granted = false
+                        and classid::bigint = 1399957400
+                        and objid::bigint = $1 and objsubid = 2",
+                    &[&i64::from(ns_key)],
+                )
+                .expect("poll the waiting L0 rows");
+            for row in &rows {
+                let pid: i32 = row.get(0);
+                if pid != blocker_pid {
+                    found_pid = Some(pid);
+                }
+            }
+            if found_pid.is_some() {
+                break;
+            }
+        }
+
+        // The L2 control lock must not have been requested yet on that
+        // backend: the runtime proof of the L0-before-L2 order. Measure it
+        // while the worker is still parked on L0.
+        let l2_count: i64 = match found_pid {
+            Some(waiter) => poller
+                .query_one(
+                    "select count(*) from pg_locks
+                      where locktype = 'advisory' and pid = $1
+                        and classid::bigint = 1399957402
+                        and objid::bigint = 0 and objsubid = 2",
+                    &[&waiter],
+                )
+                .expect("count the waiter's L2 rows")
+                .get(0),
+            None => -1,
+        };
+
+        // Release the blocker: its transaction-scoped advisory locks go with
+        // the commit, and the worker proceeds through L0 -> L2 -> the null
+        // release envelope.
+        blocker
+            .batch_execute("commit")
+            .expect("commit the L0 blocker");
+        let outcome = worker.join();
+        (found_pid, l2_count, outcome)
+    });
+
+    let waiter_pid = waiter_pid.expect("the fallback blocked on the L0 wait row");
+    assert_eq!(
+        l2_count, 0,
+        "waiter pid {waiter_pid} must wait on L0 before requesting the L2 control lock"
+    );
+    let envelope = worker_outcome
+        .expect("the fallback worker thread finished")
+        .expect("the fallback release succeeds after L0 frees");
+    assert_eq!(
+        envelope,
+        json!({"source": source, "released": Value::Null, "waiting": []}),
+        "no hold exists: the empty release is the null envelope"
     );
 }
