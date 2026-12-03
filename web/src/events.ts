@@ -2,6 +2,7 @@
 // time, after a position or from a time.
 import { readApi } from "./api";
 import type { LogEvent } from "./show";
+import { readNumber as num, readText as str } from "./wire.ts";
 
 export interface EventPage {
   events: LogEvent[];
@@ -13,14 +14,6 @@ export interface EventPage {
 
 /** Page size asked for; the server's cap. */
 const PAGE = 1000;
-
-function num(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function str(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
 
 export function normalizeEventPage(value: unknown): EventPage {
   const body = (value ?? {}) as Record<string, unknown>;

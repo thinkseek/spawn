@@ -79,13 +79,6 @@ export function CardContent({ className, ...rest }: CardContentProps) {
   return <div className={["ui-crdc__body", className].filter(Boolean).join(" ")} {...rest} />;
 }
 
-export type CardFooterProps = ComponentPropsWithRef<"div">;
-
-/** A row at the bottom: a status or meta on the start, buttons on the end (give the first button margin-inline-start: auto) */
-export function CardFooter({ className, ...rest }: CardFooterProps) {
-  return <div className={["ui-crdc__foot", className].filter(Boolean).join(" ")} {...rest} />;
-}
-
 /* ---------- Styles ---------- */
 
 const css = /* css */ `

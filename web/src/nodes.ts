@@ -1,3 +1,9 @@
+import {
+  readObjectOrNull as object,
+  readOptionalNumber as number,
+  readOptionalText as text,
+  type JsonObject,
+} from "./wire.ts";
 // The nodes Spawn may use (multi-host P1, `GET /api/nodes`): one compact
 // row per node on the Fleet page. The server says each node's `state`; a
 // value it could not read stays null, nothing here guesses one.
@@ -67,8 +73,6 @@ export interface NodeRow {
  * `crates/spawn-cli/src/nodes/rollout.rs` (the server's `rollout` JSON
  * object). The exact human wording is a contract shared with
  * `spawn node list`; the web derives it itself via {@link rolloutText}. */
-export type RolloutState = "current" | "upgrading" | "rolled_back" | "behind";
-
 /** Closed failure vocabulary for a rolled-back upgrade (proto validation). */
 export type RolloutReason = "fetch_failed" | "verify_failed" | "crash_loop" | "no_beat";
 
@@ -97,16 +101,6 @@ export interface NodePower {
   charging: boolean;
   remaining_mins: number | null;
 }
-
-type JsonObject = Record<string, unknown>;
-
-const object = (value: unknown): JsonObject | null =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : null;
-
-const number = (value: unknown): number | null =>
-  typeof value === "number" && Number.isFinite(value) ? value : null;
-
-const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 
 const trimmedText = (value: unknown): string | null => {
   if (typeof value !== "string") return null;

@@ -20,6 +20,15 @@ import {
 } from "./resources";
 import type { RsiPane } from "./rsi";
 import { normalizePane } from "./rsi";
+import {
+  isRecord as isObject,
+  readObject as object,
+  readList as list,
+  readText as text,
+  readOptionalText as optionalText,
+  readNumber as number,
+  readOptionalNumber as optionalNumber,
+} from "./wire.ts";
 
 export const FLEET_STATES = [
   "WORKING",
@@ -218,36 +227,6 @@ export interface CommandRecord {
   /** What became of the text it typed, by its id (messages.ts); null for a
    * command that types nothing, and from an older server. */
   message: CommandMessage | null;
-}
-
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function object(value: unknown): JsonObject {
-  return isObject(value) ? value : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function number(value: unknown, fallback = 0): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function optionalBool(value: unknown): boolean | null {
@@ -717,23 +696,6 @@ const FLEET_STATE_ZH: Record<string, string> = {
 export function stateLabelUpper(state: FleetState, locale: "zh" | "en" = "en"): string {
   if (locale === "zh") return FLEET_STATE_ZH[state] ?? state;
   return state.charAt(0) + state.slice(1).toLowerCase();
-}
-
-/** The latest line where the agent asked a person something. */
-export function humanQuestion(screen: string | null | undefined): string | null {
-  if (!screen) return null;
-  const lines = screen.split("\n");
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const match = /HUMAN:\s*(.+)$/.exec(lines[index]);
-    if (match) return match[1].trim();
-  }
-  return null;
-}
-
-/** The rules' guess when it differs from the final state; null when they agree. */
-export function rulesDisagree(judgement: Judgement | null): FleetState | null {
-  if (!judgement?.rules_state) return null;
-  return judgement.rules_state !== judgement.state ? judgement.rules_state : null;
 }
 
 export function percent(value: number | null | undefined): string {

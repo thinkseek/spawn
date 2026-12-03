@@ -1,4 +1,5 @@
 import { URL_TOKEN_FRAGMENT, classifyTokenRole, serveCredential, type SessionRole } from "./token.ts";
+import { isRecord, readOptionalTextAny as asString, readOptionalNumber as asFiniteNumber } from "./wire.ts";
 
 export type DeviceRole = "operator" | "viewer";
 
@@ -96,18 +97,6 @@ export type DeviceAuthResult<T> =
   | { ok: false; status: number; message: string; code?: string };
 
 const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function asString(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
-function asFiniteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
 
 function asDeviceRole(value: unknown): DeviceRole | null {
   return value === "operator" || value === "viewer" ? value : null;

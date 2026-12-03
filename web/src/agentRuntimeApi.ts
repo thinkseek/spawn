@@ -11,28 +11,22 @@ import {
 import { apiHeaders, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
 import {
   agentEventsUrl,
-  agentQueueItemUrl,
   agentQueueListUrl,
   deleteAgentQueueItemWithFetch,
   fetchAgentsWithFetch,
   fetchAgentEventsWithFetch,
-  fetchAgentQueueItemWithFetch,
   fetchAgentQueueListWithFetch,
   fetchAgentSnapshotWithFetch,
   patchAgentQueueItemWithFetch,
   postAgentActionWithFetch,
-  postAgentEventsSyncWithFetch,
   postAgentQueueDispatchWithFetch,
   postAgentQueueDrainWithFetch,
   postAgentQueuePromoteWithFetch,
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
-  validateQueueItemId,
   validateTerminalAddress,
   type AgentEtagEntry,
-  type AgentEventsSyncRequest,
   type AgentFetch,
-  type AgentLedgerSyncSummary,
   type AgentQueueDispatchOutcome,
   type AgentQueueDispatchRequest,
   type AgentQueueDrainOutcome,
@@ -89,14 +83,6 @@ subscribeAuthSync(() => {
 const browserFetch: AgentFetch = (url, init) =>
   fetch(url, { credentials: "same-origin", ...init });
 const onUnauthorized = () => reportUnauthorizedStatus(401);
-
-export function clearAgentRuntimeCaches(): void {
-  listEtagCache.clear();
-  snapshotEtagCache.clear();
-  eventsEtagCache.clear();
-  queueListEtagCache.clear();
-  queueItemEtagCache.clear();
-}
 
 export function invalidateGlobalAgentQueueCache(address?: string): void {
   if (!address) {
@@ -214,30 +200,6 @@ export function fetchGlobalAgentQueue(
   });
 }
 
-export function fetchGlobalAgentQueueItem(
-  address: string,
-  id: number,
-  options: {
-    bypassEtag?: boolean;
-    signal?: AbortSignal;
-  } = {},
-): Promise<AgentResult<AgentQueueItem>> {
-  if (validateTerminalAddress(address) && validateQueueItemId(id)) {
-    try {
-      const targetUrl = agentQueueItemUrl(address, id);
-      pruneBoundedUrlEtagCache(queueItemEtagCache, targetUrl);
-    } catch {
-      // Let fetchAgentQueueItemWithFetch return a structured bad_request error.
-    }
-  }
-  return fetchAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, {
-    bypassEtag: options.bypassEtag,
-    signal: options.signal,
-    etagCache: queueItemEtagCache,
-    onUnauthorized,
-  });
-}
-
 async function invalidateQueueOnSuccess<T>(
   address: string,
   promise: Promise<AgentResult<T>>,
@@ -348,17 +310,6 @@ export function postGlobalAgentQueueDrain(
       onUnauthorized,
     }),
   );
-}
-
-export function postGlobalAgentEventsSync(
-  address: string,
-  request: AgentEventsSyncRequest = {},
-  signal?: AbortSignal,
-): Promise<AgentResult<AgentLedgerSyncSummary>> {
-  return postAgentEventsSyncWithFetch(browserFetch, apiHeaders(), address, request, {
-    signal,
-    onUnauthorized,
-  });
 }
 
 /**

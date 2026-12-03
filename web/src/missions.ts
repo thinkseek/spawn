@@ -26,6 +26,12 @@ import { normalizeActivity, normalizeTaskLivenessState } from "./taskActivity.ts
 import type { TaskActivity, TaskLivenessState } from "./taskActivity.ts";
 import { normalizeHolds } from "./attention.ts";
 import type { SourceHold } from "./attention.ts";
+import {
+  isRecord as isObject,
+  readList as list,
+  readOptionalText as optionalText,
+  readOptionalNumber as optionalNumber,
+} from "./wire.ts";
 
 export type { SourceHold } from "./attention.ts";
 export type {
@@ -133,7 +139,10 @@ export interface Budget {
 
 export type ResidentState = "proposed" | "approved" | "retired" | "unknown";
 
-export interface MissionTask extends Labels {
+/** A task carries the optional grading metadata `TaskGradingInput` names;
+ * the server projects it with `MISSION_BOARD` and omits it gracefully when
+ * older. */
+export interface MissionTask extends Labels, TaskGradingInput {
   id: number | null;
   kind: string | null;
   agent_id: string | null;
@@ -166,17 +175,6 @@ export interface MissionTask extends Labels {
   stages: TaskStage[];
   /** The models the worker runs on: "default", or "cheap" (all DeepSeek). */
   model: string | null;
-  /** Optional grading metadata, projected by `MISSION_BOARD` and omitted gracefully by older servers. */
-  difficulty?: SkillGrade | null;
-  routed_difficulty?: SkillGrade | null;
-  preset_id?: string | null;
-  first_preset_id?: string | null;
-  tier_role?: TierRole | null;
-  quality_rejections?: number | null;
-  engine_label?: string | null;
-  model_label?: string | null;
-  execution_profile?: string | null;
-  rework_step_up?: TaskReworkStepUp | null;
   /** The owner's hold its landing last waited behind, if any. */
   held_by: number | null;
   /** Parked by the load-sensitive bound; null for any other task, and
@@ -263,24 +261,6 @@ export interface Missions {
   residents: Resident[];
   /** Every active owner's hold, with the tasks waiting behind it. */
   holds: SourceHold[];
-}
-
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value !== "" ? value : null;
-}
-
-function optionalNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function optionalNonNegativeInt(value: unknown): number | null {
