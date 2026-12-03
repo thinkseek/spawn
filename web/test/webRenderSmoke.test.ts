@@ -872,6 +872,7 @@ test("LiveBadge displays explicit connecting/reconnecting labels even when known
   const {
     applyScopedAttachUpdate,
     makeInitialStreamScope,
+    retryStreamScope,
     syncStreamScope,
   } = await import("../src/components/fleet/AgentDetail.tsx");
   const { IDLE_ATTACH_STATE } = await import("../src/agentAttach.ts");
@@ -890,40 +891,78 @@ test("LiveBadge displays explicit connecting/reconnecting labels even when known
   const unknownOmitted = render(h(LiveBadge, { live: false, known: false }));
   assert.ok(unknownOmitted.includes("…"));
 
-  // Scope disappearance + same-address rediscovery must reset stored fallback state.
+  // Scope disappearance + same-address rediscovery must advance monotonic
+  // attachmentId so replayed callbacks from an earlier attachment cannot
+  // tear down the fresh stream.
   const scopeA = "session_supervisor\0orb/t1";
   const scopeEmpty = "session_supervisor\0";
   let state = makeInitialStreamScope(scopeA);
-  state = applyScopedAttachUpdate(state, scopeA, scopeA, {
-    kind: "fallback",
-    reason: "terminal_exited",
+  const firstId = state.attachmentId;
+  state = applyScopedAttachUpdate(state, firstId, scopeA, {
+    kind: "live",
+    reason: "live",
     canRetry: false,
     attempt: 0,
     maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
   });
-  assert.equal(state.attach.kind, "fallback");
+  assert.equal(state.attach.kind, "live");
 
-  // Discovery returns 403 / empty -> scope resets immediately.
+  // Discovery returns 403 / empty -> scope resets cleanly and increments attachmentId.
   state = syncStreamScope(state, scopeEmpty);
   assert.equal(state.scopeKey, scopeEmpty);
   assert.equal(state.attach.kind, "idle");
   assert.equal(state.preferLive, true);
+  assert.ok(state.attachmentId > firstId);
 
-  // Late callback from old scope cannot poison new empty scope.
-  const ignoredLate = applyScopedAttachUpdate(state, scopeA, scopeEmpty, {
+  // Late callback from old attachmentId cannot poison empty scope.
+  state = applyScopedAttachUpdate(state, firstId, scopeA, {
     kind: "fallback",
     reason: "terminal_exited",
     canRetry: false,
     attempt: 0,
     maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
   });
-  assert.equal(ignoredLate.attach.kind, "idle");
+  assert.equal(state.attach.kind, "idle");
 
-  // Same address orb/t1 is rediscovered -> starts fresh instead of restoring fallback.
-  const rediscovered = syncStreamScope(ignoredLate, scopeA);
-  assert.equal(rediscovered.scopeKey, scopeA);
-  assert.equal(rediscovered.attach.kind, "idle");
-  assert.equal(rediscovered.preferLive, true);
+  // Same address orb/t1 is rediscovered -> gets fresh attachmentId & goes live.
+  state = syncStreamScope(state, scopeA);
+  const secondId = state.attachmentId;
+  assert.ok(secondId > firstId + 1);
+  assert.equal(state.attach.kind, "idle");
+  state = applyScopedAttachUpdate(state, secondId, scopeA, {
+    kind: "live",
+    reason: "live",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(state.attach.kind, "live");
+
+  // Replaying instance 1's stale onTerminalExited on the SAME address orb/t1
+  // after reconnect must NOT tear down instance 2.
+  const afterStaleReplay = applyScopedAttachUpdate(state, firstId, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(afterStaleReplay.attach.kind, "live");
+  assert.equal(afterStaleReplay.attachmentId, secondId);
+
+  // Retry bumps attachmentId so instance 2's stale callbacks cannot affect instance 3.
+  const retried = retryStreamScope(afterStaleReplay, scopeA);
+  assert.ok(retried.attachmentId > secondId);
+  assert.equal(retried.attach.kind, "connecting");
+  const afterOldSecond = applyScopedAttachUpdate(retried, secondId, scopeA, {
+    kind: "fallback",
+    reason: "terminal_exited",
+    canRetry: false,
+    attempt: 0,
+    maxAttempts: IDLE_ATTACH_STATE.maxAttempts,
+  });
+  assert.equal(afterOldSecond.attach.kind, "connecting");
+  assert.equal(afterOldSecond.attachmentId, retried.attachmentId);
 
   // AgentScreen passes colsHint only when live view is active.
   const detailSrc = readFileSync(

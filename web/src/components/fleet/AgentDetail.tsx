@@ -924,32 +924,51 @@ export interface StreamScopeState {
   scopeKey: string;
   preferLive: boolean;
   attach: AttachConnectionState;
-  gen: number;
+  attachmentId: number;
 }
 
-export function makeInitialStreamScope(scopeKey: string): StreamScopeState {
+export function makeInitialStreamScope(scopeKey: string, attachmentId = 1): StreamScopeState {
   return {
     scopeKey,
     preferLive: true,
     attach: IDLE_ATTACH_STATE,
-    gen: 0,
+    attachmentId,
   };
 }
 
 export function syncStreamScope(curr: StreamScopeState, scopeKey: string): StreamScopeState {
-  return curr.scopeKey === scopeKey ? curr : makeInitialStreamScope(scopeKey);
+  return curr.scopeKey === scopeKey
+    ? curr
+    : makeInitialStreamScope(scopeKey, curr.attachmentId + 1);
+}
+
+export function retryStreamScope(curr: StreamScopeState, scopeKey: string): StreamScopeState {
+  const base = syncStreamScope(curr, scopeKey);
+  return {
+    scopeKey,
+    preferLive: true,
+    attach: {
+      kind: "connecting",
+      reason: "connecting",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: base.attach.maxAttempts,
+    },
+    attachmentId: base.attachmentId + 1,
+  };
 }
 
 export function applyScopedAttachUpdate(
   curr: StreamScopeState,
+  callbackAttachmentId: number,
   callbackScope: string,
-  activeScope: string,
   next: AttachConnectionState | ((prev: AttachConnectionState) => AttachConnectionState),
 ): StreamScopeState {
-  if (callbackScope !== activeScope) return curr;
-  const base = syncStreamScope(curr, activeScope);
-  const attach = typeof next === "function" ? next(base.attach) : next;
-  return { ...base, attach };
+  if (curr.attachmentId !== callbackAttachmentId || curr.scopeKey !== callbackScope) {
+    return curr;
+  }
+  const attach = typeof next === "function" ? next(curr.attach) : next;
+  return { ...curr, attach };
 }
 
 /**
@@ -1012,23 +1031,27 @@ function AgentScreen({
     makeInitialStreamScope(scopeKey),
   );
 
-  // Reset stored attach state whenever scopeKey changes (including when a live
-  // terminal temporarily disappears and later returns on the same address).
+  // Reset stored attach state with a fresh monotonic attachmentId whenever
+  // scopeKey changes (including when a live terminal disappears and returns
+  // on the same address).
   if (streamView.scopeKey !== scopeKey) {
-    setStreamView(makeInitialStreamScope(scopeKey));
+    setStreamView((curr) => syncStreamScope(curr, scopeKey));
   }
   const effectiveStreamView = syncStreamScope(streamView, scopeKey);
   const preferLiveStream = effectiveStreamView.preferLive;
   const attachState = effectiveStreamView.attach;
-  const attachGen = effectiveStreamView.gen;
+  const activeAttachmentId = effectiveStreamView.attachmentId;
 
   const updateStreamAttachFor = (
+    forAttachmentId: number,
     forScope: string,
     next:
       | AttachConnectionState
       | ((curr: AttachConnectionState) => AttachConnectionState),
   ) => {
-    setStreamView((curr) => applyScopedAttachUpdate(curr, forScope, scopeKey, next));
+    setStreamView((curr) =>
+      applyScopedAttachUpdate(curr, forAttachmentId, forScope, next),
+    );
   };
 
   const data = pane.data;
@@ -1098,24 +1121,7 @@ function AgentScreen({
   // a short note, not a tall empty terminal.
   const compact = !mountObserveLayer && live && screen.kind === "elsewhere";
   const handleRetryStream = () => {
-    setStreamView((curr) => {
-      const base =
-        curr.scopeKey === scopeKey
-          ? curr
-          : { scopeKey, preferLive: true, attach: IDLE_ATTACH_STATE, gen: 0 };
-      return {
-        scopeKey,
-        preferLive: true,
-        attach: {
-          kind: "connecting",
-          reason: "connecting",
-          canRetry: false,
-          attempt: 1,
-          maxAttempts: base.attach.maxAttempts,
-        },
-        gen: base.gen + 1,
-      };
-    });
+    setStreamView((curr) => retryStreamScope(curr, scopeKey));
   };
   return (
     <TerminalPanel
@@ -1163,12 +1169,17 @@ function AgentScreen({
                   if (attachState.kind === "fallback") {
                     handleRetryStream();
                   } else {
-                    setStreamView((curr) => ({
-                      scopeKey,
-                      preferLive: true,
-                      attach: curr.scopeKey === scopeKey ? curr.attach : IDLE_ATTACH_STATE,
-                      gen: curr.scopeKey === scopeKey ? curr.gen : 0,
-                    }));
+                    setStreamView((curr) => {
+                      const base = syncStreamScope(curr, scopeKey);
+                      return base.preferLive
+                        ? base
+                        : {
+                            scopeKey,
+                            preferLive: true,
+                            attach: IDLE_ATTACH_STATE,
+                            attachmentId: base.attachmentId + 1,
+                          };
+                    });
                   }
                 }}
                 className={cx(
@@ -1186,12 +1197,17 @@ function AgentScreen({
                 data-detail-observe-mode="snapshot"
                 aria-pressed={!preferLiveStream}
                 onClick={() => {
-                  setStreamView((curr) => ({
-                    scopeKey,
-                    preferLive: false,
-                    attach: IDLE_ATTACH_STATE,
-                    gen: curr.scopeKey === scopeKey ? curr.gen : 0,
-                  }));
+                  setStreamView((curr) => {
+                    const base = syncStreamScope(curr, scopeKey);
+                    return !base.preferLive
+                      ? base
+                      : {
+                          scopeKey,
+                          preferLive: false,
+                          attach: IDLE_ATTACH_STATE,
+                          attachmentId: base.attachmentId + 1,
+                        };
+                  });
                 }}
                 className={cx(
                   "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
@@ -1230,12 +1246,14 @@ function AgentScreen({
             data-attach-reason={attachState.reason}
           >
             <AgentObserveViewport
-              key={`${liveAddress}:${attachGen}`}
+              key={`${liveAddress}:${activeAttachmentId}`}
               address={liveAddress}
               widthMode={widthMode}
-              onStateChange={(next) => updateStreamAttachFor(scopeKey, next)}
+              onStateChange={(next) =>
+                updateStreamAttachFor(activeAttachmentId, scopeKey, next)
+              }
               onTerminalExited={() => {
-                updateStreamAttachFor(scopeKey, (curr) =>
+                updateStreamAttachFor(activeAttachmentId, scopeKey, (curr) =>
                   curr.kind === "fallback"
                     ? curr
                     : {
