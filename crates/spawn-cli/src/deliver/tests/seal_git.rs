@@ -234,18 +234,18 @@ fn a_handoff_is_one_written_for_this_delivery_within_its_cap() {
             &[(HANDOFF, oversized.as_slice())],
         ],
     );
-    let base = GitTree::new(&bare, &heads[0], None);
-    let untouched = fresh_draft(&GitTree::new(&bare, &heads[1], None), &base).expect("read");
+    let base_tree = GitTree::new(&bare, &heads[0], None);
+    let untouched = fresh_draft(&GitTree::new(&bare, &heads[1], None), &base_tree).expect("read");
     assert!(
         matches!(&untouched, Err(why) if why.contains("afresh")),
         "{untouched:?}"
     );
-    let written = fresh_draft(&GitTree::new(&bare, &heads[2], None), &base).expect("read");
+    let written = fresh_draft(&GitTree::new(&bare, &heads[2], None), &base_tree).expect("read");
     assert_eq!(
         written,
         Ok(HandoffDraft::decode(DRAFT).expect("the golden draft"))
     );
-    let over = fresh_draft(&GitTree::new(&bare, &heads[3], None), &base).expect("read");
+    let over = fresh_draft(&GitTree::new(&bare, &heads[3], None), &base_tree).expect("read");
     assert!(
         matches!(&over, Err(why) if why.contains("over")),
         "{over:?}"

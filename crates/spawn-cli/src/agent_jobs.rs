@@ -274,7 +274,6 @@ pub(crate) fn resolve_model(
 
 /// The session's prompt for `brief`: the brief and [`PROMPT_FOOTER`],
 /// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
-#[cfg(test)]
 pub(crate) fn prompt(brief: &str) -> Result<String, String> {
     prompt_with(brief, Footer::Report)
 }
