@@ -5448,3 +5448,117 @@ test("QA454-R3-seed-pure-3: strict Case B contiguity boundaries, reversal, dupli
   const noAnchorSnap = qa454Snap(noAnchor, ["1. One", "2. Two"]);
   assert.equal(choiceClickChords(noAnchorSnap, noAnchor[1]), null, "no selected anchor -> null");
 });
+
+test("R3 R2-3: an abort landing while a deferred 401 body is read wins over onUnauthorized (read+write); a live signal still fires once per path", async () => {
+  // A 401 response whose json() body stays deferred until the test resolves
+  // it, so the abort can land strictly inside `readErrorDetail`.
+  function deferred401(): {
+    response: AgentResponseLike;
+    resolveBody: (body: unknown) => void;
+  } {
+    let resolveBody!: (body: unknown) => void;
+    const body = new Promise<unknown>((resolve) => {
+      resolveBody = resolve;
+    });
+    const response: AgentResponseLike = {
+      ok: false,
+      status: 401,
+      headers: { get: () => null },
+      json: () => body,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    };
+    return { response, resolveBody };
+  }
+  const flushTicks = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const isAbortErrorPred = (error: unknown): boolean =>
+    error instanceof DOMException && error.name === "AbortError";
+
+  // Case A: the GET agents path aborts while the 401 body is deferred ->
+  // AbortError propagates and the unauthorized callback never runs.
+  {
+    const d = deferred401();
+    const fetcher: AgentFetch = async () => d.response;
+    let unauthCalls = 0;
+    const ac = new AbortController();
+    const p = fetchAgentsWithFetch(fetcher, {}, false, {
+      signal: ac.signal,
+      onUnauthorized: () => {
+        unauthCalls += 1;
+      },
+    });
+    await flushTicks(); // parked inside readErrorDetail's response.json()
+    ac.abort();
+    d.resolveBody({ error: "unauthorized" });
+    await assert.rejects(p, isAbortErrorPred);
+    await flushTicks();
+    assert.equal(unauthCalls, 0, "an aborted 401 read must not invoke onUnauthorized");
+  }
+
+  // Case B: the POST action path has the same precedence.
+  {
+    const d = deferred401();
+    const fetcher: AgentFetch = async () => d.response;
+    let unauthCalls = 0;
+    const ac = new AbortController();
+    const p = postAgentActionWithFetch(
+      fetcher,
+      {},
+      "t1",
+      { action: "interrupt" },
+      {
+        signal: ac.signal,
+        onUnauthorized: () => {
+          unauthCalls += 1;
+        },
+      },
+    );
+    await flushTicks();
+    ac.abort();
+    d.resolveBody({ error: "unauthorized" });
+    await assert.rejects(p, isAbortErrorPred);
+    await flushTicks();
+    assert.equal(unauthCalls, 0, "an aborted 401 write must not invoke onUnauthorized");
+  }
+
+  // Case C (live control): a live signal lets the 401 body settle into the
+  // classified unauthorized result and fires the callback exactly once on
+  // each path — the new guard must not suppress the real side effect.
+  {
+    const dRead = deferred401();
+    let readCalls = 0;
+    const readResultP = fetchAgentsWithFetch(async () => dRead.response, {}, false, {
+      onUnauthorized: () => {
+        readCalls += 1;
+      },
+    });
+    await flushTicks();
+    dRead.resolveBody({ error: "unauthorized" });
+    const readResult = await readResultP;
+    assert.equal(readResult.ok, false);
+    if (!readResult.ok) assert.equal(readResult.error.kind, "unauthorized");
+    assert.equal(readCalls, 1, "a live 401 read fires onUnauthorized exactly once");
+
+    const dWrite = deferred401();
+    let writeCalls = 0;
+    const writeResultP = postAgentActionWithFetch(
+      async () => dWrite.response,
+      {},
+      "t1",
+      { action: "interrupt" },
+      {
+        onUnauthorized: () => {
+          writeCalls += 1;
+        },
+      },
+    );
+    await flushTicks();
+    dWrite.resolveBody({ error: "unauthorized" });
+    const writeResult = await writeResultP;
+    assert.equal(writeResult.ok, false);
+    if (!writeResult.ok) assert.equal(writeResult.error.kind, "unauthorized");
+    assert.equal(writeCalls, 1, "a live 401 write fires onUnauthorized exactly once");
+  }
+});

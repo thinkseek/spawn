@@ -319,18 +319,27 @@ export function useStorePoll<T>(
     keepInterval,
   );
 
-  const projectionRef = useRef<PollProjection<T> | null>(null);
+  // R3 R2-1: per-KEY projection caches. A hook instance can render more than
+  // one storeKey across a dynamic switch, and an uncommitted Suspense render
+  // of a new key runs the getter before its Effect 1 prunes/registers. A
+  // single shared cache let the discarded `poll:B` render overwrite mounted
+  // `poll:A`'s projection (its checkedAt reset to null). The Map is keyed by
+  // storeKey so each key's projection is isolated; Effect 1 prunes every key
+  // but the committed one.
+  const projectionRef = useRef(new Map<string, PollProjection<T>>());
   const activeHolderRef = useRef<ActiveHolder<T> | null>(null);
-  // Memoized pure pre-commit seed snapshot for the current storeKey. The
-  // seed thunk runs at most once per key (the getter and the register
-  // thunk share this memo).
-  const syntheticRef = useRef<{ storeKey: string; snapshot: ResourceSnapshot<T> } | null>(
-    null,
+  // Memoized pure pre-commit seed snapshots keyed by storeKey AND the store
+  // reset epoch. A cached seed is reused only while its resetCount equals
+  // appStore.resetCount: a resetData() that wipes the seed source (and may
+  // make the initial thunk return null) must never repaint a pre-reset seed.
+  const syntheticRef = useRef(
+    new Map<string, { resetCount: number; snapshot: ResourceSnapshot<T> }>(),
   );
 
   const getSyntheticSnapshot = (): ResourceSnapshot<T> => {
-    const cached = syntheticRef.current;
-    if (cached && cached.storeKey === storeKey) return cached.snapshot;
+    const resetCount = appStore.resetCount;
+    const cached = syntheticRef.current.get(storeKey);
+    if (cached && cached.resetCount === resetCount) return cached.snapshot;
     // While signed-out/suspended the paint seed must not survive: the
     // synthetic first paint is null exactly like the wiped store snapshot.
     // `isSuspended` is the kernel's boolean getter (not a method).
@@ -346,7 +355,7 @@ export function useStorePoll<T>(
       optimistic: false,
       revision: 0,
     };
-    syntheticRef.current = { storeKey, snapshot };
+    syntheticRef.current.set(storeKey, { resetCount, snapshot });
     return snapshot;
   };
 
@@ -357,8 +366,9 @@ export function useStorePoll<T>(
     const snapshot = appStore.has(storeKey)
       ? appStore.getSnapshot<T>(storeKey)
       : getSyntheticSnapshot();
-    const projection = projectPollResult(storeKey, checked, snapshot, projectionRef.current);
-    projectionRef.current = projection;
+    const cache = projectionRef.current.get(storeKey) ?? null;
+    const projection = projectPollResult(storeKey, checked, snapshot, cache);
+    projectionRef.current.set(storeKey, projection);
     return projection.result;
     // `getSyntheticSnapshot` is a per-render closure over stable refs and
     // the render's options; the memoized callback only needs the key and
@@ -375,6 +385,16 @@ export function useStorePoll<T>(
   // (register + retain) lives here; nothing in the render body registers
   // or mutates a loader ref.
   useEffect(() => {
+    // R3 R2-1: on commit of this key, drop every other key's per-instance
+    // projection/seed cache. An uncommitted Suspense render of a sibling key
+    // may have populated the Maps; the committed key is the only one this
+    // hook instance owns now.
+    for (const cachedKey of [...projectionRef.current.keys()]) {
+      if (cachedKey !== storeKey) projectionRef.current.delete(cachedKey);
+    }
+    for (const cachedKey of [...syntheticRef.current.keys()]) {
+      if (cachedKey !== storeKey) syntheticRef.current.delete(cachedKey);
+    }
     const holder: LoadHolder<T> = { load };
     activeHolderRef.current = { storeKey, holder };
     appStore.register<T>({
@@ -384,13 +404,20 @@ export function useStorePoll<T>(
       intervalMs,
       liveIntervalMs: sseIntervalMs,
       initial: () => {
-        // Reuse the render-phase memoized seed so the hydration thunk is
-        // evaluated exactly once per key.
-        const synthetic = syntheticRef.current;
-        if (synthetic && synthetic.storeKey === storeKey) {
-          return synthetic.snapshot.data as T | null;
+        // Reuse the render-phase memoized seed ONLY when it was captured in
+        // the current reset epoch and the store is not suspended. A seed
+        // captured before a resetData() (or a suspended wipe) is stale:
+        // re-evaluate the thunk against the current epoch / ADT state so the
+        // kernel registers null (or the fresh seed), never the old paint.
+        const cached = syntheticRef.current.get(storeKey);
+        if (
+          cached &&
+          !appStore.isSuspended &&
+          cached.resetCount === appStore.resetCount
+        ) {
+          return cached.snapshot.data as T | null;
         }
-        return options.initial ? options.initial() : null;
+        return appStore.isSuspended ? null : options.initial ? options.initial() : null;
       },
     });
     // Synchronous atomic claim immediately after registration: the entry is
@@ -426,4 +453,26 @@ export function useStorePoll<T>(
   }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Subscribe a component to the page-wide store's reset epoch (PR #506 R3
+ * R2-1/R2-5). The epoch advances once per `ResourceStore.resetData()` —
+ * including wipes that published no entry snapshot change — and the store
+ * notifies all subscribers unconditionally afterwards. Views use it to
+ * epoch-gate component-local caches that must not survive an auth/reset
+ * epoch (the scorecard's last-kept card, seen mission ids and picked
+ * mission): when the epoch changes those derived values fall back to empty
+ * until the new epoch's data arrives, with NO render-phase ref mutation.
+ *
+ * This adds no module boundary edge: it only calls the already-imported
+ * `appStore.subscribe` / `appStore.resetCount` through the same
+ * `useSyncExternalStore` kernel projection the poll hook uses.
+ */
+export function useStoreResetCount(): number {
+  return useSyncExternalStore(
+    (onChange: () => void) => appStore.subscribe(onChange),
+    () => appStore.resetCount,
+    () => appStore.resetCount,
+  );
 }

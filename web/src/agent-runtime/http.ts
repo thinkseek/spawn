@@ -223,6 +223,14 @@ async function getAgentJson<T>(
   }
   if (response.status === 401) {
     const detail = await readErrorDetail(response);
+    // PR #506 R3 R2-3: the 401 body read can settle AFTER the caller's
+    // signal was aborted (e.g. the AgentDetail loader unmounted mid-body).
+    // The abort must win: throw AbortError before the unauthorized side
+    // effect, so the loader rejects into the store's superseded fold and
+    // `reportUnauthorizedStatus` / the TokenGate never fires for a dead read.
+    if (options.signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     options.onUnauthorized?.();
     return { ok: false, error: classifyAgentHttpError(401, detail, "read") };
   }
@@ -386,6 +394,12 @@ async function mutateAgentJson<T>(
   }
   if (response.status === 401) {
     const detail = await readErrorDetail(response);
+    // PR #506 R3 R2-3: same aborted-signal precedence as the read path —
+    // an abort landing while the deferred 401 body is read wins over the
+    // unauthorized callback (no TokenGate side effect for a cancelled write).
+    if (options.signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     options.onUnauthorized?.();
     return { ok: false, error: classifyAgentHttpError(401, detail, "write") };
   }

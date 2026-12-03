@@ -2147,3 +2147,339 @@ test("R2 P1-3: a commit joined to an ok fold whose subscriber releases the last 
   unsub();
   store.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// PR #506 Round 3 — Codex R2 High-CR P1 closures (R2-2 claim epoch,
+// R2-4 gap-timer re-route, R2-6 active-read slot-first).
+// ---------------------------------------------------------------------------
+
+/** A custom loader with one controllable deferred per call AND the exact
+ *  promise each call returned, so a test can attach settlement reactions
+ *  after the store's own await reactions are chained (deterministic
+ *  reaction-order teeth for the commit settlement window). */
+function gatedLoader<T>(): {
+  readonly calls: Array<{ signal: AbortSignal; promise: Promise<T> }>;
+  load: (signal: AbortSignal) => Promise<T>;
+  resolve: (index: number, value: T) => void;
+  reject: (index: number, error: unknown) => void;
+} {
+  const calls: Array<{ signal: AbortSignal; promise: Promise<T> }> = [];
+  const resolvers: Array<(value: T) => void> = [];
+  const rejecters: Array<(error: unknown) => void> = [];
+  return {
+    calls,
+    load(signal) {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      resolvers.push(resolve);
+      rejecters.push(reject);
+      calls.push({ signal, promise });
+      return promise;
+    },
+    resolve(index, value) {
+      resolvers[index]?.(value);
+    },
+    reject(index, error) {
+      rejecters[index]?.(error);
+    },
+  };
+}
+
+test("R3 R2-2(1): final release between a quiet-read rejection and the commit catch rejects AbortError with no bump or error publish", async () => {
+  const clock = new ManualClock();
+  const loader = gatedLoader<{ n: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  store.register<{ n: number }>({
+    key: "r3-commit-catch-release",
+    load: loader.load,
+    intervalMs: 60_000,
+  });
+  const release = store.retain("r3-commit-catch-release");
+  assert.equal(loader.calls.length, 1, "the retain kick starts the mount read");
+
+  loader.resolve(0, { n: 1 });
+  await flush();
+  await flush();
+  assert.deepEqual(
+    store.getSnapshot<{ n: number }>("r3-commit-catch-release").data,
+    { n: 1 },
+  );
+
+  const mutId = store.applyOptimistic(
+    "r3-commit-catch-release",
+    (data) => ({ n: data.n + 100 }),
+    { id: "r3-r2-2-1" },
+  );
+  const revisionAtCommit = store
+    .getSnapshot<{ n: number }>("r3-commit-catch-release")
+    .revision;
+  let notifications = 0;
+  const unsubscribe = store.subscribe(() => {
+    notifications += 1;
+  });
+
+  const commitP = store.commitMutation(mutId);
+  assert.equal(loader.calls.length, 2, "the commit starts its quiet fresh read");
+  // Attach the final-release reaction to the quiet loader promise AFTER
+  // commitMutation chained the read IIFE's await reaction (the async commit
+  // runs synchronously up to its await). Reaction order on the loader
+  // promise is therefore: IIFE catch/fold -> this release -> the commit
+  // catch's terminal guard.
+  loader.calls[1].promise.catch(() => {
+    release();
+  });
+
+  loader.reject(1, new Error("r3 quiet read boom"));
+  await assert.rejects(commitP, isAbortErrorPred);
+  await flush();
+  await flush();
+
+  assert.equal(
+    notifications,
+    0,
+    "the terminal catch must not bump/publish the suppressed quiet-read error",
+  );
+  const snap = store.getSnapshot<{ n: number }>("r3-commit-catch-release");
+  assert.equal(snap.revision, revisionAtCommit, "no revision bump in the terminal catch");
+  assert.equal(snap.error, null, "the unpublished quiet error never reaches the snapshot");
+  assert.equal(snap.optimistic, true, "the optimistic overlay record survives");
+  assert.deepEqual(snap.data, { n: 101 }, "the last published composition stays the overlay paint");
+
+  // The captured record is still indexed: a retry now hits the refcount gate
+  // (the claim was released) and launches no read.
+  await assert.rejects(() => store.commitMutation(mutId), isAbortErrorPred);
+  assert.equal(loader.calls.length, 2, "the refcount-gated retry launches no read");
+
+  unsubscribe();
+  store.dispose();
+});
+
+test("R3 R2-2(2): a final release plus immediate re-retain in the ok settlement window still aborts the commit and keeps the overlay", async () => {
+  const clock = new ManualClock();
+  const loader = gatedLoader<{ n: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  store.register<{ n: number }>({
+    key: "r3-commit-reretain",
+    load: loader.load,
+    intervalMs: 60_000,
+  });
+  const releaseA = store.retain("r3-commit-reretain");
+  assert.equal(loader.calls.length, 1, "the retain kick starts the mount read");
+
+  loader.resolve(0, { n: 1 });
+  await flush();
+  await flush();
+  assert.deepEqual(
+    store.getSnapshot<{ n: number }>("r3-commit-reretain").data,
+    { n: 1 },
+  );
+
+  const mutId = store.applyOptimistic(
+    "r3-commit-reretain",
+    (data) => ({ n: data.n + 100 }),
+    { id: "r3-r2-2-2" },
+  );
+  assert.deepEqual(
+    store.getSnapshot<{ n: number }>("r3-commit-reretain").data,
+    { n: 101 },
+    "the optimistic overlay paints over the mount answer",
+  );
+
+  const commitP = store.commitMutation(mutId);
+  assert.equal(loader.calls.length, 2, "the commit starts its quiet fresh read");
+  let releaseB: (() => void) | null = null;
+  // Reaction order on the quiet read promise: the IIFE ok fold runs first
+  // (folding server truth {n:2} into the entry but, being quiet, publishing
+  // nothing), then this reaction releases claim A and immediately
+  // re-retains (claim B: refcount restored to 1, claimEpoch advanced). The
+  // commit's ok-branch guard runs after both.
+  loader.calls[1].promise.then(() => {
+    releaseA();
+    releaseB = store.retain("r3-commit-reretain");
+  });
+
+  loader.resolve(1, { n: 2 });
+  await assert.rejects(commitP, isAbortErrorPred);
+  await flush();
+  await flush();
+
+  const snap = store.getSnapshot<{ n: number }>("r3-commit-reretain");
+  assert.equal(
+    snap.optimistic,
+    true,
+    "the claim-epoch guard must abort before removing the overlay record",
+  );
+  assert.deepEqual(
+    snap.data,
+    { n: 101 },
+    "no reconciled publish replaces the optimistic composition",
+  );
+
+  // The overlay record is still pending: explicit rollback removes it and
+  // the resulting bump recomposes over the server truth the quiet ok fold
+  // recorded ({n:2}) — proving both the fold and the surviving overlay.
+  store.rollbackMutation(mutId);
+  const afterRollback = store.getSnapshot<{ n: number }>("r3-commit-reretain");
+  assert.equal(afterRollback.optimistic, false);
+  assert.deepEqual(afterRollback.data, { n: 2 });
+  assert.deepEqual(afterRollback.serverData, { n: 2 });
+
+  releaseB?.();
+  store.dispose();
+});
+
+test("R3 R2-4: the gap timer callback re-routes through invalidateEntry; an overdue stale callback after a boundary frame duplicates no read", async () => {
+  const clock = new ManualClock();
+  const loader = deferredLoad<{ n: number }>();
+  const store = new ResourceStore<unknown, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    minInvalidationGapMs: 750,
+  });
+  store.register<{ n: number }>({
+    key: "r3-gap-reroute",
+    load: loader.load,
+    topics: ["r3-gap-topic"],
+    intervalMs: 60_000,
+  });
+  const release = store.retain("r3-gap-reroute");
+  assert.equal(loader.calls.length, 1, "the retain kick starts the mount read");
+
+  loader.resolveNext({ n: 1 });
+  await flush();
+  await flush();
+  assert.deepEqual(
+    store.getSnapshot<{ n: number }>("r3-gap-reroute").data,
+    { n: 1 },
+  );
+  assert.equal(clock.pendingTimers, 1, "the 60 s backstop poll is armed after the first fold");
+
+  // t=1000: the first invalidation frame has no prior gap stamp and fires an
+  // immediate fresh read; lastInvalidationAt is stamped at T0+1000.
+  clock.advance(1_000);
+  store.invalidateTopics("r3-gap-topic");
+  assert.equal(loader.calls.length, 2, "the first frame fires one immediate read");
+
+  // Settle that read, then send a frame at the same instant: elapsed 0 <
+  // 750 so it arms the single trailing gap timer due at T0+1750.
+  loader.resolveNext({ n: 2 });
+  await flush();
+  await flush();
+  store.invalidateTopics("r3-gap-topic");
+  assert.equal(loader.calls.length, 2, "the in-gap frame arms a timer and starts no read");
+  const timersMap = (
+    clock as unknown as {
+      timers: Map<number, { id: number; cb: () => void; at: number }>;
+    }
+  ).timers;
+  const gapTimer = [...timersMap.values()].find((timer) => timer.at === T0 + 1_750);
+  assert.ok(gapTimer, "the trailing 750 ms gap timer is armed at t=1750");
+  const staleGapCallback = gapTimer!.cb;
+  assert.equal(clock.pendingTimers, 2, "the 60 s poll plus the armed gap timer");
+
+  // At t=750 after the stamp (clock T0+1750) a NEW frame arrives exactly at
+  // the gap boundary: elapsed === 750 is not `< gap`, so it fires one
+  // immediate read and fireInvalidation clears the armed trailing timer.
+  clock.now = T0 + 1_750;
+  store.invalidateTopics("r3-gap-topic");
+  assert.equal(loader.calls.length, 3, "the boundary frame fires exactly one read at t=750");
+  assert.equal(
+    timersMap.has(gapTimer!.id),
+    false,
+    "the old trailing timer is cleared by the immediate fire",
+  );
+
+  // Let the boundary read settle so the slot is free (the stale callback is
+  // the overdue timer race, not a coalescing in-flight frame).
+  loader.resolveNext({ n: 3 });
+  await flush();
+  await flush();
+
+  // The captured overdue callback runs at t=751. The fixed callback routes
+  // through invalidateEntry: the boundary fire stamped lastInvalidationAt =
+  // T0+1750, so elapsed = 1 < 750 and it re-arms a fresh trailing timer
+  // instead of issuing a duplicate read.
+  clock.now = T0 + 1_751;
+  staleGapCallback();
+  assert.equal(loader.calls.length, 3, "the overdue stale callback produces zero duplicate reads");
+  const rearmed = [...timersMap.values()].find((timer) => timer.at === T0 + 2_500);
+  assert.ok(rearmed, "the re-routed callback re-arms a 749 ms trailing timer at t=2500");
+  assert.equal(clock.pendingTimers, 2, "the 60 s poll plus the re-armed gap timer");
+
+  release();
+  store.dispose();
+});
+
+test("R3 R2-6: a loader throwing synchronously on call 1 clears the active slot, records the error and arms the retry poll; the next tick succeeds", async () => {
+  const clock = new ManualClock();
+  let calls = 0;
+  const store = new ResourceStore<{ ok: number }, string>({
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    intervalMs: 1_000,
+  });
+  const load = (): Promise<{ ok: number }> => {
+    calls += 1;
+    if (calls === 1) throw new Error("r3-sync-throw-wedge");
+    return Promise.resolve({ ok: 1 });
+  };
+  store.register<{ ok: number }>({
+    key: "r3-sync-throw",
+    load,
+    intervalMs: 1_000,
+  });
+  const release = store.retain("r3-sync-throw");
+  assert.equal(calls, 1, "the retain kick invokes the loader once");
+
+  // The synchronous throw is captured by the read IIFE and folded as a
+  // recorded error; drain the kick's rejection/finally chain.
+  await flush();
+  await flush();
+
+  const entry = (
+    store as unknown as {
+      entries: Map<
+        string,
+        { activeRead: unknown; pollTimer: unknown; error: Error | null }
+      >;
+    }
+  ).entries.get("r3-sync-throw");
+  assert.ok(entry, "the entry exists");
+  assert.equal(
+    entry!.activeRead,
+    null,
+    "the synchronous-throw read must clear its active slot instead of wedging it",
+  );
+  assert.ok(
+    entry!.error instanceof Error && entry!.error.message.includes("r3-sync-throw-wedge"),
+    "the synchronous loader error is recorded on the entry",
+  );
+  assert.equal(clock.pendingTimers, 1, "the failed kick settlement arms the 1 s retry poll");
+
+  // The retry tick fires the poll; call 2 succeeds and folds.
+  clock.advance(1_000);
+  await flush();
+  await flush();
+  assert.equal(calls, 2, "the retry poll invokes the loader again");
+  const snap = store.getSnapshot<{ ok: number }>("r3-sync-throw");
+  assert.equal(snap.status, "ready");
+  assert.deepEqual(snap.data, { ok: 1 });
+  assert.equal(entry!.activeRead, null, "the successful retry also clears its active slot");
+
+  release();
+  store.dispose();
+});
