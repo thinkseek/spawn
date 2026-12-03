@@ -809,25 +809,59 @@ EOF
 echo "| archive locations: an empty stand-in tool (no credential places) unless a scenario sets its own"
 
 metric=""
-flakes=""
-passed=""
-reused=""
-validator_defects=""
-# The regressions that failed under load and passed alone, as the base
-# does (solo_run): the cannot_judge fact names them, each its runs and times.
-load_sensitive=""
-quarantined=""
+# The verdict/fact name arrays are accumulated as one RAW name per line in
+# these scratch files; the trusted spawn-gate emitter
+# (`emit-verdict`/`load-sensitive-record`) reads them, applies the legacy
+# control-character rule and builds the v1 JSON arrays in the old order. Empty
+# files serialize as absent keys, exactly as the old empty fragment vars did.
+: >"$work/list-flakes"
+: >"$work/list-passed"
+: >"$work/list-reused"
+: >"$work/list-validator-defects"
+: >"$work/list-quarantined"
+: >"$work/list-red-scenarios"
+: >"$work/list-load-sensitive.jsonl"
 
-# JSON string body: backslash, quote and tab escaped, newlines as \n, other
-# control characters dropped.
-json_string() {
-    printf '%s' "$1" | tr -d '\000-\010\013-\037' |
-        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$(printf '\t')/\\\\t/g" |
-        awk 'NR > 1 { printf "%s", "\\n" } { printf "%s", $0 }'
+# gate_ensure_bin: point SPAWN_GATE_BIN at the trusted spawn-gate binary for
+# the verdict/fact and cache-key calls. The main flow resolves and pins it
+# through scripts/rsi/gate-bin.sh at the static-stage block (below); the
+# early argument-validation verdicts run before that block, so a bare hand
+# run resolves the same trust chain lazily here and pins into the same
+# invocation-private scratch directory. The suite and the controller export
+# an already-resolved strict SPAWN_GATE_BIN, so this is then one inline
+# strict predicate (the gate-bin.sh function is not sourced yet at the early
+# call sites; duplicating its three tests here keeps those paths silent).
+gate_ensure_bin() {
+    case "${SPAWN_GATE_BIN-}" in
+    /*)
+        if [ ! -L "$SPAWN_GATE_BIN" ] && [ -f "$SPAWN_GATE_BIN" ] && [ -x "$SPAWN_GATE_BIN" ]; then
+            return 0
+        fi
+        ;;
+    esac
+    # shellcheck source=scripts/rsi/gate-bin.sh
+    . "$(dirname "$0")/gate-bin.sh"
+    gate_lazy_bin=$(gate_rust_bin) || {
+        echo "gate: spawn-gate binary is required for verdict/key emission (set SPAWN_GATE_BIN or build from $gate_root)" >&2
+        exit 3
+    }
+    gate_lazy_pin=$(gate_pin_binary "$gate_lazy_bin" "$work/gate-bin-pin") || {
+        echo "gate: cannot pin the resolved spawn-gate binary: $gate_lazy_bin" >&2
+        exit 3
+    }
+    export SPAWN_GATE_BIN="$gate_lazy_pin"
 }
 
 # verdict <accepted|rejected> [reason]: the verdict names the commits it
 # judged, resolved, so a reader can check what it is about (deploy.sh does).
+# The v1 JSON line (key order, escaping, the verdict file atomic write and the
+# exit code) is produced byte-for-byte by `spawn-gate emit-verdict`; this
+# wrapper keeps the stage bookkeeping and the sandbox-never-started preamble.
+# The helper exits with the emitter's status itself (like host_fault /
+# main_red / cannot_judge): 0 for a written verdict, 3 if the verdict file
+# could not be written (P1-2 — never continue as if the verdict landed, or
+# the integrator would read a stale file). Call sites' trailing `exit 0` is
+# then only the ordinary success path.
 verdict() {
     # A step whose sandbox never started is evidence the gate does not
     # have: no verdict, accepted or rejected, stands on it.
@@ -838,35 +872,20 @@ verdict() {
     if [ "$1" = accepted ]; then stage_close ok; else stage_close "$1"; fi
     gate_times
     stage_emit gate "$1" "$(($(stage_now) - gate_started))" total
-    json="{\"v\":1,\"verdict\":\"$1\""
-    [ -n "${2-}" ] && json="$json,\"reason\":\"$(json_string "$2")\""
-    [ -n "$metric" ] && json="$json,\"metric\":\"$(json_string "$metric")\""
-    # The checks that failed once and passed again on the candidate (a
-    # flake, not a regression), in the log's order.
-    [ -n "${flakes-}" ] && json="$json,\"flakes\":[$flakes]"
-    # The regressions run on the candidate that passed ("The regressions
-    # that passed"), in the log's order.
-    [ -n "${passed-}" ] && json="$json,\"passed\":[$passed]"
-    # The regressions not run on the candidate: the base's result, reused
-    # ("Results reused from the base"), in the scenario order.
-    [ -n "${reused-}" ] && json="$json,\"reused\":[$reused]"
-    # The validators that fail on the base too, run again in this gate
-    # ("Three classes of a failing regression"): an owner's candidate is
-    # judged without them, and they are named.
-    [ -n "${validator_defects-}" ] && json="$json,\"validator_defects\":[$validator_defects]"
-    # The regressions the owner's `quarantined` list kept from running.
-    [ -n "${quarantined-}" ] && json="$json,\"quarantined\":[$quarantined]"
-    # The check main was red on (SPAWN_GATE_BASE_CHECK), when it passed on
-    # this base before any candidate code ran: main is green on it again,
-    # whatever this gate ends with (gate.rs reads it from any fact).
-    [ -n "${base_check_passed-}" ] && json="$json,\"base_check\":\"$base_check_passed\""
-    # The scenarios main is red on ("Main red on a scenario").
-    [ -n "${red_scenarios-}" ] && json="$json,\"main_red_scenarios\":[${red_scenarios#,}]"
-    json="$json,\"base\":\"$base_commit\",\"candidate\":\"$candidate_commit\"}"
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$json" >"$SPAWN_GATE_VERDICT"
-    fi
-    echo "$json"
+    gate_ensure_bin
+    "$SPAWN_GATE_BIN" emit-verdict "$1" \
+        --base "$base_commit" \
+        --candidate "$candidate_commit" \
+        --reason "${2-}" \
+        --metric "$metric" \
+        --flakes-file "$work/list-flakes" \
+        --passed-file "$work/list-passed" \
+        --reused-file "$work/list-reused" \
+        --validator-defects-file "$work/list-validator-defects" \
+        --quarantined-file "$work/list-quarantined" \
+        --main-red-file "$work/list-red-scenarios" \
+        --base-check "${base_check_passed-}"
+    exit $?
 }
 
 # host_fault <scenario> <on> <runs> <reason> [<evidence> [<tree>]]: no verdict on the candidate,
@@ -894,25 +913,17 @@ host_fault() {
     stage_close host_fault
     gate_times
     stage_emit gate host_fault "$(($(stage_now) - gate_started))" total
-    json="{\"v\":1,\"host_fault\":true,\"scenario\":\"$(json_string "$1")\",\"on\":\"$2\""
-    json="$json,\"runs\":\"$(json_string "$3")\",\"reason\":\"$(json_string "$4")\""
-    [ -z "${5-}" ] || json="$json,\"evidence\":\"$5\""
-    [ -z "${6-}" ] || json="$json,\"tree\":\"$6\""
-    # A validator defect that ends a task's gate ("Three classes of a
-    # failing regression"), and any an owner's gate met before this fact.
-    [ -n "${validator_defects-}" ] && json="$json,\"validator_defects\":[$validator_defects]"
-    # The check main was red on (SPAWN_GATE_BASE_CHECK), when it passed on
-    # this base before any candidate code ran: main is green on it again,
-    # whatever this gate ends with (gate.rs reads it from any fact).
-    [ -n "${base_check_passed-}" ] && json="$json,\"base_check\":\"$base_check_passed\""
-    # The scenarios main is red on ("Main red on a scenario").
-    [ -n "${red_scenarios-}" ] && json="$json,\"main_red_scenarios\":[${red_scenarios#,}]"
-    json="$json,\"base\":\"$base_commit\",\"candidate\":\"$candidate_commit\"}"
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$json" >"$SPAWN_GATE_VERDICT"
-    fi
-    echo "$json"
-    exit 6
+    gate_ensure_bin
+    # The emitter builds the same v1 host-fault line (including the
+    # accumulated validator-defect and main-red-scenario arrays) and exits 6.
+    "$SPAWN_GATE_BIN" emit-verdict host-fault \
+        --scenario "$1" --on "$2" --runs "$3" --reason "$4" \
+        --evidence "${5-}" --tree "${6-}" \
+        --validator-defects-file "$work/list-validator-defects" \
+        --main-red-file "$work/list-red-scenarios" \
+        --base-check "${base_check_passed-}" \
+        --base "$base_commit" --candidate "$candidate_commit"
+    exit $?
 }
 
 # main_red <scenario> <runs> <failures file>: main is red on a check, a
@@ -932,32 +943,18 @@ main_red() {
     stage_close host_fault
     gate_times
     stage_emit gate host_fault "$(($(stage_now) - gate_started))" total
-    main_red_list=""
-    while IFS= read -r main_red_line; do
-        main_red_rest=${main_red_line#FAILED }
-        main_red_test=${main_red_rest%%: *}
-        main_red_message=${main_red_rest#*: }
-        [ "$main_red_message" != "$main_red_rest" ] || main_red_message=""
-        main_red_list="$main_red_list${main_red_list:+,}{\"test\":\"$(json_string "$main_red_test")\",\"message\":\"$(json_string "$main_red_message")\"}"
-    done <<EOF_MAIN_RED
-$(head -n 20 "$3")
-EOF_MAIN_RED
-    json="{\"v\":1,\"host_fault\":true,\"scenario\":\"$(json_string "$1")\",\"on\":\"main\""
-    json="$json,\"runs\":\"$(json_string "$2")\""
-    json="$json,\"reason\":\"$(json_string "$1 fails on the base twice ($2), with the same failing tests: main is red on it, not a verdict on the candidate")\""
-    json="$json,\"failures\":[$main_red_list]"
-    # The check main was red on (SPAWN_GATE_BASE_CHECK), when it passed on
-    # this base before any candidate code ran: main is green on it again,
-    # whatever this gate ends with (gate.rs reads it from any fact).
-    [ -n "${base_check_passed-}" ] && json="$json,\"base_check\":\"$base_check_passed\""
-    # The scenarios main is red on ("Main red on a scenario").
-    [ -n "${red_scenarios-}" ] && json="$json,\"main_red_scenarios\":[${red_scenarios#,}]"
-    json="$json,\"base\":\"$base_commit\",\"candidate\":\"$candidate_commit\"}"
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$json" >"$SPAWN_GATE_VERDICT"
-    fi
-    echo "$json"
-    exit 6
+    gate_ensure_bin
+    # The failures file holds the shared `FAILED <test>: <message>` lines
+    # (at most 20 are serialized); the emitter parses them with the same
+    # awk/parameter rules and exits 6.
+    "$SPAWN_GATE_BIN" emit-verdict main-red \
+        --scenario "$1" --runs "$2" \
+        --reason "$1 fails on the base twice ($2), with the same failing tests: main is red on it, not a verdict on the candidate" \
+        --failures-file "$3" \
+        --main-red-file "$work/list-red-scenarios" \
+        --base-check "${base_check_passed-}" \
+        --base "$base_commit" --candidate "$candidate_commit"
+    exit $?
 }
 
 # shared_failed <out> <out> <dest>: the `FAILED <test>: …` lines of the first
@@ -970,19 +967,14 @@ EOF_MAIN_RED
 # (`(no FAILED line)`). Nothing when every candidate failure is main's own
 # (rev-b F1 on bfbda5cb: the red check was skipped whatever the candidate
 # broke inside it).
+# The four line classifiers below are ported byte-for-byte into
+# `spawn-gate classify-failures` (crates/spawn-gate/src/failures.rs),
+# including output framing, the no-trailing-newline `names` shape and the
+# `shared` exit code (0 iff the destination is non-empty). The wrappers keep
+# the shell call shapes and argument order.
 new_failures() {
-    new_red=$1
-    shift
-    for new_out in "$@"; do
-        if ! grep -q '^FAILED ' "$new_out" 2>/dev/null; then
-            echo "(no FAILED line)"
-            continue
-        fi
-        awk '
-            FNR == NR { if ($1 == "FAILED") { t = $2; sub(/:$/, "", t); red[t] = 1 } next }
-            $1 == "FAILED" { t = $2; sub(/:$/, "", t); if (!(t in red)) print t }
-        ' "$new_red" "$new_out"
-    done | awk '!seen[$0]++'
+    gate_ensure_bin
+    "$SPAWN_GATE_BIN" classify-failures new "$@"
 }
 # crashed_lines <out>...: the `CRASHED <target>: …` summary lines a candidate
 # run printed (a test binary aborted or was killed without naming a test),
@@ -991,22 +983,19 @@ new_failures() {
 # main's red: any candidate CRASHED line is an unexplained failure and the
 # candidate is rejected (Codex High CR R1 P1).
 crashed_lines() {
-    for crash_out in "$@"; do
-        grep '^CRASHED ' "$crash_out" 2>/dev/null || true
-    done | awk '!seen[$0]++'
+    gate_ensure_bin
+    "$SPAWN_GATE_BIN" classify-failures crashed "$@"
 }
 shared_failed() {
-    awk '
-        FNR == NR { if ($1 == "FAILED") { t = $2; sub(/:$/, "", t); seen[t] = 1 } next }
-        $1 == "FAILED" { t = $2; sub(/:$/, "", t); if (t in seen && !(t in said)) { said[t] = 1; print } }
-    ' "$2" "$1" >"$3" 2>/dev/null
-    [ -s "$3" ]
+    gate_ensure_bin
+    "$SPAWN_GATE_BIN" classify-failures shared "$@"
 }
 
 # failed_names <out>: the first five tests a run names failed (`FAILED
-# <test>:`), on one line.
+# <test>:`), on one line with no trailing newline.
 failed_names() {
-    awk '$1 == "FAILED" { t = $2; sub(/:$/, "", t); if (n++ < 5) printf "%s%s", (n > 1 ? " " : ""), t }' "$1"
+    gate_ensure_bin
+    "$SPAWN_GATE_BIN" classify-failures names "$1"
 }
 
 # cannot_judge <scenario> <runs> [<prerequisite> [<reason>]]: the scenario says this
@@ -1021,27 +1010,18 @@ cannot_judge() {
     stage_close cannot_judge
     gate_times
     stage_emit gate cannot_judge "$(($(stage_now) - gate_started))" total
-    json="{\"v\":1,\"cannot_judge\":true,\"scenario\":\"$(json_string "$1")\""
-    json="$json,\"runs\":\"$(json_string "$2")\""
-    [ -z "${3-}" ] || json="$json,\"prerequisite\":\"$(json_string "$3")\""
-    # Why, when it is the gate that says so and not the scenario: a
-    # regression unstable on the candidate.
-    [ -z "${4-}" ] || json="$json,\"reason\":\"$(json_string "$4")\""
-    # A regression load-sensitive on the candidate (solo_run): its runs at
-    # load and alone, the base's, and the times.
-    [ -n "${load_sensitive-}" ] && json="$json,\"load_sensitive\":[$load_sensitive]"
-    # The check main was red on (SPAWN_GATE_BASE_CHECK), when it passed on
-    # this base before any candidate code ran: main is green on it again,
-    # whatever this gate ends with (gate.rs reads it from any fact).
-    [ -n "${base_check_passed-}" ] && json="$json,\"base_check\":\"$base_check_passed\""
-    # The scenarios main is red on ("Main red on a scenario").
-    [ -n "${red_scenarios-}" ] && json="$json,\"main_red_scenarios\":[${red_scenarios#,}]"
-    json="$json,\"base\":\"$base_commit\",\"candidate\":\"$candidate_commit\"}"
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$json" >"$SPAWN_GATE_VERDICT"
-    fi
-    echo "$json"
-    exit 6
+    gate_ensure_bin
+    # The load-sensitive JSONL is the accumulated `load-sensitive-record`
+    # lines (one per load-sensitive scenario); the emitter embeds them as the
+    # `load_sensitive` array and exits 6.
+    "$SPAWN_GATE_BIN" emit-verdict cannot-judge \
+        --scenario "$1" --runs "$2" \
+        --prerequisite "${3-}" --reason "${4-}" \
+        --load-sensitive-file "$work/list-load-sensitive.jsonl" \
+        --main-red-file "$work/list-red-scenarios" \
+        --base-check "${base_check_passed-}" \
+        --base "$base_commit" --candidate "$candidate_commit"
+    exit $?
 }
 
 # What the verdict is about: both commits, resolved once.
@@ -1111,7 +1091,8 @@ if [ -n "$solved_root" ] && mkdir -p "$solved_base/$solved_root" 2>/dev/null; th
     solved_base=$(cd "$solved_base" && pwd -P)
     solved_dir=$solved_base/$solved_root
 fi
-red_scenarios=""
+# Main-red scenario names accumulate as raw lines in
+# "$work/list-red-scenarios" (initialized with the other verdict lists).
 # A known failure first (see the header): the record, per repository and
 # set of scenario names, in the solved index's directory, which the sandbox
 # never sees; and the scenario it names, when these scenarios still have it.
@@ -2278,20 +2259,17 @@ slot_no_room() {
     gate_times
     stage_emit gate no_room "$(($(stage_now) - gate_started))" total
     echo "| $(basename "$slot_name"): gave up waiting for a host scenario slot after $(spoken_wait "$slot_gave") ($slot_busy)"
-    json="{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":$slot_gave,\"budget\":$gate_slots"
-    json="$json,\"scenario\":\"$(json_string "$(basename "$slot_name")")\""
-    # The check main was red on (SPAWN_GATE_BASE_CHECK), when it passed on
-    # this base before any candidate code ran: main is green on it again,
-    # whatever this gate ends with (gate.rs reads it from any fact).
-    [ -n "${base_check_passed-}" ] && json="$json,\"base_check\":\"$base_check_passed\""
-    # The scenarios main is red on ("Main red on a scenario").
-    [ -n "${red_scenarios-}" ] && json="$json,\"main_red_scenarios\":[${red_scenarios#,}]"
-    json="$json,\"base\":\"$base_commit\",\"candidate\":\"$candidate_commit\"}"
-    if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
-        printf '%s\n' "$json" >"$SPAWN_GATE_VERDICT" 2>/dev/null || :
-    fi
-    printf '%s\n' "$json"
-    exit 5
+    gate_ensure_bin
+    # The slot-shape no-room fact (check/waited/budget/scenario plus the
+    # accumulated main-red list and commits); the emitter exits 5.
+    "$SPAWN_GATE_BIN" emit-verdict no-room \
+        --check "host scenario slot" \
+        --waited-ms "$slot_gave" --budget "$gate_slots" \
+        --scenario "$(basename "$slot_name")" \
+        --main-red-file "$work/list-red-scenarios" \
+        --base-check "${base_check_passed-}" \
+        --base "$base_commit" --candidate "$candidate_commit"
+    exit $?
 }
 slot_release() {
     [ -n "$slot_held" ] || return 0
@@ -2520,9 +2498,14 @@ solo_run() {
         else
             job_say "| $2: load-sensitive: fails at $gate_jobs at a time ($loaded), passes alone ($solo) as the base does ($base_runs): not this candidate's failure; root fix wanted"
             echo "load-sensitive on the candidate: fails at $gate_jobs at a time ($loaded), passes alone ($solo) as the base does ($base_runs): no verdict" >"$1/reason"
-            printf '{"scenario":"%s","runs":"%s","base":"%s","solo_ms":%s,"base_ms":[%s]}\n' \
-                "$(json_string "$2")" "$(json_string "$loaded at $gate_jobs at a time; $solo alone")" \
-                "$(json_string "$base_runs ${solo_base_how-alone}")" "$solo_ms" "$base_ms_list" >"$1/load-sensitive"
+            # The JSONL record is built by the same byte-parity emitter the
+            # cannot_judge fact embeds; stdout is the one JSON object line.
+            "$SPAWN_GATE_BIN" load-sensitive-record \
+                --scenario "$2" \
+                --runs "$loaded at $gate_jobs at a time; $solo alone" \
+                --base "$base_runs ${solo_base_how-alone}" \
+                --solo-ms "$solo_ms" \
+                --base-ms "$base_ms_list" >"$1/load-sensitive"
             run_status=load_sensitive
         fi
         ;;
@@ -3461,7 +3444,7 @@ base_printed() {
             echo "| main red: $printed_name was solved on $(printf '%s' "$red_at" | cut -c1-12)," \
                 "an ancestor of this base, by this very scenario, and is unsolved on the base" \
                 "$(printf '%s' "$base_commit" | cut -c1-12): something that landed or was pushed since broke it"
-            red_scenarios="$red_scenarios,\"$(json_string "$printed_name")\""
+            printf '%s\n' "$printed_name" >>"$work/list-red-scenarios"
         fi
         ;;
     esac
@@ -3502,14 +3485,34 @@ main_red_of() {
 
 # objective_key <commit> <toolchain key> <objective>: the key of the
 # objective's result on <commit> as a base ("The base cache" above). Not to
-# be run in parallel: depends_on writes $work/deps.files.
+# be run in parallel: depends_on writes $work/deps.files. The length-free
+# legacy envelope is reproduced byte-for-byte by `spawn-gate cache-key
+# --shell objective`; the scenario argument is the git blob id the old
+# `blob` helper printed, and the transitive dependency listing is passed as
+# the raw stdout bytes of depends_on via a file.
 objective_key() {
-    {
-        printf 'base %s\nscenario %s\n%s\ntoolchain %s\nscenarios %s\nbinds %s\n' "$1" \
-            "$(blob "$3")" "$gate_key" "$2" "$scenarios_key" "$binds_key"
-        if runs_alone "$3"; then printf 'runs alone\n'; fi
-        depends_on "$3"
-    } | sha256sum | cut -d' ' -f1
+    depends_on "$3" >"$work/deps.key.lines"
+    gate_ensure_bin
+    if runs_alone "$3"; then
+        "$SPAWN_GATE_BIN" cache-key --shell objective \
+            --base "$1" \
+            --scenario-blob "$(blob "$3")" \
+            --gate-key "$gate_key" \
+            --toolchain-key "$2" \
+            --scenarios-key "$scenarios_key" \
+            --binds-key "$binds_key" \
+            --runs-alone \
+            --deps-file "$work/deps.key.lines"
+    else
+        "$SPAWN_GATE_BIN" cache-key --shell objective \
+            --base "$1" \
+            --scenario-blob "$(blob "$3")" \
+            --gate-key "$gate_key" \
+            --toolchain-key "$2" \
+            --scenarios-key "$scenarios_key" \
+            --binds-key "$binds_key" \
+            --deps-file "$work/deps.key.lines"
+    fi
 }
 
 # not_a_regression <scenario>: 0 for a scenario no gate runs but as its own
@@ -3764,15 +3767,19 @@ listing_probe() {
 }
 listing_key() {
     listing_probe
-    {
-        echo "spawn gate tests listing v1"
-        echo "base $base_commit"
-        echo "tree $(git --git-dir="$repo" rev-parse "$base_commit^{tree}")"
-        echo "Cargo.lock $(git --git-dir="$repo" rev-parse --verify --quiet "$base_commit:Cargo.lock" || echo none)"
-        echo "cargo $listing_cargo -- $listing_libtest"
-        echo "$gate_key"
-        cat "$work/listing-probe"
-    } | sha256sum | cut -d' ' -f1
+    listing_tree=$(git --git-dir="$repo" rev-parse "$base_commit^{tree}")
+    listing_lock=$(git --git-dir="$repo" rev-parse --verify --quiet "$base_commit:Cargo.lock" || echo none)
+    gate_ensure_bin
+    # The exact legacy listing envelope (header, commits/tree/lock, cargo
+    # args, gate key, raw probe capture) is hashed by the Rust port.
+    "$SPAWN_GATE_BIN" cache-key --shell listing \
+        --base "$base_commit" \
+        --tree "$listing_tree" \
+        --lock "$listing_lock" \
+        --cargo-args "$listing_cargo" \
+        --libtest-args "$listing_libtest" \
+        --gate-key "$gate_key" \
+        --probe-file "$work/listing-probe"
 }
 # listing_read <entry> <names file>: for a whole entry of this key, its
 # count in $listing_count and its names into <names file>; otherwise fails
@@ -4011,16 +4018,30 @@ if [ -n "${SPAWN_GATE_BASE_CHECK-}" ]; then
                 bar '| ' "$job/log.2" | tail -n 20
                 if [ -s "$job/never-started" ]; then sandbox_fault "$job/never-started" "$base_check_name"; fi
                 if [ ! -e "$job/slot-waited" ] && [ "$base_check_first" -eq 1 ] &&
-                    [ "$base_check_again" -eq 1 ] &&
-                    shared_failed "$job/out.1" "$job/out.2" "$job/main-red"; then
-                    if [ "${SPAWN_GATE_RED_UNSOLVED-}" = "1" ]; then
-                        # Issue #373 defense: both flags present. The base red
-                        # is the RED_UNSOLVED diff baseline; do not exit 6
-                        # here — fall through to the candidate build and let
-                        # the candidate-phase new_failures rule judge it.
-                        echo "| base check: $base_check_name fails twice alike on the base, but SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK: the base red is the diff baseline, not a stop; the candidate is judged under red-unsolved semantics"
+                    [ "$base_check_again" -eq 1 ]; then
+                    # P1-1: classify-failures shared has three meanings:
+                    # rc0 = shared failures written (main red); rc1 = a valid
+                    # empty intersection (the two runs are disjoint flakes);
+                    # rc>=2 = classifier/IO failure — fail closed with rc3,
+                    # never fall into the "neither red nor green" continue.
+                    base_check_shared_rc=0
+                    shared_failed "$job/out.1" "$job/out.2" "$job/main-red" ||
+                        base_check_shared_rc=$?
+                    if [ "$base_check_shared_rc" -eq 0 ]; then
+                        if [ "${SPAWN_GATE_RED_UNSOLVED-}" = "1" ]; then
+                            # Issue #373 defense: both flags present. The base red
+                            # is the RED_UNSOLVED diff baseline; do not exit 6
+                            # here — fall through to the candidate build and let
+                            # the candidate-phase new_failures rule judge it.
+                            echo "| base check: $base_check_name fails twice alike on the base, but SPAWN_GATE_RED_UNSOLVED=1 is set with SPAWN_GATE_BASE_CHECK: the base red is the diff baseline, not a stop; the candidate is judged under red-unsolved semantics"
+                        else
+                            main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                        fi
+                    elif [ "$base_check_shared_rc" -eq 1 ]; then
+                        echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base with disjoint failures: neither red nor green"
                     else
-                        main_red "$base_check_name" "$base_check_first, then $base_check_again on the base, before the candidate" "$job/main-red"
+                        echo "gate: classify-failures shared failed for the base check $base_check_name (rc=$base_check_shared_rc); failing closed" >&2
+                        exit 3
                     fi
                 else
                     echo "| base check: $base_check_name exited $base_check_first, then $base_check_again on the base: neither red nor green"
@@ -4235,14 +4256,47 @@ candidate_job() {
             # <target>:`, an abort or a kill: it names no test, so the two
             # runs cannot be compared; rev-g's F1 on 208 R1).
             apart=""
+            # P1-1: the shared classifier's rc decides the test-by-test flake
+            # rule explicitly. rc1 is a valid empty intersection (the two runs
+            # name disjoint failing tests -> apart flake); rc0 means shared
+            # failures exist (not apart -> the base matrix below); rc>=2 is a
+            # classifier/IO failure: this job subshell exits 3 without a result,
+            # the watchdog marks the job `error`, and candidate_printed exits 3
+            # — never a silent flake that lets the candidate pass.
+            apart_preconditions=0
             if [ "$run_status" -eq 1 ] && [ "$again" -eq 1 ] &&
                 grep -q '^FAILED ' "$job/out.1" 2>/dev/null && grep -q '^FAILED ' "$job/out.2" 2>/dev/null &&
-                ! grep -q '^CRASHED ' "$job/out.1" 2>/dev/null && ! grep -q '^CRASHED ' "$job/out.2" 2>/dev/null &&
-                ! shared_failed "$job/out.1" "$job/out.2" "$job/shared"; then
-                apart=1
+                ! grep -q '^CRASHED ' "$job/out.1" 2>/dev/null && ! grep -q '^CRASHED ' "$job/out.2" 2>/dev/null; then
+                apart_preconditions=1
+            fi
+            if [ "$apart_preconditions" -eq 1 ]; then
+                apart_shared_rc=0
+                shared_failed "$job/out.1" "$job/out.2" "$job/shared" ||
+                    apart_shared_rc=$?
+                if [ "$apart_shared_rc" -eq 1 ]; then
+                    apart=1
+                elif [ "$apart_shared_rc" -ge 2 ]; then
+                    echo "gate: classify-failures shared failed for $(basename "$job_scenario") candidate runs (rc=$apart_shared_rc); failing closed" >&2
+                    exit 3
+                fi
+                # rc0: shared failing tests exist -> not apart; fall through to
+                # the like-for-like base matrix.
             fi
             if [ -n "$apart" ]; then
-                job_say "| $(basename "$job_scenario") failed twice on the candidate (1, then 1) but no test failed in both runs ($(failed_names "$job/out.1"); then $(failed_names "$job/out.2")): each failing test passed in the other run, a flake, not a regression"
+                # The names are only the message's evidence, but the classifier
+                # must still be checked: a read/IO failure is a gate error, not
+                # an empty name list.
+                names1=""
+                names2=""
+                names1=$(failed_names "$job/out.1") || {
+                    echo "gate: classify-failures names failed for $job/out.1 (rc=$?); failing closed" >&2
+                    exit 3
+                }
+                names2=$(failed_names "$job/out.2") || {
+                    echo "gate: classify-failures names failed for $job/out.2 (rc=$?); failing closed" >&2
+                    exit 3
+                }
+                job_say "| $(basename "$job_scenario") failed twice on the candidate (1, then 1) but no test failed in both runs ($names1; then $names2): each failing test passed in the other run, a flake, not a regression"
                 basename "$job_scenario" >"$job/flake"
                 run_status=0
             else
@@ -4296,8 +4350,14 @@ candidate_job() {
                         # main fails on every run, judged against itself, is its
                         # red): reword them there too.
                         printf '%s\n' "$run_status, then $again on the candidate; $on_base, then $on_base2 on the base" >"$job/runs"
-                        if [ "$on_base" -eq 1 ] && [ "$on_base2" -eq 1 ] &&
-                            shared_failed "$job/out.3" "$job/out.4" "$job/main-red"; then
+                        base_red_shared_rc=0
+                        base_red_preconditions=0
+                        if [ "$on_base" -eq 1 ] && [ "$on_base2" -eq 1 ]; then
+                            base_red_preconditions=1
+                            shared_failed "$job/out.3" "$job/out.4" "$job/main-red" ||
+                                base_red_shared_rc=$?
+                        fi
+                        if [ "$base_red_preconditions" -eq 1 ] && [ "$base_red_shared_rc" -eq 0 ]; then
                             job_say "| $(basename "$job_scenario") fails on the base twice with the same failing tests: main is red on it, no verdict on the candidate"
                             run_status=main_red
                             # An owner's push: unsolved on the base only for the
@@ -4306,17 +4366,31 @@ candidate_job() {
                             # crashed (CRASHED names no test) is never covered by
                             # that FAILED-test baseline: reject it outright.
                             if [ "${SPAWN_GATE_RED_UNSOLVED-}" = 1 ]; then
-                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2")
+                                red_crashed=""
+                                red_crashed=$(crashed_lines "$job/out.1" "$job/out.2") || {
+                                    echo "gate: classify-failures crashed failed for $(basename "$job_scenario") candidate runs (rc=$?); failing closed" >&2
+                                    exit 3
+                                }
                                 if [ -n "$red_crashed" ]; then
                                     job_say "| $(basename "$job_scenario"): a candidate test binary crashed ($(printf '%s' "$red_crashed" | tr '\n' ' ' | sed 's/ $//')): CRASHED names no failed test and main's red baseline tracks FAILED tests only under SPAWN_GATE_RED_UNSOLVED: a regression"
                                     run_status=$again
                                 fi
-                                red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2")
+                                red_new=""
+                                red_new=$(new_failures "$job/main-red" "$job/out.1" "$job/out.2") || {
+                                    echo "gate: classify-failures new failed for $(basename "$job_scenario") (rc=$?); failing closed" >&2
+                                    exit 3
+                                }
                                 if [ -n "$red_new" ]; then
                                     job_say "| $(basename "$job_scenario"): the candidate fails what main's red runs do not ($(printf '%s' "$red_new" | tr '\n' ' ' | sed 's/ $//')): a regression"
                                     run_status=$again
                                 fi
                             fi
+                        elif [ "$base_red_preconditions" -eq 1 ] && [ "$base_red_shared_rc" -ge 2 ]; then
+                            # Classifier/IO failure on the base-red comparison:
+                            # fail closed (job error -> candidate_printed rc3),
+                            # never classify as abort-and-continue or main-red.
+                            echo "gate: classify-failures shared failed for the base re-runs of $(basename "$job_scenario") (rc=$base_red_shared_rc); failing closed" >&2
+                            exit 3
                         else
                             rm -f "$job/main-red"
                             job_say "| $(basename "$job_scenario") fails on the base too ($on_base, then $on_base2): a host or harness fault, no verdict on the candidate"
@@ -4518,12 +4592,12 @@ candidate_printed() {
     fi
     # A check that failed once and passed again: named in the verdict.
     if [ -s "$1/flake" ]; then
-        flakes="${flakes:+$flakes,}\"$(json_string "$(cat "$1/flake")")\""
+        printf '%s\n' "$(cat "$1/flake")" >>"$work/list-flakes"
     fi
     # A result reused from the base (add_candidate_job): no run, so no
     # run's stage line and nothing to judge; named in the verdict.
     if [ -e "$1/reused" ]; then
-        reused="${reused:+$reused,}\"$(json_string "$(basename "$(cat "$1/scenario")")")\""
+        printf '%s\n' "$(basename "$(cat "$1/scenario")")" >>"$work/list-reused"
         stage_emit gate reused 0 "$(cat "$1/section")"
         return 0
     fi
@@ -4575,7 +4649,7 @@ candidate_printed() {
         # a task's gets no verdict, since a base run after its code ran may
         # never accept it (the header).
         printed_runs=$(cat "$1/runs" 2>/dev/null)
-        validator_defects="${validator_defects:+$validator_defects,}\"$(json_string "$(basename "$printed_scenario")")\""
+        printf '%s\n' "$(basename "$printed_scenario")" >>"$work/list-validator-defects"
         known_failure_note "$printed_scenario"
         if [ -n "$owner_candidate" ]; then
             echo "| $(basename "$printed_scenario") fails on the candidate and on the base, run now ($printed_runs): validator defect (fails on the base too, under the same conditions), not a rejection; the owner's candidate is judged on the rest, and the verdict names it"
@@ -4606,7 +4680,9 @@ candidate_printed() {
         # in that only load shows; nothing here tells which, so no verdict,
         # never an acceptance ("Like for like before a rejection").
         printed_runs=$(cat "$1/runs" 2>/dev/null)
-        load_sensitive="${load_sensitive:+$load_sensitive,}$(cat "$1/load-sensitive")"
+        # Accumulate the one JSON object per line for the cannot_judge
+        # emitter's `load_sensitive` array (order = job completion order).
+        cat "$1/load-sensitive" >>"$work/list-load-sensitive.jsonl"
         known_failure_note "$printed_scenario"
         run_stage "cannot_judge|$(cat "$1/last")" "$printed_ms"
         phase_time candidate
@@ -4681,11 +4757,11 @@ candidate_printed() {
         # An objective scenario is a regression only if the base solved it,
         # as judged before any candidate code ran.
         if [ "$(base_result "$printed_scenario")" = unsolved ]; then
-            case "$red_scenarios," in
-            *",\"$(json_string "$(basename "$printed_scenario")")\","*)
-                echo "| $(basename "$printed_scenario") fails on the base too: main is red on it (above), not a verdict on the candidate" ;;
-            *) echo "| $(basename "$printed_scenario") fails on the base too: an unsolved objective, not a regression" ;;
-            esac
+            if grep -qxF -- "$(basename "$printed_scenario")" "$work/list-red-scenarios"; then
+                echo "| $(basename "$printed_scenario") fails on the base too: main is red on it (above), not a verdict on the candidate"
+            else
+                echo "| $(basename "$printed_scenario") fails on the base too: an unsolved objective, not a regression"
+            fi
             run_stage "unsolved|$printed_name" "$printed_ms"
             return 0
         fi
@@ -4705,7 +4781,7 @@ candidate_printed() {
     # A regression run here that passed: named in the verdict ("The
     # regressions that passed"). The task's scenario is the verdict itself.
     if [ ! -e "$1/task" ]; then
-        passed="${passed:+$passed,}\"$(json_string "$(basename "$printed_scenario")")\""
+        printf '%s\n' "$(basename "$printed_scenario")" >>"$work/list-passed"
     fi
     run_stage "ok|$printed_name" "$printed_ms"
 }
@@ -5013,7 +5089,7 @@ for other in "$scenarios"/check-tests.sh "$scenarios"/*.sh; do
     [ "$other" = "$scenarios/check-tests.sh" ] && tests_queued=1
     not_a_regression "$other" && continue
     if is_quarantined "$other"; then
-        quarantined="${quarantined:+$quarantined,}\"$(json_string "$(basename "$other")")\""
+        printf '%s\n' "$(basename "$other")" >>"$work/list-quarantined"
         quarantined_names="$quarantined_names $(basename "$other")"
         continue
     fi

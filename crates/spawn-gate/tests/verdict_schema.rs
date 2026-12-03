@@ -71,10 +71,16 @@ fn every_fact_serializes_as_one_v1_line() {
             cannot_judge: true,
             scenario: "001.sh".to_string(),
             runs: "2".to_string(),
+            prerequisite: None,
+            reason: None,
             load_sensitive: vec![LoadSensitiveEntry {
                 scenario: "002.sh".to_string(),
+                ..LoadSensitiveEntry::default()
             }],
             base_check: None,
+            main_red_scenarios: vec![],
+            base: BASE_SHA.to_string(),
+            candidate: CAND_SHA.to_string(),
         }),
         GateFact::NoRoom(NoRoomFact {
             v: 1,
@@ -85,7 +91,11 @@ fn every_fact_serializes_as_one_v1_line() {
             tmpdir: Some("/var/tmp/spawn".to_string()),
             waited_ms: None,
             budget: None,
+            scenario: None,
             base_check: None,
+            main_red_scenarios: vec![],
+            base: None,
+            candidate: None,
         }),
     ];
 
@@ -203,10 +213,12 @@ fn shell_shaped_cannot_judge_ignores_unknown_base_candidate() {
                 f.load_sensitive,
                 vec![
                     LoadSensitiveEntry {
-                        scenario: "002-load.sh".to_string()
+                        scenario: "002-load.sh".to_string(),
+                        ..LoadSensitiveEntry::default()
                     },
                     LoadSensitiveEntry {
-                        scenario: "003-load.sh".to_string()
+                        scenario: "003-load.sh".to_string(),
+                        ..LoadSensitiveEntry::default()
                     }
                 ]
             );
@@ -273,8 +285,13 @@ fn base_check_roundtrips_on_all_fact_kinds_and_omits_when_absent() {
         cannot_judge: true,
         scenario: "check-tests.sh".to_string(),
         runs: "6".to_string(),
+        prerequisite: None,
+        reason: None,
         load_sensitive: vec![],
         base_check: Some("check-tests.sh".to_string()),
+        main_red_scenarios: vec![],
+        base: BASE_SHA.to_string(),
+        candidate: CAND_SHA.to_string(),
     };
     let line = GateFact::CannotJudge(with_check.clone()).to_json_line();
     let value: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -294,7 +311,11 @@ fn base_check_roundtrips_on_all_fact_kinds_and_omits_when_absent() {
         tmpdir: None,
         waited_ms: None,
         budget: None,
+        scenario: None,
         base_check: Some("check-tests.sh".to_string()),
+        main_red_scenarios: vec![],
+        base: Some(BASE_SHA.to_string()),
+        candidate: Some(CAND_SHA.to_string()),
     };
     let line = GateFact::NoRoom(no_room).to_json_line();
     assert!(line.contains("\"base_check\":\"check-tests.sh\""));
