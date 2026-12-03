@@ -497,6 +497,10 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
         pg_list_refs(self.0, project)
     }
 
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        pg_list_projects(self.0)
+    }
+
     fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {
         // PR#399 R3 F2a: classified snapshot/tree/blob roots from the five
         // remote-checkpoint digest columns.
@@ -799,6 +803,11 @@ fn pg_list_refs(pg: &PostgresStore, project: Option<&str>) -> Result<Vec<LedgerR
         .collect()
 }
 
+fn pg_list_projects(pg: &PostgresStore) -> Result<Vec<String>, D6StoreError> {
+    pg.list_d6_projects()
+        .map_err(|error| D6StoreError::Ledger(error.to_string()))
+}
+
 fn pg_retire_project_refs(
     pg: &PostgresStore,
     project: &str,
@@ -904,6 +913,10 @@ impl RefLedger for PostgresRefLedger {
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
         pg_list_refs(&self.store, project)
+    }
+
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        pg_list_projects(&self.store)
     }
 
     fn list_extra_gc_roots(&self) -> Result<Vec<Digest>, D6StoreError> {
@@ -1016,6 +1029,10 @@ impl RefLedger for LazyPgRefLedger {
 
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
         self.with_store(|pg| pg_list_refs(pg, project))
+    }
+
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        self.with_store(pg_list_projects)
     }
 
     fn list_extra_gc_roots_typed(&self) -> Result<ExtraGcRoots, D6StoreError> {

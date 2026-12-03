@@ -24,7 +24,7 @@ use spawn_cas::{
 
 use crate::cas_merkle::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger, SnapshotRecord,
-    is_pointer_sized, project_commit_git_body,
+    VerifiedCasObjects, is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
 use crate::tree_path::nul_fields;
@@ -37,7 +37,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 struct ImportCaches {
     blobs: HashMap<(GitOid, bool), (Digest, u64)>,
     trees: HashMap<GitOid, Digest>,
-    complete: HashSet<Digest>,
+    complete: VerifiedCasObjects,
 }
 
 /// Runs of one import ([`GitBorderAdapter::import_bare_repo`]): the first,
@@ -893,6 +893,22 @@ impl GitBorderAdapter {
         GitOid::parse_hex(&hex).map_err(D6StoreError::from)
     }
 
+    fn verify_source_ref_oid(
+        &self,
+        source_repo: &Path,
+        raw: &SourceRef,
+    ) -> Result<GitOid, D6StoreError> {
+        let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
+        if verified_oid != raw.commit_oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "ref",
+                expected: raw.commit_oid.to_hex(),
+                actual: verified_oid.to_hex(),
+            });
+        }
+        Ok(verified_oid)
+    }
+
     fn rev_parse_tree(
         &self,
         mirror_dir: &Path,
@@ -1367,14 +1383,7 @@ impl GitBorderAdapter {
                 .get(&raw.ledger_name)
                 .map(|r| r.snapshot.clone());
             if expected.as_ref() == Some(snap_id) {
-                let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
-                if verified_oid != raw.commit_oid {
-                    return Err(D6StoreError::OidMismatch {
-                        what: "ref",
-                        expected: raw.commit_oid.to_hex(),
-                        actual: verified_oid.to_hex(),
-                    });
-                }
+                let verified_oid = self.verify_source_ref_oid(source_repo, raw)?;
                 imported_refs.push(ImportedRef {
                     git_ref: raw.git_ref.clone(),
                     ledger_name: raw.ledger_name.clone(),
@@ -1404,6 +1413,7 @@ impl GitBorderAdapter {
                 }
                 D6RefKind::Main => {
                     let _journal_lock = store.lock_refs_journal()?;
+                    self.verify_source_ref_oid(source_repo, raw)?;
                     let seq = ledger.land_main_ref(
                         project,
                         &raw.ledger_name,
@@ -1428,6 +1438,7 @@ impl GitBorderAdapter {
                 // lacks.
                 D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip => {
                     let _journal_lock = store.lock_refs_journal()?;
+                    self.verify_source_ref_oid(source_repo, raw)?;
                     let seq = ledger.cas_ref(
                         project,
                         &raw.ledger_name,
@@ -1450,14 +1461,7 @@ impl GitBorderAdapter {
                 }
             };
 
-            let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
-            if verified_oid != raw.commit_oid {
-                return Err(D6StoreError::OidMismatch {
-                    what: "ref",
-                    expected: raw.commit_oid.to_hex(),
-                    actual: verified_oid.to_hex(),
-                });
-            }
+            let verified_oid = self.verify_source_ref_oid(source_repo, raw)?;
 
             imported_refs.push(ImportedRef {
                 git_ref: raw.git_ref.clone(),

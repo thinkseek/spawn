@@ -484,6 +484,18 @@ impl PostgresStore {
         rows.iter().map(ref_row).collect()
     }
 
+    /// List every project with a live ref or a recorded snapshot.
+    pub fn list_d6_projects(&self) -> Result<Vec<String>, StoreError> {
+        let rows = self.query(
+            "select distinct project from spawn_refs \
+             union \
+             select distinct project from spawn_snapshots \
+             order by project",
+            &[],
+        )?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
     /// List every non-null digest column of every durable remote checkpoint
     /// (`snapshot_digest`, `tree_digest`, `parent_snapshot_digest`,
     /// `context_bundle_digest`, `transcript_tail_digest`) as GC blob roots.

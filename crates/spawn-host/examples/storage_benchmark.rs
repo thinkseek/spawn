@@ -793,6 +793,12 @@ impl RefLedger for PgRefLedger {
             })
             .collect()
     }
+
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        self.pg
+            .list_d6_projects()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
 }
 
 fn setup_accepted_task(
