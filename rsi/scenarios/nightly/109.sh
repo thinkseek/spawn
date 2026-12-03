@@ -41,6 +41,8 @@ harness() {
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 for tool in psql curl od sed grep; do
     command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
 done
@@ -76,11 +78,7 @@ finish() {
     rc=$?
     trap - EXIT
     set +e
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "109: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "109"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM

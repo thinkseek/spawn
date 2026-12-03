@@ -50,6 +50,8 @@ harness() {
 # web/src is what the page would run (the controller holds main's copy).
 tree=$(pwd)
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 [ -f "$tree/web/src/fleetDecisions.ts" ] || harness "no web/src/fleetDecisions.ts under $tree (run from the candidate's tree)"
@@ -60,22 +62,15 @@ done
 WORK=$(mktemp -d) || harness "mktemp failed"
 # Gone again if a check below refuses, before the cleanup is set.
 trap 'rm -rf "$WORK"' EXIT
-real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
-HOME=$WORK/home
-mkdir -p "$HOME"
-[ -z "$real_home" ] || case $HOME/ in "$real_home"/*) harness "HOME $HOME is in the real home $real_home" ;; esac
-export HOME
+bb_scenario_home
 # Not $$ alone: the gate's PID namespace makes it the same small number.
 run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 SPAWN_DB_NAME="bb_077_runs_$run"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 database_made=""
 serve_pid=""
@@ -98,19 +93,12 @@ finish() {
         echo "077: serve's last lines:" >&2
         tail -n 10 "$WORK/serve.log" >&2
     fi
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "077: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "077"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
-database_made=1
+bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
@@ -118,11 +106,7 @@ database_made=1
 # if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
 check_failed() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
+    bb_scenario_check_failed "$@"
 }
 expect_eq() { # <got> <want> <what>
     [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
@@ -130,17 +114,7 @@ expect_eq() { # <got> <want> <what>
 
 # --- the world ----------------------------------------------------------------
 
-cat >"$WORK/gitconfig" <<'EOF'
-[user]
-	name = bb
-	email = bb@localhost
-[init]
-	defaultBranch = main
-[commit]
-	gpgsign = false
-EOF
-GIT_CONFIG_GLOBAL=$WORK/gitconfig
-export GIT_CONFIG_GLOBAL
+bb_scenario_git_config
 repo=$WORK/repo.git
 git init -q --bare --initial-branch=main "$repo"
 git init -q --initial-branch=main "$WORK/seed"
@@ -181,14 +155,7 @@ mkdir -p "$SPAWN_WORKSPACE_ROOT" "$WORK/ctl/scenarios" "$WORK/web"
 : >"$SPAWN_MISSION_FILE"
 printf '<!doctype html><title>spawn</title>\n' >"$WORK/web/index.html"
 
-tries=0
-while :; do
-    capture "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
-done
+bb_scenario_init_db
 
 # --- helpers ----------------------------------------------------------------
 

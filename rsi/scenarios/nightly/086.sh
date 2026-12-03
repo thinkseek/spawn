@@ -51,6 +51,8 @@ harness() {
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 # The tree under test: the gate runs a scenario from the candidate's tree,
 # and $controller is the deployed controller's copy, which lacks the
 # candidate's web/src until it lands.
@@ -83,20 +85,13 @@ mkdir -p "$SPAWN_CLAUDE_PROJECTS" || harness "mkdir $SPAWN_CLAUDE_PROJECTS faile
 # The runtime directory too (backlog S20): what Spawn keeps there (a
 # launch's environment file, its terminals' leaders) stays in WORK, never
 # in the real one. systemd's user manager stays reachable by its bus.
-real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
-fi
+bb_scenario_runtime_bus
 XDG_RUNTIME_DIR=$WORK/runtime
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export XDG_RUNTIME_DIR
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 database_made=""
 serve_pid=""
@@ -105,10 +100,8 @@ cleanup() {
         kill "$serve_pid" 2>/dev/null || true
         wait "$serve_pid" 2>/dev/null || true
     fi
-    if [ -n "$database_made" ]; then
-        # The database and the logins init-db made for it.
-        sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
-    fi
+    # The database and the logins init-db made for it.
+    bb_scenario_database_drop
     rm -rf "$WORK"
 }
 finish() {
@@ -119,21 +112,14 @@ finish() {
         echo "086: the last answer (first 60 lines):" >&2
         head -n 60 "$WORK/lines.json" >&2
     fi
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "086: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "086"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
 # Logins of this scenario's databases that a run killed before its cleanup
 # left behind (scripts/blackbox/scenario-db.sh): this prefix only.
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
-database_made=1
+bb_scenario_database_create
 
 . "$controller/scripts/blackbox/assertions.sh"
 
@@ -141,11 +127,7 @@ database_made=1
 # if any did. Unless the database is gone: then nothing read can be trusted.
 : >"$WORK/failures"
 check_failed() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
+    bb_scenario_check_failed "$@"
 }
 
 for name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL SPAWN_MODEL_RELAY SPAWN_GATE \
@@ -157,14 +139,7 @@ SPAWN_WORKSPACE_ROOT=$WORK/ws
 export SPAWN_DATABASE_URL SPAWN_WORKSPACE_ROOT
 mkdir -p "$SPAWN_WORKSPACE_ROOT"
 
-tries=0
-while :; do
-    capture "$SPAWN_BIN" init-db
-    [ "$status" -eq 0 ] && break
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(err)"
-    sleep 1
-done
+bb_scenario_init_db
 
 
 note() { echo "086: $*" >&2; }
