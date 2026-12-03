@@ -300,9 +300,22 @@ export function decodeShape<S extends Record<string, Decoder<unknown>>>(
     ctx.seen.add(raw);
     try {
       const record = raw as Record<string, unknown>;
+      // Define every output field as an own data property instead of assigning
+      // `out[key] = ...`: a spec key literally named `"__proto__"` would hit
+      // Object.prototype's `__proto__` setter and replace the result's
+      // prototype with the decoded value (prototype pollution of the decoded
+      // record). defineProperty installs a safe own key while keeping the
+      // result an ordinary `Object.prototype` object, so deepEqual and the
+      // rest of the framework see the usual prototype.
       const out: Record<string, unknown> = {};
       for (const key of keys) {
-        out[key] = spec[key](record[key], childContext(ctx, key));
+        const value = spec[key](record[key], childContext(ctx, key));
+        Object.defineProperty(out, key, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out as Decoded<S>;
     } finally {
