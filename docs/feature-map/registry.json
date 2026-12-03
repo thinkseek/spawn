@@ -2764,6 +2764,8 @@
         "crates/spawn-cli/src/remote_agent.rs",
         "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/agent_jobs/tests.rs",
+        "crates/spawn-cli/src/remote_main_sync.rs",
+        "crates/spawn-cli/src/remote_redispatch.rs",
         "crates/spawn-cli/src/nodes.rs",
         "crates/spawn-cli/src/nodes/power.rs",
         "crates/spawn-cli/src/nodes/power/tests.rs",

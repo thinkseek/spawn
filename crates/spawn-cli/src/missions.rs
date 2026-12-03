@@ -1327,7 +1327,11 @@ fn task_remote_cmd(rest: &[String]) -> Result<i32, String> {
         .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
     let store = open_store()?;
     print(&crate::agent_jobs::dispatch(
-        &store, &root, &remote, &lookup,
+        &store,
+        &root,
+        &remote,
+        &lookup,
+        crate::agent_jobs::DispatchMode::Manual,
     )?);
     Ok(0)
 }
