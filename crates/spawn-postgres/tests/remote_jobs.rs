@@ -5903,18 +5903,12 @@ fn an_agent_jobs_context_pack_and_digest_come_together_once() {
         .expect("no context at all");
 }
 
-/// Phase 2A: a contracted task goes to a node only with its context pack
-/// named (22023 otherwise), and the publication of its return reports it
-/// by the handoff sealed from the returned commit only: prose for it is
-/// refused (22023) and moves nothing, the checkpoint and the release
-/// recorded all the same; the sealed packet is taken, its summary the
-/// report.
-#[test]
-fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
-    use common::coord::{contract, lease, sealed};
-    use spawn_core::coord::Canonical as _;
+/// A task under a contract delivered to a node as agent job `job`: refused
+/// without its context pack named (22023, nothing queued), then delivered
+/// with it. The task and its worker.
+fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, String)) {
+    use common::coord::{contract, lease};
     use spawn_core::coord::LeaseMode::Exclusive;
-    let (store, schema) = store("rj_contracted_handoff");
     let source = "/tmp/spawn-coord-repo";
     let mission = store
         .mission_add("contracted remote", &json!([source]), "human")
@@ -5937,8 +5931,7 @@ fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
             &[lease("src/r/", Exclusive)],
         ))
         .expect("contracted");
-    let worker = worker_of(&store, task);
-    let job = "agent-contracted-0001";
+    let worker = worker_of(store, task);
     let mut agent = agent_job(job, None);
     agent.task_id = Some(task);
     agent.mission_id = Some(mission);
@@ -5956,12 +5949,27 @@ fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
             .task_delivered_remote(task, &worker_fence(&worker), &agent)
             .expect("delivered with its context")
     );
+    (task, worker)
+}
+
+/// Phase 2A: a contracted task goes to a node only with its context pack
+/// named (22023 otherwise), and the publication of its return reports it
+/// by the handoff sealed from the returned commit only: prose for it is
+/// refused (22023) and moves nothing, the checkpoint and the release
+/// recorded all the same; the sealed packet is taken, its summary the
+/// report.
+#[test]
+fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
+    use spawn_core::coord::Canonical as _;
+    let (store, schema) = store("rj_contracted_handoff");
+    let job = "agent-contracted-0001";
+    let (task, worker) = deliver_contracted(&store, job);
     completed_at(&schema, job, 1);
-    let held = store
+    let contracted = store
         .task_contract_held(task)
         .expect("its contract")
         .expect("held");
-    let packet = sealed(task, &held.contract);
+    let packet = common::coord::sealed(task, &contracted.contract);
     let head = packet.commit.as_str().to_string();
     let ours = writer("collector-sealed");
     let publish = |handoff: Option<&spawn_core::coord::HandoffPacket>| {

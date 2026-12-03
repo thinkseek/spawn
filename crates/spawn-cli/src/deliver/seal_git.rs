@@ -231,7 +231,7 @@ pub(crate) fn remote_report(
     head: &str,
     deadline: Instant,
 ) -> Result<RemoteReport, String> {
-    let Some(held) = store
+    let Some(contracted) = store
         .task_contract_held(task)
         .map_err(|error| format!("task {task}'s contract: {error}"))?
     else {
@@ -262,45 +262,13 @@ pub(crate) fn remote_report(
         Err(refusal) => return Ok(RemoteReport::Refused(refusal.describe())),
     };
     let from = meets_main(mirror, head)?;
-    let changed = git_bytes(
-        mirror,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--name-only",
-            &from,
-            head,
-        ],
-    )?;
-    let mut touched = BTreeSet::new();
-    for name in changed
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-    {
-        let Ok(text) = std::str::from_utf8(name) else {
-            return Ok(RemoteReport::Refused(format!(
-                "the returned commit {head} changes a path that is not UTF-8"
-            )));
-        };
-        if text.starts_with(SPAWN_DIR) {
-            continue;
-        }
-        match RepoPath::new(text) {
-            Ok(path) => {
-                touched.insert(path);
-            }
-            Err(error) => {
-                return Ok(RemoteReport::Refused(format!(
-                    "the returned commit {head} changes `{text}`: {error}"
-                )));
-            }
-        }
-    }
+    let touched = match touched(mirror, &from, head)? {
+        Ok(touched) => touched,
+        Err(why) => return Ok(RemoteReport::Refused(why)),
+    };
     let sealing = Sealing {
         task,
-        contract: held.digest,
+        contract: contracted.digest,
         commit: CommitId::new(head).map_err(|error| error.to_string())?,
         touched,
     };
@@ -311,7 +279,7 @@ pub(crate) fn remote_report(
     };
     let base = GitTree::new(mirror, &from, cas.as_ref());
     let added = invariants::added(&packet.touched, &turn, &base)?;
-    let violations = invariants::check(&held.contract, &packet.touched, &added, &turn);
+    let violations = invariants::check(&contracted.contract, &packet.touched, &added, &turn);
     if !violations.is_empty() {
         return Ok(RemoteReport::Refused(
             violations
@@ -329,6 +297,52 @@ pub(crate) fn remote_report(
         );
     }
     Ok(RemoteReport::Sealed(packet))
+}
+
+/// The paths the commit `head` of `mirror` changes from `from`, never one
+/// under `.spawn/`; `Ok(Err(why))` when one is no repository path.
+fn touched(
+    mirror: &Path,
+    from: &str,
+    head: &str,
+) -> Result<Result<BTreeSet<RepoPath>, String>, String> {
+    let changed = git_bytes(
+        mirror,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            from,
+            head,
+        ],
+    )?;
+    let mut touched = BTreeSet::new();
+    for name in changed
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let Ok(text) = std::str::from_utf8(name) else {
+            return Ok(Err(format!(
+                "the returned commit {head} changes a path that is not UTF-8"
+            )));
+        };
+        if text.starts_with(SPAWN_DIR) {
+            continue;
+        }
+        match RepoPath::new(text) {
+            Ok(path) => {
+                touched.insert(path);
+            }
+            Err(error) => {
+                return Ok(Err(format!(
+                    "the returned commit {head} changes `{text}`: {error}"
+                )));
+            }
+        }
+    }
+    Ok(Ok(touched))
 }
 
 /// `packet` and every blob it cites (read through `turn`) put in `cas`,

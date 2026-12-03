@@ -609,19 +609,8 @@ pub(crate) fn dispatch(
     let prompt = task_prompt_with(task, &facts, Some(&base.main_sync), footer)?;
     let mut artifacts = vec![base.baseline.clone()];
     if let Some(context) = context {
-        let slice = held.as_ref().and_then(|held| {
-            let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
-            crate::deliver::feature_slice_at(
-                &mirror,
-                &base.base,
-                &held.contract.leases,
-                probe_deadline(),
-            )
-        });
-        let archive = context.with_feature_slice(slice).archive()?;
-        artifacts.push(crate::integrate::publish_context_pack(
-            root, &archive, lookup,
-        )?);
+        let pack = publish_context(root, source, &base.base, held.as_ref(), context, lookup)?;
+        artifacts.push(pack);
     }
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
@@ -677,6 +666,26 @@ pub(crate) fn dispatch(
         "prompt_mode": spec.spec["inputs"]["prompt_mode"],
         "context_digest": spec.spec["inputs"]["context_digest"],
     }))
+}
+
+/// Publish `context` as a job's `context_pack` artifact, with the
+/// feature-map slice of `held`'s leases in the registry of `base` (the
+/// published base), read from `source`'s mirror under `root` (none when it
+/// cannot be read: the slice is a hint).
+fn publish_context(
+    root: &Path,
+    source: &str,
+    base: &str,
+    held: Option<&spawn_postgres::HeldContract>,
+    context: ContextPack,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<ArtifactUrl, String> {
+    let slice = held.and_then(|held| {
+        let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
+        crate::deliver::feature_slice_at(&mirror, base, &held.contract.leases, probe_deadline())
+    });
+    let archive = context.with_feature_slice(slice).archive()?;
+    crate::integrate::publish_context_pack(root, &archive, lookup)
 }
 
 /// Refuse to deliver task `task` to a node unless its agent's workspace is
@@ -1426,16 +1435,12 @@ fn deliver_work(
         // reservation and the recorded commit both name the safe tip.
         effective.head = safe_head;
     }
-    let published = publish(
+    let at = Collecting {
         store,
         root,
-        &mirror,
-        source,
-        job,
-        facts,
-        &effective,
-        scratch.as_deref(),
-    )?;
+        mirror: &mirror,
+    };
+    let published = publish(at, source, job, facts, &effective, scratch.as_deref())?;
     if published.is_some()
         && let Some(scratch) = &scratch
     {
@@ -1471,6 +1476,16 @@ fn delete_scratch_ref(mirror: &Path, scratch: &str) {
     }
 }
 
+/// Where a node's return is collected: the ledger, the integrator's root
+/// (its context store, which a contracted task's handoff is sealed under)
+/// and the source's mirror.
+#[derive(Clone, Copy)]
+struct Collecting<'a> {
+    store: &'a PostgresStore,
+    root: &'a Path,
+    mirror: &'a Path,
+}
+
 /// `returned.head` published for the task (`facts`) in three steps, no git
 /// run while a transaction or a lock is held: its publication reserved for
 /// this collector ([`PostgresStore::remote_return_reserve`] as
@@ -1496,15 +1511,18 @@ fn delete_scratch_ref(mirror: &Path, scratch: &str) {
 /// the receiving side); unread, it is kept. A kept reservation is settled
 /// by this collector's next pass, or by another past its hold.
 fn publish(
-    store: &PostgresStore,
-    root: &Path,
-    mirror: &Path,
+    at: Collecting<'_>,
     source: &str,
     job: &RemoteAgentCompleted,
     facts: &TaskFacts,
     returned: &AgentReturn,
     scratch: Option<&str>,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
+    let Collecting {
+        store,
+        root,
+        mirror,
+    } = at;
     let agent = facts.agent_id.as_str();
     let (task, job_id, epoch) = (facts.id, job.job_id.as_str(), job.lease_epoch);
     let writer = return_writer();
