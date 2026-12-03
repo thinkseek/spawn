@@ -301,9 +301,39 @@ function nodeId(stage: CausalStage, discriminator: string): string {
 }
 
 /** Build the four-node chain for one task gate detail. Gates are oldest-first
- * from the normalizer; the strip always shows the canonical four stages. */
+ * from the normalizer; the strip always shows the canonical four stages.
+ *
+ * R2 P1-4 candidate scoping: a task can carry gates from an earlier candidate
+ * round (A rejected) followed by gates for the current candidate (B). The
+ * chain attributes every stage to the CURRENT attempt only. When
+ * `task.candidate` is non-blank and at least one inline gate names a
+ * candidate, `attemptGates` is the filter of gates whose candidate equals
+ * it; if that filter is empty (the current candidate has no inline gate),
+ * older gates and the stale top-level `task.gate_log` are both excluded and
+ * the chain renders pending ("—"/muted). In the legacy candidate-less shape
+ * (or no candidate on the task) all gates and the top-level log keep the
+ * original behavior. */
 export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
-  const gates = task.gates ?? [];
+  const allGates = task.gates ?? [];
+  const currentCandidate = task.candidate?.trim() || null;
+  const candidateScoped =
+    currentCandidate !== null &&
+    allGates.some((gate) => (gate.candidate ?? "").trim() !== "");
+  let attemptGates: typeof allGates;
+  if (candidateScoped) {
+    attemptGates = allGates.filter(
+      (gate) => (gate.candidate ?? "").trim() === currentCandidate,
+    );
+  } else {
+    attemptGates = allGates;
+  }
+  // The top-level task.gate_log is valid for the legacy fold and for a
+  // scoped attempt whose failure gate lacks its own inline log. In scoped
+  // mode with an empty current attempt it is a stale log from an older
+  // candidate and must be suppressed.
+  const topLevelLogAllowed = !candidateScoped || attemptGates.length > 0;
+
+  const gates = attemptGates;
   const newest = gates.length > 0 ? gates[gates.length - 1] : null;
   let lastRejection: (typeof gates)[number] | null = null;
   for (const gate of gates) {
@@ -358,7 +388,17 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
     jump: null,
   };
 
-  const scenarioExcerpt = excerptPair(failureGate?.log ?? task.gate_log ?? null);
+  // Scenario evidence follows the same candidate scoping as the gates: the
+  // failure gate's own inline log wins when non-blank; otherwise the
+  // top-level task.gate_log is used only when the scoped attempt exists
+  // (legacy shape or a scoped gate without an inline log).
+  const inlineFailureLog = failureGate?.log?.trim() ? failureGate.log : null;
+  const scenarioLogText: string | null = inlineFailureLog
+    ? inlineFailureLog
+    : topLevelLogAllowed
+      ? (task.gate_log ?? null)
+      : null;
+  const scenarioExcerpt = excerptPair(scenarioLogText);
   const scenarioNode: CausalNode = {
     stage: "failing_scenario",
     id: nodeId(
@@ -371,7 +411,7 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
     atMs: failureGate?.at_ms ?? task.delivered_at_ms ?? task.updated_at_ms ?? null,
     tone: lastRejection ? "bad" : failureGate ? verdictTone(failureGate.verdict) : "muted",
     ...scenarioExcerpt,
-    jump: failureGate?.log?.trim() || task.gate_log?.trim()
+    jump: scenarioLogText?.trim()
       ? { target: "gate_log", gateAtMs: failureGate?.at_ms ?? null }
       : task.session_id
         ? { target: "session_trace", sessionId: task.session_id }
@@ -442,7 +482,12 @@ export function chainFromAlertAction(item: HomeActionItem): CausalChain | null {
   const sha = extractEmbeddedSha(evidence);
   const verdicts = extractVerdictWords(evidence);
   const scenario = extractScenarioName(evidence);
+  // R2 P1-5: an alert the owner already judged carries the verdict on the
+  // subject. That explicit fact takes precedence over red/flaky words in
+  // the evidence text so the chain resolves to "Owner judged".
+  const ownerJudged = typeof alert.verdict === "string" && alert.verdict.trim() !== "";
   const status = classifyCausalStatus({
+    ownerJudged,
     alertKind: alert.alert_kind,
     gateVerdicts: verdicts,
   });

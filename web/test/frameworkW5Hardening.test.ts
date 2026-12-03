@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { ResourceStore } from "../src/framework/store.ts";
-import type { FetchLike } from "../src/validated.ts";
+import type { FetchLike, Validated } from "../src/validated.ts";
 
 // Regression suite for Wave 5 Track 5B / issue #472 item 3:
 //  - a delayed (stale) abort rejection arriving AFTER a newer read settled
@@ -97,21 +97,41 @@ class ManualClock {
 
 interface Call {
   signal: AbortSignal;
+  /** Request headers with lower-cased keys (the reader builds a plain record). */
+  headers: Record<string, string>;
   resolve(r: FakeResponse): void;
   reject(e: unknown): void;
+}
+
+function headersToRecord(headers: RequestInit["headers"]): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (typeof Headers !== "undefined" && headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key.toLowerCase()] = value;
+    });
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[String(key).toLowerCase()] = String(value);
+  } else {
+    for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+      out[key.toLowerCase()] = String(value);
+    }
+  }
+  return out;
 }
 
 class ControlledFetch {
   readonly calls: Call[] = [];
   readonly fetcher: FetchLike = async (url, init) => {
     const signal = (init?.signal as AbortSignal | undefined) ?? new AbortController().signal;
+    const headers = headersToRecord(init?.headers);
     let resolve!: (r: FakeResponse) => void;
     let reject!: (e: unknown) => void;
     const pending = new Promise<FakeResponse>((res, rej) => {
       resolve = res;
       reject = rej;
     });
-    this.calls.push({ signal, resolve: (r) => resolve(r), reject: (e) => reject(e) });
+    this.calls.push({ signal, headers, resolve: (r) => resolve(r), reject: (e) => reject(e) });
     return pending as unknown as Response;
   };
   resolve(i: number, r: FakeResponse): void {
@@ -366,4 +386,194 @@ test("configureCadence is a safe no-op for unknown URLs, unretained entries and 
 
   store.dispose();
   assert.doesNotThrow(() => store.configureCadence("/api/idle", { intervalMs: 1 }));
+});
+
+// ---- R2 P1-1: sign-out / auth-epoch resetData() ---------------------------
+
+test("P1-1a resetData clears cached Home and a released task-gate's data and overlays immediately", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+
+  const home = store.register<{ n: number }>({ url: "/api/home", normalize: norm, topics: ["fleet"] });
+  const releaseHome = home.retain();
+  cf.resolve(0, new FakeResponse(200, { n: 11 }, { ETag: "etag-home" }));
+  await flush();
+  await flush();
+  assert.deepEqual(home.snapshot().data, { n: 11 });
+  assert.equal(home.snapshot().etag, "etag-home");
+
+  // A task-gate resource that was claimed, loaded, optimistically overlaid
+  // and then released (refcount 0): reset must still wipe its cache and the
+  // mutation index (the sign-out leak crossed the refcount boundary).
+  const gate = store.register<{ n: number }>({ url: "/api/tasks/42/gate", normalize: norm });
+  const releaseGate = gate.retain();
+  cf.resolve(1, new FakeResponse(200, { n: 5 }, { ETag: "etag-gate" }));
+  await flush();
+  await flush();
+  const mutId = store.applyOptimistic(
+    "/api/tasks/42/gate",
+    (data) => ({ n: data.n + 100 }),
+    { id: "gate-opt-reset" },
+  );
+  assert.equal(gate.snapshot().optimistic, true);
+  assert.deepEqual(gate.snapshot().data, { n: 105 });
+  releaseGate();
+
+  store.resetData();
+
+  const homeSnap = home.snapshot();
+  assert.equal(homeSnap.data, null);
+  assert.equal(homeSnap.serverData, null);
+  assert.equal(homeSnap.status, "idle");
+  assert.equal(homeSnap.error, null);
+  assert.equal(homeSnap.etag, null);
+  assert.equal(homeSnap.updatedAt, null);
+  assert.equal(homeSnap.optimistic, false);
+
+  const gateSnap = gate.snapshot();
+  assert.equal(gateSnap.data, null);
+  assert.equal(gateSnap.serverData, null);
+  assert.equal(gateSnap.status, "idle");
+  assert.equal(gateSnap.error, null);
+  assert.equal(gateSnap.etag, null);
+  assert.equal(gateSnap.updatedAt, null);
+  assert.equal(gateSnap.optimistic, false);
+
+  // The overlay record and its id index are gone: the old id is unknown.
+  await assert.rejects(store.commitMutation(mutId), /unknown optimistic mutation/);
+  assert.doesNotThrow(() => store.rollbackMutation(mutId));
+
+  // Home is still retained, so reset armed exactly one 0ms trailing tick.
+  assert.equal(clock.pendingTimers, 1);
+  releaseHome();
+  store.dispose();
+});
+
+test("P1-1b the reset trailing tick's 503 leaves data null and records the HTTP error", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const home = store.register<{ n: number }>({ url: "/api/home-reset-503", normalize: norm });
+  const release = home.retain();
+
+  cf.resolve(0, new FakeResponse(200, { n: 1 }));
+  await flush();
+  await flush();
+  assert.deepEqual(home.snapshot().data, { n: 1 });
+
+  store.resetData();
+  assert.equal(home.snapshot().data, null);
+  assert.equal(cf.calls.length, 1, "reset itself starts no fetch; the 0ms tick does");
+
+  clock.advance(0);
+  assert.equal(cf.calls.length, 2, "the reset 0ms timer fires one trailing fresh read");
+  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+
+  cf.resolve(1, new FakeResponse(503, { error: "reset downstream" }));
+  await flush();
+  await flush();
+
+  const snap = home.snapshot();
+  assert.equal(snap.data, null, "a failed reset reload must not resurrect cached data");
+  assert.equal(snap.status, "error");
+  assert.equal(snap.error?.message, "HTTP 503: reset downstream");
+
+  release();
+  store.dispose();
+});
+
+test("P1-1c releasing after reset cancels the 0ms trailing tick and starts no fetch", () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({ url: "/api/home-reset-release", normalize: norm });
+  const release = handle.retain();
+
+  // Call 0 is still in flight when reset runs; reset aborts it and arms the
+  // retained-entry trailing tick.
+  store.resetData();
+  assert.equal(clock.pendingTimers, 1);
+
+  release();
+  assert.equal(clock.pendingTimers, 0, "release clears the reset trailing timer");
+
+  clock.advance(0);
+  assert.equal(cf.calls.length, 1, "the cancelled tick must not start a fetch");
+
+  store.dispose();
+});
+
+test("P1-1d the reset trailing read is fresh no-cache while the initial retain read was max-age=1", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({ url: "/api/home-reset-fresh", normalize: norm });
+  const release = handle.retain();
+
+  assert.equal(cf.calls[0].headers["cache-control"], "max-age=1", "the retain read is routine");
+  cf.resolve(0, new FakeResponse(200, { n: 1 }));
+  await flush();
+  await flush();
+
+  store.resetData();
+  clock.advance(0);
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].headers["cache-control"], "no-cache", "the reset re-kick is fresh");
+  assert.equal(cf.calls[1].headers["if-none-match"], undefined, "reset dropped the entry ETag");
+
+  cf.resolve(1, new FakeResponse(200, { n: 2 }, { ETag: "e2" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().etag, "e2");
+
+  release();
+  store.dispose();
+});
+
+test("P1-1e a reader invoking fail after reset gets AbortError and the injected fail builder is never called", () => {
+  const clock = new ManualClock();
+  let capturedFail: ((status: number, detail: string) => Error) | null = null;
+  let injectedFailCalls = 0;
+  const fakeReader = {
+    async read(
+      _url: string,
+      _normalize: unknown,
+      opts: { fail: (status: number, detail: string) => Error; isCurrent: () => boolean },
+    ): Promise<unknown> {
+      capturedFail = opts.fail;
+      // The test drives the captured fail directly; the read itself stays pending.
+      await new Promise<void>(() => undefined);
+      return null;
+    },
+    etagOf(): string | null {
+      return null;
+    },
+  } as unknown as Validated;
+
+  const store = new ResourceStore({
+    reader: fakeReader,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    now: () => clock.now,
+    fail: () => {
+      injectedFailCalls += 1;
+      return new Error("injected app fail");
+    },
+  });
+  const handle = store.register<{ n: number }>({ url: "/api/home-reset-fail", normalize: norm });
+  const release = handle.retain();
+
+  assert.ok(capturedFail, "the injected reader received the wrapped fail callback");
+  store.resetData();
+
+  assert.throws(
+    () => capturedFail?.(401, "unauthorized"),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(injectedFailCalls, 0, "the epoch guard blocks the app fail/401 side effects");
+
+  release();
+  store.dispose();
 });

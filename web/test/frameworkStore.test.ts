@@ -882,9 +882,14 @@ test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and
   assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
   assert.equal(cf.calls[1].signal.aborted, false);
 
-  // Call 2: the SSE invalidation's fresh replacement read. Starting it
-  // supersedes and aborts the commit's read (call 1).
-  store.invalidateTopics("topics-r3");
+  // Call 2: a fresh replacement read driven by an explicit fresh refresh.
+  // Under the R2 P1-2 coalescing rule a topic invalidation while a fresh read
+  // is in flight only marks pendingInvalidation (it no longer aborts the
+  // active read); the supersession/hand-off race is therefore driven here by
+  // the same direct fresh read the commit joins. Starting it supersedes and
+  // aborts the commit's read (call 1).
+  const replacement = handle.refresh({ fresh: true });
+  replacement.catch(() => undefined);
   assert.equal(cf.requests.length, 3);
   assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
   assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
@@ -959,7 +964,10 @@ test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server
   const commit = store.commitMutation("op-r3-2");
   assert.equal(cf.requests.length, 2);
 
-  store.invalidateTopics("topics-r3-2");
+  // Explicit fresh replacement (see R3-1 note): supersedes/aborts the commit
+  // read instead of going through the P1-2 burst-coalescing kick path.
+  const replacement = handle.refresh({ fresh: true });
+  replacement.catch(() => undefined);
   assert.equal(cf.requests.length, 3);
   assert.equal(cf.calls[1].signal.aborted, true);
 
@@ -1096,6 +1104,71 @@ test("R3-4: a periodic max-age poll skips its tick while a fresh commit read is 
   assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
   cf.resolve(2, jsonOk({ n: 2 }, "e2"));
   await flush();
+
+  release();
+  store.dispose();
+});
+
+test("R3-5/P1-2: six invalidation frames during a fresh read coalesce to one trailing fresh read", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/burst-r3",
+    normalize: normalizeNumber,
+    topics: ["alerts"],
+  });
+  const release = handle.retain();
+
+  // Call 0: the initial routine (max-age) read.
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  const seen: number[] = [];
+  store.subscribe(() => {
+    seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
+  });
+
+  // Call 1: a pending FRESH read standing in for the first invalidation.
+  const first = handle.refresh({ fresh: true });
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Six more invalidation frames while call 1 is in flight. Under P1-2 each
+  // only sets the coalescing flag: zero new requests, zero aborted reads.
+  for (let i = 0; i < 6; i += 1) store.invalidateTopics("alerts");
+  assert.equal(cf.requests.length, 2, "the whole burst coalesces onto the pending fresh read");
+  assert.equal(cf.calls[1].signal.aborted, false, "the in-flight fresh read is not cancelled");
+
+  // Call 1 publishes; its finally microtask schedules exactly one trailing
+  // fresh read (call 2).
+  cf.resolve(1, jsonOk({ n: 2 }, "e2"));
+  await first;
+  await flush();
+  await flush();
+
+  assert.equal(cf.requests.length, 3, "exactly one trailing fresh read follows the burst");
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[2].signal.aborted, false);
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(seen, [2], "call 1's non-quiet fold publishes n=2 exactly once");
+
+  // The trailing read converges to the latest server state.
+  cf.resolve(2, jsonOk({ n: 3 }, "e3"));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 3 });
+  assert.equal(handle.snapshot().etag, "e3");
+  assert.deepEqual(seen, [2, 3]);
+
+  // Settling the converging read must not spawn yet another trailing read.
+  await flush();
+  await flush();
+  assert.equal(cf.requests.length, 3);
 
   release();
   store.dispose();

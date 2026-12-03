@@ -310,8 +310,13 @@ export function needsYou(input: NeedsInput): NeedItem[] {
       // A session's alert opens that agent's page.
       session: named !== null ? alert.subject : null,
       // A folded owner's validator item stands for several alerts: no one
-      // key to judge.
-      judge: fold === undefined ? judgeCommand(alert.key) : null,
+      // key to judge. An alert the owner already judged carries a non-blank
+      // verdict and is evidence-only: no judge command is offered again
+      // (R2 P1-5).
+      judge:
+        fold === undefined && !(alert.verdict && alert.verdict.trim() !== "")
+          ? judgeCommand(alert.key)
+          : null,
     });
   }
 

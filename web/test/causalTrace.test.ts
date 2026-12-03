@@ -356,3 +356,187 @@ test("the triage CLI command maps wrong to the exact CLI verdict false", () => {
   assert.equal(judgeCommand("command_failed:123", "right"), "spawn alert judge command_failed:123 right");
   assert.equal(judgeCommand("mission_halted:5:91", "wrong"), "spawn alert judge mission_halted:5:91 false");
 });
+
+// R2 P1-4: candidate-scoped causal attribution. A task detail can carry
+// gates from an earlier candidate round plus gates for the current one; the
+// chain must never leak the old candidate's logs into the current story.
+const SHA_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+test("P1-4 scopes the chain to the current candidate and hides stale logs", () => {
+  const chain = chainFromTaskDetail(
+    taskDetail({
+      state: "accepted",
+      candidate: SHA_B,
+      base: BASE40,
+      scenario: "candidate-b-scenario",
+      gate_log: "STALE A top-level log",
+      gates: [
+        gate({
+          at_ms: 1_700_000_001_000,
+          verdict: "rejected",
+          reason: "A round red",
+          candidate: SHA_A,
+          log: "secret-A log from the old candidate",
+        }),
+        gate({
+          at_ms: 1_700_000_002_000,
+          verdict: "accepted",
+          reason: "B meta reason",
+          candidate: SHA_B,
+          log: "B accepted log",
+        }),
+      ],
+    }),
+  );
+
+  // The current candidate is B: the commit node names the B SHA.
+  assert.equal(chain.status, "holding");
+  assert.notEqual(chain.status, "flaky");
+  assert.notEqual(chain.status, "main_red");
+  const [commit, checkpoint, report, scenario] = chain.nodes;
+  assert.equal(commit.detail, SHA_B);
+  assert.equal(commit.title, "bbbbbbb");
+
+  // The checkpoint is the newest B gate (accepted), with B's own log/reason.
+  assert.equal(checkpoint.title, "accepted");
+  assert.equal(checkpoint.meta, "B meta reason");
+  assert.equal(checkpoint.excerpt, "B accepted log");
+  assert.equal(checkpoint.jump?.gateAtMs, 1_700_000_002_000);
+
+  // The scenario node anchors on the same B log decision.
+  assert.equal(scenario.excerpt, "B accepted log");
+  assert.equal(scenario.jump?.target, "gate_log");
+  assert.equal(scenario.jump?.gateAtMs, 1_700_000_002_000);
+
+  // Neither the old candidate's inline log nor the stale top-level log may
+  // appear anywhere in the serialized chain.
+  const json = JSON.stringify(chain);
+  assert.ok(!json.includes("secret-A"));
+  assert.ok(!json.includes("STALE A"));
+  assert.ok(json.includes("B accepted log"));
+});
+
+test("P1-4 an empty scoped attempt renders pending with no stale task gate_log", () => {
+  const chain = chainFromTaskDetail(
+    taskDetail({
+      state: "accepted",
+      candidate: SHA_B,
+      scenario: null,
+      gate_log: "stale-A-log from candidate A",
+      gates: [
+        gate({
+          at_ms: 1_700_000_001_000,
+          verdict: "rejected",
+          reason: "A round red",
+          candidate: SHA_A,
+          log: "secret-A log",
+        }),
+      ],
+    }),
+  );
+
+  assert.equal(chain.status, "holding");
+  const [commit, checkpoint, , scenario] = chain.nodes;
+  assert.equal(commit.detail, SHA_B);
+  assert.equal(commit.title, "bbbbbbb");
+  // No gate belongs to B: the checkpoint is the pending dash, no excerpt.
+  assert.equal(checkpoint.title, "—");
+  assert.equal(checkpoint.excerpt, null);
+  assert.equal(checkpoint.jump, null);
+  // The stale top-level log is suppressed too: muted empty scenario excerpt.
+  assert.equal(scenario.excerpt, null);
+  assert.equal(scenario.tone, "muted");
+  // With no scoped log the jump falls back to the session trace (the task's
+  // session is still known), never to the stale gate_log.
+  assert.equal(scenario.jump?.target, "session_trace");
+  assert.equal(scenario.jump?.sessionId, "session_worker_w1_7");
+  assert.ok(!("gateAtMs" in (scenario.jump ?? {})));
+
+  const json = JSON.stringify(chain);
+  assert.ok(!json.includes("stale-A-log"));
+  assert.ok(!json.includes("secret-A"));
+});
+
+test("P1-4 rejection-then-acceptance for the SAME candidate is flaky", () => {
+  const chain = chainFromTaskDetail(
+    taskDetail({
+      state: "accepted",
+      candidate: SHA_B,
+      gates: [
+        gate({
+          at_ms: 1_700_000_001_000,
+          verdict: "rejected",
+          reason: "first B attempt red",
+          candidate: SHA_B,
+          log: "B rejection log",
+        }),
+        gate({
+          at_ms: 1_700_000_002_000,
+          verdict: "accepted",
+          reason: "retry passed",
+          candidate: SHA_B,
+          log: "B accepted log",
+        }),
+      ],
+    }),
+  );
+
+  assert.equal(chain.status, "flaky");
+  const [commit, checkpoint, , scenario] = chain.nodes;
+  assert.equal(commit.detail, SHA_B);
+  // Checkpoint is the newest (accepted) gate of the same candidate.
+  assert.equal(checkpoint.title, "accepted");
+  assert.equal(checkpoint.excerpt, "B accepted log");
+  // The scenario anchors the last rejection of THIS candidate round.
+  assert.equal(scenario.excerpt, "B rejection log");
+  assert.equal(scenario.tone, "bad");
+  assert.equal(scenario.jump?.gateAtMs, 1_700_000_001_000);
+});
+
+test("P1-5 a judged alert chain resolves owner_judged for any non-blank verdict", () => {
+  const judgedRight = chainFromAlertAction(
+    alertItem({
+      subject: {
+        kind: "alert",
+        alert_key: "drill_failed:7",
+        alert_kind: "drill_failed",
+        subject: "drill failed",
+        text: "gate verdict rejected twice before recovery",
+        verdict: "right",
+      },
+    }),
+  );
+  assert.ok(judgedRight);
+  assert.equal(judgedRight?.status, "owner_judged");
+
+  const judgedFalse = chainFromAlertAction(
+    alertItem({
+      subject: {
+        kind: "alert",
+        alert_key: "drill_failed:8",
+        alert_kind: "drill_failed",
+        subject: "drill failed",
+        text: "gate verdict rejected",
+        verdict: "false",
+      },
+    }),
+  );
+  assert.equal(judgedFalse?.status, "owner_judged");
+
+  // A whitespace-only verdict is treated as unjudged (the Rust boundary
+  // filters blank verdicts to None): the red evidence still classifies.
+  const blankVerdict = chainFromAlertAction(
+    alertItem({
+      subject: {
+        kind: "alert",
+        alert_key: "drill_failed:9",
+        alert_kind: "drill_failed",
+        subject: "drill failed",
+        text: "gate verdict rejected",
+        verdict: "   ",
+      },
+    }),
+  );
+  assert.equal(blankVerdict?.status, "main_red");
+});
