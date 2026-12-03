@@ -10603,8 +10603,9 @@ fn placed_mission(
 
 /// Phase 3: every condition that makes a delivery of a placed task wrong
 /// now, applied to `remote_mission` and then undone, asserting the query
-/// drops its one waiting row and takes it back. `SESSION` in a statement
-/// stands for the task's session.
+/// drops its one waiting row and takes it back. Each statement, the one
+/// that blocks and the one that undoes it, takes the mission as `$1` and
+/// reads `SESSION` as the task's session.
 fn blockers_remove_a_placed_row(
     store: &PostgresStore,
     client: &mut Client,
@@ -10644,7 +10645,8 @@ fn blockers_remove_a_placed_row(
              select k.id, 'agent-placement-lock', 1, repeat('d', 40), spawn_now_ms(),
                     'collector', 'fence', spawn_now_ms() + 60000, 'publishing'
                from mission_tasks k where k.mission_id = $1 and k.state = 'assigned'",
-            "delete from spawn_remote_return_locks where job_id = 'agent-placement-lock'",
+            "delete from spawn_remote_return_locks where job_id = 'agent-placement-lock'
+                and task_id in (select id from mission_tasks where mission_id = $1)",
         ),
         (
             "a sibling still worked",
@@ -10654,7 +10656,8 @@ fn blockers_remove_a_placed_row(
              values ($1, 'ephemeral', 'agent_sibling_placement', 'SESSION',
                      'a delivered sibling', 'delivered', 'human', spawn_now_ms(),
                      spawn_now_ms())",
-            "delete from mission_tasks where agent_id = 'agent_sibling_placement'",
+            "delete from mission_tasks where mission_id = $1
+                and agent_id = 'agent_sibling_placement'",
         ),
     ];
     for (what, block, undo) in blockers {
