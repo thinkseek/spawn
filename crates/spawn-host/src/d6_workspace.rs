@@ -849,6 +849,20 @@ impl<L: RefLedger> D6Workspace<L> {
         &self,
         rev: &str,
     ) -> Result<Option<LedgerSnapshot>, WorkspaceError> {
+        let Some(snap) = self.try_resolve_authorized_snapshot(rev)? else {
+            return Ok(None);
+        };
+        self.require_snapshot_object(&snap, rev)?;
+        Ok(Some(snap))
+    }
+
+    /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`)
+    /// through the ledger and enforce the same project authorization as
+    /// [`Self::try_resolve_snapshot`], without reading any CAS object.
+    pub fn try_resolve_authorized_snapshot(
+        &self,
+        rev: &str,
+    ) -> Result<Option<LedgerSnapshot>, WorkspaceError> {
         if let Ok(oid) = GitOid::parse_hex(rev) {
             let Some(snap) = self
                 .ledger
@@ -863,7 +877,6 @@ impl<L: RefLedger> D6Workspace<L> {
             if !self.project_authorizes(&snap)? {
                 return Ok(None);
             }
-            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         if let Ok(digest) = Digest::parse(rev) {
@@ -873,18 +886,15 @@ impl<L: RefLedger> D6Workspace<L> {
             if !self.project_authorizes(&snap)? {
                 return Ok(None);
             }
-            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         let branch = rev.strip_prefix("refs/heads/").unwrap_or(rev);
         if let Some(snap) = self.branch_snapshot(branch)? {
-            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         if branch != rev
             && let Some(snap) = self.branch_snapshot(rev)?
         {
-            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         Ok(None)
@@ -913,7 +923,7 @@ impl<L: RefLedger> D6Workspace<L> {
             .list_refs(Some(self.project.as_str()))
             .map_err(map_store_err)?;
         let mut roots: Vec<Digest> = refs.into_iter().map(|row| row.snapshot).collect();
-        for oid in self.mirror_ref_oids() {
+        for oid in self.mirror_ref_oids()? {
             if let Some(row) = self
                 .ledger
                 .get_snapshot_by_oid(&oid)
@@ -956,35 +966,8 @@ impl<L: RefLedger> D6Workspace<L> {
     /// repository's `refs/` tree and `packed-refs` (child processes are
     /// forbidden in this module; the mirror is only ever written by the Git
     /// border, whose ref backend is the files backend).
-    fn mirror_ref_oids(&self) -> HashSet<GitOid> {
-        let mirror = Path::new(self.project.as_str());
-        let mut oids = HashSet::new();
-        if !mirror.join("HEAD").is_file() {
-            return oids;
-        }
-        collect_ref_files(&mirror.join("refs"), &mut oids);
-        if let Ok(text) = fs::read_to_string(mirror.join("packed-refs")) {
-            for line in text.lines() {
-                let line = line.trim_end();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-                    continue;
-                }
-                if let Some((hex, _name)) = line.split_once(' ')
-                    && let Ok(oid) = GitOid::parse_hex(hex)
-                {
-                    oids.insert(oid);
-                }
-            }
-        }
-        if let Ok(text) = fs::read_to_string(mirror.join("HEAD")) {
-            let text = text.trim();
-            if !text.starts_with("ref:")
-                && let Ok(oid) = GitOid::parse_hex(text)
-            {
-                oids.insert(oid);
-            }
-        }
-        oids
+    fn mirror_ref_oids(&self) -> Result<HashSet<GitOid>, WorkspaceError> {
+        crate::cas_merkle::mirror_ref_oids(Path::new(self.project.as_str())).map_err(map_store_err)
     }
 
     /// Refuse to use a snapshot whose CAS envelope is absent, naming the
@@ -996,10 +979,13 @@ impl<L: RefLedger> D6Workspace<L> {
         snap: &LedgerSnapshot,
         reference: &str,
     ) -> Result<(), WorkspaceError> {
-        if self.store.cas().has(&snap.id) {
-            return Ok(());
+        match self.store.cas().open_object(&snap.id) {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_not_found() => {
+                Err(self.missing_refusal(snap, reference, &snap.id))
+            }
+            Err(error) => Err(map_cas_err(error)),
         }
-        Err(self.missing_refusal(snap, reference, &snap.id))
     }
 
     /// Refuse a snapshot this root's CAS does not hold whole: its envelope,
@@ -5191,31 +5177,6 @@ fn map_store_err(err: D6StoreError) -> WorkspaceError {
 #[expect(clippy::needless_pass_by_value)]
 fn map_cas_err(err: spawn_cas::CasError) -> WorkspaceError {
     WorkspaceError::Unavailable(err.to_string())
-}
-
-/// Collect the commit OIDs named by ref files under `dir` (the files ref
-/// backend of a bare mirror; symbolic refs are followed by the reader that
-/// resolves them, not here).
-fn collect_ref_files(dir: &Path, oids: &mut HashSet<GitOid>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            collect_ref_files(&path, oids);
-        } else if let Ok(text) = fs::read_to_string(&path) {
-            let text = text.trim();
-            if !text.starts_with("ref:")
-                && let Ok(oid) = GitOid::parse_hex(text)
-            {
-                oids.insert(oid);
-            }
-        }
-    }
 }
 
 fn sanitize_actor_token(raw: &str, fallback: &str) -> String {

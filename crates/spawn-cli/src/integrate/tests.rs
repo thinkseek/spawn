@@ -3668,6 +3668,8 @@ fn integrate_d6_corrupt_cas_tree_fails_closed_and_absent_oid_returns_not_in_d6()
 struct CountingLedger {
     inner: TestBorderLedger,
     gets: std::sync::atomic::AtomicUsize,
+    fail_oid_lookup: std::sync::atomic::AtomicBool,
+    fail_list_refs: std::sync::atomic::AtomicBool,
 }
 
 impl CountingLedger {
@@ -3675,11 +3677,23 @@ impl CountingLedger {
         std::sync::Arc::new(Self {
             inner: TestBorderLedger::default(),
             gets: std::sync::atomic::AtomicUsize::new(0),
+            fail_oid_lookup: std::sync::atomic::AtomicBool::new(false),
+            fail_list_refs: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     fn get_snapshot_calls(&self) -> usize {
         self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fail_oid_lookup(&self, fail: bool) {
+        self.fail_oid_lookup
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn fail_list_refs(&self, fail: bool) {
+        self.fail_list_refs
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -3709,6 +3723,14 @@ impl spawn_host::RefLedger for CountingLedger {
         &self,
         git_oid: &spawn_cas::GitOid,
     ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+        if self
+            .fail_oid_lookup
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(spawn_host::D6StoreError::Ledger(
+                "injected get_snapshot_by_oid outage".to_string(),
+            ));
+        }
         self.inner.get_snapshot_by_oid(git_oid)
     }
 
@@ -3742,6 +3764,14 @@ impl spawn_host::RefLedger for CountingLedger {
         &self,
         project: Option<&str>,
     ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
+        if self
+            .fail_list_refs
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(spawn_host::D6StoreError::Ledger(
+                "injected list_refs outage".to_string(),
+            ));
+        }
         self.inner.list_refs(project)
     }
 }
@@ -4223,6 +4253,43 @@ fn run_test_persistent_gc<L: spawn_host::RefLedger>(d6: &spawn_host::D6Workspace
     }
 }
 
+/// The production project key is the mirror path. Give that project a main
+/// ledger ref so persistent GC enumerates its mirror directory even when
+/// the test's original seed import used the shorter world tag as project.
+fn seed_mirror_project_main_ref<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    main_hex: &str,
+) {
+    use spawn_host::RefLedger as _;
+
+    let project = d6.project_name();
+    let has_main = d6
+        .ledger()
+        .list_refs(Some(project))
+        .expect("list mirror project refs")
+        .iter()
+        .any(|reference| reference.name == "main");
+    if has_main {
+        return;
+    }
+    let oid = spawn_cas::GitOid::parse_hex(main_hex).expect("parse main OID");
+    let row = d6
+        .ledger()
+        .get_snapshot_by_oid(&oid)
+        .expect("read main row")
+        .expect("main row exists");
+    d6.ledger()
+        .land_main_ref(
+            project,
+            "main",
+            None,
+            &row.id,
+            None,
+            "test mirror-project main root",
+        )
+        .expect("seed mirror project main ref");
+}
+
 /// Push a native worker to the source and run the production fetch into the
 /// judge's private tracking namespace, proving no head/tag reaches it.
 fn fetch_remote_worker_into_private_tracking(
@@ -4349,9 +4416,10 @@ fn judge_sync_imports_missing_remote_branch_for_all_d6_reads() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A private tracking commit has no D6 ref pinning its CAS objects. Real GC
-/// can therefore leave its ledger row behind; a retry must rebuild from the
-/// still-live Git ref, and fail closed once that pin and the CAS are gone.
+/// A private tracking commit is a live authorization and GC root while its
+/// Git ref exists. Removing its CAS envelope underneath that pin is detected
+/// and repaired from the mirror; once the Git pin is deleted, real GC can
+/// evict the envelope and a retry must fail closed.
 #[test]
 fn judge_sync_rehydrates_gc_stranded_branch_then_requires_live_pin() {
     use crate::sources::test_git as git;
@@ -4367,6 +4435,7 @@ fn judge_sync_rehydrates_gc_stranded_branch_then_requires_live_pin() {
     let local = local_d6_for_project(&store, &root, &mirror_s);
     let d6 = local.d6_workspace();
 
+    seed_mirror_project_main_ref(d6, &main);
     super::Judge::sync_judge_main_into_d6(d6, &mirror, &main, Some(&worker), Some(&tracking_ref))
         .expect("initial pinned import");
     let worker_oid = spawn_cas::GitOid::parse_hex(&worker).expect("parse worker");
@@ -4378,10 +4447,11 @@ fn judge_sync_rehydrates_gc_stranded_branch_then_requires_live_pin() {
 
     run_test_persistent_gc(d6);
     assert!(
-        !d6.store().cas().has(&worker_row.id),
-        "GC must evict the unpinned worker snapshot envelope"
+        d6.store().cas().has(&worker_row.id),
+        "the live private Git tracking ref must root the worker envelope"
     );
     assert_d6_snapshot_complete(d6, &main);
+    assert_d6_snapshot_complete(d6, &worker);
     assert!(
         d6.ledger()
             .get_snapshot(&worker_row.id)
@@ -4389,11 +4459,32 @@ fn judge_sync_rehydrates_gc_stranded_branch_then_requires_live_pin() {
             .is_some(),
         "GC must leave the worker's RefLedger row behind"
     );
+
+    assert!(
+        d6.store()
+            .cas()
+            .remove_object(&worker_row.id)
+            .expect("remove worker envelope"),
+        "the worker envelope must be present before manual removal"
+    );
     d6.try_resolve_snapshot(&worker)
-        .expect_err("the missing CAS envelope reproduces the retry failure");
+        .expect_err("resolution must detect the missing CAS envelope");
+    let missing = d6
+        .store()
+        .missing_object(
+            &worker_row.id,
+            &worker_row.tree,
+            &mut std::collections::HashSet::new(),
+        )
+        .expect("typed completeness check");
+    assert_eq!(
+        missing.as_ref(),
+        Some(&worker_row.id),
+        "missing commit envelope must identify the worker snapshot"
+    );
 
     super::Judge::sync_judge_main_into_d6(d6, &mirror, &main, Some(&worker), Some(&tracking_ref))
-        .expect("live Git tracking ref rehydrates the stranded snapshot");
+        .expect("live Git tracking ref rehydrates the manually removed snapshot");
     assert_d6_snapshot_complete(d6, &worker);
     assert_private_tracking_refs_absent(&store, &mirror_s);
     assert_worker_d6_reads(&local, &mirror_s, &main, &worker, 20);
@@ -4676,6 +4767,501 @@ fn judge_sync_unpinned_commit_stays_unimported() {
     assert!(
         error.contains("missing from D6 RefLedger") && error.contains(&worker_hex),
         "expected the missing-worker RefLedger error, got: {error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Ledger/authorization failures must remain Err: a missing CAS row is the
+/// only state the judge sync may repair from its mirror pin.
+#[test]
+fn judge_side_ledger_errors_are_not_missing_cas_states() {
+    let tmp = ancestor_cas_tmp_dir();
+    let cas = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(tmp.join("cas")).expect("open judge ledger-error cas"),
+    );
+    let ledger = CountingLedger::new();
+    let d6 = ancestor_d6(&tmp, "judge-ledger-errors", cas, ledger.clone());
+    let mut verified = std::collections::HashSet::new();
+    let mut complete = std::collections::HashSet::new();
+
+    ledger.fail_oid_lookup(true);
+    let oid = "a".repeat(40);
+    let Err(error) = super::Judge::lookup_judge_d6_side(&d6, &oid, &mut verified, &mut complete)
+    else {
+        panic!("OID ledger outage must propagate")
+    };
+    assert!(
+        error.contains("injected get_snapshot_by_oid outage"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !error.contains("missing CAS object"),
+        "ledger outage was reclassified as missing CAS: {error}"
+    );
+
+    ledger.fail_oid_lookup(false);
+    ledger.fail_list_refs(true);
+    let Err(error) = super::Judge::lookup_judge_d6_side(&d6, "main", &mut verified, &mut complete)
+    else {
+        panic!("ref-list ledger outage must propagate")
+    };
+    assert!(
+        error.contains("injected list_refs outage"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !error.contains("missing CAS object"),
+        "ref-list outage was reclassified as missing CAS: {error}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// An annotated tag pins its peeled commit, and a captured public tip is
+/// still imported exactly when the tag moves before the full-repo import.
+#[test]
+fn judge_public_ref_pin_uses_peeled_tip_and_imports_captured_oid() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-public-pin-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "agent_public_pin_22";
+    let main = git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("main oid");
+    let (worker, tracking_ref) =
+        fetch_remote_worker_into_private_tracking(&base, &source, &mirror, agent);
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", &tracking_ref])
+        .expect("hide worker behind only the annotated tag");
+    let tag_name = "judge-public-pin";
+    let tag_ref = "refs/tags/judge-public-pin";
+    git(&[
+        "--git-dir",
+        &mirror_s,
+        "tag",
+        "-a",
+        tag_name,
+        "-m",
+        "judge public pin",
+        &worker,
+    ])
+    .expect("create annotated worker tag");
+
+    let pinned = match super::Judge::pinned_judge_branch_ref(&mirror, &worker, None)
+        .expect("find annotated public pin")
+    {
+        Some(super::JudgeBranchPin::PublicRef { ref_name, tip_oid }) => {
+            assert_eq!(ref_name, tag_ref);
+            assert_eq!(tip_oid.to_hex(), worker);
+            super::JudgeBranchPin::PublicRef { ref_name, tip_oid }
+        }
+        Some(super::JudgeBranchPin::TrackingRef { .. }) => {
+            panic!("tracking ref was deleted")
+        }
+        None => panic!("annotated tag must reach the worker"),
+    };
+
+    // Move the tag to unrelated main after capturing the old peeled tip.
+    // The full-repo report now names only main for this tag, so the exact
+    // worker OID fallback is required.
+    git(&[
+        "--git-dir",
+        &mirror_s,
+        "tag",
+        "-f",
+        "-a",
+        tag_name,
+        "-m",
+        "moved judge public pin",
+        &main,
+    ])
+    .expect("move annotated tag");
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    super::Judge::import_pinned_judge_branch(local.d6_workspace(), &mirror, &worker, pinned)
+        .expect("import exact captured public tip");
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(local.d6_workspace(), &worker)
+            .expect("resolve captured worker"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    assert_d6_snapshot_complete(local.d6_workspace(), &worker);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn native_test_tree_with_file(
+    store: &spawn_host::CasMerkleStore,
+    base: &spawn_cas::Digest,
+    name: &[u8],
+    contents: &[u8],
+) -> spawn_cas::Digest {
+    let (blob, size) = store
+        .put_bytes_blob(contents)
+        .expect("put native test blob");
+    store
+        .apply_mutations(
+            base,
+            &[spawn_cas::TreeMutation::Upsert {
+                path: vec![name.to_vec()],
+                kind: spawn_cas::TreeEntryKind::File,
+                id: blob.as_bytes(),
+                size,
+            }],
+        )
+        .expect("apply native test file")
+}
+
+fn put_native_test_commit(
+    store: &spawn_host::CasMerkleStore,
+    tree: spawn_cas::Digest,
+    parents: Vec<spawn_cas::Digest>,
+    parent_oids: &[spawn_cas::GitOid],
+    message: &str,
+    at_ms: i64,
+) -> (spawn_cas::Digest, spawn_cas::GitOid) {
+    use spawn_cas::{CommitActor, CommitIntent, CommitOrigin, CommitV2, WorkBoundary, WorkChange};
+
+    let commit = CommitV2 {
+        tree,
+        parents,
+        at_ms,
+        actor: CommitActor::Agent {
+            id: "agent-native-gc".to_string(),
+            execution_id: None,
+            model_label: None,
+            preset_id: None,
+        },
+        intent: CommitIntent {
+            origin: CommitOrigin::Work {
+                change: WorkChange::Edit,
+                boundary: WorkBoundary::Checkpoint,
+            },
+            task_id: Some(502),
+            transcript_ref: None,
+            message: message.to_string(),
+        },
+        git_compat_body: None,
+    };
+    let id = store
+        .cas()
+        .put_commit_v2(&commit)
+        .expect("put native commit-v2");
+    let git_oid = store
+        .project_commit_object_oid(&spawn_cas::CommitObject::V2(commit), parent_oids)
+        .expect("project native git oid");
+    (id, git_oid)
+}
+
+struct NativeJudgePair {
+    ancestor_snapshot: spawn_cas::Digest,
+    ancestor_git_oid: spawn_cas::GitOid,
+    worker_snapshot: spawn_cas::Digest,
+    worker_git_oid: spawn_cas::GitOid,
+}
+
+fn seed_native_judge_pair(
+    store: &TestD6Store,
+    main_row: &spawn_host::LedgerSnapshot,
+    mirror_s: &str,
+) -> NativeJudgePair {
+    use spawn_host::RefLedger as _;
+
+    let tree_a = native_test_tree_with_file(
+        store.store(),
+        &main_row.tree,
+        b"native-ancestor.txt",
+        b"native ancestor\n",
+    );
+    let (ancestor_snapshot, ancestor_git_oid) = put_native_test_commit(
+        store.store(),
+        tree_a.clone(),
+        vec![main_row.id.clone()],
+        &[main_row.git_oid],
+        "native ancestor A",
+        1_700_000_100_000,
+    );
+    store
+        .ledger()
+        .record_snapshot(
+            &ancestor_snapshot,
+            &ancestor_git_oid,
+            &tree_a,
+            std::slice::from_ref(&main_row.id),
+            "other-project",
+            1_700_000_100_000,
+        )
+        .expect("record other-project native A without a ref");
+
+    let tree_b = native_test_tree_with_file(
+        store.store(),
+        &tree_a,
+        b"native-worker.txt",
+        b"native worker\n",
+    );
+    let (worker_snapshot, worker_git_oid) = put_native_test_commit(
+        store.store(),
+        tree_b.clone(),
+        vec![ancestor_snapshot.clone()],
+        &[ancestor_git_oid],
+        "native worker B",
+        1_700_000_200_000,
+    );
+    store
+        .ledger()
+        .record_snapshot(
+            &worker_snapshot,
+            &worker_git_oid,
+            &tree_b,
+            std::slice::from_ref(&ancestor_snapshot),
+            mirror_s,
+            1_700_000_200_000,
+        )
+        .expect("record worker native B without a D6 ref");
+
+    NativeJudgePair {
+        ancestor_snapshot,
+        ancestor_git_oid,
+        worker_snapshot,
+        worker_git_oid,
+    }
+}
+
+/// Native v2 commits have no private D6 ref. Their live Git tracking tip B
+/// and reused other-project ancestor A must nevertheless be persistent-GC
+/// roots, and all divergent-conflict/patch/landing reads must pass.
+#[test]
+fn judge_native_mirror_refs_root_cross_project_ancestors_in_gc() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-native-gc-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let _ = source;
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_row = store
+        .main_snapshot()
+        .expect("read main row")
+        .expect("main snapshot exists");
+
+    let pair = seed_native_judge_pair(&store, &main_row, &mirror_s);
+
+    let tracking_ref = super::integrator_ref("agent_native_gc_23");
+    let export = spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            store.store(),
+            Some(store.ledger().as_ref()),
+            &mirror,
+            &[spawn_host::BorderRefTarget {
+                git_ref: tracking_ref.clone(),
+                snapshot: pair.worker_snapshot.clone(),
+            }],
+        )
+        .expect("export native A/B only to the private Git tracking ref");
+    assert_eq!(
+        export.refs.get(&tracking_ref).copied(),
+        Some(pair.worker_git_oid)
+    );
+    let ancestor_hex = pair.ancestor_git_oid.to_hex();
+    let worker_hex = pair.worker_git_oid.to_hex();
+    assert_eq!(
+        git(&["--git-dir", &mirror_s, "rev-parse", &tracking_ref]).expect("tracking tip"),
+        worker_hex
+    );
+
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+    let main_hex = main_row.git_oid.to_hex();
+    seed_mirror_project_main_ref(d6, &main_hex);
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("complete native pair needs no import");
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(d6, &ancestor_hex)
+            .expect("authorized other-project native A"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    run_test_persistent_gc(d6);
+    for (label, id) in [("A", &pair.ancestor_snapshot), ("B", &pair.worker_snapshot)] {
+        assert!(
+            d6.store().cas().has(id),
+            "native {label} must survive GC through the live mirror tracking ref"
+        );
+    }
+
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("retry with all native objects present");
+    assert_private_tracking_refs_absent(&store, &mirror_s);
+    assert_worker_d6_reads(&local, &mirror_s, &main_hex, &worker_hex, 23);
+
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", &tracking_ref])
+        .expect("delete native tracking pin");
+    run_test_persistent_gc(d6);
+    for (label, id) in [("A", &pair.ancestor_snapshot), ("B", &pair.worker_snapshot)] {
+        assert!(
+            !d6.store().cas().has(id),
+            "unpinned native {label} must be evicted after the Git ref is deleted"
+        );
+    }
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect_err("evicted native B without a live pin must fail closed");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn judge_missing_object_error<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    rev: &str,
+) -> String {
+    let mut verified = std::collections::HashSet::new();
+    let mut complete = std::collections::HashSet::new();
+    match super::Judge::lookup_judge_d6_side(d6, rev, &mut verified, &mut complete)
+        .expect("CAS damage is a repairable state, not a ledger error")
+    {
+        super::JudgeD6Side::MissingCasObject(error) => error,
+        super::JudgeD6Side::FoundComplete(_) => panic!("damaged CAS object was not detected"),
+        super::JudgeD6Side::NotInD6 => panic!("recorded snapshot must remain authorized"),
+    }
+}
+
+fn corrupt_descendant_worker_blob<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    b_row: &spawn_host::LedgerSnapshot,
+) -> spawn_cas::Digest {
+    let leaves = d6
+        .store()
+        .flatten_tree(&b_row.tree)
+        .expect("flatten B tree");
+    let blob = leaves
+        .get(b"descendant-worker.txt".as_slice())
+        .and_then(spawn_cas::TreeEntry::digest)
+        .expect("descendant worker blob");
+    let blob_path = d6.store().cas().object_path(&blob);
+    std::fs::remove_file(&blob_path).expect("remove read-only blob before corruption");
+    std::fs::write(&blob_path, b"not the worker blob").expect("plant corrupt blob");
+    blob
+}
+
+/// A corrupted regular blob and a missing ancestor envelope are both
+/// repairable from the live tracking tip. The repaired ancestor is then the
+/// merge base for a genuinely divergent main/worker landing candidate.
+#[test]
+fn judge_sync_repairs_corrupt_blob_and_missing_merge_ancestor() {
+    use crate::sources::test_git as git;
+
+    let tag = format!("d6-judge-corrupt-repair-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let initial_main =
+        git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"]).expect("initial main");
+    let (_a_hex, b_hex, tracking_ref) =
+        fetch_two_commit_worker(&base, &source, &mirror, "agent_corrupt_repair_24");
+    // Advance main only after branching A/B, so the later merge has two
+    // divergent sides and must walk the repaired ancestor A.
+    let advanced_main = main_moves(&base, &source, &mirror, |clone| {
+        std::fs::write(clone.join("divergent-main.txt"), b"divergent main\n")
+            .expect("write divergent main file");
+    });
+
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &initial_main,
+        Some(&b_hex),
+        Some(&tracking_ref),
+    )
+    .expect("initial worker import with the originally recorded main");
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &advanced_main,
+        Some(&b_hex),
+        Some(&tracking_ref),
+    )
+    .expect("import advanced main after the worker is recorded");
+
+    let b_row = d6
+        .try_resolve_authorized_snapshot(&b_hex)
+        .expect("resolve authorized B row")
+        .expect("B row exists");
+    let b_commit = d6
+        .store()
+        .cas()
+        .get_commit_object(&b_row.id)
+        .expect("read B commit");
+    let a_id = b_commit
+        .parents()
+        .first()
+        .expect("B has ancestor A")
+        .clone();
+    let blob = corrupt_descendant_worker_blob(d6, &b_row);
+
+    let error = judge_missing_object_error(d6, &b_hex);
+    assert!(
+        error.contains(&blob.to_string()),
+        "missing-object report should name the corrupt blob {blob}: {error}"
+    );
+    assert!(
+        !d6.store().cas().has(&blob),
+        "verified streaming must remove the damaged regular object"
+    );
+
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &advanced_main,
+        Some(&b_hex),
+        Some(&tracking_ref),
+    )
+    .expect("live pin repairs the corrupt blob");
+    assert_d6_snapshot_complete(d6, &b_hex);
+
+    assert!(
+        d6.store()
+            .cas()
+            .remove_object(&a_id)
+            .expect("remove ancestor envelope"),
+        "ancestor A must be present before removal"
+    );
+    let error = judge_missing_object_error(d6, &b_hex);
+    assert!(
+        error.contains(&a_id.to_string()),
+        "missing-ancestor report should name A {a_id}: {error}"
+    );
+
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &advanced_main,
+        Some(&b_hex),
+        Some(&tracking_ref),
+    )
+    .expect("live pin repairs missing ancestor A");
+    d6.store()
+        .cas()
+        .get_commit_object(&a_id)
+        .expect("ancestor A envelope restored");
+    assert_worker_d6_reads(&local, &mirror_s, &advanced_main, &b_hex, 24);
+    assert!(
+        initial_main != advanced_main,
+        "test setup must keep the original main available as the merge base ancestor"
     );
 
     let _ = std::fs::remove_dir_all(&base);

@@ -1083,8 +1083,12 @@ impl CasMerkleStore {
         tree: &Digest,
         complete: &mut HashSet<Digest>,
     ) -> Result<Option<Digest>, D6StoreError> {
-        if !self.cas.has(snapshot) {
-            return Ok(Some(snapshot.clone()));
+        match self.cas.get_commit_object(snapshot) {
+            Ok(_) => {}
+            Err(error) if error.is_not_found() || error.is_mismatch() => {
+                return Ok(Some(snapshot.clone()));
+            }
+            Err(error) => return Err(error.into()),
         }
         self.missing_in_tree(tree, complete)
     }
@@ -1098,15 +1102,21 @@ impl CasMerkleStore {
         if complete.contains(tree) || *tree == empty_tree_digest() {
             return Ok(None);
         }
-        if !self.cas.has(tree) {
-            return Ok(Some(tree.clone()));
-        }
-        let node = match self.read_tree_cached(tree) {
-            Ok(node) => node,
-            Err(D6StoreError::Cas(error)) if error.is_not_found() || error.is_mismatch() => {
+        match self.cas.open_object(tree) {
+            Ok(_) => {}
+            Err(error) if error.is_not_found() || error.is_mismatch() => {
                 return Ok(Some(tree.clone()));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
+        }
+        // Read the tree from disk rather than trusting a cache entry: the
+        // object may have been removed or damaged since it was cached.
+        let node = match self.cas.read_tree(tree) {
+            Ok(node) => node,
+            Err(error) if error.is_not_found() || error.is_mismatch() => {
+                return Ok(Some(tree.clone()));
+            }
+            Err(error) => return Err(error.into()),
         };
         for entry in &node.entries {
             // A gitlink names a commit of another repository, never an object here.
@@ -1136,15 +1146,33 @@ impl CasMerkleStore {
         if complete.contains(blob) {
             return Ok(None);
         }
-        if !self.cas.has(blob) {
-            let index = match self.cas.read_chunk_index(blob) {
-                Ok(index) => index,
-                Err(error) if error.is_not_found() => return Ok(Some(blob.clone())),
+        match self.cas.open_object(blob) {
+            Ok(_) => match self.cas.stream_blob(blob, &mut io::sink()) {
+                Ok(_) => {}
+                Err(error) if error.is_not_found() || error.is_mismatch() => {
+                    return Ok(Some(blob.clone()));
+                }
                 Err(error) => return Err(error.into()),
-            };
-            if let Some(chunk) = index.chunks.iter().find(|chunk| !self.cas.has(&chunk.id)) {
-                return Ok(Some(chunk.id.clone()));
+            },
+            Err(error) if error.is_not_found() => {
+                let index = match self.cas.read_chunk_index(blob) {
+                    Ok(index) => index,
+                    Err(error) if error.is_not_found() || error.is_mismatch() => {
+                        return Ok(Some(blob.clone()));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                for chunk in &index.chunks {
+                    match self.cas.read_with(&chunk.id, OnDamage::Remove) {
+                        Ok(_) => {}
+                        Err(error) if error.is_not_found() || error.is_mismatch() => {
+                            return Ok(Some(chunk.id.clone()));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
+            Err(error) => return Err(error.into()),
         }
         complete.insert(blob.clone());
         Ok(None)
@@ -2995,6 +3023,117 @@ pub fn check_gc_fence(
     })
 }
 
+/// Read a mirror control/ref file without following a symlink. A ref that
+/// disappeared during a concurrent `pack-refs` or `update-ref` is absent.
+fn read_mirror_text(path: &Path) -> Result<Option<String>, D6StoreError> {
+    let mut file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(D6StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Collect loose ref tips below `dir`, never following symlinks. Concurrent
+/// ref packing can remove a directory or entry between enumeration and open.
+fn collect_mirror_ref_oids(dir: &Path, oids: &mut HashSet<GitOid>) -> Result<(), D6StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let name = entry.file_name();
+        if name.as_bytes().ends_with(b".lock") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_mirror_ref_oids(&path, oids)?;
+        } else if kind.is_file()
+            && let Some(text) = read_mirror_text(&path)?
+        {
+            let text = text.trim();
+            if !text.starts_with("ref:")
+                && let Ok(oid) = GitOid::parse_hex(text)
+            {
+                oids.insert(oid);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commit OIDs pinned by a live bare mirror's loose refs, packed refs, and
+/// detached `HEAD`. A non-mirror project path yields no roots; real failures
+/// are propagated so GC cannot silently drop a live source-history root.
+pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreError> {
+    let mut oids = HashSet::new();
+    match fs::symlink_metadata(mirror.join("HEAD")) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(oids),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(oids);
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    collect_mirror_ref_oids(&mirror.join("refs"), &mut oids)?;
+
+    match fs::symlink_metadata(mirror.join("packed-refs")) {
+        Ok(meta) if meta.is_file() => {
+            if let Some(text) = read_mirror_text(&mirror.join("packed-refs"))? {
+                for line in text.lines() {
+                    let line = line.trim_end();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let hex = line.strip_prefix('^').unwrap_or(line);
+                    let hex = hex.split(' ').next().unwrap_or(hex);
+                    if let Ok(oid) = GitOid::parse_hex(hex) {
+                        oids.insert(oid);
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    if let Some(text) = read_mirror_text(&mirror.join("HEAD"))? {
+        let text = text.trim();
+        if !text.starts_with("ref:")
+            && let Ok(oid) = GitOid::parse_hex(text)
+        {
+            oids.insert(oid);
+        }
+    }
+    Ok(oids)
+}
+
 /// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
 /// [`Store::gc_persistent`] pass protected by `.gc-fence`.
 ///
@@ -3013,8 +3152,31 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     let _journal_lock = store.lock_refs_journal()?;
     let all_refs = ledger.list_refs(None)?;
     let mut unique_roots = BTreeSet::new();
-    for r in all_refs {
-        unique_roots.insert(r.snapshot);
+    let mut project_names = BTreeSet::new();
+    for r in &all_refs {
+        unique_roots.insert(r.snapshot.clone());
+        project_names.insert(r.project.as_str());
+    }
+    // A live mirror ref is an authorization root and a GC root even when the
+    // corresponding private tracking/external-main commit was never published
+    // as a D6 ref. Only rows whose envelopes exist can contribute; unimported
+    // mirror OIDs are ignored, while real filesystem/CAS errors fail closed.
+    for project in project_names {
+        let oids = mirror_ref_oids(Path::new(project))?;
+        if oids.is_empty() {
+            continue;
+        }
+        let oids: Vec<GitOid> = oids.into_iter().collect();
+        let recorded = ledger.recorded_snapshots(&oids)?;
+        for row in recorded.into_values() {
+            match store.cas().open_object(&row.id) {
+                Ok(_) => {
+                    unique_roots.insert(row.id);
+                }
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();
     let extra = ledger.list_extra_gc_roots_typed()?;
