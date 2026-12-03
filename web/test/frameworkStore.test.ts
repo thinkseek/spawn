@@ -834,3 +834,269 @@ test("a stale commit after rollback and same-id retry keeps the retry overlay ac
   release();
   store.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// R3 P1 regression (Mac24 Codex High CR R2): a cancelled reconciliation must
+// not discard an optimistic update. An SSE invalidation supersedes the read
+// started by commitMutation; the commit must follow the replacement read and
+// only remove its captured record on a current, successful reconciliation.
+// ---------------------------------------------------------------------------
+
+function abortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+test("R3-1: SSE abort of the commit read + replacement 503 keeps the overlay and same-id retry recovers", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/topics-r3-1",
+    normalize: normalizeNumber,
+    topics: ["topics-r3"],
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  // Record the effective `n` at every publication so the intermediate
+  // snapshots prove the overlay never reverts to the stale cached server.
+  const seen: number[] = [];
+  store.subscribe(() => {
+    seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
+  });
+
+  const id = store.applyOptimistic(
+    "/api/topics-r3-1",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-1" },
+  );
+  assert.equal(id, "op-r3-1");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+  assert.deepEqual(seen, [11]);
+
+  // Call 1: the commit's quiet fresh (no-cache) reconciliation read.
+  const commit = store.commitMutation("op-r3-1");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Call 2: the SSE invalidation's fresh replacement read. Starting it
+  // supersedes and aborts the commit's read (call 1).
+  store.invalidateTopics("topics-r3");
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, true, "the commit read is aborted by the replacement");
+
+  // The aborted commit read settles as a supersession (a real fetch rejects
+  // with AbortError once its signal aborts; the controlled harness settles
+  // the deferred explicitly because it is not tied to the signal).
+  cf.reject(1, abortError());
+  await flush();
+
+  // The replacement read returns HTTP 503. The commit must reject with that
+  // error while leaving the optimistic record and snapshot intact.
+  cf.resolve(2, new FakeResponse(503, { error: "upstream unavailable" }));
+  await assert.rejects(commit, /HTTP 503: upstream unavailable/);
+  await flush();
+
+  const failed = handle.snapshot();
+  assert.equal(failed.status, "ready", "the previously loaded resource stays ready");
+  assert.equal(failed.error?.message, "HTTP 503: upstream unavailable");
+  assert.equal(failed.optimistic, true, "the optimistic overlay survives the replacement 503");
+  assert.deepEqual(failed.data, { n: 11 }, "snapshot must not revert to the stale cached server {n:1}");
+  assert.deepEqual(failed.serverData, { n: 1 });
+  // apply publish (11) + the 503 error publish recomposing the overlay (11).
+  assert.deepEqual(seen, [11, 11]);
+
+  // Upstream recovers. Retrying the SAME external id must find the still
+  // pending captured record — the old bug deleted it when the cancelled read
+  // returned the cached value, producing `unknown optimistic mutation`.
+  const retry = store.commitMutation("op-r3-1");
+  assert.equal(cf.requests.length, 4, "the retry starts a fresh reconciliation read");
+  cf.resolve(3, jsonOk({ n: 50 }, "e3"));
+  await retry;
+  await flush();
+
+  const recovered = handle.snapshot();
+  assert.deepEqual(recovered.serverData, { n: 50 });
+  assert.equal(recovered.etag, "e3");
+  assert.equal(recovered.error, null);
+  assert.equal(recovered.optimistic, false, "the overlay is removed by the successful retry");
+  assert.deepEqual(recovered.data, { n: 50 });
+  assert.deepEqual(seen, [11, 11, 50]);
+
+  release();
+  store.dispose();
+});
+
+test("R3-2: SSE abort of the commit read + replacement 200 reconciles new server state and removes the overlay once", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/topics-r3-2",
+    normalize: normalizeNumber,
+    topics: ["topics-r3-2"],
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+
+  const seen: number[] = [];
+  store.subscribe(() => {
+    seen.push((handle.snapshot().data as { n: number } | null)?.n ?? -1);
+  });
+
+  const id = store.applyOptimistic(
+    "/api/topics-r3-2",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-2" },
+  );
+  assert.equal(id, "op-r3-2");
+
+  const commit = store.commitMutation("op-r3-2");
+  assert.equal(cf.requests.length, 2);
+
+  store.invalidateTopics("topics-r3-2");
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[1].signal.aborted, true);
+
+  cf.reject(1, abortError());
+  await flush();
+
+  // The replacement read succeeds with updated server state {n:200}.
+  cf.resolve(2, jsonOk({ n: 200 }, "e3"));
+  await commit;
+  await flush();
+
+  const settled = handle.snapshot();
+  assert.deepEqual(settled.serverData, { n: 200 }, "the replacement server truth folds");
+  assert.equal(settled.etag, "e3");
+  assert.equal(settled.optimistic, false, "the captured overlay is removed after reconciliation");
+  assert.deepEqual(settled.data, { n: 200 });
+  // apply publish → 11; the replacement fold publishes with the overlay
+  // STILL present over the new server → 210 (never the stale revert to 1);
+  // the commit's single reconcile bump removes the overlay → 200.
+  assert.deepEqual(seen, [11, 210, 200]);
+
+  // The id was consumed exactly once by the successful commit.
+  await assert.rejects(store.commitMutation("op-r3-2"), /unknown optimistic mutation/);
+
+  release();
+  store.dispose();
+});
+
+test("R3-3: dispose during an in-flight commit rejects AbortError, keeps the overlay and emits nothing after disposal", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/dispose-r3",
+    normalize: normalizeNumber,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  const id = store.applyOptimistic(
+    "/api/dispose-r3",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-r3-dispose" },
+  );
+  assert.equal(id, "op-r3-dispose");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  const commit = store.commitMutation("op-r3-dispose");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Attach the rejection expectation before the read settles so the rejected
+  // commit promise is always handled (the rejection only propagates after
+  // the controlled read is settled below).
+  const commitRejects = assert.rejects(
+    commit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+
+  const revisionAtDispose = handle.snapshot().revision;
+  store.dispose();
+  assert.equal(cf.calls[1].signal.aborted, true, "dispose aborts the commit read controller");
+  assert.equal(clock.pendingTimers, 0, "dispose clears the poll timer");
+
+  // A listener attached after disposal must never be called by the settling
+  // cancelled commit or its promise chain.
+  let postDisposeEmits = 0;
+  store.subscribe(() => {
+    postDisposeEmits += 1;
+  });
+
+  cf.reject(1, abortError());
+  await commitRejects;
+  await flush();
+  await flush();
+
+  const snapshot = handle.snapshot();
+  assert.equal(snapshot.revision, revisionAtDispose, "no revision increment after disposal");
+  assert.equal(snapshot.optimistic, true, "the optimistic record is untouched");
+  assert.deepEqual(snapshot.data, { n: 11 });
+  assert.equal(postDisposeEmits, 0, "zero listener emissions after dispose");
+
+  // A commit started after disposal fails fast with AbortError and still
+  // changes neither the overlay nor the revision.
+  await assert.rejects(
+    store.commitMutation("op-r3-dispose"),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(postDisposeEmits, 0);
+  assert.equal(handle.snapshot().revision, revisionAtDispose);
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  release();
+});
+
+test("R3-4: a periodic max-age poll skips its tick while a fresh commit read is in flight", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({
+    url: "/api/poll-guard-r3",
+    normalize: normalizeNumber,
+  });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.equal(clock.pendingTimers, 1, "the 2 s fast poll is armed after the initial read");
+
+  store.applyOptimistic("/api/poll-guard-r3", (d) => ({ n: d.n + 1 }), { id: "op-r3-poll" });
+  const commit = store.commitMutation("op-r3-poll");
+  assert.equal(cf.requests.length, 2, "the commit's fresh read is in flight");
+
+  // Advance through the 2 s poll deadline while the commit read is pending.
+  clock.advance(2_000);
+  assert.equal(
+    cf.requests.length,
+    2,
+    "the poll tick must skip instead of starting a max-age read that supersedes the commit",
+  );
+  assert.equal(clock.pendingTimers, 1, "the skipped tick reschedules the poll loop");
+
+  // The commit read settles successfully and reconciles.
+  cf.resolve(1, jsonOk({ n: 2 }, "e2"));
+  await commit;
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().optimistic, false);
+
+  // The rescheduled poll fires on its next deadline as a normal max-age read.
+  clock.advance(2_000);
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "max-age=1");
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+
+  release();
+  store.dispose();
+});
