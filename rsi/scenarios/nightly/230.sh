@@ -45,6 +45,8 @@ harness() {
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql jq od sed grep curl head; do
@@ -59,11 +61,8 @@ SPAWN_DB_NAME="bb_230_gained_$run"
 SPAWN_PSQL=psql
 export WORK SPAWN_DB_NAME SPAWN_PSQL
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 database_made=""
 test_made=""
@@ -92,19 +91,12 @@ finish() {
         echo "230: the last answer's disk figures:" >&2
         jq -c '[.diagnostics[]? | select(.key == "storage.disk_fall" or .key == "storage.free_bytes")]' "$WORK/api.json" >&2 2>/dev/null || true
     fi
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "230: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "230"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
 
-sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
-psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
-    harness "cannot create the scenario database"
-database_made=1
+bb_scenario_database_create
 # The serve's test server: a database of the scenario's own.
 TEST_DB_NAME="${SPAWN_DB_NAME}_t"
 psql -d postgres -tA -c "create database $TEST_DB_NAME" >/dev/null 2>&1 ||
@@ -115,11 +107,7 @@ test_made=1
 
 : >"$WORK/failures"
 check_failed() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
+    bb_scenario_check_failed "$@"
 }
 expect_eq() { # <got> <want> <what>
     [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"

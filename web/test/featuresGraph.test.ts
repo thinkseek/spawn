@@ -73,6 +73,21 @@ function makeMission(features: Array<Record<string, unknown>>, id = 4): FeatureM
   }).missions[0];
 }
 
+/** Build the expanded real-registry graph used by the acceptance tests. */
+function realRegistryGraph(withRelations = true) {
+  const { features } = JSON.parse(
+    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
+  ) as { features: Array<Record<string, unknown>> };
+  const mission = makeMission(features, 4);
+  const tree = buildFeatureMindMapTree(mission);
+  const relationIndex = buildRelationIndex(mission.features);
+  const expandedIds = allBranchIds(tree);
+  const layout = withRelations
+    ? layoutMindMap(tree, { expandedIds, relationIndex })
+    : layoutMindMap(tree, { expandedIds });
+  return { features, tree, relationIndex, layout };
+}
+
 test("explicit parent hierarchy constructs a navigable tree with subtree counts", () => {
   const mission = makeMission([
     { id: "platform", title: "Platform", kind: "domain", state: "live", planned: false, implemented: true, verified: true, live: true },
@@ -1790,16 +1805,7 @@ test("a same-column arc passes outside the expanded cards between its endpoints"
   }
 
   // Real registry: t567u-multi-machine-distributed -> t559u-feature-map-initiative under allBranchIds(tree).
-  const { features: realFeatures } = JSON.parse(
-    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
-  ) as { features: Array<Record<string, unknown>> };
-  const realMission = makeMission(realFeatures, 4);
-  const realTree = buildFeatureMindMapTree(realMission);
-  const realRel = buildRelationIndex(realMission.features);
-  const realLayout = layoutMindMap(realTree, {
-    expandedIds: allBranchIds(realTree),
-    relationIndex: realRel,
-  });
+  const { layout: realLayout } = realRegistryGraph();
   const realArc = realLayout.relationEdges.find(
     (e) => e.sourceId === "t567u-multi-machine-distributed" && e.targetId === "t559u-feature-map-initiative",
   );
@@ -1846,12 +1852,7 @@ test("compact 2-column leaf sub-grid halves stack height with zero overlaps or c
   assert.equal(nestedCols.size, 1, "branch with an expanded child falls back to 1 column");
 
   // Verify zero card overlaps and zero hierarchy connector intersections on both synthetic & real registry.
-  const { features: realFeatures } = JSON.parse(
-    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
-  ) as { features: Array<Record<string, unknown>> };
-  const realMission = makeMission(realFeatures, 4);
-  const realTree = buildFeatureMindMapTree(realMission);
-  const realLayout = layoutMindMap(realTree, { expandedIds: allBranchIds(realTree) });
+  const { layout: realLayout } = realRegistryGraph(false);
 
   for (const layout of [compact, nestedLayout, realLayout]) {
     for (let i = 0; i < layout.nodes.length; i += 1) {
@@ -1876,16 +1877,7 @@ test("compact 2-column leaf sub-grid halves stack height with zero overlaps or c
 });
 
 test("prepareVisibleRelationEdges bundles focused hubs and dense all-links while keeping normal focus and small graphs 1:1", () => {
-  const { features: realFeatures } = JSON.parse(
-    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
-  ) as { features: Array<Record<string, unknown>> };
-  const realMission = makeMission(realFeatures, 4);
-  const realTree = buildFeatureMindMapTree(realMission);
-  const realRel = buildRelationIndex(realMission.features);
-  const realLayout = layoutMindMap(realTree, {
-    expandedIds: allBranchIds(realTree),
-    relationIndex: realRel,
-  });
+  const { tree: realTree, layout: realLayout } = realRegistryGraph();
 
   // 1. Focused hub (> 8 edges): real cap-cli-entrypoint (18 links) bundles onto domain cards (<= 8 arcs).
   const cliRaw = realLayout.relationEdges.filter(
@@ -1994,18 +1986,12 @@ function extractChannelX(path: string): number | null {
 }
 
 test("Round 2 acceptance: all-links caps real 51-feature bundles <= 22 and fans overlapping same-column gutter lanes", () => {
-  const { features: realFeatures } = JSON.parse(
-    readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"),
-  ) as { features: Array<Record<string, unknown>> };
+  const {
+    features: realFeatures,
+    tree: realTree,
+    layout: realLayout,
+  } = realRegistryGraph();
   assert.equal(realFeatures.length, 51, "expected real 51-feature registry");
-
-  const realMission = makeMission(realFeatures, 4);
-  const realTree = buildFeatureMindMapTree(realMission);
-  const realRel = buildRelationIndex(realMission.features);
-  const realLayout = layoutMindMap(realTree, {
-    expandedIds: allBranchIds(realTree),
-    relationIndex: realRel,
-  });
 
   // 1. All-links mode produces <= 22 domain bundles, at most one bundle per directed branch pair.
   const allBundled = prepareVisibleRelationEdges(realTree, realLayout, null, true);
