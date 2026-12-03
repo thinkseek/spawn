@@ -32,10 +32,10 @@ pub struct Plan {
     pub masks: Vec<Mask>,
     /// Identity-pinned mask-file sources carried by this plan (Codex R4
     /// P1-4). The legacy String launch path verifies these with
-    /// [`spawn_sandbox::verify_pinned_mounts_list`] before returning the
+    /// [`super::sandbox_wire::verify_pinned_mounts_list`] before returning the
     /// words, so an inode swap of the shared `0o444` empty mask file fails
     /// the launch instead of being silently bound.
-    pub pinned_mounts: Vec<spawn_sandbox::PinnedMount>,
+    pub(super) pinned_mounts: Vec<super::sandbox_wire::PinnedMount>,
     /// The `TMPDIR` the engine gets.
     pub tmpdir: PathBuf,
     /// Each target not masked, and why (missing, not a directory nor a
@@ -47,8 +47,8 @@ pub struct Plan {
 /// program path and mirrored symlink targets) is stored as native bytes so
 /// non-UTF-8 paths survive planning unchanged. [`BwrapView::plan`] is the
 /// strict UTF-8 projection used by the legacy `Vec<String>` launch path;
-/// [`BwrapView::plan_native`] is the core that feeds the unified
-/// `spawn-sandbox` profile parser.
+/// [`BwrapView::plan_native`] is the core native wire representation used by
+/// the strict UTF-8 projection and native round-trip tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePlan {
     /// `bwrap` and its arguments as native OsStrings, up to and including `--`.
@@ -57,7 +57,7 @@ pub struct NativePlan {
     pub masks: Vec<Mask>,
     /// Identity-pinned mask-file sources (Codex R4 P1-4), shared with
     /// [`Plan::pinned_mounts`] after the strict UTF-8 projection.
-    pub pinned_mounts: Vec<spawn_sandbox::PinnedMount>,
+    pub(super) pinned_mounts: Vec<super::sandbox_wire::PinnedMount>,
     /// The `TMPDIR` the engine gets.
     pub tmpdir: PathBuf,
     /// Each target not masked, and why.

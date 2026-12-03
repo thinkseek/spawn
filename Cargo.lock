@@ -982,7 +982,6 @@ dependencies = [
  "spawn-core",
  "spawn-host",
  "spawn-postgres",
- "spawn-sandbox",
 ]
 
 [[package]]
