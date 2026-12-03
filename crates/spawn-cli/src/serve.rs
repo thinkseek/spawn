@@ -1457,12 +1457,46 @@ impl ShedItem {
             guarded.handle(|request| drop(request.into_writer()));
         }
     }
+
+    /// R14 M2: shutdown-time disposal of a bundle that is still unconfirmed
+    /// EOF after the bounded cap loop gave up (shutdown latch / halted door /
+    /// closed reaper with a full queue). If the bridge EOF is confirmed — the
+    /// shared flag is published or a direct write-side shutdown succeeds —
+    /// reap the writer safely: the lazy `EqualReader` drain ends at once.
+    /// Otherwise the guarded request is `mem::forget`-ed: dropping it would
+    /// run tiny_http's lazy-body cleanup, which can block draining an open
+    /// bridge's unread `Content-Length` body, and shutdown / `ShedItem::drop`
+    /// must never hang the receive thread or reaper teardown. The in-flight
+    /// guard is intentionally leaked with the request; process/connection
+    /// teardown reclaims the underlying fds.
+    fn abandon_at_shutdown(mut self) {
+        let Some(guarded) = self.guarded.take() else {
+            return;
+        };
+        if self.abort.bridge_eof() || self.abort.ensure_bridge_eof() {
+            guarded.handle(|request| drop(request.into_writer()));
+        } else {
+            std::mem::forget(guarded);
+        }
+    }
 }
 
 impl Drop for ShedItem {
     fn drop(&mut self) {
-        if let Some(guarded) = self.guarded.take() {
+        // R14 M2: the Drop fallback applies the SAME EOF guard as
+        // [`ShedItem::abandon_at_shutdown`]. An unconfirmed open bridge must
+        // never drive the blocking lazy-writer drain inside `Drop` — this
+        // impl runs on whatever thread drops the last queue entry, including
+        // the receive thread during `BusyRefusals` teardown or the zero-worker
+        // `close_by` expiry path. Forget the guarded request instead; the
+        // bridge closes with the relay/connection teardown.
+        let Some(guarded) = self.guarded.take() else {
+            return;
+        };
+        if self.abort.bridge_eof() || self.abort.ensure_bridge_eof() {
             guarded.handle(|request| drop(request.into_writer()));
+        } else {
+            std::mem::forget(guarded);
         }
     }
 }
@@ -1647,10 +1681,15 @@ impl ShedReaper {
         Ok(())
     }
 
-    /// Wait up to `at_most` for a queue slot to be freed by a worker pop,
-    /// an EOF purge, or pool close. Returns once notified or the deadline
-    /// elapses; the caller re-checks the cap and makes progress via its own
-    /// purge/recheck loop.
+    /// Park the calling `shed` cap loop for at most `at_most` (the production
+    /// caller passes 10 ms) until a worker pop or an EOF purge notifies
+    /// `slot_freed`, or the timeout elapses. This is a BOUNDED poll-style
+    /// wait, not a shutdown rendezvous: the caller re-checks the strict cap,
+    /// its incoming bridge EOF, queued purges, and the R14 shutdown flags
+    /// (`attach::draining`, [`transport::TransportAbort::door_halted`],
+    /// [`ShedReaper::is_closed`]) on every iteration BEFORE parking again.
+    /// `close_by` also notifies `slot_freed` as a best-effort prompt, but
+    /// shutdown exit correctness never depends on that wake being observed.
     fn wait_for_slot(&self, at_most: Duration) {
         let state = self
             .shared
@@ -1676,13 +1715,39 @@ impl ShedReaper {
             .len()
     }
 
+    /// R14 M2: whether this reaper has entered shutdown — the local flag set
+    /// at the top of [`ShedReaper::close_by`] (and by the [`Drop`] fallback)
+    /// OR the shared state's closed flag. The `BusyRefusals::shed` cap loop
+    /// polls this on every iteration so a `close_by` racing a full unconfirmed
+    /// queue makes the caller abandon its pending bundle and return instead of
+    /// parking for a slot.
+    fn is_closed(&self) -> bool {
+        self.closed
+            || self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed
+    }
+
     /// Bounded shutdown: mark closed, purge/reap severed queued entries, wake
     /// every worker, and wait for the queue to drain and active cleanups to
     /// finish until `deadline`. On success all worker threads are joined and
-    /// `true` is returned. On deadline expiry with work pending the threads
-    /// are detached (handles cleared, like [`workers::Workers::close_by`])
+    /// `true` is returned. On deadline expiry with worker threads present the
+    /// threads are detached (handles cleared, like [`workers::Workers::close_by`])
     /// and `false` is returned; blocked drains finish on their own once their
     /// bridges close.
+    ///
+    /// R14 M2: the zero-worker case (real spawn failure or the test
+    /// `fail_spawn` seam) no longer returns immediately while items remain.
+    /// It runs a bounded deadline loop of `purge_eof` + `ensure_reaper_capacity`:
+    /// if a worker spawns, control falls into the normal worker-wait/join
+    /// path; EOF-confirmed items are reaped as they appear; at deadline
+    /// expiry every item still queued is drained outside the mutex and
+    /// disposed via [`ShedItem::abandon_at_shutdown`] (reaping confirmed ones,
+    /// forgetting unconfirmed ones) so `close_by` and the [`Drop`] fallback
+    /// return within the deadline instead of hanging in a lazy writer drain.
     fn close_by(&mut self, deadline: Instant) -> bool {
         self.closed = true;
         {
@@ -1694,8 +1759,9 @@ impl ShedReaper {
             state.closed = true;
         }
         self.shared.work.notify_all();
-        // R13 F2: wake any cap-loop waiter parked on a full queue so shutdown
-        // proceeds without waiting out its 10 ms poll.
+        // R13 F2: wake any cap-loop waiter parked on a full queue as a
+        // best-effort prompt; the R14 shutdown branch in `shed` does not rely
+        // on this wake (it checks the closed/halt flags each iteration).
         self.shared.slot_freed.notify_all();
         // Queued bundles with confirmed bridge EOF can be reaped immediately
         // on this thread; this also makes the no-thread / spawn-failure case
@@ -1707,12 +1773,65 @@ impl ShedReaper {
             item.reap();
         }
         if self.threads.is_empty() {
-            let state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            return state.waiting.is_empty() && state.active == 0;
+            // R14 M2: bounded zero-worker drain loop.
+            loop {
+                let purged = self.purge_eof();
+                for item in purged {
+                    item.reap();
+                }
+                // A spawn may now succeed (load/capacity changed); once a
+                // worker exists, hand off to the normal wait+join path.
+                self.ensure_reaper_capacity();
+                if !self.threads.is_empty() {
+                    break;
+                }
+                let (waiting_len, active) = {
+                    let state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    (state.waiting.len(), state.active)
+                };
+                if waiting_len == 0 && active == 0 {
+                    return true;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                // Poll at ≤5 ms granularity: the expiry/abandon bound stays
+                // tight while the loop never spins.
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+            }
+            if self.threads.is_empty() {
+                // Deadline expired with no workers and items still queued:
+                // drain the queue OUTSIDE the mutex and dispose each item.
+                // `abandon_at_shutdown` repeats the authoritative EOF check
+                // per item (reaping newly confirmed bundles, forgetting the
+                // rest) and never blocks on an open bridge.
+                let remaining: Vec<ShedItem> = {
+                    let mut state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    std::mem::take(&mut state.waiting).into_iter().collect()
+                };
+                if !remaining.is_empty() {
+                    eprintln!(
+                        "serve: shed reaper close deadline reached with {} \
+                         queued lazy bundle(s) still unconfirmed; abandoning \
+                         them without blocking on open bridges",
+                        remaining.len()
+                    );
+                }
+                for item in remaining {
+                    item.abandon_at_shutdown();
+                }
+                self.shared.slot_freed.notify_all();
+                return false;
+            }
         }
         let mut state = self
             .shared
@@ -2044,8 +2163,47 @@ impl BusyRefusals {
                 }
                 continue;
             }
+            // R14 M2: shutdown exit. A process drain latch (SIGTERM/SIGINT
+            // `attach::drain_all`), this abort's relay door halted (`BoundServer`
+            // drop / the deterministic test hook), or the reaper itself closed
+            // means the receive thread must reach `ShedReaper::close_by` NOW
+            // rather than park on the 10 ms slot condvar behind a full queue
+            // with a stalled/spawn-less pool. Run the mandated final sequence:
+            // one last incoming-EOF check, one more purge+reap sweep, and a
+            // strict push retry (a purge may have freed a slot). If the item
+            // is still unconfirmed and the queue is still full, abandon it
+            // (EOF-confirmed -> safe reap; otherwise `mem::forget` the guarded
+            // request so no blocking lazy drain runs here) and return.
+            if attach::draining() || abort.door_halted() || self.shed_reaper.is_closed() {
+                if abort.bridge_eof() || abort.ensure_bridge_eof() {
+                    pending.reap();
+                    return;
+                }
+                let purged = self.shed_reaper.purge_eof();
+                for done in purged {
+                    done.reap();
+                }
+                match self.shed_reaper.try_push_back(pending) {
+                    Ok(()) => {
+                        self.shed_reaper.ensure_reaper_capacity();
+                        return;
+                    }
+                    Err(returned) => {
+                        pending = returned;
+                    }
+                }
+                eprintln!(
+                    "serve: busy refusal ({context}) exiting shed cap loop at \
+                     shutdown with queue full ({MAX_SHED_QUEUE}) and an \
+                     unconfirmed bridge; abandoning the pending bundle"
+                );
+                pending.abandon_at_shutdown();
+                return;
+            }
             // No progress this round: park the caller for ≤10 ms until a
-            // reaper pops a slot or close wakes the condvar.
+            // reaper pops a slot or close wakes the condvar. The wait is
+            // bounded and the shutdown flags are re-checked at the top of the
+            // next iteration.
             self.shed_reaper.wait_for_slot(Duration::from_millis(10));
         }
     }
@@ -15512,6 +15670,221 @@ mod tests {
 
         drop(clients);
         drop(busy);
+        drop(server);
+    }
+
+    /// R14 M2 tooth (a): with the strict 64-entry queue full of
+    /// bridge-less-unconfirmed filler bundles and `fail_spawn = true` (zero
+    /// worker threads), a 65th `BusyRefusals::shed` call whose tooth door is
+    /// halted while `queue_len() == 64` must take the R14 shutdown branch and
+    /// return inside 300 ms — abandoning the pending 65th bundle instead of
+    /// parking on the slot condvar behind a full, spawn-less pool. The 64
+    /// fillers stay queued (the shutdown branch never grows the queue past
+    /// 64). Cleanup severs the 64 real lazy bridges and lets spawned reapers
+    /// drain the fillers through the proven reap path.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r14_shed_full_unconfirmed_queue_exits_promptly_on_door_halt() {
+        const ID_R14A_BASE: u64 = 9_014_100;
+        const ID_R14A_ITEM65: u64 = 9_014_165;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r14 m2a server");
+        let port = server.address().port();
+        let tracker = Arc::new(ConnectionInFlight::new());
+        let mut busy = BusyRefusals::default();
+        busy.shed_reaper.fail_spawn = true;
+
+        // 64 cap fillers: real lazy request bundles (real open bridges back
+        // them) paired with bridge-LESS synthetic aborts — the exact R13 F2
+        // harness shape.
+        let mut clients = Vec::new();
+        let mut real_aborts = Vec::new();
+        for i in 0..MAX_SHED_QUEUE {
+            let path = format!("/api/r14-m2a-filler-{i}");
+            let (client, request, abort) = r10_lazy_request(&server, port, &path);
+            clients.push(client);
+            real_aborts.push(abort);
+            let item = ShedItem {
+                guarded: Some(GuardedRequest::test_wrap_tracked(
+                    request,
+                    &tracker,
+                    ID_R14A_BASE + i as u64,
+                )),
+                abort: TransportAbort::test_unresponsive(ID_R14A_BASE + i as u64),
+            };
+            assert!(
+                busy.shed_reaper.try_push_back(item).is_ok(),
+                "the 64 r14-m2a fillers fit the strict cap"
+            );
+        }
+        assert_eq!(busy.shed_reaper.queue_len(), MAX_SHED_QUEUE);
+
+        // The 65th bundle enters through the production `shed` path with a
+        // synthetic tooth whose INERT door is halted deterministically. The
+        // queue is provably at cap (64) when the halt fires; the door has no
+        // relay thread attached, so the hook has no production side effects.
+        let (client65, request65, real_abort65) =
+            r10_lazy_request(&server, port, "/api/r14-m2a-item65");
+        clients.push(client65);
+        real_aborts.push(real_abort65);
+        let guarded65 = GuardedRequest::test_wrap_tracked(request65, &tracker, ID_R14A_ITEM65);
+        let tooth65 = TransportAbort::test_unresponsive(ID_R14A_ITEM65);
+        tooth65.test_halt_door();
+        assert!(
+            tooth65.door_halted(),
+            "the R14 test hook arms the inert door"
+        );
+
+        let shed_start = Instant::now();
+        busy.shed(guarded65, &tooth65, "r14-m2a-halt-door-full-cap");
+        let shed_elapsed = shed_start.elapsed();
+        assert!(
+            shed_elapsed < Duration::from_millis(300),
+            "the shutdown branch must exit the cap loop within 300 ms; took {shed_elapsed:?}"
+        );
+        assert_eq!(
+            busy.shed_reaper.queue_len(),
+            MAX_SHED_QUEUE,
+            "the 65th pending bundle is abandoned, not admitted; queue stays at 64"
+        );
+        // The abandoned 65th guard is forgotten by design (its count stays 1);
+        // every queued filler still owns its in-flight guard.
+        assert_eq!(tracker.count(ID_R14A_ITEM65), 1);
+        for i in 0..MAX_SHED_QUEUE {
+            assert_eq!(
+                tracker.count(ID_R14A_BASE + i as u64),
+                1,
+                "filler {i} guard still held while queued"
+            );
+        }
+
+        // Cleanup: sever all 65 REAL bridges (the forgotten item65 Request
+        // leaks its tiny_http stream by design; severing closes the relay
+        // side), then spawn workers and drain the 64 queued fillers through
+        // the normal reap path once their lazy drains see EOF.
+        for (i, abort) in real_aborts.iter().enumerate() {
+            assert!(
+                abort.abort_within(Duration::from_secs(5)),
+                "r14-m2a real abort {i} severs its bridge"
+            );
+        }
+        busy.shed_reaper.fail_spawn = false;
+        // Scale the full production pool (4 workers) so the 64 severed
+        // fillers drain in parallel rather than through one sequential reap.
+        for _ in 0..SHED_REAPERS {
+            busy.shed_reaper.ensure_reaper_capacity();
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < drain_deadline {
+            if (0..MAX_SHED_QUEUE).all(|i| tracker.count(ID_R14A_BASE + i as u64) == 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in 0..MAX_SHED_QUEUE {
+            assert_eq!(
+                tracker.count(ID_R14A_BASE + i as u64),
+                0,
+                "filler {i} reaped after its real bridge reached EOF"
+            );
+        }
+        assert!(
+            busy.shed_reaper
+                .close_by(Instant::now() + Duration::from_secs(10)),
+            "the r14-m2a pool joins all reapers after the filler queue drains"
+        );
+
+        drop(clients);
+        drop(busy);
+        drop(server);
+    }
+
+    /// R14 M2 tooth (b): a zero-worker [`ShedReaper`] (`fail_spawn = true`)
+    /// holding one real lazy request bundle paired with a bridge-less
+    /// unconfirmed abort must make `close_by(now + 50 ms)` run the bounded
+    /// purge/poll/expiry loop, drain-and-abandon the item at the deadline,
+    /// and return `false` in under 300 ms. Dropping the closed reaper must not
+    /// re-enter teardown or hang; a standalone unconfirmed `ShedItem` drop
+    /// exercises the rewritten EOF-guarded `Drop` (forget branch) and returns
+    /// immediately instead of blocking on the open lazy bridge.
+    #[test]
+    fn r14_shed_reaper_zero_worker_close_by_abandons_unconfirmed_without_hang() {
+        const ID_R14B_QUEUED: u64 = 9_014_201;
+        const ID_R14B_DROPPED: u64 = 9_014_202;
+        let server = BoundServer::bind("127.0.0.1:0").expect("bind r14 m2b server");
+        let port = server.address().port();
+        let tracker = Arc::new(ConnectionInFlight::new());
+
+        let (client_queued, request_queued, real_abort_queued) =
+            r10_lazy_request(&server, port, "/api/r14-m2b-queued");
+        let guarded_queued =
+            GuardedRequest::test_wrap_tracked(request_queued, &tracker, ID_R14B_QUEUED);
+
+        let mut reaper = ShedReaper::new();
+        reaper.fail_spawn = true;
+        let queued_item = ShedItem {
+            guarded: Some(guarded_queued),
+            abort: TransportAbort::test_unresponsive(ID_R14B_QUEUED),
+        };
+        assert!(reaper.try_push_back(queued_item).is_ok());
+        assert_eq!(reaper.queue_len(), 1);
+        assert!(!reaper.is_closed(), "a fresh reaper is not closed");
+
+        // Standalone bundle for the ShedItem::drop guard tooth.
+        let (client_dropped, request_dropped, real_abort_dropped) =
+            r10_lazy_request(&server, port, "/api/r14-m2b-drop");
+        let guarded_dropped =
+            GuardedRequest::test_wrap_tracked(request_dropped, &tracker, ID_R14B_DROPPED);
+        let standalone = ShedItem {
+            guarded: Some(guarded_dropped),
+            abort: TransportAbort::test_unresponsive(ID_R14B_DROPPED),
+        };
+
+        let close_start = Instant::now();
+        let drained = reaper.close_by(Instant::now() + Duration::from_millis(50));
+        let close_elapsed = close_start.elapsed();
+        assert!(
+            !drained,
+            "zero-worker close with an unconfirmed item must report false after the deadline"
+        );
+        assert!(
+            close_elapsed < Duration::from_millis(300),
+            "zero-worker close_by must be bounded by its deadline; took {close_elapsed:?}"
+        );
+        assert_eq!(
+            reaper.queue_len(),
+            0,
+            "the expiry path drains the waiting queue (items abandoned)"
+        );
+        assert!(reaper.is_closed(), "close_by marks the reaper closed");
+
+        let reaper_drop_start = Instant::now();
+        drop(reaper);
+        assert!(
+            reaper_drop_start.elapsed() < Duration::from_millis(300),
+            "dropping the closed zero-worker reaper must not hang"
+        );
+
+        let item_drop_start = Instant::now();
+        drop(standalone);
+        assert!(
+            item_drop_start.elapsed() < Duration::from_millis(300),
+            "ShedItem::drop on an unconfirmed open bridge must take the forget \
+             branch and return immediately; took {:?}",
+            item_drop_start.elapsed()
+        );
+
+        // The two forgotten guards remain counted by design; release the real
+        // relay bridges and the server so no relay thread/fd outlives the test.
+        assert!(
+            real_abort_queued.abort_within(Duration::from_secs(5)),
+            "r14-m2b queued real abort severs"
+        );
+        assert!(
+            real_abort_dropped.abort_within(Duration::from_secs(5)),
+            "r14-m2b dropped real abort severs"
+        );
+        drop(client_queued);
+        drop(client_dropped);
         drop(server);
     }
 

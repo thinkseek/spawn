@@ -149,6 +149,29 @@ pub(super) const TICKET_BODY_REFUSE_DEADLINE: Duration = Duration::from_millis(5
 /// unbounded frame must not grow the session memory without bound.
 const MAX_CLIENT_BUF: usize = 128 * 1024;
 
+/// R14 M4: the exact length to request from one `client.read` inside a
+/// cap-aware read turn. Three independent limits apply:
+///
+/// * `decoder_remaining` — decoder buffer capacity left under
+///   [`MAX_CLIENT_BUF`] (`MAX_CLIENT_BUF - decoder.buffer_len()`); reaching
+///   zero is the distinct 1009 `CLOSE_TOO_BIG` protocol path;
+/// * `turn_remaining` — per-turn byte budget left
+///   (`MAX_CLIENT_BUF - bytes_read_this_turn`); reaching zero is a CLEAN
+///   budget yield (`break 'read_turn`) so the outer deadline / draining latch /
+///   flush / herdr poll get a turn, NOT a protocol error;
+/// * `chunk_len` — the fixed [`CLIENT_READ_CHUNK`] scratch size.
+///
+/// Before R14 only the first and third limits were applied, so when a turn
+/// had already read `MAX_CLIENT_BUF - 1` bytes with the decoder drained, the
+/// next read could still request a full 16 KiB chunk and overshoot the
+/// per-turn budget by up to `CLIENT_READ_CHUNK - 1`. The returned length is
+/// always `<= turn_remaining`, so even a full-chunk short-read harness can
+/// never accumulate past [`MAX_CLIENT_BUF`] in one turn.
+fn turn_read_len(decoder_remaining: usize, bytes_read_this_turn: usize, chunk_len: usize) -> usize {
+    let turn_remaining = MAX_CLIENT_BUF.saturating_sub(bytes_read_this_turn);
+    decoder_remaining.min(turn_remaining).min(chunk_len)
+}
+
 /// Hard cap on queued outbound WebSocket bytes for one session, enforced on
 /// EVERY enqueue (data chunks, pong, close). An enqueue past it cleanly closes
 /// the session (1009) instead of stalling forever behind a dead client.
@@ -331,7 +354,10 @@ pub(super) fn drain_all() {
     DRAINING.store(true, Ordering::Release);
 }
 
-fn draining() -> bool {
+/// R14 M2: visible to the `serve` shed loop so a SIGTERM/drain latch while a
+/// full unconfirmed shed queue is parked makes `BusyRefusals::shed` exit into
+/// `ShedReaper::close_by` instead of waiting for a slot.
+pub(super) fn draining() -> bool {
     DRAINING.load(Ordering::Acquire)
 }
 
@@ -3260,12 +3286,26 @@ fn run_session(
                     // The pre-read and per-chunk drains reclaim decoder space
                     // after every complete event; reaching zero here means a
                     // single event exceeds the cap or the decoder is wedged —
-                    // fail 1009 instead of overflowing the buffer.
+                    // fail 1009 instead of overflowing the buffer. This is
+                    // DISTINCT from the per-turn budget yield below: the
+                    // decoder cap is a protocol violation, the turn budget is
+                    // a scheduling yield.
                     *event_ctx.protocol_failure = Some(WsProtocolError::new(CLOSE_TOO_BIG));
                     turn_failed = true;
                     break;
                 }
-                let read_len = remaining.min(read_chunk.len());
+                // R14 M4: the per-turn byte budget is checked BEFORE the read
+                // and included in the requested length. A turn that has spent
+                // its 128 KiB budget yields cleanly here even though the
+                // decoder still has capacity; without this bound a final
+                // near-cap short-read accumulation could request a full
+                // 16 KiB chunk and overshoot the turn total by up to
+                // `CLIENT_READ_CHUNK - 1`.
+                let turn_remaining = MAX_CLIENT_BUF.saturating_sub(bytes_read_this_turn);
+                if turn_remaining == 0 {
+                    break 'read_turn;
+                }
+                let read_len = turn_read_len(remaining, bytes_read_this_turn, read_chunk.len());
                 match client.read(&mut read_chunk[..read_len]) {
                     Ok(0) => {
                         // First FIN: mark the half-close, detach the herdr
@@ -7000,5 +7040,144 @@ mod tests {
         let short = drain_upgrade_prefix(&mut io::Cursor::new(vec![0xEF; 3]), 4)
             .expect("a short clean EOF prefix is successful");
         assert_eq!(short.len(), 3);
+    }
+
+    /// R14 M4: the pure read-length helper must honor all three limits and
+    /// the exact overshoot vector from the Codex finding — with
+    /// `MAX_CLIENT_BUF - 1` bytes already read this turn and a fully drained
+    /// decoder, the old `remaining.min(chunk)` requested a full 16 KiB; the
+    /// fixed helper requests exactly the 1 byte of turn budget left.
+    #[test]
+    fn r14_turn_read_len_bounds_by_turn_budget() {
+        // The exact R14 overshoot scenario.
+        assert_eq!(
+            turn_read_len(MAX_CLIENT_BUF, MAX_CLIENT_BUF - 1, CLIENT_READ_CHUNK),
+            1,
+            "one turn byte left must request exactly one byte, not a 16 KiB chunk"
+        );
+        // Budget exhausted -> zero (the caller breaks before issuing a read).
+        assert_eq!(
+            turn_read_len(MAX_CLIENT_BUF, MAX_CLIENT_BUF, CLIENT_READ_CHUNK),
+            0
+        );
+        // Early in the turn the chunk size is the binding limit.
+        assert_eq!(
+            turn_read_len(MAX_CLIENT_BUF, 0, CLIENT_READ_CHUNK),
+            CLIENT_READ_CHUNK
+        );
+        assert_eq!(
+            turn_read_len(MAX_CLIENT_BUF, 1024, CLIENT_READ_CHUNK),
+            CLIENT_READ_CHUNK
+        );
+        // Decoder capacity tighter than the turn budget binds first.
+        assert_eq!(
+            turn_read_len(10, MAX_CLIENT_BUF - 100, CLIENT_READ_CHUNK),
+            10
+        );
+        // A turn with little budget left and a tight decoder takes the min.
+        assert_eq!(turn_read_len(4, MAX_CLIENT_BUF - 2, CLIENT_READ_CHUNK), 2);
+        // Saturating arithmetic never panics at any cumulative count.
+        for already in [
+            0usize,
+            1,
+            CLIENT_READ_CHUNK,
+            MAX_CLIENT_BUF - CLIENT_READ_CHUNK,
+            MAX_CLIENT_BUF - 1,
+            MAX_CLIENT_BUF,
+            MAX_CLIENT_BUF + 1_000_000,
+        ] {
+            let len = turn_read_len(MAX_CLIENT_BUF, already, CLIENT_READ_CHUNK);
+            assert!(len <= CLIENT_READ_CHUNK);
+            assert!(len <= MAX_CLIENT_BUF.saturating_sub(already));
+        }
+    }
+
+    /// R14 M4: a short-read harness that mirrors the `run_session` read turn
+    /// loop — every simulated read returns between 1 and the requested length
+    /// (adversarial short reads, plus full-chunk reads at the cap boundary)
+    /// and the decoder is drained after each push — must never accumulate
+    /// more than [`MAX_CLIENT_BUF`] bytes in one turn, even by one byte.
+    #[test]
+    fn r14_short_read_harness_never_overshoots_turn_cap() {
+        // Deterministic LCG so the adversarial short-read pattern is stable.
+        // The shift leaves at most 31 bits, so the value fits `usize` on every
+        // supported target (the `try_from` also keeps clippy's
+        // cast_possible_truncation gate green).
+        let mut state: u64 = 0x4601_4004;
+        let mut next_random = || -> usize {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).expect("LCG shifted value fits usize")
+        };
+
+        for scenario in 0..64u32 {
+            let mut bytes_read_this_turn: usize = 0;
+            let mut reads = 0usize;
+            loop {
+                // The drain sweep after every push reclaims complete events,
+                // so the decoder is empty at the top of each read — the exact
+                // R14 overshoot vector (decoder capacity is full 128 KiB).
+                let remaining = MAX_CLIENT_BUF;
+                // Then the per-turn budget yield (clean break).
+                let turn_remaining = MAX_CLIENT_BUF.saturating_sub(bytes_read_this_turn);
+                if turn_remaining == 0 {
+                    break;
+                }
+                let read_len = turn_read_len(remaining, bytes_read_this_turn, CLIENT_READ_CHUNK);
+                assert!(
+                    read_len > 0,
+                    "non-zero budget must yield a positive read len"
+                );
+                assert!(read_len <= turn_remaining);
+                assert!(read_len <= remaining);
+                assert!(read_len <= CLIENT_READ_CHUNK);
+
+                // Simulate the kernel returning a short read. Scenario 0 is
+                // the worst case: every read returns the FULL requested length
+                // (the original overshoot vector). Other scenarios mix
+                // 1-byte trickles and random short reads.
+                let returned = if scenario == 0 {
+                    read_len
+                } else if scenario % 3 == 0 {
+                    1
+                } else {
+                    1 + (next_random() % read_len)
+                };
+                assert!(returned <= read_len);
+
+                bytes_read_this_turn = bytes_read_this_turn
+                    .checked_add(returned)
+                    .expect("turn accounting stays in usize");
+                reads += 1;
+
+                assert!(
+                    bytes_read_this_turn <= MAX_CLIENT_BUF,
+                    "scenario {scenario} overshot the turn cap: \
+                     {bytes_read_this_turn} > {MAX_CLIENT_BUF} after {reads} reads"
+                );
+                if bytes_read_this_turn >= MAX_CLIENT_BUF {
+                    // Production breaks after the post-read budget check.
+                    break;
+                }
+                // Harness runaway tripwire. Every simulated read returns at
+                // least one byte and the loop terminates at the cap, so the
+                // read count can never exceed MAX_CLIENT_BUF (the all-1-byte
+                // scenario legitimately performs exactly 128 KiB reads).
+                assert!(
+                    reads <= MAX_CLIENT_BUF,
+                    "harness read count {reads} exceeded the one-byte-per-read bound"
+                );
+            }
+            assert!(bytes_read_this_turn <= MAX_CLIENT_BUF);
+            // The full-read scenario must land EXACTLY on the cap: every
+            // requested length is clamped to the remaining turn budget, so
+            // the old full-chunk overshoot (up to CHUNK-1 bytes past the
+            // budget) is closed at the boundary. The helper-level tooth
+            // covers the MAX-1 -> read_len == 1 edge directly.
+            if scenario == 0 {
+                assert_eq!(bytes_read_this_turn, MAX_CLIENT_BUF);
+            }
+        }
     }
 }

@@ -17,13 +17,13 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, CLOSE_SENTINEL_LEN, ClientFraming, Clocks, Closing, Connection, Door,
-    FrameError, Gate, Halt, MAX_ABORT_DEADLINES, MAX_CHUNK_SIZE_LINE, MAX_RELAY_CONTENT_LENGTH,
-    MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
-    PendingReject, Rejecting, Relay, RequestLineInfo, SCRATCH, SentinelFilter, Source, Step,
-    StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome, UpgradeRefused,
-    close_bridge_and_mark, closing_deadline_passed, mint_close_sentinel, parse_header_routing,
-    reset, shutdown_bridge_write, tiny_http_connection_closes,
+    Ask, BoundServer, BridgeHandle, CLOSE_SENTINEL_LEN, ClientFraming, Clocks, Closing, Connection,
+    Door, FrameError, Gate, Halt, MAX_ABORT_DEADLINES, MAX_CHUNK_SIZE_LINE,
+    MAX_RELAY_CONTENT_LENGTH, MAX_RELAY_HEADER_BYTES, MAX_UPGRADE_TAIL, NEXT_ABORT_TOKEN, Open,
+    PeerTable, Pending, PendingReject, Rejecting, Relay, RequestLineInfo, SCRATCH, SentinelFilter,
+    Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome,
+    UpgradeRefused, closing_deadline_passed, mint_close_sentinel, parse_header_routing, reset,
+    shutdown_bridge_write, tiny_http_connection_closes,
 };
 
 fn door() -> BoundServer {
@@ -584,11 +584,14 @@ fn loopback_pair() -> (TcpStream, TcpStream) {
 fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStream) {
     let (client, page) = loopback_pair();
     let (bridge_end, backend) = loopback_pair();
-    // R12 F1/F2: mirror production `Relay::admit`: the bridge is an
-    // `Arc<TcpStream>` and the gate holds only a `Weak`.
-    let bridge = Arc::new(bridge_end);
-    let key = bridge.local_addr().expect("the bridge's address");
-    let gate = Arc::new(Gate::with_bridge(Arc::downgrade(&bridge)));
+    // R14 M3: mirror production `Relay::admit`: the bridge is an
+    // `Arc<BridgeHandle>` whose Drop closes the fd and publishes the shared
+    // EOF flag; the gate holds only a `Weak<BridgeHandle>` and a clone of
+    // that same flag Arc.
+    let bridge_eof = Arc::new(AtomicBool::new(false));
+    let bridge = Arc::new(BridgeHandle::new(bridge_end, Arc::clone(&bridge_eof)));
+    let key = bridge.stream().local_addr().expect("the bridge's address");
+    let gate = Arc::new(Gate::with_bridge(Arc::downgrade(&bridge), bridge_eof));
     let mut down = Pending::default();
     down.keep(queued);
     let open = Open {
@@ -691,7 +694,7 @@ fn the_deadline_is_read_again_before_each_write_to_the_client() {
     backend
         .write_all(b"<from the bridge>")
         .expect("tiny_http writes");
-    ready(&open.bridge, PollFlags::IN);
+    ready(open.bridge.stream(), PollFlags::IN);
     // Before the deadline at the first reading, at it from the second on.
     let reads = Cell::new(0);
     let mut clock = || {
@@ -3654,7 +3657,7 @@ fn r5steer_backend_broken_does_not_deliver_parked_reject() {
     // Force the bridge end to RST so the relay's next bridge read is
     // BackendBroken rather than a clean BackendEnded (read-to-end = 0).
     reset(backend);
-    ready(&open.bridge, PollFlags::IN);
+    ready(open.bridge.stream(), PollFlags::IN);
 
     let mut relay = relay_of(open);
     relay.turn(0, false, true, Instant::now());
@@ -4467,10 +4470,15 @@ fn r12_client_gone_marks_bridge_eof_before_abort_within_returns() {
 /// R12 F1/F2 test seam: `TransportAbort::test_unresponsive_with_bridge` keeps
 /// the inert-door / never-severs shape of `test_unresponsive` (so
 /// `abort_within(80ms)` waits the full budget and returns `false`) but its
-/// fresh gate clones the REAL relay gate's bridge `Weak`. Calling
-/// `ensure_bridge_eof` must shut the live loopback bridge write side directly
-/// — the exact production full-queue overflow path — while queuing NO ask on
-/// the relay door and leaving the relay's own gate flag untouched.
+/// fresh gate clones the REAL relay gate's bridge `Weak` AND, since R14 M3,
+/// the canonical shared `Arc<AtomicBool>` EOF flag inside the
+/// `Arc<BridgeHandle>`. Calling `ensure_bridge_eof` must shut the live
+/// loopback bridge write side directly — the exact production full-queue
+/// overflow path — while queuing NO ask on the relay door and leaving the
+/// relay connection in `Open`. The confirmed shutdown publishes the shared
+/// flag on BOTH gates (the R14 single-source-of-truth invariant; the R12-era
+/// assertion that the clone carried a private flag is obsolete after the
+/// `BridgeHandle` refactor mandated by the R14 work order).
 #[test]
 fn r12_test_unresponsive_with_bridge_shuts_live_bridge_without_relay_wake() {
     let (open, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -4529,11 +4537,16 @@ fn r12_test_unresponsive_with_bridge_shuts_live_bridge_without_relay_wake() {
         Err(error) => panic!("unexpected relay wake read error: {error}"),
     }
 
-    // The relay still owns the Open with its strong bridge Arc, and its own
-    // gate's EOF flag is still false: the clone's flag is independent.
+    // R14 M3: the inert clone's gate shares the canonical EOF flag Arc with
+    // the relay's real gate and the BridgeHandle, so the confirmed direct
+    // shutdown is visible on the relay gate too — one flag per bridge,
+    // published by any confirmed shutdown or the final handle drop. What the
+    // direct path must NOT do is touch the relay door or move the connection
+    // out of Open (asserted below).
     assert!(
-        !real_gate.bridge_eof(),
-        "the relay's shared gate flag is not set by the inert clone"
+        real_gate.bridge_eof(),
+        "R14 shared flag: the confirmed direct shutdown publishes EOF on the \
+         relay's gate as well"
     );
     assert!(
         matches!(relay.connections.get(&0), Some(Connection::Open(_))),
@@ -4541,75 +4554,87 @@ fn r12_test_unresponsive_with_bridge_shuts_live_bridge_without_relay_wake() {
     );
 }
 
-/// R13 F3(b): `close_bridge_and_mark` must publish bridge EOF ONLY when the
-/// final strong `Arc<TcpStream>` is consumed by `Arc::into_inner` and the fd
-/// is synchronously closed. While another strong Arc exists (the relay's
-/// `Open`/`Drain` ownership shape), the helper is a no-op: no mark and the
-/// peer can still read bytes written through the surviving Arc.
+/// R14 M3(a): `BridgeHandle` publishes its shared EOF flag ONLY from its
+/// `Drop`, and only after the inner `TcpStream` has been synchronously
+/// closed (`stream.take()` -> `close(fd)`). While two strong
+/// `Arc<BridgeHandle>`s exist the flag stays false and bytes written through
+/// the surviving handle reach the peer; dropping one strong ref is a no-op
+/// for the flag; dropping the FINAL strong handle closes the fd (the peer
+/// observes clean FIN/EOF) and only then flips the shared flag that the
+/// `Gate` reads. This is the ordering the R13 `Arc::into_inner` helper used
+/// to provide, now structural in the handle itself.
 #[test]
-fn r13_close_bridge_and_mark_publishes_eof_only_on_final_arc_drop() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind r13 f3b listener");
+fn r14_bridge_handle_publishes_eof_only_after_final_strong_drop() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind r14 m3a listener");
     let addr = listener.local_addr().expect("listener addr");
-    let mut peer = TcpStream::connect(addr).expect("connect r13 f3b peer");
+    let mut peer = TcpStream::connect(addr).expect("connect r14 m3a peer");
     peer.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("peer read timeout");
-    let (server_side, _) = listener.accept().expect("accept r13 f3b bridge");
+    let (server_side, _) = listener.accept().expect("accept r14 m3a bridge");
 
-    let gate = Gate::new();
+    // The Gate and the BridgeHandle share ONE flag Arc (the production
+    // `Relay::admit` wiring).
+    let shared_eof = Arc::new(AtomicBool::new(false));
+    let handle = Arc::new(BridgeHandle::new(server_side, Arc::clone(&shared_eof)));
+    let gate = Arc::new(Gate::with_bridge(
+        Arc::downgrade(&handle),
+        Arc::clone(&shared_eof),
+    ));
     assert!(!gate.bridge_eof(), "fresh gate has no confirmed bridge EOF");
 
-    // The relay-side ownership shape: one Arc moved into the helper plus a
-    // second strong clone held by the relay's Open/Drain.
-    let bridge = Arc::new(server_side);
-    let relay_held = Arc::clone(&bridge);
-    assert_eq!(Arc::strong_count(&bridge), 2);
+    // The relay ownership shape: the Open owns one strong Arc and a second
+    // strong clone is held (e.g. moved toward a Drain / an upgraded weak
+    // upgrade in `ensure_bridge_eof`).
+    let relay_held = Arc::clone(&handle);
+    assert_eq!(Arc::strong_count(&handle), 2);
 
-    // First call: two strong refs remain -> into_inner returns None -> the
-    // fd stays open and EOF is NOT published.
-    close_bridge_and_mark(bridge, &gate);
+    // Drop one strong reference while another survives: BridgeHandle::Drop
+    // does NOT run, so the flag stays unpublished and the fd stays open.
+    drop(handle);
     assert!(
-        !gate.bridge_eof(),
-        "EOF must not be published while another strong Arc owns the fd"
+        !shared_eof.load(Ordering::Acquire),
+        "EOF must not publish while a strong handle survives"
     );
-    assert_eq!(
-        Arc::strong_count(&relay_held),
-        1,
-        "the surviving relay Arc is the sole strong reference after the no-op call"
-    );
+    assert!(!gate.bridge_eof());
+    assert_eq!(Arc::strong_count(&relay_held), 1);
 
-    // The fd is genuinely still open: bytes written through the surviving Arc
-    // reach the peer. `Write for &TcpStream` lets us write through the Arc's
-    // deref without needing `Arc: DerefMut`.
-    let mut relay_stream: &TcpStream = &relay_held;
-    relay_stream
-        .write_all(b"r13-f3b-still-open")
-        .expect("write through the surviving bridge Arc");
+    // The surviving handle still owns the live fd: bytes written through
+    // `.stream()` reach the peer unchanged.
+    relay_held
+        .stream()
+        .write_all(b"r14-handle-still-open")
+        .expect("write through the surviving BridgeHandle");
     let mut buf = [0_u8; 32];
     let read = peer.read(&mut buf).expect("peer reads the live bridge");
-    assert_eq!(&buf[..read], b"r13-f3b-still-open");
+    assert_eq!(&buf[..read], b"r14-handle-still-open");
 
-    // Final call with the last strong Arc: into_inner yields the stream,
-    // drop closes the fd synchronously, and only then is EOF published.
-    close_bridge_and_mark(relay_held, &gate);
+    // Drop the final strong handle: Drop closes the fd synchronously FIRST
+    // and stores the EOF flag ONLY THEN. Both the shared Arc and the gate
+    // observe it immediately after `drop` returns.
+    drop(relay_held);
+    assert!(
+        shared_eof.load(Ordering::Acquire),
+        "the final BridgeHandle drop must publish EOF after close(fd)"
+    );
     assert!(
         gate.bridge_eof(),
-        "the final Arc drop must publish bridge EOF after close(fd)"
+        "the gate's shared flag must observe the BridgeHandle Drop"
     );
     let read = peer
         .read(&mut buf)
-        .expect("peer read after the final close");
+        .expect("peer read after the final handle drop");
     assert_eq!(read, 0, "the peer must observe FIN/EOF after the fd closed");
 
-    // `shutdown_bridge_write` publishes on a confirmed Write shutdown and the
-    // peer sees the write-side FIN; a repeated shutdown still reports the
-    // confirmed-EOF outcome (Ok or NotConnected).
-    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind r13 f3b listener 2");
+    // The confirmed-shutdown path still publishes through the gate and the
+    // peer sees the write-side FIN (the `shutdown_bridge_write` contract
+    // with the new `BridgeHandle::stream()` accessor).
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind r14 m3a listener 2");
     let addr2 = listener2.local_addr().expect("listener addr 2");
-    let mut peer2 = TcpStream::connect(addr2).expect("connect r13 f3b peer 2");
+    let mut peer2 = TcpStream::connect(addr2).expect("connect r14 m3a peer 2");
     peer2
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("peer2 read timeout");
-    let (bridge2, _) = listener2.accept().expect("accept r13 f3b bridge 2");
+    let (bridge2, _) = listener2.accept().expect("accept r14 m3a bridge 2");
     let gate2 = Gate::new();
     assert!(
         shutdown_bridge_write(&bridge2, &gate2),
@@ -4624,4 +4649,53 @@ fn r13_close_bridge_and_mark_publishes_eof_only_on_final_arc_drop() {
     assert_eq!(read, 0, "shutdown(Write) sends FIN to the peer");
     drop(bridge2);
     drop(peer2);
+}
+
+/// R14 M3(b): a Gate whose bridge `Weak<BridgeHandle>` can no longer upgrade
+/// but whose `bridge_eof` flag is still `false` must make
+/// `TransportAbort::ensure_bridge_eof()` return `false` and leave the flag
+/// unpublished. The R13 code had a `Weak::upgrade() == None =>
+/// mark_bridge_eof(); return true;` fallback that published EOF on a failed
+/// upgrade alone — the R14 sequence removed it: EOF is published only by a
+/// confirmed shutdown or by `BridgeHandle::Drop` after the fd close.
+#[test]
+fn r14_ensure_bridge_eof_failed_upgrade_without_flag_is_false() {
+    // A live socket pair gives the doomed handle a real TcpStream.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind r14 m3b listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let _peer = TcpStream::connect(addr).expect("connect r14 m3b peer");
+    let (dummy_stream, _) = listener.accept().expect("accept r14 m3b bridge");
+
+    // The weak points at a handle whose ONLY strong Arc is dropped here;
+    // its own internal flag flips in Drop (and its fd closes), but the
+    // gate below is wired with a DIFFERENT, still-false flag Arc — the
+    // exact artificial state the old fallback could mis-publish.
+    let handle_own_eof = Arc::new(AtomicBool::new(false));
+    let strong = Arc::new(BridgeHandle::new(dummy_stream, Arc::clone(&handle_own_eof)));
+    let weak = Arc::downgrade(&strong);
+    drop(strong);
+    assert!(weak.upgrade().is_none(), "the weak must be dead");
+    assert!(
+        handle_own_eof.load(Ordering::Acquire),
+        "the dropped handle's own flag is published by its Drop"
+    );
+
+    let gate_eof = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Gate::with_bridge(weak, Arc::clone(&gate_eof)));
+    let abort = TransportAbort::test_with_gate(0x460_1403, gate);
+
+    assert!(!abort.bridge_eof(), "precondition: gate flag starts false");
+    let confirmed = abort.ensure_bridge_eof();
+    assert!(
+        !confirmed,
+        "a failed Weak upgrade with no published flag must NOT confirm EOF"
+    );
+    assert!(
+        !abort.bridge_eof(),
+        "ensure_bridge_eof must not publish on Weak::upgrade() == None"
+    );
+    assert!(
+        !gate_eof.load(Ordering::Acquire),
+        "the shared gate flag Arc must remain false"
+    );
 }

@@ -171,22 +171,69 @@ enum Reached {
     Severed,
 }
 
+/// R14 M3: the relay-owned strong handle to one bridge TCP stream and the
+/// EOF flag shared with every [`Gate`] / [`TransportAbort`] that addresses
+/// this connection. The flag is published ONLY from [`BridgeHandle::drop`],
+/// and only after the inner `TcpStream` has been synchronously closed
+/// (`stream.take()` runs `close(fd)` first). A `Gate` holds a
+/// `Weak<BridgeHandle>` plus a clone of the same `Arc<AtomicBool>`: there is
+/// no reference cycle, and a failed `Weak::upgrade()` can never publish EOF
+/// by itself — the flag only flips when the final strong handle actually
+/// drops (or a confirmed `shutdown(Write)` marks it).
+struct BridgeHandle {
+    stream: Option<TcpStream>,
+    eof: Arc<AtomicBool>,
+}
+
+impl BridgeHandle {
+    fn new(stream: TcpStream, eof: Arc<AtomicBool>) -> Self {
+        Self {
+            stream: Some(stream),
+            eof,
+        }
+    }
+
+    /// The live bridge stream. `Some` until [`BridgeHandle::drop`]; every
+    /// production access happens while at least one strong `Arc<BridgeHandle>`
+    /// is held, so the expect cannot fire.
+    fn stream(&self) -> &TcpStream {
+        self.stream
+            .as_ref()
+            .expect("BridgeHandle::stream is Some until Drop")
+    }
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        // Close the fd synchronously FIRST: `drop(Option<TcpStream>)` runs
+        // `TcpStream::drop` -> `close(fd)` (and any linger semantics).
+        drop(self.stream.take());
+        // ONLY THEN publish bridge EOF, so an observer that sees the flag can
+        // never race a still-open bridge fd.
+        self.eof.store(true, Ordering::Release);
+    }
+}
+
 /// Where one client has got to, for the handlers that wait for it. Set by
 /// the loop alone, and only ever forwards.
 struct Gate {
     reached: Mutex<Reached>,
     changed: Condvar,
-    /// R12 F1/F2: a weak handle to the relay-owned `Arc<TcpStream>` of this
-    /// connection's bridge. The `Weak` NEVER extends the bridge fd's life
-    /// past the relay's strong `Arc`s (`Open`/`Drain`); serve worker
-    /// threads use [`TransportAbort::ensure_bridge_eof`] to shut the bridge
-    /// write side directly when the relay loop is stalled past its own
-    /// teardown. `None` only for synthetic test handles.
-    bridge: Option<Weak<TcpStream>>,
-    /// Published once the bridge write side is shut (or its sole strong
-    /// `Arc` dropped), ALWAYS before [`Gate::sever`] at every teardown
-    /// site so an inline lazy-writer drop can never race an open bridge.
-    bridge_eof: AtomicBool,
+    /// R12 F1/F2 / R14 M3: a weak handle to the relay-owned
+    /// `Arc<BridgeHandle>` of this connection's bridge. The `Weak` NEVER
+    /// extends the bridge fd's life past the relay's strong `Arc`s
+    /// (`Open`/`Drain`); serve worker threads use
+    /// [`TransportAbort::ensure_bridge_eof`] to shut the bridge write side
+    /// directly when the relay loop is stalled past its own teardown.
+    /// `None` only for synthetic test handles.
+    bridge: Option<Weak<BridgeHandle>>,
+    /// Shared bridge-EOF flag, the SAME `Arc<AtomicBool>` held by the
+    /// connection's [`BridgeHandle`]. Published once the bridge write side
+    /// is shut (`shutdown(Write)` confirmed) or the final strong
+    /// `BridgeHandle` dropped (fd closed first), ALWAYS before
+    /// [`Gate::sever`] at every teardown site so an inline lazy-writer drop
+    /// can never race an open bridge.
+    bridge_eof: Arc<AtomicBool>,
 }
 
 impl Gate {
@@ -200,19 +247,20 @@ impl Gate {
             reached: Mutex::new(Reached::Relayed),
             changed: Condvar::new(),
             bridge: None,
-            bridge_eof: AtomicBool::new(false),
+            bridge_eof: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Production gate for a relayed connection: `bridge` is the weak
-    /// downgrade of the `Arc<TcpStream>` the relay stores on its `Open`
-    /// (and later `Drain`).
-    fn with_bridge(bridge: Weak<TcpStream>) -> Self {
+    /// downgrade of the `Arc<BridgeHandle>` the relay stores on its `Open`
+    /// (and later `Drain`); `bridge_eof` is the shared flag inside that
+    /// same handle.
+    fn with_bridge(bridge: Weak<BridgeHandle>, bridge_eof: Arc<AtomicBool>) -> Self {
         Self {
             reached: Mutex::new(Reached::Relayed),
             changed: Condvar::new(),
             bridge: Some(bridge),
-            bridge_eof: AtomicBool::new(false),
+            bridge_eof,
         }
     }
 
@@ -252,13 +300,15 @@ impl Gate {
     }
 }
 
-/// R13 F3: shut the bridge's WRITE side and publish bridge EOF ONLY when the
-/// shutdown is confirmed. `shutdown(Write)` is O(1); `Ok(())` and
+/// R13 F3 / R14 M3: shut the bridge's WRITE side and publish bridge EOF ONLY
+/// when the shutdown is confirmed. `shutdown(Write)` is O(1); `Ok(())` and
 /// `NotConnected` (the fd is already gone / the peer already closed) both
 /// mean the bridge write side is at EOF. Any other error is a real failure:
-/// EOF is NOT published, so callers must take the synchronous close path
-/// ([`close_bridge_and_mark`]) or a full `client_gone` teardown instead of
-/// retaining an un-shut bridge in a `Drain`.
+/// EOF is NOT published here, so callers drop their `Arc<BridgeHandle>`
+/// (the final strong drop closes the fd synchronously and only then sets the
+/// shared EOF flag via [`BridgeHandle::drop`]) or take a full
+/// `client_gone` teardown instead of retaining an un-shut bridge in a
+/// `Drain`.
 fn shutdown_bridge_write(bridge: &TcpStream, gate: &Gate) -> bool {
     match bridge.shutdown(Shutdown::Write) {
         Ok(()) => {
@@ -270,20 +320,6 @@ fn shutdown_bridge_write(bridge: &TcpStream, gate: &Gate) -> bool {
             true
         }
         Err(_) => false,
-    }
-}
-
-/// R13 F3: synchronously close the final strong `Arc<TcpStream>` (which runs
-/// `close(fd)` immediately when this is the last strong reference) and only
-/// THEN publish bridge EOF. If other strong `Arc`s still exist (the relay's
-/// `Open`/`Drain`), nothing is closed here and EOF is not published — the
-/// caller's own Arc remains the owner and will run this helper at its
-/// teardown. This makes the "EOF published after the fd is actually closed"
-/// ordering structurally testable.
-fn close_bridge_and_mark(bridge: Arc<TcpStream>, gate: &Gate) {
-    if let Some(stream) = Arc::into_inner(bridge) {
-        drop(stream);
-        gate.mark_bridge_eof();
     }
 }
 
@@ -556,55 +592,72 @@ impl TransportAbort {
 
     /// R12 F1/F2: whether this connection's bridge write side is confirmed
     /// at EOF — the relay published the flag at a teardown site after
-    /// `shutdown(Write)` / bridge `Arc` drop and BEFORE `sever()`, or a
-    /// direct [`TransportAbort::ensure_bridge_eof`] just confirmed it.
+    /// `shutdown(Write)` / final [`BridgeHandle`] drop and BEFORE `sever()`,
+    /// or a direct [`TransportAbort::ensure_bridge_eof`] just confirmed it.
     pub(super) fn bridge_eof(&self) -> bool {
         self.gate.bridge_eof()
     }
 
+    /// R14 M2: whether the relay `Door` has been armed with a stop/halt
+    /// (`BoundServer` drop or SIGTERM drain). The shed wait loop checks
+    /// this on every iteration so a shutdown while the queue is full exits
+    /// promptly into `ShedReaper::close_by` instead of parking on the
+    /// slot condvar.
+    pub(super) fn door_halted(&self) -> bool {
+        self.door.halt.get().is_some()
+    }
+
+    /// R14 M2 test hook: deterministically arm this abort's inert door with
+    /// [`Halt::Stop`] WITHOUT a relay thread. The shed shutdown-exit tooth
+    /// fires it while the 64-entry unconfirmed queue is at cap and asserts
+    /// `BusyRefusals::shed` returns inside the 300 ms bound.
+    #[cfg(test)]
+    pub(super) fn test_halt_door(&self) {
+        let _ = self.door.halt.set(Halt::Stop);
+    }
+
     /// Directly confirm bridge EOF from a serve worker / shed thread
-    /// WITHOUT waiting for the single relay loop. Fast path on the
-    /// published flag; otherwise upgrade the gate's weak bridge:
+    /// WITHOUT waiting for the single relay loop. R14 M3 sequence (the
+    /// old `Weak::upgrade() == None => mark + true` fallback is removed: a
+    /// failed upgrade only means no strong handle is currently reachable
+    /// through this weak, and the shared flag is published by
+    /// [`BridgeHandle::Drop`] after the fd close — never by this call):
     ///
-    /// - `Weak::upgrade() == None`: the relay dropped its sole strong
-    ///   `Arc<TcpStream>`, so the bridge fd is closed — EOF confirmed.
-    /// - a live bridge: `shutdown(Shutdown::Write)` is O(1) and never
-    ///   blocks; `Ok` or `NotConnected` confirms EOF (the peer's reader
-    ///   — tiny_http's lazy body reader — sees immediate EOF).
-    /// - `None` weak (synthetic [`TransportAbort::test_unresponsive`]
-    ///   handle) or an unexpected shutdown error: `false`.
+    /// 1. Fast path: the shared flag is already published -> `true`.
+    /// 2. No bridge weak (synthetic [`TransportAbort::test_unresponsive`]
+    ///    handle) -> `false`.
+    /// 3. Upgrade the weak; on a live handle run
+    ///    `shutdown(Shutdown::Write)` (O(1); `Ok`/`NotConnected` confirms
+    ///    EOF and publishes the flag), then drop the upgraded strong Arc.
+    ///    If that drop is the final strong reference, [`BridgeHandle::drop`]
+    ///    closes the fd first and publishes EOF.
+    /// 4. Re-read the shared flag as the authoritative result.
     ///
     /// A `true` return is the structural precondition for dropping a lazy
     /// request writer inline on the receive thread: the `EqualReader`
     /// drain then ends at EOF instead of blocking on an open bridge.
     pub(super) fn ensure_bridge_eof(&self) -> bool {
-        if self.gate.bridge_eof.load(Ordering::Acquire) {
+        // (1) Already published.
+        if self.gate.bridge_eof() {
             return true;
         }
+        // (2) Synthetic handle with no bridge weak.
         let Some(weak) = self.gate.bridge.as_ref() else {
             return false;
         };
-        let Some(bridge) = weak.upgrade() else {
-            // The relay dropped its sole strong `Arc<TcpStream>`: the bridge
-            // fd is closed, so EOF is confirmed.
-            self.gate.mark_bridge_eof();
-            return true;
-        };
-        if shutdown_bridge_write(&bridge, &self.gate) {
-            return true;
+        // (3) A live bridge: confirm the write side, then release our
+        // upgraded strong reference.
+        if let Some(bridge) = weak.upgrade() {
+            let shut = shutdown_bridge_write(bridge.stream(), &self.gate);
+            drop(bridge);
+            if shut {
+                return true;
+            }
         }
-        // Unexpected shutdown error: close this upgraded strong Arc
-        // synchronously. `Arc::into_inner` yields the stream only when no
-        // other strong Arc remains (the relay already tore its side down);
-        // otherwise the relay's own Arc still owns the fd and its teardown
-        // will publish EOF.
-        if let Some(stream) = Arc::into_inner(bridge) {
-            drop(stream);
-            self.gate.mark_bridge_eof();
-            true
-        } else {
-            self.gate.bridge_eof()
-        }
+        // (4) Authoritative re-read: either the shutdown marked the flag,
+        // or the final BridgeHandle drop closed the fd and marked it. A
+        // failed `Weak::upgrade()` with the flag still false yields false.
+        self.gate.bridge_eof()
     }
 
     /// R9 P1-2 test harness: an abort handle whose door has NO relay thread
@@ -661,22 +714,50 @@ impl TransportAbort {
 
     /// R12 F1/F2 test harness: the inert-door / never-severs shape of
     /// [`TransportAbort::test_unresponsive`], but its fresh gate clones
-    /// the bridge `Weak` from `self` — normally a REAL relay connection's
-    /// abort whose `Open` owns the strong `Arc<TcpStream>` to a live
-    /// loopback bridge. The ask queue is still un drained by any relay, so
+    /// the bridge `Weak<BridgeHandle>` AND the shared `bridge_eof`
+    /// `Arc<AtomicBool>` from `self` — normally a REAL relay connection's
+    /// abort whose `Open` owns the strong `Arc<BridgeHandle>` to a live
+    /// loopback bridge. The ask queue is still undrained by any relay, so
     /// [`TransportAbort::abort_within`] times out and returns `false`,
     /// while [`TransportAbort::ensure_bridge_eof`] shuts the live bridge
     /// write side directly — exactly the production full-queue overflow
-    /// path the R12 shed test exercises.
+    /// path the R12/R14 shed tests exercise. Because the flag Arc is
+    /// shared, the real `BridgeHandle`'s Drop also flips THIS gate's flag.
     #[cfg(test)]
     pub(super) fn test_unresponsive_with_bridge(&self, connection: u64) -> Self {
         let (wake, woken) = UnixStream::pair().expect("a door wake socket pair");
         let _ = wake.set_nonblocking(true);
         let _ = woken.set_nonblocking(true);
-        let gate = match self.gate.bridge.clone() {
-            Some(weak) => Arc::new(Gate::with_bridge(weak)),
+        let gate = match self.gate.bridge.as_ref() {
+            Some(weak) => Arc::new(Gate::with_bridge(
+                weak.clone(),
+                Arc::clone(&self.gate.bridge_eof),
+            )),
             None => Arc::new(Gate::new()),
         };
+        Self {
+            connection,
+            gate,
+            door: Arc::new(Door {
+                wake,
+                asks: Mutex::new(Vec::new()),
+                halt: OnceLock::new(),
+                until: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// R14 M3(b) test harness: an inert-door abort backed by a
+    /// caller-supplied gate. The M3 tooth uses it to construct the exact
+    /// `Weak<BridgeHandle>::upgrade() == None` with `bridge_eof == false`
+    /// shape and assert [`TransportAbort::ensure_bridge_eof`] stays
+    /// fail-closed (returns `false`, never publishes the flag) — the old
+    /// `None => mark + return true` fallback is gone.
+    #[cfg(test)]
+    fn test_with_gate(connection: u64, gate: Arc<Gate>) -> Self {
+        let (wake, woken) = UnixStream::pair().expect("a door wake socket pair");
+        let _ = wake.set_nonblocking(true);
+        let _ = woken.set_nonblocking(true);
         Self {
             connection,
             gate,
@@ -2030,11 +2111,12 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 /// A client relayed both ways.
 struct Open {
     client: TcpStream,
-    /// R12 F1/F2: shared strong handle so the gate's `Weak` can observe
-    /// bridge lifetime and serve threads can confirm EOF directly. The
-    /// `Arc` moves into [`Drain`] when the Open leaves; the gate never
-    /// holds a strong reference.
-    bridge: Arc<TcpStream>,
+    /// R12 F1/F2 / R14 M3: shared strong [`BridgeHandle`] so the gate's
+    /// `Weak` can observe bridge lifetime and serve threads can confirm EOF
+    /// directly. The handle's Drop closes the fd and publishes the shared
+    /// EOF flag in that order. The `Arc` moves into [`Drain`] when the Open
+    /// leaves; the gate never holds a strong reference.
+    bridge: Arc<BridgeHandle>,
     /// The bridge's own address: the client's key in the [`PeerTable`].
     key: SocketAddr,
     gate: Arc<Gate>,
@@ -2181,7 +2263,7 @@ impl Open {
             if !bridge_ready {
                 return Step::Keep;
             }
-            if !matches!(sockopt::socket_error(&*self.bridge), Ok(Ok(()))) {
+            if !matches!(sockopt::socket_error(self.bridge.stream()), Ok(Ok(()))) {
                 return Step::BackendBroken;
             }
             self.connected = true;
@@ -2209,10 +2291,9 @@ impl Open {
             return Step::ClientGone;
         }
         if self.down.is_empty() && bridge_ready {
-            // `bridge` is an `Arc<TcpStream>` (R12 F1/F2 shared handle); the
-            // explicit `&*` selects `Read for &TcpStream` (the `TcpStream`
-            // `Read::read` needs `&mut` through the Arc, which is impossible).
-            match (&*self.bridge).read(scratch) {
+            // R14 M3: the bridge is an `Arc<BridgeHandle>`; `.stream()`
+            // yields the owned `TcpStream` reference for `Read`.
+            match self.bridge.stream().read(scratch) {
                 // Read only with nothing waiting: the whole answer is in
                 // the kernel's hands by now.
                 Ok(0) => return Step::BackendEnded,
@@ -2225,7 +2306,7 @@ impl Open {
                 Err(_) => return Step::BackendBroken,
             }
         }
-        if !self.up.is_empty() && self.up.flush(&self.bridge).is_err() {
+        if !self.up.is_empty() && self.up.flush(self.bridge.stream()).is_err() {
             return Step::BackendBroken;
         }
         if self.up.is_empty() && !self.client_ended && client_ready {
@@ -2246,7 +2327,7 @@ impl Open {
                     );
                     if !framed.is_empty() {
                         self.bridge_used = true;
-                        match send(&self.bridge, &framed) {
+                        match send(self.bridge.stream(), &framed) {
                             Ok(sent) => self.up.keep(&framed[sent..]),
                             Err(_) => return Step::BackendBroken,
                         }
@@ -2303,13 +2384,13 @@ impl Open {
             }
         }
         if self.client_ended && self.up.is_empty() && !self.bridge_told {
-            // R13 F3: publish EOF and set `bridge_told` ONLY when the write
-            // shutdown is confirmed (`Ok` / `NotConnected`). On an
+            // R13 F3 / R14 M3: publish EOF and set `bridge_told` ONLY when
+            // the write shutdown is confirmed (`Ok` / `NotConnected`). On an
             // unexpected shutdown error the flag stays unpublished and
             // `bridge_told` stays false so the terminal teardown sites route
-            // through `close_bridge_and_mark` / `client_gone` instead of
-            // assuming the bridge write side is at EOF.
-            if shutdown_bridge_write(&self.bridge, &self.gate) {
+            // through dropping the final `Arc<BridgeHandle>` / `client_gone`
+            // instead of assuming the bridge write side is at EOF.
+            if shutdown_bridge_write(self.bridge.stream(), &self.gate) {
                 self.bridge_told = true;
             }
         }
@@ -2339,7 +2420,7 @@ struct Tail {
 /// The client is gone: its bridge is read and dropped until tiny_http ends
 /// it (module doc).
 struct Drain {
-    bridge: Arc<TcpStream>,
+    bridge: Arc<BridgeHandle>,
     key: SocketAddr,
 }
 
@@ -2840,19 +2921,20 @@ impl Drop for Relay {
         for (_, connection) in self.connections.drain() {
             match connection {
                 Connection::Open(open) => {
-                    // R13 F3: synchronous close (final Arc drops the fd)
-                    // BEFORE publishing EOF, then sever.
-                    close_bridge_and_mark(open.bridge, &open.gate);
+                    // R14 M3: dropping the final strong `BridgeHandle` runs
+                    // its Drop — synchronous fd close FIRST, shared EOF flag
+                    // store ONLY THEN — before the gate reaches Severed.
+                    drop(open.bridge);
                     open.gate.sever();
                 }
                 Connection::Upgrading(up) => {
-                    close_bridge_and_mark(up.open.bridge, &up.open.gate);
+                    drop(up.open.bridge);
                     up.open.gate.sever();
                     // The handler waits on `done`; dropping the sender makes
                     // its recv fail and the thread exit.
                 }
                 Connection::Closing(closing) => {
-                    close_bridge_and_mark(closing.open.bridge, &closing.open.gate);
+                    drop(closing.open.bridge);
                     closing.open.gate.sever();
                 }
                 Connection::Rejecting(rejecting) => {
@@ -2862,7 +2944,8 @@ impl Drop for Relay {
                 Connection::Tail(_) => {}
                 Connection::Drain(drain) => {
                     // The gate was already marked/severed in `client_gone`;
-                    // drop the last strong bridge Arc now (close fd).
+                    // drop the last strong bridge handle now (close fd +
+                    // publish EOF via BridgeHandle::Drop).
                     drop(drain.bridge);
                 }
             }
@@ -2999,7 +3082,7 @@ impl Relay {
                     }
                     if !bridge.is_empty() {
                         sources.push(Source::Bridge(id));
-                        fds.push(PollFd::new(&*open.bridge, bridge));
+                        fds.push(PollFd::new(open.bridge.stream(), bridge));
                     }
                 }
                 Connection::Upgrading(up) => {
@@ -3044,7 +3127,7 @@ impl Relay {
                     // byte order strict (same discipline as `Open::turn`).
                     if up.open.down.is_empty() {
                         sources.push(Source::Bridge(id));
-                        fds.push(PollFd::new(&*up.open.bridge, PollFlags::IN));
+                        fds.push(PollFd::new(up.open.bridge.stream(), PollFlags::IN));
                     }
                 }
                 Connection::Closing(closing) => {
@@ -3071,7 +3154,7 @@ impl Relay {
                     }
                     if closing.open.down.is_empty() && !closing.filter.complete() {
                         sources.push(Source::Bridge(id));
-                        fds.push(PollFd::new(&*closing.open.bridge, PollFlags::IN));
+                        fds.push(PollFd::new(closing.open.bridge.stream(), PollFlags::IN));
                     }
                 }
                 Connection::Rejecting(rejecting) => {
@@ -3100,7 +3183,7 @@ impl Relay {
                 }
                 Connection::Drain(drain) => {
                     sources.push(Source::Bridge(id));
-                    fds.push(PollFd::new(&*drain.bridge, PollFlags::IN));
+                    fds.push(PollFd::new(drain.bridge.stream(), PollFlags::IN));
                 }
             }
         }
@@ -3172,14 +3255,18 @@ impl Relay {
         // Frames are small and each is written whole: none waits for more.
         let _ = client.set_nodelay(true);
         let source = self.sources.as_mut().map(Sources::draw).transpose()?;
-        let (bridge, connected) = bridge_to(self.backend, source)?;
-        let _ = bridge.set_nodelay(true);
-        let key = bridge.local_addr()?;
-        // R12 F1/F2: the bridge is shared by the relay state (`Open` then
-        // `Drain`) and the gate's Weak; the Weak never extends its life.
-        let bridge = Arc::new(bridge);
+        let (bridge_stream, connected) = bridge_to(self.backend, source)?;
+        let _ = bridge_stream.set_nodelay(true);
+        let key = bridge_stream.local_addr()?;
+        // R12 F1/F2 / R14 M3: the bridge is shared by the relay state
+        // (`Open` then `Drain`) and the gate's Weak through one
+        // `Arc<BridgeHandle>`; the gate also clones the handle's shared
+        // EOF flag. The Weak never extends the bridge's life, and EOF is
+        // published only after the final handle closes the fd.
+        let bridge_eof = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(BridgeHandle::new(bridge_stream, Arc::clone(&bridge_eof)));
         let id = self.id();
-        let gate = Arc::new(Gate::with_bridge(Arc::downgrade(&bridge)));
+        let gate = Arc::new(Gate::with_bridge(Arc::downgrade(&bridge), bridge_eof));
         self.peers.insert(
             key,
             Client {
@@ -3267,9 +3354,10 @@ impl Relay {
                     self.start_reject(open, &reject.raw, now)
                 } else {
                     self.peers.remove(&open.key);
-                    // R13 F3: close the sole strong bridge Arc synchronously
-                    // (fd closes) and publish EOF BEFORE `ended` severs.
-                    close_bridge_and_mark(open.bridge, &open.gate);
+                    // R14 M3: drop the sole strong bridge handle;
+                    // BridgeHandle::Drop closes the fd synchronously and
+                    // publishes EOF only afterwards, before `ended` severs.
+                    drop(open.bridge);
                     self.ended(open.client, &open.gate, now)
                 }
             }
@@ -3281,11 +3369,11 @@ impl Relay {
                 // deferred raw refusal here could interleave a synthetic 400
                 // after a partial response, and the old blocking flush froze
                 // the loop. Tear the client down with RST and sever its gate.
-                // R13 F3: bridge EOF is published only after the synchronous
-                // close completes.
+                // R13 F3 / R14 M3: bridge EOF is published only after the
+                // final BridgeHandle drop closes the fd synchronously.
                 self.peers.remove(&open.key);
                 reset(open.client);
-                close_bridge_and_mark(open.bridge, &open.gate);
+                drop(open.bridge);
                 open.gate.sever();
                 None
             }
@@ -3313,10 +3401,10 @@ impl Relay {
         // capture both before moving/dropping any `Open` field.
         let stream_deadline = open.deadline;
         let expired = open.expired(Clocks::now());
-        // R13 F3: close the bridge fd synchronously and publish EOF only
-        // after the final strong Arc drops; this precedes every sever /
-        // `ended` path below.
-        close_bridge_and_mark(open.bridge, &open.gate);
+        // R13 F3 / R14 M3: drop the bridge handle; its Drop closes the fd
+        // synchronously and publishes EOF only after that, preceding every
+        // sever / `ended` path below.
+        drop(open.bridge);
         if expired {
             reset(open.client);
             open.gate.sever();
@@ -3379,37 +3467,38 @@ impl Relay {
     /// The client is gone, or is reset here: nothing more reaches it, and
     /// its bridge is drained until tiny_http ends it (module doc).
     ///
-    /// R13 F3 ordering invariant: the bridge write side is shut via
+    /// R13 F3 / R14 M3 ordering invariant: the bridge write side is shut via
     /// [`shutdown_bridge_write`] (which publishes bridge EOF only on
-    /// `Ok`/`NotConnected`) or the bridge `Arc` is closed synchronously via
-    /// [`close_bridge_and_mark`] (EOF published only after the fd closes),
-    /// BEFORE the gate reaches Severed. A serve thread that observes
-    /// `severed() == true` (or calls `ensure_bridge_eof`) can therefore
-    /// release a lazy writer without racing an open bridge. A failed
-    /// shutdown on a connected bridge routes to synchronous close + peer
-    /// removal instead of retaining an un-shut bridge in `Drain`.
+    /// `Ok`/`NotConnected`) or the final `Arc<BridgeHandle>` is dropped
+    /// (its [`BridgeHandle::drop`] closes the fd first and publishes EOF
+    /// only afterwards), BEFORE the gate reaches Severed. A serve thread
+    /// that observes `severed() == true` (or calls `ensure_bridge_eof`) can
+    /// therefore release a lazy writer without racing an open bridge. A
+    /// failed shutdown on a connected bridge routes to synchronous handle
+    /// drop + peer removal instead of retaining an un-shut bridge in
+    /// `Drain`.
     fn client_gone(&mut self, open: Open) -> Option<Connection> {
         reset(open.client);
         if !open.connected {
             // No byte went to tiny_http: it has no request of this client.
             self.peers.remove(&open.key);
-            close_bridge_and_mark(open.bridge, &open.gate);
+            drop(open.bridge);
             open.gate.sever();
             return None;
         }
-        if open.bridge_told || shutdown_bridge_write(&open.bridge, &open.gate) {
+        if open.bridge_told || shutdown_bridge_write(open.bridge.stream(), &open.gate) {
             open.gate.sever();
             Some(Connection::Drain(Drain {
                 bridge: open.bridge,
                 key: open.key,
             }))
         } else {
-            // R13 F3: unexpected shutdown error — never hand an un-shut
-            // bridge to the Drain state. Remove the peer entry (the Drain
-            // poll would have done so), close the bridge fd synchronously,
-            // publish EOF after close, and sever.
+            // R13 F3 / R14 M3: unexpected shutdown error — never hand an
+            // un-shut bridge to the Drain state. Remove the peer entry (the
+            // Drain poll would have done so), drop the bridge handle (fd
+            // close + EOF publish in Drop order), and sever.
             self.peers.remove(&open.key);
-            close_bridge_and_mark(open.bridge, &open.gate);
+            drop(open.bridge);
             open.gate.sever();
             None
         }
@@ -3444,7 +3533,7 @@ impl Relay {
     }
 
     fn drain(&mut self, drain: Drain) -> Option<Connection> {
-        match (&*drain.bridge).read(&mut self.scratch) {
+        match drain.bridge.stream().read(&mut self.scratch) {
             Ok(read) if read > 0 => Some(Connection::Drain(drain)),
             Err(error) if not_now(&error) => Some(Connection::Drain(drain)),
             // tiny_http ended it (or it failed): its entry goes with it.
@@ -3701,7 +3790,7 @@ impl Relay {
         // shutdown routes through the full `client_gone` teardown (which
         // synchronously closes and marks the bridge) and answers the begin
         // with `Err(())`; the handler then takes its own error path.
-        if !open.bridge_told && !shutdown_bridge_write(&open.bridge, &open.gate) {
+        if !open.bridge_told && !shutdown_bridge_write(open.bridge.stream(), &open.gate) {
             let _ = self.client_gone(open);
             let _ = ack_tx.send(Err(()));
             return;
@@ -3750,7 +3839,7 @@ impl Relay {
         // Read more bridge bytes only with nothing queued and until the
         // sentinel has been consumed.
         if closing.open.down.is_empty() && !closing.filter.complete() && bridge_ready {
-            match (&*closing.open.bridge).read(&mut self.scratch) {
+            match closing.open.bridge.stream().read(&mut self.scratch) {
                 Ok(0) => {
                     // tiny_http ended the bridge before the marker arrived:
                     // the terminal response is incomplete on the wire.
@@ -3783,13 +3872,14 @@ impl Relay {
         // and close the real client in order (write shutdown + LINGER tail).
         if closing.filter.complete() && closing.open.down.is_empty() {
             if !closing.open.bridge_told
-                && !shutdown_bridge_write(&closing.open.bridge, &closing.open.gate)
+                && !shutdown_bridge_write(closing.open.bridge.stream(), &closing.open.gate)
             {
-                // R13 F3: the write shutdown failed with an unexpected error.
-                // Close the bridge fd synchronously (publishing EOF only after
-                // the close) and end the real client in order; never hand an
-                // un-shut bridge to the Drain state.
-                close_bridge_and_mark(closing.open.bridge, &closing.open.gate);
+                // R13 F3 / R14 M3: the write shutdown failed with an
+                // unexpected error. Drop the bridge handle synchronously
+                // (BridgeHandle::Drop closes the fd first and publishes EOF
+                // only afterwards) and end the real client in order; never
+                // hand an un-shut bridge to the Drain state.
+                drop(closing.open.bridge);
                 return self.ended(
                     closing.open.client,
                     &closing.open.gate,
@@ -3909,7 +3999,7 @@ impl Relay {
         // Read bridge output only with nothing queued to the client, keeping
         // the byte order strict (same discipline as `Open::turn`).
         if up.open.down.is_empty() && bridge_ready {
-            match (&*up.open.bridge).read(&mut self.scratch) {
+            match up.open.bridge.stream().read(&mut self.scratch) {
                 Ok(0) => {
                     // tiny_http ended the bridge before the filtered 101
                     // completed: the upgrade never happened on the wire.
@@ -3975,20 +4065,25 @@ impl Relay {
     /// frozen client→bridge tail). A failed send means the caller timed out
     /// or cancelled: reset the client with SO_LINGER=0 immediately.
     fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> {
-        // R13 F3: take the bridge Arc and gate out of the Open before the
-        // lease handoff. A best-effort write shutdown emits the graceful
-        // FIN; then `close_bridge_and_mark` closes the final strong Arc
-        // synchronously and publishes bridge EOF only AFTER the fd closes.
+        // R13 F3 / R14 M3: take the bridge handle and gate out of the Open
+        // before the lease handoff. A best-effort write shutdown emits the
+        // graceful FIN; then dropping the sole strong `BridgeHandle` runs
+        // its Drop — synchronous fd close FIRST, shared EOF flag store
+        // ONLY AFTER.
         let Open {
             client,
             up: pending_up,
             bridge,
-            gate,
             key,
             ..
         } = up.open;
-        let _ = bridge.shutdown(Shutdown::Write);
-        close_bridge_and_mark(bridge, &gate);
+        let _ = bridge.stream().shutdown(Shutdown::Write);
+        drop(bridge);
+        // The `Open.gate` Arc is dropped with the un-named remainder of the
+        // partial destructuring; the SAME `Arc<Gate>` stays alive through the
+        // PeerTable's `TransportAbort` (inserted at `admit`), and the EOF flag
+        // it shares with the dropped handle is now published by
+        // `BridgeHandle::drop` after the fd close.
         self.peers.remove(&key);
         let trailing = pending_up.bytes[pending_up.sent..].to_vec();
         let lease = UpgradeLease { client, trailing };
@@ -4006,9 +4101,10 @@ impl Relay {
     /// peer entry, and tell the handler the refusal reason.
     fn upgrade_fail(&mut self, up: Upgrading, reason: UpgradeRefused) -> Option<Connection> {
         reset(up.open.client);
-        // R13 F3: close the bridge fd synchronously and publish EOF only
-        // after the final strong Arc drops, BEFORE the gate sever.
-        close_bridge_and_mark(up.open.bridge, &up.open.gate);
+        // R13 F3 / R14 M3: drop the bridge handle; its Drop closes the fd
+        // synchronously and publishes EOF only afterwards, BEFORE the gate
+        // sever.
+        drop(up.open.bridge);
         up.open.gate.sever();
         self.peers.remove(&up.open.key);
         let _ = up.done.send(UpgradeOutcome::Refused(reason));
@@ -4023,18 +4119,18 @@ impl Relay {
     fn finish(&mut self, mut open: Open, last: &[u8], now: Instant) -> Option<Connection> {
         let in_order = open.connected
             && open.down.is_empty()
-            && !unread(&open.bridge, &mut self.scratch)
+            && !unread(open.bridge.stream(), &mut self.scratch)
             && matches!(send(&open.client, last), Ok(sent) if sent == last.len());
         if !in_order {
             return self.client_gone(open);
         }
-        if !open.bridge_told && !shutdown_bridge_write(&open.bridge, &open.gate) {
-            // R13 F3: unexpected shutdown failure — remove the peer entry,
-            // close the bridge synchronously and publish EOF after close,
-            // then close/sever the client in order. Never enter Drain with
-            // an un-shut bridge.
+        if !open.bridge_told && !shutdown_bridge_write(open.bridge.stream(), &open.gate) {
+            // R13 F3 / R14 M3: unexpected shutdown failure — remove the peer
+            // entry, drop the bridge handle (fd close + EOF publish in Drop
+            // order), then close/sever the client in order. Never enter
+            // Drain with an un-shut bridge.
             self.peers.remove(&open.key);
-            close_bridge_and_mark(open.bridge, &open.gate);
+            drop(open.bridge);
             return self.ended(open.client, &open.gate, now);
         }
         open.bridge_told = true;
