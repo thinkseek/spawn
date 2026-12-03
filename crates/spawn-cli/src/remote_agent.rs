@@ -735,7 +735,19 @@ fn confirm_hot_adopt_live(progress: &RemoteJobProgress, now_confirm_ms: i64) -> 
 /// attendance binding. Every error here is returned BEFORE the SQL recover
 /// call; `spawn_remote_job_recover` repeats the cell/attendance check as the
 /// backstop and returns `ineligible_target` on any mismatch.
-#[allow(clippy::too_many_arguments)] // identity + cell/engine/attendance/exclusion context of one recovery
+///
+/// R7-1 (P1): `currently_leased_origin` is the node id the OLD JOB ITSELF
+/// currently leases (its `RemoteJobProgress::Leased` holder, when that holder
+/// is the checkpoint/origin). That live lease occupies one of the origin's
+/// engine slots, so a beat echoing the lease advertises `free_engine_slots ==
+/// 0` on a one-slot-left cell. The occupied slot is credited back to that
+/// exact origin candidate (`free_engine_slots.max(1)`) BEFORE ranking, so the
+/// gate reaches the SQL `require_lease_expired` guard — which decides
+/// fence-vs-`lease_still_live` under the row lock — instead of rejecting the
+/// holding origin as `NoEligibleNode`/ineligible before SQL. The credit is
+/// applied ONLY to the exact holding node; any other node keeps its advertised
+/// slots and a genuinely full non-holding node is still strictly rejected.
+#[allow(clippy::too_many_arguments)] // identity + cell/engine/attendance/exclusion/lease-credit context of one recovery
 fn resolve_explicit_recovery_target(
     nodes: &[NodeV1],
     wanted: &str,
@@ -745,6 +757,7 @@ fn resolve_explicit_recovery_target(
     attendance: Attendance<'_>,
     base_commit: Option<&str>,
     excluded_nodes: &[String],
+    currently_leased_origin: Option<&str>,
 ) -> Result<String, String> {
     let node = nodes
         .iter()
@@ -774,8 +787,16 @@ fn resolve_explicit_recovery_target(
              {old_job_id} after a prior host fault; refusing to recover onto it"
         ));
     }
-    let candidate = node_v1_to_candidate(node, engine)
+    let mut candidate = node_v1_to_candidate(node, engine)
         .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+    // R7-1: the old job's own live lease occupies this origin's last engine
+    // slot. Credit that one held slot so the closed rank gate (which requires
+    // `free_engine_slots > 0` for a NEW placement) admits the lease-holding
+    // origin and the seam can reach the SQL renewal guard. Every other gate
+    // above and inside `rank_nodes_for_agent` is unchanged.
+    if currently_leased_origin == Some(node_id.as_str()) {
+        candidate.free_engine_slots = candidate.free_engine_slots.max(1);
+    }
     let ranked = rank_nodes_for_agent(&[candidate], engine, attendance, base_commit, None);
     if ranked.is_empty() {
         return Err(format!(
@@ -848,6 +869,14 @@ pub(crate) fn recover_report(
     store: &PostgresStore,
     args: &RecoverArgs,
 ) -> Result<RecoverReport, String> {
+    // R7-2 (P2): validate the required `--job-id` BEFORE sampling the
+    // ledger clock (or touching the database at all). A missing id is a pure
+    // usage error and must always surface the usage text cleanly — even when
+    // `spawn_now_ms()` / the ledger connection would fail first. The seam
+    // repeats the same guard for its direct test callers.
+    if args.job_id.is_none() {
+        return Err(format!("--job-id is required\n{USAGE}"));
+    }
     // R5-1/R6-1B: sample the ledger clock BEFORE the job read. The health gate
     // must judge the row against a clock taken no later than the read;
     // otherwise a renewal committing between the clock sample and the read
@@ -961,7 +990,7 @@ fn recover_report_with_confirm(
                 .is_none_or(|id| !excluded.iter().any(|excluded_id| excluded_id == id))
         })
         .collect();
-    let candidates: Vec<NodeCandidate> = cell_nodes
+    let mut candidates: Vec<NodeCandidate> = cell_nodes
         .iter()
         .filter_map(|node| node_v1_to_candidate(node, engine))
         .collect();
@@ -971,6 +1000,34 @@ fn recover_report_with_confirm(
         .map(|checkpoint| checkpoint.node_id.as_str())
         .or_else(|| old_job.progress.node_id())
         .unwrap_or_default();
+    // R7-1 (P1): `old_job` ITSELF currently holds a lease on `origin_id` —
+    // this job is the occupant of one of the origin's engine slots, so a beat
+    // echoing its live lease can advertise `free_engine_slots == 0` even on a
+    // healthy 1-node cell. The slot credit follows the HOLDING job: apply
+    // `free_engine_slots.max(1)` to that exact candidate BEFORE planning
+    // (both the initial classification plan and the R6-1B downgrade re-plan),
+    // so an unattended or native-less job on a full cell reaches the SQL
+    // `require_lease_expired` guard instead of failing `NoEligibleNode`
+    // before SQL checks the renewed lease. The same credit is passed to
+    // `resolve_explicit_recovery_target` for an explicit `--target-node`.
+    // Any OTHER node (`node_id != currently_leased_origin`) or any non-Leased
+    // job (`None`) keeps its exact advertised slots, so `free_engine_slots ==
+    // 0` on a non-holding node is still strictly rejected by the rank gate.
+    let currently_leased_origin: Option<&str> = match &old_job.progress {
+        // `origin_id` is a borrowed `&str` (the checkpoint node id or the
+        // progress accessor); match ergonomics bind the Leased field as
+        // `node_id: &String`, so `node_id == origin_id` is the standard
+        // `&String` vs `&str` value comparison and is clippy `op_ref`-clean.
+        RemoteJobProgress::Leased { node_id, .. } if node_id == origin_id => Some(node_id.as_str()),
+        _ => None,
+    };
+    if let Some(leased_origin) = currently_leased_origin {
+        for candidate in &mut candidates {
+            if candidate.node_id == leased_origin {
+                candidate.free_engine_slots = candidate.free_engine_slots.max(1);
+            }
+        }
+    }
     // Health is read from the full node table (the origin row is unique by
     // id); only the ranking candidates are cell/exclusion-scoped above.
     // R4-1: the liveness conjunction is evaluated against the Postgres ledger
@@ -1103,6 +1160,7 @@ fn recover_report_with_confirm(
             attendance,
             old_job.base_commit.as_deref(),
             excluded,
+            currently_leased_origin,
         )?),
         None => None,
     };
@@ -5848,5 +5906,344 @@ mod tests {
             events_c, 0,
             "lease_still_live performs no recovery write/event"
         );
+    }
+
+    /// R7-1 (PR#400 R7 P1): when the OLD JOB ITSELF holds the origin's last
+    /// engine slot (a zero-free beat echoing its live lease), the R6-1B
+    /// confirmation can fail on injected clocks while the real row is renewed
+    /// and live. The seam must credit the holding origin's occupied slot in
+    /// BOTH the planner candidates and `resolve_explicit_recovery_target`, so
+    /// an explicit `--target-node <origin>` passes the closed rank gate and
+    /// the SQL `require_lease_expired` guard answers `lease_still_live` ->
+    /// `Adopted` with zero fencing and zero successors. A non-holding
+    /// zero-slot peer is still rejected before SQL, and a cross-cell origin
+    /// is still refused by the cell gate.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r7_cli_same_origin_zero_slots_reaches_sql_renewal_guard_and_adopts() {
+        // ---- Part 1: the holding origin is the cell's full node; the
+        // zero-free renewal beat advertises `free_engine_slots == 0` because
+        // THIS job occupies the last slot. The injected confirmation sits at
+        // the cached expiry (the strict check fails -> downgrade/re-plan),
+        // while the real row carries a future expiry so SQL's post-lock guard
+        // returns `lease_still_live`. ---------------------------------------
+        let main = Ledger::new("ra400_r7_main");
+        let op = main.node_agent_cell("cli-r7-origin", 141, "c0", 8);
+        let marker_main = "r7-main-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &main.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r7-origin".into(),
+                    "--prompt".into(),
+                    marker_main.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("R7 main attended enqueue"),
+            0
+        );
+        let id = main.job_id_by_prompt(marker_main);
+        let grant = main
+            .store
+            .node_gw_beat(&op, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("R7 main grant beat");
+        assert!(grant.committed, "{}", grant.answer);
+        assert_eq!(r3_grant_pairs(&grant.answer), vec![(id.clone(), 1)]);
+        r3_checkpoint(&main, &op, &id, 1, 1, "r7-main", Some("nat-r7-main-1"));
+        // The live epoch-1 lease occupies the origin's last slot: a zero-free
+        // echo renews and persists `agent_claude.free = 0`.
+        let zero = main
+            .store
+            .node_gw_beat(
+                &op,
+                BOOT,
+                3,
+                &r3_beat(0, &[(id.as_str(), 1)], 16_384),
+                |_| true,
+            )
+            .expect("R7 main zero-free renewal beat");
+        assert!(zero.committed, "{}", zero.answer);
+        assert_eq!(zero.answer["fenced"], json!([]));
+        // The real row is renewed to a future ledger-clock expiry (the
+        // heartbeat-renewed lease the SQL guard must see under the lock).
+        assert_eq!(
+            main.admin()
+                .execute(
+                    "update spawn_remote_jobs \
+                        set lease_expires_ms = spawn_now_ms() + 120000 \
+                      where job_id = $1",
+                    &[&id],
+                )
+                .unwrap(),
+            1
+        );
+        let expires = main.job_row(&id)["lease_expires_ms"]
+            .as_i64()
+            .expect("R7 main live expiry");
+        // The injected pre-read sample is before the cached expiry (initial
+        // HotAdopt classification); the confirmation at exactly the cached
+        // expiry fails the strict `lease_expires_ms > now_confirm` check.
+        let before = expires - 60_000;
+        let args = super::parse_recover_args(&[
+            "--job-id".into(),
+            id.clone(),
+            "--target-node".into(),
+            "cli-r7-origin".into(),
+            "--json".into(),
+        ])
+        .expect("R7 main args");
+        let report = super::recover_report_with_confirm(&main.store, &args, before, Some(expires))
+            .expect("R7 main seam must convert SQL lease_still_live to Adopted");
+        match report {
+            super::RecoverReport::Adopted {
+                plan,
+                node_id,
+                lease_epoch,
+                turn_seq,
+                ..
+            } => {
+                assert_eq!(node_id, op);
+                assert_eq!(lease_epoch, 1);
+                assert_eq!(turn_seq, 1);
+                match plan {
+                    RemoteRecoveryPlan::SameHostHotAdopt {
+                        node_id: plan_node,
+                        lease_epoch: plan_epoch,
+                        turn_seq: plan_turn,
+                        native_session_id,
+                        ..
+                    } => {
+                        assert_eq!(plan_node, op);
+                        assert_eq!(plan_epoch, 1);
+                        assert_eq!(plan_turn, 1);
+                        assert_eq!(native_session_id.as_deref(), Some("nat-r7-main-1"));
+                    }
+                    other => panic!("R7 main expected SQL-paired SameHostHotAdopt, got {other:?}"),
+                }
+            }
+            other => panic!("R7 main expected Adopted via the SQL renewal guard, got {other:?}"),
+        }
+        // Zero fencing and zero successors: the guard returned before any
+        // recovery write; the job is still the live epoch-1 lease on op.
+        assert_eq!(main.successor_count(&id), 0);
+        let row = main.job_row(&id);
+        assert_eq!(row["state"], "leased");
+        assert_eq!(row["lease_epoch"], 1);
+        assert_eq!(row["node_id"], op);
+        let events: i64 = main
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(events, 0, "lease_still_live performs no recovery event");
+
+        // ---- Part 2: a DIFFERENT node that also advertises zero free slots
+        // but does NOT hold the old job gets NO slot credit: the explicit
+        // rank gate rejects it before any SQL call. The job is enqueued
+        // unattended (no `--attendance attended`) but pinned at enqueue to
+        // the holding origin uo (the same deterministic grant shape as
+        // R4-2), so its epoch-1 lease lands on uo; the recovery request then
+        // names the FULL PEER uz. With unattended attendance the runtime-2
+        // gate stays open for the Linux probed peer and the empty rank is
+        // specifically the `free_engine_slots > 0` rule. --------------------
+        let other = Ledger::new("ra400_r7_other");
+        let uo = other.node_agent_cell("cli-r7u-origin", 145, "c0", 8);
+        let uz = other.node_agent_cell("cli-r7u-full", 146, "c0", 0);
+        assert_ne!(uo, uz, "the two cell peers must be distinct nodes");
+        let marker_other = "r7u-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &other.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--target-node".into(),
+                    "cli-r7u-origin".into(),
+                    "--prompt".into(),
+                    marker_other.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("R7 other unattended enqueue pinned to the holding origin"),
+            0
+        );
+        let uid = other.job_id_by_prompt(marker_other);
+        // The pinned enqueue target is uo; its seq-2 grant beat places the
+        // unattended job there at lease epoch 1. An unattended agent job costs
+        // one `agent_claude` slot PLUS 32 GiB of L0 tmpfs (`cost`
+        // `{"agent_claude":1,"tmpfs_mb":32768}`), so the grant beat must
+        // advertise enough tmpfs free (the attended Parts 1/3 carry no tmpfs
+        // cost and can use the small 16 GiB probe budget).
+        let grant_u = other
+            .store
+            .node_gw_beat(&uo, BOOT, 2, &r3_beat(8, &[], 1_048_576), |_| true)
+            .expect("R7 other grant beat");
+        assert_eq!(r3_grant_pairs(&grant_u.answer), vec![(uid.clone(), 1)]);
+        r3_checkpoint(&other, &uo, &uid, 1, 1, "r7u", None);
+        // The holding origin's own lease fills its last slot: zero-free echo
+        // (the agent_claude free=0 is what the recovery rank reads; the ample
+        // tmpfs budget keeps the beat a coherent ready probe).
+        let zero_u = other
+            .store
+            .node_gw_beat(
+                &uo,
+                BOOT,
+                3,
+                &r3_beat(0, &[(uid.as_str(), 1)], 1_048_576),
+                |_| true,
+            )
+            .expect("R7 other origin zero beat");
+        assert!(zero_u.committed, "{}", zero_u.answer);
+        assert_eq!(zero_u.answer["fenced"], json!([]));
+        let args_other = super::parse_recover_args(&[
+            "--job-id".into(),
+            uid.clone(),
+            "--target-node".into(),
+            "cli-r7u-full".into(),
+            "--json".into(),
+        ])
+        .expect("R7 other args");
+        let other_err = super::recover_report(&other.store, &args_other)
+            .expect_err("a non-holding zero-slot node must be rejected before SQL");
+        assert!(
+            other_err.contains("not an eligible recovery target"),
+            "expected the closed rank-gate rejection, got: {other_err}"
+        );
+        assert!(
+            other_err.contains("cli-r7u-full"),
+            "the rejection must name the requested peer: {other_err}"
+        );
+        assert_eq!(other.successor_count(&uid), 0);
+        let other_events: i64 = other
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(other_events, 0, "the pre-SQL rejection writes no event");
+        assert_eq!(other.job_row(&uid)["state"], "leased");
+
+        // ---- Part 3: a cross-cell re-enrollment of the named origin is
+        // still refused by the cell gate BEFORE the slot credit/rank. ------
+        let cross = Ledger::new("ra400_r7_cross");
+        let co = cross.node_agent_cell("cli-r7-cross-op", 147, "c0", 8);
+        let marker_cross = "r7-cross-marker-0001";
+        assert_eq!(
+            super::run_enqueue(
+                &cross.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-r7-cross-op".into(),
+                    "--prompt".into(),
+                    marker_cross.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("R7 cross attended enqueue"),
+            0
+        );
+        let cid = cross.job_id_by_prompt(marker_cross);
+        let grant_c = cross
+            .store
+            .node_gw_beat(&co, BOOT, 2, &r3_beat(8, &[], 16_384), |_| true)
+            .expect("R7 cross grant beat");
+        assert_eq!(r3_grant_pairs(&grant_c.answer), vec![(cid.clone(), 1)]);
+        r3_checkpoint(&cross, &co, &cid, 1, 1, "r7-cross", Some("nat-r7-cross-1"));
+        let zero_c = cross
+            .store
+            .node_gw_beat(
+                &co,
+                BOOT,
+                3,
+                &r3_beat(0, &[(cid.as_str(), 1)], 16_384),
+                |_| true,
+            )
+            .expect("R7 cross zero beat");
+        assert!(zero_c.committed, "{}", zero_c.answer);
+        assert_eq!(zero_c.answer["fenced"], json!([]));
+        assert_eq!(
+            cross
+                .admin()
+                .execute(
+                    "update spawn_node_state set cell_id = 'c-other' where node_id = $1",
+                    &[&co],
+                )
+                .unwrap(),
+            1
+        );
+        let cross_err = super::recover_report(
+            &cross.store,
+            &super::parse_recover_args(&[
+                "--job-id".into(),
+                cid.clone(),
+                "--target-node".into(),
+                "cli-r7-cross-op".into(),
+                "--json".into(),
+            ])
+            .expect("R7 cross args"),
+        )
+        .expect_err("a cross-cell explicit origin must be refused");
+        assert!(
+            cross_err.contains("recovery cannot cross cells"),
+            "expected the cross-cell rejection, got: {cross_err}"
+        );
+        assert_eq!(cross.successor_count(&cid), 0);
+        let cross_events: i64 = cross
+            .admin()
+            .query_one(
+                "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(cross_events, 0);
+    }
+
+    /// R7-2 (PR#400 R7 P2): `recover_report` validates the required
+    /// `--job-id` and returns the usage error BEFORE sampling the ledger
+    /// clock. The missing-id contract is asserted through the production
+    /// wrapper with an empty parsed argument set and the default args.
+    #[test]
+    fn r7_recover_missing_job_id_is_usage_error_before_clock() {
+        let ledger = Ledger::new("ra400_r7_nojob");
+        let empty_args = super::parse_recover_args(&[]).expect("empty args parse");
+        assert!(empty_args.job_id.is_none());
+        let err = super::recover_report(&ledger.store, &empty_args)
+            .expect_err("missing --job-id must be a usage error");
+        assert!(
+            err.contains("--job-id is required"),
+            "expected the required-job-id message, got: {err}"
+        );
+        assert!(
+            err.contains(super::USAGE),
+            "the usage text must accompany the error, got: {err}"
+        );
+        let default_err = super::recover_report(&ledger.store, &super::RecoverArgs::default())
+            .expect_err("default RecoverArgs lacks a job id");
+        assert!(default_err.contains("--job-id is required"));
     }
 }
