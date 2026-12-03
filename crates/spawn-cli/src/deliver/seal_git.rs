@@ -13,17 +13,24 @@
 //! checked against the contract's path-only invariants
 //! ([`super::invariants`]). Its `touched` paths are the tree diff from
 //! where the returned head meets the source's main to the head, without
-//! Spawn's own `.spawn/` files.
+//! the handoff itself (the one file its agent is told to commit); every
+//! other path under `.spawn/` answers to the contract like any other.
 //!
 //! Every git run goes through [`crate::sources::controller_git`], reads
-//! only, and runs under a hold of the mirror ([`remote_report`]).
+//! only, runs under a hold of the mirror ([`remote_report`]), and is
+//! bounded twice over: its output is read within a cap and it is stopped
+//! at the collection's deadline ([`git_bytes`], [`stream_blob`]), so a
+//! huge tree or a stalled git leaves the pass instead of holding it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Instant;
+use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
 use spawn_core::coord::{
@@ -41,32 +48,159 @@ use super::seal::{
 use super::stub::HANDOFF;
 use crate::coord_cli::cas::ContextCas;
 
-/// Where Spawn's own files are in a workspace: never a task's work.
-const SPAWN_DIR: &str = ".spawn/";
-
 /// How much of a blob is read from git at a time.
 const CHUNK: usize = 64 * 1024;
 
+/// How much one path's listing (`git ls-tree` of a single path, or a
+/// `merge-base`) may hand back.
+const LISTING_BYTES_CAP: usize = 64 * 1024;
+
+/// How many bytes of changed paths one return may hand back
+/// (`git diff-tree`): a larger diff is refused to its worker, never read.
+const DIFF_TREE_BYTES_CAP: usize = 4 * 1024 * 1024;
+
+/// How much of a git run's standard error is kept for its message.
+const STDERR_BYTES_CAP: usize = 16 * 1024;
+
+/// How often a bounded git run is looked in on.
+const POLL: Duration = Duration::from_millis(5);
+
+/// What a bounded git read handed back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Bounded {
+    /// Its whole output, within the cap it was read under.
+    Read(Vec<u8>),
+    /// More than that cap: the output is not kept, and git was stopped.
+    Over,
+}
+
+impl Bounded {
+    /// The output, where more than the cap is the host's own error (a
+    /// listing, a blob): only a return's changed paths are refused for it.
+    fn whole(self, what: &str, cap: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Read(bytes) => Ok(bytes),
+            Self::Over => Err(format!("git {what} wrote more than {cap} bytes")),
+        }
+    }
+}
+
+/// `child` stopped and reaped: what a run that may not go on does with it.
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `reader` read to its end, at most `cap` bytes; `over` is set, and
+/// reading stops, past that. What was read.
+fn read_capped(mut reader: impl std::io::Read, cap: usize, over: &AtomicBool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return bytes,
+            Ok(read) => {
+                if bytes.len() + read > cap {
+                    over.store(true, Ordering::Relaxed);
+                    return bytes;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return bytes,
+        }
+    }
+}
+
+/// How a bounded git run ended.
+enum Ended {
+    /// It ended on its own, with this status.
+    Status(std::process::ExitStatus),
+    /// It wrote past its cap and was stopped.
+    Over,
+    /// It ran past the deadline and was stopped.
+    TimedOut,
+}
+
 /// `git --literal-pathspecs --git-dir <mirror> <arguments>`, as the
-/// controller runs git: its stdout, whole; a git that could not run or
-/// ended without success is an error.
-fn git_bytes(mirror: &Path, arguments: &[&str]) -> Result<Vec<u8>, String> {
-    let output = crate::sources::controller_git()
+/// controller runs git: its stdout within `cap` bytes, read until
+/// `deadline`. A git that could not run, ended without success, or ran
+/// past the deadline (stopped there, as is one with no time left to start)
+/// is an error; more than `cap` bytes is [`Bounded::Over`], git stopped
+/// there too. Neither its output nor its standard error is ever held
+/// unbounded, and no run outlives the deadline the collection gave it.
+fn git_bytes(
+    mirror: &Path,
+    arguments: &[&str],
+    cap: usize,
+    deadline: Instant,
+) -> Result<Bounded, String> {
+    let named = arguments.first().copied().unwrap_or_default();
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "git {named} in {} is not started: its deadline has passed",
+            mirror.display()
+        ));
+    }
+    let mut child = crate::sources::controller_git()
         .arg("--literal-pathspecs")
         .arg("--git-dir")
         .arg(mirror)
         .args(arguments)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("run git: {error}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(format!(
-            "git {} in {}: {}",
-            arguments.first().copied().unwrap_or_default(),
+    let over = Arc::new(AtomicBool::new(false));
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        stop(&mut child);
+        return Err(format!("git {named} gave no output"));
+    };
+    // Both pipes are drained on threads of their own, each within a cap, so
+    // a git that writes more than it may neither fills this process nor
+    // blocks on a pipe nobody reads.
+    let reading = {
+        let over = Arc::clone(&over);
+        std::thread::spawn(move || read_capped(stdout, cap, &over))
+    };
+    let failing =
+        std::thread::spawn(move || read_capped(stderr, STDERR_BYTES_CAP, &AtomicBool::new(false)));
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ended::Status(status),
+            Ok(None) => {}
+            Err(error) => {
+                stop(&mut child);
+                return Err(format!("wait for git {named}: {error}"));
+            }
+        }
+        if over.load(Ordering::Relaxed) {
+            stop(&mut child);
+            break Ended::Over;
+        }
+        if Instant::now() >= deadline {
+            stop(&mut child);
+            break Ended::TimedOut;
+        }
+        std::thread::sleep(POLL);
+    };
+    let output = reading.join().unwrap_or_default();
+    let failure = failing.join().unwrap_or_default();
+    match ended {
+        Ended::TimedOut => Err(format!(
+            "git {named} in {} ran past its deadline",
+            mirror.display()
+        )),
+        Ended::Over => Ok(Bounded::Over),
+        // A run stopped for its cap may still be reaped as ended: the cap
+        // answers before the status does.
+        Ended::Status(_) if over.load(Ordering::Relaxed) => Ok(Bounded::Over),
+        Ended::Status(status) if status.success() => Ok(Bounded::Read(output)),
+        Ended::Status(_) => Err(format!(
+            "git {named} in {}: {}",
             mirror.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+            String::from_utf8_lossy(&failure).trim()
+        )),
     }
 }
 
@@ -76,14 +210,20 @@ fn fits(size: u64, cap: usize) -> bool {
 }
 
 /// The blob `oid` of `mirror` (`git cat-file blob`) handed to `sink` a
-/// chunk at a time, never held whole: more than `cap` bytes is an error,
-/// git stopped there. The bytes handed.
+/// chunk at a time, never held whole: more than `cap` bytes, or a run past
+/// `deadline`, is an error and git is stopped there. The bytes handed.
 fn stream_blob(
     mirror: &Path,
     oid: &str,
     cap: usize,
+    deadline: Instant,
     mut sink: impl FnMut(&[u8]),
 ) -> Result<usize, String> {
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "git cat-file blob {oid} is not started: its deadline has passed"
+        ));
+    }
     let mut child = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(mirror)
@@ -92,58 +232,87 @@ fn stream_blob(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("run git: {error}"))?;
-    let limit = u64::try_from(cap.saturating_add(1)).unwrap_or(u64::MAX);
-    let streamed = match child.stdout.take() {
-        None => Err("git cat-file gave no output".to_string()),
-        Some(stdout) => {
-            let mut reader = stdout.take(limit);
-            let mut buffer = vec![0u8; CHUNK];
-            let mut total = 0usize;
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break Ok(total),
-                    Ok(read) => {
-                        total += read;
-                        if total > cap {
-                            break Err(format!("blob {oid} is over {cap} bytes"));
-                        }
-                        sink(&buffer[..read]);
+    let Some(stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return Err(format!("git cat-file blob {oid} gave no output"));
+    };
+    // The chunks are read on a thread of their own and handed over one at a
+    // time, so a git that stalls mid-blob is waited for until the deadline
+    // only, never forever, and the sink stays here (it hashes, or holds a
+    // bounded record).
+    let (send, recv) = sync_channel::<Vec<u8>>(2);
+    let pump = std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if send.send(buffer[..read].to_vec()).is_err() {
+                        return;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => break Err(format!("read blob {oid}: {error}")),
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
             }
         }
+    });
+    let mut total = 0usize;
+    let streamed = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Err(format!("git cat-file blob {oid} ran past its deadline"));
+        }
+        match recv.recv_timeout(left) {
+            Ok(chunk) => {
+                total += chunk.len();
+                if total > cap {
+                    break Err(format!("blob {oid} is over {cap} bytes"));
+                }
+                sink(&chunk);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                break Err(format!("git cat-file blob {oid} ran past its deadline"));
+            }
+            Err(RecvTimeoutError::Disconnected) => break Ok(total),
+        }
     };
-    if streamed.is_err() {
-        let _ = child.kill();
-    }
-    let status = child
-        .wait()
-        .map_err(|error| format!("wait for git: {error}"))?;
-    let total = streamed?;
-    if status.success() {
-        Ok(total)
-    } else {
-        Err(format!(
+    // Dropped before the pump is joined: a pump still holding a chunk is
+    // let go rather than waited on.
+    drop(recv);
+    let total = match streamed {
+        Ok(total) => total,
+        Err(why) => {
+            stop(&mut child);
+            let _ = pump.join();
+            return Err(why);
+        }
+    };
+    let status = child.wait();
+    let _ = pump.join();
+    match status.map_err(|error| format!("wait for git: {error}"))? {
+        status if status.success() => Ok(total),
+        status => Err(format!(
             "git cat-file blob {oid} in {}: {status}",
             mirror.display()
-        ))
+        )),
     }
 }
 
 /// The bytes of the blob `oid` of `mirror`, at most `cap` of them.
-fn read_blob(mirror: &Path, oid: &str, cap: usize) -> Result<Vec<u8>, String> {
+fn read_blob(mirror: &Path, oid: &str, cap: usize, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    stream_blob(mirror, oid, cap, |chunk| bytes.extend_from_slice(chunk))?;
+    stream_blob(mirror, oid, cap, deadline, |chunk| {
+        bytes.extend_from_slice(chunk);
+    })?;
     Ok(bytes)
 }
 
 /// The sha256 of the blob `oid` of `mirror` (at most `cap` bytes), streamed:
 /// its bytes are never held.
-fn hash_blob(mirror: &Path, oid: &str, cap: usize) -> Result<Sha256, String> {
+fn hash_blob(mirror: &Path, oid: &str, cap: usize, deadline: Instant) -> Result<Sha256, String> {
     let mut hasher = sha2::Sha256::new();
-    stream_blob(mirror, oid, cap, |chunk| hasher.update(chunk))?;
+    stream_blob(mirror, oid, cap, deadline, |chunk| hasher.update(chunk))?;
     let hex = spawn_core::node_proto::codec::hex(&hasher.finalize());
     format!("sha256:{hex}")
         .parse()
@@ -193,12 +362,15 @@ impl Found {
     }
 }
 
-/// The tree of one commit in a bare mirror.
+/// The tree of one commit in a bare mirror, every git run of it bounded by
+/// the deadline the collection gave.
 pub(crate) struct GitTree<'a> {
     mirror: &'a Path,
     commit: String,
     /// The context store a protected list is read from.
     cas: Option<&'a ContextCas>,
+    /// When every git run of this tree must be over.
+    deadline: Instant,
     /// Every blob hashed, by the sha256 of its bytes: its object id and
     /// size, never its bytes. What [`CommitView::blob_verifies`] vouches
     /// for.
@@ -206,12 +378,19 @@ pub(crate) struct GitTree<'a> {
 }
 
 impl<'a> GitTree<'a> {
-    /// The tree of `commit` in `mirror`, protected lists read from `cas`.
-    pub(crate) fn new(mirror: &'a Path, commit: &str, cas: Option<&'a ContextCas>) -> Self {
+    /// The tree of `commit` in `mirror`, protected lists read from `cas`,
+    /// read until `deadline`.
+    pub(crate) fn new(
+        mirror: &'a Path,
+        commit: &str,
+        cas: Option<&'a ContextCas>,
+        deadline: Instant,
+    ) -> Self {
         Self {
             mirror,
             commit: commit.to_string(),
             cas,
+            deadline,
             blobs: RefCell::new(BTreeMap::new()),
         }
     }
@@ -221,7 +400,10 @@ impl<'a> GitTree<'a> {
         let listed = git_bytes(
             self.mirror,
             &["ls-tree", "-l", "-z", &self.commit, "--", path],
-        )?;
+            LISTING_BYTES_CAP,
+            self.deadline,
+        )?
+        .whole("ls-tree", LISTING_BYTES_CAP)?;
         for line in listed
             .split(|byte| *byte == 0)
             .filter(|line| !line.is_empty())
@@ -303,7 +485,7 @@ impl<'a> GitTree<'a> {
             .get(digest)
             .cloned()
             .ok_or_else(|| format!("{digest} was not read from {}", self.commit))?;
-        read_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES)
+        read_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES, self.deadline)
     }
 
     /// The bytes of the file at `path` (at most [`MAX_SEAL_BLOB_BYTES`]);
@@ -312,7 +494,7 @@ impl<'a> GitTree<'a> {
     pub(crate) fn read_file(&self, path: &RepoPath) -> Result<Option<Vec<u8>>, String> {
         match self.find(path)? {
             Some(Found::File { oid, size }) if fits(size, MAX_SEAL_BLOB_BYTES) => {
-                read_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES).map(Some)
+                read_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES, self.deadline).map(Some)
             }
             Some(Found::File { size, .. }) => Err(format!(
                 "`{path}` is {size} bytes, over {MAX_SEAL_BLOB_BYTES}"
@@ -333,7 +515,7 @@ impl CommitView for GitTree<'_> {
                 Some(Entry::Oversized(size))
             }
             Some(Found::File { oid, size }) => {
-                let digest = hash_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES)?;
+                let digest = hash_blob(self.mirror, &oid, MAX_SEAL_BLOB_BYTES, self.deadline)?;
                 self.blobs.borrow_mut().insert(digest, (oid, size));
                 Some(Entry::Blob(digest))
             }
@@ -374,8 +556,14 @@ impl Sources for GitTree<'_> {
 /// Where `head` meets the source's main in `mirror` (`git merge-base`):
 /// what a returned head's changes are measured from, so main's own moves
 /// and earlier merges of it are never the task's.
-fn meets_main(mirror: &Path, head: &str) -> Result<String, String> {
-    let found = git_bytes(mirror, &["merge-base", "refs/heads/main", head])?;
+fn meets_main(mirror: &Path, head: &str, deadline: Instant) -> Result<String, String> {
+    let found = git_bytes(
+        mirror,
+        &["merge-base", "refs/heads/main", head],
+        LISTING_BYTES_CAP,
+        deadline,
+    )?
+    .whole("merge-base", LISTING_BYTES_CAP)?;
     let commit = String::from_utf8_lossy(&found).trim().to_string();
     if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(commit)
@@ -436,14 +624,14 @@ pub(crate) fn remote_report(
     let cas = context_store(root).ok();
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
         .map_err(|error| error.to_string())?;
-    let turn = GitTree::new(mirror, head, cas.as_ref());
-    let delivered = GitTree::new(mirror, base, None);
+    let turn = GitTree::new(mirror, head, cas.as_ref(), deadline);
+    let delivered = GitTree::new(mirror, base, None, deadline);
     let draft = match fresh_draft(&turn, &delivered)? {
         Ok(draft) => draft,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
-    let from = meets_main(mirror, head)?;
-    let touched = match touched(mirror, &from, head)? {
+    let from = meets_main(mirror, head, deadline)?;
+    let touched = match touched(mirror, &from, head, DIFF_TREE_BYTES_CAP, deadline)? {
         Ok(touched) => touched,
         Err(why) => return Ok(RemoteReport::Refused(why)),
     };
@@ -458,7 +646,7 @@ pub(crate) fn remote_report(
         Err(SealRefusal::Store(error)) => return Err(error),
         Err(refusal) => return Ok(RemoteReport::Refused(refusal.describe())),
     };
-    let since = GitTree::new(mirror, &from, cas.as_ref());
+    let since = GitTree::new(mirror, &from, cas.as_ref(), deadline);
     let added = invariants::added(&packet.touched, &turn, &since)?;
     let violations = invariants::check(&contracted.contract, &packet.touched, &added, &turn);
     if !violations.is_empty() {
@@ -486,25 +674,19 @@ pub(crate) fn remote_report(
 
 /// The draft `turn` (the returned commit) holds as `.spawn/handoff.json`,
 /// written for this delivery; why not (`Ok(Err(..))`) when it holds none
-/// there, no file, one over [`RECORD_CAP`] (never read), the very one
-/// `delivered` (the delivery's base) holds (a draft of an earlier turn), or
-/// one that does not parse.
+/// there, no file, one over [`RECORD_CAP`] (never read), the very blob
+/// `delivered` (the delivery's base) holds there (a draft of an earlier
+/// turn, whatever its file mode), or one that does not parse.
 pub(super) fn fresh_draft(
     turn: &GitTree<'_>,
     delivered: &GitTree<'_>,
 ) -> Result<Result<HandoffDraft, String>, String> {
     let (head, base) = (&turn.commit, &delivered.commit);
-    let written = turn.listed(HANDOFF)?;
-    if written.is_some() && written == delivered.listed(HANDOFF)? {
-        return Ok(Err(format!(
-            "`{HANDOFF}` in the returned commit {head} is the one its delivery's base {base} \
-             holds: a contracted task writes its handoff afresh for each delivery"
-        )));
-    }
     let path = RepoPath::new(HANDOFF).map_err(|error| error.to_string())?;
-    let bytes = match turn.find(&path)? {
+    let (oid, bytes) = match turn.find(&path)? {
         Some(Found::File { oid, size }) if fits(size, RECORD_CAP) => {
-            read_blob(turn.mirror, &oid, RECORD_CAP)?
+            let bytes = read_blob(turn.mirror, &oid, RECORD_CAP, turn.deadline)?;
+            (oid, bytes)
         }
         Some(Found::File { size, .. }) => {
             return Ok(Err(format!(
@@ -525,17 +707,32 @@ pub(super) fn fresh_draft(
             )));
         }
     };
+    // The same blob, by object id alone: a draft of an earlier turn stays
+    // one when its file mode changed (`chmod +x`) and its content did not.
+    if matches!(delivered.find(&path)?, Some(Found::File { oid: held, .. }) if held == oid) {
+        return Ok(Err(format!(
+            "`{HANDOFF}` in the returned commit {head} is the one its delivery's base {base} \
+             holds: a contracted task writes its handoff afresh for each delivery"
+        )));
+    }
     Ok(parse_draft(&bytes).map_err(|refusal| refusal.describe()))
 }
 
-/// The paths the commit `head` of `mirror` changes from `from`, never one
-/// under `.spawn/`; `Ok(Err(why))` when one is no repository path.
-fn touched(
+/// The paths the commit `head` of `mirror` changes from `from`, never its
+/// own `.spawn/handoff.json` (the one file a contracted task's agent is
+/// told to commit, so it is no change of the task's own); every other
+/// path under `.spawn/` is the task's like any other, and answers to its
+/// leases, its protected lists and the registry. `Ok(Err(why))` when one
+/// is no repository path, or there are more than `cap` bytes of changed
+/// path names ([`DIFF_TREE_BYTES_CAP`] for a return).
+pub(super) fn touched(
     mirror: &Path,
     from: &str,
     head: &str,
+    cap: usize,
+    deadline: Instant,
 ) -> Result<Result<BTreeSet<RepoPath>, String>, String> {
-    let changed = git_bytes(
+    let read = git_bytes(
         mirror,
         &[
             "diff-tree",
@@ -546,7 +743,20 @@ fn touched(
             from,
             head,
         ],
+        cap,
+        deadline,
     )?;
+    let changed = match read {
+        Bounded::Read(changed) => changed,
+        // Refused to its worker, never read: a return of that many paths
+        // is no task's turn, and a later pass would read it just as far.
+        Bounded::Over => {
+            return Ok(Err(format!(
+                "the returned commit {head} changes more paths than the {cap} bytes of names a \
+                 turn may hand back"
+            )));
+        }
+    };
     let mut touched = BTreeSet::new();
     for name in changed
         .split(|byte| *byte == 0)
@@ -557,7 +767,7 @@ fn touched(
                 "the returned commit {head} changes a path that is not UTF-8"
             )));
         };
-        if text.starts_with(SPAWN_DIR) {
+        if text == HANDOFF {
             continue;
         }
         match RepoPath::new(text) {
@@ -608,6 +818,8 @@ pub(crate) fn feature_slice_at(
 ) -> Option<Record> {
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline).ok()?;
     let path = RepoPath::new(REGISTRY).ok()?;
-    let registry = GitTree::new(mirror, commit, None).read_file(&path).ok()??;
+    let registry = GitTree::new(mirror, commit, None, deadline)
+        .read_file(&path)
+        .ok()??;
     feature_slice(&registry, leases)
 }

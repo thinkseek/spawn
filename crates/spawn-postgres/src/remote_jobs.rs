@@ -2155,7 +2155,10 @@ impl PostgresStore {
     /// checks of a delivery, then `job` (an `agent` job of this task)
     /// queued and `task.delivered` recorded naming it. False, with nothing
     /// queued, when the task is not `assigned` or `revise`, or is no longer
-    /// the task `fence` read (its revision, its worker).
+    /// the task `fence` read (its revision, its worker). A contracted task
+    /// is refused (22023): it goes only through
+    /// [`Self::task_delivered_remote_fenced_contract`], which names the
+    /// contract its context pack was built from.
     pub fn task_delivered_remote(
         &self,
         task: i64,
@@ -2170,7 +2173,8 @@ impl PostgresStore {
     /// publication of such work of the agent's is reserved, or when
     /// `expected_remote_gen` (its [`Self::agent_remote_return_gen`] read
     /// before the job's base was published) is no longer current, since the
-    /// base would be behind that work. `None` asks only the first.
+    /// base would be behind that work. `None` asks only the first. A
+    /// contracted task is refused here too (22023).
     pub fn task_delivered_remote_fenced(
         &self,
         task: i64,
@@ -2186,7 +2190,9 @@ impl PostgresStore {
     /// task's latest contract is still `expected_contract_digest` (the one
     /// its context pack was built from; `Some("")` when the delivery read
     /// no contract), so a contract revised or attached while the job was
-    /// built never goes with a stale pack. `None` asks nothing of it.
+    /// built never goes with a stale pack. `None` asks nothing of it, and
+    /// is refused for a task that has one (22023): a contracted task is
+    /// never delivered unfenced.
     pub fn task_delivered_remote_fenced_contract(
         &self,
         task: i64,

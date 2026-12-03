@@ -669,6 +669,16 @@ fn deliver_remote(
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
     bound_to(store, task, &facts.agent_id, source)?;
+    // Read before the base is published: a return of the agent's recorded
+    // after it makes the base stale, and the delivery is refused; the base
+    // must hold the one recorded now. Sampled before the resident's memory
+    // too: a return sealed between the two is then fenced out by the
+    // generation (the delivery answers false), never quietly missing from
+    // the memory the job carries.
+    let returned = store
+        .agent_remote_return_head(&facts.agent_id)
+        .map_err(|error| format!("task {task}: {error}"))?;
+    let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
     // The task's context (its contract's records, its resident's memory),
     // read before anything is published: a record the context store does
     // not hold refuses the delivery with nothing published or queued.
@@ -680,13 +690,6 @@ fn deliver_remote(
     // merge or baseline publication runs. The final prompt, with the
     // published base's sync block, is built after the base exists.
     task_prompt_with(task, &facts, None, footer)?;
-    // Read before the base is published: a return of the agent's recorded
-    // after it makes the base stale, and the delivery is refused; the base
-    // must hold the one recorded now.
-    let returned = store
-        .agent_remote_return_head(&facts.agent_id)
-        .map_err(|error| format!("task {task}: {error}"))?;
-    let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
     let base = crate::integrate::publish_agent_base(
         root,
         source,

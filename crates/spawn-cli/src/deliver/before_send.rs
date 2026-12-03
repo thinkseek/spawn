@@ -20,6 +20,8 @@
 
 use spawn_core::command::CommandAction;
 
+use spawn_postgres::PostgresStore;
+
 use super::context_files::{materialize_held, verify_records_present};
 use super::mounts::Mount;
 use super::prompts::{Delivery, contracted};
@@ -52,6 +54,7 @@ pub(crate) fn text_len(action: &CommandAction) -> usize {
 /// the delivery: its context could not be written, or would not be by its
 /// start.
 pub(crate) fn prepare(
+    store: Option<&PostgresStore>,
     work: &Work,
     task: Option<i64>,
     action: &mut CommandAction,
@@ -73,7 +76,7 @@ pub(crate) fn prepare(
     };
     let written = match (mount, delivery) {
         (Mount::At(workspace), _) => {
-            materialize_held(workspace, task.id, held, &cas()?)?;
+            materialize_held(workspace, task.id, held, &cas()?, store)?;
             true
         }
         (Mount::Absent, Delivery::Typed) => {
@@ -84,7 +87,7 @@ pub(crate) fn prepare(
             ));
         }
         (Mount::Absent, Delivery::Start | Delivery::Resume) => {
-            verify_records_present(task.id, held, &cas()?)?;
+            verify_records_present(task.id, held, &cas()?, store)?;
             false
         }
         (Mount::Unknown, _) => false,

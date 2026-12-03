@@ -33,7 +33,7 @@ use std::time::{Duration, SystemTime};
 use spawn_core::coord::{Invariant, RECORD_CAP, Sha256};
 use spawn_core::mission::TaskState;
 use spawn_host::tree_path::TreePath;
-use spawn_postgres::HeldContract;
+use spawn_postgres::{HeldContract, PostgresStore};
 
 use super::context_pack::ContextPack;
 use super::mounts::Mounts;
@@ -55,9 +55,13 @@ pub(crate) fn context_store(root: &Path) -> Result<ContextCas, String> {
 /// holds ([`write_held`]), from the host's context store, then unpin
 /// closed tasks' records ([`sweep_pins`]). Returns log lines, of failures
 /// and unpins only.
-pub(crate) fn materialize_contexts(work: &Work, mounts: &Mounts) -> Vec<String> {
+pub(crate) fn materialize_contexts(
+    store: Option<&PostgresStore>,
+    work: &Work,
+    mounts: &Mounts,
+) -> Vec<String> {
     let cas = context_store(mounts.root());
-    let mut lines = write_held(work, mounts, cas.as_ref().map_err(String::as_str));
+    let mut lines = write_held(store, work, mounts, cas.as_ref().map_err(String::as_str));
     match &cas {
         Ok(cas) => lines.extend(sweep_pins(cas, &work.tasks, SystemTime::now())),
         Err(error) if work.tasks.iter().any(|task| task.contract.is_some()) => {
@@ -74,6 +78,7 @@ pub(crate) fn materialize_contexts(work: &Work, mounts: &Mounts) -> Vec<String> 
 /// that holds more than one is left alone, and said. Returns log lines, of
 /// failures only.
 pub(crate) fn write_held(
+    store: Option<&PostgresStore>,
     work: &Work,
     mounts: &Mounts,
     cas: Result<&ContextCas, &str>,
@@ -99,7 +104,7 @@ pub(crate) fn write_held(
         };
         let written = cas
             .map_err(str::to_string)
-            .and_then(|cas| materialize(&workspace, task, cas));
+            .and_then(|cas| materialize(&workspace, task, cas, store));
         if let Err(error) = written {
             lines.push(format!("deliver: task #{} context: {error}", task.id));
         }
@@ -125,11 +130,12 @@ pub(crate) fn materialize(
     workspace: &Path,
     task: &TaskRow,
     cas: &ContextCas,
+    store: Option<&PostgresStore>,
 ) -> Result<(), String> {
     let Some(held) = &task.contract else {
         return Ok(());
     };
-    materialize_held(workspace, task.id, held, cas)
+    materialize_held(workspace, task.id, held, cas, store)
 }
 
 /// Write the context of task `task`, held under `held`, into `workspace`:
@@ -143,8 +149,9 @@ pub(crate) fn materialize_held(
     task: i64,
     held: &HeldContract,
     cas: &ContextCas,
+    store: Option<&PostgresStore>,
 ) -> Result<(), String> {
-    let pack = ContextPack::contracted(task, held, cas)?;
+    let pack = ContextPack::contracted(task, held, cas, store)?;
     for (name, bytes) in pack.entries() {
         write_if_changed(workspace, &format!("{CONTEXT_DIR}/{name}"), &bytes)?;
     }
@@ -159,8 +166,9 @@ pub(crate) fn verify_records_present(
     task: i64,
     held: &HeldContract,
     cas: &ContextCas,
+    store: Option<&PostgresStore>,
 ) -> Result<(), String> {
-    ContextPack::contracted(task, held, cas).map(drop)
+    ContextPack::contracted(task, held, cas, store).map(drop)
 }
 
 /// Write `bytes` as `relative` under `workspace` unless it already holds

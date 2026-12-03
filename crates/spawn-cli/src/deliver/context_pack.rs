@@ -36,7 +36,7 @@ use spawn_core::coord::{
     RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
-use spawn_postgres::{HeldContract, PostgresStore};
+use spawn_postgres::{ContextRecord, HeldContract, PostgresStore};
 
 use super::context_files::{context_store, referenced};
 use crate::coord_cli::cas::ContextCas;
@@ -196,27 +196,22 @@ impl ContextPack {
     /// `task`'s recorded revision first): its contract, the bundle it
     /// names, and every record either names (the contract's own record, its
     /// bundle's and protected lists'; the bundle's facts, decisions and
-    /// protected lists, `bundled`), from `cas`. A record `cas` does not
-    /// hold, or a bundle that is none, is an error: nothing is sent that
-    /// names a file the worker cannot read.
+    /// protected lists, `bundled`), from `cas`. A decision `cas` no longer
+    /// holds is written again from the control log through `store` and
+    /// pinned under the task ([`restored`]); any other record missing, or a
+    /// bundle that is none, is an error: nothing is sent that names a file
+    /// the worker cannot read.
     pub(crate) fn contracted(
         task: i64,
         held: &HeldContract,
         cas: &ContextCas,
+        store: Option<&PostgresStore>,
     ) -> Result<Self, String> {
         held.check(task)?;
-        let fetch = |digest: Sha256, by: &str| -> Result<Vec<u8>, String> {
-            cas.get(&digest)?.ok_or_else(|| {
-                format!(
-                    "the context store does not hold {digest}, which its {by} names: write \
-                     the contract again (`spawn task contract {task} --contract-file <file>`)"
-                )
-            })
-        };
         let contract = held.contract.encode().map_err(|error| error.to_string())?;
         let mut records = BTreeMap::from([(held.digest, contract.clone())]);
         for digest in referenced(held) {
-            records.insert(digest, fetch(digest, "contract")?);
+            records.insert(digest, fetch(cas, digest, "contract", task)?);
         }
         let bundle = held.contract.context.bundle;
         let named = records
@@ -228,7 +223,18 @@ impl ContextPack {
                 format!("{bundle}, the bundle its contract names, is no bundle: {error}")
             })?;
         for digest in named.iter().flat_map(bundled) {
-            records.insert(digest, fetch(digest, "bundle")?);
+            let decision = named
+                .as_ref()
+                .is_some_and(|bundle| bundle.decisions.contains(&digest));
+            let bytes = match cas.get(&digest)? {
+                Some(bytes) => bytes,
+                // A decision is in the log as well as the store: evicted
+                // here, it is written again and pinned, so the worker
+                // reads what its bundle names.
+                None if decision => restored(task, digest, cas, store)?,
+                None => return Err(absent(task, digest, "bundle")),
+            };
+            records.insert(digest, bytes);
         }
         Ok(Self {
             contract: Some(Record {
@@ -310,6 +316,46 @@ impl ContextPack {
     pub(crate) fn archive(&self) -> Result<Vec<u8>, String> {
         ustar(&self.entries())
     }
+}
+
+/// The record `digest` from `cas`, which task `task`'s `by` (its contract,
+/// its bundle) names.
+fn fetch(cas: &ContextCas, digest: Sha256, by: &str, task: i64) -> Result<Vec<u8>, String> {
+    cas.get(&digest)?.ok_or_else(|| absent(task, digest, by))
+}
+
+/// Why a record task `task`'s `by` names is not there.
+fn absent(task: i64, digest: Sha256, by: &str) -> String {
+    format!(
+        "the context store does not hold {digest}, which its {by} names: write the contract \
+         again (`spawn task contract {task} --contract-file <file>`)"
+    )
+}
+
+/// The decision `digest`, written into `cas` again from the control log
+/// through `store` and pinned under task `task`: its canonical bytes. A
+/// digest the log holds as no decision, or no store to read, is an error.
+fn restored(
+    task: i64,
+    digest: Sha256,
+    cas: &ContextCas,
+    store: Option<&PostgresStore>,
+) -> Result<Vec<u8>, String> {
+    let store = store.ok_or_else(|| absent(task, digest, "bundle"))?;
+    let record = store
+        .context_record(&digest)
+        .map_err(|error| format!("read the decision {digest}: {error}"))?;
+    let ContextRecord::Decision(decision) = record.ok_or_else(|| absent(task, digest, "bundle"))?
+    else {
+        return Err(format!("{digest}, which its bundle names, is no decision"));
+    };
+    let bytes = decision.encode().map_err(|error| error.to_string())?;
+    let put = cas.put_bytes(&bytes)?;
+    if put != digest {
+        return Err(format!("the decision {digest} was kept as {put}"));
+    }
+    cas.pin_task(task, &[digest])?;
+    Ok(bytes)
 }
 
 /// The digests `bundle` names whose records a worker may read: its facts,
@@ -521,7 +567,12 @@ pub(crate) fn remote_context(
     }
     let cas = context_store(root);
     let pack = match held {
-        Some(held) => ContextPack::contracted(task, held, cas.as_ref().map_err(String::clone)?)?,
+        Some(held) => ContextPack::contracted(
+            task,
+            held,
+            cas.as_ref().map_err(String::clone)?,
+            Some(store),
+        )?,
         None => ContextPack::default(),
     }
     .with_memory(folded);
