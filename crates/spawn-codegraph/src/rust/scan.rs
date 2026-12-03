@@ -3,12 +3,13 @@
 //! neither hides a bracket.
 
 use super::MAX_NESTING;
+use crate::scaffold::{is_ident_byte, strip_bom};
 
 /// The text a file's tokens start at: after a byte-order mark and, as
 /// `syn::parse_file` does, after a shebang line (`#!` not followed by `[`,
 /// past spaces and comments, which would make it an inner attribute).
 pub(super) fn source_text(text: &str) -> &str {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom(text);
     if let Some(rest) = text.strip_prefix("#!") {
         let bytes = rest.as_bytes();
         let mut at = 0;
@@ -33,7 +34,7 @@ pub(super) fn source_text(text: &str) -> &str {
 /// A file that starts with `#!` is measured with and without its first
 /// line, so no reading of that line can hide brackets after it.
 pub(super) fn bracket_depth(text: &str) -> usize {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom(text);
     let whole = bracket_depth_of(text);
     if text.starts_with("#!") {
         let rest = text.find('\n').map_or("", |newline| &text[newline..]);
@@ -69,10 +70,6 @@ fn bracket_depth_of(text: &str) -> usize {
         }
     }
     deepest
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 fn starts_comment(bytes: &[u8], at: usize) -> bool {

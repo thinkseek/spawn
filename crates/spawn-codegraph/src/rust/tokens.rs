@@ -8,6 +8,13 @@ use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 
 use super::{MAX_NESTING, MAX_SYN_TOKENS};
 
+/// `inner` with its body replaced by `stream`, keeping its delimiter and span.
+fn rebuilt(inner: &proc_macro2::Group, stream: TokenStream) -> TokenTree {
+    let mut emptied = proc_macro2::Group::new(inner.delimiter(), stream);
+    emptied.set_span(inner.span());
+    TokenTree::Group(emptied)
+}
+
 /// The deepest group nesting of lexed tokens, iteratively.
 pub(super) fn group_depth(tokens: &[TokenTree]) -> usize {
     let mut deepest = 0;
@@ -105,9 +112,7 @@ pub(super) fn strip_macro_bodies(
                     let content: Vec<TokenTree> = inner.stream().into_iter().collect();
                     strip_macro_bodies(&content, bodies, attribute, in_attributes)
                 };
-                let mut emptied = proc_macro2::Group::new(inner.delimiter(), stream);
-                emptied.set_span(inner.span());
-                TokenTree::Group(emptied)
+                rebuilt(inner, stream)
             }
             other => other.clone(),
         })
@@ -478,9 +483,7 @@ pub(super) fn hollow_braces(
                     let content: Vec<TokenTree> = inner.stream().into_iter().collect();
                     hollow_braces(&content, holes).into_iter().collect()
                 };
-                let mut emptied = proc_macro2::Group::new(inner.delimiter(), stream);
-                emptied.set_span(inner.span());
-                TokenTree::Group(emptied)
+                rebuilt(inner, stream)
             }
             other => other.clone(),
         })
@@ -516,9 +519,7 @@ pub(super) fn hollow_lists(
         }
         if let TokenTree::Group(inner) = &tokens[at] {
             holes.push((inner.stream(), Body::Elements));
-            let mut emptied = proc_macro2::Group::new(inner.delimiter(), TokenStream::new());
-            emptied.set_span(inner.span());
-            tokens[at] = TokenTree::Group(emptied);
+            tokens[at] = rebuilt(inner, TokenStream::new());
             total -= size;
         }
     }

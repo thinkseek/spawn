@@ -31,6 +31,7 @@ mod manifest;
 pub mod python;
 pub mod resolve;
 pub mod rust;
+mod scaffold;
 
 /// A source file larger than this is not read (listed as skipped).
 pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
@@ -99,11 +100,7 @@ pub mod go {
 
     /// Build/runtime scope attributed to a Go file path.
     pub fn scope_of(path: &str) -> Scope {
-        if is_test_path(path) {
-            Scope::Test
-        } else {
-            Scope::Prod
-        }
+        crate::scaffold::scope(is_test_path(path))
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +128,7 @@ pub mod go {
 
     impl GoLexer {
         fn new(source: &str) -> Self {
-            let trimmed = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+            let trimmed = crate::scaffold::strip_bom(source);
             Self {
                 chars: trimmed.chars().collect(),
                 at: 0,
@@ -140,20 +137,15 @@ pub mod go {
         }
 
         fn peek(&self) -> Option<char> {
-            self.chars.get(self.at).copied()
+            crate::scaffold::peek(&self.chars, self.at)
         }
 
         fn peek_at(&self, offset: usize) -> Option<char> {
-            self.chars.get(self.at + offset).copied()
+            crate::scaffold::peek_at(&self.chars, self.at, offset)
         }
 
         fn bump(&mut self) -> Option<char> {
-            let c = self.peek()?;
-            self.at += 1;
-            if c == '\n' {
-                self.line += 1;
-            }
-            Some(c)
+            crate::scaffold::bump(&self.chars, &mut self.at, &mut self.line)
         }
 
         fn skip_ws_and_comments(&mut self) -> Result<(), String> {
@@ -458,9 +450,7 @@ pub fn wants(path: &str) -> bool {
         || is_go_mod(path)
 }
 
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
+use scaffold::file_name;
 
 /// A `go.mod`, at the root or in a subdirectory.
 pub(crate) fn is_go_mod(path: &str) -> bool {
