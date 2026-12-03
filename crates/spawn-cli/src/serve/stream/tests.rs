@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use spawn_core::event::{EventKind, NewEvent, Source};
-use spawn_core::id::{AgentId, SessionId};
+use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{ConnectOptions, PostgresStore};
 
@@ -21,9 +21,9 @@ use super::super::auth_token::{
 };
 use super::super::transport::BoundServer;
 use super::{
-    Clocks, EmitOutcome, Ended, Frame, Hub, KEEPALIVE, REPLAY_MAX, StreamWindow, TimedWriter,
-    catch_up, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, pump_live_frames,
-    restart, resync, serve_stream, sse_word, stream_head, stream_window,
+    Clocks, EmitOutcome, Ended, Frame, Hub, KEEPALIVE, POLL, PollWait, REPLAY_MAX, StreamWindow,
+    TimedWriter, catch_up, cost, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked,
+    listen, pump_live_frames, restart, resync, serve_stream, sse_word, stream_head, stream_window,
 };
 
 /// The front door production serves through, on a port of its own.
@@ -252,6 +252,128 @@ fn one_listener_fans_each_new_event_out_to_every_stream() {
     assert!(
         frame_with(&two, new, Duration::from_secs(10)).is_some(),
         "the second"
+    );
+    stop.store(true, Ordering::Release);
+    listening.join().expect("the listener ends");
+}
+
+/// Wait at most `within` for a frame of Spawn's own named `event` (no id).
+fn note_with(receive: &super::Subscription, event: &str, within: Duration) -> Option<Arc<Frame>> {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if let Ok(frame) = receive.recv_timeout(Duration::from_millis(100))
+            && frame.id.is_none()
+            && frame.event == event
+        {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// PR #313 round 3: the Hardware board's tokens and dollars are the cost
+/// record's, which the loop's fold writes after the `model.usage` frames.
+/// A fold that changed the record reaches every stream as `event: cost`
+/// (`{}`, no id) after it committed; another schema's fold (the database
+/// is shared) does not.
+#[test]
+fn a_cost_fold_reaches_every_stream_as_a_cost_frame_and_another_schemas_does_not() {
+    let (_schema, store, open) = reader_schema("stream_cost");
+    let hub = Arc::new(Hub::new(64));
+    let one = hub.subscribe();
+    let two = hub.subscribe();
+    let caught = catch_up(&open().expect("reader"), None)
+        .expect("caught up")
+        .1;
+    one.floor(caught);
+    two.floor(caught);
+    let stop = Arc::new(AtomicBool::new(false));
+    let listening = {
+        let (hub, stop, open) = (Arc::clone(&hub), Arc::clone(&stop), Arc::clone(&open));
+        std::thread::spawn(move || listen(&hub, &*open, &|| stop.load(Ordering::Acquire)))
+    };
+    // The listener listens once a live event reaches the streams.
+    let live = append(&store, 1);
+    assert!(frame_with(&one, live, Duration::from_secs(10)).is_some());
+    assert!(frame_with(&two, live, Duration::from_secs(10)).is_some());
+    let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect("the test database");
+    let mut other = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
+    other
+        .execute("select pg_notify('spawn_cost', 'another_schema')", &[])
+        .expect("another schema's fold");
+    assert!(
+        note_with(&one, "cost", Duration::from_secs(1)).is_none(),
+        "another schema's fold is not this server's"
+    );
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_worker_stream").expect("agent"),
+            session_id: SessionId::new("session_worker_stream").expect("session"),
+            execution_id: Some(ExecutionId::for_command(CommandId(1))),
+            source: Source::Claude,
+            source_event_id: Some("usage:msg_stream".to_string()),
+            kind: EventKind::ModelUsage {
+                message_id: "msg_stream".to_string(),
+                model: "model-x".to_string(),
+                at_ms: store.database_now_ms().expect("now"),
+                input_tokens: 15,
+                output_tokens: 0,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        })
+        .expect("a model call");
+    assert_eq!(
+        store
+            .cost_record(
+                &json!({"model-x": {"input": 3, "output": 15, "cache_write": 3.75,
+                                            "cache_read": 0.3}})
+            )
+            .expect("the cost step's fold"),
+        1
+    );
+    for stream in [&one, &two] {
+        let frame = note_with(stream, "cost", Duration::from_secs(10)).expect("the cost frame");
+        assert_eq!(*frame, cost());
+        assert_eq!(frame.render(), "event: cost\ndata: {}\n\n");
+    }
+    stop.store(true, Ordering::Release);
+    listening.join().expect("the listener ends");
+}
+
+/// A fold may commit while the listener cannot listen (its connection
+/// failed while pages streamed, or it had not listened yet), and its
+/// notification is not kept for it: once it listens, every stream gets
+/// one cost frame.
+#[test]
+fn a_listener_that_could_not_listen_while_pages_streamed_sends_a_cost_frame_once_it_does() {
+    let (_schema, _store, open) = reader_schema("stream_deaf");
+    let hub = Arc::new(Hub::new(64));
+    let one = hub.subscribe();
+    let caught = catch_up(&open().expect("reader"), None)
+        .expect("caught up")
+        .1;
+    one.floor(caught);
+    let stop = Arc::new(AtomicBool::new(false));
+    let listening = {
+        let (hub, stop, open) = (Arc::clone(&hub), Arc::clone(&stop), Arc::clone(&open));
+        std::thread::spawn(move || {
+            let failed = AtomicBool::new(false);
+            let flaky = || {
+                if failed.swap(true, Ordering::AcqRel) {
+                    open()
+                } else {
+                    Err("the database restarts".to_string())
+                }
+            };
+            listen(&hub, &flaky, &|| stop.load(Ordering::Acquire));
+        })
+    };
+    let frame = note_with(&one, "cost", Duration::from_secs(10)).expect("a cost frame");
+    assert_eq!(*frame, cost());
+    assert!(
+        note_with(&one, "cost", Duration::from_millis(600)).is_none(),
+        "one, and none while nothing is folded"
     );
     stop.store(true, Ordering::Release);
     listening.join().expect("the listener ends");
@@ -1364,4 +1486,126 @@ fn a_frame_backed_up_at_the_front_door_is_never_passed_on_after_the_deadline() {
         "frame {last} was written in time but reached the page after the deadline"
     );
     assert!(!rest.ends_with("0\r\n\r\n"), "no end in order either");
+}
+
+/// R2-3: a re-page cycle that starts on an empty page waits against ONE
+/// absolute `POLL` deadline. With a simulated clock, cost-only batches arrive
+/// every 20 ms and each pass consumes one partial batch; the cycle must end at
+/// `POLL` (exactly, in the simulation) instead of restarting a fresh 250 ms
+/// wait after every batch. This is the starvation the R2-3 fix removes.
+#[test]
+fn cost_only_batches_cannot_extend_the_poll_beyond_poll_deadline() {
+    use spawn_postgres::Hear;
+
+    let t0 = Instant::now();
+    let mut poll = PollWait::new(true, t0);
+    let mut now = t0;
+    let mut batches = 0usize;
+    loop {
+        let timeout = poll.timeout(now);
+        // A cost-only batch lands after a 20 ms slice, capped by the time
+        // left on the deadline (a real `hear` returns as soon as a notice
+        // arrives).
+        let slice = Duration::from_millis(20).min(timeout);
+        now += slice;
+        let wake = Hear {
+            drained: 1,
+            event_wake: false,
+            cost_changed: true,
+        };
+        if poll.repage_after(&wake, now) {
+            break;
+        }
+        poll.note_drained(wake.drained);
+        batches += 1;
+        assert!(batches < 100, "the deadline loop must terminate");
+    }
+    let elapsed = now.saturating_duration_since(t0);
+    assert_eq!(
+        elapsed, POLL,
+        "continuous cost-only batches must cap the cycle at the absolute POLL"
+    );
+    // Twelve 20 ms partial batches advance the clock to 240 ms; the final
+    // 10 ms slice reaches the 250 ms deadline and ends the cycle.
+    assert_eq!(batches, 12, "one partial batch per 20 ms slice until POLL");
+}
+
+/// R2-3 decision table: an event-log notice or an empty drain ends the cycle
+/// immediately; a partial cost-only batch before the deadline does not; the
+/// absolute deadline ends even cost-only cycles; a non-empty page's first
+/// pass is a zero-timeout drain that always re-pages.
+#[test]
+fn poll_wait_breaks_immediately_on_event_wake_or_empty_drain() {
+    use spawn_postgres::Hear;
+
+    let t0 = Instant::now();
+    let poll = PollWait::new(true, t0);
+    assert!(poll.repage_after(
+        &Hear {
+            drained: 256,
+            event_wake: true,
+            cost_changed: false
+        },
+        t0 + Duration::from_millis(5)
+    ));
+    assert!(poll.repage_after(
+        &Hear {
+            drained: 0,
+            event_wake: false,
+            cost_changed: false
+        },
+        t0 + POLL
+    ));
+    assert!(!poll.repage_after(
+        &Hear {
+            drained: 1,
+            event_wake: false,
+            cost_changed: true
+        },
+        t0 + Duration::from_millis(10)
+    ));
+    assert!(poll.repage_after(
+        &Hear {
+            drained: 1,
+            event_wake: false,
+            cost_changed: true
+        },
+        t0 + POLL + Duration::from_millis(1)
+    ));
+
+    let drain = PollWait::new(false, t0);
+    assert_eq!(drain.timeout(t0), Duration::ZERO);
+    assert!(drain.repage_after(
+        &Hear {
+            drained: 3,
+            event_wake: false,
+            cost_changed: true
+        },
+        t0
+    ));
+}
+
+/// R2-3 timeout transitions: a full `HEAR_BATCH_MAX` batch re-drains at
+/// `ZERO`; a partial batch returns to the remaining deadline; a non-empty
+/// page has no deadline and keeps using `ZERO` after a partial batch.
+#[test]
+fn poll_wait_full_batch_re_drains_at_zero_while_partial_returns_to_deadline() {
+    let t0 = Instant::now();
+
+    let mut poll = PollWait::new(true, t0);
+    assert_eq!(poll.timeout(t0), POLL);
+    poll.note_drained(spawn_postgres::HEAR_BATCH_MAX);
+    assert_eq!(poll.timeout(t0 + Duration::from_millis(1)), Duration::ZERO);
+
+    poll.note_drained(1);
+    assert_eq!(
+        poll.timeout(t0 + Duration::from_millis(100)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(poll.timeout(t0 + POLL), Duration::ZERO);
+
+    let mut page = PollWait::new(false, t0);
+    assert_eq!(page.timeout(t0), Duration::ZERO);
+    page.note_drained(1);
+    assert_eq!(page.timeout(t0 + Duration::from_millis(5)), Duration::ZERO);
 }

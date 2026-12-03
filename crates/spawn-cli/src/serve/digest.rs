@@ -355,7 +355,8 @@ pub(super) fn digest() -> Result<Value, String> {
             .warnings
             .push(format!("digest: the approvals: {error}")),
     }
-    match super::attention::attention() {
+    // The digest's own read is not cached, so neither are its inputs.
+    match super::attention::attention(super::Freshness::Now) {
         Ok(view) => parts.for_owner = view["supervisor"]["for_owner"].clone(),
         Err(error) => parts
             .warnings

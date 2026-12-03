@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 8] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 9] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
@@ -19,6 +19,7 @@ const NO_CRYPTO_NO_BASE64_CRATES: [&str; 8] = [
     "spawn-jev",
     "spawn-check",
     "spawn-sim",
+    "spawn-dsl",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -573,6 +574,10 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
         "ghostty-vt",
         "spawn-node-proto",
         "spawn-check",
+        // #387: the FoldSpec/GateSpec compiler is a pure codegen crate
+        // (serde/serde_json/thiserror only) and must stay free of
+        // production `std::net` references.
+        "spawn-dsl",
         // R5 P2-7: the offline golden eval harness is a pure replay crate
         // (dataset/runner/CLI over spawn-core + spawn-jev) and must stay free
         // of production `std::net` references.
@@ -639,7 +644,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 15] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 16] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -703,6 +708,11 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 15] = [
     SafeCratePolicy {
         name: "spawn-sandbox",
         entry_files: &["lib.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-dsl",
+        entry_files: &["lib.rs", "main.rs"],
         require_missing_docs: true,
     },
     SafeCratePolicy {

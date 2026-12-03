@@ -159,9 +159,16 @@ const FOR_OWNER: &str = "For the owner";
 pub(crate) const FOR_OWNER_ITEMS: usize = 10;
 
 /// `GET /api/attention`.
-pub(super) fn attention() -> Result<Value, String> {
+/// `freshness`: how old its kept inputs may be (`super::input_cache`).
+pub(super) fn attention(freshness: super::Freshness) -> Result<Value, String> {
+    // The kept inputs first, before this request takes a connection of its
+    // own: a read that waits for another's load of one holds none
+    // (input_cache.rs). Labels name the agents (serve/labels.rs); without
+    // their facts the items are labelled by their ids alone, and the view
+    // still answers.
+    let disk = super::host_disk(freshness)?;
+    let labels = super::label_context(freshness);
     let store = super::open_store()?;
-    let disk = store.host_disk().map_err(super::err)?;
     let (bounds, _) = dispatch::Bounds::from_env();
     let (waits, _) = crate::deliver::Waits::from_env();
     let reading = dispatch::read_plan(
@@ -253,9 +260,7 @@ pub(super) fn attention() -> Result<Value, String> {
     if let Some(fields) = view.as_object_mut() {
         fields.insert("holds".to_string(), holds);
     }
-    // Labels name the agents (serve/labels.rs); without their facts the
-    // items are labelled by their ids alone, and the view still answers.
-    let context = super::label_context(&store).unwrap_or_else(|error| {
+    let context = labels.unwrap_or_else(|error| {
         if let Some(warnings) = view.get_mut("warnings").and_then(Value::as_array_mut) {
             warnings.push(json!(format!("attention: labels: {error}")));
         }

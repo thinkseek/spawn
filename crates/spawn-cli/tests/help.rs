@@ -529,7 +529,47 @@ fn verify_status_contracts(env: &[(&str, &str)], mission_id: i64, task_id: i64) 
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["session_id"], "session_sup_live");
     assert_eq!(sessions[0]["agent_id"], "agent_supervisor");
+    assert_eq!(sessions[0]["live"], true);
     assert!(sessions[0].get("launch").is_none());
+
+    // `spawn status --json --all` keeps the same schema but also lists the
+    // ended session with its true `live: false`; the summary counts stay
+    // live-aware (2 total sessions, 1 live).
+    let status_all = spawn_json(&["status", "--json", "--all"], env);
+    assert_status_json_schema(&status_all);
+    assert_eq!(status_all["summary"]["sessions_total"].as_u64(), Some(2));
+    assert_eq!(status_all["summary"]["sessions_live"].as_u64(), Some(1));
+    let all_sessions = status_all["sessions"]
+        .as_array()
+        .expect("all sessions array");
+    assert_eq!(all_sessions.len(), 2);
+    let stopped = all_sessions
+        .iter()
+        .find(|s| s["session_id"] == "session_worker_stopped")
+        .expect("ended session included by --all");
+    assert_eq!(stopped["agent_id"], "agent_worker_stopped");
+    assert_eq!(
+        stopped["live"], false,
+        "ended session must project live=false"
+    );
+    let live = all_sessions
+        .iter()
+        .find(|s| s["session_id"] == "session_sup_live")
+        .expect("live session still included by --all");
+    assert_eq!(live["live"], true);
+
+    // `--all` without `--json` renders the ended session in the human table.
+    let status_all_human = spawn(&["status", "--all"], env);
+    assert_eq!(status_all_human.status.code(), Some(0));
+    let all_human_out = String::from_utf8_lossy(&status_all_human.stdout);
+    assert!(
+        all_human_out.contains("session_worker_stopped"),
+        "{all_human_out}"
+    );
+    assert!(
+        all_human_out.contains("SESSIONS (1 live)"),
+        "{all_human_out}"
+    );
 
     let tasks = status["tasks"].as_array().expect("tasks array");
     assert_eq!(tasks.len(), 1);

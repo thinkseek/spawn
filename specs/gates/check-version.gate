@@ -1,0 +1,9 @@
+scenario "check-version" ratchet {
+    env SPAWN_LOG = "off";
+
+    step "version output" {
+        run "$SPAWN_BIN" "version";
+        assert_exit 0;
+        assert_stdout_contains "spawn ";
+    }
+}

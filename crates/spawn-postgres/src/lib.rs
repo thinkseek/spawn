@@ -323,9 +323,10 @@ pub use remote_jobs::{
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, HeldReturn, MAX_NODE_FAILOVER_MS,
     MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeDisk, NodeDiskRole,
     NodeEnroll, NodeFailoverPolicy, NodeRelease, NodeReturn, NodeStatus, NodeUpgrade,
-    NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted, RemoteJob,
-    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, Reservation,
-    ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
+    NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
+    RemoteCheckpointRow, RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult,
+    RemoteJobSpec, RemoteJobState, Reservation, ResultPreflight, ReturnState, ReturnWriter,
+    SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
@@ -333,7 +334,7 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
-pub use wake::{CommittedWatermark, Listener, WatermarkStatus};
+pub use wake::{COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, Listener, WatermarkStatus};
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");

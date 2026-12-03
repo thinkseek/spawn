@@ -1,0 +1,59 @@
+protocol TaskLanding version 1 {
+    enum Verdict { Pending, Accepted, Rejected }
+
+    event checkpoint_recorded {
+        task_id: Int;
+        checkpoint_seq: Int;
+        at_ms: TimestampMs;
+    }
+
+    event task_gated effect {
+        task_id: Int;
+        revision: Int;
+        checkpoint_seq: Int;
+        verdict: Verdict;
+        at_ms: TimestampMs;
+    }
+
+    event task_landed outcome_of(task_gated) {
+        task_id: Int;
+        revision: Int;
+        main_commit: CommitId;
+        at_ms: TimestampMs;
+    }
+
+    state LandingView {
+        landed: Bool = false;
+        latest_checkpoint_seq: Int = 0;
+        gated_revision: Int = 0;
+        main_commit: Option<CommitId> = null;
+        last_verdict: Verdict = Verdict.Pending;
+        updated_at_ms: TimestampMs = 0;
+    }
+
+    fold on checkpoint_recorded {
+        set latest_checkpoint_seq = event.checkpoint_seq;
+        set updated_at_ms = event.at_ms;
+    }
+
+    fold on task_gated {
+        set gated_revision = event.revision;
+        set last_verdict = event.verdict;
+        set updated_at_ms = event.at_ms;
+    }
+
+    fold on task_landed {
+        when state.landed == false and state.last_verdict == Verdict.Accepted;
+        set landed = true;
+        set main_commit = event.main_commit;
+        set updated_at_ms = event.at_ms;
+    }
+
+    invariant gate_before_land {
+        require_outcome task_gated -> task_landed;
+    }
+
+    invariant no_phantom_land {
+        forbid_unrecorded_transition landed == true without task_landed;
+    }
+}
