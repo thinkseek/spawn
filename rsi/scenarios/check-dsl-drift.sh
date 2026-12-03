@@ -84,21 +84,81 @@ for spec in "$ROOT"/specs/gates/*.gate; do
     gate_count=$((gate_count + 1))
 done
 
+PIPELINE_SRC_DIR="$ROOT/specs/pipelines"
+PIPELINE_GEN_DIR="$ROOT/specs/generated/pipelines"
+
+# A literal newline character. Filename basenames are handled with pure POSIX
+# parameter expansion below because `$(basename ...)` command substitution
+# strips trailing newlines and would hide a `spawn-rust.pipeline\n` entry.
+NL='
+'
+
 pipeline_count=0
-for spec in "$ROOT"/specs/pipelines/*.pipeline; do
-    [ -e "$spec" ] || die "no PipelineSpec files found under $ROOT/specs/pipelines"
-    stem=$(basename "$spec" .pipeline)
+# Forward scan over BOTH the ordinary `*` glob and the dotfile `.*` glob so
+# hidden specs (e.g. `.unpaired.pipeline`) cannot hide from the zero-drift
+# loop. With nullglob off, an unmatched glob stays literal and is skipped only
+# when the path neither exists nor is a symlink; the `[ -L ]` test is kept so
+# a dangling symlink is caught and fails closed.
+for spec in "$PIPELINE_SRC_DIR"/* "$PIPELINE_SRC_DIR"/.*; do
+    spec_base=${spec#"$PIPELINE_SRC_DIR"/}
+    # The `.*` glob always yields `.` and `..`; skip only those two entries.
+    if [ "$spec_base" = "." ] || [ "$spec_base" = ".." ]; then
+        continue
+    fi
+    # Skip an unmatched glob pattern (literal path with no directory entry).
+    if [ ! -e "$spec" ] && [ ! -L "$spec" ]; then
+        continue
+    fi
+    # Reject any entry whose basename contains a literal newline BEFORE
+    # suffix/matching logic: such names cannot survive `$(basename)` and must
+    # always fail closed.
+    case "$spec_base" in
+        *"$NL"*)
+            die "PipelineSpec entry name contains a literal newline: $spec (remove or rename it)"
+            ;;
+    esac
+    # The plugins/ fixture directory is the one expected non-spec entry.
+    if [ "$spec_base" = "plugins" ] && [ -d "$spec" ]; then
+        continue
+    fi
+    # A symlink whose target is missing is a dangling entry -> fail closed.
+    if [ -L "$spec" ] && [ ! -e "$spec" ]; then
+        link_target=$(readlink "$spec" 2>/dev/null || printf '?')
+        die "dangling symlink in PipelineSpec directory: $spec -> $link_target (remove the stale symlink or restore its target)"
+    fi
+    # Any hidden dotfile/dot-entry (e.g. `.unpaired.pipeline`) is not a paired
+    # committed spec and the old `*.pipeline` glob never saw it; fail closed.
+    case "$spec_base" in
+        .*)
+            die "hidden entry in PipelineSpec directory is not a paired spec: $spec (remove it or rename it to <stem>.pipeline)"
+            ;;
+    esac
+    # Every remaining entry must be a regular `<stem>.pipeline` spec.
+    case "$spec_base" in
+        *.pipeline) ;;
+        *)
+            die "unexpected entry in PipelineSpec directory: $spec (only <stem>.pipeline specs and the plugins/ directory are allowed)"
+            ;;
+    esac
+    if [ ! -f "$spec" ]; then
+        die "PipelineSpec entry is not a regular file: $spec"
+    fi
+    stem=${spec_base%.pipeline}
     dsl pipeline compile "$spec" --out-dir "$TMP_DIR/pipelines"
     generated="$TMP_DIR/pipelines/$stem.ir.json"
-    committed="$ROOT/specs/generated/pipelines/$stem.ir.json"
+    committed="$PIPELINE_GEN_DIR/$stem.ir.json"
     if ! cmp -s "$generated" "$committed"; then
-        die "Pipeline IR drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- pipeline compile $spec --out-dir $ROOT/specs/generated/pipelines"
+        die "Pipeline IR drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- pipeline compile $spec --out-dir $PIPELINE_GEN_DIR"
     fi
     # The check subcommand must independently agree with the committed golden.
-    dsl pipeline check "$spec" --out-dir "$ROOT/specs/generated/pipelines" >/dev/null \
+    dsl pipeline check "$spec" --out-dir "$PIPELINE_GEN_DIR" >/dev/null \
         || die "pipeline check reported drift for $spec"
     pipeline_count=$((pipeline_count + 1))
 done
+# Preserve the original no-specs fail-closed tooth for an empty directory.
+if [ "$pipeline_count" -eq 0 ]; then
+    die "no PipelineSpec files found under $PIPELINE_SRC_DIR"
+fi
 
 # Reverse orphan scan: every entry in the committed Pipeline IR directory
 # must be a real `<stem>.ir.json` golden with a matching source spec. The
@@ -109,15 +169,21 @@ done
 # test is deliberately preserved so a DANGLING symlink
 # (`dead.ir.json -> /nonexistent`, for which `[ -e ]` is false but `[ -L ]`
 # is true) is caught and fails closed instead of being skipped.
-PIPELINE_GEN_DIR="$ROOT/specs/generated/pipelines"
-PIPELINE_SRC_DIR="$ROOT/specs/pipelines"
 orphan_count=0
 for g in "$PIPELINE_GEN_DIR"/* "$PIPELINE_GEN_DIR"/.*; do
-    base=$(basename "$g")
+    # Pure parameter expansion (not `$(basename ...)`, which strips trailing
+    # newlines from filenames).
+    base=${g#"$PIPELINE_GEN_DIR"/}
     # The `.*` glob always yields `.` and `..`; skip only those two entries.
     if [ "$base" = "." ] || [ "$base" = ".." ]; then
         continue
     fi
+    # Reject literal-newline filenames before any suffix/matching logic.
+    case "$base" in
+        *"$NL"*)
+            die "Pipeline IR entry name contains a literal newline: $g (remove or rename it)"
+            ;;
+    esac
     # Skip an unmatched glob pattern (literal path with no directory entry).
     if [ ! -e "$g" ] && [ ! -L "$g" ]; then
         continue

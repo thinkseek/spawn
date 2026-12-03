@@ -148,19 +148,47 @@ fn check_artifact(path: &Path, expected: &str) -> Result<(), ArtifactCheckFailur
     Ok(())
 }
 
-fn emit_or_check(artifacts: &[(PathBuf, String, bool)], check_only: bool) -> ExitCode {
+/// Pre-PR zero-drift contract for `fold check` and `gate check`: EVERY
+/// failure to read or compare a committed golden artifact — including a
+/// golden path that is a directory or unreadable — is a drift-class failure
+/// reported as exit `1` (`drift: missing or unreadable ...`). The
+/// `NotFound`-vs-hard-I/O exit `1`/`2` split is scoped exclusively to
+/// `pipeline check` (Round 4 Codex R4 P1); fold/gate keep their exact
+/// historical behavior.
+fn check_artifact_legacy_drift(path: &Path, expected: &str) -> Result<(), String> {
+    let actual = fs::read_to_string(path)
+        .map_err(|err| format!("drift: missing or unreadable `{}` ({err})", path.display()))?;
+    if actual != expected {
+        return Err(format!(
+            "drift: `{}` differs from compiled spec output",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn emit_or_check(
+    artifacts: &[(PathBuf, String, bool)],
+    check_only: bool,
+    pipeline_hard_io_exit_2: bool,
+) -> ExitCode {
     if check_only {
         for (path, expected, _) in artifacts {
-            match check_artifact(path, expected) {
-                Ok(()) => {}
-                Err(ArtifactCheckFailure::Drift(err)) => {
-                    eprintln!("spawn-dsl: {err}");
-                    return ExitCode::from(1);
+            if pipeline_hard_io_exit_2 {
+                match check_artifact(path, expected) {
+                    Ok(()) => {}
+                    Err(ArtifactCheckFailure::Drift(err)) => {
+                        eprintln!("spawn-dsl: {err}");
+                        return ExitCode::from(1);
+                    }
+                    Err(ArtifactCheckFailure::Io(err)) => {
+                        eprintln!("spawn-dsl: {err}");
+                        return ExitCode::from(2);
+                    }
                 }
-                Err(ArtifactCheckFailure::Io(err)) => {
-                    eprintln!("spawn-dsl: {err}");
-                    return ExitCode::from(2);
-                }
+            } else if let Err(err) = check_artifact_legacy_drift(path, expected) {
+                eprintln!("spawn-dsl: {err}");
+                return ExitCode::from(1);
             }
         }
         return ExitCode::SUCCESS;
@@ -216,7 +244,8 @@ fn run_fold(args: &[String], check_only: bool) -> ExitCode {
             false,
         ),
     ];
-    emit_or_check(&artifacts, check_only)
+    // FoldSpec check preserves the pre-PR all-read-errors-are-drift exit 1.
+    emit_or_check(&artifacts, check_only, false)
 }
 
 fn run_gate(args: &[String], check_only: bool) -> ExitCode {
@@ -263,7 +292,8 @@ fn run_gate(args: &[String], check_only: bool) -> ExitCode {
         (out_dir.join(format!("{stem}.ir.json")), ir_json, false),
         (out_dir.join(format!("{stem}.sh")), bundle.posix_sh, true),
     ];
-    emit_or_check(&artifacts, check_only)
+    // GateSpec check preserves the pre-PR all-read-errors-are-drift exit 1.
+    emit_or_check(&artifacts, check_only, false)
 }
 
 fn run_pipeline(args: &[String], check_only: bool) -> ExitCode {
@@ -309,5 +339,7 @@ fn run_pipeline(args: &[String], check_only: bool) -> ExitCode {
         bundle.ir_json,
         false,
     )];
-    emit_or_check(&artifacts, check_only)
+    // Pipeline check is the only subcommand with the Round 3
+    // NotFound(drift,1)-vs-hard-I/O(exit 2) split.
+    emit_or_check(&artifacts, check_only, true)
 }
