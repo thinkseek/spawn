@@ -110,6 +110,28 @@ interface MutationRecord {
   readonly createdAt: number;
 }
 
+/** Arbitration result of one read. `ok` carries the normalized answer that
+ * was folded into the entry; `superseded` means a newer read for the same
+ * entry won the per-entry epoch (this read's controller was aborted);
+ * `disposed` means the store was disposed while the read was in flight.
+ * Genuine HTTP/network failures are NOT outcomes: they reject the read
+ * promise after the error is recorded on the entry. */
+type ReadOutcome<T> =
+  | { kind: "ok"; data: T | null }
+  | { kind: "disposed" }
+  | { kind: "superseded" };
+
+/** The single most recent in-flight (or just-settled) read of an entry, used
+ * so a commit whose own read was superseded can join the fresh replacement
+ * read instead of starting a competing one. Cleared from `finally` only when
+ * the entry still points at this exact sequence. */
+interface ActiveRead {
+  readonly seq: number;
+  /** Whether the read asked for a fresh (`no-cache`) answer. */
+  readonly fresh: boolean;
+  readonly promise: Promise<ReadOutcome<unknown>>;
+}
+
 interface Entry {
   readonly url: string;
   readonly normalize: (raw: unknown) => unknown;
@@ -134,6 +156,11 @@ interface Entry {
   /** Every currently in-flight read's controller (including reads that were
    * superseded but have not settled yet); dispose aborts all of them. */
   controllers: Set<AbortController>;
+  /** The latest read started for this entry (its outcome promise), or null
+   * once it settled and no newer read replaced it. Periodic polls skip while
+   * this is non-null so a max-age tick never cancels an in-flight fresh
+   * commit or SSE invalidation read. */
+  activeRead: ActiveRead | null;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -212,6 +239,7 @@ export class ResourceStore {
       pollTimer: undefined,
       readSeq: 0,
       controllers: new Set<AbortController>(),
+      activeRead: null,
     };
     entry.snapshot = this.buildSnapshot(entry);
     this.entries.set(options.url, entry);
@@ -296,10 +324,12 @@ export class ResourceStore {
   }
 
   /** Force a read of a registered resource. `fresh` marks the signal so the
-   * request sends `Cache-Control: no-cache` (and still sends the ETag). */
+   * request sends `Cache-Control: no-cache` (and still sends the ETag).
+   * The public return type stays the normalized snapshot data; the internal
+   * [`ReadOutcome`] arbitration is consumed here and never leaks. */
   async refresh<T>(url: string, options: { fresh?: boolean } = {}): Promise<T> {
     const entry = this.requireEntry(url);
-    await this.readEntry(entry, options.fresh ?? false, false);
+    await this.readEntryOutcome<T>(entry, { fresh: options.fresh ?? false, quiet: false });
     return entry.snapshot.data as T;
   }
 
@@ -391,31 +421,113 @@ export class ResourceStore {
    * caller can retry or roll back.
    *
    * The commit captures the exact pending record (its monotonic token) at
-   * start. When the read settles it removes that record only if the SAME
-   * record is still pending: if the update was rolled back mid-flight and
-   * the caller retried with the same external `id`, the retry is a new
-   * record with a new token and the stale commit must not delete its
-   * overlay or its `mutationsById` entry. The quiet read still folded new
-   * server truth, so one snapshot is published to recompose any surviving
-   * overlays over it. */
+   * start. Its read may be superseded by a newer fresh read — typically the
+   * SSE invalidation that raced the commit. Instead of treating the
+   * cancelled read's cached return as reconciliation (which used to remove
+   * the overlay while the replacement was still pending, letting a later
+   * 503 revert the UI and making a same-id retry fail with `unknown
+   * optimistic mutation`), the commit follows the replacement read:
+   *
+   * - a `superseded` outcome joins the entry's current fresh `activeRead`
+   *   promise when one exists (its HTTP errors propagate with the overlay
+   *   intact), or starts another fresh read otherwise;
+   * - a `disposed` outcome (or disposal mid-flight) rejects with
+   *   `AbortError` without touching the overlay or publishing;
+   * - only an `ok` outcome with the store alive removes the captured token
+   *   (if it is still the pending record) and publishes exactly once.
+   *
+   * If the captured record was rolled back mid-flight and the caller retried
+   * with the same external `id`, the retry is a new record with a new token
+   * and the stale commit must not delete its overlay or its
+   * `mutationsById` entry. The quiet read still folded new server truth, so
+   * one snapshot is published to recompose any surviving overlays over it. */
   async commitMutation(id: string): Promise<void> {
     const record = this.mutationsById.get(id);
     if (!record) throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
     const { entry, mutation: committed } = record;
+
+    if (this.disposed) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+
+    let outcome: ReadOutcome<unknown>;
     try {
-      await this.readEntry(entry, true, true);
+      outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
     } catch (error) {
-      this.bump(entry);
+      // The quiet read recorded the failure on the entry but suppressed its
+      // own notification; publish the error once so the snapshot reflects
+      // the failed reconciliation. The overlay is never removed here.
+      if (!this.disposed) this.bump(entry);
       throw error;
     }
-    const stillPending = entry.mutations.some((candidate) => candidate.token === committed.token);
-    if (stillPending) {
-      entry.mutations = entry.mutations.filter((candidate) => candidate.token !== committed.token);
-      if (this.mutationsById.get(id)?.mutation.token === committed.token) {
-        this.mutationsById.delete(id);
+
+    // Defensive bound on the superseded-read hand-off chain; each step moves
+    // to a strictly newer read epoch, so the chain is finite in practice.
+    let steps = 0;
+    const maxSteps = 16;
+    for (;;) {
+      steps += 1;
+      if (steps > maxSteps) {
+        throw new Error("ResourceStore: commit reconciliation was superseded too many times");
+      }
+
+      if (outcome.kind === "ok") {
+        if (this.disposed) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        const stillPending = entry.mutations.some(
+          (candidate) => candidate.token === committed.token,
+        );
+        if (stillPending) {
+          // Remove ONLY the record this commit captured. A same-external-id
+          // retry created after a rollback carries a different token and is
+          // left untouched.
+          entry.mutations = entry.mutations.filter(
+            (candidate) => candidate.token !== committed.token,
+          );
+          if (this.mutationsById.get(id)?.mutation.token === committed.token) {
+            this.mutationsById.delete(id);
+          }
+        }
+        // Publish the reconciled composition once: the captured overlay
+        // removal, or — when the record was already rolled back and retried
+        // with the same id — the surviving retry overlay recomposed over the
+        // fresh server truth folded by the quiet read.
+        this.bump(entry);
+        return;
+      }
+
+      if (outcome.kind === "disposed" || this.disposed) {
+        // Disposal wins: keep the optimistic record and publish nothing.
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+
+      // outcome.kind === "superseded": the commit's read lost the epoch to a
+      // newer read. If the captured record is already gone, the caller rolled
+      // it back (and may own a same-id retry); the newer read reconciles the
+      // entry, so this stale commit exits without touching anything.
+      const capturedStillPending = entry.mutations.some(
+        (candidate) => candidate.token === committed.token,
+      );
+      if (!capturedStillPending) return;
+
+      const active = entry.activeRead;
+      if (active?.fresh) {
+        // Join the in-flight fresh replacement (e.g. the SSE invalidation
+        // that superseded us) instead of starting a competing read that would
+        // supersede it in turn. Any HTTP error/503 from this promise rejects
+        // the commit; removal happens only on a later `ok`.
+        outcome = await active.promise;
+        continue;
+      }
+
+      try {
+        outcome = await this.readEntryOutcome(entry, { fresh: true, quiet: true });
+      } catch (error) {
+        if (!this.disposed) this.bump(entry);
+        throw error;
       }
     }
-    this.bump(entry);
   }
 
   /** Drop one optimistic overlay immediately; effective data returns toward
@@ -525,8 +637,18 @@ export class ResourceStore {
 
   private async pollTick(entry: Entry): Promise<void> {
     if (this.disposed || entry.refcount <= 0) return;
+    if (entry.activeRead !== null) {
+      // A fresh commit or SSE/visibility read is already in flight. Starting
+      // a routine max-age poll now would supersede (and abort) that read via
+      // the per-entry sequence token — the exact cancelled-reconciliation
+      // race. Skip this tick and re-arm the loop for the next cadence.
+      if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
+        this.schedulePoll(entry);
+      }
+      return;
+    }
     try {
-      await this.readEntry(entry, false, false);
+      await this.readEntryOutcome(entry, { fresh: false, quiet: false });
     } catch {
       // The error is recorded on the snapshot; the loop keeps going.
     }
@@ -543,7 +665,7 @@ export class ResourceStore {
       entry.status = "loading";
       this.bump(entry);
     }
-    void this.readEntry(entry, fresh, false)
+    void this.readEntryOutcome(entry, { fresh, quiet: false })
       .catch(() => undefined)
       .finally(() => {
         if (!this.disposed && entry.refcount > 0 && entry.pollTimer === undefined) {
@@ -552,8 +674,9 @@ export class ResourceStore {
       });
   }
 
-  /** Perform one validated read and fold the result into the entry. `quiet`
-   * suppresses snapshot notifications (used by commit's atomic reconcile).
+  /** Perform one validated read and fold the result into the entry,
+   * returning a typed arbitration [`ReadOutcome`]. `quiet` suppresses
+   * snapshot notifications (used by commit's atomic reconcile).
    *
    * Overlapping reads are ordered by a per-entry monotonic sequence token:
    * each read captures `seq` at start, a newer read supersedes older ones
@@ -561,10 +684,19 @@ export class ResourceStore {
    * `isCurrent` so a stale read fails BEFORE touching the shared ETag/kept
    * map. The fold below re-checks the token (and `disposed`) after the
    * await as a second guard for fetch implementations that ignore abort.
-   * Superseded/disposed reads settle silently and never restore stale
-   * data, ETags or errors. */
-  private async readEntry(entry: Entry, fresh: boolean, quiet: boolean): Promise<unknown> {
-    if (this.disposed) return entry.server;
+   * Superseded/disposed reads settle as outcomes and never restore stale
+   * data, ETags or errors; genuine HTTP failures are recorded and rethrown.
+   *
+   * The read registers itself as `entry.activeRead` (with its outcome
+   * promise) so callers racing it can join the newest fresh read and so
+   * periodic polls can skip while a reconciliation is in flight. The
+   * registration is cleared in `finally` only when the entry still points
+   * at this exact sequence; a newer read has since replaced it. */
+  private readEntryOutcome<T = unknown>(
+    entry: Entry,
+    options: { fresh: boolean; quiet: boolean },
+  ): Promise<ReadOutcome<T>> {
+    if (this.disposed) return Promise.resolve({ kind: "disposed" });
     const seq = (entry.readSeq += 1);
     const controller = new AbortController();
     entry.controllers.add(controller);
@@ -575,40 +707,52 @@ export class ResourceStore {
       if (prior !== controller) prior.abort();
     }
     const isCurrent = (): boolean => !this.disposed && entry.readSeq === seq;
-    const signal = fresh ? markFresh(controller.signal) : controller.signal;
-    try {
-      const data = await this.reader.read(entry.url, entry.normalize, {
-        signal,
-        headers: this.headers(),
-        fail: this.fail,
-        isCurrent,
-      });
-      if (!isCurrent()) return data;
-      const etag = this.reader.etagOf(entry.url);
-      const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
-      const errorChanged = entry.error !== null;
-      entry.server = data;
-      entry.hasServer = true;
-      entry.etag = etag;
-      entry.updatedAt = this.now();
-      entry.error = null;
-      entry.status = "ready";
-      if (!quiet && (dataChanged || errorChanged)) this.bump(entry);
-      return data;
-    } catch (error) {
-      if (!isCurrent() || controller.signal.aborted || isAbortError(error)) {
-        // A superseded or disposed read: leave the entry (and the reader's
-        // ETag map, which Validated already guarded) untouched.
-        return entry.server;
+    const signal = options.fresh ? markFresh(controller.signal) : controller.signal;
+
+    const promise = (async (): Promise<ReadOutcome<T>> => {
+      try {
+        const data = (await this.reader.read(entry.url, entry.normalize, {
+          signal,
+          headers: this.headers(),
+          fail: this.fail,
+          isCurrent,
+        })) as T;
+        if (!isCurrent()) return { kind: "superseded" };
+        const etag = this.reader.etagOf(entry.url);
+        const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
+        const errorChanged = entry.error !== null;
+        entry.server = data;
+        entry.hasServer = true;
+        entry.etag = etag;
+        entry.updatedAt = this.now();
+        entry.error = null;
+        entry.status = "ready";
+        if (!options.quiet && (dataChanged || errorChanged)) this.bump(entry);
+        return { kind: "ok", data };
+      } catch (error) {
+        if (this.disposed) return { kind: "disposed" };
+        if (!isCurrent() || controller.signal.aborted || isAbortError(error)) {
+          // A superseded read: leave the entry (and the reader's ETag map,
+          // which Validated already guarded) untouched.
+          return { kind: "superseded" };
+        }
+        const nextError = error instanceof Error ? error : new Error(String(error));
+        const messageChanged = entry.error?.message !== nextError.message;
+        entry.error = nextError;
+        entry.status = entry.hasServer ? "ready" : "error";
+        if (!options.quiet && messageChanged) this.bump(entry);
+        throw nextError;
+      } finally {
+        entry.controllers.delete(controller);
+        if (entry.activeRead?.seq === seq) entry.activeRead = null;
       }
-      const nextError = error instanceof Error ? error : new Error(String(error));
-      const messageChanged = entry.error?.message !== nextError.message;
-      entry.error = nextError;
-      entry.status = entry.hasServer ? "ready" : "error";
-      if (!quiet && messageChanged) this.bump(entry);
-      throw nextError;
-    } finally {
-      entry.controllers.delete(controller);
-    }
+    })();
+
+    entry.activeRead = {
+      seq,
+      fresh: options.fresh,
+      promise: promise as Promise<ReadOutcome<unknown>>,
+    };
+    return promise;
   }
 }
