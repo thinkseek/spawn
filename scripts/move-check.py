@@ -31,6 +31,7 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 #: Distinct exit code for launcher/startup faults (never conflated with verdict 1).
@@ -288,14 +289,17 @@ def candidate_excluding_helper_path(
 
 def fetch_analyzer(
     candidate_repo: str | os.PathLike[str] | None = None,
+    private_dir: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     """Resolve ``spawn-check`` through the protected standalone-release fetcher.
 
     The fetcher is selected only from this script's own repository. It performs
-    strict override validation or exact release size/SHA-256 verification. The
-    result is checked again here for absolute non-symlink executable structure
-    and candidate containment, preserving the launcher's trust boundary even
-    when an operator override or cache path names the audited checkout.
+    strict override validation or exact release size/SHA-256 verification. When
+    ``private_dir`` is supplied, ``--install-to`` creates and verifies a private
+    copy there instead of returning a shared-cache pathname. The result is
+    checked again here for absolute non-symlink executable structure and
+    candidate containment. Direct unit callers may omit ``private_dir``; the CLI
+    supplies a managed 0700 temporary directory for every release fetch.
     """
     root = script_repo_root()
     fetcher = root / "scripts" / "rsi" / "gate-fetch.sh"
@@ -309,14 +313,21 @@ def fetch_analyzer(
     if child_env.get("SPAWN_CHECK_BIN", "") == "":
         child_env.pop("SPAWN_CHECK_BIN", None)
     child_env["PATH"] = candidate_excluding_helper_path(candidate_repo)
+    fetch_command = [str(fetcher), "spawn-check"]
+    if private_dir is not None:
+        fetch_command = [
+            str(fetcher),
+            "--install-to",
+            "spawn-check",
+            os.path.join(os.fspath(private_dir), "spawn-check"),
+        ]
     try:
         completed = subprocess.run(
-            [str(fetcher), "spawn-check"],
+            fetch_command,
             check=False,
             cwd=str(root),
             env=child_env,
             stdout=subprocess.PIPE,
-            text=True,
         )
     except OSError as exc:
         raise RunnerStartupError(f"failed to launch pinned gate fetcher: {exc}") from exc
@@ -325,14 +336,17 @@ def fetch_analyzer(
             f"pinned spawn-check fetch failed with exit {completed.returncode}"
         )
 
-    resolved = completed.stdout
-    if resolved.endswith("\r\n"):
-        resolved = resolved[:-2]
-    elif resolved.endswith("\n"):
-        resolved = resolved[:-1]
-    if not resolved or "\n" in resolved or not os.path.isabs(resolved):
+    raw = completed.stdout
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if not raw or b"\n" in raw or b"\x00" in raw:
         raise RunnerStartupError(
-            f"pinned fetcher returned a malformed spawn-check path: {resolved!r}"
+            f"pinned fetcher returned a malformed spawn-check path: {raw!r}"
+        )
+    resolved = os.fsdecode(raw)
+    if not os.path.isabs(resolved):
+        raise RunnerStartupError(
+            f"pinned fetcher returned a relative spawn-check path: {resolved!r}"
         )
     resolved_path = Path(resolved)
     if resolved_path.is_symlink() or not is_executable_file(resolved_path):
@@ -351,6 +365,7 @@ def fetch_analyzer(
 
 def resolve_runner(
     candidate_repo: str | os.PathLike[str] | None = None,
+    private_dir: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     """Resolve the trusted analyzer argv prefix without consulting the candidate.
 
@@ -379,7 +394,7 @@ def resolve_runner(
     if on_path is not None:
         return [on_path]
 
-    return fetch_analyzer(candidate_repo)
+    return fetch_analyzer(candidate_repo, private_dir=private_dir)
 
 
 def build_child_argv(runner: list[str], ns: argparse.Namespace) -> list[str]:
@@ -408,21 +423,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     ns = build_parser().parse_args(argv)
-    try:
-        runner = resolve_runner(ns.repo)
-        cmd = build_child_argv(runner, ns)
-    except RunnerStartupError as exc:
-        print(f"move-check: startup error: {exc}", file=sys.stderr)
-        return EXIT_STARTUP_ERROR
+    # The release resolver returns verified bytes, not a durable trust boundary.
+    # Keep a private 0700 copy alive for the child and remove it on every exit.
+    with tempfile.TemporaryDirectory(prefix="spawn-move-check-bin.") as private_dir:
+        os.chmod(private_dir, 0o700)
+        try:
+            runner = resolve_runner(ns.repo, private_dir=private_dir)
+            cmd = build_child_argv(runner, ns)
+        except RunnerStartupError as exc:
+            print(f"move-check: startup error: {exc}", file=sys.stderr)
+            return EXIT_STARTUP_ERROR
 
-    try:
-        return subprocess.run(cmd, check=False).returncode
-    except OSError as exc:
-        print(
-            f"move-check: failed to launch analyzer {cmd[0]!r}: {exc}",
-            file=sys.stderr,
-        )
-        return EXIT_STARTUP_ERROR
+        try:
+            return subprocess.run(cmd, check=False).returncode
+        except OSError as exc:
+            print(
+                f"move-check: failed to launch analyzer {cmd[0]!r}: {exc}",
+                file=sys.stderr,
+            )
+            return EXIT_STARTUP_ERROR
 
 
 if __name__ == "__main__":

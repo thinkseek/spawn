@@ -1689,10 +1689,10 @@ sandbox_once() {
     sandbox_tmp=$(mktemp -d "$work/sandbox-tmp.XXXXXX")
     sandbox_masked=""
     # The host has already resolved, hashed, and privately pinned this exact
-    # release binary. Its path under $work is masked below, so bind just the
-    # verified file back read-only and restore only this one gate variable after
-    # clearenv. In particular check-test-gate.sh never needs a cache or network
-    # access inside the offline sandbox.
+    # release binary. Validate it here; after every masking mount below, expose
+    # it at a fixed /tmp path and restore only SPAWN_GATE_BIN after clearenv. In
+    # particular check-test-gate.sh never needs a cache or network access inside
+    # the offline sandbox, even when the host TMPDIR is below HOME.
     sandbox_gate_bin=${SPAWN_GATE_BIN-}
     set -- "$@" bwrap --ro-bind / / --dev /dev --proc /proc --bind "$sandbox_tmp" /tmp --tmpfs /run \
         --unshare-pid --unshare-net --die-with-parent --new-session
@@ -1720,8 +1720,6 @@ sandbox_once() {
             echo "gate: host gate pin is not a regular non-symlink executable: $sandbox_gate_bin" >&2
             return 3
         }
-        set -- "$@" --dir "$(dirname "$sandbox_gate_bin")" \
-            --ro-bind "$sandbox_gate_bin" "$sandbox_gate_bin"
     fi
     [ ! -d "${solved_base-}" ] || set -- "$@" --tmpfs "$solved_base"
     if [ -n "${SPAWN_GATE_VERDICT-}" ]; then
@@ -1800,6 +1798,13 @@ sandbox_once() {
         esac
     done
     IFS=$old_ifs
+    # Publish the host-verified pin only after HOME, TMPDIR, work, and every
+    # socket mask. A fixed sandbox-local destination cannot be hidden by a host
+    # pin whose TMPDIR happens to live below HOME or another masked directory.
+    if [ -n "$sandbox_gate_bin" ]; then
+        set -- "$@" --dir /tmp/spawn-gate-pin \
+            --ro-bind "$sandbox_gate_bin" /tmp/spawn-gate-pin/spawn-gate
+    fi
     set -- "$@" --clearenv --setenv HOME "$HOME" --setenv PATH "$PATH" --setenv TMPDIR /tmp \
         --setenv CARGO_HOME /tmp/cargo-home --setenv CARGO_NET_OFFLINE true \
         --setenv npm_config_cache /tmp/npm-cache \
@@ -1812,7 +1817,7 @@ sandbox_once() {
         eval "value=\${$name-}"
         [ -n "$value" ] && set -- "$@" --setenv "$name" "$value"
     done
-    [ -z "$sandbox_gate_bin" ] || set -- "$@" --setenv SPAWN_GATE_BIN "$sandbox_gate_bin"
+    [ -z "$sandbox_gate_bin" ] || set -- "$@" --setenv SPAWN_GATE_BIN /tmp/spawn-gate-pin/spawn-gate
     [ -n "$sandbox_db_url" ] && set -- "$@" --args 9
     set -- "$@" --chdir "$tree" --
     # Inside, before the command: one byte on fd 4 says it started (bwrap's

@@ -281,9 +281,11 @@ umask 077
 # Create and validate one component at a time. No existing component may be a
 # symlink. Every ancestor must be owned by root or this UID and must not be
 # group/other-writable unless protected by the sticky bit. The version cache
-# itself must belong to this UID and end as mode 0700. These rules prevent an
-# unsafe writable parent from swapping a validated cache tree between checking
-# and copying it.
+# itself must already belong to this UID and be exactly mode 0700: chmod after
+# accepting a shared writable directory cannot revoke another process's open
+# descriptors. Only genuine ancestors such as /tmp may be writable and sticky.
+# These rules prevent cache-tree swaps and cross-UID writes between verification
+# and copying.
 python3 -I - "$cache_dir" <<'PY'
 import os
 import stat
@@ -316,18 +318,43 @@ for index, part in enumerate(parts):
     if final:
         if info.st_uid != uid:
             raise SystemExit(f"gate-fetch: cache directory is not owned by this UID: {current}")
-    elif info.st_uid not in (0, uid):
-        raise SystemExit(f"gate-fetch: cache ancestor has an untrusted owner: {current}")
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-        raise SystemExit(f"gate-fetch: cache component is group/other-writable and non-sticky: {current}")
-try:
-    os.chmod(path, 0o700)
-except OSError as exc:
-    raise SystemExit(f"gate-fetch: cannot make cache directory private: {path}: {exc}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise SystemExit(f"gate-fetch: cache directory must already be mode 0700: {current}")
+    else:
+        if info.st_uid not in (0, uid):
+            raise SystemExit(f"gate-fetch: cache ancestor has an untrusted owner: {current}")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise SystemExit(f"gate-fetch: cache ancestor is group/other-writable and non-sticky: {current}")
 PY
 cached=$cache_dir/$asset
 [ ! -L "$cached" ] && [ ! -d "$cached" ] ||
     fail "cache destination must not be a directory or symlink: $cached"
+
+# A private parent is not enough if the cached file itself is writable by
+# another UID or hardlinked into another directory. Check its inode before the
+# size/digest hit test; malformed cache entries fail closed rather than being
+# silently trusted or replaced.
+if [ -e "$cached" ]; then
+    python3 -I - "$cached" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    info = os.lstat(path)
+except OSError as exc:
+    raise SystemExit(f"gate-fetch: cannot inspect cached asset {path}: {exc}")
+if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+    raise SystemExit(f"gate-fetch: cached asset is not a regular non-symlink file: {path}")
+if info.st_uid != os.getuid():
+    raise SystemExit(f"gate-fetch: cached asset is not owned by this UID: {path}")
+if info.st_mode & 0o022:
+    raise SystemExit(f"gate-fetch: cached asset is group/other-writable: {path}")
+if info.st_nlink != 1:
+    raise SystemExit(f"gate-fetch: cached asset must have exactly one hard link: {path}")
+PY
+fi
 
 if file_matches "$cached"; then
     chmod 0755 -- "$cached" || fail "cannot make cached binary executable: $cached"
