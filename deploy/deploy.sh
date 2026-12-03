@@ -2442,12 +2442,14 @@ write_phase2_rollback_marker() {
   say "phase2 rollback pending until the legacy fronts serve again ($marker)"
 }
 
-# R16 P1-1: the single Phase-2-active predicate shared by restart_legacy's
-# pre-stop address resolution and stop_phase2_units_if_active, so the
-# decision to pre-resolve rollback addresses and the decision to stop Phase 2
-# can never diverge. True when the rollback marker is present OR any of the
-# seven Phase 2 units is running (unit_running fails open when systemd cannot
-# be asked, matching the stop path).
+# R18 P1: the single Phase-2-active predicate, sampled EXACTLY ONCE by
+# stop_phase2_units_if_active at the top of the stop sequence. restart_legacy
+# no longer gates address pre-resolution on this predicate: the serve/gw/jev
+# readiness addresses are always resolved BEFORE any stop (see restart_legacy),
+# so a fail-closed EnvironmentFile still aborts the deploy with zero stops
+# whether or not Phase 2 looks active. True when the rollback marker is present
+# OR any of the seven Phase 2 units is running (unit_running fails open when
+# systemd cannot be asked, matching the stop path).
 phase2_rollback_needed() {
   local u
   if [ -f "$(phase2_rollback_marker)" ]; then
@@ -2466,34 +2468,36 @@ phase2_stopped=0
 stop_phase2_units_if_active() {
   local u
   phase2_stopped=0
-  # R17 P1: restart_legacy samples phase2_rollback_needed ONCE during
-  # preflight and carries that single decision here as $1 ("0" or "1"). When
-  # an argument is supplied we honor it and never re-sample the predicate, so
-  # a Phase 2 activation racing the preflight cannot flip the stop decision
-  # after address preflight was skipped. The zero-argument form keeps the
-  # R16 behavior for any direct/external caller and re-samples the shared
-  # predicate itself.
-  if [ "$#" -ge 1 ]; then
-    [ "$1" != 1 ] || phase2_stopped=1
-  elif phase2_rollback_needed; then
+  # R18 P1 (closes the sole R17 Codex High CR P1): the predicate is sampled
+  # EXACTLY ONCE here, with no preflight argument carried in from
+  # restart_legacy. When it is true the marker is written before any stop.
+  # Critically, the grouped edge trio and core pair below are ALWAYS issued,
+  # even when this sample is false (phase2_stopped stays 0): a Phase 2 unit
+  # (notably the Go edge socket/path racing the legacy restart to claim
+  # 127.0.0.1:8787) can activate in the window after the sample, and the
+  # grouped stop is the only thing that tears the socket/path down together
+  # with its service. stop_together filters absent/masked units itself, so a
+  # false sample on a host with no Phase 2 installed produces no systemctl
+  # stop invocation at all.
+  if phase2_rollback_needed; then
     phase2_stopped=1
+    # Each step returns its failure itself: no unit is stopped unless the
+    # marker is written, whether or not errexit holds where this is called.
+    write_phase2_rollback_marker || return
   fi
-  # R17 P1: honor the single preflight decision. When phase2_stopped is 0
-  # (no rollback needed), return immediately without writing the marker or
-  # stopping any Phase 2 unit; restart_legacy therefore never re-samples
-  # phase2_rollback_needed and cannot stop Phase 2 after skipping address
-  # preflight.
-  if [ "$phase2_stopped" != 1 ]; then
-    return 0
-  fi
-  # Each step returns its failure itself: no unit is stopped unless the
-  # marker is written, whether or not errexit holds where this is called.
-  write_phase2_rollback_marker || return
   # The Go edge with its credential watcher: an installed
   # spawn-node-edge.path would start it again when Keep writes the token.
   stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return
   for u in spawn-node-gw.service spawn-node-out.service; do
     if unit_running "$u"; then
+      # R18 race latch: a gw/out unit running NOW while the single predicate
+      # sample was false means Phase 2 activated mid-stop. Latch and write the
+      # marker before stopping it so restart_legacy still runs the legacy
+      # rollback units and clears the marker afterwards.
+      if [ "$phase2_stopped" != 1 ]; then
+        phase2_stopped=1
+        write_phase2_rollback_marker || return
+      fi
       say "stopping running Phase 2 unit $u before legacy restart"
       systemctl --user stop "$u" || return
     fi
@@ -2575,36 +2579,31 @@ restart_legacy_rollback_units() {
 }
 
 restart_legacy() {
-  # R16 P1-1: resolve every rollback readiness address BEFORE stopping any
-  # serving front. If any EnvironmentFile is unreadable/FIFO/corrupt (or
-  # systemd cannot report a unit state), this returns 1 with ZERO Phase 2
-  # units stopped, the rollback marker not written and spawn-loop/
+  # R18 P1 (closes the sole R17 Codex High CR P1): resolve every rollback
+  # readiness address UNCONDITIONALLY, BEFORE any Phase 2 stop and with no
+  # predicate gate. If any EnvironmentFile is unreadable/FIFO/
+  # corrupt (or systemd cannot report a unit state), this returns 1 with ZERO
+  # Phase 2 units stopped, the rollback marker not written and spawn-loop/
   # spawn-integrate/spawn-serve untouched. The two not-found states for the
   # optional gateway/jev units skip their reads: their rollback restart is a
-  # no-op (rc=5) and there is no address to resolve.
-  # R17 P1: the preflight predicate is sampled EXACTLY ONCE into
-  # rollback_needed and that single decision is passed positionally to
-  # stop_phase2_units_if_active. The stop path no longer re-samples the
-  # predicate, so a Phase 2 activation between this preflight and the stop
-  # cannot make the stop write the marker/stop units after address
-  # preflight was skipped; with rollback_needed=0 phase2_stopped stays 0 and
-  # restart_legacy never calls restart_legacy_rollback_units (hence no late
-  # address reads after Phase 2 is stopped).
-  local rollback_needed=0 serve_addr="" gw_addr="" jev_addr="" gw_state="" jev_state=""
-  if phase2_rollback_needed; then
-    rollback_needed=1
-    read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
-    gw_state=$(unit_state spawn-node-gateway.service) || return
-    if [ "$gw_state" != "not-found inactive" ] && [ "$gw_state" != "not-found failed" ]; then
-      read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
-        SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
-    fi
-    jev_state=$(unit_state spawn-jev-relay.service) || return
-    if [ "$jev_state" != "not-found inactive" ] && [ "$jev_state" != "not-found failed" ]; then
-      read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
-    fi
+  # no-op (rc=5) and there is no address to resolve. The resolved values are
+  # passed positionally to restart_legacy_rollback_units, whose R17
+  # pre_resolved latch then guarantees no late file reads after the stops.
+  local serve_addr="" gw_addr="" jev_addr="" gw_state="" jev_state=""
+  read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return
+  gw_state=$(unit_state spawn-node-gateway.service) || return
+  if [ "$gw_state" != "not-found inactive" ] && [ "$gw_state" != "not-found failed" ]; then
+    read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
+      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return
   fi
-  stop_phase2_units_if_active "$rollback_needed" || return
+  jev_state=$(unit_state spawn-jev-relay.service) || return
+  if [ "$jev_state" != "not-found inactive" ] && [ "$jev_state" != "not-found failed" ]; then
+    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return
+  fi
+  # stop_phase2_units_if_active samples the predicate once itself and always
+  # issues the grouped edge/core stops; phase2_stopped latches whether the
+  # marker chain (and hence the legacy rollback units) is needed.
+  stop_phase2_units_if_active || return
   systemctl --user restart spawn-loop spawn-integrate spawn-serve || return
   if [ "$phase2_stopped" = 1 ]; then
     restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr" || return

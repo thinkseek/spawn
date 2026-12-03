@@ -704,13 +704,17 @@ The stop action differs by mode:
   `deploy/deploy.sh`, this README and `deploy/test-deploy.sh`, with a
   dedicated R16 behavioral block (R16-1..R16-3) in the offline suite.
   P1-1 resolves every readiness address BEFORE stopping the serving
-  fronts in BOTH switch paths. `restart_legacy` shares one
+  fronts in BOTH switch paths. The legacy path is built on one
   `phase2_rollback_needed()` predicate (the rollback marker is present
   OR any of the seven Phase 2 units
   `spawn-node-edge.path/.socket/.service`, `spawn-node-gw.service`,
-  `spawn-node-out.service`, `spawn-core.socket/.service` is running)
-  with `stop_phase2_units_if_active`, so the pre-resolve and stop
-  decisions cannot diverge; when a rollback is needed it pre-resolves
+  `spawn-node-out.service`, `spawn-core.socket/.service` is running).
+  R16 gated the three legacy address reads on that predicate and shared
+  the single decision with `stop_phase2_units_if_active`; Round 18
+  (see the Round 18 note below) superseded that gating: the reads are
+  now UNCONDITIONAL and the predicate is sampled exactly once inside
+  the stop function itself, which is the final contract. In the final
+  code `restart_legacy` always pre-resolves
   `spawn-serve.service` (`SPAWN_SERVE_ADDRESS`, default
   `127.0.0.1:8787`, from `$live/spawn.env`), then samples
   `unit_state` for `spawn-node-gateway.service` and
@@ -720,10 +724,11 @@ The stop action differs by mode:
   read appends `|| return`, so an unreadable/FIFO/corrupt
   `EnvironmentFile=-...` aborts BEFORE any Phase 2 `stop`, before the
   marker is written and before `systemctl --user restart spawn-loop
-  spawn-integrate spawn-serve`. The three addresses are passed positionally to `restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr"`; non-empty values are used directly with no
-  TOCTOU re-read, while empty positional arguments keep the old
-  in-function reads (gw/jev still inside the rc-0 branch) so direct
-  0-arg callers and the R15-2 teeth stay valid. In `restart_go_uds`
+  spawn-integrate spawn-serve`. The three addresses are passed positionally to `restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr"`; a positional (pre-resolved) call uses the
+  values directly with no TOCTOU re-read and fails closed on an empty
+  serve address, while the zero-argument form keeps the old in-function
+  reads (gw/jev still inside the rc-0 branch) so direct 0-arg callers
+  and the R15-2 teeth stay valid. In `restart_go_uds`
   the `spawn-node-edge.service` read (`"$(node_edge_env_path)"`,
   `SPAWN_SERVE_ADDRESS`, `127.0.0.1:8787`) and the
   `spawn-node-gw.service` read (`$HOME/.config/spawn/node-gw.env`,
@@ -774,37 +779,41 @@ The stop action differs by mode:
   and both P2s from the R16 High CR on `e39194d51` are closed by one
   surgical commit touching only `deploy/deploy.sh`, this README and
   `deploy/test-deploy.sh`, with a dedicated R17 behavioral block
-  (R17-1..R17-2) in the offline suite. P1 closes the single-decision race
-  in the legacy rollback path: `restart_legacy` now samples
+  (R17-1..R17-2) in the offline suite. Its P1 closed the single-decision
+  race as the code stood at R17: `restart_legacy` sampled
   `phase2_rollback_needed` EXACTLY ONCE into `rollback_needed=0/1` (the
-  same preflight that decides whether the three readiness addresses are
-  resolved) and passes that decision positionally to
-  `stop_phase2_units_if_active "$rollback_needed"`. The stop function
-  accepts an optional `[preflight_needed]` argument: with `$# -ge 1` it
-  derives `phase2_stopped` solely from `$1` (`[ "$1" != 1 ] ||
-  phase2_stopped=1`) and never re-samples the predicate; when the carried
-  decision is `0` it returns immediately, writing ZERO rollback marker and
-  stopping ZERO Phase 2 units. The zero-argument form keeps the R16
+  same preflight that gated the three readiness-address reads) and passed
+  that decision positionally to
+  `stop_phase2_units_if_active "$rollback_needed"`; the stop function
+  accepted an optional `[preflight_needed]` argument, derived
+  `phase2_stopped` solely from `$1` (`[ "$1" != 1 ] ||
+  phase2_stopped=1`) and never re-sampled the predicate, and on the
+  carried `0` returned immediately writing ZERO rollback marker and
+  stopping ZERO Phase 2 units; the zero-argument form kept the R16
   self-sampling behavior for direct/external callers and the R15-2 teeth.
-  A Phase 2 activation between the preflight sample and the stop therefore
-  cannot flip the decision, and with `phase2_stopped=0` `restart_legacy`
-  never calls `restart_legacy_rollback_units`, so no late address read
-  can happen after Phase 2 is stopped. Inside
+  Mac24 Codex High CR R17 on `e6cfeea2` found the residual hole in that
+  contract: a FALSE preflight skipped address pre-resolution entirely and
+  the carried-`0` early return skipped the grouped edge/core stops, so a
+  Phase 2 activation racing the legacy restart (the Go edge socket/path
+  claiming `127.0.0.1:8787`) was neither address-checked nor torn down.
+  Round 18 replaces the carry/early-return contract with unconditional
+  pre-resolution plus always-issued grouped stops (see the Round 18 note
+  below); the old R17-1 carry tooth was rewritten into the R18-a/R18-b
+  race teeth, while the R17-2 tooth and the `pre_resolved` latch it
+  guards survive byte-for-byte. Inside
   `restart_legacy_rollback_units` the late `read_unit_env_setting` calls
   are confined STRICTLY to the zero-argument caller via a `pre_resolved`
   latch: a positional (pre-resolved) call never reads a file after the
   stop and fails closed with `return 1` if any expected address is empty
   (the gateway/jev empty checks stay inside the rc=0 branch, so an rc=5
   uninstalled unit is unaffected); the 0-arg path keeps the in-function
-  reads and the R15-2 propagation teeth. The R17-1 tooth mocks the
-  predicate FALSE on its first (preflight) call and TRUE on a
-  hypothetical second call and proves the predicate is sampled once, the
-  `0` decision is carried, the marker/stop side effects are zero and the
-  rollback-units late reads are never reached; the R17-2 tooth proves
+  reads and the R15-2 propagation teeth. The surviving R17-2 tooth proves
   `restart_legacy_rollback_units "" "" ""` and
   `restart_legacy_rollback_units "127.0.0.1:8787" "" ""` (gateway
   restart rc 0) return 1 without calling `read_unit_env_setting`, while
-  the 0-arg call still performs the three in-function reads. P2-1 corrects
+  the 0-arg call still performs the three in-function reads; the
+  original R17-1 tooth asserted the now-superseded carry contract and is
+  replaced by the R18 teeth. P2-1 corrects
   the Rust parity paragraph: `crates/spawn-cli/src/config.rs:26-85` ALSO
   rejects a symlink or non-regular file (including a FIFO) at its
   `fs::symlink_metadata` check; the only two real differences are the
@@ -822,6 +831,55 @@ The stop action differs by mode:
   `urllib.parse.unquote_to_bytes(...)` recovers the exact original POSIX
   bytes uniformly across the UTF-8, ASCII/`surrogateescape` and
   Latin-1/ISO-8859-1 cases.
+  **Round 18 (Mac24 Codex High CR R17 closure):** the SOLE remaining P1
+  from the R17 High CR on `e6cfeea2` is closed by one surgical commit
+  touching only `deploy/deploy.sh`, this README and
+  `deploy/test-deploy.sh`, with a dedicated R18 behavioral block
+  (R18-a..R18-d) in the offline suite; the R17-2 latch teeth and all
+  R7-R16 tests stay green. The exact final legacy ordering is: (1)
+  `restart_legacy` UNCONDITIONALLY pre-resolves the three readiness
+  addresses before any stop — `spawn-serve.service`
+  (`SPAWN_SERVE_ADDRESS`, default `127.0.0.1:8787`, from
+  `$live/spawn.env`), and, unless `unit_state` reports the exact
+  `not-found inactive` / `not-found failed` state,
+  `spawn-node-gateway.service` (`SPAWN_NODE_GATEWAY_LISTEN`, default
+  `127.0.0.1:18096`, from `$HOME/.config/spawn/node-gateway.env`) and
+  `spawn-jev-relay.service` (`JEV_RELAY_ADDRESS`, default
+  `127.0.0.1:8790`); every read appends `|| return`, so an
+  unreadable/FIFO/directory EnvironmentFile or a failing `unit_state`
+  aborts `restart_legacy` with rc 1 BEFORE any stop, marker write or
+  legacy restart (R18-c proves this with real `chmod 000` and `mkfifo`
+  EnvironmentFiles against the real sourced `deploy.sh`). (2)
+  `stop_phase2_units_if_active` takes NO preflight argument and samples
+  `phase2_rollback_needed` EXACTLY ONCE; when the sample is true it
+  writes `phase2-rollback.pending` before any stop. (3) The grouped
+  `stop_together spawn-node-edge.path spawn-node-edge.socket
+  spawn-node-edge.service` trio and the grouped `stop_together
+  spawn-core.socket spawn-core.service` pair are ALWAYS issued, even
+  when the single sample was false and `phase2_stopped` stays 0;
+  `stop_together` filters `not-found`/`masked` units before invoking
+  systemctl, so a host with no Phase 2 installed emits no `systemctl
+  stop` call — this guarantees a racing Go edge socket/path is torn down
+  before the legacy serve binds `127.0.0.1:8787`. (4) The
+  `spawn-node-gw.service` / `spawn-node-out.service` loop stops each
+  running unit and, when one is running while the sample was false,
+  latches `phase2_stopped=1` and writes the marker mid-stop; the
+  R18-b false-then-true/mid-stop activation tooth proves the addresses
+  were already resolved, the stops are clean, the marker is written,
+  `restart_legacy_rollback_units` receives the three resolved
+  addresses and ZERO late file reads occur. (5) After
+  `systemctl --user restart spawn-loop spawn-integrate spawn-serve`,
+  `phase2_stopped=1` drives the unchanged R17 `pre_resolved` call
+  `restart_legacy_rollback_units "$serve_addr" "$gw_addr" "$jev_addr"`
+  and the marker removal; with `phase2_stopped=0` no rollback-unit
+  restart and no marker handling occurs. The R18-a predicate-FALSE tooth
+  asserts all three addresses are still resolved, both grouped stops
+  still run with the exact grouped argument vectors, the marker is
+  never written, the legacy trio restarts and RBU is not called;
+  R18-d keeps the R17-2 cases (`rbu "" "" ""` and
+  `rbu "127.0.0.1:8787" "" ""` → rc 1/0 with zero reads; the 0-arg
+  call → rc 0 with exactly three in-function reads) and the R16
+  ordering children green.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus
@@ -1580,7 +1638,7 @@ itself has no hold to take (the live binary predates it): stop
    ```
 
 4. **Reversible rollback (`go-uds` -> `legacy`)**:
-   Running a normal deploy (or omitting `SPAWN_DEPLOY_EDGE_MODE`) with `SPAWN_DEPLOY_EDGE_MODE=legacy` automatically detects running Phase 2 units (activating ones too), stops `spawn-node-{edge,gw,out}.service` (the edge with `spawn-node-edge.path`, in one call) and `spawn-core.service` (with `spawn-core.socket`, in one call) **before** restarting `spawn-loop`, `spawn-integrate`, `spawn-serve`, `spawn-node-gateway` (and its `.path`), and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts), each waited for until it serves, and clears `phase2-rollback.pending` only then (a rollback that fails keeps it, and the next legacy deploy finishes it); then disable the Phase 2 units for boot ("Socket activation" above):
+   Running a normal deploy (or omitting `SPAWN_DEPLOY_EDGE_MODE`) with `SPAWN_DEPLOY_EDGE_MODE=legacy` automatically detects running Phase 2 units (activating ones too), stops `spawn-node-{edge,gw,out}.service` (the edge with `spawn-node-edge.path`, in one call) and `spawn-core.service` (with `spawn-core.socket`, in one call) **before** restarting `spawn-loop`, `spawn-integrate`, `spawn-serve`, `spawn-node-gateway` (and its `.path`), and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts), each waited for until it serves, and clears `phase2-rollback.pending` only then (a rollback that fails keeps it, and the next legacy deploy finishes it). Since Round 18 the three readiness addresses are pre-resolved UNCONDITIONALLY before any stop (an unreadable/FIFO EnvironmentFile or a failing unit-state query aborts rc 1 with zero stops and no marker), and the edge `path/socket/service` trio plus the core `socket/service` pair grouped stops are ALWAYS issued even when the single predicate sample is false — absent/masked units are filtered inside `stop_together`, so an all-legacy host issues no stop call — closing the race where a Phase 2 unit activates after the sample and keeps `:8787`; then disable the Phase 2 units for boot ("Socket activation" above):
    ```sh
    SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict-file>   # or --main
    ```

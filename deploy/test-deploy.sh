@@ -5128,34 +5128,52 @@ check "R17-P1 pin: whole-deploy read-site counts stay at three gateway reads and
     [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$1")" -eq 3 ]
     [ "$(grep -cF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$1")" -eq 2 ]
   ' _ "$r10_deploy"
-check "R16-P1-1 pin: restart_legacy pre-resolves via the shared phase2_rollback_needed predicate before stopping fronts" \
-  bash -c 'grep -qF "phase2_rollback_needed()" "$1" && grep -qF "if phase2_rollback_needed; then" "$1" && grep -qF "gw_state=\$(unit_state spawn-node-gateway.service) || return" "$1" && grep -qF "jev_state=\$(unit_state spawn-jev-relay.service) || return" "$1" && grep -qF "\"\$gw_state\" != \"not-found inactive\"" "$1" && grep -qF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\"" "$1"' _ "$r10_deploy"
-check "R16-P1-1 pin: stop_phase2_units_if_active shares phase2_rollback_needed (0-arg fallback) and the old marker/loop preamble is gone" \
-  bash -c 'n=$(grep -cF "if phase2_rollback_needed; then" "$1"); [ "$n" -ge 2 ] && ! grep -qF "[ ! -f \"\$(phase2_rollback_marker)\" ] || phase2_stopped=1" "$1"' _ "$r10_deploy"
-r5_func_body stop_phase2_units_if_active "$r5_tmpd/r17-stop-static.fn"
-check "R17-P1 pin: stop_phase2_units_if_active accepts the optional preflight arg and derives phase2_stopped from \$1 without re-sampling" \
+check "R18-P1 pin: restart_legacy UNCONDITIONALLY pre-resolves serve/gw/jev before the bare stop and passes the three addrs to RBU (R17 carry contract deleted)" \
   bash -c '
     f="$1"
-    grep -qF "if [ \"\$#\" -ge 1 ]; then" "$f" || exit 1
-    grep -qF "[ \"\$1\" != 1 ] || phase2_stopped=1" "$f" || exit 1
-    grep -qF "elif phase2_rollback_needed; then" "$f" || exit 1
-    # The carried decision 0 must early-return BEFORE the marker write and
-    # every stop chain step.
-    early=$(grep -nF "if [ \"\$phase2_stopped\" != 1 ]; then" "$f" | head -1 | cut -d: -f1)
-    ret0=$(awk -v s="$early" "NR>s && \$0==\"    return 0\" { print NR; exit }" "$f")
-    marker=$(grep -nF "write_phase2_rollback_marker || return" "$f" | head -1 | cut -d: -f1)
-    edge=$(grep -nF "stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return" "$f" | head -1 | cut -d: -f1)
-    core=$(grep -nF "stop_together spawn-core.socket spawn-core.service || return" "$f" | head -1 | cut -d: -f1)
-    [ -n "$early" ] && [ -n "$ret0" ] && [ -n "$marker" ] && [ -n "$edge" ] && [ -n "$core" ]
-    [ "$early" -lt "$ret0" ] && [ "$ret0" -lt "$marker" ] && [ "$marker" -lt "$edge" ] && [ "$edge" -lt "$core" ]
-  ' _ "$r5_tmpd/r17-stop-static.fn"
-check "R17-P1 pin: restart_legacy carries the single sampled decision as stop_phase2_units_if_active \"\$rollback_needed\" (old bare call gone)" \
-  bash -c '
-    grep -qF "stop_phase2_units_if_active \"\$rollback_needed\" || return" "$1" || exit 1
-    ! grep -qF "stop_phase2_units_if_active || return" "$1" || exit 1
-    grep -qF "local rollback_needed=0 serve_addr=\"\" gw_addr=\"\" jev_addr=\"\" gw_state=\"\" jev_state=\"\"" "$1" || exit 1
-    grep -qF "    rollback_needed=1" "$1" || exit 1
+    grep -qF "read_unit_env_setting spawn-serve.service \"\$live/spawn.env\" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f" || exit 1
+    grep -qF "gw_state=\$(unit_state spawn-node-gateway.service) || return" "$f" || exit 1
+    grep -qF "jev_state=\$(unit_state spawn-jev-relay.service) || return" "$f" || exit 1
+    grep -qF "\"\$gw_state\" != \"not-found inactive\"" "$f" || exit 1
+    grep -qF "\"\$gw_state\" != \"not-found failed\"" "$f" || exit 1
+    grep -qF "\"\$jev_state\" != \"not-found inactive\"" "$f" || exit 1
+    grep -qF "\"\$jev_state\" != \"not-found failed\"" "$f" || exit 1
+    grep -qF "stop_phase2_units_if_active || return" "$f" || exit 1
+    grep -qF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\" || return" "$f" || exit 1
+    ! grep -qF "local rollback_needed=0" "$f" || exit 1
+    ! grep -qF "stop_phase2_units_if_active \"\$rollback_needed\"" "$f" || exit 1
+    ! grep -qF "    rollback_needed=1" "$f" || exit 1
   ' _ "$r10_deploy"
+check "R18-P1 pin: the predicate has exactly one sample site (inside the stop) and the R17 elif/carry contract is gone" \
+  bash -c '
+    f="$1"
+    [ "$(grep -cF "if phase2_rollback_needed; then" "$f")" -eq 1 ] || exit 1
+    ! grep -qF "elif phase2_rollback_needed; then" "$f" || exit 1
+    ! grep -qF "[ \"\$1\" != 1 ] || phase2_stopped=1" "$f" || exit 1
+    ! grep -qF "stop_phase2_units_if_active \"\$rollback_needed\"" "$f" || exit 1
+  ' _ "$r10_deploy"
+r5_func_body stop_phase2_units_if_active "$r5_tmpd/r18-stop-static.fn"
+check "R18-P1 pin: the real stop body samples once, writes the marker only on a true sample, and ALWAYS issues the edge trio + core pair with no early return" \
+  bash -c '
+    f="$1"
+    [ "$(grep -cF "if phase2_rollback_needed; then" "$f")" -eq 1 ] || exit 1
+    ! grep -qF "elif phase2_rollback_needed; then" "$f" || exit 1
+    ! grep -qF "[ \"\$#\" -ge 1 ]" "$f" || exit 1
+    ! grep -qxF "    return 0" "$f" || exit 1
+    prn=$(grep -nF "if phase2_rollback_needed; then" "$f" | head -1 | cut -d: -f1)
+    marker1=$(grep -nF "write_phase2_rollback_marker || return" "$f" | head -1 | cut -d: -f1)
+    edge=$(grep -nF "stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return" "$f" | head -1 | cut -d: -f1)
+    gwloop=$(grep -nF "for u in spawn-node-gw.service spawn-node-out.service; do" "$f" | head -1 | cut -d: -f1)
+    ur=$(grep -nF "if unit_running \"\$u\"; then" "$f" | head -1 | cut -d: -f1)
+    latch=$(grep -nF "if [ \"\$phase2_stopped\" != 1 ]; then" "$f" | head -1 | cut -d: -f1)
+    marker2=$(grep -nF "write_phase2_rollback_marker || return" "$f" | tail -1 | cut -d: -f1)
+    gwstop=$(grep -nF "systemctl --user stop \"\$u\" || return" "$f" | head -1 | cut -d: -f1)
+    core=$(grep -nF "stop_together spawn-core.socket spawn-core.service || return" "$f" | head -1 | cut -d: -f1)
+    [ -n "$prn" ] && [ -n "$marker1" ] && [ -n "$edge" ] && [ -n "$gwloop" ] && [ -n "$ur" ] && [ -n "$latch" ] && [ -n "$marker2" ] && [ -n "$gwstop" ] && [ -n "$core" ] || exit 1
+    [ "$prn" -lt "$marker1" ] && [ "$marker1" -lt "$edge" ] && [ "$edge" -lt "$gwloop" ] || exit 1
+    [ "$gwloop" -lt "$ur" ] && [ "$ur" -lt "$latch" ] && [ "$latch" -lt "$marker2" ] && [ "$marker2" -lt "$gwstop" ] && [ "$gwstop" -lt "$core" ] || exit 1
+    [ "$(grep -cF "write_phase2_rollback_marker || return" "$f")" -eq 2 ] || exit 1
+  ' _ "$r5_tmpd/r18-stop-static.fn"
 check "R15-P1-1 pin: restart_go_uds initializes runtime/core/out vars and the edge/gw address out-vars" \
   grep -qF 'local runtime_dir core_sock out_sock edge_addr="" gw_addr=""' "$r10_deploy"
 check "R15-P1-1 pin: legacy spawn-serve read propagates failure with || return" \
@@ -5181,29 +5199,28 @@ check "R16-P1-1 pin: restart_go_uds resolves edge/gw addresses BEFORE spawn-core
     [ "$(grep -cF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr || return" "$f")" -eq 1 ]
     [ "$(grep -cF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f")" -eq 1 ]
   ' _ "$r5_tmpd/r16-go-uds.fn"
-r5_func_body restart_legacy "$r5_tmpd/r16-legacy.fn"
-check "R16-P1-1/R17-P1 pin: restart_legacy pre-resolves serve/gw/jev before stop_phase2, carries rollback_needed, and passes the three addrs to rollback units" \
+r5_func_body restart_legacy "$r5_tmpd/r18-legacy-static.fn"
+check "R18-P1 pin: restart_legacy orders unconditional serve/gw/jev resolution (with the two not-found state skips) BEFORE the bare stop, then the legacy trio, then the positional RBU call" \
   bash -c '
     f="$1"
     pre_serve=$(grep -nF "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr || return" "$f" | head -1 | cut -d: -f1)
+    gwstate=$(grep -nF "gw_state=\$(unit_state spawn-node-gateway.service) || return" "$f" | head -1 | cut -d: -f1)
     gwpre=$(grep -nF "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr || return" "$f" | head -1 | cut -d: -f1)
+    jevstate=$(grep -nF "jev_state=\$(unit_state spawn-jev-relay.service) || return" "$f" | head -1 | cut -d: -f1)
     jevpre=$(grep -nF "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr || return" "$f" | head -1 | cut -d: -f1)
-    prn=$(grep -nF "if phase2_rollback_needed; then" "$f" | head -1 | cut -d: -f1)
-    rollset=$(grep -nF "    rollback_needed=1" "$f" | head -1 | cut -d: -f1)
-    stop=$(grep -nF "stop_phase2_units_if_active \"\$rollback_needed\" || return" "$f" | head -1 | cut -d: -f1)
+    stop=$(grep -nF "stop_phase2_units_if_active || return" "$f" | head -1 | cut -d: -f1)
     loop=$(grep -nF "systemctl --user restart spawn-loop spawn-integrate spawn-serve || return" "$f" | head -1 | cut -d: -f1)
     rb=$(grep -nF "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\" || return" "$f" | head -1 | cut -d: -f1)
-    [ -n "$pre_serve" ] && [ -n "$gwpre" ] && [ -n "$jevpre" ] && [ -n "$prn" ] && [ -n "$rollset" ] && [ -n "$stop" ] && [ -n "$loop" ] && [ -n "$rb" ]
-    # R17 race tooth static half: the predicate call appears exactly once in
-    # restart_legacy and its decision is stored before the stop call.
-    [ "$(grep -cF "if phase2_rollback_needed; then" "$f")" -eq 1 ]
-    [ "$prn" -lt "$rollset" ] && [ "$rollset" -lt "$pre_serve" ]
-    [ "$pre_serve" -lt "$stop" ] && [ "$gwpre" -lt "$stop" ] && [ "$jevpre" -lt "$stop" ]
-    [ "$prn" -lt "$stop" ]
-    [ "$stop" -lt "$loop" ] && [ "$loop" -lt "$rb" ]
-    # The old bare re-sampling stop call must not survive in this body.
-    ! grep -qF "stop_phase2_units_if_active || return" "$f"
-  ' _ "$r5_tmpd/r16-legacy.fn"
+    [ -n "$pre_serve" ] && [ -n "$gwstate" ] && [ -n "$gwpre" ] && [ -n "$jevstate" ] && [ -n "$jevpre" ] && [ -n "$stop" ] && [ -n "$loop" ] && [ -n "$rb" ] || exit 1
+    # R18: restart_legacy no longer samples the predicate or carries a decision.
+    [ "$(grep -cF "phase2_rollback_needed" "$f")" -eq 0 ] || exit 1
+    [ "$(grep -cF "rollback_needed" "$f")" -eq 0 ] || exit 1
+    # Exact order: serve read -> gw state -> gw read -> jev state -> jev read
+    # -> bare stop -> legacy trio restart -> positional RBU call.
+    [ "$pre_serve" -lt "$gwstate" ] && [ "$gwstate" -lt "$gwpre" ] && [ "$gwpre" -lt "$jevstate" ] || exit 1
+    [ "$jevstate" -lt "$jevpre" ] && [ "$jevpre" -lt "$stop" ] || exit 1
+    [ "$stop" -lt "$loop" ] && [ "$loop" -lt "$rb" ] || exit 1
+  ' _ "$r5_tmpd/r18-legacy-static.fn"
 check "R15-P1-1 pin: the rues caller captures rues_rc, maps rc3 to continue and returns 1 otherwise" \
   bash -c 'grep -qF "local rues_rc=\$?" "$1" && grep -qF "if [ \"\$rues_rc\" -eq 3 ]; then continue; fi" "$1" && grep -qF "return 1" "$1"' _ "$r10_deploy"
 
@@ -5697,19 +5714,18 @@ r5_func_body restart_legacy "$r5_tmpd/r17-legacy.fn"
 cat > "$r5_tmpd/r17-selftest.sh" <<'R17SELF'
 #!/bin/bash
 # R17 teeth — permanent closure of Mac24 Codex High CR R16 on e39194d51.
-#   R17-1 P1 carry the single preflight decision into the stop path:
-#     (a) the REAL extracted stop_phase2_units_if_active honors an optional
-#         [preflight_needed] arg: `0` -> phase2_stopped=0 with ZERO predicate
-#         samples / marker writes / stop chain (immediate return); `1` ->
-#         phase2_stopped=1 and the marker+stop chain runs; the 0-arg form
-#         still self-samples phase2_rollback_needed (R16 fallback preserved).
-#     (b) the REAL extracted restart_legacy with a predicate mock returning
-#         FALSE on call 1 (preflight) and TRUE on a hypothetical call 2
-#         (activation racing the preflight) samples the predicate EXACTLY
-#         ONCE, carries the `0` decision into the real stop (proven by
-#         phase2_stopped=0 + no marker/stop + no second sample), still
-#         restarts the legacy trio, and never reaches
-#         restart_legacy_rollback_units or its late address reads.
+#   R17-1 UPDATED FOR R18 (the R17 carry/[preflight_needed] contract was
+#         superseded by the R18 closure of the sole R17 High CR P1): the REAL
+#         extracted stop_phase2_units_if_active now takes NO decision arg,
+#         samples phase2_rollback_needed EXACTLY ONCE, writes the marker only
+#         on a true sample, and ALWAYS issues the edge trio + core pair
+#         grouped stops; a gw/out unit running after a false sample latches
+#         phase2_stopped and writes the marker mid-loop. The REAL extracted
+#         restart_legacy now resolves all three addresses UNCONDITIONALLY
+#         (hence the unit_state mock below) and calls the bare stop. The full
+#         R18-a..R18-d matrix (trace order, real-source fail-closed child)
+#         lives in r18-selftest.sh; these R17-1 arms keep the extracted-body
+#         contract teeth green in the R17 suite.
 #   R17-2 P1 pre-resolved-empty fail-closed on the REAL extracted
 #         restart_legacy_rollback_units: `"" "" ""` returns 1 before any
 #         read/systemctl; `"127.0.0.1:8787" "" ""` with the gateway restart
@@ -5759,14 +5775,12 @@ phase2_stopped=0
 
 # ---- collaborator mocks -----------------------------------------------------
 r17_prn_calls=0
-r17_prn_mode=flip   # flip: call1 false then true; always-true; always-false
+r17_prn_mode=always-false   # always-false / always-true
 phase2_rollback_needed() {
   r17_prn_calls=$((r17_prn_calls + 1))
   printf 'PRN_CALL %s\n' "$r17_prn_calls" >> "$R17_TRACE"
   case "$r17_prn_mode" in
     always-true) return 0 ;;
-    always-false) return 1 ;;
-    flip) [ "$r17_prn_calls" -eq 1 ] && return 1 || return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -5778,7 +5792,23 @@ write_phase2_rollback_marker() {
   return 0
 }
 stop_together() { printf 'STOP_TOGETHER %s\n' "$*" >> "$R17_TRACE"; return 0; }
-unit_running() { printf 'UNIT_RUNNING %s\n' "$1" >> "$R17_TRACE"; return 0; }
+# R18: restart_legacy samples unit_state for gw/jev unconditionally.
+r17_us_calls=0
+unit_state() {
+  r17_us_calls=$((r17_us_calls + 1))
+  printf 'UNIT_STATE %s\n' "$1" >> "$R17_TRACE"
+  printf 'loaded inactive\n'
+}
+# Scriptable unit_running: all (old always-running mock), none, gw (only gw).
+r17_ur_mode=all
+unit_running() {
+  printf 'UNIT_RUNNING %s\n' "$1" >> "$R17_TRACE"
+  case "$r17_ur_mode" in
+    none) return 1 ;;
+    gw) [ "$1" = "spawn-node-gw.service" ] ;;
+    *) return 0 ;;
+  esac
+}
 say() { :; }
 systemctl() { printf 'SYSTEMCTL %s\n' "$*" >> "$R17_TRACE"; return 0; }
 wait_for_unit_http_ready() { printf 'WAIT_HTTP %s\n' "$*" >> "$R17_TRACE"; return 0; }
@@ -5796,56 +5826,73 @@ read_unit_env_setting() {
   return 0
 }
 
-# === R17-1a: the real stop function's optional-arg contract =================
-: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
-r17_rc=0
-stop_phase2_units_if_active 0 || r17_rc=$?
-r17_eq 0 "$r17_rc" "R17-1a stop 0 returns 0"
-r17_eq 0 "$phase2_stopped" "R17-1a stop 0 leaves phase2_stopped=0"
-r17_eq 0 "$r17_prn_calls" "R17-1a stop 0 never re-samples phase2_rollback_needed"
-r17_trace_empty "R17-1a stop 0 writes no trace (no marker/stop/reader side effect)"
-r17_eq 1 "$( [ ! -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1a stop 0 writes zero rollback marker file"
-
-: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
-r17_rc=0
-stop_phase2_units_if_active 1 || r17_rc=$?
-r17_eq 0 "$r17_rc" "R17-1a stop 1 returns 0"
-r17_eq 1 "$phase2_stopped" "R17-1a stop 1 sets phase2_stopped=1 from the arg"
-r17_eq 0 "$r17_prn_calls" "R17-1a stop 1 also honors the arg and never samples the predicate"
-r17_trace_has "WRITE_MARKER" "R17-1a stop 1 writes the rollback marker"
-r17_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
-  "R17-1a stop 1 stops the edge path/socket/service trio together"
-r17_trace_has "SYSTEMCTL --user stop spawn-node-gw.service" "R17-1a stop 1 stops the running gw unit"
-r17_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" "R17-1a stop 1 stops the core socket/service pair"
-
-: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
-r17_prn_mode=always-true
+# === R17-1a (R18 contract): the real stop always groups + samples once =====
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; r17_ur_mode=none; rm -f "$R17_MARKER"
 r17_rc=0
 stop_phase2_units_if_active || r17_rc=$?
-r17_eq 0 "$r17_rc" "R17-1a 0-arg stop still returns 0"
-r17_eq 1 "$r17_prn_calls" "R17-1a 0-arg stop self-samples the predicate exactly once (R16 fallback)"
-r17_eq 1 "$phase2_stopped" "R17-1a 0-arg stop with predicate true sets phase2_stopped=1"
-r17_trace_has "WRITE_MARKER" "R17-1a 0-arg stop runs the marker chain when the predicate says needed"
-r17_prn_mode=flip
+r17_eq 0 "$r17_rc" "R17-1a(R18) false-sample stop returns 0"
+r17_eq 1 "$r17_prn_calls" "R17-1a(R18) the predicate is sampled EXACTLY ONCE by the stop"
+r17_eq 0 "$phase2_stopped" "R17-1a(R18) false sample with no running gw/out leaves phase2_stopped=0"
+r17_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "R17-1a(R18) the edge path/socket/service trio is ALWAYS grouped even on a false sample"
+r17_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" \
+  "R17-1a(R18) the core socket/service pair is ALWAYS grouped even on a false sample"
+r17_trace_absent "WRITE_MARKER" "R17-1a(R18) false sample + no running gw/out writes zero marker"
+r17_trace_absent "SYSTEMCTL --user stop" "R17-1a(R18) no gw/out unit is running -> zero single-unit stops"
+r17_eq 1 "$( [ ! -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1a(R18) no rollback marker file"
 
-# === R17-1b: restart_legacy race carry (the SOLE P1 tooth) ==================
-: > "$R17_TRACE"; r17_prn_calls=0; r17_read_calls=0; phase2_stopped=0; rm -f "$R17_MARKER"
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; r17_ur_mode=all; rm -f "$R17_MARKER"
+r17_rc=0
+stop_phase2_units_if_active || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1a(R18) true-sample stop returns 0"
+r17_eq 1 "$r17_prn_calls" "R17-1a(R18) true-sample stop still samples exactly once"
+r17_eq 1 "$phase2_stopped" "R17-1a(R18) true sample sets phase2_stopped=1"
+r17_eq 1 "$(grep -c '^WRITE_MARKER$' "$R17_TRACE")" "R17-1a(R18) the marker is written exactly once (top branch; loop latch does not re-write)"
+r17_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "R17-1a(R18) true-sample edge trio grouped stop"
+r17_trace_has "SYSTEMCTL --user stop spawn-node-gw.service" "R17-1a(R18) running gw unit is stopped"
+r17_trace_has "SYSTEMCTL --user stop spawn-node-out.service" "R17-1a(R18) running out unit is stopped"
+r17_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" "R17-1a(R18) true-sample core pair grouped stop"
+
+: > "$R17_TRACE"; r17_prn_calls=0; phase2_stopped=0; r17_ur_mode=gw; rm -f "$R17_MARKER"
+r17_rc=0
+stop_phase2_units_if_active || r17_rc=$?
+r17_eq 0 "$r17_rc" "R17-1a(R18) false sample + mid-loop running gw returns 0"
+r17_eq 1 "$phase2_stopped" "R17-1a(R18) the mid-loop gw latch flips phase2_stopped to 1"
+r17_eq 1 "$(grep -c '^WRITE_MARKER$' "$R17_TRACE")" "R17-1a(R18) the mid-loop latch writes the marker exactly once"
+r17_trace_has "SYSTEMCTL --user stop spawn-node-gw.service" "R17-1a(R18) the racing gw is stopped after the latch"
+r17_trace_absent "SYSTEMCTL --user stop spawn-node-out.service" "R17-1a(R18) out is not running in the gw-only mode"
+r17_eq 1 "$( [ -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1a(R18) the latched marker file exists"
+r17_ur_mode=all
+
+# === R17-1b (R18 contract): restart_legacy unconditional pre-resolve =========
+: > "$R17_TRACE"; r17_prn_calls=0; r17_read_calls=0; r17_us_calls=0; phase2_stopped=0
+r17_prn_mode=always-false; r17_ur_mode=none; rm -f "$R17_MARKER"
 r17_rc=0
 restart_legacy || r17_rc=$?
-r17_eq 0 "$r17_rc" "R17-1b restart_legacy with preflight FALSE completes rc0 (legacy trio restarted)"
-r17_eq 1 "$r17_prn_calls" "R17-1b phase2_rollback_needed is sampled EXACTLY ONCE (race closed)"
-r17_trace_has "PRN_CALL 1" "R17-1b the single sample is the preflight call"
-r17_trace_absent "PRN_CALL 2" "R17-1b no second predicate sample even though the mock would return TRUE"
-r17_eq 0 "$phase2_stopped" "R17-1b the carried 0 decision leaves phase2_stopped=0 in the real stop"
-r17_eq 1 "$( [ ! -e "$R17_MARKER" ] && echo 1 || echo 0 )" "R17-1b zero rollback marker on the carried-no-rollback path"
-r17_trace_absent "WRITE_MARKER" "R17-1b the marker write is never reached"
-r17_trace_absent "STOP_TOGETHER" "R17-1b no stop_together chain runs"
-r17_trace_absent "SYSTEMCTL --user stop" "R17-1b ZERO systemctl --user stop calls"
+r17_eq 0 "$r17_rc" "R17-1b(R18) restart_legacy with predicate FALSE completes rc0"
+r17_eq 3 "$r17_read_calls" "R17-1b(R18) all THREE addresses are resolved UNCONDITIONALLY before the stop"
+# unit_state is called inside $(...) command substitutions in restart_legacy, so
+# a mock-side counter would mutate a subshell copy; count the persisted trace.
+r17_eq 2 "$(grep -c '^UNIT_STATE ' "$R17_TRACE")" "R17-1b(R18) gw/jev unit_state sampled unconditionally (two trace lines)"
+r17_eq 1 "$r17_prn_calls" "R17-1b(R18) the predicate is sampled exactly once, inside the stop"
+r17_eq 0 "$phase2_stopped" "R17-1b(R18) false sample + no running units leaves phase2_stopped=0"
+r17_trace_has "READ_ENV spawn-serve.service $W/live/spawn.env SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr" \
+  "R17-1b(R18) the serve read carries the live spawn.env fallback"
+r17_trace_has "UNIT_STATE spawn-node-gateway.service" "R17-1b(R18) gateway state sampled before its read"
+r17_trace_has "UNIT_STATE spawn-jev-relay.service" "R17-1b(R18) jev state sampled before its read"
+r17_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "R17-1b(R18) the edge trio grouped stop still runs on the false path"
+r17_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" \
+  "R17-1b(R18) the core pair grouped stop still runs on the false path"
+r17_trace_absent "WRITE_MARKER" "R17-1b(R18) no marker on the false/no-running path"
+r17_trace_absent "SYSTEMCTL --user stop" "R17-1b(R18) zero single-unit stops on the all-absent false path"
 r17_trace_has "SYSTEMCTL --user restart spawn-loop spawn-integrate spawn-serve" \
-  "R17-1b the legacy loop/integrate/serve trio is still restarted"
-r17_eq 0 "$r17_read_calls" "R17-1b no address read (preflight skipped AND rollback units never called)"
-r17_trace_absent "WAIT_HTTP" "R17-1b restart_legacy_rollback_units is never reached (no readiness waits)"
-r17_trace_absent "READ_ENV" "R17-1b no late read_unit_env_setting after the skipped preflight"
+  "R17-1b(R18) the legacy loop/integrate/serve trio is restarted"
+r17_trace_absent "WAIT_HTTP" "R17-1b(R18) RBU is not called when phase2_stopped=0 (no readiness waits)"
+r17_trace_absent "RESTART_PATH" "R17-1b(R18) the optional path watchers are not restarted on the false path"
+r17_ur_mode=all
+r17_prn_mode=always-false
 
 # === R17-2: pre-resolved-empty fail-closed + 0-arg read preservation ========
 : > "$R17_TRACE"; r17_read_calls=0
@@ -5887,10 +5934,10 @@ if [ "$r17_fail" -ne 0 ]; then
   echo "r17-selftest: FAILURES above ($r17_fail), assertions run=$r17_n"
   exit 1
 fi
-echo "r17-selftest: all $r17_n R17 teeth passed (R17-1 single-decision carry race + stop arg contract; R17-2 pre-resolved-empty fail-closed + 0-arg in-function reads)"
+echo "r17-selftest: all $r17_n R17 teeth passed (R17-1 rewritten to the R18 final contract: unconditional 3-address pre-resolve + one predicate sample + always grouped edge/core stops + mid-loop gw latch; R17-2 pre-resolved-empty fail-closed + 0-arg in-function reads unchanged)"
 R17SELF
 chmod +x "$r5_tmpd/r17-selftest.sh"
-check "R17 behavioral: R17-1..R17-2 Mac24 Codex High CR R16 closure teeth against the REAL extracted stop/restart_legacy/rbu bodies (predicate flip race proves one sample + carried 0 + zero marker/stop/late-read; stop 0/1/0-arg contract; pre-resolved empty-all and serve-only fail closed with zero reads; 0-arg keeps three reads)" \
+check "R17 behavioral (R18-updated R17-1 + unchanged R17-2): REAL extracted stop/restart_legacy/rbu bodies — R17-1 now asserts the R18 contract (false/true/mid-loop stop arms with scriptable unit_running + unit_state mock; restart_legacy resolves 3 addrs unconditionally, samples once inside stop, always groups, no marker/RBU on the false path); R17-2 keeps the pre-resolved empty-all/serve-only fail-closed zero-read teeth and the 0-arg three-read path" \
   bash "$r5_tmpd/r17-selftest.sh" "$r5_tmpd/r17-work" "$r5_tmpd/r17-stop.fn" "$r5_tmpd/r17-rbu.fn" "$r5_tmpd/r17-legacy.fn"
 
 # --- R17 outer static pins: P2-1 Rust parity accuracy + P2-2 locale accuracy
@@ -5932,6 +5979,455 @@ check "R17 README pin: Round 17 banner maps the R17-1 race-carry and R17-2 empty
   ' _ "$r10_readme"
 check "R17 test pin: the R17 embedded suite is generated and invoked from test-deploy.sh" \
   bash -c 'grep -qF "cat > \"\$r5_tmpd/r17-selftest.sh\" <<'"'"'R17SELF'"'"'" "$1" && grep -qF "bash \"\$r5_tmpd/r17-selftest.sh\"" "$1"' _ "${BASH_SOURCE[0]}"
+
+# === R18: Mac24 Codex High CR R17 closure (sole P1: unconditional pre-resolve
+# + always-grouped edge/core stops + mid-stop latch) ==========================
+# The R18 suite runs the THREE REAL extracted function bodies with every
+# collaborator mocked for deterministic trace-order teeth (R18-a/b/d), plus a
+# nested child that sources the REAL deploy/deploy.sh with real chmod-000 and
+# mkfifo EnvironmentFiles and an all-absent mock systemctl (R18-c), proving
+# the fail-closed ordering end to end with no PG/cargo/network.
+r5_func_body stop_phase2_units_if_active "$r5_tmpd/r18-stop.fn"
+r5_func_body restart_legacy_rollback_units "$r5_tmpd/r18-rbu.fn"
+r5_func_body restart_legacy "$r5_tmpd/r18-legacy.fn"
+cat > "$r5_tmpd/r18-selftest.sh" <<'R18SELF'
+#!/bin/bash
+# R18 teeth — permanent closure of the SOLE remaining P1 from Mac24 Codex
+# High CR R17 on e6cfeea2 (the R17 carry/[preflight_needed] contract left a
+# hole: a FALSE preflight skipped address pre-resolution and the carried-0
+# early return skipped the grouped edge/core stops, so a Phase 2 activation
+# racing the legacy restart could keep 127.0.0.1:8787).
+#   R18-a predicate-FALSE path on the REAL extracted restart_legacy: all three
+#         addresses are resolved FIRST (3 reads), the predicate is sampled
+#         exactly once inside the bare stop, the exact edge-trio and core-pair
+#         grouped stops ALWAYS run, zero marker, zero single-unit stops, the
+#         legacy trio restarts and RBU is never called.
+#   R18-b false sample + mid-stop gw activation: the gw loop latch flips
+#         phase2_stopped, writes the marker once and stops gw; restart_legacy
+#         then drives the REAL extracted RBU with the three pre-resolved
+#         addresses (exact wait vectors) and ZERO late reads (read mock count
+#         stays 3; every READ_ENV precedes the first WAIT_HTTP); the marker
+#         is cleared after the successful rollback units.
+#   R18-c nested child sources the REAL deploy/deploy.sh with real
+#         chmod-000 / mkfifo EnvironmentFiles and a state-aware mock
+#         systemctl under a NO-marker, all-Phase2-absent world: serve/gw/jev
+#         unreadable arms and a FIFO serve arm all exit rc1 with the exact
+#         reader diagnostic and ZERO stops/restarts/marker; an all-good
+#         all-absent child exits rc0 with the legacy trio restarted and zero
+#         stop calls (the real stop_together filters every absent unit).
+#   R18-d the unchanged R17-2 latch cases on the REAL extracted RBU:
+#         "" "" "" and serve-only empty gw fail closed with zero reads; the
+#         0-arg call performs exactly the three in-function reads.
+set -u
+set +e
+W=${1:?usage: r18-selftest.sh <work> <repo> <stop.fn> <rbu.fn> <legacy.fn>}
+REPO=${2:?}
+STOPFN=$3
+RBUFN=$4
+LEGACYFN=$5
+mkdir -p "$W"
+r18_fail=0
+r18_n=0
+r18_ok() { r18_n=$((r18_n + 1)); printf 'r18-selftest ok %03d: %s\n' "$r18_n" "$1"; }
+r18_bad() { r18_fail=$((r18_fail + 1)); printf 'r18-selftest FAIL: %s\n' "$1"; }
+r18_eq() {
+  if [ "$1" = "$2" ]; then r18_ok "$3"; else r18_bad "$3 (expected [$1] got [$2])"; fi
+}
+r18_trace_has() {
+  if grep -qF "$1" "$R18_TRACE" 2>/dev/null; then r18_ok "$2"; else
+    r18_bad "$2: trace=$(cat "$R18_TRACE" 2>/dev/null)"; fi
+}
+r18_trace_absent() {
+  if ! grep -qF "$1" "$R18_TRACE" 2>/dev/null; then r18_ok "$2"; else
+    r18_bad "$2: unexpected [$1] in trace: $(grep -F "$1" "$R18_TRACE" 2>/dev/null)"; fi
+}
+# r18_order <label> <trace> <patternA> <patternB> ...: first-match line numbers
+# must be strictly increasing in the given order.
+r18_order() {
+  local label=$1 tf=$2; shift 2
+  local prev=0 pat ln
+  for pat in "$@"; do
+    ln=$(grep -nF "$pat" "$tf" 2>/dev/null | head -1 | cut -d: -f1)
+    if [ -z "$ln" ]; then r18_bad "$label: missing trace pattern [$pat]"; return; fi
+    if [ "$ln" -le "$prev" ]; then
+      r18_bad "$label: order broken at [$pat] line $ln (previous boundary $prev)"
+      return
+    fi
+    prev=$ln
+  done
+  r18_ok "$label"
+}
+echo "r18-selftest: start bash=$BASH_VERSION repo=$REPO"
+# Load the THREE REAL extracted function bodies under test.
+# shellcheck disable=SC1090
+. "$STOPFN"
+# shellcheck disable=SC1090
+. "$RBUFN"
+# shellcheck disable=SC1090
+. "$LEGACYFN"
+
+R18_TRACE=$W/trace
+R18_MARKER=$W/live/phase2-rollback.pending
+mkdir -p "$W/live"
+live=$W/live
+core_sock_timeout_secs=1
+phase2_stopped=0
+
+# ---- collaborator mocks: every call is traced, modes are scriptable -------
+r18_prn_calls=0
+r18_prn_mode=false
+phase2_rollback_needed() {
+  r18_prn_calls=$((r18_prn_calls + 1))
+  printf 'PRN_CALL %s\n' "$r18_prn_calls" >> "$R18_TRACE"
+  case "$r18_prn_mode" in true) return 0 ;; *) return 1 ;; esac
+}
+phase2_rollback_marker() { printf '%s\n' "$R18_MARKER"; }
+write_phase2_rollback_marker() {
+  printf 'WRITE_MARKER\n' >> "$R18_TRACE"
+  mkdir -p "$(dirname "$R18_MARKER")"
+  : > "$R18_MARKER"
+  return 0
+}
+stop_together() { printf 'STOP_TOGETHER %s\n' "$*" >> "$R18_TRACE"; return 0; }
+r18_us_mode=loaded-inactive
+unit_state() {
+  printf 'UNIT_STATE %s\n' "$1" >> "$R18_TRACE"
+  case "$r18_us_mode" in
+    not-found) printf 'not-found inactive\n' ;;
+    *) printf 'loaded inactive\n' ;;
+  esac
+}
+r18_ur_mode=none
+unit_running() {
+  printf 'UNIT_RUNNING %s\n' "$1" >> "$R18_TRACE"
+  case "$r18_ur_mode" in
+    none) return 1 ;;
+    gw) [ "$1" = "spawn-node-gw.service" ] ;;
+    all) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+say() { :; }
+systemctl() { printf 'SYSTEMCTL %s\n' "$*" >> "$R18_TRACE"; return 0; }
+wait_for_unit_http_ready() { printf 'WAIT_HTTP %s\n' "$*" >> "$R18_TRACE"; return 0; }
+restart_if_installed() { printf 'RESTART_PATH %s\n' "$*" >> "$R18_TRACE"; return 0; }
+r18_read_calls=0
+read_unit_env_setting() {
+  r18_read_calls=$((r18_read_calls + 1))
+  printf 'READ_ENV %s\n' "$*" >> "$R18_TRACE"
+  local out=${5-}
+  case "$3" in
+    SPAWN_SERVE_ADDRESS) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:8787' ;;
+    SPAWN_NODE_GATEWAY_LISTEN) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:18096' ;;
+    JEV_RELAY_ADDRESS) [ -n "$out" ] && printf -v "$out" '%s' '127.0.0.1:8790' ;;
+  esac
+  return 0
+}
+
+# === R18-a: predicate FALSE, nothing running -> unconditional reads + groups
+: > "$R18_TRACE"; r18_prn_calls=0; r18_read_calls=0; phase2_stopped=0
+r18_prn_mode=false; r18_ur_mode=none; r18_us_mode=loaded-inactive; rm -f "$R18_MARKER"
+r18_rc=0
+restart_legacy || r18_rc=$?
+r18_eq 0 "$r18_rc" "R18-a false-path restart_legacy completes rc0"
+r18_eq 3 "$r18_read_calls" "R18-a all three addresses resolved unconditionally (3 read calls)"
+r18_eq 3 "$(grep -c '^READ_ENV' "$R18_TRACE")" "R18-a trace records exactly three READ_ENV lines"
+r18_eq 1 "$r18_prn_calls" "R18-a predicate sampled exactly once (inside the stop)"
+r18_eq 0 "$phase2_stopped" "R18-a phase2_stopped stays 0 on the false/no-running path"
+r18_eq 1 "$( [ ! -e "$R18_MARKER" ] && echo 1 || echo 0 )" "R18-a zero rollback marker file"
+r18_trace_has "SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr" "R18-a serve address resolved"
+r18_trace_has "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr" "R18-a gateway address resolved even though the predicate is false"
+r18_trace_has "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr" "R18-a jev address resolved even though the predicate is false"
+r18_trace_has "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "R18-a the exact edge path/socket/service trio grouped stop is issued"
+r18_trace_has "STOP_TOGETHER spawn-core.socket spawn-core.service" \
+  "R18-a the exact core socket/service pair grouped stop is issued"
+r18_trace_absent "WRITE_MARKER" "R18-a the marker write is never reached"
+r18_trace_absent "SYSTEMCTL --user stop" "R18-a no gw/out unit running -> zero single-unit stop calls"
+r18_trace_has "SYSTEMCTL --user restart spawn-loop spawn-integrate spawn-serve" \
+  "R18-a the legacy trio is restarted after the stop sequence"
+r18_trace_absent "WAIT_HTTP" "R18-a RBU is not called (no readiness waits) when phase2_stopped=0"
+r18_trace_absent "RESTART_PATH" "R18-a the optional path watchers are not restarted on the false path"
+r18_order "R18-a strict order: 3 reads -> single predicate sample -> edge trio -> core pair -> legacy trio restart" \
+  "$R18_TRACE" \
+  "READ_ENV spawn-serve.service" \
+  "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr" \
+  "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr" \
+  "PRN_CALL 1" \
+  "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "STOP_TOGETHER spawn-core.socket spawn-core.service" \
+  "SYSTEMCTL --user restart spawn-loop spawn-integrate spawn-serve"
+
+# === R18-b: false sample + mid-stop gw activation -> latch + positional RBU
+: > "$R18_TRACE"; r18_prn_calls=0; r18_read_calls=0; phase2_stopped=0
+r18_prn_mode=false; r18_ur_mode=gw; r18_us_mode=loaded-inactive; rm -f "$R18_MARKER"
+r18_rc=0
+restart_legacy || r18_rc=$?
+r18_eq 0 "$r18_rc" "R18-b mid-stop activation path completes rc0 (RBU waits all serve)"
+r18_eq 3 "$r18_read_calls" "R18-b exactly the three up-front reads; RBU performs ZERO late reads"
+r18_eq 3 "$(grep -c '^READ_ENV' "$R18_TRACE")" "R18-b trace has exactly three READ_ENV lines total"
+r18_eq 1 "$r18_prn_calls" "R18-b predicate still sampled exactly once"
+r18_eq 1 "$phase2_stopped" "R18-b the mid-loop gw latch sets phase2_stopped=1"
+r18_eq 1 "$(grep -c '^WRITE_MARKER$' "$R18_TRACE")" "R18-b the marker is written exactly once (mid-loop latch)"
+r18_eq 1 "$( [ ! -e "$R18_MARKER" ] && echo 1 || echo 0 )" "R18-b the marker is cleared after the successful RBU chain"
+r18_trace_has "SYSTEMCTL --user stop spawn-node-gw.service" "R18-b the racing gw is stopped after the latch"
+r18_trace_absent "SYSTEMCTL --user stop spawn-node-out.service" "R18-b out is not running in the gw-only mode"
+r18_trace_has "WAIT_HTTP spawn-serve.service 127.0.0.1:8787 / 1" \
+  "R18-b RBU receives the pre-resolved serve address"
+r18_trace_has "SYSTEMCTL --user restart spawn-node-gateway.service" \
+  "R18-b RBU restarts the legacy gateway (rc0 branch)"
+r18_trace_has "WAIT_HTTP spawn-node-gateway.service 127.0.0.1:18096 / 1" \
+  "R18-b RBU receives the pre-resolved gateway address (no late re-read)"
+r18_trace_has "WAIT_HTTP spawn-jev-relay.service 127.0.0.1:8790 /healthz 1 200" \
+  "R18-b RBU receives the pre-resolved jev address and probes /healthz 200"
+r18_trace_has "RESTART_PATH spawn-node-gateway.path" "R18-b the gateway path watcher is restarted"
+r18_trace_has "RESTART_PATH spawn-jev-relay.path" "R18-b the jev path watcher is restarted"
+r18_order "R18-b strict order: reads -> false sample -> edge group -> gw running -> latch marker -> gw stop -> core group -> trio -> RBU waits/paths" \
+  "$R18_TRACE" \
+  "READ_ENV spawn-serve.service" \
+  "SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr" \
+  "JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr" \
+  "PRN_CALL 1" \
+  "STOP_TOGETHER spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service" \
+  "UNIT_RUNNING spawn-node-gw.service" \
+  "WRITE_MARKER" \
+  "SYSTEMCTL --user stop spawn-node-gw.service" \
+  "STOP_TOGETHER spawn-core.socket spawn-core.service" \
+  "SYSTEMCTL --user restart spawn-loop spawn-integrate spawn-serve" \
+  "WAIT_HTTP spawn-serve.service 127.0.0.1:8787 / 1" \
+  "WAIT_HTTP spawn-node-gateway.service 127.0.0.1:18096 / 1" \
+  "WAIT_HTTP spawn-jev-relay.service 127.0.0.1:8790 /healthz 1 200" \
+  "RESTART_PATH spawn-node-gateway.path" \
+  "RESTART_PATH spawn-jev-relay.path"
+# Every READ_ENV must precede every WAIT_HTTP (no late reads after the stops).
+r18_last_read=$(grep -n '^READ_ENV' "$R18_TRACE" | tail -1 | cut -d: -f1)
+r18_first_wait=$(grep -n '^WAIT_HTTP' "$R18_TRACE" | head -1 | cut -d: -f1)
+if [ -n "$r18_last_read" ] && [ -n "$r18_first_wait" ] && [ "$r18_last_read" -lt "$r18_first_wait" ]; then
+  r18_ok "R18-b all three reads happen before the first RBU readiness wait (zero late reads)"
+else
+  r18_bad "R18-b a late read slipped after RBU: last_read=$r18_last_read first_wait=$r18_first_wait"
+fi
+
+# === R18-c: REAL deploy.sh source child with real bad files ================
+RC=$W/r18c
+mkdir -p "$RC"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:8821\n' > "$RC/good-serve.env"; chmod 600 "$RC/good-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:8822\n' > "$RC/good-gw.env"; chmod 600 "$RC/good-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:8823\n' > "$RC/good-jev.env"; chmod 600 "$RC/good-jev.env"
+printf 'SPAWN_SERVE_ADDRESS=127.0.0.1:9921\n' > "$RC/unread-serve.env"; chmod 000 "$RC/unread-serve.env"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:9922\n' > "$RC/unread-gw.env"; chmod 000 "$RC/unread-gw.env"
+printf 'JEV_RELAY_ADDRESS=127.0.0.1:9923\n' > "$RC/unread-jev.env"; chmod 000 "$RC/unread-jev.env"
+mkfifo "$RC/fifo-serve.env"
+r18c_mkunit() { # <scen> <unit-name> <env-file>
+  mkdir -p "$RC/units-$1"
+  printf '[Service]\nEnvironmentFile=%s\n' "$3" > "$RC/units-$1/$2"
+}
+# c1: the FIRST unconditional read (serve) is an unreadable chmod-000 file;
+# gw/jev units do not exist -> their not-found skips are exercised for real.
+r18c_mkunit c1-serve spawn-serve.service "$RC/unread-serve.env"
+# c2: serve good; gateway installed+active with an unreadable EnvironmentFile.
+r18c_mkunit c2-gw spawn-serve.service "$RC/good-serve.env"
+r18c_mkunit c2-gw spawn-node-gateway.service "$RC/unread-gw.env"
+mkdir -p "$RC/state-c2-gw"
+printf 'loaded\n' > "$RC/state-c2-gw/spawn-node-gateway.service.load"
+printf 'active\n' > "$RC/state-c2-gw/spawn-node-gateway.service.active"
+# c3: serve good; gateway absent (not-found skip); jev installed+active bad.
+r18c_mkunit c3-jev spawn-serve.service "$RC/good-serve.env"
+r18c_mkunit c3-jev spawn-node-gateway.service "$RC/good-gw.env"
+r18c_mkunit c3-jev spawn-jev-relay.service "$RC/unread-jev.env"
+mkdir -p "$RC/state-c3-jev"
+printf 'loaded\n' > "$RC/state-c3-jev/spawn-jev-relay.service.load"
+printf 'active\n' > "$RC/state-c3-jev/spawn-jev-relay.service.active"
+# c4: the serve EnvironmentFile is a real FIFO with no writer (S_ISREG guard).
+r18c_mkunit c4-fifo spawn-serve.service "$RC/fifo-serve.env"
+# c5: all three units installed with good env files; every Phase 2 unit absent.
+r18c_mkunit c5-ok spawn-serve.service "$RC/good-serve.env"
+r18c_mkunit c5-ok spawn-node-gateway.service "$RC/good-gw.env"
+r18c_mkunit c5-ok spawn-jev-relay.service "$RC/good-jev.env"
+cat > "$W/r18-realchild.sh" <<'R18REALCHILD'
+#!/bin/bash
+# R18-c one scenario: sources the REAL deploy/deploy.sh and calls the REAL
+# restart_legacy with a state-aware mock systemctl. No marker is planted;
+# absent state files answer not-found/inactive exactly like a host with no
+# Phase 2 installed. Bad EnvironmentFiles are real chmod-000 files or a FIFO.
+set -u
+set +e
+REPO=$1; RC=$2; SCEN=$3
+cd "$REPO" || exit 98
+export SPAWN_UNIT_DIR="$RC/units-$SCEN"
+export HOME="$RC/home" XDG_CONFIG_HOME="$RC/home/.config"
+export SPAWN_LIVE="$RC/live"
+mkdir -p "$SPAWN_UNIT_DIR" "$HOME" "$SPAWN_LIVE"
+TRACE="$RC/trace-$SCEN"
+: > "$TRACE"
+# shellcheck disable=SC1090
+. "$REPO/deploy/deploy.sh" >/dev/null 2>&1 || { echo "R18C_SOURCE_FAIL"; exit 99; }
+set +e -u
+core_sock_timeout_secs=1
+R18C_STATE="$RC/state-$SCEN"
+systemctl() {
+  printf 'systemctl %s\n' "$*" >> "$TRACE"
+  local sub="" prop="" unit="" a
+  for a in "$@"; do
+    case "$a" in
+      --user) ;;
+      show|restart|stop) [ -z "$sub" ] && sub=$a ;;
+      --property=*) prop=${a#--property=} ;;
+      --value) ;;
+      *) unit=$a ;;
+    esac
+  done
+  case "$sub" in
+    show)
+      if [ "$prop" = LoadState ]; then
+        if [ -f "$R18C_STATE/$unit.load" ]; then cat "$R18C_STATE/$unit.load"; else printf 'not-found\n'; fi
+      else
+        if [ -f "$R18C_STATE/$unit.active" ]; then cat "$R18C_STATE/$unit.active"; else printf 'inactive\n'; fi
+      fi
+      return 0 ;;
+    restart) return 0 ;;
+    stop) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+wait_for_unit_http_ready() { printf 'wait-http %s\n' "$*" >> "$TRACE"; return 0; }
+restart_if_installed() { printf 'restart-if-installed %s\n' "$*" >> "$TRACE"; return 0; }
+say() { :; }
+rc=0
+restart_legacy || rc=$?
+printf 'R18C_RC=%s\n' "$rc"
+exit "$rc"
+R18REALCHILD
+chmod +x "$W/r18-realchild.sh"
+r18c_run() { # <scen> <want-rc> <diag-key|-> <diag-file|->
+  local scen=$1 want=$2 key=$3 file=$4 src
+  timeout 30 bash "$W/r18-realchild.sh" "$REPO" "$RC" "$scen" \
+    > "$RC/$scen.out" 2> "$RC/$scen.err"
+  src=$?
+  r18_eq "$want" "$src" "R18-c $scen child exit code $want"
+  r18_eq "R18C_RC=$want" "$(grep '^R18C_RC=' "$RC/$scen.out" | head -1)" \
+    "R18-c $scen reports R18C_RC=$want"
+  if grep -q 'unbound variable' "$RC/$scen.err"; then
+    r18_bad "R18-c $scen nounset abort: $(cat "$RC/$scen.err")"
+  else
+    r18_ok "R18-c $scen no nounset abort under set +e -u"
+  fi
+  if [ "$key" != "-" ]; then
+    if grep -qF "deploy: precheck failed: cannot read $key from $file (reader exit 1)" "$RC/$scen.err"; then
+      r18_ok "R18-c $scen exact fail-closed diagnostic (reader exit 1)"
+    else
+      r18_bad "R18-c $scen missing exact diagnostic for $key from $file; stderr=$(cat "$RC/$scen.err" 2>/dev/null)"
+    fi
+  fi
+  if grep -qF "systemctl --user stop" "$RC/trace-$scen" 2>/dev/null; then
+    r18_bad "R18-c $scen a stop ran before the failed read: $(grep -F 'systemctl --user stop' "$RC/trace-$scen")"
+  else
+    r18_ok "R18-c $scen ZERO systemctl stop calls before the abort"
+  fi
+  if [ "$want" != "0" ]; then
+    if grep -qF "systemctl --user restart spawn-loop" "$RC/trace-$scen" 2>/dev/null; then
+      r18_bad "R18-c $scen legacy trio restarted despite the bad read"
+    else
+      r18_ok "R18-c $scen legacy trio never restarted"
+    fi
+  fi
+  if [ -e "$RC/live/phase2-rollback.pending" ]; then
+    r18_bad "R18-c $scen rollback marker written before the abort"
+  else
+    r18_ok "R18-c $scen no rollback marker"
+  fi
+}
+r18c_run c1-serve 1 SPAWN_SERVE_ADDRESS "$RC/unread-serve.env"
+r18c_run c2-gw 1 SPAWN_NODE_GATEWAY_LISTEN "$RC/unread-gw.env"
+r18c_run c3-jev 1 JEV_RELAY_ADDRESS "$RC/unread-jev.env"
+r18c_run c4-fifo 1 SPAWN_SERVE_ADDRESS "$RC/fifo-serve.env"
+r18c_run c5-ok 0 - -
+if grep -qF "systemctl --user restart spawn-loop spawn-integrate spawn-serve" "$RC/trace-c5-ok" 2>/dev/null; then
+  r18_ok "R18-c c5-ok all-absent good path restarts the legacy trio rc0"
+else
+  r18_bad "R18-c c5-ok legacy trio restart missing: $(cat "$RC/trace-c5-ok" 2>/dev/null)"
+fi
+if grep -qF "systemctl --user stop" "$RC/trace-c5-ok" 2>/dev/null; then
+  r18_bad "R18-c c5-ok the filtered absent units produced a stop call"
+else
+  r18_ok "R18-c c5-ok the real stop_together filtered every absent/masked unit -> zero stop calls"
+fi
+for u in spawn-node-gateway.service spawn-jev-relay.service \
+  spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service \
+  spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do
+  # -e: the pattern starts with "--value"; ugrep/GNU grep both need -e/-- here.
+  if grep -qF -e "--value $u" "$RC/trace-c5-ok" 2>/dev/null; then
+    r18_ok "R18-c c5-ok unconditional ordering sampled $u"
+  else
+    r18_bad "R18-c c5-ok never sampled unit state for $u"
+  fi
+done
+for f in "$RC"/unread-*.env; do chmod 600 "$f" 2>/dev/null || true; done
+
+# === R18-d: the unchanged R17-2 pre_resolved latch cases on the REAL RBU ===
+: > "$R18_TRACE"; r18_read_calls=0
+r18_rc=0
+restart_legacy_rollback_units "" "" "" || r18_rc=$?
+r18_eq 1 "$r18_rc" "R18-d empty-all pre-resolved call returns 1 fail-closed"
+r18_eq 0 "$r18_read_calls" "R18-d empty-all calls read_unit_env_setting ZERO times"
+r18_trace_absent "SYSTEMCTL" "R18-d empty-all returns before any systemctl restart"
+r18_trace_absent "WAIT_HTTP" "R18-d empty-all returns before any readiness wait"
+
+: > "$R18_TRACE"; r18_read_calls=0
+r18_rc=0
+restart_legacy_rollback_units "127.0.0.1:8787" "" "" || r18_rc=$?
+r18_eq 1 "$r18_rc" "R18-d serve-only with empty gw/jev returns 1 when the gw restart is rc0"
+r18_eq 0 "$r18_read_calls" "R18-d pre-resolved empty gw never triggers a late read"
+r18_trace_has "WAIT_HTTP spawn-serve.service 127.0.0.1:8787 / 1" \
+  "R18-d the pre-resolved serve address is used for its readiness wait"
+r18_trace_has "SYSTEMCTL --user restart spawn-node-gateway.service" \
+  "R18-d the gateway is restarted and its rc=0 branch is entered"
+r18_trace_absent "WAIT_HTTP spawn-node-gateway.service" \
+  "R18-d the empty pre-resolved gw fails before the gateway readiness wait"
+r18_trace_absent "SYSTEMCTL --user restart spawn-jev-relay.service" \
+  "R18-d the empty gw aborts before the jev restart"
+
+: > "$R18_TRACE"; r18_read_calls=0
+r18_rc=0
+restart_legacy_rollback_units || r18_rc=$?
+r18_eq 0 "$r18_rc" "R18-d zero-arg call (R15-2 path) still completes rc0"
+r18_eq 3 "$r18_read_calls" "R18-d zero-arg call performs the three in-function reads (serve/gw/jev)"
+r18_eq 3 "$(grep -c '^READ_ENV' "$R18_TRACE")" "R18-d trace records exactly three READ_ENV calls"
+r18_trace_has "WAIT_HTTP spawn-node-gateway.service 127.0.0.1:18096 / 1" \
+  "R18-d zero-arg gw wait uses the in-function-resolved address"
+r18_trace_has "WAIT_HTTP spawn-jev-relay.service 127.0.0.1:8790 /healthz 1 200" \
+  "R18-d zero-arg jev wait uses the in-function-resolved address and /healthz 200"
+r18_trace_has "RESTART_PATH spawn-node-gateway.path" "R18-d zero-arg reaches the gateway path watcher restart"
+r18_trace_has "RESTART_PATH spawn-jev-relay.path" "R18-d zero-arg reaches the jev path watcher restart"
+
+if [ "$r18_fail" -ne 0 ]; then
+  echo "r18-selftest: FAILURES above ($r18_fail), assertions run=$r18_n"
+  exit 1
+fi
+echo "r18-selftest: all $r18_n R18 teeth passed (R18-a false-path unconditional reads + always-grouped stops/order; R18-b mid-stop latch + positional RBU with zero late reads; R18-c real-source chmod000/FIFO fail-closed x4 + all-absent happy child; R18-d R17-2 latch cases)"
+R18SELF
+chmod +x "$r5_tmpd/r18-selftest.sh"
+check "R18 behavioral: R18-a..R18-d Mac24 Codex High CR R17 sole-P1 closure teeth against the REAL extracted stop/restart_legacy/rbu bodies plus a REAL deploy.sh-sourcing child (a false path: 3 unconditional reads, one sample, exact grouped vectors, zero marker/RBU, strict order; b mid-stop gw latch -> marker + positional RBU 3 addrs + zero late reads + marker clear; c real chmod-000/FIFO bad serve/gw/jev -> rc1 exact diagnostic with zero stops/restarts/marker and an all-absent good rc0 child; d unchanged R17-2 empty/0-arg latch cases)" \
+  bash "$r5_tmpd/r18-selftest.sh" "$r5_tmpd/r18-work" "$repo" "$r5_tmpd/r18-stop.fn" "$r5_tmpd/r18-rbu.fn" "$r5_tmpd/r18-legacy.fn"
+
+# --- R18 outer static/docs/test pins ----------------------------------------
+check "R18 README pin: the Round 18 note states the exact final ordering and the R18-a..R18-d teeth" \
+  bash -c '
+    t=$(tr "\n" " " < "$1" | tr -s " ")
+    for p in "Round 18 (Mac24 Codex High CR R17 closure)" "R18-a..R18-d" "UNCONDITIONALLY" "takes NO preflight argument" "ALWAYS issued" "R18-a" "R18-b" "R18-c" "R18-d" "restart_legacy_rollback_units \"\$serve_addr\" \"\$gw_addr\" \"\$jev_addr\"" "phase2_stopped=1"; do
+      printf "%s" "$t" | grep -qF "$p" || { echo "R18 README missing token: $p" >&2; exit 1; }
+    done
+  ' _ "$r10_readme"
+check "R18 test pin: the R18 embedded suite, its real-source child heredoc and its invocation are all present in test-deploy.sh" \
+  bash -c 'grep -qF "cat > \"\$r5_tmpd/r18-selftest.sh\" <<'"'"'R18SELF'"'"'" "$1" && grep -qF "<<'"'"'R18REALCHILD'"'"'" "$1" && grep -qF "bash \"\$r5_tmpd/r18-selftest.sh\"" "$1"' _ "${BASH_SOURCE[0]}"
+check "R18 scope/contract pin: deploy.sh carries the R18 marker and no R17 carry call; README carries the Round 18 banner; the test file carries the R18 matrix" \
+  bash -c '
+    repo=$1
+    grep -qF "R18 P1" "$repo/deploy/deploy.sh" || exit 1
+    ! grep -qF "stop_phase2_units_if_active \"\$rollback_needed\"" "$repo/deploy/deploy.sh" || exit 1
+    grep -qF "Round 18 (Mac24 Codex High CR R17 closure)" "$repo/deploy/systemd/README.md" || exit 1
+    grep -qF "R18-a..R18-d" "$repo/deploy/test-deploy.sh" || exit 1
+  ' _ "$repo"
 
 echo "== R10 static pins done =="
 
