@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,10 @@ use sha2::{Digest, Sha256};
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxProfile};
 use thiserror::Error;
 
-use super::ir::{PluginDefIr, PluginKind, SandboxLevel};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use super::ir::{PluginDefIr, PluginKind, SandboxLevel, validate_http_judge_url};
 
 /// Default per-stream captured-output cap (256 KiB). Output beyond the cap
 /// is drained and discarded so a chatty process can never block on a pipe.
@@ -48,6 +51,21 @@ pub const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 256 * 1024;
 /// been reaped and its process group killed. Bounds total capture wall time
 /// even if an unkilled descendant holds a pipe fd open.
 const DRAIN_JOIN_GRACE: Duration = Duration::from_millis(800);
+
+/// Lowercased stderr markers identifying a bwrap/sandbox-wrapper startup
+/// failure that exited before the guest command ran (P1-8).
+const SANDBOX_WRAPPER_MARKERS: &[&str] = &[
+    "bwrap:",
+    "bwrap ",
+    "bubblewrap",
+    "can't mount",
+    "cannot mount",
+    "failed to create namespace",
+    "no permissions to create",
+    "setting up the sandbox",
+    "sandbox setup failed",
+    "sandbox launch failed",
+];
 
 /// Errors raised while loading or reloading the plugin registry.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -135,6 +153,28 @@ pub enum PluginError {
         /// Underlying IO error text.
         detail: String,
     },
+    /// The opened source handle's `(dev, ino)` identity did not match a
+    /// fresh `stat` of the canonical path (an open-vs-confinement race).
+    #[error(
+        "plugin `{name}` entrypoint `{entrypoint}` source identity changed during confinement: {detail}"
+    )]
+    SourceIdentity {
+        /// Plugin name.
+        name: String,
+        /// Declared entrypoint.
+        entrypoint: String,
+        /// Why the identity check failed.
+        detail: String,
+    },
+    /// A sealed snapshot failed its pre-launch `(dev, ino)`/SHA-256
+    /// re-verification (same-UID tamper or IO corruption).
+    #[error("snapshot integrity verification failed for `{name}`: {detail}")]
+    SnapshotVerify {
+        /// Snapshot path or plugin name.
+        name: String,
+        /// Verification failure detail.
+        detail: String,
+    },
 }
 
 /// Snapshot integrity fingerprint for one loaded plugin.
@@ -167,6 +207,132 @@ pub struct LoadedPlugin {
     pub sha256: Option<String>,
     /// Integrity snapshot used by hot reload.
     pub snapshot: PluginSnapshot,
+    /// Source file device id from the single opened handle's `fstat`
+    /// (`0` for HTTP judges / non-Unix).
+    pub dev: u64,
+    /// Source file inode from the single opened handle's `fstat`.
+    pub ino: u64,
+    /// Parsed POSIX `#!/bin/sh` shebang flags (`None` when the sealed bytes
+    /// are not a supported POSIX-sh script). Used by the direct executor to
+    /// preserve the logical `$0` through the dot-trampoline.
+    pub sh_flags: Option<Vec<String>>,
+}
+
+/// A read-only bind specification for the sandbox launcher: mount host file
+/// or directory `src` at the child-visible `dst` (the two may differ so a
+/// sealed snapshot inode can shadow the mutable logical script path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoBind {
+    /// Host source path (the immutable sealed snapshot file/dir).
+    pub src: PathBuf,
+    /// Inside-sandbox destination (the logical workload path).
+    pub dst: PathBuf,
+}
+
+/// Identity + digest of a sealed artifact re-verified immediately before a
+/// direct (`sandbox: none`) launch, defeating same-UID modification of a
+/// snapshot between stages or attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedRef {
+    /// Sealed snapshot path to reopen.
+    pub path: PathBuf,
+    /// Sealed content SHA-256 lowercase hex.
+    pub sha256: String,
+    /// Expected device id of the sealed file.
+    pub dev: u64,
+    /// Expected inode of the sealed file.
+    pub ino: u64,
+}
+
+/// A workspace `scenario` script sealed with the same confined-open /
+/// `(dev, ino)` / SHA-256 flow as executable plugins.
+#[derive(Debug, Clone)]
+pub struct SealedScript {
+    /// Immutable sealed snapshot path executed/bound.
+    pub snapshot_path: PathBuf,
+    /// Canonical workspace-relative logical path exposed as `$0`/bind target
+    /// (e.g. `<workspace>/rsi/scenarios/check-web.sh`).
+    pub logical_path: PathBuf,
+    /// Sealed content SHA-256 lowercase hex.
+    pub sha256: String,
+    /// Sealed file device id.
+    pub dev: u64,
+    /// Sealed file inode.
+    pub ino: u64,
+    /// Parsed POSIX-sh shebang flags when applicable.
+    pub sh_flags: Option<Vec<String>>,
+}
+
+/// Private `0700` root holding sealed workspace scenario scripts.
+///
+/// Scenarios are sealed eagerly by the DAG before the wave loop; the root is
+/// then tightened to `0500`. On [`Drop`] the directory is temporarily restored
+/// to `0700` so the recursive removal can unlink the read-only sealed files.
+#[derive(Debug)]
+pub struct ScenarioSnapshotVault {
+    root: PathBuf,
+}
+
+impl ScenarioSnapshotVault {
+    /// Allocate a fresh unique `0700` snapshot root.
+    pub fn new() -> Result<Self, PluginError> {
+        Ok(Self {
+            root: allocate_snapshot_root("spawn-w4-scenario-snap")?,
+        })
+    }
+
+    /// The private snapshot root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Tighten the root directory to `0500` after every scenario is sealed.
+    pub fn lock_root(&self) -> Result<(), PluginError> {
+        lock_root_readonly(&self.root)
+    }
+
+    /// Confine-open `workspace/rel_path` once, verify handle-vs-path identity,
+    /// hash the bytes, and seal an exclusive `0500` copy in this vault.
+    pub fn seal_scenario(
+        &self,
+        workspace: &Path,
+        rel_path: &str,
+    ) -> Result<SealedScript, PluginError> {
+        let ws_canon =
+            fs::canonicalize(workspace).map_err(|err| PluginError::DirectoryUnreadable {
+                dir: workspace.to_path_buf(),
+                detail: format!("canonicalize workspace: {err}"),
+            })?;
+        let source = open_confined_source(&ws_canon, rel_path, rel_path)?;
+        let file_name = format!(
+            "scenario-{}-{}",
+            sanitize_snapshot_component(&rel_path.replace('/', "_")),
+            &source.sha256[..16]
+        );
+        let (snapshot_path, dev, ino) =
+            seal_file_exclusive(&self.root, &file_name, &source.bytes, 0o500)?;
+        let logical_path = ws_canon.join(rel_path);
+        let sh_flags = parse_posix_sh_shebang(&source.bytes);
+        Ok(SealedScript {
+            snapshot_path,
+            logical_path,
+            sha256: source.sha256,
+            dev,
+            ino,
+            sh_flags,
+        })
+    }
+}
+
+impl Drop for ScenarioSnapshotVault {
+    fn drop(&mut self) {
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
+        restore_root_writable(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl LoadedPlugin {
@@ -207,9 +373,14 @@ pub struct PluginRegistry {
 
 impl Drop for PluginRegistry {
     fn drop(&mut self) {
-        // Rust-side recursive removal of the registry's own private snapshot
-        // root only; this is not a shell `rm -rf` and never touches the
-        // operator plugin directory.
+        if self.snapshot_dir.as_os_str().is_empty() {
+            return;
+        }
+        // The root is sealed to 0500 after loading; restore owner write so
+        // recursive removal can unlink the read-only snapshot files. This is
+        // Rust-side removal of the registry's OWN private snapshot root only
+        // (never a shell `rm -rf`, never the operator plugin directory).
+        restore_root_writable(&self.snapshot_dir);
         let _ = fs::remove_dir_all(&self.snapshot_dir);
     }
 }
@@ -217,6 +388,11 @@ impl Drop for PluginRegistry {
 impl PluginRegistry {
     /// Load every declared plugin from `plugin_dir`, verifying confinement,
     /// execute bits, and SHA pins, and sealing immutable snapshots.
+    ///
+    /// The snapshot root is allocated atomically with mode `0700`; an RAII
+    /// guard removes the partially created root if any plugin fails to load
+    /// before the registry owns it. After every file is sealed the root is
+    /// tightened to `0500`.
     ///
     /// # Errors
     ///
@@ -234,12 +410,18 @@ impl PluginRegistry {
                 detail: "path is not a directory".to_string(),
             });
         }
-        let snapshot_dir = create_snapshot_root()?;
+        let guard = SnapshotRootGuard::create("spawn-w4-plugin-snap")?;
+        let snapshot_dir = guard.path().to_path_buf();
         let mut plugins = BTreeMap::new();
         for def in defs {
             let loaded = load_one(&canonical_dir, &snapshot_dir, def)?;
             plugins.insert(def.name.clone(), loaded);
         }
+        // All snapshots are sealed: lock the root itself read-only. The guard
+        // is released (disarmed) only after the registry owns the path; on
+        // any earlier `?` the guard's Drop removes the partial root.
+        lock_root_readonly(&snapshot_dir)?;
+        let snapshot_dir = guard.release();
         Ok(Self {
             plugin_dir: canonical_dir,
             snapshot_dir,
@@ -323,36 +505,108 @@ impl PluginRegistry {
     }
 }
 
-/// Create the registry-private snapshot root under the system temp directory
-/// with mode `0700` (only the owner may traverse/read it).
-fn create_snapshot_root() -> Result<PathBuf, PluginError> {
-    use std::os::unix::fs::PermissionsExt;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let root = std::env::temp_dir().join(format!(
-        "spawn-w4-plugin-snap-{}-{}-{}",
-        std::process::id(),
-        nanos,
-        SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&root).map_err(|err| PluginError::SnapshotWrite {
-        name: "<registry>".to_string(),
-        detail: format!("create snapshot root {}: {err}", root.display()),
-    })?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|err| {
-        PluginError::SnapshotWrite {
-            name: "<registry>".to_string(),
-            detail: format!("chmod 0700 snapshot root {}: {err}", root.display()),
-        }
-    })?;
-    Ok(root)
-}
-
 /// Process-wide sequence for unique snapshot root names.
 static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Sanitize a plugin name for use as a snapshot file component.
+/// Allocate a unique snapshot root under the system temp directory with an
+/// atomic `mkdir` of mode `0700` (via [`fs::DirBuilder`], never
+/// `create_dir_all` + later `chmod`). On `AlreadyExists` a fresh suffix is
+/// retried with a new sequence component.
+fn allocate_snapshot_root(prefix: &str) -> Result<PathBuf, PluginError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base =
+        std::env::temp_dir().join(format!("{prefix}-{}-{}-{seq}", std::process::id(), nanos));
+    for suffix in 0..32u32 {
+        let root = if suffix == 0 {
+            base.clone()
+        } else {
+            let name = match base.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => "snap".to_string(),
+            };
+            base.with_file_name(format!("{name}-r{suffix}"))
+        };
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&root) {
+            Ok(()) => return Ok(root),
+            // Unique-name collision: loop retries with the next suffix.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(PluginError::SnapshotWrite {
+                    name: "<registry>".to_string(),
+                    detail: format!("create snapshot root {}: {err}", root.display()),
+                });
+            }
+        }
+    }
+    Err(PluginError::SnapshotWrite {
+        name: "<registry>".to_string(),
+        detail: "could not allocate a unique 0700 snapshot root after 32 retries".to_string(),
+    })
+}
+
+/// RAII guard for a freshly allocated snapshot root: removes the directory
+/// (and any partially sealed files) when loading fails before the owning
+/// registry/vault takes the path via [`Self::release`].
+struct SnapshotRootGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl SnapshotRootGuard {
+    fn create(prefix: &str) -> Result<Self, PluginError> {
+        Ok(Self {
+            path: allocate_snapshot_root(prefix)?,
+            active: true,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Disarm the guard and transfer ownership of the root path to the
+    /// registry/vault (whose own Drop performs locked-root cleanup).
+    fn release(mut self) -> PathBuf {
+        self.active = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for SnapshotRootGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Tighten a snapshot root directory to `0500` after all files are sealed.
+fn lock_root_readonly(root: &Path) -> Result<(), PluginError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o500)).map_err(|err| {
+        PluginError::SnapshotWrite {
+            name: "<registry>".to_string(),
+            detail: format!("chmod 0500 snapshot root {}: {err}", root.display()),
+        }
+    })
+}
+
+/// Restore owner write on a locked snapshot root immediately before removal.
+fn restore_root_writable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+}
+
+/// Sanitize a plugin/scenario name for use as a snapshot file component.
 fn sanitize_snapshot_component(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -365,6 +619,243 @@ fn sanitize_snapshot_component(name: &str) -> String {
         .collect()
 }
 
+/// Parse a POSIX `#!/bin/sh` shebang with optional simple flags
+/// (`-e`, `-u`, `-eu`, ...). Returns the validated flag tokens (possibly
+/// empty) for a supported trampoline launch, or `None` when the bytes are not
+/// a supported POSIX-sh script.
+pub fn parse_posix_sh_shebang(bytes: &[u8]) -> Option<Vec<String>> {
+    let first_line = bytes.split(|b| *b == b'\n').next()?;
+    let line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    let rest = line.strip_prefix(b"#!")?;
+    let text = std::str::from_utf8(rest).ok()?;
+    let mut tokens = text.split_whitespace();
+    let interpreter = tokens.next()?;
+    if interpreter != "/bin/sh" {
+        return None;
+    }
+    let mut flags = Vec::new();
+    for token in tokens {
+        let flag_bytes = token.as_bytes();
+        if flag_bytes.len() < 2
+            || flag_bytes[0] != b'-'
+            || !flag_bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphabetic() && matches!(b, b'e' | b'u'))
+        {
+            return None;
+        }
+        flags.push(token.to_string());
+    }
+    Some(flags)
+}
+
+/// A source file opened once through a confined path with identity verified
+/// against a fresh path stat.
+struct ConfinedSource {
+    /// Canonical source path.
+    canonical: PathBuf,
+    /// `fstat` metadata from the single open handle.
+    metadata: fs::Metadata,
+    /// All bytes read from that handle.
+    bytes: Vec<u8>,
+    /// SHA-256 of the read bytes.
+    sha256: String,
+}
+
+/// Canonicalize `base/entrypoint`, verify containment inside `base`, open the
+/// file ONCE, `fstat` the handle, and verify `(dev, ino)` matches a fresh
+/// `fs::metadata(&canonical)` to defeat open-vs-confinement races. All bytes
+/// are read from the single handle.
+fn open_confined_source(
+    base: &Path,
+    entrypoint: &str,
+    name: &str,
+) -> Result<ConfinedSource, PluginError> {
+    let joined = base.join(entrypoint);
+    let canonical = fs::canonicalize(&joined).map_err(|_| PluginError::NotFile {
+        name: name.to_string(),
+        entrypoint: entrypoint.to_string(),
+    })?;
+    if !canonical.starts_with(base) {
+        return Err(PluginError::Escape {
+            name: name.to_string(),
+            entrypoint: entrypoint.to_string(),
+            dir: base.to_path_buf(),
+        });
+    }
+    let file = fs::File::open(&canonical).map_err(|_| PluginError::NotFile {
+        name: name.to_string(),
+        entrypoint: entrypoint.to_string(),
+    })?;
+    let metadata = file.metadata().map_err(|_| PluginError::NotFile {
+        name: name.to_string(),
+        entrypoint: entrypoint.to_string(),
+    })?;
+    if !metadata.is_file() {
+        return Err(PluginError::NotFile {
+            name: name.to_string(),
+            entrypoint: entrypoint.to_string(),
+        });
+    }
+    let mut bytes = Vec::new();
+    let mut handle = &file;
+    handle
+        .read_to_end(&mut bytes)
+        .map_err(|err| PluginError::DirectoryUnreadable {
+            dir: canonical.clone(),
+            detail: err.to_string(),
+        })?;
+    let sha256 = sha256_hex(&bytes);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path_metadata = fs::metadata(&canonical).map_err(|_| PluginError::NotFile {
+            name: name.to_string(),
+            entrypoint: entrypoint.to_string(),
+        })?;
+        if metadata.dev() != path_metadata.dev() || metadata.ino() != path_metadata.ino() {
+            return Err(PluginError::SourceIdentity {
+                name: name.to_string(),
+                entrypoint: entrypoint.to_string(),
+                detail: "opened handle (dev,ino) does not match the canonical path stat; \
+                         possible swap during confinement"
+                    .to_string(),
+            });
+        }
+        Ok(ConfinedSource {
+            canonical,
+            metadata,
+            bytes,
+            sha256,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(ConfinedSource {
+            canonical,
+            metadata,
+            bytes,
+            sha256,
+        })
+    }
+}
+
+/// Write sealed bytes exclusively (`create_new`, initial mode `0600`) inside
+/// the `0700` snapshot root, then `fchmod` the open handle to the locked
+/// mode (`0o500` executable / `0o400` read-only script). Returns the
+/// snapshot path and the sealed inode's `(dev, ino)` from the open handle's
+/// `fstat`, which is the identity the pre-launch re-verification compares.
+fn seal_file_exclusive(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    locked_mode: u32,
+) -> Result<(PathBuf, u64, u64), PluginError> {
+    let dst = dir.join(file_name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&dst)
+        .map_err(|err| PluginError::SnapshotWrite {
+            name: file_name.to_string(),
+            detail: format!("exclusive create sealed snapshot {}: {err}", dst.display()),
+        })?;
+    file.write_all(bytes)
+        .map_err(|err| PluginError::SnapshotWrite {
+            name: file_name.to_string(),
+            detail: format!("write sealed snapshot {}: {err}", dst.display()),
+        })?;
+    file.set_permissions(fs::Permissions::from_mode(locked_mode))
+        .map_err(|err| PluginError::SnapshotWrite {
+            name: file_name.to_string(),
+            detail: format!(
+                "fchmod {locked_mode:o} sealed snapshot {}: {err}",
+                dst.display()
+            ),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let sealed_meta = file.metadata().map_err(|err| PluginError::SnapshotWrite {
+            name: file_name.to_string(),
+            detail: format!("fstat sealed snapshot {}: {err}", dst.display()),
+        })?;
+        Ok((dst, sealed_meta.dev(), sealed_meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((dst, 0, 0))
+    }
+}
+
+/// Reopen a sealed snapshot right before a direct launch and verify its
+/// `(dev, ino)` identity and SHA-256 against the sealed digest.
+///
+/// # Errors
+///
+/// Returns [`PluginError::SnapshotVerify`] when the file cannot be reopened,
+/// its identity changed, or its bytes no longer match the sealed digest.
+pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
+    let file = fs::File::open(&reference.path).map_err(|err| PluginError::SnapshotVerify {
+        name: reference.path.display().to_string(),
+        detail: format!("reopen sealed snapshot: {err}"),
+    })?;
+    let metadata = file.metadata().map_err(|err| PluginError::SnapshotVerify {
+        name: reference.path.display().to_string(),
+        detail: format!("fstat sealed snapshot: {err}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != reference.dev || metadata.ino() != reference.ino {
+            return Err(PluginError::SnapshotVerify {
+                name: reference.path.display().to_string(),
+                detail: format!(
+                    "identity mismatch: sealed (dev={},ino={}) now (dev={},ino={}); \
+                     snapshot was replaced or modified",
+                    reference.dev,
+                    reference.ino,
+                    metadata.dev(),
+                    metadata.ino()
+                ),
+            });
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut handle = &file;
+    loop {
+        let read = handle
+            .read(&mut buffer)
+            .map_err(|err| PluginError::SnapshotVerify {
+                name: reference.path.display().to_string(),
+                detail: format!("read sealed snapshot: {err}"),
+            })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual = encode_hex(&hasher.finalize());
+    if actual != reference.sha256 {
+        return Err(PluginError::SnapshotVerify {
+            name: reference.path.display().to_string(),
+            detail: format!(
+                "sha256 mismatch: sealed {} but reopened bytes hash {actual}; \
+                 same-UID tampering detected",
+                reference.sha256
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Load and verify a single plugin declaration against the canonical source
 /// dir, then seal an immutable copy inside `snapshot_dir`.
 #[allow(clippy::too_many_lines)] // one ordered load/seal arm per plugin kind
@@ -373,10 +864,17 @@ fn load_one(
     snapshot_dir: &Path,
     def: &PluginDefIr,
 ) -> Result<LoadedPlugin, PluginError> {
-    use std::os::unix::fs::PermissionsExt;
     match def.kind {
         PluginKind::HttpJudge => {
-            validate_http_judge_endpoint(&def.name, &def.entrypoint)?;
+            // Shared IR-layer validator; the registry re-checks so library
+            // callers that bypass `parse_pipeline_ir` are still defended.
+            validate_http_judge_url(&def.entrypoint).map_err(|reason| {
+                PluginError::HttpEndpoint {
+                    name: def.name.clone(),
+                    endpoint: def.entrypoint.clone(),
+                    reason,
+                }
+            })?;
             if def.sha256.is_some() {
                 // A SHA pin for a remote endpoint cannot be verified from the
                 // local directory; fail closed rather than silently ignoring.
@@ -398,58 +896,22 @@ fn load_one(
                     len: 0,
                     modified_ns: None,
                 },
+                dev: 0,
+                ino: 0,
+                sh_flags: None,
             })
         }
         PluginKind::Executable | PluginKind::GateSpec => {
-            let joined = plugin_dir.join(&def.entrypoint);
-            // Resolve the source path for the confinement check (resolves
-            // symlinks and `..`; the IR validator already forbids literal
-            // traversal, but a symlink inside the dir may point outside).
-            let canonical = fs::canonicalize(&joined).map_err(|_| PluginError::NotFile {
-                name: def.name.clone(),
-                entrypoint: def.entrypoint.clone(),
-            })?;
-            if !canonical.starts_with(plugin_dir) {
-                return Err(PluginError::Escape {
-                    name: def.name.clone(),
-                    entrypoint: def.entrypoint.clone(),
-                    dir: plugin_dir.to_path_buf(),
-                });
-            }
-            // Open the source handle ONCE and derive every property from that
-            // handle (fstat + read), so a swap after the confinement check
-            // cannot change what is verified or sealed.
-            let file = fs::File::open(&canonical).map_err(|_| PluginError::NotFile {
-                name: def.name.clone(),
-                entrypoint: def.entrypoint.clone(),
-            })?;
-            let metadata = file.metadata().map_err(|_| PluginError::NotFile {
-                name: def.name.clone(),
-                entrypoint: def.entrypoint.clone(),
-            })?;
-            if !metadata.is_file() {
-                return Err(PluginError::NotFile {
-                    name: def.name.clone(),
-                    entrypoint: def.entrypoint.clone(),
-                });
-            }
-            let source_mode = metadata.permissions().mode();
+            // Confined single-handle open with handle-vs-path identity check.
+            let source = open_confined_source(plugin_dir, &def.entrypoint, &def.name)?;
+            let source_mode = source.metadata.permissions().mode();
             if def.kind == PluginKind::Executable && source_mode & 0o111 == 0 {
                 return Err(PluginError::NotExecutable {
                     name: def.name.clone(),
                     entrypoint: def.entrypoint.clone(),
                 });
             }
-            // Read all bytes from the single handle and hash the bytes read.
-            let mut bytes = Vec::new();
-            let mut handle = &file;
-            handle
-                .read_to_end(&mut bytes)
-                .map_err(|err| PluginError::DirectoryUnreadable {
-                    dir: canonical.clone(),
-                    detail: err.to_string(),
-                })?;
-            let actual_sha = sha256_hex(&bytes);
+            let actual_sha = source.sha256.clone();
             if let Some(pinned) = &def.sha256 {
                 let expected = pinned.to_ascii_lowercase();
                 if expected != actual_sha {
@@ -461,38 +923,33 @@ fn load_one(
                     });
                 }
             }
-            let modified_ns = metadata
+            let modified_ns = source
+                .metadata
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos().cast_signed());
 
-            // Seal the verified bytes into the private snapshot root with the
-            // locked mode: 0500 for executables (owner r-x), 0400 for
-            // gate_spec scripts (owner r--, interpreted by `sh`).
+            // Seal the verified bytes exclusively with the locked mode:
+            // 0500 for executables (owner r-x), 0400 for gate_spec scripts
+            // (owner r--, interpreted by `sh` via the dot trampoline).
             let sealed_mode = if def.kind == PluginKind::Executable {
                 0o500u32
             } else {
                 0o400
             };
-            let snapshot_path = snapshot_dir.join(format!(
+            let snapshot_file_name = format!(
                 "plugin-{}-{}",
                 sanitize_snapshot_component(&def.name),
                 &actual_sha[..16]
-            ));
-            fs::write(&snapshot_path, &bytes).map_err(|err| PluginError::SnapshotWrite {
-                name: def.name.clone(),
-                detail: format!("write sealed snapshot {}: {err}", snapshot_path.display()),
-            })?;
-            fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(sealed_mode)).map_err(
-                |err| PluginError::SnapshotWrite {
-                    name: def.name.clone(),
-                    detail: format!(
-                        "chmod {sealed_mode:o} sealed snapshot {}: {err}",
-                        snapshot_path.display()
-                    ),
-                },
+            );
+            let (snapshot_path, snap_dev, snap_ino) = seal_file_exclusive(
+                snapshot_dir,
+                &snapshot_file_name,
+                &source.bytes,
+                sealed_mode,
             )?;
+            let sh_flags = parse_posix_sh_shebang(&source.bytes);
 
             Ok(LoadedPlugin {
                 def: def.clone(),
@@ -503,11 +960,14 @@ fn load_one(
                 snapshot: PluginSnapshot {
                     // Location keeps the canonical SOURCE path for change
                     // fingerprints; execution uses `path` (the snapshot).
-                    location: canonical.display().to_string(),
+                    location: source.canonical.display().to_string(),
                     sha256: Some(actual_sha),
-                    len: bytes.len() as u64,
+                    len: source.bytes.len() as u64,
                     modified_ns,
                 },
+                dev: snap_dev,
+                ino: snap_ino,
+                sh_flags,
             })
         }
     }
@@ -551,219 +1011,30 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(encode_hex(&hasher.finalize()))
 }
 
-/// Validate an `http_judge` endpoint: only `http`/`https` schemes, no
-/// credentials in the authority, and no loopback/unspecified/link-local/
-/// multicast or obfuscated-literal hosts (SSRF fail-closed). Private LAN
-/// hosts (e.g. `http://10.0.0.5:9000/judge`) and ordinary public hostnames
-/// are permitted.
+/// Validate an `http_judge` endpoint at the registry boundary.
 ///
-/// The host classifier understands canonical IPv4/IPv6 literals plus the
-/// classic inet_aton obfuscations (single-integer decimal/hex/octal,
-/// octal-leading components, and shorthand `a.b`/`a.b.c` forms) and
-/// IPv4-mapped/compatible IPv6 spellings.
+/// The authoritative strict rules live in [`super::ir::validate_http_judge_url`]
+/// and run during IR parsing (so `pipeline-plan` and `pipeline-run` share the
+/// exact boundary). This wrapper preserves the registry-layer
+/// [`PluginError::HttpEndpoint`] shape for library callers and the CLI exit
+/// mapping.
 ///
 /// # Errors
 ///
-/// Returns a human-readable reason when the endpoint is unsafe.
+/// Returns a [`PluginError::HttpEndpoint`] with the human-readable reason.
 pub fn validate_http_judge_endpoint(name: &str, endpoint: &str) -> Result<(), PluginError> {
-    let reject = |reason: &str| PluginError::HttpEndpoint {
+    validate_http_judge_url(endpoint).map_err(|reason| PluginError::HttpEndpoint {
         name: name.to_string(),
         endpoint: endpoint.to_string(),
-        reason: reason.to_string(),
-    };
-
-    let Some((scheme, rest)) = endpoint.split_once("://") else {
-        return Err(reject("missing `http://` or `https://` scheme"));
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(reject(&format!("scheme `{scheme}` is not http or https")));
-    }
-    // Authority ends at the first path/query/fragment delimiter.
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.');
-    if authority.is_empty() {
-        return Err(reject("missing host"));
-    }
-    // Userinfo (`user:pass@host`) is forbidden: credentials in judge URLs
-    // are an SSRF/credential-leak surface and the kernel never sends them.
-    if authority.contains('@') {
-        return Err(reject("userinfo credentials (`user@host`) are not allowed"));
-    }
-
-    // Split host and optional port (bracketed IPv6 is handled separately).
-    let (host_raw, port_raw): (&str, Option<&str>) =
-        if let Some(bracketed) = authority.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            let (inside, after) = bracketed;
-            let port = after.strip_prefix(':').filter(|p| !p.is_empty());
-            (inside, port)
-        } else {
-            match authority.rsplit_once(':') {
-                Some((host, port)) if !port.contains(':') => (host, Some(port)),
-                _ => (authority, None),
-            }
-        };
-    if let Some(port) = port_raw
-        && (port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().map_or(true, |p| p == 0))
-    {
-        return Err(reject(&format!("invalid port `{port}`")));
-    }
-    let host = host_raw.trim_end_matches('.');
-    if host.is_empty() {
-        return Err(reject("empty host"));
-    }
-
-    if host_is_forbidden(host) {
-        return Err(reject(
-            "loopback/unspecified/link-local/multicast or obfuscated local host is forbidden \
-             for http_judge",
-        ));
-    }
-    Ok(())
-}
-
-/// Classify a parsed host string (IPv6 bracket content, IPv4 literal in any
-/// inet_aton form, or DNS name) against the SSRF denylist.
-fn host_is_forbidden(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-
-    // IPv6 literals (brackets already stripped).
-    if host.contains(':') {
-        if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
-            let oct = addr.octets();
-            // ::1 loopback, :: unspecified, ff00::/8 multicast,
-            // fe80::/10 link-local, fc00::/7 unique-local (ULA).
-            let loopback = addr.is_loopback();
-            let unspecified = addr.is_unspecified();
-            let multicast = oct[0] == 0xff;
-            let link_local = oct[0] == 0xfe && (oct[1] & 0xc0) == 0x80;
-            let unique_local = (oct[0] & 0xfe) == 0xfc;
-            if loopback || unspecified || multicast || link_local || unique_local {
-                return true;
-            }
-            // IPv4-mapped (::ffff:a.b.c / ::ffff:7f00:1) and IPv4-compatible
-            // (::127.0.0.1) spellings collapse to their embedded IPv4.
-            if let Some(v4) = addr.to_ipv4_mapped().or_else(|| addr.to_ipv4()) {
-                return ipv4_is_forbidden(v4);
-            }
-            return false;
-        }
-        // Unparseable IPv6-ish host: fail closed.
-        return true;
-    }
-
-    // IPv4 literal in canonical or obfuscated form.
-    if let Some(v4) = parse_obfuscated_ipv4(host) {
-        return ipv4_is_forbidden(v4);
-    }
-    // An all-numeric/dotted-numeric host that is not a valid IP literal is
-    // suspicious (e.g. `999.1.2.3`); fail closed rather than DNS-resolve.
-    // Hex/octal obfuscations are already handled by `parse_obfuscated_ipv4`.
-    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.contains('.') {
-        return true;
-    }
-
-    // DNS names: localhost and its subdomains (case-insensitive).
-    lower == "localhost" || lower.ends_with(".localhost")
-}
-
-/// Whether an IPv4 address falls in a forbidden range.
-fn ipv4_is_forbidden(addr: std::net::Ipv4Addr) -> bool {
-    let oct = addr.octets();
-    // 127.0.0.0/8 loopback.
-    oct[0] == 127
-    // 0.0.0.0/8 unspecified / "this network".
-    || oct[0] == 0
-    // 169.254.0.0/16 link-local (cloud metadata 169.254.169.254).
-    || (oct[0] == 169 && oct[1] == 254)
-    // 224.0.0.0/4 multicast.
-    || (oct[0] & 0b1111_0000) == 224
-    // 255.255.255.255 limited broadcast (and any 255.255.255.x).
-    || (oct[0] == 255 && oct[1] == 255 && oct[2] == 255)
-}
-
-/// Parse an IPv4 literal in the classic inet_aton forms:
-///
-/// * `a.b.c.d` — four parts, each decimal (`0177` is octal per inet_aton),
-///   `0x..` hex, or leading-zero octal;
-/// * `a.b.c` — `a`/`b` are 8-bit and `c` is 16-bit;
-/// * `a.b` — `a` is 8-bit and `b` is 24-bit;
-/// * `a` — one 32-bit integer in decimal/hex/octal (`2130706433`,
-///   `0x7f000001`, `017700000001`).
-///
-/// Returns `None` when the string is not an IPv4 literal in any supported
-/// form (ordinary hostnames return `None`).
-#[allow(clippy::cast_possible_truncation)] // every cast is bounds-checked to its octet width
-fn parse_obfuscated_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    if host.is_empty() || host.contains(':') {
-        return None;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    let parse_part = |raw: &str, bits: u32| -> Option<u32> {
-        if raw.is_empty() || raw.len() > 11 {
-            return None;
-        }
-        let value = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else if raw.len() > 1 && raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()) {
-            // Leading-zero component is octal in inet_aton semantics.
-            u32::from_str_radix(raw, 8).ok()?
-        } else {
-            raw.parse::<u32>().ok()?
-        };
-        let max = if bits >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << bits) - 1
-        };
-        (value <= max).then_some(value)
-    };
-
-    match parts.len() {
-        1 => {
-            let value = parse_part(parts[0], 32)?;
-            Some(std::net::Ipv4Addr::from(value.to_be_bytes()))
-        }
-        2 => {
-            let a = parse_part(parts[0], 8)?;
-            let b = parse_part(parts[1], 24)?;
-            Some(std::net::Ipv4Addr::new(
-                a as u8,
-                (b >> 16) as u8,
-                (b >> 8) as u8,
-                b as u8,
-            ))
-        }
-        3 => {
-            let a = parse_part(parts[0], 8)?;
-            let b = parse_part(parts[1], 8)?;
-            let c = parse_part(parts[2], 16)?;
-            Some(std::net::Ipv4Addr::new(
-                a as u8,
-                b as u8,
-                (c >> 8) as u8,
-                c as u8,
-            ))
-        }
-        4 => {
-            let a = parse_part(parts[0], 8)?;
-            let b = parse_part(parts[1], 8)?;
-            let c = parse_part(parts[2], 8)?;
-            let d = parse_part(parts[3], 8)?;
-            Some(std::net::Ipv4Addr::new(a as u8, b as u8, c as u8, d as u8))
-        }
-        _ => None,
-    }
+        reason,
+    })
 }
 
 /// One stage attempt execution request.
 #[derive(Debug, Clone)]
 pub struct StageExecRequest {
-    /// Fully resolved argv; `argv[0]` is absolute for sandboxed execution.
+    /// Fully resolved argv for the selected launch mode (the DAG builds the
+    /// direct vs sandbox argv from the resolved launch descriptor).
     pub argv: Vec<String>,
     /// Per-stage working directory (created by the scheduler).
     pub work_dir: PathBuf,
@@ -773,9 +1044,12 @@ pub struct StageExecRequest {
     pub timeout_s: u64,
     /// Required sandbox level.
     pub sandbox: SandboxLevel,
-    /// Extra read-only bind sources required inside the sandbox (plugin/IR
-    /// directories). All paths must be absolute and exist.
-    pub ro_binds: Vec<PathBuf>,
+    /// Extra read-only binds required inside the sandbox (sealed snapshot
+    /// files mapped over logical paths, plus any directory binds).
+    pub ro_binds: Vec<RoBind>,
+    /// When `Some`, the direct executor reopens this sealed snapshot and
+    /// verifies `(dev, ino)` + SHA-256 immediately before spawning.
+    pub pre_spawn_verify: Option<SealedRef>,
 }
 
 /// Captured result of one stage attempt.
@@ -791,10 +1065,16 @@ pub struct StageExecResult {
     pub stderr: String,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
-    /// Whether the timeout fired and the child was killed.
+    /// Whether the timeout fired (or the bounded drain stalled after the
+    /// process-group kill) and the attempt must be classed CannotJudge.
     pub timed_out: bool,
     /// Whether either stream exceeded the capture cap and was truncated.
     pub truncated: bool,
+    /// Executor-detected host/wrapper fault (sandbox startup diagnostic or
+    /// pipe-drain stall with surviving descendants). Set independently of
+    /// the guest exit code so the policy chain classifies the attempt as
+    /// [`super::policy::StageVerdict::CannotJudge`] before combinators.
+    pub host_fault: bool,
 }
 
 /// Executor setup/host faults (distinct from a non-zero stage exit).
@@ -809,6 +1089,9 @@ pub enum StageExecError {
     /// The sandboxed launch could not be spawned.
     #[error("sandbox launch failed: {0}")]
     SandboxLaunch(String),
+    /// The sealed snapshot failed pre-launch integrity verification.
+    #[error("snapshot integrity fault: {0}")]
+    Integrity(String),
     /// The action kind cannot be executed by this runtime.
     #[error("{0}")]
     Unsupported(String),
@@ -914,13 +1197,13 @@ impl SubprocessStageExecutor {
         );
 
         let started = Instant::now();
-        let mut timed_out = false;
+        let mut wait_timed_out = false;
         let exit_status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
                     if started.elapsed() >= timeout {
-                        timed_out = true;
+                        wait_timed_out = true;
                         kill_child_process_group(&mut child);
                         let status = child.wait().ok();
                         break status;
@@ -935,19 +1218,33 @@ impl SubprocessStageExecutor {
             }
         };
 
+        // P1-9: whenever the leader has exited (even exit 0) the group is
+        // signalled KILL so surviving descendants that inherited the process
+        // group and the pipe fds (e.g. a backgrounded grandchild) are reaped
+        // before drain finalize. The timeout path already killed the group.
+        if !wait_timed_out {
+            kill_child_process_group(&mut child);
+        }
+
         // Bound the drain joins: reader threads end on pipe EOF, which the
         // process-group kill normally guarantees. If a pipe stays open
-        // (unkilled external descendant), detach the readers after the grace
-        // and flag truncation instead of blocking indefinitely.
+        // (a descendant escaped the group via setsid, or an external
+        // descendant), detach the readers after the grace and flag a drain
+        // stall: the stage cannot be judged from complete evidence.
         let drain_deadline = Instant::now() + DRAIN_JOIN_GRACE;
         let out_complete = join_drain_bounded(out_drain, drain_deadline);
         let err_complete = join_drain_bounded(err_drain, drain_deadline);
         let stdout_bytes = lock_buffer(&stdout_buf);
         let stderr_bytes = lock_buffer(&stderr_buf);
+        let drain_stalled = !out_complete || !err_complete;
         let truncated = stdout_bytes.len() >= self.capture_limit_bytes
             || stderr_bytes.len() >= self.capture_limit_bytes
-            || !out_complete
-            || !err_complete;
+            || drain_stalled;
+        // A pipe-holding descendant that survived the group kill past the
+        // drain deadline forces the host-fault/CannotJudge class even when
+        // the leader itself exited 0.
+        let host_fault = drain_stalled;
+        let timed_out = wait_timed_out || drain_stalled;
         let exit_code = match exit_status {
             Some(status) => status.code().unwrap_or_else(|| {
                 #[cfg(unix)]
@@ -963,16 +1260,24 @@ impl SubprocessStageExecutor {
             None => 137,
         };
         Ok(StageExecResult {
-            exit_code: if timed_out { 137 } else { exit_code },
+            exit_code: if wait_timed_out { 137 } else { exit_code },
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             timed_out,
             truncated,
+            host_fault,
         })
     }
 
     fn run_direct(&self, request: &StageExecRequest) -> Result<StageExecResult, StageExecError> {
+        // P1-3: immediately before launch, reopen the sealed snapshot and
+        // verify identity + SHA-256 against the sealed digest so a same-UID
+        // workload cannot modify a snapshot between stages/attempts.
+        if let Some(reference) = &request.pre_spawn_verify {
+            verify_sealed_ref(reference)
+                .map_err(|err| StageExecError::Integrity(err.to_string()))?;
+        }
         let mut command = Command::new(&request.argv[0]);
         command.args(&request.argv[1..]);
         command.current_dir(&request.work_dir);
@@ -986,8 +1291,8 @@ impl SubprocessStageExecutor {
             command.env(key, value);
         }
         // Put the child in its own process group (pgid == child pid) so a
-        // timeout can kill the whole descendant tree with one
-        // `kill -KILL -<pgid>`; the safe std API requires no `unsafe`.
+        // timeout or leader-exit cleanup can kill the whole descendant tree
+        // with one `kill -KILL -<pgid>`; the safe std API requires no unsafe.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1002,8 +1307,9 @@ impl SubprocessStageExecutor {
     fn run_sandboxed(&self, request: &StageExecRequest) -> Result<StageExecResult, StageExecError> {
         // The scenario profile supplies the FHS read-only binds, runtime
         // shields, home shield, and the work-tree read/write bind. We use the
-        // per-stage work directory as the profile tree and append the plugin
-        // / IR directories as additional read-only binds afterwards.
+        // per-stage work directory as the profile tree and append the sealed
+        // snapshot file binds (mapped over the logical script paths)
+        // afterwards.
         let mut profile = SandboxProfile::gate_scenario(
             &request.work_dir,
             &self.host_home,
@@ -1027,10 +1333,10 @@ impl SubprocessStageExecutor {
                 .insert(key.clone(), std::ffi::OsString::from(value.clone()));
         }
         for bind in &request.ro_binds {
-            if bind.is_absolute() && bind.exists() {
+            if bind.src.is_absolute() && bind.src.exists() {
                 profile.mounts.push(MountSpec::RoBind {
-                    src: bind.clone(),
-                    dst: bind.clone(),
+                    src: bind.src.clone(),
+                    dst: bind.dst.clone(),
                 });
             }
         }
@@ -1044,18 +1350,48 @@ impl SubprocessStageExecutor {
         let plan = backend
             .plan(&profile)
             .map_err(|err| StageExecError::SandboxPlan(err.to_string()))?;
-        let mut prepared = plan
-            .prepare_launch()
+        // Build the launch command through the sandbox crate's own planner
+        // (native argv + cleaned env, mask-pin verification) so we can apply
+        // `process_group(0)` to the bwrap leader as well (P1-9); the gate
+        // profiles carry no mask pins, so this is the exact command
+        // `prepare_launch().spawn()` would run.
+        let mut command = plan
+            .build_command()
             .map_err(|err| StageExecError::SandboxPlan(err.to_string()))?;
-        prepared
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = prepared
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
             .spawn()
             .map_err(|err| StageExecError::SandboxLaunch(err.to_string()))?;
-        self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))
+        let mut result =
+            self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))?;
+        // A bwrap/wrapper startup failure that exits before the guest command
+        // runs is a host fault (CannotJudge), never an ordinary guest color.
+        if detect_sandbox_wrapper_fault(&result) {
+            result.host_fault = true;
+        }
+        Ok(result)
     }
+}
+
+/// Detect a sandbox wrapper (bwrap) startup failure from its captured
+/// diagnostics. bwrap's own setup errors are emitted on stderr with a `bwrap:`
+/// prefix or canonical mount/namespace phrases before the guest runs; a
+/// guest process failing with its own exit code does not emit these markers.
+fn detect_sandbox_wrapper_fault(result: &StageExecResult) -> bool {
+    if result.timed_out || result.host_fault {
+        return false;
+    }
+    let stderr = result.stderr.to_ascii_lowercase();
+    SANDBOX_WRAPPER_MARKERS
+        .iter()
+        .any(|marker| stderr.contains(marker))
 }
 
 impl StageExecutor for SubprocessStageExecutor {
@@ -1157,6 +1493,11 @@ mod tests {
         assert!(validate_http_judge_endpoint("j", "http://192.168.1.10/j").is_ok());
         assert!(validate_http_judge_endpoint("j", "http://172.16.0.1/j").is_ok());
         assert!(validate_http_judge_endpoint("j", "http://[2606:4700::1]/j").is_ok());
+        // Strict RFC1123 DNS names used by the R3 goldens pass.
+        assert!(
+            validate_http_judge_endpoint("j", "https://judge.spawn.internal/v1/bundle-size")
+                .is_ok()
+        );
         for bad in [
             "ftp://example.com/",
             "file:///etc/passwd",
@@ -1173,40 +1514,122 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "http://0.0.0.0:80/j",
             "http://224.0.0.1/j",
-            // Obfuscated IPv4 literals.
+            // Obfuscated IPv4 literals are rejected UNCONDITIONALLY (even when
+            // the decoded address is public/documentation).
             "http://2130706433/j",
+            "http://3221225994/j",
             "http://0177.0.0.1/j",
+            "http://0300.0.0.10/j",
             "http://0x7f000001/j",
+            "http://0xc000020a/j",
             "http://127.1/j",
+            "http://192.0.522/j",
+            // IPv4-mapped/compatible IPv6 rejected regardless of embedded IP.
             "http://[::ffff:127.0.0.1]/j",
             "http://[::ffff:7f00:1]/j",
+            "http://[::ffff:192.0.2.10]/j",
             "http://[::127.0.0.1]/j",
-            // Credentials and invalid ports.
-            "http://user:pass@127.0.0.1/j",
-            "http://user@localhost/j",
+            "http://[::192.0.2.10]/j",
+            // Malformed bracket suffixes.
+            "http://[::1]foo/j",
+            "http://[::1]:8080extra/j",
+            "http://[::1/j",
+            // Strict RFC1123 DNS violations.
+            "http://-bad.example/j",
+            "http://bad-.example/j",
+            "http://exa_mple.com/j",
             "http://example.com:0/j",
             "http://example.com:99999/j",
             "not-a-url",
         ] {
             assert!(
                 validate_http_judge_endpoint("j", bad).is_err(),
-                "expected SSRF rejection for {bad}"
+                "expected SSRF/authority rejection for {bad}"
             );
         }
     }
 
     #[test]
-    fn obfuscated_ipv4_parser_forms() {
-        let octets = |raw: &str| parse_obfuscated_ipv4(raw).map(|addr| addr.octets());
-        assert_eq!(octets("2130706433"), Some([127, 0, 0, 1]));
-        assert_eq!(octets("0x7f000001"), Some([127, 0, 0, 1]));
-        assert_eq!(octets("0177.0.0.1"), Some([127, 0, 0, 1]));
-        assert_eq!(octets("127.1"), Some([127, 0, 0, 1]));
-        assert_eq!(octets("10.0.0.5"), Some([10, 0, 0, 5]));
-        // Hostnames are not IPv4 literals.
-        assert_eq!(parse_obfuscated_ipv4("judge.example.com"), None);
-        // Out-of-range octet rejected.
-        assert_eq!(parse_obfuscated_ipv4("999.1.2.3"), None);
+    fn strict_http_validator_canonical_and_dns_bounds() {
+        use crate::framework::ir::validate_http_judge_url;
+        // Canonical dotted-quad public/documentation literals follow the
+        // range classifier (TEST-NET is not in the kernel denylist).
+        assert!(validate_http_judge_url("http://192.0.2.10/j").is_ok());
+        // A 63-byte label and 253-byte total name are the RFC1123 bounds.
+        let label63 = "a".repeat(63);
+        assert!(validate_http_judge_url(&format!("http://{label63}.example/")).is_ok());
+        let label64 = "a".repeat(64);
+        assert!(validate_http_judge_url(&format!("http://{label64}.example/")).is_err());
+        let long_name = format!("{}.example.com", "a".repeat(250));
+        assert!(validate_http_judge_url(&format!("http://{long_name}/")).is_err());
+        // Leading-zero canonical-looking octets are non-canonical -> reject.
+        assert!(validate_http_judge_url("http://192.00.2.10/").is_err());
+    }
+
+    #[test]
+    fn posix_sh_shebang_parsing() {
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh\necho hi\n"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -eu\nset -eu\n"),
+            Some(vec!["-eu".to_string()])
+        );
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/bin/sh -e -u\n"),
+            Some(vec!["-e".to_string(), "-u".to_string()])
+        );
+        // Non-/bin/sh interpreters and unsupported flags are not the trampoline shape.
+        assert_eq!(
+            parse_posix_sh_shebang(b"#!/usr/bin/python3\nprint(1)\n"),
+            None
+        );
+        assert_eq!(parse_posix_sh_shebang(b"#!/usr/bin/env bash\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"#!/bin/sh -x\n"), None);
+        assert_eq!(parse_posix_sh_shebang(b"echo no shebang\n"), None);
+    }
+
+    #[test]
+    fn sandbox_wrapper_diagnostics_classify_host_fault() {
+        let wrapper_fault = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into(),
+            duration_ms: 12,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(detect_sandbox_wrapper_fault(&wrapper_fault));
+
+        let fake_launcher = StageExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "bwrap: simulated wrapper startup failure before guest".into(),
+            duration_ms: 3,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(detect_sandbox_wrapper_fault(&fake_launcher));
+
+        // A genuine guest failure with ordinary stderr is NOT a wrapper fault.
+        let guest_failure = StageExecResult {
+            exit_code: 1,
+            stdout: "test failed".into(),
+            stderr: "thread 'main' panicked at src/lib.rs:42: assert failed".into(),
+            duration_ms: 200,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        };
+        assert!(!detect_sandbox_wrapper_fault(&guest_failure));
+
+        // Timeouts/drain faults are already classified via their flags.
+        let mut timed = guest_failure.clone();
+        timed.timed_out = true;
+        assert!(!detect_sandbox_wrapper_fault(&timed));
     }
 
     #[test]
@@ -1247,8 +1670,9 @@ mod tests {
         let registry = PluginRegistry::load_from_dir(&dir, &defs).expect("registry loads");
         let snap_root = registry.snapshot_dir().to_path_buf();
         assert!(snap_root.starts_with(std::env::temp_dir()));
+        // After every file is sealed the root itself is tightened to 0500.
         let root_mode = fs::metadata(&snap_root).unwrap().permissions().mode() & 0o777;
-        assert_eq!(root_mode, 0o700);
+        assert_eq!(root_mode, 0o500);
 
         let tool = registry.get("tool").expect("tool loaded");
         let tool_snap = tool.path.clone().expect("exec has snapshot");
@@ -1293,5 +1717,169 @@ mod tests {
             resolved.starts_with('/'),
             "expected absolute sh, got {resolved}"
         );
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "w4-r3-plugin-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sealed_ref_verification_detects_same_uid_tamper() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("verify-tamper");
+        let src = dir.join("tool.sh");
+        fs::write(&src, b"#!/bin/sh\necho sealed\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        let defs = vec![PluginDefIr {
+            name: "tool".to_string(),
+            kind: PluginKind::Executable,
+            entrypoint: "tool.sh".to_string(),
+            capabilities: vec![],
+            sha256: None,
+        }];
+        let registry = PluginRegistry::load_from_dir(&dir, &defs).expect("registry loads");
+        let tool = registry.get("tool").expect("tool");
+        let snap = tool.path.clone().expect("snapshot path");
+        let reference = SealedRef {
+            path: snap.clone(),
+            sha256: tool.sha256.clone().expect("sha"),
+            dev: tool.dev,
+            ino: tool.ino,
+        };
+        // Freshly sealed snapshot verifies.
+        verify_sealed_ref(&reference).expect("sealed ref verifies");
+
+        // A same-UID workload tampers the sealed file (owner can chmod the
+        // 0500 file and rewrite it): re-verification must fail closed.
+        fs::set_permissions(&snap, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&snap, b"#!/bin/sh\necho TAMPERED\n").unwrap();
+        let err = verify_sealed_ref(&reference).expect_err("tampered snapshot must fail");
+        assert!(
+            matches!(err, PluginError::SnapshotVerify { .. }),
+            "got {err:?}"
+        );
+
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_registry_load_removes_partial_snapshot_root() {
+        let temp = std::env::temp_dir();
+        let before: std::collections::BTreeSet<PathBuf> = fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("spawn-w4-plugin-snap-"))
+            })
+            .collect();
+
+        let dir = unique_temp_dir("failed-load");
+        let good = dir.join("good.sh");
+        fs::write(&good, b"#!/bin/sh\necho good\n").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        let escape_dir = dir.join("escape-dir");
+        fs::create_dir_all(&escape_dir).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", escape_dir.join("evil.sh")).unwrap();
+        let defs = vec![
+            PluginDefIr {
+                name: "good".to_string(),
+                kind: PluginKind::Executable,
+                entrypoint: "good.sh".to_string(),
+                capabilities: vec![],
+                sha256: None,
+            },
+            PluginDefIr {
+                name: "evil".to_string(),
+                kind: PluginKind::Executable,
+                entrypoint: "escape-dir/evil.sh".to_string(),
+                capabilities: vec![],
+                sha256: None,
+            },
+        ];
+        let err = PluginRegistry::load_from_dir(&dir, &defs).expect_err("symlink escape rejected");
+        assert!(matches!(err, PluginError::Escape { .. }));
+
+        // The RAII guard removed the partially created snapshot root.
+        let after: std::collections::BTreeSet<PathBuf> = fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("spawn-w4-plugin-snap-"))
+            })
+            .collect();
+        let leftovers: Vec<_> = after.difference(&before).collect();
+        assert!(
+            leftovers.is_empty(),
+            "partial snapshot roots leaked: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scenario_vault_seals_confined_script_with_logical_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = unique_temp_dir("scenario-vault");
+        let scenario_dir = ws.join("rsi/scenarios");
+        fs::create_dir_all(&scenario_dir).unwrap();
+        let script = scenario_dir.join("check-web.sh");
+        fs::write(
+            &script,
+            b"#!/bin/sh\nmarker=\"$(dirname \"$0\")/web-dependencies-reviewed\"\ncat \"$marker\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            scenario_dir.join("web-dependencies-reviewed"),
+            b"REVIEWED_SHA\n",
+        )
+        .unwrap();
+
+        let vault = ScenarioSnapshotVault::new().expect("vault root");
+        let vault_root = vault.root().to_path_buf();
+        let sealed = vault
+            .seal_scenario(&ws, "rsi/scenarios/check-web.sh")
+            .expect("scenario sealed");
+        assert_ne!(sealed.snapshot_path, script);
+        assert!(sealed.snapshot_path.starts_with(&vault_root));
+        assert_eq!(
+            sealed.logical_path,
+            fs::canonicalize(&ws)
+                .unwrap()
+                .join("rsi/scenarios/check-web.sh")
+        );
+        assert_eq!(sealed.sh_flags, Some(Vec::new()));
+        let mode = fs::metadata(&sealed.snapshot_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o500);
+        verify_sealed_ref(&SealedRef {
+            path: sealed.snapshot_path.clone(),
+            sha256: sealed.sha256.clone(),
+            dev: sealed.dev,
+            ino: sealed.ino,
+        })
+        .expect("scenario snapshot verifies");
+        vault.lock_root().expect("root locks 0500");
+        drop(vault);
+        assert!(!vault_root.exists(), "scenario vault root cleaned on Drop");
+        let _ = fs::remove_dir_all(&ws);
     }
 }

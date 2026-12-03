@@ -24,19 +24,21 @@ use std::process::ExitCode;
 
 pub use dag::{
     AttemptRecord, PipelineOverall, PipelinePlan, PipelineRunOutcome, PlanPlugin, PlanStage,
-    StageCounts, StageMetric, StageRecord, StageStatus, build_plan, compute_waves, glob_match,
-    load_changed_lines, load_changed_nul, parse_changed_lines_bytes, parse_changed_nul_bytes,
-    protected_rule_matches, run_pipeline,
+    PreflightError, StageCounts, StageMetric, StageRecord, StageStatus, build_plan, compute_waves,
+    glob_match, load_changed_lines, load_changed_nul, parse_changed_lines_bytes,
+    parse_changed_nul_bytes, preflight_pipeline, protected_rule_matches, rule_matches_path,
+    run_pipeline,
 };
 pub use ir::{
     Concurrency, GatePipelineIr, IrError, MetricOp, PluginDefIr, PluginKind, PolicyCombinatorIr,
     SandboxLevel, StageActionIr, StageDefIr, StageKind, TrustFloorIr, parse_pipeline_ir,
-    parse_pipeline_ir_file,
+    parse_pipeline_ir_file, validate_http_judge_url, validate_identifier,
 };
 pub use plugin::{
-    LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, StageExecError, StageExecRequest,
-    StageExecResult, StageExecutor, SubprocessStageExecutor, resolve_program, sha256_file,
-    sha256_hex, validate_http_judge_endpoint,
+    LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
+    SealedRef, SealedScript, StageExecError, StageExecRequest, StageExecResult, StageExecutor,
+    SubprocessStageExecutor, resolve_program, sha256_file, sha256_hex,
+    validate_http_judge_endpoint, verify_sealed_ref,
 };
 pub use policy::{
     AttemptPlan, MetricExtract, MetricObservation, PolicyDecision, PolicyReason, StageVerdict,
@@ -131,8 +133,14 @@ const PIPELINE_HELP: &str = "Usage:
   --changed-nul      strict NUL-delimited changed paths (git -z; exact bytes)
   --changed          line-delimited changed paths (CRLF tolerated)
 
+  Both plan and run enforce the identical pre-flight boundary: every stage
+  sandbox/timeout check, the structural trust-floor contract, and — when the
+  effective floor requires static audit — an explicit --changed/--changed-nul
+  input (an empty file counts as supplied).
+
 Exit codes: 0 passed; 1 trust/policy rejection; 2 usage/parse/setup error;
-3 verdict write failure; 6 cannot-judge/host fault.";
+3 verdict write failure; 6 cannot-judge/host fault (including the missing
+change-list pre-flight rejection under require_static_audit).";
 
 /// Load the platform trust floor: operator file or secure built-in defaults.
 fn load_platform_floor(path: Option<&Path>) -> Result<PlatformTrustFloor, String> {
@@ -281,7 +289,7 @@ pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
         }
     };
 
-    let (changed, _changed_provided) = match load_changed_inputs(&opts) {
+    let (changed, changed_provided) = match load_changed_inputs(&opts) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("pipeline-plan: {message}");
@@ -289,14 +297,18 @@ pub fn cmd_pipeline_plan(args: &[String]) -> ExitCode {
         }
     };
 
-    let plan = match build_plan(&ir, &effective.floor, &changed) {
+    let plan = match build_plan(&ir, &effective.floor, &changed, changed_provided) {
         Ok(plan) => plan,
-        Err(violation) => {
+        Err(PreflightError::Trust(violation)) => {
             eprintln!(
                 "pipeline-plan: trust floor rejected pipeline [{}]: {violation}",
                 violation.code()
             );
             return ExitCode::from(1);
+        }
+        Err(err @ PreflightError::MissingChangedInput) => {
+            eprintln!("pipeline-plan: {err}");
+            return ExitCode::from(6);
         }
     };
 
@@ -315,8 +327,8 @@ fn registry_exit_code(error: &PluginError) -> u8 {
     match error {
         // Missing/unreadable plugin directory is a setup/usage error.
         PluginError::DirectoryUnreadable { .. } => 2,
-        // Confinement, execute-bit, SHA pin, and endpoint failures are
-        // fail-closed trust/security rejections.
+        // Confinement, execute-bit, SHA pin, identity/tamper, and endpoint
+        // failures are fail-closed trust/security rejections.
         PluginError::Escape { .. }
         | PluginError::NotFile { .. }
         | PluginError::NotExecutable { .. }
@@ -324,7 +336,9 @@ fn registry_exit_code(error: &PluginError) -> u8 {
         | PluginError::HttpEndpoint { .. }
         | PluginError::NotFound { .. }
         | PluginError::Reload { .. }
-        | PluginError::SnapshotWrite { .. } => 1,
+        | PluginError::SnapshotWrite { .. }
+        | PluginError::SourceIdentity { .. }
+        | PluginError::SnapshotVerify { .. } => 1,
     }
 }
 
@@ -379,16 +393,6 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         }
     };
 
-    // Identical structural floor contract to pipeline-plan; change triggers
-    // cannot bypass the mandatory audit/verification anchors.
-    if let Err(violation) = validate_floor_contract(&ir, &effective.floor) {
-        eprintln!(
-            "pipeline-run: trust floor rejected pipeline [{}]: {violation}",
-            violation.code()
-        );
-        return ExitCode::from(1);
-    }
-
     let (changed, changed_provided) = match load_changed_inputs(&opts) {
         Ok(loaded) => loaded,
         Err(message) => {
@@ -396,6 +400,25 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    // Identical shared pre-flight boundary to pipeline-plan: all per-stage
+    // floor checks + structural contract + explicit changed-input requirement
+    // run up front, before any skip or execution.
+    if let Err(preflight) = preflight_pipeline(&ir, &effective.floor, changed_provided) {
+        match preflight {
+            PreflightError::Trust(violation) => {
+                eprintln!(
+                    "pipeline-run: trust floor rejected pipeline [{}]: {violation}",
+                    violation.code()
+                );
+                return ExitCode::from(1);
+            }
+            PreflightError::MissingChangedInput => {
+                eprintln!("pipeline-run: {preflight}");
+                return ExitCode::from(6);
+            }
+        }
+    }
 
     let baseline = match load_baseline_metrics(opts.baseline_metrics.as_deref()) {
         Ok(baseline) => baseline,

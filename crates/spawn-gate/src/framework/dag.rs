@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -27,14 +28,16 @@ use serde::Serialize;
 
 use super::ir::{GatePipelineIr, PolicyCombinatorIr, SandboxLevel, StageDefIr};
 use super::plugin::{
-    PluginRegistry, StageExecRequest, StageExecResult, StageExecutor, resolve_program, sha256_file,
-    sha256_hex,
+    PluginRegistry, RoBind, ScenarioSnapshotVault, SealedRef, SealedScript, StageExecRequest,
+    StageExecResult, StageExecutor, resolve_program, sha256_file, sha256_hex,
 };
 use super::policy::{
-    PolicyReason, StageVerdict, attempt_plan, attempt_succeeded, combine_verdicts,
-    evaluate_stage_policies,
+    PolicyReason, StageVerdict, attempt_is_host_fault, attempt_plan, attempt_succeeded,
+    combine_verdicts, evaluate_stage_policies,
 };
-use super::trust::{EffectiveTrustFloor, qualifying_static_audit_stages, verification_stage_ids};
+use super::trust::{
+    EffectiveTrustFloor, TrustViolation, qualifying_static_audit_stages, verification_stage_ids,
+};
 
 /// Outcome class for the whole pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -191,6 +194,10 @@ pub struct StageRecord {
     pub timed_out: bool,
     /// Metrics extracted from this stage's output.
     pub metrics: Vec<StageMetric>,
+    /// True when this record is a trust-floor rejection (sandbox/timeout
+    /// boundary). Such a member can NEVER be excused by a quorum settlement,
+    /// even when an accepted quorum owner lists it.
+    pub trust_floor_violation: bool,
 }
 
 /// Aggregate stage counts by status.
@@ -403,6 +410,7 @@ fn segment_glob(pattern: &str, text: &str) -> bool {
 /// traversal component (callers fail closed).
 fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
     if value.is_empty()
+        || value.starts_with('/')
         || value.contains('\0')
         || value.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
     {
@@ -410,6 +418,9 @@ fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
     }
     let mut components = Vec::new();
     for component in value.split('/') {
+        // Internal empty segments (doubled slashes) and `.` are collapsed to
+        // canonical component form; a leading slash is rejected above rather
+        // than silently dropped.
         if component.is_empty() || component == "." {
             continue;
         }
@@ -421,29 +432,48 @@ fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
     Some(components)
 }
 
-/// Match one effective protected rule against a candidate changed path.
+/// Match one rule (protected rule or stage `when_changed` glob) against a
+/// candidate changed path using canonical normalized components.
 ///
-/// Glob rules (containing `*`/`?`) use the deterministic segment matcher;
-/// plain rules use component-boundary prefix semantics so `crates/spawn-gate`
-/// covers `crates/spawn-gate/src/lib.rs` but NOT `crates/spawn-gate-evil/x`.
-/// The merged floor contains no `!` negations (rejected at both trust layers),
-/// so every rule can only restrict.
+/// Both sides are normalized once into component form (`a/b/c`; empty and
+/// `.` segments dropped; NUL/control bytes, leading `/`, and `..`
+/// traversal reject the match as unsafe). Glob rules (containing `*`/`?`
+/// segments) use the deterministic segment DP; plain rules use
+/// component-boundary prefix semantics so `crates/spawn-gate` covers
+/// `crates/spawn-gate/src/lib.rs` but NOT `crates/spawn-gate-evil/x`.
+/// Matching never sees raw unnormalized strings, so spellings like
+/// `./crates//spawn-gate/x` or `crates/./spawn-gate/x` cannot bypass a
+/// component rule.
 #[must_use]
-pub fn protected_rule_matches(rule: &str, path: &str) -> bool {
-    if rule.contains('*') || rule.contains('?') {
-        return glob_match(rule, path);
-    }
+pub fn rule_matches_path(rule: &str, path: &str) -> bool {
     let (Some(rule_components), Some(path_components)) = (
         normalize_rel_components(rule),
         normalize_rel_components(path),
     ) else {
         return false;
     };
-    path_components.len() >= rule_components.len()
-        && rule_components
-            .iter()
-            .zip(path_components.iter())
-            .all(|(rule_part, path_part)| rule_part == path_part)
+    let rule_has_glob = rule_components
+        .iter()
+        .any(|component| component.contains('*') || component.contains('?'));
+    if rule_has_glob {
+        match_segments(&rule_components, &path_components)
+    } else {
+        path_components.len() >= rule_components.len()
+            && rule_components
+                .iter()
+                .zip(path_components.iter())
+                .all(|(rule_part, path_part)| rule_part == path_part)
+    }
+}
+
+/// Match one effective protected rule against a candidate changed path.
+///
+/// This is the protected-rule-specific entry point over
+/// [`rule_matches_path`]; the merged floor contains no `!` negations
+/// (rejected at both trust layers), so every rule can only restrict.
+#[must_use]
+pub fn protected_rule_matches(rule: &str, path: &str) -> bool {
+    rule_matches_path(rule, path)
 }
 
 /// A static-audit violation with the same wire shape as the legacy checker.
@@ -454,44 +484,55 @@ struct AuditViolation {
 }
 
 /// Legacy build-time-code guard: `build.rs` at any depth or `.cargo/` config.
-fn is_build_script_or_cargo_config(path: &str) -> bool {
-    path == "build.rs"
-        || path.ends_with("/build.rs")
-        || path.starts_with(".cargo/")
-        || path.contains("/.cargo/")
+/// The argument MUST be the canonical normalized component string
+/// (`a/b/c`, no `./`, `//`, or `..`); callers normalize once.
+fn is_build_script_or_cargo_config(normalized: &str) -> bool {
+    normalized == "build.rs"
+        || normalized.ends_with("/build.rs")
+        || normalized.starts_with(".cargo/")
+        || normalized.contains("/.cargo/")
 }
 
 /// Legacy planted-cache-dir guard: `node_modules/` or `target/` trees.
-fn is_planted_cache_dir(path: &str) -> bool {
-    path.starts_with("node_modules/")
-        || path.contains("/node_modules/")
-        || path.starts_with("target/")
-        || path.contains("/target/")
+/// The argument MUST be the canonical normalized component string.
+fn is_planted_cache_dir(normalized: &str) -> bool {
+    normalized.starts_with("node_modules/")
+        || normalized.contains("/node_modules/")
+        || normalized.starts_with("target/")
+        || normalized.contains("/target/")
 }
 
 /// Run the kernel `static_audit` builtin directly against the effective
 /// monotonic protected rules (never reparsed through the negation-aware
 /// `ProtectedRules` parser) plus the build-time/cache-dir guards.
 ///
+/// Every candidate changed path is normalized into canonical component form
+/// exactly once; all rule/glob/guard matching runs against that form.
+///
 /// # Errors
 ///
-/// Returns an error when a candidate changed path is unsafe (traversal or
-/// control bytes); the builtin turns that into a fail-closed exit-1 result.
+/// Returns an error when a candidate changed path is unsafe (traversal,
+/// absolute-root, or control bytes); the builtin turns that into a
+/// fail-closed exit-1 result.
 fn audit_changed_paths(
     rules: &[String],
     changed: &[String],
 ) -> Result<Option<AuditViolation>, String> {
+    // Normalize each candidate ONCE; unsafe candidates fail closed.
+    let mut normalized: Vec<(String, String)> = Vec::with_capacity(changed.len());
     for path in changed {
-        if normalize_rel_components(path).is_none() {
+        let Some(components) = normalize_rel_components(path) else {
             return Err(format!(
-                "static_audit: unsafe changed path `{path}` (traversal or control bytes)"
+                "static_audit: unsafe changed path `{path}` (traversal, absolute root, \
+                 NUL, or control bytes)"
             ));
-        }
+        };
+        normalized.push((path.clone(), components.join("/")));
     }
-    let touched: Vec<String> = changed
+    let touched: Vec<String> = normalized
         .iter()
-        .filter(|path| rules.iter().any(|rule| protected_rule_matches(rule, path)))
-        .cloned()
+        .filter(|(_raw, norm)| rules.iter().any(|rule| rule_matches_path(rule, norm)))
+        .map(|(raw, _norm)| raw.clone())
         .collect();
     if !touched.is_empty() {
         return Ok(Some(AuditViolation {
@@ -499,10 +540,10 @@ fn audit_changed_paths(
             paths: touched,
         }));
     }
-    let build_time: Vec<String> = changed
+    let build_time: Vec<String> = normalized
         .iter()
-        .filter(|path| is_build_script_or_cargo_config(path))
-        .cloned()
+        .filter(|(_raw, norm)| is_build_script_or_cargo_config(norm))
+        .map(|(raw, _norm)| raw.clone())
         .collect();
     if !build_time.is_empty() {
         return Ok(Some(AuditViolation {
@@ -510,10 +551,10 @@ fn audit_changed_paths(
             paths: build_time,
         }));
     }
-    let planted: Vec<String> = changed
+    let planted: Vec<String> = normalized
         .iter()
-        .filter(|path| is_planted_cache_dir(path))
-        .cloned()
+        .filter(|(_raw, norm)| is_planted_cache_dir(norm))
+        .map(|(raw, _norm)| raw.clone())
         .collect();
     if !planted.is_empty() {
         return Ok(Some(AuditViolation {
@@ -553,26 +594,38 @@ const CACHE_WALK_MAX_ENTRIES: usize = 200_000;
 /// Collect regular files under `root` as sorted workspace-relative paths.
 /// Symlinks (files and directories) are not followed, keeping expansion
 /// strictly confined to the canonical workspace tree.
-fn collect_workspace_files(root: &Path) -> Vec<String> {
+///
+/// The traversal is deterministic: every `read_dir` batch is sorted by
+/// file name before descent. ANY directory read/enumeration/stat error or
+/// the hard entry cap produces an `Err` — callers must fail closed instead
+/// of emitting a partial cache key that silently drops matching files.
+fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
     let mut entries_seen = 0usize;
     while let Some((dir, rel)) = stack.pop() {
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read_dir.flatten() {
+        let read_dir = std::fs::read_dir(&dir)
+            .map_err(|err| format!("read workspace directory {}: {err}", dir.display()))?;
+        let mut entries: Vec<std::fs::DirEntry> = read_dir
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("enumerate workspace directory {}: {err}", dir.display()))?;
+        // Deterministic order independent of filesystem iteration order.
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        // Stack is LIFO: reverse so the sorted-first entry is processed first.
+        for entry in entries.into_iter().rev() {
             entries_seen += 1;
             if entries_seen > CACHE_WALK_MAX_ENTRIES {
-                return files;
+                return Err(format!(
+                    "workspace cache walk exceeded the {CACHE_WALK_MAX_ENTRIES}-entry DoS cap"
+                ));
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let mut child_rel = rel.clone();
             child_rel.push(name);
             let rel_string = child_rel.join("/");
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("stat workspace entry `{rel_string}`: {err}"))?;
             if file_type.is_dir() {
                 stack.push((entry.path(), child_rel));
             } else if file_type.is_file() {
@@ -583,35 +636,42 @@ fn collect_workspace_files(root: &Path) -> Vec<String> {
     }
     files.sort();
     files.dedup();
-    files
+    Ok(files)
 }
 
 /// Expand every `cache_inputs` pattern against `workspace`, sorting matched
 /// relative paths deterministically and hashing each file's bytes.
-fn expand_cache_inputs(workspace: &Path, patterns: &[String]) -> Vec<CacheInputHash> {
-    let all_files = collect_workspace_files(workspace);
-    patterns
-        .iter()
-        .map(|pattern| {
-            let mut matches = Vec::new();
-            for rel in &all_files {
-                if glob_match(pattern, rel) {
-                    let full = workspace.join(rel);
-                    let sha256 =
-                        sha256_file(&full).unwrap_or_else(|err| format!("unreadable:{err}"));
-                    matches.push(CacheMatchedFile {
-                        path: rel.clone(),
-                        sha256,
-                    });
-                }
+///
+/// # Errors
+///
+/// Propagates any workspace walk or matched-file hash error so the cache key
+/// is never computed from a partial/unreadable expansion.
+fn expand_cache_inputs(
+    workspace: &Path,
+    patterns: &[String],
+) -> Result<Vec<CacheInputHash>, String> {
+    let all_files = collect_workspace_files(workspace)?;
+    let mut expanded = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let mut matches = Vec::new();
+        for rel in &all_files {
+            if glob_match(pattern, rel) {
+                let full = workspace.join(rel);
+                let sha256 =
+                    sha256_file(&full).map_err(|err| format!("hash cache input `{rel}`: {err}"))?;
+                matches.push(CacheMatchedFile {
+                    path: rel.clone(),
+                    sha256,
+                });
             }
-            matches.sort_by(|a, b| a.path.cmp(&b.path));
-            CacheInputHash {
-                pattern: pattern.clone(),
-                matches,
-            }
-        })
-        .collect()
+        }
+        matches.sort_by(|a, b| a.path.cmp(&b.path));
+        expanded.push(CacheInputHash {
+            pattern: pattern.clone(),
+            matches,
+        });
+    }
+    Ok(expanded)
 }
 
 /// Load a strict NUL-delimited changed-path list (`git diff --name-only -z`).
@@ -688,12 +748,18 @@ pub fn parse_changed_lines_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Return the sorted changed paths matching any of the stage globs.
+/// Return the sorted changed paths matching any of the stage globs/prefix
+/// rules, matched against canonical normalized path components.
 #[must_use]
 pub fn matched_changed_paths(stage: &StageDefIr, changed: &[String]) -> Vec<String> {
     let mut matched: Vec<String> = changed
         .iter()
-        .filter(|path| stage.when_changed.iter().any(|glob| glob_match(glob, path)))
+        .filter(|path| {
+            stage
+                .when_changed
+                .iter()
+                .any(|rule| rule_matches_path(rule, path))
+        })
         .cloned()
         .collect();
     matched.sort();
@@ -747,19 +813,24 @@ struct CacheKeyInputs<'a> {
 /// trust floor, sorted changed paths, and the expanded+hashed `cache_inputs`
 /// glob matches (file bytes content hashes). Modifying any file matched by a
 /// `cache_inputs` glob changes the key.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns a human-readable error when the workspace walk or a matched file
+/// hash fails; callers must turn that into a fail-closed CannotJudge record
+/// rather than caching a partial key.
 pub fn compute_stage_cache_key(
     stage: &StageDefIr,
     action_fingerprint: &str,
     floor: &EffectiveTrustFloor,
     changed: &[String],
     workspace: &Path,
-) -> String {
+) -> Result<String, String> {
     let stage_spec = serde_json::to_string(stage).unwrap_or_default();
     let trust_floor = serde_json::to_string(floor).unwrap_or_default();
     let mut changed_sorted = changed.to_vec();
     changed_sorted.sort();
-    let cache_inputs = expand_cache_inputs(workspace, &stage.cache_inputs);
+    let cache_inputs = expand_cache_inputs(workspace, &stage.cache_inputs)?;
     let inputs = CacheKeyInputs {
         cache_contract: "spawn-gate-stage-cache-v1",
         stage_id: &stage.id,
@@ -770,81 +841,204 @@ pub fn compute_stage_cache_key(
         cache_inputs,
     };
     let canonical = serde_json::to_vec(&inputs).expect("cache key inputs serialize");
-    sha256_hex(&canonical)
+    Ok(sha256_hex(&canonical))
 }
 
 // ---------------------------------------------------------------------------
 // Action resolution
 // ---------------------------------------------------------------------------
 
-struct ResolvedAction {
-    argv: Vec<String>,
-    ro_binds: Vec<PathBuf>,
-    fingerprint: String,
-    http_judge: bool,
-    builtin: Option<String>,
+/// POSIX-sh dot-trampoline for direct (`sandbox: none`) launches of sealed
+/// `#!/bin/sh` artifacts. The outer `sh -c` receives `$0=<logical_path>` and
+/// `$1=<snapshot_path>`; the trampoline sources the sealed snapshot with `.`
+/// so the script executes the immutable bytes while its `$0` stays the
+/// logical path — preserving `$(dirname "$0")` sibling resolution (e.g.
+/// `check-web.sh` finding `web-dependencies-reviewed` and `../..`).
+const SH_DOT_TRAMPOLINE: &str = "__spawn_s=$1; shift; . \"$__spawn_s\"";
+
+/// Mode-specific launch descriptor for one subprocess action.
+struct LaunchSpec {
+    /// argv for `sandbox: none` direct execution.
+    direct_argv: Vec<String>,
+    /// argv for `build`/`strict` bwrap execution (logical path coordinates).
+    sandbox_argv: Vec<String>,
+    /// Sandbox read-only binds (sealed snapshot file over the logical path).
+    binds: Vec<RoBind>,
+    /// Direct pre-spawn `(dev, ino)`/SHA-256 re-verification.
+    verify: Option<SealedRef>,
+    /// Extra environment for the child (logical path exposure).
+    extra_env: BTreeMap<String, String>,
 }
 
-/// Resolve a stage action into an executable argv plus sandbox binds and a
-/// content-aware fingerprint. Repo-relative `scenario` paths resolve against
-/// the canonical `--workspace` root (never the IR file's directory) and are
-/// confined inside it; plugin actions execute the registry's immutable
-/// sealed snapshot and bind only the snapshot directory.
+struct ResolvedAction {
+    /// Content/shape fingerprint fed into the cache key.
+    fingerprint: String,
+    /// Whether this is an HTTP judge placeholder (not executed locally).
+    http_judge: bool,
+    /// Kernel builtin name when the action is a builtin.
+    builtin: Option<String>,
+    /// Subprocess launch descriptor (`None` for builtins/http judges).
+    launch: Option<LaunchSpec>,
+}
+
+/// Build the direct + sandbox launch descriptors for one sealed artifact.
+///
+/// `executable` is `true` for snapshots sealed `0500` (executable plugins
+/// and scenario scripts) and `false` for `0400` `gate_spec` scripts.
+#[allow(clippy::too_many_arguments)]
+fn sealed_launch(
+    snapshot: &Path,
+    logical: &Path,
+    sha256: &str,
+    dev: u64,
+    ino: u64,
+    sh_flags: Option<&[String]>,
+    forward_args: &[String],
+    executable: bool,
+) -> LaunchSpec {
+    let verify = Some(SealedRef {
+        path: snapshot.to_path_buf(),
+        sha256: sha256.to_string(),
+        dev,
+        ino,
+    });
+    // Under bwrap the immutable snapshot inode is bind-mounted directly over
+    // the mutable logical path, so the workload's `$0`/path coordinates are
+    // the logical ones while execution reads only the sealed bytes.
+    let binds = vec![RoBind {
+        src: snapshot.to_path_buf(),
+        dst: logical.to_path_buf(),
+    }];
+    let logical_s = logical.display().to_string();
+    let snapshot_s = snapshot.display().to_string();
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert(
+        "SPAWN_GATE_PLUGIN_LOGICAL_PATH".to_string(),
+        logical_s.clone(),
+    );
+
+    // Direct (sandbox: none) argv.
+    let direct_argv = if let Some(flags) = sh_flags {
+        // POSIX `#!/bin/sh` (with optional simple flags): exact `$0` via the
+        // dot-trampoline; `/bin/sh` reads ONLY the sealed snapshot path.
+        let mut argv = vec!["/bin/sh".to_string()];
+        argv.extend(flags.iter().cloned());
+        argv.push("-c".to_string());
+        argv.push(SH_DOT_TRAMPOLINE.to_string());
+        argv.push(logical_s.clone()); // outer `$0`
+        argv.push(snapshot_s.clone()); // outer `$1` (snapshot to dot)
+        argv.extend(forward_args.iter().cloned());
+        argv
+    } else if !executable {
+        // GateSpec without a supported sh shebang: interpret the sealed file
+        // with `sh` directly (read permission suffices; `$0` is the snapshot).
+        let mut argv = vec!["/bin/sh".to_string(), snapshot_s.clone()];
+        argv.extend(forward_args.iter().cloned());
+        argv
+    } else {
+        // Non-POSIX-sh executable (Python/ELF/...): execute the sealed
+        // snapshot directly so the kernel opens the immutable inode for the
+        // shebang interpreter; never rewrite argv[0] to a nonexistent logical
+        // path (that breaks `#!/usr/bin/env python3`). The logical path is
+        // exposed through SPAWN_GATE_PLUGIN_LOGICAL_PATH.
+        let mut argv = vec![snapshot_s.clone()];
+        argv.extend(forward_args.iter().cloned());
+        argv
+    };
+
+    // Sandbox (bwrap) argv: the logical path is the bound snapshot inode.
+    let sandbox_argv = if executable {
+        // 0500 snapshot: execute the logical path directly; the kernel shebang
+        // (`#!/bin/sh`, `#!/usr/bin/python3`, ELF) resolves against the bind.
+        let mut argv = vec![logical_s.clone()];
+        argv.extend(forward_args.iter().cloned());
+        argv
+    } else {
+        // 0400 gate_spec: no execute bit on the sealed file; interpret via
+        // `/bin/sh <logical>` — `$0` is still the logical path and `sh`
+        // only needs read on the bound snapshot.
+        let mut argv = vec!["/bin/sh".to_string(), logical_s.clone()];
+        argv.extend(forward_args.iter().cloned());
+        argv
+    };
+
+    LaunchSpec {
+        direct_argv,
+        sandbox_argv,
+        binds,
+        verify,
+        extra_env,
+    }
+}
+
+/// Extract the repo-relative path from a `scenario` action (empty for other
+/// action kinds; callers only invoke it on scenario stages).
+fn scenario_path(stage: &StageDefIr) -> &str {
+    match &stage.action {
+        super::ir::StageActionIr::Scenario { path } => path.as_str(),
+        _ => "",
+    }
+}
+
+/// Resolve a stage action into a launch descriptor plus a content-aware
+/// fingerprint. Repo-relative `scenario` paths resolve against the canonical
+/// `--workspace` root (never the IR file's directory), are confined inside it,
+/// and are executed from the sealed scenario snapshot. Plugin actions execute
+/// the registry's immutable sealed snapshot and map it over the logical
+/// plugin path for `$0` compatibility.
 #[allow(clippy::too_many_lines)] // one arm per action kind keeps the resolution table explicit
 fn resolve_action(
     stage: &StageDefIr,
-    workspace: &Path,
+    _workspace: &Path,
     registry: &PluginRegistry,
+    scenario_seals: &BTreeMap<String, Result<SealedScript, String>>,
 ) -> Result<ResolvedAction, String> {
     match &stage.action {
         super::ir::StageActionIr::Builtin { name } => Ok(ResolvedAction {
-            argv: Vec::new(),
-            ro_binds: Vec::new(),
             fingerprint: format!("builtin:{name}"),
             http_judge: false,
             builtin: Some(name.clone()),
+            launch: None,
         }),
         super::ir::StageActionIr::Command { argv } => Ok(ResolvedAction {
-            argv: argv.clone(),
-            ro_binds: Vec::new(),
             fingerprint: format!(
                 "command:{}",
                 serde_json::to_string(argv).unwrap_or_default()
             ),
             http_judge: false,
             builtin: None,
+            launch: Some(LaunchSpec {
+                direct_argv: argv.clone(),
+                sandbox_argv: argv.clone(),
+                binds: Vec::new(),
+                verify: None,
+                extra_env: BTreeMap::new(),
+            }),
         }),
         super::ir::StageActionIr::Scenario { path } => {
-            let ws_canon = std::fs::canonicalize(workspace)
-                .map_err(|err| format!("canonicalize workspace {}: {err}", workspace.display()))?;
-            let full = ws_canon.join(path);
-            let canonical = std::fs::canonicalize(&full).map_err(|_| {
-                format!(
-                    "scenario path `{path}` does not exist under workspace {}",
-                    ws_canon.display()
-                )
-            })?;
-            if !canonical.starts_with(&ws_canon) {
-                return Err(format!(
-                    "scenario path `{path}` escapes canonical workspace {}",
-                    ws_canon.display()
-                ));
-            }
-            // The scenario is interpreted by `sh`; require readability.
-            std::fs::File::open(&canonical)
-                .map_err(|err| format!("scenario `{path}` is not readable: {err}"))?;
-            let sha = sha256_file(&canonical).ok();
+            // Scenarios were confined-opened and sealed eagerly before the
+            // wave loop with the same flow as executable plugins.
+            let sealed = scenario_seals
+                .get(&stage.id)
+                .ok_or_else(|| format!("scenario path `{path}` was not sealed"))?;
+            let sealed = sealed
+                .as_ref()
+                .map_err(|err| format!("scenario `{path}` seal failed: {err}"))?;
+            let launch = sealed_launch(
+                &sealed.snapshot_path,
+                &sealed.logical_path,
+                &sealed.sha256,
+                sealed.dev,
+                sealed.ino,
+                sealed.sh_flags.as_deref(),
+                &[],
+                true,
+            );
             Ok(ResolvedAction {
-                argv: vec!["sh".to_string(), canonical.display().to_string()],
-                // The scenario lives inside the workspace, which the sandbox
-                // profile binds read-write at the same path and uses as cwd.
-                ro_binds: Vec::new(),
-                fingerprint: format!(
-                    "scenario:{path}:{}",
-                    sha.unwrap_or_else(|| "missing".into())
-                ),
+                fingerprint: format!("scenario:{path}:{}", &sealed.sha256[..16]),
                 http_judge: false,
                 builtin: None,
+                launch: Some(launch),
             })
         }
         super::ir::StageActionIr::Plugin { plugin, args } => {
@@ -853,51 +1047,42 @@ fn resolve_action(
             })?;
             match loaded.kind {
                 super::ir::PluginKind::HttpJudge => Ok(ResolvedAction {
-                    argv: Vec::new(),
-                    ro_binds: Vec::new(),
                     fingerprint: format!("http_judge:{plugin}:{}", loaded.snapshot.location),
                     http_judge: true,
                     builtin: None,
+                    launch: None,
                 }),
-                super::ir::PluginKind::Executable => {
-                    // Execute ONLY the immutable sealed snapshot path.
-                    let path = loaded
+                super::ir::PluginKind::Executable | super::ir::PluginKind::GateSpec => {
+                    let snapshot = loaded
                         .path
                         .clone()
                         .expect("file plugin has sealed snapshot path");
-                    let mut argv = vec![path.display().to_string()];
-                    argv.extend(args.iter().cloned());
+                    // Logical path is the declared entrypoint under the
+                    // canonical operator plugin directory; scripts resolve
+                    // siblings via `$(dirname "$0")` against this coordinate.
+                    let logical = registry.plugin_dir().join(&loaded.def.entrypoint);
+                    let sha = loaded.sha256.clone().unwrap_or_default();
+                    let executable = loaded.kind == super::ir::PluginKind::Executable;
+                    let launch = sealed_launch(
+                        &snapshot,
+                        &logical,
+                        &sha,
+                        loaded.dev,
+                        loaded.ino,
+                        loaded.sh_flags.as_deref(),
+                        args,
+                        executable,
+                    );
                     Ok(ResolvedAction {
-                        argv,
-                        // Bind only the private snapshot directory (the mutable
-                        // --plugin-dir source is never mounted or reopened).
-                        ro_binds: vec![registry.snapshot_dir().to_path_buf()],
                         fingerprint: format!(
-                            "plugin-exec:{plugin}:{}:{}",
-                            loaded.sha256.clone().unwrap_or_default(),
+                            "plugin-{}-{plugin}:{}:{}",
+                            loaded.kind.as_wire(),
+                            &sha[..16],
                             serde_json::to_string(args).unwrap_or_default()
                         ),
                         http_judge: false,
                         builtin: None,
-                    })
-                }
-                super::ir::PluginKind::GateSpec => {
-                    let path = loaded
-                        .path
-                        .clone()
-                        .expect("file plugin has sealed snapshot path");
-                    let mut argv = vec!["sh".to_string(), path.display().to_string()];
-                    argv.extend(args.iter().cloned());
-                    Ok(ResolvedAction {
-                        argv,
-                        ro_binds: vec![registry.snapshot_dir().to_path_buf()],
-                        fingerprint: format!(
-                            "plugin-gatespec:{plugin}:{}:{}",
-                            loaded.sha256.clone().unwrap_or_default(),
-                            serde_json::to_string(args).unwrap_or_default()
-                        ),
-                        http_judge: false,
-                        builtin: None,
+                        launch: Some(launch),
                     })
                 }
             }
@@ -922,6 +1107,7 @@ fn run_builtin(
             duration_ms: 0,
             timed_out: false,
             truncated: false,
+            host_fault: false,
         },
         "fail" => StageExecResult {
             exit_code: 1,
@@ -930,6 +1116,7 @@ fn run_builtin(
             duration_ms: 0,
             timed_out: false,
             truncated: false,
+            host_fault: false,
         },
         "static_audit" => run_static_audit(floor, changed, changed_provided),
         other => return Err(format!("unknown builtin `{other}`")),
@@ -964,6 +1151,7 @@ fn run_static_audit(
                 duration_ms: 0,
                 timed_out: false,
                 truncated: false,
+                host_fault: false,
             },
             Ok(None) => StageExecResult {
                 exit_code: 0,
@@ -975,6 +1163,7 @@ fn run_static_audit(
                 duration_ms: 0,
                 timed_out: false,
                 truncated: false,
+                host_fault: false,
             },
             Err(message) => StageExecResult {
                 exit_code: 1,
@@ -983,6 +1172,7 @@ fn run_static_audit(
                 duration_ms: 0,
                 timed_out: false,
                 truncated: false,
+                host_fault: false,
             },
         }
     } else {
@@ -998,6 +1188,7 @@ fn run_static_audit(
             duration_ms: 0,
             timed_out: false,
             truncated: false,
+            host_fault: false,
         }
     }
 }
@@ -1035,6 +1226,13 @@ struct RunContext<'a> {
     /// (an explicitly supplied empty file still counts as supplied).
     changed_provided: bool,
     baseline: &'a BTreeMap<String, f64>,
+    /// Eagerly sealed scenario scripts keyed by stage id (seal error string
+    /// becomes that stage's CannotJudge resolution fault).
+    scenario_seals: &'a BTreeMap<String, Result<SealedScript, String>>,
+    /// Member stage ids excused STRICTLY by an inline-executed, fully
+    /// accepted quorum owner (P1-7); populated during stage execution and
+    /// consumed once by the final aggregation.
+    quorum_excused: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// Evaluate a stage-owned `quorum` combinator inline against the settled
@@ -1102,28 +1300,25 @@ fn run_stage(
         stderr_preview: String::new(),
         timed_out: false,
         metrics: Vec::new(),
+        trust_floor_violation: false,
     };
 
-    // Change-trigger skip (neutral for dependents).
-    if !stage.when_changed.is_empty() && matched.is_empty() {
-        let mut record = base_record(
-            StageStatus::SkippedUnchanged,
-            Some("no changed path matched when_changed globs".to_string()),
-        );
-        record.cache_key =
-            compute_stage_cache_key(stage, "skip", ctx.floor, ctx.changed, ctx.workspace);
-        return record;
-    }
-
-    // Trust floor enforcement for this stage.
+    // Floor boundary FIRST, before any change-trigger/dependency skip. The
+    // CLI shared preflight (`preflight_pipeline`) already enforced every
+    // stage's sandbox/timeout and the structural contract up front in both
+    // plan and run; this in-stage check is defense in depth for library
+    // callers of `run_pipeline` and marks the record so quorum settlement
+    // can never excuse a trust violation.
     if let Err(violation) = ctx
         .floor
         .check_stage(&stage.id, stage.sandbox, stage.timeout_s)
     {
         let message = violation.to_string();
         let mut record = base_record(StageStatus::Rejected, Some(message.clone()));
+        record.trust_floor_violation = true;
         record.cache_key =
-            compute_stage_cache_key(stage, "trust", ctx.floor, ctx.changed, ctx.workspace);
+            compute_stage_cache_key(stage, "trust", ctx.floor, ctx.changed, ctx.workspace)
+                .unwrap_or_default();
         record.reasons.push(PolicyReason {
             combinator: "trust_floor".to_string(),
             verdict: StageVerdict::Rejected,
@@ -1132,8 +1327,23 @@ fn run_stage(
         return record;
     }
 
-    // Resolve the action.
-    let resolved = match resolve_action(stage, ctx.workspace, ctx.registry) {
+    // Change-trigger skip (neutral for dependents).
+    if !stage.when_changed.is_empty() && matched.is_empty() {
+        let cache_key =
+            match compute_stage_cache_key(stage, "skip", ctx.floor, ctx.changed, ctx.workspace) {
+                Ok(key) => key,
+                Err(message) => return cache_fault_record(stage, matched, message),
+            };
+        let mut record = base_record(
+            StageStatus::SkippedUnchanged,
+            Some("no changed path matched when_changed globs".to_string()),
+        );
+        record.cache_key = cache_key;
+        return record;
+    }
+
+    // Resolve the action (scenario seals come from the eager pre-wave seal).
+    let resolved = match resolve_action(stage, ctx.workspace, ctx.registry, ctx.scenario_seals) {
         Ok(resolved) => resolved,
         Err(message) => {
             let mut record = base_record(StageStatus::CannotJudge, Some(message.clone()));
@@ -1143,7 +1353,8 @@ fn run_stage(
                 ctx.floor,
                 ctx.changed,
                 ctx.workspace,
-            );
+            )
+            .unwrap_or_default();
             record.reasons.push(PolicyReason {
                 combinator: "action_resolution".to_string(),
                 verdict: StageVerdict::CannotJudge,
@@ -1153,13 +1364,16 @@ fn run_stage(
         }
     };
 
-    let cache_key = compute_stage_cache_key(
+    let cache_key = match compute_stage_cache_key(
         stage,
         &resolved.fingerprint,
         ctx.floor,
         ctx.changed,
         ctx.workspace,
-    );
+    ) {
+        Ok(key) => key,
+        Err(message) => return cache_fault_record(stage, matched, message),
+    };
 
     // HTTP judges are validated declarations but not executed locally.
     if resolved.http_judge {
@@ -1178,6 +1392,10 @@ fn run_stage(
         return record;
     }
 
+    // Builtin actions carry no launch descriptor (they run in-process); all
+    // other executed actions do.
+    let launch: Option<&LaunchSpec> = resolved.launch.as_ref();
+
     let plan = attempt_plan(&stage.policy);
     let budget = plan.max_attempts() as usize;
     let mut results: Vec<StageExecResult> = Vec::new();
@@ -1190,12 +1408,25 @@ fn run_stage(
             run_builtin(builtin, stage, ctx.floor, ctx.changed, ctx.changed_provided)
                 .map_err(super::plugin::StageExecError::Unsupported)
         } else {
-            let mut argv = resolved.argv.clone();
-            // Sandboxed launches need an absolute program because the profile
-            // clears the environment and pins a deterministic PATH.
-            if stage.sandbox != SandboxLevel::None && !argv.is_empty() {
-                argv[0] = resolve_program(&argv[0], None);
-            }
+            let launch = launch.expect("a non-builtin, non-http action has a launch descriptor");
+            let mut env = env;
+            env.extend(launch.extra_env.clone());
+            let (argv, ro_binds, pre_spawn_verify) = if stage.sandbox == SandboxLevel::None {
+                (
+                    launch.direct_argv.clone(),
+                    Vec::new(),
+                    launch.verify.clone(),
+                )
+            } else {
+                // Sandboxed launches need an absolute program because the
+                // profile clears the environment and pins a deterministic
+                // PATH; logical paths are already absolute.
+                let mut argv = launch.sandbox_argv.clone();
+                if !argv.is_empty() {
+                    argv[0] = resolve_program(&argv[0], None);
+                }
+                (argv, launch.binds.clone(), None)
+            };
             let request = StageExecRequest {
                 argv,
                 // Direct children run with cwd = canonical workspace; the
@@ -1205,7 +1436,8 @@ fn run_stage(
                 env,
                 timeout_s: stage.timeout_s,
                 sandbox: stage.sandbox,
-                ro_binds: resolved.ro_binds.clone(),
+                ro_binds,
+                pre_spawn_verify,
             };
             ctx.executor.execute(&request)
         };
@@ -1255,21 +1487,52 @@ fn run_stage(
         return record;
     }
 
+    // P1-8: a timeout, exit-6, or executor-reported wrapper/drain host fault
+    // on ANY attempt is classified CannotJudge BEFORE the entire policy chain
+    // (red_before_green / pass_k_of_n / retry / metric_guard / quorum /
+    // no-driver). No combinator may turn such evidence into Accepted or
+    // Rejected for this stage.
+    if results.iter().any(attempt_is_host_fault) {
+        let detail = super::policy::first_host_fault(&results)
+            .unwrap_or_else(|| "host fault observed in attempt evidence".to_string());
+        let message = format!("host/wrapper fault classified before policy evaluation: {detail}");
+        let mut record = base_record(StageStatus::CannotJudge, Some(message.clone()));
+        record.cache_key = cache_key;
+        record.attempts = attempts;
+        record.exit_code = exit_code;
+        record.duration_ms = duration_ms;
+        record.timed_out = timed_out;
+        record.stdout_preview = stdout_preview;
+        record.stderr_preview = stderr_preview;
+        record.reasons.push(PolicyReason {
+            combinator: "host_fault".to_string(),
+            verdict: StageVerdict::CannotJudge,
+            message,
+        });
+        return record;
+    }
+
     let mut decision = evaluate_stage_policies(&stage.policy, &results, ctx.baseline);
 
     // Inline quorum settlement at the exact moment this aggregator stage
     // executes: member records are already final (earlier waves), so the
     // quorum verdict is the true one observed by downstream stages and
-    // nested quorums. This never rewrites a skipped stage.
-    let mut quorum_present = false;
+    // nested quorums. This never rewrites a skipped stage. We also collect
+    // the member sets and whether EVERY quorum combinator passed so the
+    // excusal set can be recorded strictly on an Accepted owner (P1-7).
+    let mut quorum_member_sets: Vec<Vec<String>> = Vec::new();
+    let mut quorum_all_accepted = true;
     for combinator in &stage.policy {
         if let PolicyCombinatorIr::Quorum { required, stages } = combinator {
-            quorum_present = true;
             let reason = evaluate_quorum_inline(*required, stages, records);
+            if reason.verdict != StageVerdict::Accepted {
+                quorum_all_accepted = false;
+            }
+            quorum_member_sets.push(stages.clone());
             decision.reasons.push(reason);
         }
     }
-    if quorum_present {
+    if !quorum_member_sets.is_empty() {
         let verdicts: Vec<StageVerdict> = decision
             .reasons
             .iter()
@@ -1297,6 +1560,22 @@ fn run_stage(
         })
         .collect();
 
+    // P1-7: record excused members strictly during inline execution ONLY when
+    // the owner actually ran (real attempt evidence), every quorum
+    // combinator on it succeeded inline, and its final status is exactly
+    // Accepted. The final aggregation still applies the status/trust guards
+    // (MainRed / SkippedDependency / trust violations are never excused).
+    if status == StageStatus::Accepted
+        && quorum_all_accepted
+        && !quorum_member_sets.is_empty()
+        && !attempts.is_empty()
+        && let Ok(mut excused) = ctx.quorum_excused.lock()
+    {
+        for members in &quorum_member_sets {
+            excused.extend(members.iter().cloned());
+        }
+    }
+
     StageRecord {
         id: stage.id.clone(),
         kind: stage.kind.as_wire().to_string(),
@@ -1313,6 +1592,33 @@ fn run_stage(
         stderr_preview,
         timed_out,
         metrics,
+        trust_floor_violation: false,
+    }
+}
+
+/// Build a fail-closed CannotJudge record for a cache-walk/hash failure.
+fn cache_fault_record(stage: &StageDefIr, matched: Vec<String>, message: String) -> StageRecord {
+    StageRecord {
+        id: stage.id.clone(),
+        kind: stage.kind.as_wire().to_string(),
+        status: StageStatus::CannotJudge,
+        verdict: Some(StageStatus::CannotJudge.code().to_string()),
+        reason: Some(message.clone()),
+        reasons: vec![PolicyReason {
+            combinator: "cache_inputs".to_string(),
+            verdict: StageVerdict::CannotJudge,
+            message,
+        }],
+        attempts: Vec::new(),
+        exit_code: None,
+        duration_ms: 0,
+        cache_key: String::new(),
+        matched_changed: matched,
+        stdout_preview: String::new(),
+        stderr_preview: String::new(),
+        timed_out: false,
+        metrics: Vec::new(),
+        trust_floor_violation: false,
     }
 }
 
@@ -1328,40 +1634,6 @@ fn quorum_covers_stage(stage: &StageDefIr, dep: &str) -> bool {
                 if stages.iter().any(|member| member == dep)
         )
     })
-}
-
-/// Compute the set of member stage ids settled by an EXECUTED, accepted
-/// quorum aggregator. A settled dissenting member's hard outcome is preserved
-/// in its stage record/counts but does not fail the pipeline overall;
-/// `MainRed` and the structural trust-floor contract are never excused.
-fn settled_quorum_members(
-    ir: &GatePipelineIr,
-    records: &BTreeMap<String, StageRecord>,
-) -> BTreeSet<String> {
-    let mut settled = BTreeSet::new();
-    for stage in &ir.stages {
-        let Some(record) = records.get(&stage.id) else {
-            continue;
-        };
-        // A skipped aggregator never adjudicates anything.
-        if matches!(
-            record.status,
-            StageStatus::SkippedUnchanged | StageStatus::SkippedDependency
-        ) {
-            continue;
-        }
-        for combinator in &stage.policy {
-            if let PolicyCombinatorIr::Quorum { required, stages } = combinator {
-                let reason = evaluate_quorum_inline(*required, stages, records);
-                if reason.verdict == StageVerdict::Accepted {
-                    for member in stages {
-                        settled.insert(member.clone());
-                    }
-                }
-            }
-        }
-    }
-    settled
 }
 
 /// Post-execution teeth for the effective floor's structural requirements.
@@ -1389,18 +1661,20 @@ fn floor_execution_findings(
     }
     if floor.forbid_empty_tests {
         let verification = verification_stage_ids(ir);
-        let executed = verification.iter().any(|id| {
-            records.get(id).is_some_and(|record| {
-                !matches!(
-                    record.status,
-                    StageStatus::SkippedUnchanged | StageStatus::SkippedDependency
-                )
-            })
+        // P1-1: real attempt execution evidence is required. A stage that is
+        // merely not Skipped* but has zero attempts — pre-launch setup error,
+        // executor spawn fault, or an unexecuted HTTP-judge CannotJudge
+        // placeholder — does NOT satisfy the prohibition on empty tests.
+        let executed_with_attempts = verification.iter().any(|id| {
+            records
+                .get(id)
+                .is_some_and(|record| !record.attempts.is_empty())
         });
-        if !executed {
+        if !executed_with_attempts {
             findings.push(
                 "empty_tests_forbidden: no scenario/benchmark/judge verification stage \
-                 actually executed (all were skipped)"
+                 recorded a real execution attempt (all skipped, failed setup before launch, \
+                 or unexecuted http_judge placeholders)"
                     .to_string(),
             );
         }
@@ -1423,6 +1697,38 @@ pub fn run_pipeline(
 ) -> PipelineRunOutcome {
     let started = Instant::now();
     let waves = compute_waves(ir);
+
+    // P1-5: seal every workspace scenario script eagerly with the same
+    // confined-open + (dev,ino) + SHA-256 flow as executable plugins, before
+    // any wave runs. The vault root stays alive until the run finishes (its
+    // Drop removes the private snapshot tree).
+    let scenario_vault = ScenarioSnapshotVault::new();
+    let mut scenario_seals: BTreeMap<String, Result<SealedScript, String>> = BTreeMap::new();
+    match &scenario_vault {
+        Ok(vault) => {
+            for stage in &ir.stages {
+                if matches!(&stage.action, super::ir::StageActionIr::Scenario { .. }) {
+                    let outcome = vault
+                        .seal_scenario(workspace, scenario_path(stage))
+                        .map_err(|err| err.to_string());
+                    scenario_seals.insert(stage.id.clone(), outcome);
+                }
+            }
+            // All scenario files are sealed; lock the vault root read-only.
+            let _ = vault.lock_root();
+        }
+        Err(err) => {
+            for stage in &ir.stages {
+                if matches!(&stage.action, super::ir::StageActionIr::Scenario { .. }) {
+                    scenario_seals.insert(stage.id.clone(), Err(err.to_string()));
+                }
+            }
+        }
+    }
+
+    // P1-7: inline quorum excusals recorded by accepted owners during waves.
+    let quorum_excused: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+
     let ctx = RunContext {
         workspace,
         floor,
@@ -1431,6 +1737,8 @@ pub fn run_pipeline(
         changed,
         changed_provided,
         baseline,
+        scenario_seals: &scenario_seals,
+        quorum_excused: Arc::clone(&quorum_excused),
     };
 
     let mut records: BTreeMap<String, StageRecord> = BTreeMap::new();
@@ -1457,6 +1765,20 @@ pub fn run_pipeline(
                     .map(|r| (dep.clone(), r.status))
             });
             if let Some((dep, dep_status)) = blocked_by {
+                let matched = matched_changed_paths(stage, changed);
+                let cache_key = match compute_stage_cache_key(
+                    stage,
+                    "dependency-skip",
+                    floor,
+                    changed,
+                    workspace,
+                ) {
+                    Ok(key) => key,
+                    Err(message) => {
+                        records.insert(id.clone(), cache_fault_record(stage, matched, message));
+                        continue;
+                    }
+                };
                 let mut record = StageRecord {
                     id: id.clone(),
                     kind: stage.kind.as_wire().to_string(),
@@ -1470,18 +1792,13 @@ pub fn run_pipeline(
                     attempts: Vec::new(),
                     exit_code: None,
                     duration_ms: 0,
-                    cache_key: compute_stage_cache_key(
-                        stage,
-                        "dependency-skip",
-                        floor,
-                        changed,
-                        workspace,
-                    ),
-                    matched_changed: matched_changed_paths(stage, changed),
+                    cache_key,
+                    matched_changed: matched,
                     stdout_preview: String::new(),
                     stderr_preview: String::new(),
                     timed_out: false,
                     metrics: Vec::new(),
+                    trust_floor_violation: false,
                 };
                 record.reasons.push(PolicyReason {
                     combinator: "dag".to_string(),
@@ -1545,6 +1862,7 @@ pub fn run_pipeline(
                         stderr_preview: String::new(),
                         timed_out: false,
                         metrics: Vec::new(),
+                        trust_floor_violation: false,
                     });
                     joined.push((id, record));
                 }
@@ -1555,9 +1873,15 @@ pub fn run_pipeline(
         }
     }
 
-    // Floor execution teeth and quorum settlement against final records.
+    // Floor execution teeth against final records. Quorum excusals were
+    // recorded strictly inline by accepted owners during the waves (no
+    // retroactive re-tally).
     let floor_enforcement = floor_execution_findings(ir, floor, &records);
-    let settled_members = settled_quorum_members(ir, &records);
+    let excused_members: BTreeSet<String> = ctx
+        .quorum_excused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
 
     let mut counts = StageCounts::default();
     let mut stages_out: Vec<StageRecord> = Vec::with_capacity(ir.topo_order.len());
@@ -1571,22 +1895,28 @@ pub fn run_pipeline(
         stages_out.push(record);
     }
 
-    // Aggregate with quorum settlement: an accepted quorum aggregator settles
-    // its dissenting members (their true outcomes remain in `stages`/counts),
-    // but MainRed is never excused and host-fault classes of non-settled
-    // stages keep the cannot-judge exit-6 class.
+    // Aggregate with inline quorum excusal. An excusal only covers a
+    // dissenting member whose final class is Rejected / MetricRegression /
+    // CannotJudge; a TrustViolation record (flag), MainRed, or
+    // SkippedDependency can NEVER be excused. The member's true status and
+    // counts are preserved in `stages`/`counts` regardless.
     let mut cannot_judge = 0usize;
     let mut hard_rejection = 0usize;
     for record in &stages_out {
-        let settled = settled_members.contains(&record.id);
+        let excused = excused_members.contains(&record.id)
+            && !record.trust_floor_violation
+            && matches!(
+                record.status,
+                StageStatus::Rejected | StageStatus::MetricRegression | StageStatus::CannotJudge
+            );
         match record.status {
-            StageStatus::CannotJudge if !settled => cannot_judge += 1,
-            // MainRed can never be quorum-settled away.
+            StageStatus::CannotJudge if !excused => cannot_judge += 1,
+            // MainRed can never be quorum-excused.
             StageStatus::MainRed => hard_rejection += 1,
             StageStatus::Rejected
             | StageStatus::MetricRegression
             | StageStatus::SkippedDependency
-                if !settled =>
+                if !excused =>
             {
                 hard_rejection += 1;
             }
@@ -1620,23 +1950,85 @@ pub fn run_pipeline(
     }
 }
 
-/// Build the deterministic plan (without executing).
+/// Shared fail-closed pre-flight boundary executed IDENTICALLY by
+/// `pipeline-plan` and `pipeline-run` before any dependency/change-trigger
+/// skip or execution.
+///
+/// Order: (1) every stage's sandbox/timeout against the effective floor;
+/// (2) the structural floor contract (mandatory unconditional static-audit
+/// anchor and verification stage); (3) the explicit changed-input requirement
+/// whenever the effective floor requires static audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightError {
+    /// A trust-floor/contract violation (CLI exit code 1).
+    Trust(TrustViolation),
+    /// `require_static_audit` is on but neither `--changed` nor
+    /// `--changed-nul` was supplied (an explicitly supplied EMPTY file still
+    /// counts as provided). CLI exit code 6 (`CannotJudge`).
+    MissingChangedInput,
+}
+
+impl std::fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Trust(violation) => write!(f, "{violation}"),
+            Self::MissingChangedInput => write!(
+                f,
+                "effective trust floor requires static audit but no --changed or \
+                 --changed-nul change list was supplied; pass an explicit change file \
+                 (an empty file supplies zero paths) so the audit can judge the change set"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PreflightError {}
+
+/// Run the shared pre-flight boundary.
 ///
 /// # Errors
 ///
-/// Returns the first [`TrustViolation`] when a stage violates the effective
-/// floor.
+/// Returns the first [`PreflightError`]; callers map [`PreflightError::Trust`]
+/// to exit 1 and [`PreflightError::MissingChangedInput`] to exit 6.
+pub fn preflight_pipeline(
+    ir: &GatePipelineIr,
+    floor: &EffectiveTrustFloor,
+    changed_provided: bool,
+) -> Result<(), PreflightError> {
+    // ALL per-stage floor checks up front — never after a change-trigger or
+    // dependency skip.
+    for stage in &ir.stages {
+        floor
+            .check_stage(&stage.id, stage.sandbox, stage.timeout_s)
+            .map_err(PreflightError::Trust)?;
+    }
+    // Structural contract (audit anchor / verification stage), identical in
+    // plan and run; change triggers can never bypass it.
+    super::trust::validate_floor_contract(ir, floor).map_err(PreflightError::Trust)?;
+    // The static-audit floor can only judge an explicit change set.
+    if floor.require_static_audit && !changed_provided {
+        return Err(PreflightError::MissingChangedInput);
+    }
+    Ok(())
+}
+
+/// Build the deterministic plan (without executing).
+///
+/// Runs the same shared pre-flight boundary as `pipeline-run`; the
+/// `changed_provided` flag is the explicit `--changed`/`--changed-nul`
+/// presence (an empty file counts as provided).
+///
+/// # Errors
+///
+/// Returns the first [`PreflightError`] when the pipeline fails the shared
+/// floor/changed-input boundary.
 pub fn build_plan(
     ir: &GatePipelineIr,
     floor: &EffectiveTrustFloor,
     changed: &[String],
-) -> Result<PipelinePlan, super::trust::TrustViolation> {
-    for stage in &ir.stages {
-        floor.check_stage(&stage.id, stage.sandbox, stage.timeout_s)?;
-    }
-    // Same structural floor contract enforced by pipeline-run (change
-    // triggers can never bypass the mandatory audit/verification anchors).
-    super::trust::validate_floor_contract(ir, floor)?;
+    changed_provided: bool,
+) -> Result<PipelinePlan, PreflightError> {
+    preflight_pipeline(ir, floor, changed_provided)?;
     let waves = compute_waves(ir);
     let mut stages = Vec::with_capacity(ir.topo_order.len());
     for id in &ir.topo_order {
@@ -1884,15 +2276,16 @@ mod tests {
             max_timeout_s: 100,
             protected_path_sources: BTreeSet::new(),
         };
-        let key_v1 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        let key_v1 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir).unwrap();
         // Changing a matched glob file's bytes changes the key.
         std::fs::write(&manifest, b"[package]\nname = \"v2-changed\"\n").unwrap();
-        let key_v2 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        let key_v2 = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir).unwrap();
         assert_ne!(key_v1, key_v2);
 
         // Adding an unrelated file does not change the key.
         std::fs::write(dir.join("crates/spawn-gate/other.txt"), b"unrelated").unwrap();
-        let key_v2_again = compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir);
+        let key_v2_again =
+            compute_stage_cache_key(stage, "builtin:pass", &floor, &[], &dir).unwrap();
         assert_eq!(key_v2, key_v2_again);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1925,5 +2318,79 @@ mod tests {
         assert_eq!(waves[0], vec!["a"]);
         assert!(waves[1].contains(&"b".to_string()));
         assert!(waves[1].contains(&"c".to_string()));
+    }
+
+    #[test]
+    fn normalized_rule_matching_handles_uncanny_spellings() {
+        // Component normalization defeats `./`, `//`, and `./` segments.
+        assert!(rule_matches_path(
+            "crates/spawn-gate",
+            "./crates/spawn-gate/src/lib.rs"
+        ));
+        assert!(rule_matches_path(
+            "crates/spawn-gate",
+            "crates//spawn-gate/src/lib.rs"
+        ));
+        assert!(rule_matches_path(
+            "crates/spawn-gate",
+            "crates/./spawn-gate/x.rs"
+        ));
+        assert!(rule_matches_path(
+            "crates/**/Cargo.toml",
+            "./crates/spawn-gate/Cargo.toml"
+        ));
+        assert!(rule_matches_path("scripts/rsi/", "scripts/rsi/gate.sh"));
+        // Traversal/absolute/control candidates never match.
+        assert!(!rule_matches_path("crates/", "../crates/x.rs"));
+        assert!(!rule_matches_path("crates/", "/crates/x.rs"));
+        // Sibling-prefix confusion still rejected on component boundaries.
+        assert!(!rule_matches_path(
+            "crates/spawn-gate",
+            "crates/spawn-gate-evil/x.rs"
+        ));
+        // Built-in guards see normalized forms.
+        assert!(is_build_script_or_cargo_config("./crates/x/build.rs"));
+        assert!(is_build_script_or_cargo_config(".cargo/config.toml"));
+        assert!(is_planted_cache_dir("./node_modules/pkg/index.js"));
+        assert!(is_planted_cache_dir("crates/x/target/debug/foo"));
+        assert!(!is_planted_cache_dir("crates/spawn-gate/src/lib.rs"));
+    }
+
+    #[test]
+    fn preflight_changed_input_boundary_matches_audit_flag() {
+        let json = r#"{
+          "schema_version": 1, "name": "pf", "version": 1,
+          "trust_floor": {"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": true, "forbid_empty_tests": false, "max_timeout_s": 100},
+          "plugins": [], "policies": {},
+          "stages": [
+            {"id": "audit", "kind": "static_audit", "depends_on": [], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "static_audit"}, "policy": []}
+          ],
+          "topo_order": ["audit"]
+        }"#;
+        let ir = crate::framework::ir::parse_pipeline_ir(json).unwrap();
+        let audit_floor = EffectiveTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: true,
+            forbid_empty_tests: false,
+            max_timeout_s: 100,
+            protected_path_sources: BTreeSet::new(),
+        };
+        assert!(matches!(
+            preflight_pipeline(&ir, &audit_floor, false),
+            Err(PreflightError::MissingChangedInput)
+        ));
+        // An explicitly supplied empty file sets provided=true.
+        assert!(preflight_pipeline(&ir, &audit_floor, true).is_ok());
+
+        let loose_floor = EffectiveTrustFloor {
+            require_static_audit: false,
+            ..audit_floor
+        };
+        assert!(preflight_pipeline(&ir, &loose_floor, false).is_ok());
     }
 }

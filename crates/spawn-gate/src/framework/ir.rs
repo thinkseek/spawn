@@ -448,6 +448,7 @@ impl PolicyCombinatorIr {
                 }
                 let mut distinct: BTreeSet<&str> = BTreeSet::new();
                 for id in stages {
+                    validate_identifier(id, "quorum stage reference")?;
                     if !distinct.insert(id.as_str()) {
                         return Err(IrError::Field {
                             field: "quorum.stages".to_string(),
@@ -874,11 +875,32 @@ impl Serialize for PolicyCombinatorIr {
 // Shared validators
 // ---------------------------------------------------------------------------
 
-/// Conservative identifier grammar: starts with an ASCII alphanumeric, then
-/// up to [`MAX_IDENTIFIER_BYTES`] bytes of ASCII alphanumerics/`_`/`.`/`:`/`-`.
+/// Strict identifier grammar aligned with the PR #476 (`spawn-dsl` pipeline)
+/// contract: 1..=64 **bytes**, the first byte must be an ASCII letter or
+/// digit, and every remaining byte must be an ASCII letter, digit, `_`, or
+/// `-`. In particular `.` and `:` are NOT legal identifier characters (they
+/// remain legal only in capability/builtin token hygiene where the DSL allows
+/// them). Every named entity — top-level pipeline `name`, stage `id`, plugin
+/// `name`, policy map key, metric `name`, and quorum stage reference — passes
+/// this single rule.
 pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
+    if value.is_empty() {
+        return Err(IrError::Identifier {
+            value: value.to_string(),
+            reason: format!("{what} is empty"),
+        });
+    }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return Err(IrError::Identifier {
+            value: value.to_string(),
+            reason: format!(
+                "{what} is {} bytes but the identifier limit is {MAX_IDENTIFIER_BYTES} bytes",
+                value.len()
+            ),
+        });
+    }
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
         return Err(IrError::Identifier {
             value: value.to_string(),
             reason: format!("{what} is empty"),
@@ -887,19 +909,19 @@ pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
     if !first.is_ascii_alphanumeric() {
         return Err(IrError::Identifier {
             value: value.to_string(),
-            reason: format!("{what} must start with an ASCII alphanumeric character"),
+            reason: format!(
+                "{what} must start with an ASCII letter or digit (leading `_`/`-`/`.`/`:` \
+                 is not allowed)"
+            ),
         });
     }
-    if value.len() > MAX_IDENTIFIER_BYTES
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
-    {
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(IrError::Identifier {
             value: value.to_string(),
             reason: format!(
-                "{what} may contain only ASCII letters, digits, `_`, `.`, `:`, `-` \
-                 and must be at most {MAX_IDENTIFIER_BYTES} bytes"
+                "{what} may contain only ASCII letters, digits, `_`, and `-` \
+                 (`.` and `:` are not allowed) and must be at most \
+                 {MAX_IDENTIFIER_BYTES} bytes"
             ),
         });
     }
@@ -939,6 +961,254 @@ pub fn validate_relative_safe_path(value: &str) -> Result<(), IrError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Shared http_judge endpoint validation (plan + run + registry)
+// ---------------------------------------------------------------------------
+
+/// Validate an `http_judge` endpoint URL with the strict Round-3 contract
+/// shared by `pipeline-plan`, `pipeline-run` (IR validation) and the plugin
+/// registry load.
+///
+/// Rules (fail-closed):
+/// * only `http`/`https` schemes (case-insensitive); no whitespace/control;
+/// * no userinfo (`user:pass@host`);
+/// * bracketed IPv6 literals must be well-formed with no garbage after `]`
+///   (e.g. `[::1]foo` is rejected); optional port must be `1..=65535`;
+/// * IPv6 literals: reject loopback/unspecified/link-local/ULA/multicast,
+///   and UNCONDITIONALLY reject every IPv4-mapped (`::ffff:0:0/96`) and
+///   IPv4-compatible (`::0.0.0.0/96`) spelling even when the embedded IPv4 is
+///   public/documentation-only (e.g. `[::ffff:192.0.2.10]`);
+/// * IPv4 hosts: ONLY the strict canonical dotted-quad decimal form (four
+///   octets `0..=255`, no leading zeros) is range-classified; every
+///   obfuscated/non-canonical spelling (single decimal integer, leading-zero
+///   octal, `0x` hex, shortened 2/3-part forms) is rejected outright;
+/// * DNS hosts must be strict RFC 1123 names: total `1..=253` bytes,
+///   dot-separated labels of `1..=63` bytes using `[A-Za-z0-9-]` with no
+///   leading/trailing `-`; `localhost` and `*.localhost` are forbidden.
+///
+/// Returns `Ok(())` for permitted endpoints (RFC1918 LAN literals and
+/// ordinary DNS names such as `https://judge.spawn.internal/...` pass).
+pub fn validate_http_judge_url(endpoint: &str) -> Result<(), String> {
+    let reject = |reason: &str| Err(reason.to_string());
+
+    if endpoint.is_empty()
+        || endpoint.contains(' ')
+        || endpoint.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return reject(
+            "http_judge endpoint must be non-empty and free of whitespace/control bytes",
+        );
+    }
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return reject("missing `http://` or `https://` scheme");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return reject(&format!("scheme `{scheme}` is not http or https"));
+    }
+    // Authority ends at the first path/query/fragment delimiter.
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    if authority.is_empty() {
+        return reject("missing host");
+    }
+    if authority.contains('@') {
+        return reject("userinfo credentials (`user@host`) are not allowed");
+    }
+
+    // Split host and optional port, honoring bracketed IPv6 literals and
+    // rejecting malformed bracket suffixes such as `[::1]foo`.
+    let (host_raw, port_raw): (&str, Option<&str>) =
+        if let Some(inside_bracket) = authority.strip_prefix('[') {
+            let Some((ipv6, tail)) = inside_bracket.split_once(']') else {
+                return reject("malformed bracketed IPv6 host: missing closing `]`");
+            };
+            if tail.is_empty() {
+                (ipv6, None)
+            } else if let Some(port) = tail.strip_prefix(':') {
+                if port.is_empty() {
+                    return reject("empty port after IPv6 bracket");
+                }
+                (ipv6, Some(port))
+            } else {
+                return reject("garbage after IPv6 bracket: expected `:port` or end of authority");
+            }
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) if !port.is_empty() && !port.contains(':') => (host, Some(port)),
+                _ => (authority, None),
+            }
+        };
+    if let Some(port) = port_raw
+        && (!port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().map_or(true, |p| p == 0))
+    {
+        return reject(&format!("invalid port `{port}` (expected 1..=65535)"));
+    }
+
+    classify_judge_host(host_raw)
+}
+
+/// Classify a parsed http_judge host against the SSRF/authority contract.
+fn classify_judge_host(host: &str) -> Result<(), String> {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("empty host".to_string());
+    }
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("`localhost` names are forbidden for http_judge".to_string());
+    }
+
+    // IPv6 literal (brackets already stripped by the caller).
+    if lower.contains(':') {
+        let addr = lower
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| format!("invalid IPv6 literal host `{host}`"))?;
+        let o = addr.octets();
+        // IPv4-mapped `::ffff:0:0/96` and IPv4-compatible `::0.0.0.0/96`.
+        let is_mapped_v4 = o[0..10] == [0u8; 10] && o[10] == 0xff && o[11] == 0xff;
+        let is_compat_v4 = o[0..12] == [0u8; 12];
+        if is_mapped_v4 || is_compat_v4 {
+            return Err(format!(
+                "IPv4-mapped/compatible IPv6 literal `{host}` is rejected unconditionally; \
+                 use a canonical dotted-quad IPv4 literal instead"
+            ));
+        }
+        if addr.is_loopback() {
+            return Err("IPv6 loopback `::1` is forbidden".to_string());
+        }
+        if addr.is_unspecified() {
+            return Err("IPv6 unspecified address `::` is forbidden".to_string());
+        }
+        if o[0] == 0xff {
+            return Err("IPv6 multicast range `ff00::/8` is forbidden".to_string());
+        }
+        if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+            return Err("IPv6 link-local range `fe80::/10` is forbidden".to_string());
+        }
+        if (o[0] & 0xfe) == 0xfc {
+            return Err("IPv6 unique-local range `fc00::/7` is forbidden".to_string());
+        }
+        return Ok(());
+    }
+
+    // IPv4: strict canonical dotted-quad only; everything else numeric is an
+    // obfuscated literal and is rejected before range classification.
+    if let Some(octets) = parse_canonical_ipv4(&lower) {
+        return classify_canonical_ipv4(octets);
+    }
+    if looks_numeric_ip_literal(&lower) {
+        return Err(format!(
+            "non-canonical/obfuscated IPv4 literal `{host}` is rejected; only the strict \
+             four-octet decimal dotted-quad form (no leading zeros) is accepted"
+        ));
+    }
+
+    validate_rfc1123_dns_name(&lower)
+}
+
+/// Parse a strict canonical IPv4 dotted-quad: exactly four decimal octets
+/// (`0..=255`) with no leading zeros (a lone `0` is canonical).
+fn parse_canonical_ipv4(host: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        octets[i] = part.parse::<u8>().ok()?;
+    }
+    Some(octets)
+}
+
+/// Heuristic for a numeric-looking host in a non-canonical inet_aton spelling
+/// (single integer, `0x` hex, leading-zero octal, shortened forms, numeric
+/// punctuation). Ordinary DNS names (including hex-word labels) stay on the
+/// DNS validation path.
+fn looks_numeric_ip_literal(host: &str) -> bool {
+    if host.is_empty() || !host.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let numeric_charset = host
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'x' | 'X' | 'a'..='f' | 'A'..='F'));
+    if !numeric_charset {
+        return false;
+    }
+    host.contains('.')
+        || host.starts_with("0x")
+        || host.starts_with("0X")
+        || host.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Classify a canonical IPv4 address against the SSRF denylist.
+fn classify_canonical_ipv4(o: [u8; 4]) -> Result<(), String> {
+    if o[0] == 127 {
+        return Err(format!(
+            "IPv4 loopback range `127.0.0.0/8` literal `{}.{}.{}.{}`",
+            o[0], o[1], o[2], o[3]
+        ));
+    }
+    if o[0] == 0 {
+        return Err(format!(
+            "IPv4 unspecified/this-network range `0.0.0.0/8` literal `{}.{}.{}.{}`",
+            o[0], o[1], o[2], o[3]
+        ));
+    }
+    if o[0] == 169 && o[1] == 254 {
+        return Err("IPv4 link-local range `169.254.0.0/16` is forbidden".to_string());
+    }
+    if (224..=239).contains(&o[0]) {
+        return Err("IPv4 multicast range `224.0.0.0/4` is forbidden".to_string());
+    }
+    if o == [255, 255, 255, 255] {
+        return Err("limited broadcast address `255.255.255.255` is forbidden".to_string());
+    }
+    Ok(())
+}
+
+/// Strict RFC 1123 DNS hostname syntax: total length `1..=253` bytes;
+/// dot-separated labels of `1..=63` bytes consisting of ASCII letters, digits
+/// and `-`, with no leading or trailing `-`.
+fn validate_rfc1123_dns_name(host: &str) -> Result<(), String> {
+    if host.len() > 253 {
+        return Err(format!("DNS host `{host}` exceeds 253 bytes"));
+    }
+    for label in host.split('.') {
+        if label.is_empty() {
+            return Err(format!("DNS host `{host}` has an empty label"));
+        }
+        if label.len() > 63 {
+            return Err(format!("DNS label `{label}` exceeds 63 bytes"));
+        }
+        let mut bytes = label.bytes();
+        let first = bytes.next().unwrap_or(0);
+        let last = label.bytes().last().unwrap_or(0);
+        if first == b'-' || last == b'-' {
+            return Err(format!(
+                "DNS label `{label}` must not start or end with `-`"
+            ));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!(
+                "DNS host `{host}` contains characters outside `[A-Za-z0-9-]` labels"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parse and fully validate a Gate Pipeline IR v1 JSON document.
 ///
 /// # Errors
@@ -966,12 +1236,7 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
             ),
         });
     }
-    if ir.name.trim().is_empty() || ir.name.chars().any(|c| (c as u32) < 0x20) {
-        return Err(IrError::Field {
-            field: "name".to_string(),
-            detail: "pipeline name must be non-empty and free of control bytes".to_string(),
-        });
-    }
+    validate_identifier(&ir.name, "pipeline name")?;
     if ir.trust_floor.max_timeout_s == 0 {
         return Err(IrError::Bound {
             context: "trust_floor.max_timeout_s".to_string(),
@@ -1025,7 +1290,23 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
                 detail: "pinned sha256 must be exactly 64 hex characters".to_string(),
             });
         }
-        if plugin.kind != PluginKind::HttpJudge {
+        if plugin.kind == PluginKind::HttpJudge {
+            // The URL/SSRF contract is validated at IR parse time so
+            // `pipeline-plan` rejects invalid HTTP judges exactly like
+            // `pipeline-run` (the registry load re-checks as defense in
+            // depth). A local SHA pin is meaningless for a remote endpoint
+            // and must never be silently ignored.
+            if plugin.sha256.is_some() {
+                return Err(IrError::Field {
+                    field: format!("plugins.{}.sha256", plugin.name),
+                    detail: "http_judge plugins cannot carry a local sha256 pin".to_string(),
+                });
+            }
+            validate_http_judge_url(&plugin.entrypoint).map_err(|detail| IrError::Field {
+                field: format!("plugins.{}.entrypoint", plugin.name),
+                detail,
+            })?;
+        } else {
             validate_relative_safe_path(&plugin.entrypoint)?;
         }
     }
@@ -1080,6 +1361,7 @@ fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
         }
         match &stage.action {
             StageActionIr::Plugin { plugin, .. } => {
+                validate_identifier(plugin, "action plugin reference")?;
                 if !plugin_names.contains(plugin.as_str()) {
                     return Err(IrError::Field {
                         field: format!("stages.{}.action.plugin", stage.id),
