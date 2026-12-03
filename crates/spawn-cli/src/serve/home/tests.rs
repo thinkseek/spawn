@@ -1181,8 +1181,9 @@ fn a_remote_resident_is_never_missing_for_want_of_a_terminal() {
     use super::fleet::ResidentState;
     let board = remote_board();
     let context = Context::new(Some(&board));
-    let rows = healthy_supervisor();
-    let summary = super::fleet::always_on(&rows, &context, true, 0);
+    let supervisor = healthy_supervisor();
+    let rows = supervisor.as_array().expect("the supervisor's row");
+    let summary = super::fleet::always_on(rows, &context, true, 0);
     assert_eq!(summary.expected, 5, "the supervisor and four residents");
     assert_eq!(summary.running + summary.missing.len(), summary.expected);
     let missing: Vec<(&str, MissingReason)> = summary
