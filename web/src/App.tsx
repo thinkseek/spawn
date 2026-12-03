@@ -594,8 +594,12 @@ function DashboardShell({
   }, [routedId]);
   const selectedId = routedId ?? pickedId ?? overview.data?.sessions[0]?.session_id ?? null;
 
-  // The session poll runs only in the Sessions view.
-  const sessionKey = view === "sessions" ? (selectedId ?? "none") : "hidden";
+  // The session poll runs only in the Sessions view. R2 P1-1: the raw
+  // selected id is namespaced with an explicit `session:` prefix (and the
+  // hook layer adds `poll:`), so a deep link such as `/sessions/overview`
+  // or `/sessions/%2Fapi%2Fhome` can never collide with the Overview
+  // poll's raw `overview` key or the Home URL resource `/api/home`.
+  const sessionKey = view === "sessions" ? (selectedId ? `session:${selectedId}` : "session:none") : "session:hidden";
   const session = useStorePoll<SessionTail | null>(sessionKey, (signal) =>
     view === "sessions" && selectedId
       ? fetchSessionTail(selectedId, PAGE_EVENTS, signal)

@@ -64,9 +64,12 @@ interface Loaded {
   at_ms: number;
 }
 
-/** The last card read for each query, kept while the page is open: going
- * back to the Scorecard, or to a window read before, paints it at once. */
-const LAST_LOADED = new Map<string, Loaded>();
+// PR #506 R2 P1-6: the module-level `LAST_LOADED` Map was a delete-first
+// cache that survived sign-out / auth-epoch wipes (it keyed only by query,
+// never by auth epoch), so a signed-out session could paint the previous
+// user's scorecard. Cross-query instant paint is now provided by the
+// kernel's per-key snapshot + the component-local `lastLoaded` ref below;
+// no module-scope data cache remains.
 
 /**
  * How the fleet and each mission did over a window: nine dimensions
@@ -99,13 +102,8 @@ export function ScorecardView({
   const scorecardKey = `scorecard${scorecardQuery(query)}`;
   const scorecard = useStorePoll<Loaded>(
     scorecardKey,
-    async (signal) => {
-      const loaded = { card: await fetchScorecard(query, signal), at_ms: Date.now() };
-      LAST_LOADED.set(scorecardKey, loaded);
-      return loaded;
-    },
+    async (signal) => ({ card: await fetchScorecard(query, signal), at_ms: Date.now() }),
     POLL_MS,
-    { initial: () => LAST_LOADED.get(scorecardKey) ?? null },
   );
   // Keep the last card on screen while a new window or scope loads: a click
   // on the window toggle must not blank the table and re-render it.

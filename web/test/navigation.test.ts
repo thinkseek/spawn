@@ -96,6 +96,18 @@ test("#/sessions deep links: every detail is URI-encoded on the way out and deco
     assert.equal(hash, `#/sessions/${encodeURIComponent(id)}`, id);
     assert.deepEqual(routeFromHash(hash), { view: "sessions", detail: id }, id);
   }
+  // R2 P1-1 collision teeth: the two deep links whose decoded detail is a
+  // bare board name or a URL path must round-trip EXACTLY so App's
+  // `session:<detail>` key (plus the hook's `poll:` namespace) can never
+  // alias the `overview` poll or the pinned `/api/home` URL resource.
+  assert.deepEqual(routeFromHash("#/sessions/overview"), { view: "sessions", detail: "overview" });
+  assert.equal(hashFor(routeFromHash("#/sessions/overview")), "#/sessions/overview");
+  assert.deepEqual(routeFromHash("#/sessions/%2Fapi%2Fhome"), { view: "sessions", detail: "/api/home" });
+  assert.equal(
+    hashFor(routeFromHash("#/sessions/%2Fapi%2Fhome")),
+    "#/sessions/%2Fapi%2Fhome",
+    "the decoded /api/home detail is re-encoded on the way out",
+  );
   // The same holds for every view with a sub-path.
   assert.deepEqual(routeFromHash(hashFor({ view: "fleet", detail: "s 1/2" })), { view: "fleet", detail: "s 1/2" });
   assert.deepEqual(routeFromHash(hashFor({ view: "agents", detail: "node:w#1" })), { view: "agents", detail: "node:w#1" });
@@ -156,6 +168,20 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   for (const [pattern, key] of appCallPins) {
     assert.match(appSrc, pattern, `App polls the ${key} key through useStorePoll`);
   }
+  // R2 P1-1: the session-tail key carries an explicit `session:` namespace
+  // (and the hook adds `poll:`), so a decoded detail like `overview` or
+  // `/api/home` can never collide with a board poll or the Home URL entry.
+  assert.ok(
+    appSrc.includes(
+      'const sessionKey = view === "sessions" ? (selectedId ? `session:${selectedId}` : "session:none") : "session:hidden";',
+    ),
+    "App namespaces the session key with session:/session:none/session:hidden",
+  );
+  assert.equal(
+    /useStorePoll(?:\s*<[^>]*>)?\(\s*selectedId\b/.test(appSrc),
+    false,
+    "App must not pass the raw selectedId as the poll key",
+  );
   assert.equal(
     /\busePoll\b/.test(appSrc),
     false,
