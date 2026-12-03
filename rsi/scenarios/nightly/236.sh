@@ -64,7 +64,9 @@ done
 WORK=$(mktemp -d) || harness "mktemp failed"
 if [ "$s145" != rsi/scenarios/145.sh ]; then
     mkdir -p "$WORK/c145/rsi/scenarios" && cp "$tree/$s145" "$WORK/c145/rsi/scenarios/145.sh" &&
-        ln -s "$tree/scripts" "$WORK/c145/scripts" || harness "cannot stage $s145 under $WORK/c145"
+        ln -s "$tree/scripts" "$WORK/c145/scripts" &&
+        { [ ! -d "$tree/rsi/scenarios/lib" ] || ln -s "$tree/rsi/scenarios/lib" "$WORK/c145/rsi/scenarios/lib"; } ||
+        harness "cannot stage $s145 under $WORK/c145"
     s145=$WORK/c145/rsi/scenarios/145.sh
 fi
 REAL=$SPAWN_BIN

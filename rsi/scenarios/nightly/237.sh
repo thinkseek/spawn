@@ -62,6 +62,8 @@ harness() {
 [ -n "${SPAWN_BIN-}" ] && [ -x "$SPAWN_BIN" ] || harness "SPAWN_BIN is not an executable"
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 for tool in psql od timeout mkfifo date; do
     command -v "$tool" >/dev/null 2>&1 || harness "$tool is not installed"
 done
@@ -100,11 +102,7 @@ finish() {
     rc=$?
     trap - EXIT
     set +e
-    cleanup
-    if [ "$rc" -eq 0 ]; then exit 0; fi
-    if [ "$rc" -eq 1 ] && [ -n "$asserted" ]; then exit 1; fi
-    [ "$rc" -eq 2 ] || echo "237: harness: unexpected exit $rc" >&2
-    exit 2
+    bb_scenario_finish "$rc" "237"
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
@@ -153,8 +151,11 @@ if [ ! -f "$j02" ]; then
     done
     [ -n "$j02_src" ] ||
         harness "no check-j02-lands.sh in $controller/rsi/scenarios, its nightly/ or $PWD/rsi/scenarios/nightly"
+    j02_lib=$(cd "$(dirname "$j02_src")/.." && pwd)/lib
     mkdir -p "$WORK/cj02/rsi/scenarios" && cp "$j02_src" "$WORK/cj02/rsi/scenarios/check-j02-lands.sh" &&
-        ln -s "$controller/scripts" "$WORK/cj02/scripts" || harness "cannot stage $j02_src under $WORK/cj02"
+        ln -s "$controller/scripts" "$WORK/cj02/scripts" &&
+        { [ ! -d "$j02_lib" ] || ln -s "$j02_lib" "$WORK/cj02/rsi/scenarios/lib"; } ||
+        harness "cannot stage $j02_src under $WORK/cj02"
     j02=$WORK/cj02/rsi/scenarios/check-j02-lands.sh
 fi
 code=0

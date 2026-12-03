@@ -63,6 +63,8 @@ harness() {
 [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "SPAWN_TEST_DATABASE_URL is required"
 
 controller=$(cd "$(dirname "$0")/../.." && pwd)
+# Shared setup and exit-policy helpers; not a discovered scenario.
+. "$controller/rsi/scenarios/lib/blackbox-common.sh"
 [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
     harness "no $controller/scripts/blackbox/assertions.sh"
 for tool in psql git jq od bash sed grep; do
@@ -82,11 +84,7 @@ export HOME
 # The runtime directory too (backlog S20): what Spawn keeps there (a
 # launch's environment file, its terminals' leaders) stays in ROOT, never
 # in the real one. systemd's user manager stays reachable by its bus.
-real_runtime=${XDG_RUNTIME_DIR-}
-if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
-    DBUS_SESSION_BUS_ADDRESS=unix:path=$real_runtime/bus
-    export DBUS_SESSION_BUS_ADDRESS
-fi
+bb_scenario_runtime_bus
 W021=$ROOT/s021
 mkdir -p "$W021"
 # Not $$ alone: the gate's PID namespace makes it the same small number.
@@ -97,23 +95,15 @@ DB021="bb_j11_push_$run"
 SPAWN_PSQL=psql
 export SPAWN_PSQL
 
-# shellcheck source=scripts/pg-url.sh
-. "$controller/scripts/pg-url.sh"
-pg_url_export "$SPAWN_TEST_DATABASE_URL" ||
-    harness "SPAWN_TEST_DATABASE_URL is not a single-host postgres:// URL"
-server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
+# Configure this scenario's private PostgreSQL server.
+bb_scenario_pg_url
 
 . "$controller/scripts/blackbox/assertions.sh"
 
 # An assertion exits 1, unless the database is gone: then nothing the
 # journey read can be trusted, and that is the harness's failure.
 fail() {
-    if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
-        harness "the database is unreachable (while checking: $*)"
-    fi
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
+    bb_scenario_fail "$@"
 }
 
 made021=""
@@ -216,17 +206,7 @@ made021=1
 
 # --- the world ----------------------------------------------------------------
 
-cat >"$WORK/gitconfig" <<'EOF'
-[user]
-	name = bb
-	email = bb@localhost
-[init]
-	defaultBranch = main
-[commit]
-	gpgsign = false
-EOF
-GIT_CONFIG_GLOBAL=$WORK/gitconfig
-export GIT_CONFIG_GLOBAL
+bb_scenario_git_config
 
 repo=$WORK/repo.git
 sa=$WORK/sa.git

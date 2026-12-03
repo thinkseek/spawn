@@ -2413,6 +2413,7 @@
         "scripts/check-static-ast.sh",
         "rsi/scenarios/check-test-gate.sh",
         "rsi/scenarios/check-tests.sh",
+        "rsi/scenarios/lib/blackbox-common.sh",
         "rsi/scenarios/nightly/034.sh",
         "rsi/scenarios/nightly/035.sh",
         "rsi/scenarios/nightly/037.sh",
