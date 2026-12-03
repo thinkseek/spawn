@@ -540,3 +540,86 @@ test("P1-5 a judged alert chain resolves owner_judged for any non-blank verdict"
   );
   assert.equal(blankVerdict?.status, "main_red");
 });
+
+// R3 P1-3: the Rust detail endpoint coalesces `gate_log =
+// coalesce(p_record ->> 'log', gate_log)`, so a logless accepted Candidate B
+// row still carries Candidate A's red text in the top-level column. The chain
+// must source excerpts ONLY from each scoped gate row's own inline log once
+// any gates[] rows exist; B's logless acceptance must render muted/pending and
+// its scenario jump must fall back to the session trace, never gate_log.
+test("R3 P1-3 a logless accepted Candidate B must not inherit Candidate A's retained gate_log", () => {
+  const chain = chainFromTaskDetail(
+    taskDetail({
+      state: "accepted",
+      candidate: SHA_B,
+      base: BASE40,
+      scenario: "candidate-b-accepted",
+      gate_log: "A red failure",
+      gates: [
+        gate({
+          at_ms: 1_700_000_001_000,
+          verdict: "rejected",
+          reason: "candidate A red",
+          candidate: SHA_A,
+          log: "A red failure",
+        }),
+        gate({
+          at_ms: 1_700_000_002_000,
+          verdict: "accepted",
+          reason: "candidate B accepted",
+          candidate: SHA_B,
+          log: null,
+        }),
+      ],
+    }),
+  );
+
+  const [commit, checkpoint, report, scenario] = chain.nodes;
+  assert.equal(commit.detail, SHA_B);
+  assert.equal(commit.title, "bbbbbbb");
+
+  // Checkpoint is B's own accepted row; it has no inline log of its own.
+  assert.equal(checkpoint.title, "accepted");
+  assert.equal(checkpoint.meta, "candidate B accepted");
+  assert.equal(checkpoint.excerpt, null);
+  assert.equal(checkpoint.excerptExpanded, null);
+  assert.equal(checkpoint.jump, null);
+
+  // The report node is unaffected by gate logs.
+  assert.equal(report.title, "#3");
+
+  // The scenario node must not inherit A's coalesced top-level log.
+  assert.equal(scenario.excerpt, null);
+  assert.equal(scenario.excerptExpanded, null);
+  assert.equal(scenario.tone, "ok");
+  assert.notEqual(scenario.jump?.target, "gate_log");
+  assert.equal(scenario.jump?.target, "session_trace");
+  assert.equal(scenario.jump?.sessionId, "session_worker_w1_7");
+  assert.ok(!("gateAtMs" in (scenario.jump ?? {})));
+
+  // The old candidate's failure text must not appear anywhere in the chain.
+  assert.ok(!JSON.stringify(chain).includes("A red failure"));
+});
+
+// R3 P1-3 companion: the legacy shape with NO gate rows still uses the
+// top-level gate_log for the scenario node (the coalesced column is the only
+// evidence there); the checkpoint node stays a pending dash because it only
+// ever renders a per-gate row's own inline log.
+test("R3 P1-3 legacy task with no gates still renders the top-level gate_log on the scenario", () => {
+  const chain = chainFromTaskDetail(
+    taskDetail({
+      gates: [],
+      candidate: null,
+      base: null,
+      scenario: "legacy-scenario",
+      gate_log: "legacy top-level failure text",
+    }),
+  );
+  const [, checkpoint, , scenario] = chain.nodes;
+  assert.equal(checkpoint.title, "—");
+  assert.equal(checkpoint.excerpt, null);
+  assert.equal(checkpoint.jump, null);
+  assert.equal(scenario.excerpt, "legacy top-level failure text");
+  assert.equal(scenario.jump?.target, "gate_log");
+  assert.equal(scenario.jump?.gateAtMs, null);
+});

@@ -528,8 +528,15 @@ export function setServeToken(next: string | null, options?: { keepLive?: boolea
   } catch {
     // Storage disabled: kept in this page only.
   }
-  advanceAuthEpoch();
+  // R3 P1-1 (double-locked): stop the SSE stream BEFORE advancing the auth
+  // epoch. live.stop() emits a terminal status synchronously; the appStore
+  // bridge maps that stop-like state to setSseConnected(false, { kick: false }),
+  // so the transition neither kicks a read nor clears resetData()'s 0ms wipe
+  // timer. Reversing this order let the paused/idle status kick a fresh Home
+  // read (cookie-authenticated after a cross-tab sign-out) before React
+  // released Home, repopulating the wiped cache.
   if (normalized === null && !options?.keepLive) live.stop();
+  advanceAuthEpoch();
 }
 
 export type {
@@ -603,8 +610,13 @@ if (typeof window !== "undefined") {
     initialTokenProblem = null;
     if (change.kind === "signed_out") {
       serveToken = null;
-      advanceAuthEpoch();
+      // R3 P1-1: stop SSE before the epoch wipe, mirroring setServeToken.
+      // The terminal status is delivered to the store bridge synchronously
+      // and must not kick a Home read or cancel the reset 0ms timer before
+      // the Home consumer releases (the device cookie may still authenticate
+      // the read and repopulate Home after sign-out).
       live.stop();
+      advanceAuthEpoch();
       emitAuthSync(change);
       return;
     }

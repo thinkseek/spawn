@@ -372,12 +372,24 @@ export class ResourceStore {
     }
   }
 
-  /** SSE connection state changed. Both transitions recover with an
-   * immediate fresh revalidation (a reconnect may have missed events; a
-   * disconnect means polling must take over); the cadence then follows. */
-  setSseConnected(connected: boolean): void {
+  /** SSE connection state changed. A reconnect (`connected === true`) and a
+   * transient failover (`connecting`/`retrying`, reported disconnected with
+   * the default `kick: true`) recover with an immediate fresh revalidation (a
+   * reconnect may have missed events; a disconnect means polling must take
+   * over); the cadence then follows.
+   *
+   * R3 P1-1: a terminal stop-like state (`paused`/`unauthorized`/`idle` —
+   * sign-out calls `live.stop()`, which emits `idle`) passes
+   * `{ kick: false }`. The flag still updates the poll cadence, but the
+   * transition returns without kicking reads and WITHOUT clearing a pending
+   * `resetData()` 0ms trailing timer. The old unconditional kick cleared that
+   * timer and started a fresh Home read inside the auth-epoch handler, racing
+   * React's release and letting a cookie-authenticated answer repopulate the
+   * wiped snapshot. The next natural poll or retain picks up the new cadence. */
+  setSseConnected(connected: boolean, options?: { kick?: boolean }): void {
     if (this.sseConnected === connected || this.disposed) return;
     this.sseConnected = connected;
+    if (options?.kick === false) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
       this.kick(entry, true);
@@ -853,24 +865,31 @@ export class ResourceStore {
         throw nextError;
       } finally {
         entry.controllers.delete(controller);
-        if (entry.activeRead?.seq === seq) entry.activeRead = null;
-        if (entry.pendingInvalidation) {
+        // R3 P1-2: only the read that still owns the active slot clears it
+        // and may arm the coalesced trailing read. An ALREADY-SUPERSEDED
+        // routine poll settling after the fresh replacement took the slot
+        // (`wasActive === false`) must not touch `pendingInvalidation`: its
+        // microtask used to run while the fresh read was still active and its
+        // else branch unconditionally cleared the burst flag, so the fresh
+        // read finished with no trailing read and the burst was discarded.
+        const wasActive = entry.activeRead?.seq === seq;
+        if (wasActive) entry.activeRead = null;
+        if (wasActive && entry.pendingInvalidation) {
           // One trailing fresh read for the whole coalesced burst. The
           // microtask boundary lets every invalidation frame queued in the
           // same task collapse onto the flag; re-check liveness, the flag
           // and slot ownership (a newer direct read may have taken over).
           queueMicrotask(() => {
-            if (
-              !this.disposed &&
-              entry.refcount > 0 &&
-              entry.pendingInvalidation &&
-              entry.activeRead === null
-            ) {
+            if (this.disposed || entry.refcount <= 0) {
+              entry.pendingInvalidation = false;
+              return;
+            }
+            if (entry.pendingInvalidation && entry.activeRead === null) {
               entry.pendingInvalidation = false;
               this.kick(entry, true);
-            } else {
-              entry.pendingInvalidation = false;
             }
+            // If a fresh replacement still owns the slot, leave the flag
+            // set: that active read's own finally arms the trailing microtask.
           });
         }
       }
