@@ -3957,7 +3957,14 @@
         "web/test/validated.test.ts",
         "web/test/xtermTheme.test.ts",
         "web/src/components/home/ActionRequired.tsx",
-        "web/src/replyFocus.ts"
+        "web/src/replyFocus.ts",
+        "web/src/homeResource.ts",
+        "web/src/causalTrace.ts",
+        "web/src/triage.ts",
+        "web/src/components/causal/CausalChain.tsx",
+        "web/src/components/home/TriagePanel.tsx",
+        "web/test/causalTrace.test.ts",
+        "web/test/triage.test.ts"
       ],
       "relations": [
         {
@@ -4272,7 +4279,12 @@
         "web/test/frameworkDecoders.test.ts",
         "web/test/frameworkStore.test.ts",
         "web/test/frameworkTreeFocus.test.ts",
-        "web/test/virtualList.test.ts"
+        "web/test/virtualList.test.ts",
+        "web/src/framework/useKeyScrollAnchor.ts",
+        "web/src/appStore.ts",
+        "web/test/frameworkBoundary.test.ts",
+        "web/test/frameworkW5Hardening.test.ts",
+        "web/test/webRenderSmoke.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4717,7 +4729,8 @@
         "web/src/taskActivity.ts",
         "web/test/missionTimeline.test.ts",
         "web/test/missionsWindow.test.ts",
-        "web/test/taskActivity.test.ts"
+        "web/test/taskActivity.test.ts",
+        "web/src/taskGateResource.ts"
       ],
       "relations": [
         {
@@ -4847,7 +4860,9 @@
         "web/test/timeFold.test.ts",
         "web/test/timeWindow.test.ts",
         "web/test/trace.test.ts",
-        "web/test/traceWindow.test.ts"
+        "web/test/traceWindow.test.ts",
+        "web/src/sessionSteps.ts",
+        "web/test/sessionSteps.test.ts"
       ],
       "relations": [
         {

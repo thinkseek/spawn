@@ -19,12 +19,25 @@ import {
   reportUnauthorizedStatus,
   subscribeAuthEpoch,
 } from "./api.ts";
+import { markFresh } from "./validated.ts";
+import { topicsOf, type LiveSignal, type LiveTopic } from "./stream.ts";
 import { ResourceStore } from "./framework/store.ts";
 import { HOME_URL, peekHome } from "./homeApi.ts";
 import { normalizeHome, type Home } from "./homeModel.ts";
 
-export const appStore = new ResourceStore({
+/** Registry cap for the page-wide singleton (issue #484 item 1). The Home
+ * entry is pinned; every per-task gate entry is refcount-managed and the
+ * oldest unretained, unpinned URL is evicted once the registry exceeds 64
+ * (a long session opening many task gates never grows the map unbounded). */
+export const APP_STORE_MAX_ENTRIES = 64;
+
+export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
   reader: reads,
+  // The framework kernel is decoupled from the app shell: inject the exact
+  // ETag fresh-signal marker and SSE topic resolver it used to import.
+  markFresh,
+  resolveTopics: topicsOf,
+  maxEntries: APP_STORE_MAX_ENTRIES,
   headers: apiHeaders,
   // Mirror readApi's HTTP failure fold: a 401 raises the page's
   // unauthorized sync (App shows the token gate); every non-OK answer
@@ -40,11 +53,14 @@ export const appStore = new ResourceStore({
 // store's first retained read revalidates with the ETag. Cadence is
 // refined per view by `useHomePoll` (5s on Overview, 15s elsewhere); the
 // defaults here are the fast tab values with the same 4x live stretch the
-// old `usePoll({ live })` backstop used (api.ts LIVE_STRETCH).
+// old `usePoll({ live })` backstop used (api.ts LIVE_STRETCH). `pinned`
+// keeps the aggregate Home entry out of the LRU even when no view holds it
+// between route switches.
 appStore.register<Home>({
   url: HOME_URL,
   normalize: normalizeHome,
   topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
+  pinned: true,
   initial: peekHome() ?? undefined,
   intervalMs: 5_000,
   liveIntervalMs: 20_000,
@@ -58,6 +74,17 @@ let bridgeInstalled = false;
 export function ensureAppStoreBridge(): void {
   if (bridgeInstalled) return;
   bridgeInstalled = true;
+  // Issue #484 item 5: seed the store's visibility state from the real
+  // document BEFORE any consumer retains an entry. The module-scope call
+  // below runs at import with zero retained entries (the Home registration
+  // above is refcount 0), so setVisibility records the state and its
+  // `changed` loop over active entries is empty — no read or timer is
+  // started. A page loaded while hidden therefore starts on the slow
+  // hidden cadence instead of the visible fast poll until the first
+  // visibilitychange.
+  if (typeof document !== "undefined" && typeof document.visibilityState === "string") {
+    appStore.setVisibility(document.visibilityState === "visible");
+  }
   live.subscribe((signal) => {
     if (signal.kind === "status") {
       // "live" uses the stretched live cadence; connecting/retrying fall back
