@@ -6,6 +6,7 @@ import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
 import type { VirtualRange } from "../../framework/virtualList.ts";
+import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
@@ -295,6 +296,11 @@ export function TraceView({
     switch (event.key) {
       case "ArrowDown":
       case "ArrowUp": {
+        // A clicked row's button may hold focus; once the walk scrolls that
+        // row out of the virtual window it unmounts and focus would drop to
+        // <body>, killing further arrow navigation. Anchor focus on the
+        // persistent tree container BEFORE selection/scroll changes.
+        retainTreeFocus(event.currentTarget, document.activeElement);
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
         const next = rows[Math.min(rows.length - 1, Math.max(0, index + step))];

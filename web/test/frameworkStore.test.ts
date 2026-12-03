@@ -71,6 +71,50 @@ class ScriptedFetch {
   };
 }
 
+interface ControlledCall {
+  readonly request: RequestRecord;
+  readonly signal: AbortSignal;
+  resolve(response: FakeResponse): void;
+  reject(error: unknown): void;
+}
+
+/** A fetch whose responses are settled explicitly by index, so overlapping
+ * reads can be resolved out of order (the stale one last) and abort signals
+ * inspected. The deferred promise is NOT tied to the signal, mirroring a
+ * fetch whose response arrives after an abort was requested. */
+class ControlledFetch {
+  readonly requests: RequestRecord[] = [];
+  readonly calls: ControlledCall[] = [];
+  readonly fetcher: FetchLike = async (url, init) => {
+    const headers = { ...(((init?.headers as Record<string, string> | undefined) ?? {}) as Record<string, string>) };
+    const request: RequestRecord = { url, headers, init: init ?? {} };
+    this.requests.push(request);
+    const signal = (init?.signal as AbortSignal | undefined) ?? new AbortController().signal;
+    let resolve!: (response: FakeResponse) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<FakeResponse>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.calls.push({
+      request,
+      signal,
+      resolve: (response) => resolve(response),
+      reject: (error) => reject(error),
+    });
+    return promise as unknown as Response;
+  };
+  resolve(index: number, response: FakeResponse): void {
+    this.calls[index].resolve(response);
+  }
+  reject(index: number, error: unknown): void {
+    this.calls[index].reject(error);
+  }
+  resolveAll(response: FakeResponse): void {
+    for (const call of this.calls) call.resolve(response);
+  }
+}
+
 class ManualClock {
   now = T0;
   private readonly timers = new Map<number, { id: number; cb: () => void; at: number }>();
@@ -590,4 +634,203 @@ test("dispose clears timers and aborts an in-flight read; no work is scheduled a
   assert.equal(clock.pendingTimers, 0);
 
   release();
+});
+
+// ---------------------------------------------------------------------------
+// R2 race regressions (PR #471 P1-1 / P1-2)
+// ---------------------------------------------------------------------------
+
+test("a stale overlapping read resolving after a fresh one never overwrites snapshot or the Validated ETag", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/race", normalize: normalizeNumber });
+  const release = handle.retain();
+
+  // Read 0: the initial load, settled with ETag e1.
+  assert.equal(cf.requests.length, 1);
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(handle.snapshot().etag, "e1");
+  assert.equal(store.validated.etagOf("/api/race"), "e1");
+
+  // Read 1: an older poll/refresh that stays in flight (carries If-None-Match
+  // e1). It is the slow old response.
+  const oldRead = handle.refresh();
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["If-None-Match"], "e1");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // Read 2: a newer SSE/fresh revalidation that starts after it and resolves
+  // first with e2. Starting it supersedes (aborts) the older read.
+  const newRead = handle.refresh({ fresh: true });
+  assert.equal(cf.requests.length, 3);
+  assert.equal(cf.calls[2].request.headers["Cache-Control"], "no-cache");
+  assert.equal(cf.calls[1].signal.aborted, true, "the prior controller is aborted on supersession");
+
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+  await newRead;
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.equal(store.validated.etagOf("/api/race"), "e2", "the fresh ETag is kept");
+
+  const revisionAfterFresh = handle.snapshot().revision;
+  let lateEmits = 0;
+  store.subscribe(() => {
+    lateEmits += 1;
+  });
+
+  // The slow old read finally settles with the OLDER answer e1. Without the
+  // sequence token + isCurrent guard it would fold {n:1}/e1 over the fresh
+  // snapshot and overwrite Validated's kept ETag.
+  cf.resolve(1, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await oldRead;
+  await flush();
+
+  assert.deepEqual(handle.snapshot().data, { n: 2 }, "stale data must not fold");
+  assert.equal(handle.snapshot().etag, "e2", "stale ETag must not restore the snapshot");
+  assert.equal(store.validated.etagOf("/api/race"), "e2", "Validated kept ETag stays fresh (e2, not e1)");
+  assert.equal(handle.snapshot().revision, revisionAfterFresh, "the stale read emits no snapshot change");
+  assert.equal(lateEmits, 0);
+
+  release();
+  store.dispose();
+});
+
+test("a stale overlapping 304 after a fresh answer is rejected by the isCurrent epoch guard", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/race304", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+
+  const oldRead = handle.refresh(); // read 1, pending
+  const freshRead = handle.refresh({ fresh: true }); // read 2, supersedes read 1
+  cf.resolve(2, jsonOk({ n: 2 }, "e2"));
+  await flush();
+  await freshRead;
+  assert.equal(store.validated.etagOf("/api/race304"), "e2");
+
+  // The superseded poll answers 304 against the now-fresh kept entry.
+  cf.resolve(1, new FakeResponse(304, null));
+  await flush();
+  await oldRead;
+  await flush();
+
+  assert.equal(handle.snapshot().etag, "e2");
+  assert.deepEqual(handle.snapshot().data, { n: 2 });
+  assert.equal(store.validated.etagOf("/api/race304"), "e2");
+
+  release();
+  store.dispose();
+});
+
+test("dispose aborts every overlapping read controller and emits nothing after disposal", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register({ url: "/api/multi", normalize: (raw: unknown) => raw });
+  const release = handle.retain();
+  assert.equal(cf.requests.length, 1);
+
+  // Two more overlapping reads on the same entry; none settle yet.
+  const read1 = handle.refresh();
+  const read2 = handle.refresh({ fresh: true });
+  assert.equal(cf.requests.length, 3);
+  const signals = cf.calls.map((call) => call.signal);
+  assert.equal(signals.every((signal) => signal instanceof AbortSignal), true);
+
+  const revisionAtDispose = handle.snapshot().revision;
+  store.dispose();
+
+  // Every captured controller — including the superseded ones still pending —
+  // is aborted by dispose.
+  for (const signal of signals) assert.equal(signal.aborted, true);
+
+  // A listener attached after dispose must never be called by the settling
+  // reads or their promise chains.
+  let postDisposeEmits = 0;
+  store.subscribe(() => {
+    postDisposeEmits += 1;
+  });
+
+  cf.resolveAll(jsonOk({ ok: true }, "z"));
+  await flush();
+  await flush();
+  await Promise.allSettled([read1, read2]);
+  await flush();
+
+  assert.equal(postDisposeEmits, 0, "no snapshot emissions after dispose");
+  assert.equal(handle.snapshot().revision, revisionAtDispose, "no revision after dispose");
+  assert.equal(clock.pendingTimers, 0);
+
+  release();
+});
+
+test("a stale commit after rollback and same-id retry keeps the retry overlay active", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/counter", normalize: normalizeNumber });
+  const release = handle.retain();
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+
+  // First optimistic update with external id "op-1".
+  const firstId = store.applyOptimistic(
+    "/api/counter",
+    (d) => ({ n: d.n + 10 }),
+    { id: "op-1" },
+  );
+  assert.equal(firstId, "op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 11 });
+
+  // Its commit starts a quiet fresh read that stays in flight.
+  const commit = store.commitMutation("op-1");
+  assert.equal(cf.requests.length, 2);
+  assert.equal(cf.calls[1].request.headers["Cache-Control"], "no-cache");
+
+  // The caller rolls the first update back mid-flight and retries with the
+  // SAME external id: a brand-new record/token.
+  store.rollbackMutation("op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 1 }, "rollback drops the first overlay");
+  const retryId = store.applyOptimistic(
+    "/api/counter",
+    (d) => ({ n: d.n + 100 }),
+    { id: "op-1" },
+  );
+  assert.equal(retryId, "op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 101 }, "retry overlay composes over server 1");
+  assert.equal(handle.snapshot().optimistic, true);
+
+  // The stale first commit's reconciliation read settles with fresh server
+  // truth e2 ({n:100}). The stale commit must reconcile server state but must
+  // NOT remove the retry's record (same external id, different token).
+  cf.resolve(1, jsonOk({ n: 100 }, "e2"));
+  await flush();
+  await commit;
+  await flush();
+
+  const settled = handle.snapshot();
+  assert.deepEqual(settled.serverData, { n: 100 }, "the commit's fresh server truth folds");
+  assert.equal(settled.etag, "e2");
+  assert.equal(settled.optimistic, true, "the retry overlay survives the stale commit");
+  assert.deepEqual(settled.data, { n: 200 }, "retry overlay (+100) recomposes over reconciled server 100");
+
+  // The id map now points at the retry record: rolling back the id removes
+  // exactly the retry overlay and returns to server truth.
+  store.rollbackMutation("op-1");
+  assert.deepEqual(handle.snapshot().data, { n: 100 });
+  assert.equal(handle.snapshot().optimistic, false);
+  await assert.rejects(store.commitMutation("op-1"), /unknown optimistic mutation/);
+
+  release();
+  store.dispose();
 });

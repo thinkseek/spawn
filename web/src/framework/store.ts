@@ -101,6 +101,9 @@ export interface ResourceStoreDeps {
 }
 
 interface MutationRecord {
+  /** Unique internal monotonic token of this record (distinct from the
+   * caller-supplied external `id`, which a rollback + retry may reuse). */
+  readonly token: number;
   readonly id: string;
   readonly url: string;
   readonly apply: (data: unknown) => unknown;
@@ -125,7 +128,12 @@ interface Entry {
   revision: number;
   snapshot: ResourceSnapshot<unknown>;
   pollTimer: unknown;
-  controller: AbortController | null;
+  /** Monotonic sequence of reads started for this entry; a read captures
+   * its value and is stale once a newer read starts or the store disposes. */
+  readSeq: number;
+  /** Every currently in-flight read's controller (including reads that were
+   * superseded but have not settled yet); dispose aborts all of them. */
+  controllers: Set<AbortController>;
 }
 
 function defaultFail(status: number, detail: string): Error {
@@ -155,6 +163,7 @@ export class ResourceStore {
   private visible: boolean;
   private sseConnected: boolean;
   private mutationSeq = 0;
+  private mutationTokenSeq = 0;
   private disposed = false;
 
   constructor(deps: ResourceStoreDeps = {}) {
@@ -201,7 +210,8 @@ export class ResourceStore {
       revision: 0,
       snapshot: null as unknown as ResourceSnapshot<unknown>,
       pollTimer: undefined,
-      controller: null,
+      readSeq: 0,
+      controllers: new Set<AbortController>(),
     };
     entry.snapshot = this.buildSnapshot(entry);
     this.entries.set(options.url, entry);
@@ -358,6 +368,7 @@ export class ResourceStore {
     const id = options.id ?? `opt-${(this.mutationSeq += 1)}-${this.now()}`;
     if (this.mutationsById.has(id)) throw new Error(`ResourceStore: duplicate optimistic mutation id ${id}`);
     const mutation: MutationRecord = {
+      token: (this.mutationTokenSeq += 1),
       id,
       url,
       apply: apply as (data: unknown) => unknown,
@@ -377,31 +388,47 @@ export class ResourceStore {
    * runs, and on success the server answer replaces the overlay (the
    * mutation is removed in the same snapshot update). On failure the
    * overlay stays and the error is surfaced; the promise rejects so the
-   * caller can retry or roll back. */
+   * caller can retry or roll back.
+   *
+   * The commit captures the exact pending record (its monotonic token) at
+   * start. When the read settles it removes that record only if the SAME
+   * record is still pending: if the update was rolled back mid-flight and
+   * the caller retried with the same external `id`, the retry is a new
+   * record with a new token and the stale commit must not delete its
+   * overlay or its `mutationsById` entry. The quiet read still folded new
+   * server truth, so one snapshot is published to recompose any surviving
+   * overlays over it. */
   async commitMutation(id: string): Promise<void> {
     const record = this.mutationsById.get(id);
     if (!record) throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
-    const { entry } = record;
+    const { entry, mutation: committed } = record;
     try {
       await this.readEntry(entry, true, true);
     } catch (error) {
       this.bump(entry);
       throw error;
     }
-    entry.mutations = entry.mutations.filter((mutation) => mutation.id !== id);
-    this.mutationsById.delete(id);
+    const stillPending = entry.mutations.some((candidate) => candidate.token === committed.token);
+    if (stillPending) {
+      entry.mutations = entry.mutations.filter((candidate) => candidate.token !== committed.token);
+      if (this.mutationsById.get(id)?.mutation.token === committed.token) {
+        this.mutationsById.delete(id);
+      }
+    }
     this.bump(entry);
   }
 
   /** Drop one optimistic overlay immediately; effective data returns toward
    * the server value. Unknown ids are a no-op (rollback is idempotent). The
    * snapshot always republishes because the overlay set (and its
-   * `optimistic` flag) changed. */
+   * `optimistic` flag) changed. The exact record token is removed so a
+   * same-id retry created after this rollback is never touched by a stale
+   * commit. */
   rollbackMutation(id: string): void {
     const record = this.mutationsById.get(id);
     if (!record) return;
     const { entry, mutation } = record;
-    entry.mutations = entry.mutations.filter((candidate) => candidate.id !== mutation.id);
+    entry.mutations = entry.mutations.filter((candidate) => candidate.token !== mutation.token);
     this.mutationsById.delete(id);
     this.bump(entry);
   }
@@ -417,15 +444,16 @@ export class ResourceStore {
     }
   }
 
-  /** Stop every timer and abort in-flight reads; the store can no longer
-   * schedule work. Subscriptions are dropped. */
+  /** Stop every timer and abort every in-flight read controller (including
+   * superseded reads that have not settled); the store can no longer
+   * schedule work or publish snapshots. Subscriptions are dropped. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.entries.values()) {
       this.clearPollTimer(entry);
-      entry.controller?.abort();
-      entry.controller = null;
+      for (const controller of entry.controllers) controller.abort();
+      entry.controllers.clear();
     }
     this.listeners.clear();
   }
@@ -525,18 +553,37 @@ export class ResourceStore {
   }
 
   /** Perform one validated read and fold the result into the entry. `quiet`
-   * suppresses snapshot notifications (used by commit's atomic reconcile). */
+   * suppresses snapshot notifications (used by commit's atomic reconcile).
+   *
+   * Overlapping reads are ordered by a per-entry monotonic sequence token:
+   * each read captures `seq` at start, a newer read supersedes older ones
+   * (their controllers are aborted), and [`Validated.read`] receives
+   * `isCurrent` so a stale read fails BEFORE touching the shared ETag/kept
+   * map. The fold below re-checks the token (and `disposed`) after the
+   * await as a second guard for fetch implementations that ignore abort.
+   * Superseded/disposed reads settle silently and never restore stale
+   * data, ETags or errors. */
   private async readEntry(entry: Entry, fresh: boolean, quiet: boolean): Promise<unknown> {
+    if (this.disposed) return entry.server;
+    const seq = (entry.readSeq += 1);
     const controller = new AbortController();
-    entry.controller = controller;
+    entry.controllers.add(controller);
+    // Supersede every earlier read still in flight for this entry. Their
+    // sequence is stale and aborting the signal makes real fetches fail
+    // fast; the seq guard protects the fold regardless.
+    for (const prior of entry.controllers) {
+      if (prior !== controller) prior.abort();
+    }
+    const isCurrent = (): boolean => !this.disposed && entry.readSeq === seq;
     const signal = fresh ? markFresh(controller.signal) : controller.signal;
     try {
       const data = await this.reader.read(entry.url, entry.normalize, {
         signal,
         headers: this.headers(),
         fail: this.fail,
+        isCurrent,
       });
-      if (controller.signal.aborted) return data;
+      if (!isCurrent()) return data;
       const etag = this.reader.etagOf(entry.url);
       const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
       const errorChanged = entry.error !== null;
@@ -549,8 +596,9 @@ export class ResourceStore {
       if (!quiet && (dataChanged || errorChanged)) this.bump(entry);
       return data;
     } catch (error) {
-      if (controller.signal.aborted || isAbortError(error)) {
-        // A dispose/clear stale read: leave the entry untouched.
+      if (!isCurrent() || controller.signal.aborted || isAbortError(error)) {
+        // A superseded or disposed read: leave the entry (and the reader's
+        // ETag map, which Validated already guarded) untouched.
         return entry.server;
       }
       const nextError = error instanceof Error ? error : new Error(String(error));
@@ -559,6 +607,8 @@ export class ResourceStore {
       entry.status = entry.hasServer ? "ready" : "error";
       if (!quiet && messageChanged) this.bump(entry);
       throw nextError;
+    } finally {
+      entry.controllers.delete(controller);
     }
   }
 }

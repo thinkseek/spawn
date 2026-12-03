@@ -6,6 +6,7 @@ import type { KeyboardEvent, MouseEvent, PointerEvent, ReactNode } from "react";
 import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
 import type { VirtualRange } from "../../framework/virtualList.ts";
+import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import { clockTime, formatDuration } from "../../format";
 import {
   PHASE_LABEL,
@@ -503,6 +504,11 @@ export function MissionTimeline({
     switch (event.key) {
       case "ArrowDown":
       case "ArrowUp": {
+        // A clicked task row's button may hold focus; once the walk scrolls
+        // that row out of the virtual window it unmounts and focus would
+        // drop to <body>, killing further arrow navigation. Anchor focus on
+        // the persistent tree container BEFORE selection/scroll changes.
+        retainTreeFocus(event.currentTarget, document.activeElement);
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
         const next = taskRows[Math.min(taskRows.length - 1, Math.max(0, index + step))];

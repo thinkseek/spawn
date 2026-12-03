@@ -19,6 +19,7 @@ import {
   decodeWireString,
   decodeOrNull,
   decodeOrDefault,
+  describeValue,
   tryDecode,
   wireStringIssue,
   MAX_DECODE_DEPTH,
@@ -258,4 +259,95 @@ test("decoders compose into the resources normalization contract", () => {
     total_bytes: null,
     warn_bytes: 4 * 1024 ** 3,
   });
+});
+
+test("describeValue is bounded and never invokes hostile toString methods", () => {
+  assert.equal(describeValue(null), "null");
+  assert.equal(describeValue(undefined), "undefined");
+  assert.equal(describeValue(true), "true");
+  assert.equal(describeValue(false), "false");
+  assert.equal(describeValue(42), "42");
+  assert.equal(describeValue(Number.NaN), "NaN");
+  assert.equal(describeValue(Number.POSITIVE_INFINITY), "Infinity");
+  assert.equal(describeValue(123n), "123n");
+  assert.equal(describeValue("abc"), '"abc"');
+  assert.equal(describeValue(Symbol("secret")), "symbol");
+  assert.equal(describeValue(() => undefined), "function");
+  assert.equal(describeValue({}), "object");
+  assert.equal(describeValue(Object.create(null)), "object");
+  assert.equal(describeValue([1, 2, 3]), "array(length=3)");
+  assert.equal(describeValue([]), "array(length=0)");
+
+  // A string preview is length-capped and never runs unbounded formatting.
+  const long = "x".repeat(200);
+  const described = describeValue(long);
+  assert.ok(described.startsWith('"xxx'));
+  assert.match(described, /<\+152 chars>/);
+  assert.ok(described.length < 120, "preview stays bounded");
+
+  // An object whose toString throws must be tagged, not called.
+  const throwing = {
+    toString() {
+      throw new Error("toString must not be called");
+    },
+  };
+  assert.equal(describeValue(throwing), "object");
+
+  // The JSON.parse poison shape: own `toString: null` shadows the prototype
+  // method, so template interpolation / String() throws a raw TypeError.
+  const poisoned = JSON.parse('{"toString":null}') as unknown;
+  assert.equal(describeValue(poisoned), "object");
+});
+
+test("decodeSafeInt fails cleanly inside tryDecode for toString-poisoned objects (R2 P1-4)", () => {
+  const poisoned = JSON.parse('{"toString":null}') as unknown;
+  const fromJson = tryDecode(decodeSafeInt, poisoned);
+  assert.equal(fromJson.ok, false);
+  if (!fromJson.ok) assert.ok(fromJson.error instanceof DecodeError);
+
+  const nullProto = Object.create(null) as unknown;
+  const fromNullProto = tryDecode(decodeSafeInt, nullProto);
+  assert.equal(fromNullProto.ok, false);
+  if (!fromNullProto.ok) assert.ok(fromNullProto.error instanceof DecodeError);
+
+  // The direct decoder throws DecodeError (not a raw TypeError).
+  assert.throws(() => decode(decodeSafeInt, poisoned), DecodeError);
+  assert.throws(() => decode(decodeSafeInt, nullProto), DecodeError);
+});
+
+test("decodeLiteral fails cleanly inside tryDecode for deeply nested containers (R2 P1-4)", () => {
+  // Far beyond JSON.stringify's recursion limit: unbounded serialization in
+  // the old error formatter escaped as a raw RangeError.
+  let deep: unknown = "leaf";
+  for (let i = 0; i < 200_000; i += 1) deep = [deep];
+  const result = tryDecode(decodeLiteral("x"), deep);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.ok(result.error instanceof DecodeError);
+    assert.match(result.error.message, /expected one of/);
+  }
+  assert.throws(() => decode(decodeLiteral("x"), deep), DecodeError);
+
+  // A deeply nested plain object hits the same bounded formatter path.
+  let deepObject: Record<string, unknown> = { leaf: 1 };
+  for (let i = 0; i < 200_000; i += 1) deepObject = { child: deepObject };
+  const objectResult = tryDecode(decodeLiteral("x"), deepObject);
+  assert.equal(objectResult.ok, false);
+  if (!objectResult.ok) assert.ok(objectResult.error instanceof DecodeError);
+});
+
+test("decodeWireString rejects a trailing lone high surrogate and high-with-non-low (R2 Fix 5)", () => {
+  const wire = decodeWireString();
+  for (const bad of ["\uD83D", "a\uD83D", "\uD83Dx", "\uD83DA", "\uD83D\u0000"]) {
+    const result = tryDecode(wire, bad);
+    assert.equal(result.ok, false, `expected rejection for ${JSON.stringify(bad)}`);
+    if (!result.ok) {
+      assert.ok(result.error instanceof DecodeError);
+      assert.match(result.error.message, /lone high surrogate/);
+    }
+    assert.match(wireStringIssue(bad) ?? "", /lone high surrogate/);
+  }
+  // A complete surrogate pair (emoji) and plain text still pass.
+  assert.equal(tryDecode(wire, "😀").ok, true);
+  assert.equal(tryDecode(wire, "ok 😀").ok, true);
 });

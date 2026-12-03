@@ -7,6 +7,7 @@
 export {
   MAX_DECODE_DEPTH,
   DecodeError,
+  describeValue,
   decode,
   tryDecode,
   decodeOrNull,
@@ -33,6 +34,9 @@ export type {
   DecodeResult,
   TaggedVariant,
 } from "./decoders.ts";
+
+export { retainTreeFocus, isTreeNavKey, TREE_NAV_KEYS } from "./treeFocus.ts";
+export type { TreeFocusNode } from "./treeFocus.ts";
 
 export {
   DEFAULT_OVERSCAN,
