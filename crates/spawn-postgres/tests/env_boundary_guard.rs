@@ -1,4 +1,4 @@
-//! Workspace-wide static env boundary guard across all 15 workspace crates.
+//! Workspace-wide static env boundary guard across all 12 workspace crates.
 //!
 //! Enforces five invariants across every member crate listed in root `Cargo.toml`:
 //!
@@ -53,26 +53,12 @@ const WORKSPACE_CRATES: &[&str] = &[
     "crates/ghostty-vt",
     "crates/spawn-cli",
     "crates/spawn-node-gateway",
-    "crates/spawn-check",
-    "crates/spawn-sandbox",
-    "crates/spawn-gate",
 ];
 
 const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     "crates/spawn-cli/src/config.rs",
     "crates/spawn-node-gateway/src/main.rs",
     "crates/spawn-postgres/src/testing.rs",
-    // Codex High R5 P1-1 / R6 P2-1: the standalone spawn-check move-check
-    // gate must resolve its trusted `git` binary itself. The resolver now
-    // lives in its own bin module `trusted_git.rs` (moved out of main.rs in
-    // R6); `resolve_trusted_git` scans the inherited PATH with
-    // `std::env::var_os("PATH")` but accepts ONLY absolute entries whose
-    // canonical target AND candidate parent stay outside the audited
-    // candidate repository (plus /usr/bin/git and /bin/git), and returns the
-    // canonical binary path. It is a trust-boundary scan, not a configuration
-    // read, and carries a targeted `#[allow(clippy::disallowed_methods)]` at
-    // the function.
-    "crates/spawn-check/src/trusted_git.rs",
     // Rebase union onto latest origin/main (post-#448 server_error, #444):
     // `spawn-core/src/server_error.rs` is the build-stamp / RSI-spool boundary
     // reader (`build_sha` reads the operator `SPAWN_BUILD_SHA` override and
@@ -86,14 +72,6 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     // other audited boundary files.
     "crates/spawn-core/src/server_error.rs",
     "crates/spawn-core/build.rs",
-    // PR #473 Phase 2 cutover: `spawn-gate/src/emit.rs::resolve_out` is the
-    // top-level CLI boundary for the verdict-file contract — `scripts/rsi/gate.sh`
-    // exports `SPAWN_GATE_VERDICT` and the live `emit-verdict` subcommand
-    // resolves `--out` from it when the flag is absent. Library code never
-    // reads the environment; the site carries a targeted
-    // `#[allow(clippy::disallowed_methods)]` with the reason documented at the
-    // function. The guard registry missed this path when #473 landed.
-    "crates/spawn-gate/src/emit.rs",
 ];
 
 const FORBIDDEN_ENV_SYMS: &[&str] = &["var", "var_os", "vars", "vars_os"];

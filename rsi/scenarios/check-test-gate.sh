@@ -27,8 +27,7 @@ base=${SPAWN_BASELINE_TREE-}
 if [ -n "$base" ] && [ -d "$base" ]; then
     same=1
     for path in scripts/rsi scripts/disk.sh scripts/stage.sh scripts/pg-url.sh rsi/scenarios/protected \
-        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh \
-        crates/spawn-gate crates/spawn-check crates/spawn-sandbox; do
+        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh deploy/gate; do
         if [ -e "$path" ] || [ -e "$base/$path" ]; then
             diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || {
                 same=""
@@ -48,30 +47,127 @@ fi
 # beside it. That path is the sandbox's own /tmp/test-gate (on disk, in the
 # gate's scratch) mounted there by a bwrap of its own: the sandbox's $HOME
 # is a tmpfs, and the suite's trees and builds are not to be held in memory.
-cargo test --offline --locked -p spawn-gate --test gate_contract
-cargo build --offline --locked --quiet -p spawn-gate
-# The nested suite runs the binary just built. Cargo writes it under
-# CARGO_TARGET_DIR when the slot overrides the target directory, so resolve
-# the absolute source instead of hardcoding target/debug/spawn-gate. The
-# binary path is passed to the inner shell as a positional argument (`$1`)
-# and copied with `cp --`, so no target path is interpolated into the
-# single-quoted bwrap body.
-gate_bin=${CARGO_TARGET_DIR:-$PWD/target}/debug/spawn-gate
-# Strict predicate like scripts/rsi/gate-bin.sh: the build output must be a
-# regular, non-symlink executable (`[ -f ]`/`[ -x ]` follow symlinks).
-if [ -L "$gate_bin" ] || [ ! -f "$gate_bin" ] || [ ! -x "$gate_bin" ]; then
-    echo "check-test-gate: spawn-gate build output is not a regular non-symlink executable: $gate_bin" >&2
+# gate.sh resolves and pins this binary on the host, then exposes it at
+# /tmp/spawn-gate-pin/spawn-gate through a read-only bind after every mask. An
+# older controller clears that override and provides no cache, so its offline
+# sandbox instead searches only host PATH/system-pin copies whose staged bytes
+# exactly match the protected release. It never downloads from that sandbox:
+# upgrade the controller or stage v0.1.0 on PATH / in the documented system
+# cache. Outside a gate sandbox the ordinary verified installer remains used.
+test_tmp=${SPAWN_GATE_TEST_TMPDIR:-/tmp}
+case "$test_tmp" in
+/*) ;;
+*)
+    echo "check-test-gate: SPAWN_GATE_TEST_TMPDIR must be absolute: $test_tmp" >&2
     exit 3
-fi
-mkdir -p /tmp/test-gate "$HOME/test-gate"
-exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" \
+    ;;
+esac
+mkdir -p "$test_tmp/test-gate" "$HOME/test-gate"
+exec bwrap --dev-bind / / --bind "$test_tmp/test-gate" "$HOME/test-gate" --chdir "$PWD" \
     sh -c '
     set -eu
+    umask 077
     root=$HOME/test-gate
-    mkdir -p "$root/tree/rsi" "$root/tmp" "$root/bin"
+    candidate_root=$(pwd -P)
+    fetcher=$candidate_root/scripts/rsi/gate-fetch.sh
+    manifest=$candidate_root/deploy/gate/pin-manifest.json
+    [ -f "$fetcher" ] && [ ! -L "$fetcher" ] && [ -x "$fetcher" ] || {
+        echo "check-test-gate: missing regular executable release fetcher: $fetcher" >&2
+        exit 3
+    }
+    "$fetcher" --check-manifest >/dev/null || exit 3
+    release_shape=$(python3 -I - "$manifest" <<'"'"'PY'"'"'
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    document = json.load(source)
+arch = os.uname().machine
+platform = {"x86_64": "linux-x86_64", "aarch64": "linux-aarch64", "arm64": "linux-aarch64"}.get(arch)
+if platform is None:
+    raise SystemExit(f"check-test-gate: unsupported Linux architecture: {arch}")
+print(document["version"])
+print(f"spawn-gate-{platform}")
+PY
+    ) || exit 3
+    old_ifs=$IFS
+    IFS="
+"
+    set -- $release_shape
+    IFS=$old_ifs
+    [ "$#" -eq 2 ] || exit 3
+    version=$1
+    asset=$2
+    mkdir -p "$root/tree/rsi" "$root/tree/deploy/gate" "$root/tmp" "$root/bin"
+    chmod 0700 "$root/bin"
+
+    # Copy first and verify the copy, never a mutable source pathname. Reject a
+    # final symlink and every canonical location within the audited candidate.
+    stage_verified() {
+        source_path=$1
+        case "$source_path" in /*) ;; *) return 1 ;; esac
+        [ ! -L "$source_path" ] && [ -f "$source_path" ] && [ -x "$source_path" ] || return 1
+        canonical=$(realpath -- "$source_path") || return 1
+        [ "$candidate_root" != / ] || return 1
+        case "$canonical" in
+        "$candidate_root" | "$candidate_root"/*) return 1 ;;
+        esac
+        temporary=$root/bin/.spawn-gate.candidate
+        rm -f -- "$temporary"
+        cp -- "$canonical" "$temporary" || return 1
+        chmod 0755 "$temporary" || return 1
+        "$fetcher" --verify-file spawn-gate "$temporary" || return 1
+        mv -f -T -- "$temporary" "$root/bin/spawn-gate" || return 1
+    }
+
+    if [ -n "${SPAWN_GATE_BIN:-}" ]; then
+        # A new gate or explicit operator pin is authoritative. Never fall back
+        # to PATH/cache/network when this exact source is absent or tampered.
+        if ! stage_verified "$SPAWN_GATE_BIN"; then
+            echo "check-test-gate: explicit SPAWN_GATE_BIN is not a verified release outside the candidate: $SPAWN_GATE_BIN" >&2
+            exit 3
+        fi
+    elif [ "${SPAWN_GATE_SANDBOX:-}" = 1 ]; then
+        # Compatibility with a pre-standalone controller: --clearenv removed
+        # SPAWN_GATE_BIN and the network is unavailable, but its ro-bind / and
+        # restored non-HOME PATH directories expose administrator-staged bytes.
+        found=
+        old_ifs=$IFS
+        IFS=:
+        for directory in $PATH; do
+            case "$directory" in /*) ;; *) continue ;; esac
+            for name in spawn-gate "$asset"; do
+                if stage_verified "$directory/$name"; then
+                    found=1
+                    break 2
+                fi
+            done
+        done
+        IFS=$old_ifs
+        if [ -z "$found" ]; then
+            for source_path in \
+                "/var/cache/spawn-gate/$version/$asset" \
+                "/usr/local/share/spawn-gate/$version/$asset"; do
+                if stage_verified "$source_path"; then
+                    found=1
+                    break
+                fi
+            done
+        fi
+        [ -n "$found" ] || {
+            echo "check-test-gate: offline old-controller sandbox has no verified $version spawn-gate; upgrade controller gate.sh or stage it on a non-HOME PATH directory or /var/cache/spawn-gate/$version/$asset" >&2
+            exit 3
+        }
+    else
+        "$fetcher" --install-to spawn-gate "$root/bin/spawn-gate" || {
+            echo "check-test-gate: could not install the verified standalone spawn-gate" >&2
+            exit 3
+        }
+    fi
     cp -a scripts "$root/tree/"
     cp -a rsi/scenarios "$root/tree/rsi/"
-    cp -- "$1" "$root/bin/spawn-gate"
-    chmod 0755 "$root/bin/spawn-gate"
+    cp -a deploy/gate/pin-manifest.json "$root/tree/deploy/gate/"
+    "$root/tree/scripts/rsi/gate-fetch.sh" --verify-file spawn-gate "$root/bin/spawn-gate"
     SPAWN_GATE_BIN="$root/bin/spawn-gate" TMPDIR="$root/tmp" exec sh "$root/tree/scripts/rsi/test-gate.sh"
-    ' sh "$gate_bin"
+    '

@@ -28,8 +28,10 @@ for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
 | Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | immutable D6 Merkle snapshot tracked by CAS ref; fork is O(1) | `.d6/cas` + PostgreSQL `spawn_refs` (`RefLedger`); exported at the Git border via `GitBorderAdapter` | yes |
 | Large and binary files | weights, datasets, images, archives | MB–GB, opaque | content-addressed chunked CAS; binary merge across borders | D6 CAS chunks in `.d6/cas` (workspace capture capped at `SPAWN_MAX_FILE_MB`, default 100 MiB); Git border export streams raw blobs up to the fixed 100 MiB `spawn_cas::GIT_POINTER_THRESHOLD` (`<= 100 MiB`) and `spawn-pointer-v1` pointers strictly above it (`> 100 MiB`), regardless of `SPAWN_MAX_FILE_MB` | yes |
 | Streams | transcripts, engine output, gate logs | append-only, read in order | none | the transcript archive beside the workspaces (below); gate logs in `task.gated` records | yes, host-local |
-| Derived caches | `target/`, `node_modules/`, the kache store | rebuildable, large, hot | none; never authoritative | local to each host (kache may share a remote) | yes |
+| Derived caches | `target/`, `node_modules/`, the kache store, verified standalone gate binaries | rebuildable, large, hot | none; never authoritative | local to each host (kache may share a remote) | yes |
 | Secrets | `spawn.env`, test URLs, keys | tiny | none | never stored centrally | yes |
+
+The standalone gate cache lives at `${SPAWN_GATE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/spawn-gate}/<version>/`. Each asset is a derived, executable copy of the exact `thinkseek/spawn-gate` release named by `deploy/gate/pin-manifest.json`, not release provenance by itself: `gate-fetch.sh` reuses one offline only after checking its regular non-symlink type, exact byte size and SHA-256. New downloads are verified in a private temporary sibling directory and atomically renamed into the versioned cache as mode `0755`.
 
 ## Branching and merging
 

@@ -2,7 +2,7 @@
 
 [English README](../README.md) · [中文 README](../README.zh-CN.md) · [技术方案与接口契约](./design.md) · [视图层设计](./view-architecture.md) · [舰队架构](./fleet-architecture.md) · [存储](./storage.md) · [RSI](./rsi.md) · [升级](./upgrading.md)
 
-结论：Spawn 用 15 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`、`spawn-check`、`spawn-sandbox`、`spawn-gate`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
+结论：Spawn 用 12 个 Rust crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-cas`、`spawn-jev`、`spawn-kdf`、`spawn-codegraph`、`spawn-node-proto`、`spawn-node-gateway`、`ghostty-vt`、`spawn-hc`、`spawn-cli`）与同仓 Go `spawn-node` 控制面前置单元连接现成组件，不实现 Agent 推理框架。Claude Code 提供计算，纯 Rust D6 CAS Merkle/Ledger 存储（`D6Workspace`，通过 `GitBorderAdapter` 与 `.sources/` 裸镜像对接）提供工作区，PostgreSQL 保存事件、对外提供 SQL 视图并以 `LISTEN/NOTIFY` 发出变更提示，Jev 判定语义状态，`spawn` 二进制提供控制核心与控制面（本地 UDS `spawn serve --ipc` 或直接 HTTP 服务，见 [spawn-ipc-v1.md](./spawn-ipc-v1.md)），独立 systemd Go 单元（`spawn-node-edge.service`、`spawn-node-gw.service`、`spawn-node-out.service`）分别承载 Thin Web + 外置 PWA 资源（`web/public/{manifest.webmanifest,sw.js,icon.svg}`）与浏览器端 WebCrypto `spawn-e2e-v2`、签名节点网关及私有出站 Jev RPC 代理，独立配套二进制 `spawn-hc` 承载内嵌 `herdr-core` 守护进程（`spawn` 自身不链接 `herdr-core` 与 `ghostty-vt`）。Spawn 自己的源码全部同步阻塞，不写 async（见第 10 节：`postgres` 驱动内部链接了 `tokio`；`herdr-core` 的异步运行时被严格隔离在独立的 `spawn-hc` 二进制中）。
 
 ## 1. 能力与边界
 
@@ -43,7 +43,7 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | --- | --- | --- |
 | `spawn-core` | 类型、端口、强类型 `ControlRecord`（67 变体）/ `GradingRecord` ADT（`control.rs`）、任务 episode 回放、Bridge、Observer、能力图与依赖纯度引擎（`feature_deps`）；内存实现与一致性套件在 `testing` feature 后。零 IO；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | serde、serde_json、sha2、thiserror |
 | `spawn-postgres` | EventLog + CommandQueue + RefLedger 的 PG 实现、`sql/schema.sql`、只读与 episode 校验方法、`LISTEN spawn_events` 连接（`wake.rs`）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-kdf、postgres、postgres-protocol、fallible-iterator、serde、serde_json、whoami |
-| `spawn-host` | 终端（`TerminalHost`：嵌入式 `HerdrCoreHost` 通过进程外 `spawn-hc` 运行，`HerdrPool` 按分片路由到 `<session>-s0..N`，共享 OS 辅助位于 `terminal_support`；legacy `herdr` 与 `tmux` 均已移除并显式拒绝；`herdr_witness` 宿主机第二证人；`BwrapView`/`ContainerView` 沙箱隔离）、工作区存储（`LocalWorkspaceStore`：纯 Rust `d6` `D6Workspace` 为默认且唯一后端，零工作区 `git` 子进程，统一 `WorkspaceStore` 契约，工作区复制隔离位于 `reflink.rs` 的 `clone_or_copy`；`GitWorkspace` 与双轨 cutover 已退役）、transcript 归档、inotify；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-cas、spawn-sandbox、libc、rustix、serde_json |
+| `spawn-host` | 终端（`TerminalHost`：嵌入式 `HerdrCoreHost` 通过进程外 `spawn-hc` 运行，`HerdrPool` 按分片路由到 `<session>-s0..N`，共享 OS 辅助位于 `terminal_support`；legacy `herdr` 与 `tmux` 均已移除并显式拒绝；`herdr_witness` 宿主机第二证人；`BwrapView`/`ContainerView` 沙箱隔离）、工作区存储（`LocalWorkspaceStore`：纯 Rust `d6` `D6Workspace` 为默认且唯一后端，零工作区 `git` 子进程，统一 `WorkspaceStore` 契约，工作区复制隔离位于 `reflink.rs` 的 `clone_or_copy`；`GitWorkspace` 与双轨 cutover 已退役）、transcript 归档、inotify；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、spawn-cas、libc、rustix、serde_json |
 | `spawn-cas` | 统一内容寻址存储：带算法前缀的摘要（`sha256:<64 hex>`）、`objects/<algo>/<2 hex>/<hex>`（0444）、`pins/<owner>/<name>`、D6 Merkle 树/日志存储、按命名空间的 LRU GC（`access/<ns>/`）、`tmp/` 暂存；crash-only，不 fsync；与 Go `spawn-node/cas` 同一磁盘布局；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | sha2、thiserror、libc |
 | `spawn-jev` | 判定 HTTP 客户端（支持直连 HTTP/1.1 与 `SPAWN_OUT_SOCK` 本地 `out.sock` UDS 通道及 `validate_out_sock` 安全校验），端口在 core，实现在此；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | spawn-core、serde、serde_json |
 | `spawn-kdf` | 受限登录口令的 PBKDF2-HMAC-SHA256 派生（单独一个 crate，开发构建也以 `opt-level = 3` 编译）；声明 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]` | sha2、hmac |
@@ -53,9 +53,8 @@ Spawn 不实现：Agent 框架、提示工程、文件系统、状态机引擎�
 | `ghostty-vt` | 供 `[patch."https://github.com/herdrdev/herdr-core"]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真替代层（实现 `Terminal`、`StatusReport`、`Rgb`，零 Zig / 零 C FFI / 零 `build.rs`） | serde、serde_json |
 | `spawn-hc` | 独立配套二进制 `spawn-hc`：封装 `herdr-core` CLI/守护进程与 OpenRPC Unix socket 入口，将 `herdr-core` 及其 tokio 运行时与主 `spawn` 二进制进程外隔离 | herdr-core（及patched `ghostty-vt`） |
 | `spawn-cli` | 二进制 `spawn`，装配上述实现（不含 `herdr-core`/`ghostty-vt`，通过子进程与 Unix socket 驱动 `spawn-hc`）；`spawn serve` 的 HTTP 服务、SSH 节点管理与 `spawn-node` v1 运维命令 | 上述 core/host/pg 等实现层，以及 tiny_http、rustix、ring 等 |
-| `spawn-check` | AST 与策略静态分析（空/永真/静默吞结果测试审计、lint 走私检测与 `move-check` 纯搬运验证）；同名二进制提供 `audit-tests`、`audit-lints`、`audit-core`、`audit-manifests` 与 `move-check` 子命令 | syn、proc-macro2、serde、serde_json、thiserror、toml |
-| `spawn-sandbox` | 统一沙箱剖面、挂载原语 `MountSpec`/`emit_mount_args`、隔离策略（userns/Landlock/seccomp/cgroups v2）与 `bwrap`/microVM 规划器；`spawn-host` 的 `BwrapView` 挂载发射与探针经此统一 | serde、serde_json、thiserror |
-| `spawn-gate` | 门禁静态检查与判定引擎（#386 的 Rust 重写，独立二进制 `spawn-gate`）：`static-check` 分 paths/build-keys/lints-and-tests 三阶段（NUL 变更路径与 CR/LF 控制字符拒绝、受保护路径策略、TOML 结构化 `build` 键递归解析与畸形/非 UTF-8 清单 fail-closed、`symlink_metadata` 符号链接感知遍历、注释/块注释/字符串/原始串/字符字面量感知的 crate 级 lint 抽取与基线 diff、spawn-check AST  touched-range 测试审计）；`cache-key --shell objective|listing` 以与旧 shell 完全相同的无长度前缀字节流计算 SHA-256 基线/清单缓存键（场景用 `git hash-object --no-filters` 的 40 位 blob id，依赖行与工具链探针用原始字节，五个黄金哈希钉在 `crates/spawn-gate/tests/cache_shell_cli.rs`）；`emit-verdict` 产出六种 v1 判定/事实 JSON（accepted/rejected/host-fault/main-red/cannot-judge/no-room，DTO 字段顺序与旧 shell 逐字节一致，名字数组经私有 scratch 的一行一个原始名文件传入）；`classify-failures` 逐行移植失败分类（new/crashed/names/shared，含 shared 无交集 rc1 与 names 无尾换行）；`load-sensitive-record` 生成负载敏感记录；库内 `run_gate` 状态机实现红-绿基线、候选 3-of-3、回归/flake/validator-defect/host-fault 分类与兼容 `spawn-cli` `decision.rs`/`facts.rs` 的 v1 JSON verdict，并经 `run --spec <file>` 以 `ProcessExecutor` 对外可跑（`crates/spawn-gate/tests/run_spec_cli.rs` 含真实 bwrap 证明）；`plan-sandbox` 经 `spawn-sandbox` 的 `gate_scenario`/`gate_build` 剖面生成 bwrap 计划。Phase 1（#386）把 `scripts/rsi/gate.sh` 的路径/build-keys/lints-and-tests 三个预构建静态阶段切到该二进制；Phase 2（#386 Part 2）再把基线/清单缓存键、全部 verdict/fact JSON 发射、失败行分类与负载敏感记录从 shell 迁到同一二进制并删除对应 shell 体，shell 仍保留门禁编排、作业并发、陷阱清理与场景执行；二进制解析沿用硬化信任链（严格 `SPAWN_GATE_BIN` → 不可变控制器树 → 检出 `bin/spawn-gate` → 离线锁定的检出隔离构建，无 `command -v` 回退），早期参数校验 verdict 经 `gate_ensure_bin` 惰性走同一信任链并 pin 到 `$work/gate-bin-pin`，主静态阶段块仍负责正式解析与 pin（保留只复制 gate.sh 的 masked-root 夹具在二进制解析前到达根诊断的行为）；用 `run --spec` 整体替换 shell 编排的中继接线为后续 | spawn-check、spawn-sandbox、serde、serde_json、sha2、thiserror、toml |
+
+独立工具不再占用本仓 crate 或 Cargo 依赖边。[`thinkseek/spawn-gate v0.1.0`](https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0)（commit `46fd90466cc9c50ba9d4f02e169d48f1237c7f7c`，annotated tag object `33903f6b6232a9d1fe68329497cbdc22a7cf173d`）提供 `spawn-gate` 与 `spawn-check` 的静态 musl Linux x86_64/aarch64 二进制；[`thinkseek/spawn-dsl v0.1.1`](https://github.com/thinkseek/spawn-dsl/releases/tag/v0.1.1) 同样提供静态 musl 双架构发布。二者均为独立仓库，无 path/git Cargo 依赖或 submodule 耦合。`deploy/gate/pin-manifest.json` 固定 gate 仓库、版本、commit、tag object 和四个资产的字节数与 SHA-256，`scripts/rsi/gate-fetch.sh` 负责 fail-closed 校验、离线缓存和原子安装。旧 controller 的本地 owner-gated rollout 会在清环境、断网沙箱中运行候选 `check-test-gate.sh`：升级 controller `gate.sh`，或预先把经验证的 `v0.1.0` 资产放在非 `$HOME` 的 `PATH` 目录、`/var/cache/spawn-gate/v0.1.0/<asset>` 或 `/usr/local/share/spawn-gate/v0.1.0/<asset>`；场景只接受复制后哈希匹配且位于候选树外的文件，旧沙箱内绝不尝试联网下载。
 
 ```mermaid
 flowchart LR
@@ -71,15 +70,11 @@ flowchart LR
   vt[ghostty-vt]
   hc[spawn-hc]
   cli[spawn-cli]
-  check[spawn-check<br/>AST · policy static analysis]
-  sandbox[spawn-sandbox<br/>profiles · MountSpec · bwrap · microVM]
-  gate[spawn-gate<br/>static checks · verdict engine]
   pg --> core
   pg --> kdf
   jev --> core
   host --> core
   host --> cas
-  host --> sandbox
   graph --> core
   cli --> pg
   cli --> jev
@@ -89,11 +84,9 @@ flowchart LR
   hc --> vt
   gw --> proto
   gw --> pg
-  gate --> check
-  gate --> sandbox
 ```
 
-依赖单向：只有 `spawn-cli` 同时依赖 `spawn` 各同步实现层；独立配套二进制 `spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离，因此 `spawn` 不引入 `herdr-core`、`ghostty-vt` 或任何新增异步依赖；实现层之间的依赖为：`spawn-postgres` 用 `spawn-kdf` 派生登录口令，`spawn-host` 的 `D6Workspace` 与 cutover/border 适配器基于 `spawn-cas` 存储内容寻址对象与 Merkle 树，并经 `spawn-sandbox` 使用统一沙箱剖面与挂载/隔离原语；`spawn-sandbox` 是零内部依赖的沙箱剖面、挂载原语与 bwrap/microVM 规划库（仅依赖 serde、serde_json、thiserror）。新增的 `spawn-check` 工具 crate 是零内部依赖的 syn/AST 与策略静态分析库（含同名二进制，承担测试质量审计、lint/清单策略检查与 `move-check` 纯搬运验证，并以薄包装承接 `scripts/move-check.py`），依赖单向、无环，不被既有实现层依赖。`spawn-node-gateway` 是另一个二进制，只依赖 `spawn-node-proto` 与 `spawn-postgres`。新增的 `spawn-gate` 是门禁静态检查与判定 crate（独立二进制 `spawn-gate`），只依赖 `spawn-check` 的 AST/清单审计接口、`spawn-sandbox` 的剖面与 bwrap 规划接口，以及 serde/serde_json/sha2/thiserror/toml，不发起网络请求、不依赖 `spawn-core`/`spawn-cli`；Phase 1 将 `scripts/rsi/gate.sh` 的路径、build-key、lint/测试三个预构建静态阶段切到它，Phase 2（#386 Part 2）又把缓存键字节信封、六种 verdict/fact JSON、失败分类与负载敏感记录迁到它的 `cache-key`/`emit-verdict`/`classify-failures`/`load-sensitive-record` 子命令（43 个 CLI parity/E2E 测试钉住字节契约），shell 仍承担门禁编排与场景执行；库内 `run_gate` 判定引擎已由 `run --spec` 加 `ProcessExecutor` 暴露为可执行接缝，用它整体替换 shell 编排、并与 `spawn-cli` verdict 契约直连的中继接线在后续改造中完成。
+依赖单向：只有 `spawn-cli` 同时装配 `spawn` 各同步实现层；`spawn-hc` 仅封装 `herdr-core`（经 Cargo `[patch]` 使用纯 Rust `ghostty-vt`），与 `spawn` 二进制完全隔离。实现层之间仅保留：`spawn-postgres` 使用 `spawn-kdf`，`spawn-host` 的 D6 工作区基于 `spawn-cas`，`spawn-node-gateway` 依赖 `spawn-node-proto` 与 `spawn-postgres`。`spawn-host` 不再存在直接或间接的 `spawn-sandbox` 依赖边。门禁与静态分析功能由上述独立 `spawn-gate` 发布提供，本仓 shell 只通过校验后的可执行文件调用它们。
 
 ## 3. 一次任务的链路
 
@@ -252,7 +245,7 @@ scripts/rsi/test-gate.sh                                          # 门禁自身
 
 门禁一次运行自包含、无状态，所以可以离开本机：当设置 `SPAWN_GATE_REMOTE=node` 时，集成器通过 `spawn-node v1` 远端门禁路径（`crates/spawn-cli/src/integrate/remote.rs`、`spawn-node-gateway` 与 [node-protocol-v1.md](./node-protocol-v1.md)）将基线与候选 git bundle、控制器包及制品清单经签名租约派发至远端节点，在节点私有 PostgreSQL 与 tmpfs 沙箱内运行同一 `scripts/rsi/gate.sh` 并回传流式结果（节点不持有主库登录，任何远端故障均按租约策略回退本机）；旧版 SSH 分发脚本 `deploy/gate-runner.sh` 与 Shadow Gate 轨道已在 ADR-008 `Purge-2A` 中退役。
 
-**门禁 shell 到 `spawn-gate` 的 Phase 2 切分契约（#386 Part 2）。** `scripts/rsi/gate.sh` 不再在 shell 内拼装缓存键流或 v1 JSON：缓存键由 `spawn-gate cache-key --shell objective|listing` 复现旧的无长度前缀哈希流——目标键含 base 提交、场景 blob、gate/toolchain/scenarios/binds 四个键与 `depends_on` 依赖行，清单键含 tree、`Cargo.lock` 解析、cargo/libtest 参数与工具链探针原文；五个黄金 SHA-256 钉在 `crates/spawn-gate/tests/cache_shell_cli.rs`。判定数组不再走逗号拼接的已转义片段，而是 gate.sh 在私有 `$work` 下维护七个“一行一个原始名”的列表（`list-flakes`、`list-passed`、`list-reused`、`list-validator-defects`、`list-quarantined`、`list-red-scenarios`、`list-load-sensitive.jsonl`），由 `emit-verdict` 与 `load-sensitive-record` 读取后按旧管线删除 U+0000–0008 与 U+000B–001F（保留 TAB/LF、保留 UTF-8 与 DEL）、转义反斜杠/引号/TAB，并按 verdict DTO 的固定字段序序列化；空列表对应键省略，verdict 经同目录 tmp + rename + sync 原子写出。事实退出码保持不变：accepted/rejected 为 0，no-room 为 5，host-fault/main-red/cannot-judge 为 6，CLI 用法/解析为 2，分类器读错为 1，`shared` 无交集时目标文件为空且 rc1。`classify-failures` 的 `new`/`crashed`/`names`/`shared` 与旧 awk 逐行等价（`names` 取前五个名字、空格连接且无尾换行；`shared` 以第二份输出为基线集、保留第一份中逐字匹配的行并按测试去重）。这些契约由 `cache_shell_cli`（7）、`emit_verdict_cli`（19）、`failures_cli`（11）、`run_spec_cli`（6）共 43 个 CLI/E2E 测试，加上 `scripts/rsi/test-gate.sh` 对真实 gate.sh 的全量逐字节断言共同锁定；产品脚本仍是 POSIX `sh`（`sh -n`/`dash -n` 与 CI 的 `shellcheck -S error` 均干净），切分只移动实现、不改变门禁的进程、陷阱、退出码与 JSON 字节。
+**门禁 shell 到独立 `spawn-gate` 的契约（#386 Part 2，ADR-011 W1b）。** `scripts/rsi/gate.sh` 继续把缓存键、六种 verdict/fact JSON、失败分类、负载敏感记录和静态检查交给 `spawn-gate` 子命令；shell 保留编排、并发、陷阱清理与场景执行，退出码和 JSON 字节契约不变。实现的源码与 CLI parity/E2E 测试现由独立 `thinkseek/spawn-gate` 仓库维护，本仓 `scripts/rsi/test-gate.sh` 对真实 shell 接线做端到端回归。二进制信任链为严格 `SPAWN_GATE_BIN` → 不可变控制器 `bin/spawn-gate` → 检出 `bin/spawn-gate` → owner-pinned `gate-fetch.sh`，否则 fail closed；每次调用仍把同一二进制 pin 到私有目录，保证执行字节与缓存键 SHA-256 一致。
 
 ## 9. 多主机
 
