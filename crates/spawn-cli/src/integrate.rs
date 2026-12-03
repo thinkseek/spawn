@@ -5296,8 +5296,12 @@ enum JudgeBranchPin {
         ref_name: String,
         tip_oid: spawn_cas::GitOid,
     },
-    /// Reached by a public ref (`refs/heads/*` or `refs/tags/*`) in `mirror`.
-    PublicRef,
+    /// Reached by a public head or tag in `mirror`; `ref_name` and `tip_oid`
+    /// are the exact ref and peeled commit selected by `for-each-ref`.
+    PublicRef {
+        ref_name: String,
+        tip_oid: spawn_cas::GitOid,
+    },
 }
 
 pub(super) enum D6SnapshotLookup {
@@ -5470,92 +5474,63 @@ impl Judge {
             .map_err(|error| error.to_string())
     }
 
-    /// Resolve a judge-pair side and separately identify a recorded row whose
-    /// CAS objects are gone. Ledger/DB errors stay errors; only the typed
-    /// snapshot row plus a missing envelope turns resolution failure into the
-    /// repairable [`JudgeD6Side::MissingCasObject`] state.
+    /// Resolve a judge-pair side through the authorized ledger resolver, then
+    /// verify its complete commit-parent DAG and snapshot content. Ledger and
+    /// authorization errors stay errors; only typed absent/damaged CAS objects
+    /// become the repairable [`JudgeD6Side::MissingCasObject`] state.
     fn lookup_judge_d6_side<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         rev: &str,
+        verified_commits: &mut std::collections::HashSet<spawn_cas::Digest>,
+        complete_objects: &mut std::collections::HashSet<spawn_cas::Digest>,
     ) -> Result<JudgeD6Side, String> {
-        match d6.try_resolve_snapshot(rev) {
-            Ok(None) => Ok(JudgeD6Side::NotInD6),
-            Ok(Some(snap)) => {
-                match d6.store().missing_object(
-                    &snap.id,
-                    &snap.tree,
-                    &mut std::collections::HashSet::new(),
-                ) {
-                    Ok(None) => Ok(JudgeD6Side::FoundComplete(snap)),
-                    Ok(Some(missing)) => Ok(JudgeD6Side::MissingCasObject(format!(
-                        "snapshot {} for {rev} is missing CAS object {missing}",
-                        snap.id
-                    ))),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
-            Err(error) => {
-                let error = error.to_string();
-                if let Ok(Some(snap)) = Self::recorded_judge_snapshot(d6, rev)
-                    && !d6.store().cas().has(&snap.id)
-                {
-                    return Ok(JudgeD6Side::MissingCasObject(error));
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Resolve the ledger row named by an OID, snapshot digest, or branch,
-    /// without reading its CAS object.
-    fn recorded_judge_snapshot<L: spawn_host::RefLedger>(
-        d6: &spawn_host::d6_workspace::D6Workspace<L>,
-        rev: &str,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, String> {
-        use spawn_host::RefLedger as _;
-
-        if let Ok(oid) = spawn_cas::GitOid::parse_hex(rev) {
-            return d6
-                .ledger()
-                .get_snapshot_by_oid(&oid)
-                .map_err(|error| error.to_string());
-        }
-        if let Ok(digest) = spawn_cas::Digest::parse(rev) {
-            return d6
-                .ledger()
-                .get_snapshot(&digest)
-                .map_err(|error| error.to_string());
-        }
-        let branch = rev.strip_prefix("refs/heads/").unwrap_or(rev);
-        if let Some(snap) = Self::recorded_judge_ref_snapshot(d6, branch)? {
-            return Ok(Some(snap));
-        }
-        if branch != rev {
-            return Self::recorded_judge_ref_snapshot(d6, rev);
-        }
-        Ok(None)
-    }
-
-    /// Resolve one project ref name to its snapshot row through the typed
-    /// ledger interface.
-    fn recorded_judge_ref_snapshot<L: spawn_host::RefLedger>(
-        d6: &spawn_host::d6_workspace::D6Workspace<L>,
-        name: &str,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, String> {
-        use spawn_host::RefLedger as _;
-
-        let row = d6
-            .ledger()
-            .list_refs(Some(d6.project_name()))
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|reference| reference.name == name);
-        let Some(reference) = row else {
-            return Ok(None);
+        let snap = match d6.try_resolve_authorized_snapshot(rev) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return Ok(JudgeD6Side::NotInD6),
+            Err(error) => return Err(error.to_string()),
         };
-        d6.ledger()
-            .get_snapshot(&reference.snapshot)
-            .map_err(|error| error.to_string())
+
+        // A tree alone is not enough: merkle merge and ancestry read every
+        // commit envelope in the parent DAG. Dedup successfully verified
+        // commits across both sides, but insert into `verified_commits` only
+        // after a successful read so a failed node is retried after import.
+        let mut scheduled = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        scheduled.insert(snap.id.clone());
+        queue.push_back(snap.id.clone());
+        while let Some(id) = queue.pop_front() {
+            if verified_commits.contains(&id) {
+                continue;
+            }
+            let commit = match d6.store().cas().get_commit_object(&id) {
+                Ok(commit) => commit,
+                Err(error) if error.is_not_found() || error.is_mismatch() => {
+                    return Ok(JudgeD6Side::MissingCasObject(format!(
+                        "snapshot {} for {rev} is missing CAS commit object {id}",
+                        snap.id
+                    )));
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            verified_commits.insert(id);
+            for parent in commit.parents() {
+                if !verified_commits.contains(parent) && scheduled.insert(parent.clone()) {
+                    queue.push_back(parent.clone());
+                }
+            }
+        }
+
+        match d6
+            .store()
+            .missing_object(&snap.id, &snap.tree, complete_objects)
+        {
+            Ok(None) => Ok(JudgeD6Side::FoundComplete(snap)),
+            Ok(Some(missing)) => Ok(JudgeD6Side::MissingCasObject(format!(
+                "snapshot {} for {rev} is missing CAS object {missing}",
+                snap.id
+            ))),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn resolve_d6_snapshot<L: spawn_host::RefLedger>(
@@ -5945,10 +5920,12 @@ impl Judge {
         let Some(branch) = branch else {
             return Ok(());
         };
-        let (main_state, branch_state) = (
-            Self::lookup_judge_d6_side(d6, main)?,
-            Self::lookup_judge_d6_side(d6, branch)?,
-        );
+        let mut verified_commits = std::collections::HashSet::new();
+        let mut complete_objects = std::collections::HashSet::new();
+        let main_state =
+            Self::lookup_judge_d6_side(d6, main, &mut verified_commits, &mut complete_objects)?;
+        let branch_state =
+            Self::lookup_judge_d6_side(d6, branch, &mut verified_commits, &mut complete_objects)?;
         match (&main_state, &branch_state) {
             (JudgeD6Side::NotInD6, JudgeD6Side::NotInD6)
             | (JudgeD6Side::FoundComplete(_), JudgeD6Side::FoundComplete(_)) => return Ok(()),
@@ -5982,12 +5959,18 @@ impl Judge {
         // A still-absent row remains the caller's fail-closed D6 read, but a
         // recorded row whose CAS is still gone must never be swallowed.
         if need_main
-            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(d6, main)?
+            && let JudgeD6Side::MissingCasObject(error) =
+                Self::lookup_judge_d6_side(d6, main, &mut verified_commits, &mut complete_objects)?
         {
             return Err(error);
         }
         if need_branch
-            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(d6, branch)?
+            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(
+                d6,
+                branch,
+                &mut verified_commits,
+                &mut complete_objects,
+            )?
         {
             return Err(error);
         }
@@ -6054,9 +6037,23 @@ impl Judge {
             drop(hold);
             return Ok(());
         };
+        Self::import_pinned_judge_branch(d6, mirror, branch, pinned)?;
+        drop(hold);
+        Ok(())
+    }
+
+    /// Import a previously captured live pin. Public-ref imports reconcile
+    /// the full-repo report against the exact captured tip before falling
+    /// back to a commit-only import.
+    fn import_pinned_judge_branch<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        mirror: &Path,
+        branch: &str,
+        pinned: JudgeBranchPin,
+    ) -> Result<(), String> {
         let pin_name = match &pinned {
-            JudgeBranchPin::TrackingRef { ref_name, .. } => ref_name.clone(),
-            JudgeBranchPin::PublicRef => "refs/heads or refs/tags".to_string(),
+            JudgeBranchPin::TrackingRef { ref_name, .. }
+            | JudgeBranchPin::PublicRef { ref_name, .. } => ref_name.clone(),
         };
         let adapter = spawn_host::GitBorderAdapter::new();
         let imported = match pinned {
@@ -6070,7 +6067,7 @@ impl Judge {
                     &ref_name,
                 )
                 .map(|_| ()),
-            JudgeBranchPin::PublicRef => adapter
+            JudgeBranchPin::PublicRef { ref_name, tip_oid } => adapter
                 .import_bare_repo(
                     d6.store(),
                     d6.ledger().as_ref(),
@@ -6078,16 +6075,32 @@ impl Judge {
                     mirror,
                     "judge d6 sync",
                 )
-                .map(|_| ()),
+                .and_then(|report| {
+                    // The ref may have moved between pinning and the shared
+                    // mirror hold. Import the exact captured tip even when
+                    // the full-repo report names only its new value.
+                    if report.refs.iter().any(|r| r.git_oid == tip_oid) {
+                        Ok(())
+                    } else {
+                        adapter
+                            .import_bare_commit(
+                                d6.store(),
+                                d6.ledger().as_ref(),
+                                d6.project_name(),
+                                mirror,
+                                tip_oid,
+                                &ref_name,
+                            )
+                            .map(|_| ())
+                    }
+                }),
         };
         imported.map_err(|error| {
             format!(
                 "import judge d6 sync branch {branch} from {pin_name} into D6 project {}: {error}",
                 d6.project_name()
             )
-        })?;
-        drop(hold);
-        Ok(())
+        })
     }
 
     /// Whether `rev` names a commit object present in `mirror`. A missing or
@@ -6153,15 +6166,38 @@ impl Judge {
             .args([
                 "for-each-ref",
                 "--count=1",
-                "--format=%(refname)",
+                "--format=%(refname)%00%(objectname)%00%(*objectname)",
                 &format!("--contains={branch}"),
                 "refs/heads",
                 "refs/tags",
             ])
             .output()
             .map_err(|error| format!("find a head or tag containing {branch}: {error}"))?;
-        if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-            return Ok(Some(JudgeBranchPin::PublicRef));
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = stdout.lines().find(|line| !line.is_empty()) {
+                let fields: Vec<&str> = line.split('\0').collect();
+                let [ref_name, object_hex, peeled_hex] = fields.as_slice() else {
+                    return Err(format!(
+                        "malformed for-each-ref output while finding a public ref containing \
+                         {branch}"
+                    ));
+                };
+                // An annotated tag names its tag object; its peeled field is
+                // the commit the import must capture exactly.
+                let tip_hex = if peeled_hex.is_empty() {
+                    object_hex
+                } else {
+                    peeled_hex
+                };
+                let tip_oid = spawn_cas::GitOid::parse_hex(tip_hex).map_err(|error| {
+                    format!("invalid public ref tip {tip_hex} for {ref_name}: {error}")
+                })?;
+                return Ok(Some(JudgeBranchPin::PublicRef {
+                    ref_name: (*ref_name).to_string(),
+                    tip_oid,
+                }));
+            }
         }
         Ok(None)
     }
