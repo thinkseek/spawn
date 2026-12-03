@@ -8076,3 +8076,280 @@ fn r3_recover_dedup_returns_canonical_target_and_plan() {
         .get(0);
     assert_eq!(total, 2, "JD and JD2 only");
 }
+
+// ── PR#400 R4 author round: R4-3 unpinned attended self-exclusion and
+// R4-4 known-lost node gates (2026-12-02) ────────────────────────────────
+
+/// R4-3 SQL half: an UNPINNED attended recovery (`p_target_node_id = NULL`)
+/// on the healthy operator named by `attended_on` resolves that node by name
+/// BEFORE the exclusion set is computed, does NOT append the operator's own
+/// origin to `excluded_nodes`, and commits the successor with no pin. An
+/// explicit pin naming the same operator takes the identical path. A
+/// fault-excluded attended operator (its node id already in
+/// `excluded_nodes`) is rejected `ineligible_target` by both the unpinned
+/// attended gate and the explicit-pin gate with ZERO mutation.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r4_3_unpinned_attended_recovery_does_not_self_exclude() {
+    let (owner, schema) = store("rj_r43_unpinned_att");
+    let mut client = admin(&schema);
+    let sha = "e".repeat(64);
+    // Three independent operator nodes, one per scenario: an unpinned
+    // attended successor stays queued on its operator and a later beat on the
+    // same node would grant it alongside the next scenario's job.
+    let op_ok = enroll_agent_sandbox_node_cell(&owner, "r43_ok", 120, "c0", &sha);
+    let op_pin = enroll_agent_sandbox_node_cell(&owner, "r43_pin", 122, "c0", &sha);
+    let op_fault = enroll_agent_sandbox_node_cell(&owner, "r43_fault", 123, "c0", &sha);
+
+    // Scenario A: a healthy attended operator with an UNPINNED recovery.
+    // The R4-3 fix resolves `r43_ok` by name before the exclusion set is
+    // computed and must NOT append the operator's own origin.
+    let j1 = "agent-r43-att-0001";
+    owner
+        .remote_job_enqueue(&agent_job(j1, Some("r43_ok")))
+        .expect("enqueue attended j1");
+    let g1 = grants(&beat_once(
+        &owner,
+        &op_ok,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(g1, vec![(j1.to_string(), 1)]);
+    r2_checkpoint(&owner, &op_ok, j1, 1, 1, "r43-j1");
+
+    let j2 = "agent-r43-att-0002";
+    let rec = owner.remote_job_recover(j1, j2, None, &json!({})).unwrap();
+    assert_eq!(rec["ok"], true, "{rec}");
+    assert_eq!(rec["dedup"], false);
+    assert!(
+        rec["target_node_id"].is_null(),
+        "unpinned answer carries a null target: {rec}"
+    );
+    let row2 = r2_job_json(&mut client, j2);
+    assert_eq!(row2["attended_on"], "r43_ok");
+    assert_eq!(row2["cell_id"], "c0");
+    assert!(
+        row2["spec"].get("target_node_id").is_none(),
+        "an unpinned successor carries no target pin: {row2}"
+    );
+    assert_eq!(
+        row2["excluded_nodes"],
+        json!([]),
+        "the healthy operator's own origin must not be self-excluded"
+    );
+    let problem: Option<String> = client
+        .query_one(
+            "select spawn_remote_agent_job_problem(to_jsonb(j)) \
+               from spawn_remote_jobs j where job_id = $1",
+            &[&j2],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        problem.is_none(),
+        "recovered attended job must be valid: {problem:?}"
+    );
+    assert_eq!(state(&owner, j1).state(), RemoteJobState::Cancelled);
+    assert_eq!(state(&owner, j1).lease_epoch, 2);
+
+    // Scenario B: an explicit pin naming the healthy operator takes the
+    // identical success path with no self-exclusion.
+    let j3 = "agent-r43-pin-0003";
+    owner
+        .remote_job_enqueue(&agent_job(j3, Some("r43_pin")))
+        .expect("enqueue attended j3");
+    let g3 = grants(&beat_once(
+        &owner,
+        &op_pin,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(g3, vec![(j3.to_string(), 1)]);
+    r2_checkpoint(&owner, &op_pin, j3, 1, 1, "r43-j3");
+    let j4 = "agent-r43-pin-0004";
+    let rec4 = owner
+        .remote_job_recover(j3, j4, Some(&op_pin), &json!({}))
+        .unwrap();
+    assert_eq!(rec4["ok"], true, "{rec4}");
+    assert_eq!(rec4["target_node_id"], op_pin);
+    let row4 = r2_job_json(&mut client, j4);
+    assert_eq!(row4["spec"]["target_node_id"], op_pin);
+    assert_eq!(row4["excluded_nodes"], json!([]));
+    assert_eq!(state(&owner, j3).state(), RemoteJobState::Cancelled);
+    assert_eq!(state(&owner, j3).lease_epoch, 2);
+
+    // Scenario C: a fault-excluded attended operator — the job's exclusion
+    // set already names the operator node (a prior host fault appended it).
+    // Both the unpinned attended gate (`node_id = any(excluded)`) and the
+    // explicit pin gate (`effective_target = any(excluded)`) reject with
+    // ineligible_target and ZERO mutation.
+    let j5 = "agent-r43-fault-0005";
+    owner
+        .remote_job_enqueue(&agent_job(j5, Some("r43_fault")))
+        .expect("enqueue attended j5");
+    let g5 = grants(&beat_once(
+        &owner,
+        &op_fault,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(g5, vec![(j5.to_string(), 1)]);
+    r2_checkpoint(&owner, &op_fault, j5, 1, 1, "r43-j5");
+    assert_eq!(
+        client
+            .execute(
+                "update spawn_remote_jobs set excluded_nodes = array[$1] \
+                  where job_id = $2",
+                &[&op_fault, &j5],
+            )
+            .unwrap(),
+        1
+    );
+
+    let unpinned = owner
+        .remote_job_recover(j5, "agent-r43-fault-0006", None, &json!({}))
+        .unwrap();
+    assert_eq!(unpinned["error"], "ineligible_target", "{unpinned}");
+    let pinned = owner
+        .remote_job_recover(j5, "agent-r43-fault-0007", Some(&op_fault), &json!({}))
+        .unwrap();
+    assert_eq!(pinned["error"], "ineligible_target", "{pinned}");
+
+    // Zero mutation: the old job stays leased at epoch 1 on the operator;
+    // neither proposed successor exists; no recovery event was written.
+    let row5 = r2_job_json(&mut client, j5);
+    assert_eq!(row5["state"], "leased");
+    assert_eq!(row5["lease_epoch"], 1);
+    assert_eq!(row5["node_id"], op_fault);
+    assert!(owner.remote_job("agent-r43-fault-0006").unwrap().is_none());
+    assert!(owner.remote_job("agent-r43-fault-0007").unwrap().is_none());
+    let rejected_events: i64 = client
+        .query_one(
+            "select count(*) from spawn_events \
+              where source_event_id like 'remote_job:agent-r43-fault-000%:recovery'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rejected_events, 0);
+}
+
+/// R4-4 SQL half: a node whose row still says `status = 'active'` but with
+/// `lost_recorded = true` is known-lost. A pinned recovery onto it and an
+/// unpinned ATTENDED recovery bound to its operator name both return
+/// `ineligible_target` through the R4-4 `or v_target.lost_recorded` gates,
+/// with ZERO mutation: both old jobs stay leased at epoch 1 on the lost
+/// node, no proposed successor row exists and no recovery event is emitted.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn r4_4_lost_node_rejected_pinned_and_unpinned_attended_zero_mutation() {
+    let (owner, schema) = store("rj_r44_lost");
+    let mut client = admin(&schema);
+    let sha = "f".repeat(64);
+    let lost = enroll_agent_sandbox_node_cell(&owner, "r44_lost", 121, "c0", &sha);
+
+    // Seed BOTH jobs while the node is healthy: one unattended (for the
+    // pinned gate) and one attended on the operator name `r44_lost` (for the
+    // unpinned attended gate). A single ready beat grants both (one slot
+    // each); the beat's empty lease list is the grant beat itself.
+    let j_un = "agent-r44-unatt-01";
+    owner
+        .remote_job_enqueue(&agent_job(j_un, None))
+        .expect("enqueue unattended j_un");
+    let j_att = "agent-r44-attend-02";
+    owner
+        .remote_job_enqueue(&agent_job(j_att, Some("r44_lost")))
+        .expect("enqueue attended j_att");
+    let grants_now = grants(&beat_once(
+        &owner,
+        &lost,
+        &boot(1),
+        2,
+        &r2_agent_beat(&sha, 8, &[]),
+    ));
+    assert_eq!(
+        grants_now,
+        vec![(j_un.to_string(), 1), (j_att.to_string(), 1)],
+        "the beat grants both queued jobs to the named node"
+    );
+    r2_checkpoint(&owner, &lost, j_un, 1, 1, "r44-un");
+    r2_checkpoint(&owner, &lost, j_att, 1, 1, "r44-att");
+
+    // The loss sweep records the marker while the status row is still active.
+    assert_eq!(
+        client
+            .execute(
+                "update spawn_node_state set lost_recorded = true where node_id = $1",
+                &[&lost],
+            )
+            .unwrap(),
+        1
+    );
+    let status: String = client
+        .query_one(
+            "select status from spawn_node_state where node_id = $1",
+            &[&lost],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(status, "active", "the fixture keeps status='active'");
+    let lost_flag: bool = client
+        .query_one(
+            "select lost_recorded from spawn_node_state where node_id = $1",
+            &[&lost],
+        )
+        .unwrap()
+        .get(0);
+    assert!(lost_flag);
+
+    // Pinned recovery of the unattended job onto the lost node -> rejected.
+    let pinned_un = owner
+        .remote_job_recover(j_un, "agent-r44-unatt-03", Some(&lost), &json!({}))
+        .unwrap();
+    assert_eq!(pinned_un["error"], "ineligible_target", "{pinned_un}");
+
+    // Unpinned attended recovery of the attended job (resolves r44_lost by
+    // name) -> the attended R4-4 gate rejects the lost node.
+    let unpinned_att = owner
+        .remote_job_recover(j_att, "agent-r44-attend-04", None, &json!({}))
+        .unwrap();
+    assert_eq!(unpinned_att["error"], "ineligible_target", "{unpinned_att}");
+
+    // Explicit pin of the attended job onto the same lost node -> rejected too.
+    let pinned_att = owner
+        .remote_job_recover(j_att, "agent-r44-attend-05", Some(&lost), &json!({}))
+        .unwrap();
+    assert_eq!(pinned_att["error"], "ineligible_target", "{pinned_att}");
+
+    // Zero mutation on both old jobs.
+    let row_un = r2_job_json(&mut client, j_un);
+    assert_eq!(row_un["state"], "leased");
+    assert_eq!(row_un["lease_epoch"], 1);
+    assert_eq!(row_un["node_id"], lost);
+    let row_att = r2_job_json(&mut client, j_att);
+    assert_eq!(row_att["state"], "leased");
+    assert_eq!(row_att["lease_epoch"], 1);
+    assert_eq!(row_att["node_id"], lost);
+    for proposed in [
+        "agent-r44-unatt-03",
+        "agent-r44-attend-04",
+        "agent-r44-attend-05",
+    ] {
+        assert!(
+            owner.remote_job(proposed).unwrap().is_none(),
+            "rejected recovery must not insert {proposed}"
+        );
+    }
+    let rejected_events: i64 = client
+        .query_one(
+            "select count(*) from spawn_events \
+              where source_event_id like 'remote_job:agent-r44-%:recovery'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rejected_events, 0);
+}

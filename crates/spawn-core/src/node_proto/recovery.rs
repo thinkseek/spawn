@@ -246,12 +246,23 @@ pub fn plan_recovery(
         };
     }
 
-    if matches!(
-        origin_health,
-        HostHealth::Online {
-            terminal_alive: false
-        }
-    ) && let Some(native_id) = ckpt.native_session_id.as_deref().filter(|s| !s.is_empty())
+    // R4-2: `SameHostNativeResume` carries `prompt_mode = "resume"` plus the
+    // engine-native session id. The runtime-2 ledger predicate
+    // `spawn_remote_agent_job_problem` (schema.sql) strictly requires every
+    // UNATTENDED job to be `prompt_mode = 'oneshot'` with a null
+    // `resume_native_session_id`, so an unattended recovery must never take
+    // this arm: it falls through to deterministic
+    // `CrossHostCheckpointFailover`, which starts a fresh oneshot job from
+    // the durable checkpoint. Only an attended job — the operator watches
+    // and controls the origin node — may resume its native session in place.
+    if matches!(attendance, Attendance::Attended { .. })
+        && matches!(
+            origin_health,
+            HostHealth::Online {
+                terminal_alive: false
+            }
+        )
+        && let Some(native_id) = ckpt.native_session_id.as_deref().filter(|s| !s.is_empty())
     {
         let origin_eligible = candidates.iter().any(|n| {
             n.node_id == origin_node_id
@@ -512,11 +523,62 @@ mod tests {
             }
         ));
 
+        // R4-2: SameHostNativeResume is an ATTENDED-only arm: the resume
+        // successor carries prompt_mode="resume" + a native session id,
+        // which the runtime-2 SQL gate forbids for unattended jobs. The
+        // attended operator node is `n252` (the checkpoint origin id
+        // `id-n252`), healthy and runtime-2 eligible.
         assert!(matches!(
-            plan_recovery("id-n252", HostHealth::Online { terminal_alive: false }, Some(&ckpt), &fleet, "claude", Attendance::Unattended, Some(&warm)),
-            RemoteRecoveryPlan::SameHostNativeResume { ref node_id, ref resume_native_session_id, turn_seq: 3, .. }
-            if node_id == "id-n252" && resume_native_session_id == "claude-native-7"
+            plan_recovery(
+                "id-n252",
+                HostHealth::Online {
+                    terminal_alive: false
+                },
+                Some(&ckpt),
+                &fleet,
+                "claude",
+                Attendance::Attended { node: "n252" },
+                Some(&warm)
+            ),
+            RemoteRecoveryPlan::SameHostNativeResume {
+                ref node_id,
+                ref resume_native_session_id,
+                turn_seq: 3,
+                ..
+            } if node_id == "id-n252" && resume_native_session_id == "claude-native-7"
         ));
+
+        // R4-2 regression: the SAME Online{terminal_alive:false} origin with
+        // a native session id under UNATTENDED attendance must NOT plan
+        // SameHostNativeResume. It falls through to rank_nodes_for_agent with
+        // no origin exclusion (Online), and the warm n199 wins the
+        // deterministic ranking -> CrossHostCheckpointFailover (a fresh
+        // oneshot successor).
+        let unattended = plan_recovery(
+            "id-n252",
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt),
+            &fleet,
+            "claude",
+            Attendance::Unattended,
+            Some(&warm),
+        );
+        match unattended {
+            RemoteRecoveryPlan::CrossHostCheckpointFailover {
+                target, turn_seq, ..
+            } => {
+                assert_eq!(target.node_id, "id-n199");
+                assert_eq!(target.name, "n199");
+                assert!(target.warm_hit);
+                assert_eq!(turn_seq, 3);
+            }
+            other => panic!(
+                "unattended Online{{terminal_alive:false}} with a native session must \
+                 fail over cross-host (oneshot), got {other:?}"
+            ),
+        }
 
         let failover = plan_recovery(
             "id-n252",
@@ -602,6 +664,88 @@ mod tests {
             RemoteRecoveryPlan::Unrecoverable {
                 reason: RecoveryBlockReason::NoEligibleNode
             }
+        );
+    }
+
+    /// R4-2 pin: an unattended recovery with a live-but-not-terminal origin
+    /// and a checkpoint native session id always takes the cross-host
+    /// oneshot failover arm; the identical inputs under attended attendance
+    /// take `SameHostNativeResume`. This is the planner half of the SQL
+    /// `spawn_remote_agent_job_problem` clause that rejects `resume` mode
+    /// for unattended jobs (`schema.sql` prompt_mode/attendance parity).
+    #[test]
+    fn r4_2_unattended_online_terminal_dead_never_native_resumes() {
+        let warm = "b".repeat(40);
+        let fleet = fleet_profiles(&warm);
+        let ckpt = sample_checkpoint(Some("claude-native-r42"));
+
+        let unattended = plan_recovery(
+            "id-n252",
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt),
+            &fleet,
+            "claude",
+            Attendance::Unattended,
+            Some(&warm),
+        );
+        assert!(
+            matches!(
+                unattended,
+                RemoteRecoveryPlan::CrossHostCheckpointFailover { .. }
+            ),
+            "unattended must cross-host fail over, got {unattended:?}"
+        );
+        assert!(
+            !matches!(unattended, RemoteRecoveryPlan::SameHostNativeResume { .. }),
+            "unattended must never plan SameHostNativeResume"
+        );
+
+        let attended = plan_recovery(
+            "id-n252",
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt),
+            &fleet,
+            "claude",
+            Attendance::Attended { node: "n252" },
+            Some(&warm),
+        );
+        assert!(
+            matches!(
+                attended,
+                RemoteRecoveryPlan::SameHostNativeResume {
+                    ref node_id,
+                    ref resume_native_session_id,
+                    ..
+                } if node_id == "id-n252"
+                    && resume_native_session_id == "claude-native-r42"
+            ),
+            "attended operator must native-resume on its own node, got {attended:?}"
+        );
+
+        // Without a native session id even the attended arm falls through to
+        // cross-host failover (there is nothing to resume).
+        let ckpt_no_native = sample_checkpoint(None);
+        let attended_no_native = plan_recovery(
+            "id-n252",
+            HostHealth::Online {
+                terminal_alive: false,
+            },
+            Some(&ckpt_no_native),
+            &fleet,
+            "claude",
+            Attendance::Attended { node: "n252" },
+            Some(&warm),
+        );
+        assert!(
+            matches!(
+                attended_no_native,
+                RemoteRecoveryPlan::CrossHostCheckpointFailover { .. }
+            ),
+            "no native session means cross-host even for attended, got {attended_no_native:?}"
         );
     }
 }
