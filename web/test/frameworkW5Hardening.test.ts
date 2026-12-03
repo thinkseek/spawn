@@ -1258,3 +1258,415 @@ test("R4 ResourceStore.resetData({ revalidate: false }) arms no timer and starts
   assert.equal(clock.pendingTimers, 0);
   store.dispose();
 });
+
+// ---- R5 Round-5 ADT closure: explicit `suspended` lifecycle --------------
+//
+// Codex R4's sole remaining P1 after the R4 `revalidate` flag: the sign-out
+// wipe armed no 0ms timer, but the store had no explicit suspended state, so
+// two settlement/visibility paths could still repopulate the wiped Home while
+// React's sign-out cleanup was delayed:
+//   1. an in-flight kick()/pollTick() aborted by the wipe settles and its
+//      `.finally` / post-await re-arm schedules the poll loop again (the
+//      retained Home then fetches on the 5s fast cadence);
+//   2. a hidden tab receives the cross-tab `storage signed_out` event and
+//      then fires `visibilitychange` back to "visible" BEFORE release, and
+//      setVisibility immediately kicks a fresh cookie-200 Home read.
+// R5 adds the `suspended` ADT state that gates every scheduling/fetch entry
+// point and exits only on a fresh-session retain (registry total refcount 0),
+// `resume()`, or a revalidating `resetData({ revalidate: true })`.
+
+test("R5 ADT: an in-flight kick() cancelled by sign-out settles without re-arming the poll loop", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({
+    url: "/api/r5-kick-cancel",
+    normalize: norm,
+    topics: ["work"],
+    intervalMs: 2_000,
+  });
+  const release = handle.retain();
+
+  // The initial retain read loads and its settled kick arms the routine 2s
+  // poll.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-k-e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(clock.pendingTimers, 1);
+
+  // A fresh SSE-driven kick is in flight (call 1) when sign-out wipes.
+  store.invalidateTopics("work");
+  assert.equal(cf.calls.length, 2);
+  assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(handle.snapshot().data, null);
+  assert.equal(clock.pendingTimers, 0, "the wipe clears the armed routine poll and arms no tick");
+  assert.equal(cf.calls[1].signal.aborted, true, "the in-flight kick read is aborted");
+
+  // The aborted kick's fetch settles with AbortError; its `.finally` must
+  // not re-arm schedulePoll while the store is suspended.
+  cf.reject(1, abortError());
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(clock.pendingTimers, 0, "the cancelled kick settlement re-arms no timer");
+
+  // Far past the 2s cadence (and the production 5s fast poll): zero new
+  // fetches and the wiped data stays null.
+  clock.advance(60_000);
+  assert.equal(cf.calls.length, 2, "no poll/kick is re-armed after the cancelled kick settles");
+  assert.equal(handle.snapshot().data, null);
+  assert.equal(handle.snapshot().status, "idle");
+
+  release();
+  store.dispose();
+});
+
+test("R5 ADT: an in-flight pollTick() cancelled by sign-out settles without re-arming the poll loop", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const handle = store.register<{ n: number }>({
+    url: "/api/r5-poll-cancel",
+    normalize: norm,
+    intervalMs: 2_000,
+  });
+  const release = handle.retain();
+
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-p-e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { n: 1 });
+  assert.equal(clock.pendingTimers, 1, "the settled retain read armed the 2s poll");
+
+  // Fire the routine poll timer: pollTick starts call 1 and leaves it pending.
+  clock.advance(2_000);
+  assert.equal(cf.calls.length, 2, "the cadence timer invokes pollTick");
+  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1");
+  assert.equal(clock.pendingTimers, 0, "the fired timer cleared its slot; the poll is in flight");
+
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(handle.snapshot().data, null);
+  assert.equal(cf.calls[1].signal.aborted, true);
+  assert.equal(clock.pendingTimers, 0);
+
+  // The aborted poll settles; pollTick's post-await re-arm is gated by the
+  // suspended state.
+  cf.reject(1, abortError());
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(clock.pendingTimers, 0, "the cancelled pollTick post-await re-arm is gated");
+
+  clock.advance(60_000);
+  assert.equal(cf.calls.length, 2, "advancing past every cadence starts no new poll");
+  assert.equal(handle.snapshot().data, null);
+
+  release();
+  store.dispose();
+});
+
+test("R5 ADT: suspended retain boundary — late child retain stays silent; release-all then fresh retain recovers with recorded visibility", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(cf, clock);
+  const home = store.register<{ n: number }>({
+    url: "/api/r5-boundary-home",
+    normalize: norm,
+    intervalMs: 1_000,
+  });
+  const gate = store.register<{ n: number }>({
+    url: "/api/r5-boundary-gate",
+    normalize: norm,
+    intervalMs: 1_000,
+  });
+
+  // Home mounts and loads; its settled kick arms the 1s fast poll.
+  const releaseHome = home.retain();
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, new FakeResponse(200, { n: 11 }, { ETag: "r5-h-e1" }));
+  await flush();
+  await flush();
+  assert.deepEqual(home.snapshot().data, { n: 11 });
+  assert.equal(clock.pendingTimers, 1);
+
+  // Sign-out wipe while Home stays retained: the store enters suspension.
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(home.snapshot().data, null);
+  assert.equal(clock.pendingTimers, 0);
+
+  // Visibility and SSE transitions while suspended only RECORD state; they
+  // must not kick reads or arm cadence.
+  store.setVisibility(false);
+  assert.equal(store.isVisible, false);
+  store.setVisibility(true);
+  assert.equal(store.isVisible, true, "the real tab visibility is recorded while suspended");
+  store.setSseConnected(true);
+  assert.equal(store.isSseConnected, true, "the SSE state is recorded while suspended");
+  store.setSseConnected(false);
+  store.configureCadence("/api/r5-boundary-home", { intervalMs: 1_000 });
+  assert.equal(clock.pendingTimers, 0, "configureCadence does not re-arm while suspended");
+  assert.equal(cf.calls.length, 1, "the suspended SSE reconnect starts no fetch");
+
+  const suspendedRefresh = await home.refresh();
+  assert.equal(suspendedRefresh, null, "refresh() while suspended returns the wiped data");
+  assert.equal(cf.calls.length, 1, "suspended refresh issues no network read");
+
+  // Mid-unmount: the old signed-out shell still holds Home (refcount 1,
+  // registry total 1 > 0). A late child view retaining the second URL must
+  // keep the store suspended and its first-claim kick must be gated to zero
+  // fetches.
+  const releaseGate = gate.retain();
+  assert.equal(store.isSuspended, true, "prevTotal > 0 keeps suspension for the late child retain");
+  assert.equal(cf.calls.length, 1, "the late child retain's first kick issues zero fetches");
+  assert.equal(clock.pendingTimers, 0);
+  assert.equal(gate.snapshot().data, null);
+
+  // React finishes unmounting the whole signed-out shell: every claim drops.
+  releaseHome();
+  releaseGate();
+  assert.equal(clock.pendingTimers, 0);
+
+  // A brand-new authenticated session mounts (including loopback no-token
+  // re-login): the first retain with registry totalRefcount === 0 clears
+  // suspension and the first-claim kick fetches fresh data.
+  const releaseHome2 = home.retain();
+  assert.equal(store.isSuspended, false, "retain at total refcount 0 exits suspension");
+  assert.equal(store.isVisible, true, "recovery honors the visibility recorded while suspended");
+  assert.equal(cf.calls.length, 2, "the fresh-session retain starts exactly one fetch");
+  assert.equal(cf.calls[1].headers["cache-control"], "max-age=1", "the retain kick is a routine read");
+
+  cf.resolve(1, new FakeResponse(200, { n: 22 }, { ETag: "r5-h-e2" }));
+  await flush();
+  await flush();
+  assert.deepEqual(home.snapshot().data, { n: 22 });
+  assert.equal(home.snapshot().etag, "r5-h-e2");
+  assert.equal(clock.pendingTimers, 1, "the settled recovery read re-arms the poll loop");
+
+  // The recorded isVisible === true (and SSE disconnected) selects the fast
+  // 1s cadence rather than the 60s hidden cadence.
+  clock.advance(999);
+  assert.equal(cf.calls.length, 2, "the fast cadence has not fired at 999ms");
+  clock.advance(1);
+  assert.equal(cf.calls.length, 3, "the fast poll fires at the recorded visible cadence");
+
+  cf.resolve(2, new FakeResponse(200, { n: 23 }));
+  await flush();
+  await flush();
+  assert.deepEqual(home.snapshot().data, { n: 23 });
+
+  releaseHome2();
+  store.dispose();
+});
+
+test("R5 ADT: resume() and resetData({ revalidate: true }) clear suspension and revalidate cleanly", async () => {
+  // Phase A: explicit resume() while the signed-out consumer is still held.
+  {
+    const clock = new ManualClock();
+    const cf = new ControlledFetch();
+    const store = makeStore(cf, clock);
+    const handle = store.register<{ n: number }>({
+      url: "/api/r5-resume",
+      normalize: norm,
+      intervalMs: 1_000,
+    });
+    const release = handle.retain();
+
+    cf.resolve(0, new FakeResponse(200, { n: 1 }, { ETag: "r5-resume-e1" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 1 });
+    assert.equal(clock.pendingTimers, 1);
+
+    store.resetData({ revalidate: false });
+    assert.equal(store.isSuspended, true);
+    assert.equal(clock.pendingTimers, 0);
+    assert.equal(cf.calls.length, 1);
+
+    // resume() clears suspension and immediately fresh-kicks every held entry.
+    store.resume();
+    assert.equal(store.isSuspended, false);
+    assert.equal(cf.calls.length, 2, "resume() starts one fresh revalidation");
+    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+
+    cf.resolve(1, new FakeResponse(200, { n: 7 }, { ETag: "r5-resume-e7" }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 7 });
+    assert.equal(handle.snapshot().etag, "r5-resume-e7");
+    assert.equal(clock.pendingTimers, 1, "the resumed read re-arms the poll loop");
+
+    // resume() is a no-op once active (no duplicate kick).
+    store.resume();
+    assert.equal(cf.calls.length, 2);
+
+    release();
+    store.dispose();
+  }
+
+  // Phase B: a later credential-update epoch (revalidate: true) clears the
+  // suspension left by the sign-out and arms the deferred 0ms fresh read.
+  {
+    const clock = new ManualClock();
+    const cf = new ControlledFetch();
+    const store = makeStore(cf, clock);
+    const handle = store.register<{ n: number }>({
+      url: "/api/r5-revalidate-true",
+      normalize: norm,
+      intervalMs: 1_000,
+    });
+    const release = handle.retain();
+
+    cf.resolve(0, new FakeResponse(200, { n: 1 }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 1 });
+    assert.equal(clock.pendingTimers, 1);
+
+    store.resetData({ revalidate: false });
+    assert.equal(store.isSuspended, true);
+    assert.equal(clock.pendingTimers, 0);
+
+    store.resetData({ revalidate: true });
+    assert.equal(store.isSuspended, false, "a revalidating epoch exits suspension");
+    assert.equal(clock.pendingTimers, 1, "the revalidating epoch arms exactly one 0ms timer");
+    assert.equal(cf.calls.length, 1, "reset itself starts no fetch");
+
+    clock.advance(0);
+    assert.equal(cf.calls.length, 2, "the 0ms tick fires the trailing fresh read");
+    assert.equal(cf.calls[1].headers["cache-control"], "no-cache");
+
+    cf.resolve(1, new FakeResponse(200, { n: 9 }));
+    await flush();
+    await flush();
+    assert.deepEqual(handle.snapshot().data, { n: 9 });
+    assert.equal(clock.pendingTimers, 1);
+
+    release();
+    store.dispose();
+  }
+});
+
+// ---- R5 E2E: the visibility-return leg through the REAL bridge -----------
+
+interface R5VisibilityEnv {
+  env: R3IntegrationEnv;
+  doc: EventTarget & { visibilityState: string };
+  appStore: ResourceStore;
+}
+
+/** Build the hidden-tab visibility scenario on the real api.ts singleton and
+ *  a real evaluation of appStore.ts. The shared R3 harness already imported
+ *  api/appStore without a global `document` (plain Node), so the canonical
+ *  bridge installed no visibilitychange listener. We install a minimal
+ *  document and load the REAL appStore module through a cache-busting URL:
+ *  its bridge runs the exact appStore.ts wiring against that document while
+ *  sharing the cached api.ts / live / reads singletons and the cookie-200
+ *  /api/home fetch router. */
+async function getR5VisibilityEnv(): Promise<R5VisibilityEnv> {
+  const env = await getR3IntegrationEnv();
+  const doc = new EventTarget() as EventTarget & { visibilityState: string };
+  Object.defineProperty(doc, "visibilityState", {
+    value: "visible",
+    configurable: true,
+    writable: true,
+  });
+  (globalThis as Record<string, unknown>).document = doc;
+  const appStoreUrl = new URL("../src/appStore.ts", import.meta.url);
+  appStoreUrl.searchParams.set("r5", "visibility");
+  const r5Module = (await import(appStoreUrl.href)) as typeof import("../src/appStore.ts");
+  return { env, doc, appStore: r5Module.appStore };
+}
+
+test("R5 ADT E2E: hidden tab -> cross-tab signed_out -> visibility visible before cleanup keeps Home null with zero post-wipe fetches", async () => {
+  const { env, doc, appStore } = await getR5VisibilityEnv();
+  const { api, win, HOME_URL, realWait } = env;
+
+  // The tab is hidden before the sign-out (the Codex ordering).
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(appStore.isVisible, false);
+
+  env.resetHomeCalls();
+  // An authenticated session (the mock /api/home answers 200 with the Home
+  // fixture, standing in for the still-valid device cookie in production).
+  api.setServeToken("r5-vis-cross-tab-token");
+
+  const releaseHome = appStore.retain(HOME_URL);
+  try {
+    const deadline = Date.now() + 3_000;
+    while (appStore.getSnapshot(HOME_URL).data === null) {
+      if (Date.now() > deadline) throw new Error("R5 visibility harness: Home fixture never folded");
+      await realWait(10);
+    }
+    assert.ok(appStore.getSnapshot(HOME_URL).data !== null, "pre-sign-out Home loads the fixture");
+    // Settle the retain read's finally and let the hidden 60s poll arm on a
+    // REAL timer.
+    await flush();
+    await realWait(60);
+    assert.equal(appStore.isVisible, false, "the hidden visibility value is recorded");
+    const homeBefore = env.homeCalls.length;
+    assert.ok(homeBefore >= 1, "the retained Home fetched at least once before sign-out");
+
+    // Exact cross-tab sign-out event delivered to this tab while Home is
+    // still retained (React's sign-out cleanup is delayed).
+    const event = new Event("storage");
+    Object.defineProperty(event, "key", { value: "spawn.serve.token" });
+    Object.defineProperty(event, "newValue", { value: null });
+    Object.defineProperty(event, "oldValue", { value: "r5-vis-cross-tab-token" });
+    win.dispatchEvent(event);
+
+    assert.equal(api.live.status.state, "idle", "the storage handler stops SSE first");
+    assert.equal(appStore.isSuspended, true, "the signed_out epoch suspends the real appStore");
+    assert.equal(appStore.getSnapshot(HOME_URL).data, null, "the signed-out wipe is synchronous");
+    assert.equal(env.homeCalls.length, homeBefore, "the storage dispatch starts no Home read");
+
+    // THE Codex R4 residual trigger: the user returns to the tab BEFORE
+    // React releases Home. The real bridge must record visible but the
+    // suspended ADT must suppress the immediate fresh kick.
+    doc.visibilityState = "visible";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(appStore.isVisible, true, "real tab visibility is preserved on the TokenGate");
+    assert.equal(appStore.isSuspended, true, "visibility return does not exit suspension");
+
+    // Drain real timers and microtasks well past any immediate kick; the
+    // forbidden visibility kick would have issued its /api/home fetch
+    // synchronously inside the dispatch and repopulated after settling.
+    await flush();
+    await realWait(250);
+    assert.equal(
+      env.homeCalls.length,
+      homeBefore,
+      "zero post-wipe Home fetches after visibility returns to visible",
+    );
+    assert.equal(
+      appStore.getSnapshot(HOME_URL).data,
+      null,
+      "Home snapshot stays null while still retained after the visibility return",
+    );
+
+    // Only now does React unmount and release the Home consumer.
+    releaseHome();
+    await flush();
+    await realWait(120);
+    assert.equal(env.homeCalls.length, homeBefore, "zero Home fetches after the late release");
+    assert.equal(
+      appStore.getSnapshot(HOME_URL).data,
+      null,
+      "Home snapshot stays null after the late release",
+    );
+    assert.equal(appStore.isSuspended, true, "a plain release does not clear suspension");
+  } finally {
+    releaseHome();
+    appStore.dispose();
+    api.live.stop();
+    await realWait(40);
+  }
+});

@@ -69,7 +69,10 @@ export function ensureAppStoreBridge(): void {
       // stops live BEFORE advancing the auth epoch, so this status lands
       // while the old Home consumer is still retained; a kick here produced a
       // cookie-authenticated 200 Home read that repopulated the wiped cache
-      // before React released Home.
+      // before React released Home. R5 ADT closure: even if a status (or a
+      // visibilitychange back to visible) races the wipe, the store's explicit
+      // `suspended` state gates every kick/poll entry point until a fresh
+      // session mounts or a credential-update epoch arrives.
       const stopLike =
         signal.status.state === "paused" ||
         signal.status.state === "unauthorized" ||
@@ -91,13 +94,23 @@ export function ensureAppStoreBridge(): void {
   // store snapshot, ETag and optimistic overlay here too (P1-1: the old
   // cached Home/task-gate data and mutation overlays survived sign-out and
   // could be painted for the next session). The epoch reason decides the
-  // trailing revalidation: a real sign-out ("signed_out") wipes with
-  // revalidate:false so retained entries arm NO 0ms read — the R4 late-
-  // cleanup race (the timer firing before React releases Home and a
-  // cookie-200 repopulating the wipe) is closed at the store. Token swaps
-  // and cookie binds ("updated", incl. setServeToken(null, { keepLive: true })
-  // and cross-tab token_updated) keep the 0ms trailing fresh read so mounted
-  // views reload through the new credential/cookie without a page reload.
+  // trailing revalidation AND the store lifecycle:
+  //  - credential updates ("updated": token swaps, cookie binds incl.
+  //    setServeToken(null, { keepLive: true }), cross-tab token_updated) are
+  //    the ONLY epochs that arm resetData()'s deferred 0ms revalidation
+  //    timer for mounted views, so they reload through the new credential /
+  //    cookie without a page reload;
+  //  - a real sign-out ("signed_out": same-tab clear, cross-tab storage
+  //    event, logoutCurrentDevice) wipes with revalidate:false and puts the
+  //    ResourceStore into its explicit `suspended` ADT state: no deferred
+  //    timer, and every kick/poll/visibility/SSE/refresh entry point is
+  //    gated — including settlements of the reads the wipe aborted and a
+  //    hidden-tab visibilitychange returning to visible. Suspension ends
+  //    only when a brand-new session mounts (retain with the registry-wide
+  //    refcount at 0 — incl. loopback no-token re-login), via resume(), or
+  //    via a later credential-update epoch (revalidate:true). This is the
+  //    permanent closure of the R4 late-cleanup race (the 0ms tick firing
+  //    before React releases Home and a cookie-200 repopulating the wipe).
   subscribeAuthEpoch((_epoch, reason) => {
     appStore.resetData({ revalidate: reason !== "signed_out" });
   });
