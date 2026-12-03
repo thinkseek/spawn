@@ -37,6 +37,17 @@
         "blackbox"
       ],
       "sha256": "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d"
+    },
+    {
+      "name": "rust-latency-bench-probe",
+      "kind": "executable",
+      "entrypoint": "specs/pipelines/plugins/rust-latency-bench.sh",
+      "capabilities": [
+        "cargo",
+        "bench",
+        "metric"
+      ],
+      "sha256": "2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727"
     }
   ],
   "policies": {
@@ -304,15 +315,9 @@
         "RUSTUP_TOOLCHAIN": "1.95.0"
       },
       "action": {
-        "kind": "command",
-        "argv": [
-          "cargo",
-          "bench",
-          "--workspace",
-          "--no-run",
-          "--offline",
-          "--locked"
-        ]
+        "kind": "plugin",
+        "plugin": "rust-latency-bench-probe",
+        "args": []
       },
       "policy": [
         {

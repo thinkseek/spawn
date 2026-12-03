@@ -100,15 +100,53 @@ for spec in "$ROOT"/specs/pipelines/*.pipeline; do
     pipeline_count=$((pipeline_count + 1))
 done
 
-# Reverse orphan scan: every committed Pipeline IR golden must have a matching
-# source spec. A golden left behind after a spec rename/delete is drift even
-# though the forward compile loop never visits it.
+# Reverse orphan scan: every entry in the committed Pipeline IR directory
+# must be a real `<stem>.ir.json` golden with a matching source spec. The
+# scan covers BOTH the ordinary `"$PIPELINE_GEN_DIR"/*` glob and the dotfile
+# `"$PIPELINE_GEN_DIR"/.*` glob so hidden orphans (e.g. `.orphan.ir.json`)
+# cannot hide. With nullglob off, an unmatched glob stays literal and is
+# skipped only when the path neither exists nor is a symlink; the `[ -L ]`
+# test is deliberately preserved so a DANGLING symlink
+# (`dead.ir.json -> /nonexistent`, for which `[ -e ]` is false but `[ -L ]`
+# is true) is caught and fails closed instead of being skipped.
+PIPELINE_GEN_DIR="$ROOT/specs/generated/pipelines"
+PIPELINE_SRC_DIR="$ROOT/specs/pipelines"
 orphan_count=0
-for ir in "$ROOT"/specs/generated/pipelines/*.ir.json; do
-    [ -e "$ir" ] || continue
-    stem=$(basename "$ir" .ir.json)
-    if [ ! -f "$ROOT/specs/pipelines/$stem.pipeline" ]; then
-        die "orphaned Pipeline IR golden: $ir has no matching $ROOT/specs/pipelines/$stem.pipeline (restore the source spec or remove the stale golden)"
+for g in "$PIPELINE_GEN_DIR"/* "$PIPELINE_GEN_DIR"/.*; do
+    base=$(basename "$g")
+    # The `.*` glob always yields `.` and `..`; skip only those two entries.
+    if [ "$base" = "." ] || [ "$base" = ".." ]; then
+        continue
+    fi
+    # Skip an unmatched glob pattern (literal path with no directory entry).
+    if [ ! -e "$g" ] && [ ! -L "$g" ]; then
+        continue
+    fi
+    # A symlink whose target is missing is a dangling orphan -> fail closed.
+    if [ -L "$g" ] && [ ! -e "$g" ]; then
+        link_target=$(readlink "$g" 2>/dev/null || printf '?')
+        die "dangling symlink in Pipeline IR directory: $g -> $link_target (remove the stale symlink or restore its target)"
+    fi
+    # Any hidden dotfile/dot-entry is not a committed golden.
+    case "$base" in
+        .*)
+            die "hidden entry in Pipeline IR directory is not a committed golden: $g (remove it or rename it to <stem>.ir.json)"
+            ;;
+    esac
+    # Only `<stem>.ir.json` entries are allowed; anything else (including
+    # non-JSON regular files and symlinks) is an orphan.
+    case "$base" in
+        *.ir.json) ;;
+        *)
+            die "unexpected non-IR entry in Pipeline IR directory: $g (only <stem>.ir.json goldens are allowed)"
+            ;;
+    esac
+    if [ ! -f "$g" ]; then
+        die "Pipeline IR entry is not a regular file: $g"
+    fi
+    stem=${base%.ir.json}
+    if [ ! -f "$PIPELINE_SRC_DIR/$stem.pipeline" ]; then
+        die "orphaned Pipeline IR golden: $g has no matching $PIPELINE_SRC_DIR/$stem.pipeline (restore the source spec or remove the stale golden)"
     fi
     orphan_count=$((orphan_count + 1))
 done

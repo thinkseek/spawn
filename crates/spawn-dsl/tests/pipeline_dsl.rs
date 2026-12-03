@@ -335,8 +335,10 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             path: "rsi/scenarios/check-tests.sh".to_string()
         }
     );
-    // The latency bench stage now runs a real cargo command (no unknown
-    // builtin) and keeps the p99 baseline-ratio guard.
+    // Round 3: the latency bench stage is driven by the pinned POSIX plugin
+    // `rust-latency-bench-probe` (the script runs the locked offline
+    // `cargo bench --workspace --no-run` compile probe and emits
+    // `METRIC p99_ms <positive-ms>`); the p99 baseline-ratio guard is kept.
     let bench = rust
         .ir
         .stages
@@ -345,15 +347,9 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
         .expect("bench stage");
     assert_eq!(
         bench.action,
-        ActionIr::Command {
-            argv: vec![
-                "cargo".to_string(),
-                "bench".to_string(),
-                "--workspace".to_string(),
-                "--no-run".to_string(),
-                "--offline".to_string(),
-                "--locked".to_string(),
-            ]
+        ActionIr::Plugin {
+            plugin: "rust-latency-bench-probe".to_string(),
+            args: vec![]
         }
     );
     assert!(matches!(
@@ -364,6 +360,29 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             value
         } if m == "p99_ms" && (value - 1.10).abs() < 1e-12
     ));
+    let latency_plugin = rust
+        .ir
+        .plugins
+        .iter()
+        .find(|p| p.name == "rust-latency-bench-probe")
+        .expect("latency bench plugin");
+    assert_eq!(latency_plugin.kind, PluginKindIr::Executable);
+    assert_eq!(
+        latency_plugin.entrypoint,
+        "specs/pipelines/plugins/rust-latency-bench.sh"
+    );
+    assert_eq!(
+        latency_plugin.capabilities,
+        vec![
+            "cargo".to_string(),
+            "bench".to_string(),
+            "metric".to_string()
+        ]
+    );
+    assert_eq!(
+        latency_plugin.sha256.as_deref(),
+        Some("2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727")
+    );
     // Real SHA-256 pins survive lowering.
     let clippy_plugin = rust
         .ir
@@ -1824,30 +1843,137 @@ fn r2_http_judge_rejects_sha256_pin() {
 
 #[test]
 fn r2_http_judge_ssrf_blocklist_is_fail_closed() {
-    // Every target below is a loopback / special-range / obfuscated literal
-    // that the compile-time SSRF contract must reject before any IR is emitted.
-    let blocked = [
+    // Canonical special-range literals are classified against the SSRF
+    // blocklist and rejected with the SSRF contract diagnostic.
+    let blocked_canonical = [
         "http://127.0.0.1:18091/x",
         "http://localhost:8080/x",
         "http://foo.localhost/x",
-        "http://2130706433/x",         // decimal integer == 127.0.0.1
-        "http://0177.0.0.1/x",         // leading-zero octal first component
-        "http://0x7f000001/x",         // hex integer == 127.0.0.1
-        "http://[::1]/x",              // IPv6 loopback
-        "http://[::]/x",               // IPv6 unspecified
-        "http://[fe80::1]/x",          // link-local
-        "http://[fc00::1]/x",          // unique-local
-        "http://[ff00::1]/x",          // multicast
-        "http://[::ffff:127.0.0.1]/x", // IPv4-mapped loopback
-        "http://[::ffff:7f00:1]/x",    // mapped loopback in hex groups
-        "http://169.254.1.1/x",        // link-local IPv4
-        "http://0.0.0.0/x",            // this-network / unspecified
-        "http://224.0.0.1/x",          // multicast
-        "http://255.255.255.255/x",    // limited broadcast
+        "http://[::1]/x",           // IPv6 loopback
+        "http://[::]/x",            // IPv6 unspecified
+        "http://[fe80::1]/x",       // link-local
+        "http://[fc00::1]/x",       // unique-local
+        "http://[ff00::1]/x",       // multicast
+        "http://169.254.1.1/x",     // link-local IPv4
+        "http://0.0.0.0/x",         // this-network / unspecified
+        "http://224.0.0.1/x",       // multicast
+        "http://255.255.255.255/x", // limited broadcast
     ];
-    for url in blocked {
+    for url in blocked_canonical {
         let src = http_judge_pipeline(url, "");
         assert_rejected(&src, "blocked by the SSRF contract");
+    }
+
+    // Obfuscated/non-canonical spellings of loopback addresses are rejected
+    // by the Round 3 strict-canonicalization teeth (the diagnostic is the
+    // canonical-literal rejection, not the range classifier).
+    let blocked_obfuscated = [
+        ("http://2130706433/x", "non-canonical/obfuscated"), // decimal integer == 127.0.0.1
+        ("http://0177.0.0.1/x", "non-canonical/obfuscated"), // leading-zero octal first component
+        ("http://0x7f000001/x", "non-canonical/obfuscated"), // hex integer == 127.0.0.1
+        ("http://[::ffff:127.0.0.1]/x", "IPv4-mapped or"),   // IPv4-mapped loopback
+        ("http://[::ffff:7f00:1]/x", "IPv4-mapped or"),      // mapped loopback in hex groups
+    ];
+    for (url, needle) in blocked_obfuscated {
+        let src = http_judge_pipeline(url, "");
+        assert_rejected(&src, needle);
+    }
+}
+
+#[test]
+fn r3_http_judge_rejects_all_obfuscated_ip_literals_unconditionally() {
+    // Round 3 Codex R2 P1: every non-canonical IPv4 spelling and every
+    // IPv4-mapped/compatible IPv6 spelling is rejected regardless of the
+    // embedded address — including public/documentation addresses such as
+    // 192.0.2.10 (TEST-NET-1), which the lenient R2 parser normalized and
+    // allowed.
+    let obfuscated_v4 = [
+        "http://3221225994",          // single decimal integer == 192.0.2.10
+        "http://0300.0000.0002.0012", // leading-zero octal octets == 192.0.2.10
+        "http://0xc000020a",          // single hex integer == 192.0.2.10
+        "http://192.0.522",           // shortened 3-part form (last = 16-bit)
+        "http://192.0.2.10.9",        // five dotted components
+        "http://0xc0.0x00.0x02.0x0a", // per-octet hex
+        "http://0300.0.2.10",         // mixed leading-zero octal first octet
+    ];
+    for url in obfuscated_v4 {
+        let src = http_judge_pipeline(url, "");
+        let err = expect_compile_err(&src);
+        assert!(
+            err.message
+                .contains("non-canonical/obfuscated IPv4 literal"),
+            "obfuscated IPv4 `{url}` must be rejected as non-canonical, got: {}",
+            err.message
+        );
+    }
+
+    let embedded_v6 = [
+        "http://[::ffff:192.0.2.10]", // IPv4-mapped, dotted embedded v4
+        "http://[::ffff:c000:20a]",   // IPv4-mapped, hex-group embedded v4
+        "http://[::ffff:c000:020a]",  // IPv4-mapped, padded hex groups
+        "http://[::192.0.2.10]",      // IPv4-compatible, dotted embedded v4
+    ];
+    for url in embedded_v6 {
+        let src = http_judge_pipeline(url, "");
+        let err = expect_compile_err(&src);
+        assert!(
+            err.message
+                .contains("IPv4-mapped or IPv4-compatible IPv6 literal"),
+            "embedded IPv6 `{url}` must be rejected unconditionally, got: {}",
+            err.message
+        );
+    }
+
+    // Canonical forms that the contract explicitly allows must still compile.
+    for url in [
+        "http://10.0.0.5",
+        "http://10.0.0.5:8080/judge",
+        "http://192.168.1.10/judge",
+        "https://judge.spawn.internal/v1/...",
+        "https://judge.spawn.internal/v1/bundle-size",
+    ] {
+        let src = http_judge_pipeline(url, "");
+        compile_pipeline(&src)
+            .unwrap_or_else(|err| panic!("canonical/allowlisted host `{url}` must compile: {err}"));
+    }
+}
+
+#[test]
+fn r3_cli_http_judge_obfuscated_literals_exit_1() {
+    // End-to-end CLI teeth: each Codex-listed obfuscated literal makes
+    // `pipeline compile` exit 1 (compile-class failure), never 0/2.
+    let sandbox = CliSandbox::new();
+    let out = sandbox.path("out");
+    let out_s = out.display().to_string();
+    let urls = [
+        "http://3221225994",
+        "http://0300.0000.0002.0012",
+        "http://0xc000020a",
+        "http://[::ffff:192.0.2.10]",
+        "http://[::ffff:c000:20a]",
+        "http://[::192.0.2.10]",
+    ];
+    for (i, url) in urls.iter().enumerate() {
+        let spec = sandbox.write(&format!("obf-{i}.pipeline"), &http_judge_pipeline(url, ""));
+        let spec_s = spec.display().to_string();
+        let run = run_cli(&[
+            "pipeline",
+            "compile",
+            spec_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "obfuscated `{url}` must exit 1; stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("http_judge"),
+            "diagnostic must name http_judge for `{url}`: {stderr}"
+        );
     }
 }
 
@@ -2073,43 +2199,323 @@ fn r2_lexer_and_checker_caps_are_enforced() {
 }
 
 #[test]
-fn r2_cli_missing_spec_exits_1_and_directory_spec_exits_2() {
+fn r3_cli_missing_spec_and_directory_exit_2_invalid_compile_exit_1() {
+    // Round 3 Codex R2 P1 (#2): a read failure on the INPUT `.pipeline`
+    // path is a usage/I/O error -> exit 2 for BOTH `pipeline compile` and
+    // `pipeline check`, including NotFound (missing file), IsADirectory
+    // (directory path), and PermissionDenied. A source that reads but fails
+    // compilation is a compile-class failure -> exit 1.
     let sandbox = CliSandbox::new();
     let out = sandbox.path("out");
     let out_s = out.display().to_string();
 
     let missing = sandbox.path("does-not-exist.pipeline");
     let missing_s = missing.display().to_string();
-    let missing_run = run_cli(&[
-        "pipeline",
-        "compile",
-        missing_s.as_str(),
-        "--out-dir",
-        out_s.as_str(),
-    ]);
-    assert_eq!(missing_run.status.code(), Some(1));
-    let missing_err = String::from_utf8_lossy(&missing_run.stderr);
-    assert!(
-        missing_err.contains("drift: missing"),
-        "missing spec must be a drift-class exit 1: {missing_err}"
-    );
+    for subcommand in ["compile", "check"] {
+        let missing_run = run_cli(&[
+            "pipeline",
+            subcommand,
+            missing_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert_eq!(
+            missing_run.status.code(),
+            Some(2),
+            "missing spec under `pipeline {subcommand}` must map to exit 2: {}",
+            String::from_utf8_lossy(&missing_run.stderr)
+        );
+        let missing_err = String::from_utf8_lossy(&missing_run.stderr);
+        assert!(
+            missing_err.contains("failed to read"),
+            "missing spec must report a source read failure: {missing_err}"
+        );
+    }
 
     // Passing a directory as the spec is a hard IO fault -> exit 2.
     let dir_spec = sandbox.path(".");
     let dir_s = dir_spec.display().to_string();
-    let dir_run = run_cli(&[
+    for subcommand in ["compile", "check"] {
+        let dir_run = run_cli(&[
+            "pipeline",
+            subcommand,
+            dir_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert_eq!(
+            dir_run.status.code(),
+            Some(2),
+            "directory spec under `pipeline {subcommand}` must map to exit 2: {}",
+            String::from_utf8_lossy(&dir_run.stderr)
+        );
+        let dir_err = String::from_utf8_lossy(&dir_run.stderr);
+        assert!(
+            dir_err.contains("failed to read"),
+            "directory spec must map to exit 2 read failure: {dir_err}"
+        );
+    }
+
+    // An existing, readable but invalid spec compiles-fails -> exit 1 for
+    // both subcommands (check compiles before comparing goldens).
+    let invalid = sandbox.write(
+        "invalid.pipeline",
+        r#"
+pipeline "invalid" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"]; min_sandbox = "strict";
+        require_static_audit = false; forbid_empty_tests = false; max_timeout_s = 10;
+    }
+    stage "a" { kind = "build"; timeout_s = 1; action = builtin("unknown-builtin"); }
+}
+"#,
+    );
+    let invalid_s = invalid.display().to_string();
+    for subcommand in ["compile", "check"] {
+        let invalid_run = run_cli(&[
+            "pipeline",
+            subcommand,
+            invalid_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ]);
+        assert_eq!(
+            invalid_run.status.code(),
+            Some(1),
+            "invalid spec under `pipeline {subcommand}` must exit 1: {}",
+            String::from_utf8_lossy(&invalid_run.stderr)
+        );
+    }
+}
+
+#[test]
+fn r3_floor_both_flags_audit_only_still_requires_verification_stage() {
+    // Round 3 Codex R2 P1 (#1): the `require_static_audit` success branch
+    // used to `return Ok(())`, so `forbid_empty_tests` never ran when both
+    // flags were true. A pipeline with BOTH flags true and exactly one fully
+    // conforming, unconditional `static_audit` stage must still fail compile
+    // with the `forbid_empty_tests` verification-stage diagnostic (CLI rc1).
+    let audit_only = r#"
+pipeline "r3-audit-only" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "strict";
+        require_static_audit = true;
+        forbid_empty_tests = true;
+        max_timeout_s = 3600;
+    }
+    stage "rust-static-audit" {
+        kind = "static_audit";
+        timeout_s = 300;
+        concurrency = "serial";
+        action = builtin("static_audit");
+    }
+}
+"#;
+    assert_rejected(
+        audit_only,
+        "forbid_empty_tests = true requires at least one verification stage",
+    );
+
+    // End-to-end CLI teeth: compile exits 1 with the floor diagnostic.
+    let sandbox = CliSandbox::new();
+    let spec = sandbox.write("audit-only.pipeline", audit_only);
+    let out = sandbox.path("out");
+    let run = run_cli(&[
         "pipeline",
         "compile",
-        dir_s.as_str(),
+        spec.display().to_string().as_str(),
+        "--out-dir",
+        out.display().to_string().as_str(),
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("requires at least one verification stage"),
+        "CLI must surface the forbid_empty_tests error: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Control: adding a verification scenario satisfies BOTH flags and compiles,
+    // proving the new fall-through enforces the empty-tests tooth rather than
+    // rejecting audit-only documents wholesale.
+    let with_verification = r#"
+pipeline "r3-audit-with-tests" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "strict";
+        require_static_audit = true;
+        forbid_empty_tests = true;
+        max_timeout_s = 3600;
+    }
+    stage "rust-static-audit" {
+        kind = "static_audit";
+        timeout_s = 300;
+        concurrency = "serial";
+        action = builtin("static_audit");
+    }
+    stage "rust-tests" {
+        kind = "scenario";
+        timeout_s = 30;
+        depends_on = ["rust-static-audit"];
+        action = builtin("ok");
+    }
+}
+"#;
+    compile_pipeline(with_verification)
+        .expect("a conforming audit plus a scenario satisfies both floor flags");
+}
+
+#[test]
+fn r3_cli_golden_artifact_check_drift_vs_hard_io() {
+    // Round 3 Codex R2 P1 (#3): `pipeline check` maps a missing/mismatched
+    // `<stem>.ir.json` golden to exit 1 (drift), but ANY other read failure
+    // (the golden path is a directory, permission denied, ...) is a hard I/O
+    // fault -> exit 2.
+    let sandbox = CliSandbox::new();
+    let src = r#"
+pipeline "r3-golden-io" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = false;
+        max_timeout_s = 600;
+    }
+    stage "only" { kind = "build"; timeout_s = 30; action = builtin("ok"); }
+}
+"#;
+    let spec = sandbox.write("r3-golden-io.pipeline", src);
+    let spec_s = spec.display().to_string();
+    let out = sandbox.path("out");
+    let out_s = out.display().to_string();
+    let artifact = out.join("r3-golden-io.ir.json");
+    let check = || {
+        run_cli(&[
+            "pipeline",
+            "check",
+            spec_s.as_str(),
+            "--out-dir",
+            out_s.as_str(),
+        ])
+    };
+
+    // Case 1: missing `.ir.json` golden -> rc1 with a `drift: missing` line.
+    let missing = check();
+    assert_eq!(missing.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(err.contains("drift: missing"), "missing golden: {err}");
+
+    // Materialize the golden with a successful compile.
+    let compile = run_cli(&[
+        "pipeline",
+        "compile",
+        spec_s.as_str(),
         "--out-dir",
         out_s.as_str(),
     ]);
-    assert_eq!(dir_run.status.code(), Some(2));
-    let dir_err = String::from_utf8_lossy(&dir_run.stderr);
     assert!(
-        dir_err.contains("failed to read"),
-        "directory spec must map to exit 2 read failure: {dir_err}"
+        compile.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
     );
+    assert!(artifact.is_file(), "compile must write the golden artifact");
+
+    // Case 2: mismatched golden contents -> rc1 with a `drift ... differs` line.
+    fs::write(&artifact, "{}\n").expect("corrupt golden");
+    let mismatch = check();
+    assert_eq!(mismatch.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        err.contains("drift") && err.contains("differs"),
+        "mismatched golden must report drift/differs: {err}"
+    );
+
+    // Case 3: an existing DIRECTORY at the `<stem>.ir.json` path -> hard I/O
+    // -> rc2 (IsADirectory is not NotFound).
+    fs::remove_file(&artifact).expect("remove file golden");
+    fs::create_dir_all(&artifact).expect("create directory at golden path");
+    let dir_golden = check();
+    assert_eq!(dir_golden.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&dir_golden.stderr);
+    assert!(
+        err.contains("failed to read golden artifact"),
+        "directory golden must be a hard I/O exit 2: {err}"
+    );
+    fs::remove_dir(&artifact).expect("remove the directory-at-golden-path");
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_cli_golden_unreadable_artifact_exit_2_when_not_root() {
+    // Case 4: a `chmod 000` golden is unreadable by the test user -> rc2
+    // (PermissionDenied is a hard I/O fault, not drift). When the suite runs
+    // as root (CAP_DAC_OVERRIDE bypasses mode bits) the case is skipped; the
+    // directory case in `r3_cli_golden_artifact_check_drift_vs_hard_io` still
+    // pins the exit-2 mapping for non-NotFound read errors.
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = CliSandbox::new();
+    let src = r#"
+pipeline "r3-unread" version 1 {
+    trust_floor {
+        protected_paths = ["crates/"];
+        min_sandbox = "build";
+        require_static_audit = false;
+        forbid_empty_tests = false;
+        max_timeout_s = 600;
+    }
+    stage "only" { kind = "build"; timeout_s = 30; action = builtin("ok"); }
+}
+"#;
+    let spec = sandbox.write("r3-unread.pipeline", src);
+    let spec_s = spec.display().to_string();
+    let out = sandbox.path("out");
+    let out_s = out.display().to_string();
+    let artifact = out.join("r3-unread.ir.json");
+
+    let compile = run_cli(&[
+        "pipeline",
+        "compile",
+        spec_s.as_str(),
+        "--out-dir",
+        out_s.as_str(),
+    ]);
+    assert!(
+        compile.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let mut perms = fs::metadata(&artifact).expect("stat golden").permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&artifact, perms).expect("chmod 000 golden");
+
+    if fs::read_to_string(&artifact).is_ok() {
+        // Running with privileges that bypass DAC mode bits (root): restore
+        // and skip the permission assertion.
+        let mut perms = fs::metadata(&artifact).expect("stat golden").permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&artifact, perms).expect("restore golden mode");
+        return;
+    }
+
+    let run = run_cli(&[
+        "pipeline",
+        "check",
+        spec_s.as_str(),
+        "--out-dir",
+        out_s.as_str(),
+    ]);
+    assert_eq!(run.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        err.contains("failed to read golden artifact"),
+        "unreadable golden must be a hard I/O exit 2: {err}"
+    );
+
+    let mut perms = fs::metadata(&artifact).expect("stat golden").permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&artifact, perms).expect("restore golden mode");
 }
 
 #[test]
@@ -2139,6 +2545,10 @@ fn r2_committed_plugin_sha_pins_match_disk_sha256sum() {
         (
             "specs/pipelines/plugins/rust-hot-reload.sh",
             "b39886f69e573c2df81196e8a6385a2f83dc5f15d58c631e266e81aa05712264",
+        ),
+        (
+            "specs/pipelines/plugins/rust-latency-bench.sh",
+            "2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727",
         ),
     ];
     for (rel, expected) in cases {
