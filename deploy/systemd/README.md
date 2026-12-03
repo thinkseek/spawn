@@ -332,37 +332,77 @@ The stop action differs by mode:
   that line and dies with the owner-hold sentence appended, and the
   deploy keeps exactly two `check_env_file "$live/spawn.env"` call
   sites (the early startup gate and the top of `hold_landings`).
-  `--get` is the lenient historical reader: the same regular-file
-  guard, then one trailing CR stripped, leading whitespace skipped,
-  blank/`#` lines skipped, an optional `export[ \t]+` removed, the exact
-  `<key>=` prefix matched, matching outer quotes unwrapped when the
-  value is at least two characters, last match wins; it emits exactly
-  two NUL tokens `1\0<value>\0` or `0\0\0` and exits 0 even for a
-  missing/FIFO file, so `read_env_var_from_file` (which reads the tokens
-  with `IFS= read -r -d ''` over FD 3) can never hang on a swapped FIFO
-  and the R8 interior-CR tooth `SPAWN_INTEGRATE_DRAIN_SECS='2\r0'`
-  still returns the preserved `2<CR>0`.
-  For `--dump` and `--exec` the key policy is stricter than the grammar:
-  a key is accepted only when it matches `^[A-Z][A-Z0-9_]*$` or is one
-  of the five standard lowercase POSIX proxies `http_proxy`,
-  `https_proxy`, `no_proxy`, `all_proxy`, `ftp_proxy`. This permanently
-  blocks `verdict_file`, `_lce_*`, `spawn_env_loaded`,
-  `spawn_env_failed`, `live`, `missions` and every other lowercase
-  script variable. An explicit reject set also names the Bash
-  special/readonly/integer and deploy uppercase globals — including
-  `PROG`, `HOLD_BIN`, `SPAWN_CONTROLLER_PIN_PID`, `IFS`, `BASH_ENV`,
-  `ENV`, `UID`, `SECONDS`, `PIPESTATUS` and the full `BASH_*` /
-  `GROUPS` / `DIRSTACK` family — so the uppercase allowlist can never
-  admit them. The caller additionally runs `readonly verdict_file`
-  immediately after parsing the positional verdict path, so a
-  `verdict_file=...` assignment cannot override the record the whole
-  deploy reads even at the Bash level.
+  `--get` is the lenient single-key reader: the same regular-file
+  guard (a missing path is the one guard state that still emits a
+  protocol stream), then one trailing CR stripped, leading whitespace
+  skipped, blank/`#` lines skipped, an optional `export[ \t]+` removed,
+  the exact `<key>=` prefix matched, matching outer quotes unwrapped
+  when the value is at least two characters, last match wins; the R8
+  interior-CR tooth `SPAWN_INTEGRATE_DRAIN_SECS='2\r0'` still returns
+  the preserved `2<CR>0`. Since Round 14 it speaks a three-NUL-token
+  protocol: a found key (even to an empty value) emits
+  `found\0<value>\0END\0` and exits 0; a readable file without the key
+  emits `absent\0\0END\0` and exits 0; a missing path emits
+  `missing\0\0END\0` and exits 3; any other guard/parse failure (FIFO,
+  directory, unreadable, too large, NUL, bad UTF-8, split boundary)
+  emits NO output and exits 1. The bash `read_env_var_from_file` opens
+  the producer on a dynamic FD (`exec {_rev_fd}< <(checked_env_python
+  --get ...)`), captures `_rev_pid=$!`, reads the three tokens with
+  `IFS= read -r -d ''`, closes the FD with a redirection-only
+  `exec {_rev_fd}>&- || true` (deliberately without `2>/dev/null`: on
+  an `exec` with redirections and no command that redirect applies to
+  the whole shell and would permanently send stderr to /dev/null,
+  silencing every later `die`), and `wait`s the producer for its exit
+  status. It returns 0 only for `found`/`absent` with the terminal
+  `END` and producer rc 0, propagates rc 3 for `missing`, and returns 1
+  for anything malformed — so a swapped FIFO returns in well under a
+  second and every required caller appends
+  `|| die "could not read <KEY> from <file>"`; optional callers map
+  rc 3 to "absent" and still fail closed on rc 1.
+  For `--dump` and `--exec` the key policy is now a POSITIVE allowlist
+  (Round 14 P1-1 replaces the Round 13 design — an uppercase regex
+  `^[A-Z][A-Z0-9_]*$` plus the five lowercase POSIX proxies
+  `http_proxy`/`https_proxy`/`no_proxy`/`all_proxy`/`ftp_proxy` and an
+  explicit reject set naming the full `BASH_*` / `GROUPS` / `DIRSTACK`
+  family). Every line is still fully grammar-validated, but a pair is
+  EMITTED only when its key matches `^SPAWN_[A-Z0-9_]+$` — except the
+  deploy-private `SPAWN_CONTROLLER_PIN_PID`, which is named and
+  refused — or is one of exactly the four libpq-default keys
+  `ALLOWED_PG_KEYS = frozenset(("PGPASSFILE", "PGPORT", "PGUSER", "PGDATABASE"))`
+  (the same four `config.rs` `libpq_defaults`).
+  Everything else that parses — `POSIXLY_CORRECT`, `BASH_ARGV0`,
+  `BASH_XTRACEFD`, the whole `BASH_*` family, `PATH`, `LD_*`,
+  `verdict_file`, `_lce_*`, `SECONDS`, `UID`, `PGHOSTADDR`, `PGHOST`,
+  `PGPASSWORD`, `PGOPTIONS`, `PGSERVICE`, `ANTHROPIC_API_KEY`,
+  `RUST_LOG`, arbitrary `foo` — is validated but never emitted and never
+  reaches the exec child environment (the inherited real `PATH` is
+  still present; only file-forged entries such as a hostile
+  `/tmp/evil-bin` are not added). The shared
+  `resolve_deploy_pairs(pairs)` is called by exactly the two emit paths
+  (`--dump` and `--exec`), so the NUL stream and the child environment
+  can never drift. The Bash loader repeats the same two regexes on
+  every stream key before any export (with the `_lce_*` loop-index arm
+  and the `SPAWN_CONTROLLER_PIN_PID` refusal), and the caller still
+  runs `readonly verdict_file` immediately after parsing the positional
+  verdict path, so a `verdict_file=...` assignment cannot override the
+  record the whole deploy reads even at the Bash level.
   In `--dump` mode the pairs are emitted only after every line validates
   and every key passes policy, as a NUL-delimited stream of `count`,
   then each `key`/`value`, then `END`; `load_checked_env_file` reads the
   count, reads exactly that many pairs with `IFS= read -r -d ''`, and requires the terminal `END`
   marker, so a truncated or failed Python run cannot yield a partial
-  stream. Before any export it runs a pre-flight over every key: the
+  stream. The dump producer runs on a dynamic FD via process
+  substitution (`exec {_lce_fd}< <(checked_env_python --dump ...)`)
+  with `_lce_pid=$!`; every token read feeds a `_lce_read_ok` latch —
+  a failed count read, a non-numeric count, a failed/truncated key or
+  value read (which breaks the pair loop), or a missing/mismatched
+  terminal `END` clears it — after which the FD is closed with a
+  redirection-only `exec {_lce_fd}>&- || true` and the loader
+  `wait`s the producer into `_lce_rc`. The loader returns 1 BEFORE the
+  pre-flight and export whenever `_lce_read_ok` is not 1 or
+  `_lce_rc` is nonzero, so a complete-looking stream from a producer
+  that exited 7, or a stream cut mid-pair, still produces ZERO partial
+  exports. Before any export it runs a pre-flight over every key: the
   `_lce_*` prefix case, the protected-name case (now including
   `spawn_env_failed` and `SPAWN_CONTROLLER_PIN_PID`), and an exact
   attribute-field parse of `declare -p`:
@@ -389,15 +429,24 @@ The stop action differs by mode:
   pre-flight or export failure makes the loader return 1 before any
   variable is exported.
   The `--exec` path (the latch-0 early-exit / cleanup route) goes further:
-  it copies `os.environ`, pops every inherited DB/credential key
-  (`SPAWN_DATABASE_URL`, `DATABASE_URL`, `CREDENTIALS_DIRECTORY`,
-  `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`,
-  `PGPASSFILE`) — the same ten-name scrub the startup shell performs
-  with one `unset` line before the authoritative load (the tenth name is
-  `SPAWN_INTEGRATE_DRAIN_SECS`, captured and restored by the caller
-  precedence block) — applies the validated file pairs, resolves
-  credentials with `load_credential_secret(cred_dir)`, and only then
-  execs the requested command via `os.execvpe`. The credential helper
+  it copies `os.environ` and pops every inherited key whose name starts
+  with `PG` — the single `if key.startswith("PG") or key in
+  SCRUB_DB_KEYS:` arm removes `PGHOST`, `PGHOSTADDR`, `PGPORT`,
+  `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PGPASSFILE`, `PGOPTIONS`,
+  `PGSERVICE`, `PGCONNECT_TIMEOUT` and any future `PG*` libpq variable
+  — plus the explicit `SCRUB_DB_KEYS = ("SPAWN_DATABASE_URL",
+  "DATABASE_URL", "CREDENTIALS_DIRECTORY")` tuple via `env.pop(key,
+  None)`. The startup shell performs the same scrub before the
+  authoritative load with the marker-fenced loop over
+  `SPAWN_INTEGRATE_DRAIN_SECS`, `SPAWN_DATABASE_URL`, `DATABASE_URL`,
+  `CREDENTIALS_DIRECTORY` and the `${!PG@}` prefix expansion (every
+  exported `PG*` name); if any `unset` fails — for example a
+  `declare -r PGHOSTADDR` — the loop sets `spawn_env_failed=1` and dies
+  with the exact `could not scrub inherited variable ... before loading
+  $live/spawn.env` message. Only after that does the path apply the
+  validated file pairs, resolve credentials with
+  `load_credential_secret(cred_dir)`, and exec the requested command via
+  `os.execvpe`. The credential helper
   mirrors `crates/spawn-cli/src/config.rs:26-85`: it does not
   `.strip()` the directory (an empty `CREDENTIALS_DIRECTORY` means
   "none"), opens `CREDENTIALS_DIRECTORY/spawn.database-url` with
@@ -405,8 +454,11 @@ The stop action differs by mode:
   symlink fails with ELOOP), treats `FileNotFoundError` as "none" and
   every other `OSError` as "err", requires `S_ISREG(fstat)`,
   `(cst.st_mode & 0o077) == 0` (owner-only mode), `0 < size <= 65536`,
-  valid UTF-8, strips at most one trailing `\n` then an optional `\r`,
-  and rejects an empty secret or any embedded `\n` / `\r` / NUL. In
+  valid UTF-8, strips at most one trailing `\n`, and — ONLY inside that
+  `if secret.endswith("\n"):` branch — strips one trailing `\r`;
+  a bare trailing CR with no LF therefore survives and is rejected by
+  the control-byte check (Round 14 P2-1, mirroring `config.rs:71-75`),
+  which rejects an empty secret or any embedded `\n` / `\r` / NUL. In
   `--dump` an "err" credential exits 1 and an "ok" secret replaces every
   emitted `SPAWN_DATABASE_URL` pair (or is appended), matching the
   config.rs precedence so `pg_dump` and the CLI use the exact same
@@ -457,6 +509,76 @@ The stop action differs by mode:
   `SPAWN_INTEGRATE_DRAIN_SECS, 7200 s) is below the deploy's (8000 s)`
   warning and the false `drained: every gate that was running recorded
   its verdict` line stays absent.
+
+  **Round 14 (Mac24 Codex CR R13 closure):** all seven P1s and both P2s
+  from the R13 High CR are closed by the contracts above and exercised
+  by a standalone 153-assertion behavioral suite (`deploy/test-deploy.sh`
+  R14 block, teeth R14-1..R14-9) run against the extracted real function
+  bodies: P1-1 is the positive `^SPAWN_[A-Z0-9_]+$` allowlist plus the
+  four `PGPASSFILE`/`PGPORT`/`PGUSER`/`PGDATABASE` keys, with
+  `SPAWN_CONTROLLER_PIN_PID` refused and every other valid key
+  validated-but-never-emitted through the one shared
+  `resolve_deploy_pairs`; P1-2 is `check_env_file` capturing both the
+  validator message and exit status with the
+  `could not validate <file> (validator exited <rc>)` fallback and the
+  class-only `no <path>` / `<path> is not a regular file` /
+  `<path> cannot be validated (<class>)` messages; P1-3 is the
+  three-token `found\0<value>\0END\0` / `absent\0\0END\0` /
+  `missing\0\0END\0` protocol over the dynamic-FD reader with producer
+  `wait` status and the required/optional caller rc mapping (three
+  phase2 edge-auth readers, `sync_node_edge_env` and
+  `read_unit_env_setting` map rc 3 to absent); P1-4 is resolution from
+  the LAST `CREDENTIALS_DIRECTORY` via `load_credential_secret(cred_dir)`
+  setting the one startup `SPAWN_DATABASE_URL`, while the directory key
+  itself never matches the allowlist and never reaches the child env, so
+  a mid-build credential swap is seen by a fresh resolution but the
+  long-lived startup shell and its DB children keep the original URL;
+  P1-5 makes credential status "err" and missing/blank URL sources exit
+  1 before `spawn_env_loaded=1` and before any `pg_dump`; P1-6 is the
+  marker-fenced startup scrub loop (`${!PG@}` prefix expansion) plus the
+  Python `key.startswith("PG")` / `SCRUB_DB_KEYS` layer; P1-7 is the
+  new `--db-exec -- <cmd...>` dispatch and the `deploy_with_db` wrapper
+  used by both DB sites (the landing cutover `psql` with
+  `PGOPTIONS='-c default_transaction_read_only=on'` and
+  `pg_dump -Fc -f "$dump"`), which takes the URL only from the
+  startup-resolved `SPAWN_DATABASE_URL`, parses both `postgres://` URIs
+  (`parse_db_uri`: percent-decode with `urllib.parse.unquote`, never
+  `unquote_plus`, so `+` stays a literal plus; the percent-encoded
+  `%70assword` key decodes to the exact `password` and is captured and
+  omitted; case variants `Password`/`PASSWORD`/`%50assword` fail;
+  double passwords are last-wins; `#` and `+` survive verbatim in
+  values; query overrides userinfo) and strict libpq key=value conninfo
+  (`parse_db_conninfo`: ASCII whitespace, `=` around optional spaces,
+  single-quote honoring `\\` and `\'`, unquoted backslash escaping the
+  next byte, mixed-case `PASSWORD` rejected, clean result rebuilt as
+  `keyword='...'` with `\` and `'` escaped), hands the password to the
+  child only via `PGPASSWORD` (popping an inherited one when the target
+  carries no password), forces `PGCONNECT_TIMEOUT=10`, and appends
+  `-w -d <clean>` to the client argv — the secret never appears in
+  argv; empty/whitespace/NUL URLs, unparseable targets and a clean
+  result that is empty or starts with `-` exit 1 without exec, an
+  `OSError` from `os.execvpe` exits 127, and a malformed dispatch
+  (`--db-exec` without `--`, `--db-exec bogus`, or no command) returns
+  2. The R14 matrix records the exact child argv (NUL-delimited,
+  including `$0`) and env with a recorder wrapper for seven parser cases
+  and four fail-closed cases, plus the three rc-2 dispatch cases.
+  P2-1 is the nested CR strip (a bare trailing CR is rejected as a
+  control byte; CRLF strips to the exact secret); P2-2 is the loader
+  `_lce_read_ok` latch plus the producer `wait`/rc gate and the
+  corrected redirection-only FD close that keeps the shell stderr alive
+  for every later `die`.
+  The engine's file guards mirror the Rust CLI strictness in
+  `crates/spawn-cli/src/config.rs`: the env-file reader opens one FD
+  with `os.O_RDONLY | os.O_NONBLOCK` and requires
+  `stat.S_ISREG(os.fstat(fd).st_mode)` (so a `mkfifo`, directory or
+  device fails closed), caps reads at 1 MiB, and rejects NUL bytes,
+  invalid UTF-8 and the Unicode/split boundary characters; the
+  credential reader goes further with `os.O_NOFOLLOW` (a symlink fails
+  with ELOOP), the `(cst.st_mode & 0o077) == 0` owner-only mode check
+  and the 64 KiB cap — the Python analogue of the Rust
+  `symlink_metadata` + `fs::read` path — so neither layer can be
+  redirected at a FIFO, symlink or oversized file before a line is
+  parsed.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus

@@ -405,10 +405,11 @@ nearest_existing_path() {
   printf '%s' "$dir"
 }
 
-# checked_env_python <--check|--get|--dump|--exec> ...: the ONE ASCII-only
-# `python3 -I` engine shared by every spawn.env helper (R13-1, closing the
-# Mac24 Codex CR R12 five P1s + two P2s permanently). Every mode opens the
-# file on a single FD with os.O_RDONLY | os.O_NONBLOCK and requires
+# checked_env_python <--check|--get|--dump|--exec|--db-exec> ...: the ONE
+# ASCII-only `python3 -I` engine shared by every spawn.env helper (R14,
+# closing the Mac24 Codex CR R13 seven P1s + two P2s permanently; the engine
+# itself was introduced in R13). Every file-reading mode opens the file on a
+# single FD with os.O_RDONLY | os.O_NONBLOCK and requires
 # stat.S_ISREG(os.fstat(fd).st_mode) on that exact fd before reading, so a
 # swapped-in FIFO never blocks and directories/sockets/devices fail closed.
 # Bytes are capped at 1 MiB and rejected on NUL, invalid UTF-8 or a non-LF
@@ -417,57 +418,71 @@ nearest_existing_path() {
 # --check/--dump/--exec: exact legacy file:line:why messages (never a byte
 # of the line), Unicode-aware unquoted-whitespace rejection via
 # str.isspace() (U+2003 EM SPACE included), trailing-CR/export-prefix/
-# malformed-quote/metacharacter bans. --dump/--exec additionally enforce
-# the uppercase-or-five-proxy key policy and the Rust-parity credential
-# file resolution (load_credential_secret mirrors
-# crates/spawn-cli/src/config.rs:26-85). Modes:
+# malformed-quote/metacharacter bans. --dump/--exec share
+# resolve_deploy_pairs(): every line is grammar-validated, but ONLY the R14
+# positive allowlist (^SPAWN_[A-Z0-9_]+$ except SPAWN_CONTROLLER_PIN_PID,
+# plus PGPASSFILE/PGPORT/PGUSER/PGDATABASE) is emitted/applied; the
+# Rust-parity credential resolution (load_credential_secret mirrors
+# crates/spawn-cli/src/config.rs:61-85, including the nested CR strip)
+# resolves SPAWN_DATABASE_URL exactly once and CREDENTIALS_DIRECTORY never
+# crosses the boundary. Modes:
 #   --check <file>                 -> stdout "no <f>" / "<f> is not a
-#                                     regular file" / "<f>:<n>: <why>"; rc1
-#                                     on any refusal, rc0 when grammar ok.
-#   --get <file> <key>             -> "1\0<value>\0" or "0\0\0"; file
-#                                     guards/misses are absent, never hang.
-#   --dump <file>                  -> count\0 + key/value pairs + END\0;
-#                                     credential ok overrides
-#                                     SPAWN_DATABASE_URL with the secret.
-#   --exec <file> -- <cmd...>      -> scrub 9 DB/credential keys, apply
-#                                     pairs, resolve credentials, execvpe.
+#                                     regular file" / "<f> cannot be
+#                                     validated (<guard>)" / "<f>:<n>:
+#                                     <why>"; rc1 on any refusal, rc0 ok.
+#   --get <file> <key>             -> "found\0<v>\0END\0" rc0 /
+#                                     "absent\0\0END\0" rc0 /
+#                                     "missing\0\0END\0" rc3 / no output
+#                                     rc1 for any other guard failure.
+#   --dump <file>                  -> count\0 + allowlisted key/value pairs
+#                                     + END\0; credential ok overrides
+#                                     SPAWN_DATABASE_URL with the secret;
+#                                     rc1 when resolution fails.
+#   --exec <file> -- <cmd...>      -> scrub EVERY inherited PG* name plus
+#                                     SPAWN_DATABASE_URL/DATABASE_URL/
+#                                     CREDENTIALS_DIRECTORY, apply the
+#                                     resolved allowlist pairs, execvpe.
+#   --db-exec -- <cmd...>          -> take SPAWN_DATABASE_URL from the
+#                                     startup-resolved environment only,
+#                                     parse a postgres URI or strict
+#                                     libpq key=value conninfo, strip the
+#                                     password into PGPASSWORD, append
+#                                     -w -d <clean URL>, set
+#                                     PGCONNECT_TIMEOUT=10, execvpe.
 checked_env_python() {
   python3 -I - "$@" <<'PY'
 import os
 import re
 import stat
 import sys
+import urllib.parse
 
 MAX_ENV_BYTES = 1024 * 1024
 CREDENTIAL_NAME = "spawn.database-url"
 CREDENTIAL_MAX_BYTES = 65536
 
-# R13 key policy for --dump/--exec: only column-0 UPPER_CASE_POSIX names and
-# the five standard lowercase POSIX proxy variables may enter the environment.
-# This blocks verdict_file, _lce_*, spawn_env_loaded/failed, live, missions and
-# every other lowercase script variable forever.
-UPPER_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-LOWER_PROXY_KEYS = frozenset((
-    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
-))
-# Bash special/readonly/integer variables and deploy uppercase globals that
-# the uppercase allowlist alone would admit; reject them explicitly.
-REJECTED_KEYS = frozenset((
-    "PROG", "HOLD_BIN", "SPAWN_CONTROLLER_PIN_PID", "IFS", "BASH_ENV", "ENV",
-    "CDPATH", "GLOBIGNORE", "PROMPT_COMMAND", "PS4", "PWD", "OLDPWD", "UID",
-    "EUID", "PPID", "BASHPID", "BASHOPTS", "SHELLOPTS", "BASH_VERSINFO",
-    "BASH_COMMAND", "BASH_REMATCH", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGC",
-    "BASH_ARGV", "SECONDS", "RANDOM", "SRANDOM", "LINENO", "OPTIND", "OPTARG",
-    "HISTCMD", "MAILCHECK", "TMOUT", "SHLVL", "EPOCHSECONDS",
-    "EPOCHREALTIME", "FUNCNAME", "GROUPS", "DIRSTACK", "PIPESTATUS",
-))
+# R14 positive allowlist for --dump/--exec (Mac24 Codex CR R13 P1-1): only
+# SPAWN_<UPPER_DIGIT_UNDERSCORE> names (except the deploy-private
+# SPAWN_CONTROLLER_PIN_PID) and the exact four libpq default keys read by
+# crates/spawn-cli/src/config.rs::libpq_defaults (PGPASSFILE/PGPORT/PGUSER/
+# PGDATABASE) may cross the validated-file boundary into the loader stream or
+# the --exec child environment. Every other syntactically valid key is still
+# fully line-validated (a malformed line still fails the whole gate) but is
+# NEVER emitted or exported: POSIXLY_CORRECT, BASH_ARGV0/BASH_XTRACEFD/BASH_*,
+# PATH, LD_*, verdict_file, _lce_*, SECONDS, UID, PGHOST/PGHOSTADDR/
+# PGPASSWORD/PGOPTIONS/PGSERVICE, ANTHROPIC_API_KEY, RUST_LOG, foo, ...
+SPAWN_KEY_RE = re.compile(r"^SPAWN_[A-Z0-9_]+$")
+SPAWN_CONTROLLER_PIN_KEY = "SPAWN_CONTROLLER_PIN_PID"
+ALLOWED_PG_KEYS = frozenset(("PGPASSFILE", "PGPORT", "PGUSER", "PGDATABASE"))
 
-# Inherited DB/credential variables are dropped for --exec so the validated
-# file (and its credential directory) is the sole source of the database
-# configuration (parity with crates/spawn-cli/src/config.rs).
-SCRUB_KEYS = (
+# Inherited DB/credential names dropped for --exec before applying the
+# resolved pairs. The PG layer is broader: every inherited name starting with
+# "PG" (PGHOST, PGHOSTADDR, PGPORT, PGUSER, PGDATABASE, PGPASSWORD,
+# PGPASSFILE, PGOPTIONS, PGSERVICE, PGSSLMODE, PGCONNECT_TIMEOUT, ...) is
+# scrubbed, so a caller's PGHOSTADDR/PGSERVICE/PGPASSWORD can never ride in;
+# only the four allowlisted PG keys from spawn.env are re-applied.
+SCRUB_DB_KEYS = (
     "SPAWN_DATABASE_URL", "DATABASE_URL", "CREDENTIALS_DIRECTORY",
-    "PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD", "PGPASSFILE",
 )
 
 FORBIDDEN_UNQUOTED_CHARS = "$`;&|()<>\"'\\~"
@@ -596,12 +611,62 @@ def parse_pairs(text):
     return pairs, None
 
 
-def key_policy_ok(key):
-    if key in REJECTED_KEYS:
+def key_allowed(key):
+    """R14 positive allowlist membership for a parsed env-file key."""
+    if key == SPAWN_CONTROLLER_PIN_KEY:
         return False
-    if UPPER_KEY_RE.match(key):
-        return True
-    return key in LOWER_PROXY_KEYS
+    return bool(SPAWN_KEY_RE.match(key)) or key in ALLOWED_PG_KEYS
+
+
+def resolve_deploy_pairs(pairs):
+    """The ONE resolution shared by --dump and --exec (R14 P1-1/P1-4/P1-5).
+
+    Every pair has already passed validate_line (whole-file grammar gate).
+    Returns the allowlisted ``(key, value)`` list with the database URL
+    resolved exactly once from the file's last CREDENTIALS_DIRECTORY:
+
+      * credential load status "err" (symlink/mode/size/encoding/control
+        bytes) -> None: the caller exits 1, never falling back;
+      * status "ok" -> SPAWN_DATABASE_URL is set to the credential secret
+        (config.rs database_url_secret preference), replacing any file URL;
+      * status "none" -> the file's last SPAWN_DATABASE_URL must exist and
+        be non-blank (bool(val.strip())), else None.
+
+    CREDENTIALS_DIRECTORY itself never matches the allowlist, so it is never
+    emitted in the dump stream and never applied to the --exec child env;
+    the child therefore cannot re-resolve a swapped credential directory and
+    every DB consumer (pg_dump/psql/init-db/mission) uses the one
+    startup-resolved URL even if the credential file is swapped mid-build.
+    """
+    cred_dir = None
+    db_url = None
+    for key, value in pairs:
+        if key == "CREDENTIALS_DIRECTORY":
+            cred_dir = value
+        elif key == "SPAWN_DATABASE_URL":
+            db_url = value
+    cred_status, secret = load_credential_secret(cred_dir)
+    if cred_status == "err":
+        return None
+    if cred_status == "ok":
+        db_source = secret
+    else:
+        if db_url is None or not db_url.strip():
+            return None
+        db_source = db_url
+    resolved = []
+    db_emitted = False
+    for key, value in pairs:
+        if not key_allowed(key):
+            continue
+        if key == "SPAWN_DATABASE_URL":
+            resolved.append((key, db_source))
+            db_emitted = True
+        else:
+            resolved.append((key, value))
+    if not db_emitted:
+        resolved.append(("SPAWN_DATABASE_URL", db_source))
+    return resolved
 
 
 def load_credential_secret(cred_dir):
@@ -654,11 +719,14 @@ def load_credential_secret(cred_dir):
         secret = raw.decode("utf-8")
     except UnicodeDecodeError:
         return "err", None
-    # config.rs strips at most one trailing '\n', then an optional trailing '\r'.
+    # Mirror config.rs:71-75 exactly: strip at most one trailing '\n', and
+    # only inside that branch strip one trailing '\r'. A bare trailing CR
+    # (secret ending in '\r' with no LF) is therefore retained and rejected by
+    # the control-byte check below (R14 P2-1).
     if secret.endswith("\n"):
         secret = secret[:-1]
-    if secret.endswith("\r"):
-        secret = secret[:-1]
+        if secret.endswith("\r"):
+            secret = secret[:-1]
     if secret == "" or "\n" in secret or "\r" in secret or "\x00" in secret:
         return "err", None
     return "ok", secret
@@ -679,8 +747,13 @@ def mode_check(path):
     if err == "missing":
         sys.stdout.write("no " + path + "\n")
         return 1
-    if err is not None:
+    if err == "not_regular":
         sys.stdout.write(path + " is not a regular file\n")
+        return 1
+    if err is not None:
+        # unreadable/too_large/nul/utf8/boundary: name only the guard class,
+        # never any byte of the file content.
+        sys.stdout.write(path + " cannot be validated (" + err + ")\n")
         return 1
     pairs, bad = parse_pairs(text)
     if bad is not None:
@@ -691,18 +764,33 @@ def mode_check(path):
 
 
 def mode_get(path, key):
+    """Single-key lenient reader with the R14 three-token protocol (P1-3).
+
+    Success (key found, even to an empty value):
+        b"found\\0<value>\\0END\\0"            exit 0
+    File readable but the key absent:
+        b"absent\\0\\0END\\0"                   exit 0
+    Path does not exist:
+        b"missing\\0\\0END\\0"                  exit 3
+    Any other guard/parse failure (FIFO/dir/unreadable/too_large/nul/utf8/
+    boundary): NO output at all                    exit 1
+    The bash reader distinguishes the three states by token + wait status and
+    fails closed on rc 1 or a malformed stream.
+    """
     text, err = read_env_text(path)
     out = sys.stdout.buffer
-    if err is not None:
-        out.write(b"0\0\0")
+    if err == "missing":
+        out.write(b"missing\0\0END\0")
         out.flush()
-        return 0
+        return 3
+    if err is not None:
+        return 1
     found = False
     value = ""
-    # Lenient single-key reader semantics (the historical bash reader): one
-    # trailing CR removed, leading whitespace stripped, blank/`#` skipped,
-    # optional `export[ \t]+` removed, exact `<key>=` prefix, matching outer
-    # quotes unwrapped when len >= 2, last match wins. Interior CR survives.
+    # Lenient single-key semantics (the historical bash reader): one trailing
+    # CR removed, leading whitespace stripped, blank/`#` skipped, optional
+    # `export[ \t]+` removed, exact `<key>=` prefix, matching outer quotes
+    # unwrapped when len >= 2, last match wins. Interior CR survives.
     for line in text.split("\n"):
         if line.endswith("\r"):
             line = line[:-1]
@@ -721,9 +809,9 @@ def mode_get(path, key):
                     value = value[1:-1]
             found = True
     if found:
-        out.write(b"1\0" + value.encode("utf-8") + b"\0")
+        out.write(b"found\0" + value.encode("utf-8") + b"\0END\0")
     else:
-        out.write(b"0\0\0")
+        out.write(b"absent\0\0END\0")
     out.flush()
     return 0
 
@@ -735,25 +823,12 @@ def mode_dump(path):
     pairs, bad = parse_pairs(text)
     if bad is not None:
         return 1
-    for key, _value in pairs:
-        if not key_policy_ok(key):
-            return 1
-    env_map = {}
-    for key, value in pairs:
-        env_map[key] = value
-    cred_status, secret = load_credential_secret(env_map.get("CREDENTIALS_DIRECTORY"))
-    if cred_status == "err":
+    # Shared resolver: positive allowlist + one credential/URL resolution.
+    # A syntactically valid file whose DB source cannot be resolved fails.
+    resolved = resolve_deploy_pairs(pairs)
+    if resolved is None:
         return 1
-    if cred_status == "ok":
-        # config.rs: database_url_secret() prefers the credential file over
-        # SPAWN_DATABASE_URL; emit the exact secret as the URL every consumer
-        # of this dump (the bash loader exports it) will use.
-        for index, (key, _value) in enumerate(pairs):
-            if key == "SPAWN_DATABASE_URL":
-                pairs[index] = ("SPAWN_DATABASE_URL", secret)
-        if not any(key == "SPAWN_DATABASE_URL" for key, _value in pairs):
-            pairs.append(("SPAWN_DATABASE_URL", secret))
-    emit_dump(pairs)
+    emit_dump(resolved)
     return 0
 
 
@@ -769,23 +844,245 @@ def mode_exec(path, rest):
     pairs, bad = parse_pairs(text)
     if bad is not None:
         return 1
-    for key, _value in pairs:
-        if not key_policy_ok(key):
-            return 1
+    resolved = resolve_deploy_pairs(pairs)
+    if resolved is None:
+        return 1
     env = dict(os.environ)
-    for key in SCRUB_KEYS:
-        env.pop(key, None)
-    for key, value in pairs:
+    # R14 P1-6 second layer: scrub EVERY inherited PG* name (including
+    # PGHOSTADDR/PGSERVICE/PGOPTIONS/PGPASSWORD/PGCONNECT_TIMEOUT) plus the
+    # three DB/credential names, then apply only the resolved allowlist
+    # pairs. CREDENTIALS_DIRECTORY is not among them, so the child never
+    # sees it and cannot re-resolve a swapped credential directory.
+    for key in list(env.keys()):
+        if key.startswith("PG") or key in SCRUB_DB_KEYS:
+            env.pop(key, None)
+    for key, value in resolved:
         env[key] = value
-    cred_status, secret = load_credential_secret(env.get("CREDENTIALS_DIRECTORY"))
-    if cred_status == "err":
-        return 1
-    if cred_status == "ok":
-        env["SPAWN_DATABASE_URL"] = secret
-    elif not bool(env.get("SPAWN_DATABASE_URL", "").strip()):
-        return 1
     try:
         os.execvpe(cmd[0], cmd, env)
+    except OSError:
+        return 127
+    return 127
+
+
+def _pg_unquote(raw):
+    """Percent-decode one URI component WITHOUT plus-to-space (R14 P1-7).
+
+    `+` is a literal character in a URI password (libpq does not form-decode
+    the userinfo/query); reject a decoded NUL. Returns None on NUL.
+    """
+    dec = urllib.parse.unquote(raw)
+    if "\x00" in dec:
+        return None
+    return dec
+
+
+def parse_db_uri(url):
+    """Parse a postgres(ql):// URI into (clean_url, pg_pass).
+
+    Contract (Mac24 CR R13 P1-7): no `#` fragment split and no
+    unquote_plus; authority is everything up to the first `/` or `?`; the
+    userinfo password is split on the FIRST `:` and percent-decoded; the
+    authority is rebuilt from the raw user name + hostport (the password is
+    gone); query segments are split on `&` then the first `=`, keys are
+    percent-decoded for the password comparison only; exact `password`
+    captures the unquoted value and is omitted; a case-variant password key
+    (`Password`, `PASSWORD`, `%50assword`, ...) fails closed; every other
+    segment is kept verbatim; an empty rebuilt query is dropped. The query
+    password overrides the userinfo password (libpq precedence). Returns
+    None for any malformed/NUL input.
+    """
+    match = re.match(r"^(postgres(?:ql)?://)(.*)$", url, re.DOTALL)
+    if match is None:
+        return None
+    scheme = match.group(1)
+    rest = match.group(2)
+    cut = len(rest)
+    for i, ch in enumerate(rest):
+        if ch == "/" or ch == "?":
+            cut = i
+            break
+    authority = rest[:cut]
+    tail = rest[cut:]
+    path = ""
+    query = ""
+    if tail:
+        if tail[0] == "/":
+            qpos = tail.find("?")
+            if qpos < 0:
+                path = tail
+            else:
+                path = tail[:qpos]
+                query = tail[qpos + 1:]
+        else:  # tail[0] == "?"
+            query = tail[1:]
+    if "\x00" in authority or "\x00" in path or "\x00" in query:
+        return None
+    userinfo_pass = None
+    authority_clean = authority
+    if "@" in authority:
+        userinfo, hostport = authority.rsplit("@", 1)
+        if ":" in userinfo:
+            user, raw_pass = userinfo.split(":", 1)
+            decoded_pass = _pg_unquote(raw_pass)
+            if decoded_pass is None:
+                return None
+            userinfo_pass = decoded_pass
+        else:
+            user = userinfo
+        authority_clean = (user + "@" + hostport) if user else hostport
+    query_pass = None
+    kept_segments = []
+    if query:
+        for segment in query.split("&"):
+            if "=" in segment:
+                k_raw, v_raw = segment.split("=", 1)
+                k_dec = urllib.parse.unquote(k_raw)
+                if "\x00" in k_dec:
+                    return None
+                if k_dec == "password":
+                    decoded_pass = _pg_unquote(v_raw)
+                    if decoded_pass is None:
+                        return None
+                    query_pass = decoded_pass
+                    continue
+                if k_dec.lower() == "password":
+                    return None
+            kept_segments.append(segment)
+    query_clean = "&".join(kept_segments)
+    pg_pass = query_pass if query_pass is not None else userinfo_pass
+    clean_url = scheme + authority_clean + path
+    if query_clean:
+        clean_url += "?" + query_clean
+    return clean_url, pg_pass
+
+
+def parse_db_conninfo(text):
+    """Strict libpq key=value conninfo parser for the non-URI branch.
+
+    ASCII whitespace (` `, `\\t`, `\\n`, `\\r`, `\\v`, `\\f`) separates
+    pairs; each pair is `keyword = value` with optional whitespace around
+    `=`; a single-quoted value honors `\\\\` and `\\'` (a backslash before
+    any other byte copies that byte); an unquoted value runs to whitespace
+    and a backslash escapes the next byte. Fails closed on an empty keyword,
+    a missing `=`, an unterminated quote, a trailing backslash, a NUL, or
+    zero pairs. The exact `password` pair is captured (NUL rejected) and
+    omitted from the reconstructed clean conninfo; any case-variant
+    password keyword fails closed. Every surviving value is re-quoted with
+    proper libpq escaping so the appended `-d` argument is a safe clean
+    conninfo. Returns (clean_conninfo, pg_pass) or None.
+    """
+    ws = " \t\r\n\v\f"
+    n = len(text)
+    i = 0
+
+    def skip_ws(pos):
+        while pos < n and text[pos] in ws:
+            pos += 1
+        return pos
+
+    pairs = []
+    i = skip_ws(i)
+    while i < n:
+        kstart = i
+        while i < n and text[i] not in "=" and text[i] not in ws:
+            i += 1
+        keyword = text[kstart:i]
+        if keyword == "":
+            return None
+        i = skip_ws(i)
+        if i >= n or text[i] != "=":
+            return None
+        i += 1
+        i = skip_ws(i)
+        if i < n and text[i] == "'":
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    buf.append(text[i + 1])
+                    i += 2
+                elif ch == "'":
+                    closed = True
+                    i += 1
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            if not closed:
+                return None
+            value = "".join(buf)
+        else:
+            buf = []
+            while i < n and text[i] not in ws:
+                ch = text[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    buf.append(text[i + 1])
+                    i += 2
+                else:
+                    buf.append(ch)
+                    i += 1
+            value = "".join(buf)
+        if "\x00" in keyword or "\x00" in value:
+            return None
+        pairs.append((keyword, value))
+        i = skip_ws(i)
+    if not pairs:
+        return None
+    pg_pass = None
+    clean_pairs = []
+    for keyword, value in pairs:
+        if keyword == "password":
+            pg_pass = value
+            continue
+        if keyword.lower() == "password":
+            return None
+        clean_pairs.append((keyword, value))
+    parts = []
+    for keyword, value in clean_pairs:
+        quoted = "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        parts.append(keyword + "=" + quoted)
+    return " ".join(parts), pg_pass
+
+
+def mode_db_exec(cmd):
+    """--db-exec -- <cmd...>: run a DB client with the password out of argv.
+
+    The URL/conninfo comes ONLY from the startup-resolved SPAWN_DATABASE_URL
+    environment (the bash startup scrub + load already established it from
+    spawn.env/credential). Empty/whitespace/NUL input, an unparseable target
+    or a clean result that is empty or starts with `-` all exit 1. The
+    password is handed to the child via PGPASSWORD (never the argv URL);
+    PGCONNECT_TIMEOUT=10 is forced; the client is appended `-w -d <clean>`.
+    """
+    if not cmd:
+        return 127
+    url = os.environ.get("SPAWN_DATABASE_URL", "")
+    if url == "" or url.strip() == "" or "\x00" in url:
+        return 1
+    if url.startswith(("postgres://", "postgresql://")):
+        parsed = parse_db_uri(url)
+    else:
+        parsed = parse_db_conninfo(url)
+    if parsed is None:
+        return 1
+    clean_url, pg_pass = parsed
+    if not clean_url or clean_url.startswith("-"):
+        return 1
+    env = dict(os.environ)
+    env["PGCONNECT_TIMEOUT"] = "10"
+    if pg_pass is not None:
+        env["PGPASSWORD"] = pg_pass
+    else:
+        env.pop("PGPASSWORD", None)
+    try:
+        os.execvpe(cmd[0], cmd + ["-w", "-d", clean_url], env)
     except OSError:
         return 127
     return 127
@@ -808,6 +1105,10 @@ def main(argv):
         if len(argv) < 4 or argv[2] != "--":
             return 2
         return mode_exec(argv[1], argv[2:])
+    if len(argv) >= 1 and argv[0] == "--db-exec":
+        if len(argv) < 3 or argv[1] != "--":
+            return 2
+        return mode_db_exec(argv[2:])
     return 2
 
 
@@ -825,17 +1126,33 @@ PY
 # guard and byte limits as every other mode). It never sources the file and
 # never prints its value; last match wins inside the engine. The optional 4th
 # out-param is set to 1 when the key is assigned at least once (even to an
-# empty value) and 0 when it is absent or the file cannot be read; the
-# three-argument callers are unchanged. The engine emits exactly two NUL
-# tokens: `1\0<value>\0` or `0\0\0`, read through FD 3 process substitution.
+# empty value) and 0 when it is absent/missing/unreadable. R14 P1-3 protocol
+# over a dynamic FD process substitution with the producer's exit status
+# captured by wait:
+#   return 0  -> state found (out=value, found_var=1) or absent (out="", 0)
+#   return 3  -> the file does not exist (out="", found_var=0)
+#   return 1  -> any guard failure / malformed stream / producer nonzero
+#                without the matching token+rc contract (out="", 0)
+# Required callers append `|| die "could not read <KEY> from <file>"` so any
+# rc 1 or 3 stops the deploy fail-closed; optional callers map rc 3 to
+# absent and fail closed on rc 1.
 read_env_var_from_file() {
   local file=$1 key=$2 out_var=$3 found_var=${4-}
-  local _rev_found="" _rev_value=""
-  {
-    IFS= read -r -d '' _rev_found <&3 || true
-    IFS= read -r -d '' _rev_value <&3 || true
-  } 3< <(checked_env_python --get "$file" "$key" 2>/dev/null)
-  if [ "$_rev_found" = "1" ]; then
+  local _rev_state="" _rev_value="" _rev_end="" _rev_rc=0
+  local _rev_fd _rev_pid
+  exec {_rev_fd}< <(checked_env_python --get "$file" "$key" 2>/dev/null)
+  _rev_pid=$!
+  IFS= read -r -d '' _rev_state <&"$_rev_fd" || _rev_state=""
+  IFS= read -r -d '' _rev_value <&"$_rev_fd" || _rev_value=""
+  IFS= read -r -d '' _rev_end <&"$_rev_fd" || _rev_end=""
+  # NB: never attach `2>/dev/null` to this redirection-only `exec` close:
+  # `exec` with redirections and no command applies them to the whole shell,
+  # so the redirect would permanently send stderr to /dev/null and silence
+  # every later `die` message (the R14-4 required-caller suffix teeth catch
+  # this). Closing one freshly allocated FD does not need error suppression.
+  exec {_rev_fd}>&- || true
+  wait "$_rev_pid" 2>/dev/null || _rev_rc=$?
+  if [ "$_rev_state" = "found" ] && [ "$_rev_end" = "END" ] && [ "$_rev_rc" -eq 0 ]; then
     printf -v "$out_var" '%s' "$_rev_value"
     if [ -n "$found_var" ]; then
       # The internal token vars are deliberately not named `found`:
@@ -843,13 +1160,39 @@ read_env_var_from_file() {
       # itself be called `found` (a local would otherwise shadow it).
       printf -v "$found_var" '%s' '1'
     fi
-  else
+    return 0
+  fi
+  if [ "$_rev_state" = "absent" ] && [ "$_rev_end" = "END" ] && [ "$_rev_rc" -eq 0 ]; then
     printf -v "$out_var" '%s' ''
     if [ -n "$found_var" ]; then
       printf -v "$found_var" '%s' '0'
     fi
+    return 0
   fi
-  return 0
+  if [ "$_rev_state" = "missing" ] && [ "$_rev_end" = "END" ] && [ "$_rev_rc" -eq 3 ]; then
+    printf -v "$out_var" '%s' ''
+    if [ -n "$found_var" ]; then
+      printf -v "$found_var" '%s' '0'
+    fi
+    return 3
+  fi
+  printf -v "$out_var" '%s' ''
+  if [ -n "$found_var" ]; then
+    printf -v "$found_var" '%s' '0'
+  fi
+  return 1
+}
+
+# deploy_with_db <cmd...>: run a database client against the ONE
+# startup-resolved SPAWN_DATABASE_URL (R14 P1-7). The checked_env_python
+# --db-exec mode parses the URI or strict libpq conninfo, extracts the
+# password into PGPASSWORD (never the argv URL), forces
+# PGCONNECT_TIMEOUT=10 and appends `-w -d <clean URL>` before exec. This is
+# the deploy.sh replacement for deploy/backup/lib.sh's with_db at the two
+# in-file call sites; lib.sh's own with_db/pg_split (naive userinfo regex)
+# stays untouched for the backup library and the offline E2E harness.
+deploy_with_db() {
+  checked_env_python --db-exec -- "$@"
 }
 
 # trim_ends <text> <out_var>: strip ONLY leading and trailing POSIX
@@ -889,7 +1232,8 @@ validate_persisted_integrate_drain_secs() {
   local env_file=$live/spawn.env
   local file_raw="" file_found=0 cap_raw="" cap_found=0
   local check_i candidate="" trimmed="" norm=""
-  read_env_var_from_file "$env_file" SPAWN_INTEGRATE_DRAIN_SECS file_raw file_found
+  read_env_var_from_file "$env_file" SPAWN_INTEGRATE_DRAIN_SECS file_raw file_found ||
+    die "could not read SPAWN_INTEGRATE_DRAIN_SECS from $env_file"
   if [ "${persisted_integrate_drain_set-}" = set ]; then
     cap_raw=${persisted_integrate_drain_val-}
     cap_found=1
@@ -979,14 +1323,30 @@ check_phase2_edge_auth() {
     printf 'deploy: precheck failed: %s is not readable\n' "$spawn_env" >&2
     return 1
   fi
-  read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok
+  read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok || {
+    local _rea_rc=$?
+    if [ "$_rea_rc" -eq 3 ]; then
+      # spawn.env absent: the token is simply not provisioned yet.
+      spawn_tok=""
+    else
+      printf 'deploy: precheck failed: cannot read SPAWN_SERVE_TOKEN from %s (reader exit %s)\n' "$spawn_env" "$_rea_rc" >&2
+      return 1
+    fi
+  }
   if [ -n "$spawn_tok" ]; then
     if ! valid_serve_token "$spawn_tok"; then
       printf 'deploy: precheck failed: SPAWN_SERVE_TOKEN in %s contains invalid whitespace or control characters (not printed)\n' "$spawn_env" >&2
       return 1
     fi
     if [ -f "$edge_env" ]; then
-      read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok
+      read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok || {
+        local _rea_rc=$?
+        if [ "$_rea_rc" -eq 3 ]; then edge_tok=""
+        else
+          printf 'deploy: precheck failed: cannot read SPAWN_SERVE_TOKEN from %s (reader exit %s)\n' "$edge_env" "$_rea_rc" >&2
+          return 1
+        fi
+      }
       if [ "$edge_tok" != "$spawn_tok" ] || [ "$(file_mode_octal "$edge_env")" != "600" ]; then
         if [ ! -w "$edge_dir" ] || [ ! -w "$edge_env" ]; then
           printf 'deploy: precheck failed: cannot sync SPAWN_SERVE_TOKEN into %s (not writable)\n' "$edge_env" >&2
@@ -1014,7 +1374,14 @@ check_phase2_edge_auth() {
       say "phase2 cutover precheck note: $edge_env is absent; SPAWN_SERVE_TOKEN from $spawn_env will be provisioned into $edge_env (mode 0600) on go-uds deploy"
     fi
   elif [ -f "$edge_env" ]; then
-    read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok
+    read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok || {
+      local _rea_rc=$?
+      if [ "$_rea_rc" -eq 3 ]; then edge_tok=""
+      else
+        printf 'deploy: precheck failed: cannot read SPAWN_SERVE_TOKEN from %s (reader exit %s)\n' "$edge_env" "$_rea_rc" >&2
+        return 1
+      fi
+    }
     if [ -n "$edge_tok" ] && ! valid_serve_token "$edge_tok"; then
       printf 'deploy: precheck failed: SPAWN_SERVE_TOKEN in %s contains invalid whitespace or control characters (not printed)\n' "$edge_env" >&2
       return 1
@@ -1034,7 +1401,16 @@ sync_node_edge_env() {
   if [ -e "$spawn_env" ] && [ ! -r "$spawn_env" ]; then
     die "phase2 edge auth refused: $spawn_env is not readable"
   fi
-  read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok
+  read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok || {
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+      # spawn.env absent: nothing to sync.
+      spawn_tok=""
+    else
+      die "phase2 edge auth refused: could not read SPAWN_SERVE_TOKEN from $spawn_env (reader exit $rc)"
+      return 1
+    fi
+  }
   if [ -z "$spawn_tok" ]; then
     return 0
   fi
@@ -1433,7 +1809,12 @@ read_unit_env_setting() {
   for rues_file in ${rues_files[@]+"${rues_files[@]}"}; do
     if [ ! -f "$rues_file" ] || [ ! -r "$rues_file" ]; then continue; fi
     rues_found=""
-    read_env_var_from_file "$rues_file" "$rues_key" rues_found
+    read_env_var_from_file "$rues_file" "$rues_key" rues_found || {
+      local rues_rc=$?
+      if [ "$rues_rc" -eq 3 ]; then continue; fi
+      printf 'deploy: precheck failed: cannot read %s from %s (reader exit %s)\n' "$rues_key" "$rues_file" "$rues_rc" >&2
+      return 1
+    }
     [ -z "$rues_found" ] || rues_val=$rues_found
   done
   printf -v "$rues_out" '%s' "$rues_val"
@@ -2177,14 +2558,18 @@ die() {
 # appended, so it comes before the exit handler's useful work and leaves an
 # owner's hold held, and says so.
 check_env_file() {
-  local file=$1 err
+  local file=$1 err="" rc=0
   local hold="Nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-  err=$(checked_env_python --check "$file" 2>/dev/null) || true
-  if [ -n "$err" ]; then
-    die "$err. $hold"
-    return 1
+  # R14 P1-2: capture BOTH the validator's stdout message and its exit
+  # status. A normal refusal prints a precise guard/grammar message on stdout
+  # and exits 1; a silent producer failure (crash, killed, stub) leaves err
+  # empty and rc nonzero, so the fallback names the exit code instead of
+  # claiming a content error. stderr is discarded (the engine never prints
+  # file bytes; the wrapper's own message is the contract).
+  err=$(checked_env_python --check "$file" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -n "$err" ]; then
+    die "${err:-could not validate $file (validator exited $rc)}. $hold"
   fi
-  return 0
 }
 check_env_file "$live/spawn.env"
 
@@ -2198,34 +2583,63 @@ check_env_file "$live/spawn.env"
 load_checked_env_file() {
   local _lce_file=$1
   local _lce_count _lce_end _lce_k _lce_value _lce_i _lce_j _lce_decl _lce_attrs
+  local _lce_fd _lce_pid _lce_rc=0 _lce_read_ok=1
   local -a _lce_names=() _lce_values=()
+  # R14 P2-2: a dynamic FD for the process substitution plus the producer
+  # PID, so the loader waits for checked_env_python and requires BOTH the
+  # NUL stream to parse completely (read-ok) AND the producer's exit status
+  # to be 0. A silent/stubbed/nonzero --dump can no longer yield a partial
+  # or empty export.
+  exec {_lce_fd}< <(checked_env_python --dump "$_lce_file" 2>/dev/null)
+  _lce_pid=$!
   {
-    IFS= read -r -d '' _lce_count <&8 || return 1
-    [[ $_lce_count =~ ^[0-9]+$ ]] || return 1
-    for ((_lce_j = 0; _lce_j < _lce_count; _lce_j++)); do
-      IFS= read -r -d '' _lce_k <&8 || return 1
-      _lce_names[_lce_j]=$_lce_k
-      IFS= read -r -d '' _lce_value <&8 || return 1
-      _lce_values[_lce_j]=$_lce_value
-    done
-    IFS= read -r -d '' _lce_end <&8 || return 1
-    [ "$_lce_end" = "END" ] || return 1
-  } 8< <(checked_env_python --dump "$_lce_file" 2>/dev/null) || return 1
-  # Pre-flight BEFORE any export: every file key must avoid the loader's own
-  # `_lce_*` locals and the deploy's protected globals. For a variable that
-  # already exists, parse the exact `declare -p` attribute FIELD (R13-1,
-  # closing CR R12 P1-1): only a plain scalar (`declare --`) or an exported
-  # scalar (`declare -x`) may be overwritten; `-i` (SECONDS-style integers),
-  # `-r` (readonly, e.g. UID), `-a`/`-A` (arrays), `-n` (namerefs) and any
-  # combined attribute are refused. The old `'declare -'*[raAn]*' '` glob
-  # could miss `declare -i NAME=...` when the name/value held no r/a/A/n
-  # before a space and could false-reject plain scalars whose value contains
-  # the letter r followed by a space. A key that does not exist yet has an
-  # empty declaration and is accepted (the export creates it). A refusal
-  # returns before the export loop, so no pair is partially applied.
+    IFS= read -r -d '' _lce_count <&"$_lce_fd" || _lce_read_ok=0
+    if [ "$_lce_read_ok" -eq 1 ] && [[ $_lce_count =~ ^[0-9]+$ ]]; then
+      for ((_lce_j = 0; _lce_j < _lce_count; _lce_j++)); do
+        IFS= read -r -d '' _lce_k <&"$_lce_fd" || { _lce_read_ok=0; break; }
+        _lce_names[_lce_j]=$_lce_k
+        IFS= read -r -d '' _lce_value <&"$_lce_fd" || { _lce_read_ok=0; break; }
+        _lce_values[_lce_j]=$_lce_value
+      done
+    else
+      _lce_read_ok=0
+    fi
+    if [ "$_lce_read_ok" -eq 1 ]; then
+      IFS= read -r -d '' _lce_end <&"$_lce_fd" || _lce_read_ok=0
+      [ "$_lce_end" = "END" ] || _lce_read_ok=0
+    fi
+  }
+  # NB: same redirection-only-exec footgun as the reader close above: no
+  # `2>/dev/null` here, or the startup loader shell loses stderr for good.
+  exec {_lce_fd}>&- || true
+  wait "$_lce_pid" 2>/dev/null || _lce_rc=$?
+  if [ "$_lce_read_ok" -ne 1 ] || [ "$_lce_rc" -ne 0 ]; then
+    return 1
+  fi
+  # Pre-flight BEFORE any export, two independent layers:
+  #  (a) R14 P1-1 positive allowlist regex, identical to the Python
+  #      resolve_deploy_pairs filter: ^SPAWN_[A-Z0-9_]+$ except the
+  #      deploy-private SPAWN_CONTROLLER_PIN_PID, plus exactly
+  #      PGPASSFILE/PGPORT/PGUSER/PGDATABASE. The --dump stream already
+  #      contains only these; this rejects a tampered stream or engine
+  #      regression before a single export. The old R13 uppercase+proxy
+  #      policy and its denylist are gone: every other syntactically valid
+  #      key is filtered in Python and never reaches this loop.
+  #  (b) the exact `declare -p` attribute FIELD check (R13-1, closing CR
+  #      R12 P1-1): only a plain scalar (`declare --`) or an exported scalar
+  #      (`declare -x`) may be overwritten; `-i` (SPAWN_R14_INT-style
+  #      integers), `-r` (readonly, e.g. UID), `-a`/`-A` (arrays), `-n`
+  #      (namerefs) and any combined attribute are refused. A key that does
+  #      not exist yet has an empty declaration and is accepted (the export
+  #      creates it). Any refusal returns before the export loop, so no pair
+  #      is partially applied.
   for _lce_k in "${_lce_names[@]}"; do
     case $_lce_k in _lce_*) return 1 ;; esac
-    case $_lce_k in spawn_env_loaded|spawn_env_failed|locked|stopped|hold_landings_ran|controller_activated|deploy_hold_id|completing_at_start|on_main|landed|live|missions|repo|target|pending|export_dir|cutover_dir|controller_dir|mirror|mirror_env|edge_mode|edge_mode_env|integrate_drain_env|integrate_drain_env_val|persisted_integrate_drain_set|persisted_integrate_drain_val|drain_secs|mirror_secs|min_free_gb|last_error|PROG|HOLD_BIN|SPAWN_CONTROLLER_PIN_PID|deploy_stop_mode|deploy_stop_units_pid|release_owner_gate_hold|IFS|BASH_ENV|ENV) return 1 ;; esac
+    if [ "$_lce_k" = "SPAWN_CONTROLLER_PIN_PID" ]; then return 1; fi
+    if [[ ! $_lce_k =~ ^SPAWN_[A-Z0-9_]+$ ]] &&
+       [[ ! $_lce_k =~ ^(PGPASSFILE|PGPORT|PGUSER|PGDATABASE)$ ]]; then
+      return 1
+    fi
     _lce_decl=$(declare -p "$_lce_k" 2>/dev/null) || _lce_decl=""
     if [ -n "$_lce_decl" ]; then
       _lce_attrs=${_lce_decl#declare }
@@ -2621,29 +3035,43 @@ mirror_env=${SPAWN_DEPLOY_MIRROR+set} mirror=${SPAWN_DEPLOY_MIRROR-}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 integrate_drain_env=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 integrate_drain_env_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
-# R13-1 P1-3: scrub the drain capture key plus ALL nine inherited DB/
-# credential/PG keys before the authoritative load, so the startup shell's
-# database source is exactly what spawn.env (and its credential directory)
-# establishes — no caller SPAWN_DATABASE_URL/DATABASE_URL/CREDENTIALS_
-# DIRECTORY/PG* can ride in. The latch-0 --exec path scrubs the same nine
-# keys inside Python as a second layer.
-unset SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL CREDENTIALS_DIRECTORY PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
+# R14 P1-6: scrub the drain capture key, the three DB/credential names and
+# EVERY inherited PG* variable (prefix expansion catches PGHOSTADDR,
+# PGSERVICE, PGOPTIONS, PGPASSWORD, ... not just the R13 nine) before the
+# authoritative load, so the startup shell's database source is exactly
+# what spawn.env (and its credential directory) establishes. A readonly or
+# otherwise un-unsettable scrub target fails the deploy closed (and latches
+# spawn_env_failed so the EXIT trap takes the safe branch). The Python
+# --exec/--db-exec layers scrub the same PG* surface independently.
+# R14-P1-6-SCRUB-BEGIN (extracted verbatim by deploy/test-deploy.sh R14)
+for _scrub_k in SPAWN_INTEGRATE_DRAIN_SECS SPAWN_DATABASE_URL DATABASE_URL CREDENTIALS_DIRECTORY "${!PG@}"; do
+  if ! unset "$_scrub_k" 2>/dev/null; then
+    spawn_env_failed=1
+    die "could not scrub inherited variable $_scrub_k before loading $live/spawn.env"
+  fi
+done
+unset _scrub_k
+# R14-P1-6-SCRUB-END
 # The earlier check_env_file invocation near the top of this file is a
 # DIAGNOSTIC gate on its OWN separate open of $live/spawn.env: it runs the
 # unified --check engine and dies with a precise file:line:why before any
 # deploy work. The authoritative startup load here is load_checked_env_file,
 # which independently opens $live/spawn.env through checked_env_python
 # --dump: a single O_RDONLY|O_NONBLOCK fd, S_ISREG on that exact fd (a
-# swapped FIFO cannot block), the shared validate_line grammar, the
-# uppercase/5-proxy key policy, the Rust-parity credential resolution (which
-# overrides the emitted SPAWN_DATABASE_URL with the credential-file secret),
-# a bash pre-flight rejecting _lce_*/protected names and non --/-x declare
-# attributes, and then the export of the exact bytes the validator read over
-# the NUL stream (count + END marker). The two opens are independent; the
-# loader does not rely on the diagnostic gate having passed. If the load is
-# refused, set spawn_env_failed so the EXIT trap's cleanup CLI calls take the
-# immediate return-1 branch instead of re-running --exec on the rejected
-# file, then die through the normal path.
+# swapped FIFO cannot block), the shared validate_line grammar, the R14
+# positive allowlist (^SPAWN_[A-Z0-9_]+$ except SPAWN_CONTROLLER_PIN_PID,
+# plus the four PGPASSFILE/PGPORT/PGUSER/PGDATABASE keys; every other valid
+# key is validated but filtered), the Rust-parity credential resolution
+# (which overrides the emitted SPAWN_DATABASE_URL with the credential-file
+# secret and fails the load when resolution has no non-blank URL source),
+# a bash pre-flight re-checking the same allowlist and rejecting non
+# --/-x declare attributes, and then the export of the exact bytes the
+# validator read over the NUL stream (count + END marker, producer wait rc
+# zero). The two opens are independent; the loader does not rely on the
+# diagnostic gate having passed. If the load is refused, set
+# spawn_env_failed so the EXIT trap's cleanup CLI calls take the immediate
+# return-1 branch instead of re-running --exec on the rejected file, then
+# die through the normal path.
 if ! load_checked_env_file "$live/spawn.env"; then
   spawn_env_failed=1
   die "could not load validated $live/spawn.env"
@@ -2820,7 +3248,8 @@ effective_units_stop_secs() {
   if [ "${SPAWN_INTEGRATE_DRAIN_SECS+set}" = set ]; then
     own_raw=$SPAWN_INTEGRATE_DRAIN_SECS
   else
-    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS own_raw
+    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS own_raw ||
+      die "could not read SPAWN_INTEGRATE_DRAIN_SECS from $live/spawn.env"
   fi
   # R7-3: strict base-10 parsing. Trim whitespace/CR first, then strip leading
   # zeros with the parameter-expansion idiom so a zero-padded value
@@ -3048,7 +3477,8 @@ hold_landings() {
   # refresh; a key removed mid-build unsets the variable so downstream
   # defaults apply exactly as at a fresh start.
   if [ -z "${integrate_drain_env-}" ]; then
-    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS fresh_drain fresh_drain_found
+    read_env_var_from_file "$live/spawn.env" SPAWN_INTEGRATE_DRAIN_SECS fresh_drain fresh_drain_found ||
+      die "could not read SPAWN_INTEGRATE_DRAIN_SECS from $live/spawn.env"
     if [ "$fresh_drain_found" -eq 1 ]; then
       export SPAWN_INTEGRATE_DRAIN_SECS="$fresh_drain"
     else
@@ -3086,8 +3516,11 @@ hold_landings() {
   if [ -z "$configured_hold_secs" ]; then
     # R10-1: read the persisted TTL with the pure byte reader (never a source,
     # never shell evaluation), exactly like the R9-2 drain refresh; the value
-    # still goes through the strict numeric/clamp validation below.
-    read_env_var_from_file "$live/spawn.env" SPAWN_SOURCE_HOLD_SECS configured_hold_secs
+    # still goes through the strict numeric/clamp validation below. R14 P1-3:
+    # a missing/unreadable/corrupt file here is a hard failure, not a silent
+    # 10800 fallback.
+    read_env_var_from_file "$live/spawn.env" SPAWN_SOURCE_HOLD_SECS configured_hold_secs ||
+      die "could not read SPAWN_SOURCE_HOLD_SECS from $live/spawn.env"
   fi
   [[ $configured_hold_secs =~ ^[1-9][0-9]*$ ]] || configured_hold_secs=10800
   [ "$configured_hold_secs" -le 86400 ] || configured_hold_secs=86400
@@ -3417,7 +3850,7 @@ remote_main_holds() {
 # schema migrated, before the install.
 check_landing_cutover() {
   local rows task source candidate main held
-  rows=$(with_db "$SPAWN_DATABASE_URL" env PGOPTIONS='-c default_transaction_read_only=on' \
+  rows=$(deploy_with_db env PGOPTIONS='-c default_transaction_read_only=on' \
     psql -XAtq -v ON_ERROR_STOP=1 -F $'\t' -c "$landing_cutover_sql") ||
     die "could not read the landing tasks for the landing cutover (#363); nothing was installed"
   while IFS=$'\t' read -r task source candidate; do
@@ -3551,7 +3984,11 @@ tracked_modules=$(git ls-tree -r --name-only "$head" | grep -E '(^|/)node_module
   die "HEAD tracks files under node_modules/ ($(printf '%s' "$tracked_modules" | tr '\n' ' ')...): remove them from the commit"
 
 dump=$live/backups/spawn-$(date +%Y%m%d-%H%M%S).dump
-with_db "$SPAWN_DATABASE_URL" pg_dump -Fc -f "$dump"
+# R14 P1-7: deploy_with_db routes the startup-resolved URL through the
+# --db-exec parser so the password never appears in pg_dump's argv (it goes
+# via PGPASSWORD) and the URL is normalized with -w. The URL itself was
+# resolved once by load_checked_env_file (credential file preferred).
+deploy_with_db pg_dump -Fc -f "$dump"
 say "backup $dump ($(stat -c %s "$dump") bytes)"
 
 # The build: an export of HEAD (untracked and ignored files in the checkout
