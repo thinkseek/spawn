@@ -12,7 +12,7 @@ use super::engines::{Engines, Runs, delivery_runs, switches_engine};
 use super::pause::pause_orders;
 use super::prompts::{restart_prompt, resume_prompt, task_prompt, typed};
 use super::rows::{
-    Predecessor, Restart, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
+    Predecessor, Restart, TaskPlacement, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
 };
 use super::unfinished_note::notes;
 use super::waits::{NOT_READY_FREE, retry_wait_ms};
@@ -242,7 +242,7 @@ pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
         .filter(|task| matches!(task.state, TaskState::Assigned | TaskState::Revise))
         // Placed on a node by its mission (Phase 3): its first delivery is
         // a node's, dispatched by the integrator, never one of these.
-        .filter(|task| !task.remote_placement)
+        .filter(|task| task.placement == TaskPlacement::Local)
         // Sent back from a node's work (AR-5C): its revision is a node's
         // too, delivered by `spawn task remote`, never here.
         .filter(|task| !(task.state == TaskState::Revise && task.remote_job.is_some()))

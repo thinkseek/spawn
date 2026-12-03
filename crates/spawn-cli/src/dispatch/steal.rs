@@ -183,7 +183,7 @@ pub(crate) fn run(store: &PostgresStore, work: &Work, lines: &mut Vec<String>) -
 #[cfg(test)]
 mod tests {
     use super::{attempt, choices, enabled};
-    use crate::deliver::{Cancelled, Resident, TaskRow, Work};
+    use crate::deliver::{Cancelled, Resident, TaskPlacement, TaskRow, Work};
     use spawn_core::mission::TaskState;
 
     fn resident(name: &str, pool: Option<&str>, state: &str) -> Resident {
@@ -228,7 +228,7 @@ mod tests {
             contract: None,
             remote_job: None,
             reassign_from_job: None,
-            remote_placement: false,
+            placement: TaskPlacement::Local,
         }
     }
 

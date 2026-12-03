@@ -478,22 +478,24 @@ fn charter(plan: &DomainPlan, project: &str) -> String {
 /// capabilities of other domains it depends on, each part left out when it
 /// is empty.
 fn index(plan: &DomainPlan) -> String {
+    use std::fmt::Write as _;
     let mut text = String::new();
     for objective in &plan.objectives {
-        text.push_str(&format!("{:03} {}", objective.id, objective.feature));
+        let _ = write!(text, "{:03} {}", objective.id, objective.feature);
         if !objective.after.is_empty() {
             let after: Vec<String> = objective
                 .after
                 .iter()
                 .map(|id| format!("{id:03}"))
                 .collect();
-            text.push_str(&format!(" | after: {}", after.join(" ")));
+            let _ = write!(text, " | after: {}", after.join(" "));
         }
         if !objective.depends_elsewhere.is_empty() {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 " | elsewhere: {}",
                 objective.depends_elsewhere.join(" ")
-            ));
+            );
         }
         text.push('\n');
     }
@@ -831,9 +833,10 @@ fn domain_up(
     }
     let planner = match &ready.backlog {
         Backlog::OnMain => Planner::HasBacklog,
-        Backlog::ToPlan(brief) => match existing.and_then(planner_in_flight) {
-            Some(task) => Planner::InFlight(task),
-            None => {
+        Backlog::ToPlan(brief) => {
+            if let Some(task) = existing.and_then(planner_in_flight) {
+                Planner::InFlight(task)
+            } else {
                 let objective = i32::try_from(PLANNER).map_err(|error| error.to_string())?;
                 Planner::Queued(
                     store
@@ -841,7 +844,7 @@ fn domain_up(
                         .map_err(error)?,
                 )
             }
-        },
+        }
     };
     let resident_step = match resident {
         Resident::Proposed => "proposed_and_approved",
