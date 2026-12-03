@@ -1,10 +1,11 @@
-import { Clock, Keyboard, SquareTerminal } from "lucide-react";
+import { Clock, Keyboard, RefreshCw, SquareTerminal } from "lucide-react";
 import {
   useCallback,
   useEffect,
   useId,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent,
 } from "react";
 
@@ -18,6 +19,11 @@ import {
   type TuiChoice,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
+import {
+  ATTACH_MAX_ATTEMPTS,
+  type AttachConnectionState,
+  type AttachReason,
+} from "../../agentAttach.ts";
 import { relativeTime } from "../../format";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
@@ -29,10 +35,76 @@ import {
   spanClassName,
   type AgentStatusPill,
 } from "./agentConsoleHelpers";
+import { AgentObserveViewport } from "./AgentObserveViewport";
 
 /** The two presentation-width modes, in radiogroup arrow order. */
 const WIDTH_MODES = ["fit", "one-to-one"] as const;
 type WidthMode = (typeof WIDTH_MODES)[number];
+
+/** Short toolbar badge label for the attach state ADT (Track 2B). */
+function attachBadgeLabel(state: AttachConnectionState, locale: Locale): string {
+  switch (state.kind) {
+    case "idle":
+      return tr(locale, "未连接", "Idle");
+    case "connecting":
+      return tr(locale, "连接中", "Connecting");
+    case "live":
+      return state.cols && state.rows
+        ? tr(locale, `实时 ${state.cols}×${state.rows}`, `Live ${state.cols}×${state.rows}`)
+        : tr(locale, "实时", "Live");
+    case "reconnecting":
+      return tr(
+        locale,
+        `重连 ${state.attempt}/${state.maxAttempts}`,
+        `Reconnect ${state.attempt}/${state.maxAttempts}`,
+      );
+    case "fallback":
+      return tr(locale, "实时不可用", "Live unavailable");
+  }
+}
+
+/** Headline for the centered fallback panel; the structured reason drives
+ *  the exact bilingual explanation (401/403/404/429/5xx/close codes). */
+function attachFallbackTitle(reason: AttachReason, locale: Locale): string {
+  switch (reason) {
+    case "terminal_exited":
+      return tr(locale, "终端进程已退出，已保留快照画面", "The terminal process exited; the snapshot is kept");
+    case "policy_closed":
+      return tr(locale, "实时连接被策略关闭", "The live connection was closed by policy");
+    case "protocol_error":
+      return tr(locale, "实时协议校验失败", "Live protocol verification failed");
+    case "ticket_unauthorized":
+      return tr(locale, "登录已失效，请重新登录后再看实时屏幕", "Session expired — sign in again to watch the live screen");
+    case "ticket_forbidden":
+      return tr(locale, "无权查看此终端的实时屏幕（403）", "Not allowed to watch this terminal's live screen (403)");
+    case "ticket_not_found":
+      return tr(locale, "终端不存在或已移除（404）", "The terminal does not exist or was removed (404)");
+    case "ticket_rate_limited":
+      return tr(locale, "连接过于频繁，请稍后重试（429）", "Too many connections — please retry shortly (429)");
+    case "ticket_unavailable":
+      return tr(locale, "实时服务暂不可用（503）", "The live service is temporarily unavailable (503)");
+    case "ticket_server_error":
+      return tr(locale, "实时服务出错（5xx）", "The live service returned an error (5xx)");
+    case "ticket_bad_request":
+      return tr(locale, "终端地址无效（400）", "Invalid terminal address (400)");
+    case "retries_exhausted":
+      return tr(locale, "多次自动重连均失败", "Automatic reconnect failed after several attempts");
+    case "network_error":
+      return tr(locale, "网络连接失败", "Network connection failed");
+    case "drain":
+    case "service_restart":
+    case "bad_gateway":
+    case "internal_error":
+    case "going_away":
+    case "abnormal_closure":
+      return tr(locale, "实时连接中断", "The live connection was interrupted");
+    case "idle":
+    case "connecting":
+    case "ready":
+    case "canceled":
+      return tr(locale, "实时屏幕不可用", "The live screen is unavailable");
+  }
+}
 
 export interface AgentScreenPanelProps {
   selectedAddress: string;
@@ -63,6 +135,13 @@ export interface AgentScreenPanelProps {
   actionSubmitting: boolean;
   /** Activate one rendered TUI choice through its guarded chord sequence. */
   onChoiceClick: (choice: TuiChoice) => void;
+  /** Track 2B: true = the @xterm live observe layer is mounted (default);
+   *  false = the classic snapshot `<pre>` is the sole screen. */
+  observeLive: boolean;
+  /** Switch between the Live xterm viewport and the Snapshot-only screen. */
+  onObserveModeChange: (live: boolean) => void;
+  /** The WS reported a 1000 terminal-exited close: refresh the snapshot. */
+  onAttachTerminalExited?: () => void;
   locale: Locale;
 }
 
@@ -85,6 +164,9 @@ export function AgentScreenPanel({
   capabilities,
   actionSubmitting,
   onChoiceClick,
+  observeLive,
+  onObserveModeChange,
+  onAttachTerminalExited,
   locale,
 }: AgentScreenPanelProps) {
   const directKeyboardHintId = useId();
@@ -97,6 +179,44 @@ export function AgentScreenPanel({
     },
     [viewportRef],
   );
+
+  // Track 2B attach state. The viewport owns the controller; the panel owns
+  // the ADT for the toolbar badge and the fallback chrome. `attachNonce`
+  // remounts the keyed viewport on manual Retry (fresh controller + ticket).
+  const [attachState, setAttachState] = useState<AttachConnectionState>({
+    kind: "connecting",
+    reason: "connecting",
+    canRetry: false,
+    attempt: 1,
+    maxAttempts: ATTACH_MAX_ATTEMPTS,
+  });
+  const [attachNonce, setAttachNonce] = useState(0);
+  const handleAttachRetry = useCallback(() => {
+    setAttachState({
+      kind: "connecting",
+      reason: "connecting",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    });
+    setAttachNonce((nonce) => nonce + 1);
+  }, []);
+
+  // Keep focus state true while focus moves inside the screen group (e.g.
+  // into xterm's helper textarea); only a related target outside the group
+  // ends the Direct Keyboard focus window. The parentNode walk is the
+  // MiniDom-compatible containment check (no reliance on Element.contains).
+  const handleViewportBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget as Node | null | undefined;
+    if (next) {
+      let node: Node | null = next;
+      while (node) {
+        if (node === viewportNodeRef.current) return;
+        node = node.parentNode;
+      }
+    }
+    onViewportFocusChange(false);
+  };
 
   // Presentation-only width mode. "fit" scales the monospace font in half-pixel
   // steps inside a readable 9.5–12px band so the snapshot's column count stays
@@ -348,6 +468,87 @@ export function AgentScreenPanel({
             </span>
           )}
           <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+            {/* Track 2B: Live @xterm observe stream vs the classic snapshot.
+                Default is Live when a WebSocket exists (AgentsConsoleView).
+                A plain segmented pair (aria-pressed) keeps the screen group
+                as the only role="group" in this panel for the rendered harness. */}
+            <div className="inline-flex items-center rounded border border-white/15 p-px font-mono text-micro">
+              <button
+                type="button"
+                data-observe-mode="live"
+                aria-pressed={observeLive}
+                onClick={() => onObserveModeChange(true)}
+                title={tr(
+                  locale,
+                  "实时：通过只读 WebSocket 观看终端画面，浏览器只回传 ack；按键仍走下方直接键盘/指令框",
+                  "Live: watch the terminal over a read-only WebSocket; the browser only sends acks. Keys still go through Direct Keyboard / the composer below",
+                )}
+                className={cx(
+                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                  observeLive
+                    ? "bg-info-tint font-semibold text-info"
+                    : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "实时", "Live")}
+              </button>
+              <button
+                type="button"
+                data-observe-mode="snapshot"
+                aria-pressed={!observeLive}
+                onClick={() => onObserveModeChange(false)}
+                title={tr(
+                  locale,
+                  "快照：只显示轮询得到的终端画面文本（2 秒刷新），不建立实时连接",
+                  "Snapshot: show polled terminal screen text only (2s refresh) with no live connection",
+                )}
+                className={cx(
+                  "rounded px-1.5 py-0.5 transition-colors pointer-coarse:min-h-8",
+                  !observeLive
+                    ? "bg-info-tint font-semibold text-info"
+                    : "text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {tr(locale, "快照", "Snapshot")}
+              </button>
+            </div>
+            {observeLive && (
+              <span
+                className="agent-observe-badge"
+                data-attach-state={attachState.kind}
+                data-attach-reason={attachState.reason}
+                title={attachState.detail ?? undefined}
+              >
+                <span
+                  className="agent-observe-dot"
+                  data-attach-dot={attachState.kind}
+                  aria-hidden="true"
+                />
+                {attachBadgeLabel(attachState, locale)}
+              </span>
+            )}
+            {observeLive && (
+              <button
+                type="button"
+                data-attach-retry
+                onClick={handleAttachRetry}
+                disabled={attachState.kind !== "fallback" || !attachState.canRetry}
+                title={tr(locale, "重新连接实时屏幕（使用新票据）", "Reconnect the live screen with a fresh ticket")}
+                className={cx(
+                  "inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
+                  "disabled:cursor-not-allowed disabled:opacity-50",
+                  FOCUS_RING,
+                )}
+              >
+                <RefreshCw
+                  size={11}
+                  className={attachState.kind === "reconnecting" ? "animate-spin" : undefined}
+                />
+                {tr(locale, "重连", "Retry")}
+              </button>
+            )}
             <div
               role="radiogroup"
               aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
@@ -423,10 +624,10 @@ export function AgentScreenPanel({
           }
           tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
           onFocus={() => onViewportFocusChange(true)}
-          onBlur={() => onViewportFocusChange(false)}
+          onBlur={handleViewportBlur}
           onKeyDown={onViewportKeyDown}
           className={cx(
-            "min-h-0 flex-1 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none",
+            "relative min-h-0 flex-1 overflow-auto scroll-smooth px-3.5 py-3 font-mono text-[12px] leading-5 text-terminal-foreground outline-none",
             directKeyboard && viewportFocused && "ring-1 ring-inset ring-ring",
           )}
         >
@@ -470,6 +671,70 @@ export function AgentScreenPanel({
                     </div>
                   ))}
             </pre>
+          )}
+
+          {/* Track 2B observe layer. It overlays the snapshot underlay with
+              the xterm host; connecting keeps the snapshot visible through a
+              transparent layer, live/reconnecting paint the dark terminal,
+              and fallback replaces the viewport with a centered explanation.
+              The layer is a plain div (no role) so the group above stays the
+              single role="group" of this panel. */}
+          {observeLive && (
+            <div
+              className="agent-observe-layer"
+              data-observe-layer={attachState.kind}
+              data-attach-state={attachState.kind}
+              data-attach-reason={attachState.reason}
+            >
+              {attachState.kind === "fallback" ? (
+                <div className="agent-observe-fallback" data-attach-fallback role="alert">
+                  <p className="agent-observe-fallback-title">
+                    {attachFallbackTitle(attachState.reason, locale)}
+                  </p>
+                  {attachState.detail ? (
+                    <p className="agent-observe-fallback-detail" title={attachState.detail}>
+                      {attachState.detail}
+                    </p>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-attach-fallback-retry
+                    onClick={handleAttachRetry}
+                    disabled={!attachState.canRetry}
+                    className={cx("agent-observe-fallback-retry", FOCUS_RING)}
+                  >
+                    <RefreshCw size={12} />
+                    {tr(locale, "重连", "Retry")}
+                  </button>
+                </div>
+              ) : (
+                <AgentObserveViewport
+                  key={`${selectedAddress}:${attachNonce}`}
+                  address={selectedAddress}
+                  onStateChange={setAttachState}
+                  onTerminalExited={onAttachTerminalExited}
+                />
+              )}
+              {attachState.kind === "connecting" && (
+                <div className="agent-observe-status" data-attach-connecting>
+                  <span className="agent-observe-dot" aria-hidden="true" />
+                  {tr(locale, "正在连接实时屏幕…", "Connecting to live screen…")}
+                </div>
+              )}
+              {attachState.kind === "reconnecting" && (
+                <div
+                  className="agent-observe-status agent-observe-status--pill"
+                  data-attach-reconnect-pill
+                >
+                  <span className="agent-observe-dot" aria-hidden="true" />
+                  {tr(
+                    locale,
+                    `重连中（第 ${attachState.attempt} 次）…`,
+                    `Reconnecting (attempt ${attachState.attempt})…`,
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
 

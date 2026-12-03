@@ -16,7 +16,15 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { VIEWPORTS, findChrome, launchBrowser } from "./cdp.mjs";
-import { DEEP_CHILD_TITLE, READONLY_ERROR, SUPERVISOR, WORKER } from "./fixtures.mjs";
+import {
+  DEEP_CHILD_TITLE,
+  OBSERVE_ADDRESS,
+  OBSERVE_EXT_ADDRESS,
+  OBSERVE_UNDERLAY_MARKER,
+  READONLY_ERROR,
+  SUPERVISOR,
+  WORKER,
+} from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import { aboveFold, alignedRow, inside, noHorizontalOverflow, noneOverlap, unobstructed } from "./geometry.mjs";
 import { clusterWords, normalizeHome, reasonWords, supervisorBadge } from "../src/homeModel.ts";
@@ -72,6 +80,401 @@ async function assertNoOverflow(page, where) {
 
 async function bodyText(page) {
   return page.evaluate(() => document.body.innerText);
+}
+
+/** Poll a Node-side predicate against the live fixture attach recorder. */
+async function waitForAttach(predicate, what, timeoutMs = 12_000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  for (;;) {
+    last = predicate();
+    if (last) return last;
+    if (Date.now() > deadline) {
+      throw new Error(`J-UI-09: timed out waiting for ${what}; last=${JSON.stringify(last)}`);
+    }
+    await sleep(intervalMs);
+  }
+}
+
+/** Page-side sampler for the @xterm viewport. @xterm/xterm 6's default
+ * renderer is the DOM renderer (`xterm-dom-renderer-owner-*`): glyphs are
+ * `<span class="xterm-fg-N">` runs whose computed colors are the normalized
+ * dark-terminal palette, and the opaque dark surface is the observe layer's
+ * `background: var(--terminal)` (the xterm layers themselves are
+ * transparent). Self-contained so CDP can serialize it. */
+function sampleObserveDomTheme() {
+  // This Chromium serializes used colors as `rgb(...)` for xterm's inline
+  // hex spans but leaves the CSS-token surface as the authored
+  // `oklch(...)` string, so both syntaxes must parse. The OKLCH math mirrors
+  // web/src/components/agents/xtermTheme.ts (the deterministic fallback).
+  const oklchToRgb = (lightness, chroma, hueDegrees) => {
+    const hue = (hueDegrees * Math.PI) / 180;
+    const a = chroma * Math.cos(hue);
+    const b = chroma * Math.sin(hue);
+    const lPrime = lightness + 0.3963377774 * a + 0.2158037573 * b;
+    const mPrime = lightness - 0.1055613458 * a - 0.0638541728 * b;
+    const sPrime = lightness - 0.0894841775 * a - 1.291485548 * b;
+    const l = lPrime ** 3;
+    const m = mPrime ** 3;
+    const s = sPrime ** 3;
+    const linear = [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+    ];
+    const encode = (value) => {
+      const channel = Math.min(1, Math.max(0, value));
+      const encoded = channel <= 0.0031308 ? 12.92 * channel : 1.055 * channel ** (1 / 2.4) - 0.055;
+      return Math.round(encoded * 255);
+    };
+    return { r: encode(linear[0]), g: encode(linear[1]), b: encode(linear[2]) };
+  };
+  const parseRgb = (value) => {
+    if (!value) return null;
+    const rgbMatch = value.match(
+      /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+)\s*)?\)/i,
+    );
+    if (rgbMatch) {
+      return {
+        r: Math.round(Number(rgbMatch[1])),
+        g: Math.round(Number(rgbMatch[2])),
+        b: Math.round(Number(rgbMatch[3])),
+        a: rgbMatch[4] === undefined ? 1 : Number(rgbMatch[4]),
+        css: value,
+      };
+    }
+    const oklchMatch = value.match(
+      /oklch\(\s*([\d.]+)(%?)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+)(%?))?\s*\)/i,
+    );
+    if (oklchMatch) {
+      const lightness = Number(oklchMatch[1]) * (oklchMatch[2] === "%" ? 0.01 : 1);
+      const chroma = Number(oklchMatch[3]);
+      const hue = Number(oklchMatch[4]);
+      const alpha =
+        oklchMatch[5] === undefined ? 1 : Number(oklchMatch[5]) * (oklchMatch[6] === "%" ? 0.01 : 1);
+      return { ...oklchToRgb(lightness, chroma, hue), a: alpha, css: value };
+    }
+    return null;
+  };
+  const luminance = (color) =>
+    color ? 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b : null;
+  const host = document.querySelector(".agent-observe-host");
+  if (!host) return { found: false };
+  const xterm = host.querySelector(".xterm");
+  const layer = document.querySelector(".agent-observe-layer");
+  const section = document.querySelector("section[data-theme='dark']");
+  const spans = [...host.querySelectorAll(".xterm-rows span")]
+    .map((span) => ({
+      text: (span.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 48),
+      cls: span.className,
+      color: getComputedStyle(span).color,
+      rgb: parseRgb(getComputedStyle(span).color),
+    }))
+    .filter((span) => span.text.length > 0);
+  const classIs = (cls, slot) => new RegExp(`(?:^|\\s)xterm-fg-${slot}(?:\\s|$)`).test(cls);
+  const pick = (list) => {
+    for (const span of list) {
+      if (span.rgb && span.rgb.a > 0.5) return { css: span.color, rgb: span.rgb, text: span.text, cls: span.cls };
+    }
+    return null;
+  };
+  // The scripted marker paints SGR 32 (green) and SGR 36 (cyan); xterm maps
+  // them to the theme's normalized `green`/`cyan` slots.
+  const green = pick(spans.filter((span) => classIs(span.cls, 2)));
+  const cyan = pick(spans.filter((span) => classIs(span.cls, 6)));
+  // Default-foreground CJK runs carry no xterm-fg-N class.
+  const defaultFg = pick(
+    spans.filter((span) => !/xterm-fg-\d+/.test(span.cls) && /[一-鿿]/.test(span.text)),
+  );
+  const colored = spans.filter(
+    (span) =>
+      span.rgb &&
+      span.rgb.a > 0.5 &&
+      Math.max(span.rgb.r, span.rgb.g, span.rgb.b) - Math.min(span.rgb.r, span.rgb.g, span.rgb.b) > 24,
+  );
+  const layerBg = parseRgb(layer ? getComputedStyle(layer).backgroundColor : null);
+  const sectionBg = parseRgb(section ? getComputedStyle(section).backgroundColor : null);
+  return {
+    found: Boolean(xterm && spans.length > 0),
+    renderer: xterm?.className ?? null,
+    canvasCount: host.querySelectorAll("canvas").length,
+    spanCount: spans.length,
+    layerBg,
+    sectionBg,
+    layerLum: luminance(layerBg),
+    sectionLum: luminance(sectionBg),
+    green,
+    cyan,
+    defaultFg,
+    coloredCount: colored.length,
+    coloredClasses: [...new Set(colored.map((span) => span.cls))].slice(0, 8),
+  };
+}
+
+/** Assert the sampled DOM theme is the dark terminal island with the
+ * normalized ANSI palette: opaque near-black surface, pastel green/cyan
+ * glyphs and light default foreground. */
+function assertObserveDarkPalette(sample, where) {
+  assert.ok(sample.found, `the xterm DOM surface was sampled (${where}): ${JSON.stringify(sample)}`);
+  assert.ok(
+    /xterm-dom-renderer-owner/.test(sample.renderer ?? ""),
+    `xterm 6 paints with the DOM renderer (${where}): ${sample.renderer}`,
+  );
+  assert.equal(sample.canvasCount, 0, `the DOM renderer owns the surface, no canvases (${where})`);
+  assert.ok(sample.layerBg && sample.layerBg.a > 0.9, `the observe layer has an opaque background (${where}): ${JSON.stringify(sample.layerBg)}`);
+  assert.ok(
+    sample.layerLum !== null && sample.layerLum < 60,
+    `the terminal surface stays near-black (${where}, layerLum=${sample.layerLum})`,
+  );
+  assert.ok(sample.green, `a green xterm-fg-2 marker run is painted (${where}): ${JSON.stringify(sample.green)}`);
+  assert.ok(
+    sample.green.rgb.g > 150 && sample.green.rgb.g - sample.green.rgb.r > 15 && sample.green.rgb.g - sample.green.rgb.b > 5,
+    `the green SGR marker is the normalized pastel green (${where}): ${JSON.stringify(sample.green.rgb)}`,
+  );
+  assert.ok(sample.cyan, `a cyan xterm-fg-6 marker run is painted (${where}): ${JSON.stringify(sample.cyan)}`);
+  assert.ok(
+    sample.cyan.rgb.g > 150 && sample.cyan.rgb.b > 150 && Math.min(sample.cyan.rgb.g, sample.cyan.rgb.b) - sample.cyan.rgb.r > 20,
+    `the cyan SGR marker is the normalized pastel cyan (${where}): ${JSON.stringify(sample.cyan.rgb)}`,
+  );
+  assert.ok(
+    sample.defaultFg && sample.defaultFg.rgb.r > 170 && sample.defaultFg.rgb.g > 170 && sample.defaultFg.rgb.b > 170,
+    `the default CJK foreground is light on the dark surface (${where}): ${JSON.stringify(sample.defaultFg?.rgb)}`,
+  );
+  assert.ok(sample.coloredCount >= 2, `both ANSI color runs are present (${where}, coloredCount=${sample.coloredCount})`);
+}
+
+/** Flip the app theme through the same localStorage + custom event the
+ * ThemeSwitch listens to; returns the applied <html data-theme>. */
+async function applyObserveTheme(theme) {
+  try {
+    window.localStorage.setItem("spawn.theme", theme);
+  } catch {
+    // Storage unavailable in some hardened contexts; the waitFor below fails
+    // with a clear timeout instead.
+  }
+  window.dispatchEvent(new Event("spawn:theme-change"));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  return document.documentElement.dataset.theme ?? null;
+}
+
+/** Return the theme choice to the default (`system`) so later journeys in
+ * the shared browser profile start from the host preference. */
+async function resetObserveTheme(page) {
+  return page.evaluate(applyObserveTheme, "system");
+}
+
+/** J-UI-09 happy path: the real @xterm viewport over the RFC6455 fixture
+ * stream — ready/size grids, CJK+ANSI paint, ack-only frames, a journey
+ * driven 1012 drain with a second ticket, Snapshot/Live toggling with
+ * unmount/1000 close and a third ticket, the xterm 6 DOM-renderer dark
+ * surface with the normalized ANSI palette in both page themes, and the
+ * bilingual segmented toggle/badge. */
+async function runJUi09ObserveHappy(page) {
+  // 1. Boot: dynamic xterm chunk -> Terminal open -> ticket #1 -> WS ->
+  //    ready (72x18) -> scripted CJK/ANSI marker -> size (96x24).
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-cols") === "72",
+    { timeout: 20_000, what: "xterm ready grid 72 cols (ready frame)" },
+  );
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 10_000, what: "first CJK marker in the xterm buffer" },
+    "CJK-中文-MARKER-452",
+  );
+  const firstBuffer = await page.evaluate(
+    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "",
+  );
+  assert.ok(firstBuffer.includes("ANSI-MARKER-452"), `ANSI marker painted into the xterm buffer: ${firstBuffer}`);
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-cols") === "96",
+    { timeout: 10_000, what: "size frame resizes the grid to 96 cols" },
+  );
+
+  // 2. The browser sends ONLY coalesced {"type":"ack","bytes":n} frames,
+  //    n a positive integer within the server's outstanding credit.
+  await page.frames(2);
+  await waitForAttach(() => server.attach.frames.length >= 1, "the first ack frame", 10_000);
+  for (const frame of server.attach.frames) {
+    assert.match(frame.text, /^\{"type":"ack","bytes":[1-9][0-9]*\}$/, `the only client text frame is an ack: ${frame.text}`);
+  }
+  assert.ok(server.attach.sessions[0]?.acks.length >= 1, "session 1 recorded at least one ack");
+  assert.deepEqual(server.attach.violations, [], `the attach simulator saw no protocol violations: ${JSON.stringify(server.attach.violations)}`);
+  assert.ok(
+    server.attach.upgrades.every((upgrade) => upgrade.accepted && upgrade.protocol === "spawn-terminal.v1"),
+    "every upgrade accepted with the exact spawn-terminal.v1 subprotocol",
+  );
+
+  // 3. Journey-driven 1012 drain of session 1: the controller classifies
+  //    1012 as a transient drain and reconnects with a fresh ticket (#2),
+  //    whose scripted marker carries the second-ticket assertion.
+  const drainedId = server.attach.drainOldestSession();
+  assert.equal(drainedId, 1, "drained the oldest open session (id 1)");
+  await waitForAttach(() => server.attach.tickets.length >= 2, "the reconnect ticket", 15_000);
+  assert.equal(server.attach.tickets[0].address, OBSERVE_ADDRESS);
+  assert.equal(server.attach.tickets[1].address, OBSERVE_ADDRESS);
+  assert.notEqual(
+    server.attach.tickets[0].ticket,
+    server.attach.tickets[1].ticket,
+    "the reconnect mints a fresh one-shot ticket",
+  );
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "second-ticket reconnect marker in the xterm buffer" },
+    "RECONNECT-SECOND-TICKET-OK",
+  );
+  await waitForAttach(() => (server.attach.sessions[1]?.acks.length ?? 0) >= 1, "session 2 recorded an ack", 10_000);
+  for (const session of server.attach.sessions) {
+    for (const ack of session.acks) {
+      assert.ok(Number.isInteger(ack.bytes) && ack.bytes >= 1, `every ack byte count is a positive integer: ${JSON.stringify(ack)}`);
+    }
+  }
+  assert.deepEqual(server.attach.violations, [], `no protocol violations after the drain reconnect: ${JSON.stringify(server.attach.violations)}`);
+  assert.equal(
+    server.attach.upgrades.filter((upgrade) => upgrade.accepted).length,
+    2,
+    "two accepted upgrades correspond to the two tickets",
+  );
+
+  // 4. Switch to Snapshot: the observe layer unmounts (the viewport cleanup
+  //    closes the socket with 1000) and the polled snapshot underlay is the
+  //    visible surface carrying the fixture marker.
+  await page.click('[data-observe-mode="snapshot"]');
+  await page.waitForText(OBSERVE_UNDERLAY_MARKER, { timeout: 8_000 });
+  await page.waitFor(
+    () => document.querySelector(".agent-observe-layer") === null,
+    { timeout: 8_000, what: "the observe layer unmounted in Snapshot mode" },
+  );
+  await waitForAttach(
+    () => server.attach.sessions.some((session) => session.clientCloseCode === 1000),
+    "a client-initiated 1000 close when switching to Snapshot",
+    10_000,
+  );
+  await assertNoOverflow(page, "J-UI-09 snapshot mode");
+
+  // 5. Back to Live: a fresh viewport mounts, mints ticket #3, opens session
+  //    3 and paints the marker again. The DOM renderer must show the opaque
+  //    dark terminal surface with the normalized green/cyan ANSI runs.
+  await page.click('[data-observe-mode="live"]');
+  await page.waitFor(
+    () => document.querySelector("[data-xterm-host][data-xterm-live='1']") !== null,
+    { timeout: 20_000, what: "the remounted xterm reached its ready frame" },
+  );
+  await waitForAttach(() => server.attach.tickets.length >= 3, "the post-toggle Live ticket", 15_000);
+  await page.waitFor(
+    (needle) =>
+      (document.querySelector("[data-xterm-host]")?.getAttribute("data-xterm-buffer") ?? "").includes(needle),
+    { timeout: 15_000, what: "marker repainted in the remounted xterm buffer" },
+    "CJK-中文-MARKER-452",
+  );
+  await page.frames(8);
+  await sleep(450);
+  const darkSample = await page.evaluate(sampleObserveDomTheme);
+  assertObserveDarkPalette(darkSample, "initial page theme");
+
+  // 6. Toggle the page theme to light and back: the terminal island is a
+  //    hardcoded `section[data-theme="dark"]` whose --terminal tokens and
+  //    the xterm theme resolved at mount are theme-independent, so the DOM
+  //    surface and every palette color stay byte-identical.
+  const lightApplied = await page.evaluate(applyObserveTheme, "light");
+  assert.equal(lightApplied, "light", "the theme event applied the light dataset");
+  await page.waitFor(
+    () => document.documentElement.dataset.theme === "light",
+    { timeout: 5_000, what: "<html data-theme=light>" },
+  );
+  await sleep(400);
+  const lightSample = await page.evaluate(sampleObserveDomTheme);
+  assertObserveDarkPalette(lightSample, "light page theme");
+  assert.equal(
+    lightSample.layerBg.css,
+    darkSample.layerBg.css,
+    "the terminal surface background is unchanged by the page theme",
+  );
+  for (const slot of ["green", "cyan", "defaultFg"]) {
+    assert.equal(
+      lightSample[slot]?.css ?? null,
+      darkSample[slot]?.css ?? null,
+      `the xterm ${slot} color is baked at mount and survives the page theme toggle`,
+    );
+  }
+  await page.evaluate(applyObserveTheme, "dark");
+  await page.waitFor(
+    () => document.documentElement.dataset.theme === "dark",
+    { timeout: 5_000, what: "<html data-theme=dark restored>" },
+  );
+  await sleep(200);
+  const restoredSample = await page.evaluate(sampleObserveDomTheme);
+  assertObserveDarkPalette(restoredSample, "dark page theme restored");
+  assert.equal(restoredSample.green.css, darkSample.green.css, "the green palette survives the round trip");
+  assert.equal(restoredSample.cyan.css, darkSample.cyan.css, "the cyan palette survives the round trip");
+
+  // 7. The bilingual segmented toggle and the status badge reflect Live.
+  const modes = await page.evaluate(() =>
+    [...document.querySelectorAll("[data-observe-mode]")].map((button) => ({
+      mode: button.getAttribute("data-observe-mode"),
+      pressed: button.getAttribute("aria-pressed"),
+      text: button.textContent?.trim() ?? "",
+    })),
+  );
+  assert.deepEqual(modes.map((mode) => mode.mode), ["live", "snapshot"], "the segmented pair is Live then Snapshot");
+  const liveMode = modes.find((mode) => mode.mode === "live");
+  const snapshotMode = modes.find((mode) => mode.mode === "snapshot");
+  assert.equal(liveMode.pressed, "true", "Live is aria-pressed after returning to Live");
+  assert.equal(snapshotMode.pressed, "false", "Snapshot is not pressed");
+  assert.ok(liveMode.text.includes("实时"), `the Live label is bilingual zh 实时: ${liveMode.text}`);
+  assert.ok(snapshotMode.text.includes("快照"), `the Snapshot label is bilingual zh 快照: ${snapshotMode.text}`);
+  const badgeText = await page.evaluate(
+    () => document.querySelector(".agent-observe-badge")?.textContent?.trim() ?? "",
+  );
+  assert.ok(badgeText.includes("实时"), `the status badge reads 实时: ${badgeText}`);
+
+  await assertNoOverflow(page, "J-UI-09 live observe");
+
+  // Leave the shared browser profile's theme choice at the default so later
+  // journeys (notably the mobile J-UI-09 in the same process) start clean.
+  await resetObserveTheme(page);
+}
+
+/** J-UI-09b: an external terminal whose attach ticket is refused with 403
+ * lands on the non-retryable fallback (both Retry buttons disabled), never
+ * opens a WS or retries, and keeps the snapshot underlay visible. */
+async function runJUi09ObserveForbidden(page) {
+  await page.waitForElement("[data-attach-fallback]", { timeout: 20_000 });
+  await page.waitFor(
+    () => {
+      const layer = document.querySelector("[data-observe-layer]");
+      return (
+        layer?.getAttribute("data-observe-layer") === "fallback" &&
+        layer?.getAttribute("data-attach-reason") === "ticket_forbidden"
+      );
+    },
+    { timeout: 10_000, what: "the fallback layer is tagged ticket_forbidden" },
+  );
+  const text = await bodyText(page);
+  assert.ok(
+    text.includes("403"),
+    `the forbidden fallback title names the 403 status: ${text.replace(/\s+/g, " ").slice(0, 300)}`,
+  );
+  const retryDisabled = await page.evaluate(() => ({
+    toolbar: document.querySelector("[data-attach-retry]")?.disabled ?? null,
+    fallback: document.querySelector("[data-attach-fallback-retry]")?.disabled ?? null,
+  }));
+  assert.equal(retryDisabled.toolbar, true, "the toolbar Retry is disabled for a non-retryable 403");
+  assert.equal(retryDisabled.fallback, true, "the fallback Retry is disabled for a non-retryable 403");
+
+  await waitForAttach(() => server.find(/attach-ticket$/, "POST").length >= 1, "the forbidden ticket POST", 10_000);
+  assert.equal(
+    server.find(/attach-ticket$/, "POST").length,
+    1,
+    "exactly one ticket POST: the 403 classification has no auto-reconnect",
+  );
+  assert.equal(server.attach.tickets.length, 0, "the 403 ticket route never mints a ticket");
+  assert.equal(server.attach.upgrades.length, 0, "no WebSocket upgrade is attempted after a 403 ticket");
+  assert.deepEqual(server.attach.violations, [], "the attach simulator recorded no protocol violations");
+
+  await page.waitForText(OBSERVE_UNDERLAY_MARKER, { timeout: 8_000 });
+  await assertNoOverflow(page, "J-UI-09b 403 fallback");
 }
 
 /** The open drawer (`aside[role=dialog]`) and its header controls. */
@@ -589,6 +992,26 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           await assertNoOverflow(page, `#/${view}`);
         }
       });
+    });
+
+    test("J-UI-09 Observe viewport (PR 2B #452): xterm DOM-renderer live stream is ack-only, 1012 drain gets a second ticket, snapshot toggle and dark ANSI palette in both page themes", async () => {
+      await journey(
+        "J-UI-09-observe-452",
+        viewport,
+        "observe-452",
+        `#/agents/${OBSERVE_ADDRESS}`,
+        runJUi09ObserveHappy,
+      );
+    });
+
+    test("J-UI-09b Observe 403 fallback (PR 2B #452): forbidden ticket shows a disabled retry and keeps the snapshot underlay", async () => {
+      await journey(
+        "J-UI-09b-observe-ext-403",
+        viewport,
+        "observe-ext-403",
+        `#/agents/${OBSERVE_EXT_ADDRESS}`,
+        runJUi09ObserveForbidden,
+      );
     });
   });
 }

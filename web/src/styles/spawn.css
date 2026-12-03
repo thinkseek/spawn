@@ -347,3 +347,220 @@ kbd {
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
 }
+
+/* ---------------------------------------------------------------------------
+ * Track 2B — @xterm/xterm observe viewport (Issue #452 PR 2B, Umbrella #263)
+ *
+ * The layer is an absolute overlay inside the screen group (which is
+ * `position: relative`). Its insets mirror the group's `px-3.5` (14px) /
+ * `py-3` (12px) padding so the xterm surface aligns with the snapshot content
+ * box. The snapshot `<pre>` stays mounted underneath as the underlay and as
+ * the Snapshot-mode screen.
+ * ------------------------------------------------------------------------- */
+.agent-observe-layer {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  bottom: 12px;
+  left: 14px;
+  z-index: 2;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--terminal);
+  color: var(--terminal-foreground);
+}
+
+/* Connecting: the engine/ticket is still booting; keep the snapshot underlay
+   visible through the transparent layer and hide the not-yet-live host. */
+.agent-observe-layer[data-observe-layer="connecting"] {
+  background: transparent;
+}
+.agent-observe-layer[data-observe-layer="connecting"] .agent-observe-host {
+  visibility: hidden;
+}
+
+/* Reconnecting keeps the last rendered xterm frame (frozen) opaque. */
+.agent-observe-layer[data-observe-layer="reconnecting"] {
+  background: var(--terminal);
+}
+
+.agent-observe-host {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--terminal);
+  overflow: hidden;
+}
+
+.agent-observe-host .xterm {
+  height: 100%;
+}
+
+/* xterm's scrollback proxy ships a hard-coded #000 background; paint it
+   transparent so the normalized theme background (#121416) is uniform. */
+.agent-observe-host .xterm-viewport {
+  background-color: transparent;
+}
+
+.agent-observe-host .xterm-viewport::-webkit-scrollbar {
+  width: 10px;
+}
+.agent-observe-host .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.agent-observe-host .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.agent-observe-host .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+  background-clip: content-box;
+}
+
+/* Toolbar status badge (inside the dark terminal section header). */
+.agent-observe-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--terminal-foreground);
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
+    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.agent-observe-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint-foreground);
+}
+.agent-observe-dot[data-attach-dot="live"] {
+  background: var(--success);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--success) 55%, transparent);
+}
+.agent-observe-dot[data-attach-dot="connecting"] {
+  background: var(--warning);
+  animation: agent-observe-blink 1s ease-in-out infinite;
+}
+.agent-observe-dot[data-attach-dot="reconnecting"] {
+  background: var(--info);
+  animation: agent-observe-blink 0.8s ease-in-out infinite;
+}
+.agent-observe-dot[data-attach-dot="fallback"] {
+  background: var(--destructive);
+}
+
+@keyframes agent-observe-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+/* Centered phase pill (connecting) / bottom pill (reconnecting). */
+.agent-observe-status {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(10, 12, 14, 0.72);
+  color: var(--terminal-foreground);
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
+    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.agent-observe-status--pill {
+  top: auto;
+  bottom: 12px;
+  transform: translateX(-50%);
+}
+.agent-observe-status .agent-observe-dot {
+  width: 7px;
+  height: 7px;
+}
+
+/* Fallback panel (403 / exhausted / exited / protocol …). */
+.agent-observe-fallback {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 440px;
+  padding: 24px 20px;
+  text-align: center;
+  color: var(--terminal-foreground);
+}
+.agent-observe-fallback-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.agent-observe-fallback-detail {
+  margin: 0;
+  max-width: 100%;
+  max-height: 4.5em;
+  overflow: hidden;
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
+    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-3, var(--faint-foreground));
+  word-break: break-all;
+}
+.agent-observe-fallback-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 6px 16px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--terminal-foreground);
+  font-family: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
+    Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.agent-observe-fallback-retry:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+.agent-observe-fallback-retry:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-observe-dot[data-attach-dot="connecting"],
+  .agent-observe-dot[data-attach-dot="reconnecting"] {
+    animation: none;
+  }
+}

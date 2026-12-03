@@ -117,6 +117,7 @@ import {
   EVENTS_POLL_MS,
   QUEUE_POLL_MS,
   SNAPSHOT_POLL_MS,
+  SNAPSHOT_POLL_LIVE_MS,
   matchesSearch,
   primaryAgentStatus,
   queueModeForComposerIntent,
@@ -193,6 +194,13 @@ export function AgentsConsoleView({
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
   const [query, setQuery] = useState("");
   const [refreshSeq, setRefreshSeq] = useState(0);
+  // Track 2B: the Live @xterm observe viewport is the default screen source
+  // whenever the platform offers WebSocket. The operator can switch to the
+  // classic Snapshot poll; the choice lifts here so the snapshot poll cadence
+  // (5s while live underlay, 2s in Snapshot mode) follows the mode.
+  const [observeLive, setObserveLive] = useState<boolean>(
+    () => typeof WebSocket !== "undefined",
+  );
   const [mobileDetailOpen, setMobileDetailOpen] = useState(
     () => selectedAddress !== null,
   );
@@ -738,7 +746,11 @@ export function AgentsConsoleView({
       if (!pageHidden(document)) void tick();
     };
     void tick();
-    const timer = window.setInterval(() => void tick(), SNAPSHOT_POLL_MS);
+    // While the Live xterm stream is mounted the WS carries output, so the
+    // snapshot underlay only needs the slow 5s backstop; Snapshot mode (or a
+    // fallback where the viewport unmounts) keeps the classic 2s cadence.
+    const pollMs = observeLive ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS;
+    const timer = window.setInterval(() => void tick(), pollMs);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
@@ -746,7 +758,16 @@ export function AgentsConsoleView({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [selectedAddress, refreshSeq, refreshSnapshotOnce]);
+  }, [selectedAddress, refreshSeq, refreshSnapshotOnce, observeLive]);
+
+  // Track 2B: the observe stream closed with 1000 because the PTY exited.
+  // Force an immediate snapshot refresh so the fallback/underlay shows the
+  // exited screen; the panel offers manual Retry for a fresh attach session.
+  const handleAttachTerminalExited = useCallback(() => {
+    if (!selectedAddress) return;
+    const ctrl = new AbortController();
+    void refreshSnapshotOnce(selectedAddress, true, ctrl.signal).catch(() => undefined);
+  }, [selectedAddress, refreshSnapshotOnce]);
 
   // Incremental observability events & process tree polling
   useEffect(() => {
@@ -2133,6 +2154,9 @@ export function AgentsConsoleView({
                 capabilities={capabilities}
                 actionSubmitting={actionSubmitting}
                 onChoiceClick={handleChoiceClick}
+                observeLive={observeLive}
+                onObserveModeChange={setObserveLive}
+                onAttachTerminalExited={handleAttachTerminalExited}
                 locale={locale}
               />
 
