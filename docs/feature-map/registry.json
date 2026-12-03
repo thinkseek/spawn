@@ -4162,9 +4162,11 @@
         "web/test/virtualList.test.ts",
         "web/src/framework/useKeyScrollAnchor.ts",
         "web/src/appStore.ts",
+        "web/src/storePoll.ts",
         "web/test/frameworkBoundary.test.ts",
         "web/test/frameworkW5Hardening.test.ts",
-        "web/test/webRenderSmoke.test.ts"
+        "web/test/webRenderSmoke.test.ts",
+        "web/test/storePoll.test.ts"
       ],
       "relations": [],
       "provenance": {

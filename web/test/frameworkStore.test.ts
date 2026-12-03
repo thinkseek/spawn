@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { ResourceStore } from "../src/framework/store.ts";
-import type { ResourceSnapshot, ResourceStoreDeps } from "../src/framework/store.ts";
+import type {
+  ResourceReadOptions,
+  ResourceReader,
+  ResourceSnapshot,
+  ResourceStoreDeps,
+} from "../src/framework/store.ts";
 import { Validated, markFresh, type FetchLike } from "../src/validated.ts";
 import { topicsOf, type LiveSignal } from "../src/stream.ts";
 
@@ -298,15 +303,20 @@ test("invalidateTopics fans out to active tagged URLs with fresh ETag reads; sig
   const nodes = store.register({ url: "/api/nodes", normalize: (r: unknown) => r, topics: ["nodes"] });
   const overview = store.register({ url: "/api/overview", normalize: (r: unknown) => r, topics: ["overview"] });
   const plain = store.register({ url: "/api/plain", normalize: (r: unknown) => r });
-  // Registration is idempotent per URL: a second definition (even naming
-  // other topics and a different normalizer) returns the existing handle
-  // and does not retag the URL.
+  // Registration is keyed per URL: a repeat registration returns the same
+  // handle/entry (no duplicate map slot). Wave 6 Slice 2 makes a repeat
+  // registration a LIVE UPDATE (normalizer/topics/cadence refresh); here
+  // the tags are unchanged so the fan-out graph below stays pinned, while a
+  // changed normalizer is accepted without resetting the entry. Topic
+  // reconciliation and cadence re-arming are covered by the dedicated
+  // live-update regression tests below.
   const missionsAgain = store.register({
     url: "/api/missions",
     normalize: (r: unknown) => ({ ...(r as object), duplicate: true }),
-    topics: ["nodes", "overview"],
+    topics: ["missions"],
   });
   assert.equal(missionsAgain.url, "/api/missions");
+  assert.equal(store.has("/api/missions"), true);
 
   const relM = missions.retain();
   const relN = nodes.retain();
@@ -1495,6 +1505,333 @@ test("issue #484-6: a commit read settling ok as the sign-out wipe engages rejec
   assert.equal(handle.snapshot().serverData, null);
   assert.equal(handle.snapshot().optimistic, false);
   assert.equal(cf.calls.length, 2, "no hand-off read starts while suspended");
+
+  release();
+  store.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Wave 6 Slice 2 — A1: register-capacity self-eviction race.
+// ---------------------------------------------------------------------------
+
+test("Wave 6 Slice 2 A1: a brand-new entry at cap survives its own register sweep and its immediate retain", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({ ok: true }));
+  const store = makeStore(clock, sf.fetcher, { maxEntries: 3 });
+
+  // Fill the cap with three OLDER entries that are all protected: two pinned
+  // and one held by a consumer (the exact state in which the unprotected
+  // registering key used to be the sole eligible LRU victim).
+  store.register({ url: "/api/pinned-a", normalize: normalizeNumber, pinned: true });
+  store.register({ url: "/api/pinned-b", normalize: normalizeNumber, pinned: true });
+  store.register<{ n: number }>({ url: "/api/retained-a", normalize: normalizeNumber });
+  const releaseRetained = store.retain("/api/retained-a");
+  await flush();
+
+  const handle = store.register<{ ok: boolean }>({
+    key: "poll-new-key",
+    load: async () => ({ ok: true }),
+  });
+
+  assert.ok(store.has("poll-new-key"), "the registering key is protected from THIS capacity sweep");
+  // The hook's useEffect retain runs immediately after render; before the A1
+  // fix this threw "unregistered resource" because the register sweep had
+  // evicted the new key itself.
+  const releaseNew = handle.retain();
+  assert.ok(store.has("poll-new-key"));
+  await flush();
+  assert.deepEqual(handle.snapshot().data, { ok: true });
+
+  releaseNew();
+  releaseRetained();
+  store.dispose();
+});
+
+test("Wave 6 Slice 2 A1: the protected registering key still allows normal LRU reclaim of older idle entries", () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({}));
+  const store = makeStore(clock, sf.fetcher, { maxEntries: 2 });
+
+  store.register({ key: "old-a", load: async () => "a" });
+  store.register({ key: "old-b", load: async () => "b" });
+  // Equal injected timestamps: Map insertion order makes old-a the victim.
+  store.register({ key: "new-c", load: async () => "c" });
+
+  assert.equal(store.has("old-a"), false, "the oldest refcount-zero entry is reclaimed");
+  assert.equal(store.has("old-b"), true);
+  assert.equal(store.has("new-c"), true, "the registering key survives");
+});
+
+// ---------------------------------------------------------------------------
+// Wave 6 Slice 2 — A2: terminal release makes the injected fail callback and
+// commit replacement reads stop.
+// ---------------------------------------------------------------------------
+
+test("Wave 6 Slice 2 A2: the injected fail builder runs while current and is suppressed after the last release", async () => {
+  const clock = new ManualClock();
+  const failCalls: Array<[number, string]> = [];
+  const failSpy = (status: number, detail: string): Error => {
+    failCalls.push([status, detail]);
+    return new Error(`built ${status}`);
+  };
+  let captured: ResourceReadOptions | null = null;
+  const hangingReader: ResourceReader = {
+    read: async (_url, _normalize, options) => {
+      captured = options;
+      return await new Promise<unknown>(() => {});
+    },
+    etagOf: () => null,
+  };
+  const store = new ResourceStore<unknown, string>({
+    reader: hangingReader,
+    fail: failSpy,
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  store.register({ url: "/api/a2-fail", normalize: (raw) => raw });
+  const release = store.retain("/api/a2-fail");
+  await flush();
+  assert.ok(captured, "the URL read received its ResourceReadOptions");
+
+  // Positive control: while retained and current, `fail` builds through the
+  // injected builder (the app's 401 unauthorized sync path).
+  const built = captured!.fail(503, "busy");
+  assert.equal(built.message, "built 503");
+  assert.deepEqual(failCalls, [[503, "busy"]]);
+
+  // Terminal release: the read is no longer current (refcount 0). The guard
+  // throws AbortError and the app-side fail builder must NOT run — this is
+  // what prevents a released poll's late HTTP failure from triggering the
+  // 401 auth sync or other app side effects.
+  release();
+  assert.throws(
+    () => captured!.fail(401, "unauthorized"),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.deepEqual(failCalls, [[503, "busy"]], "no post-release fail side effect");
+
+  store.dispose();
+});
+
+test("Wave 6 Slice 2 A2: commitMutation with no consumer rejects AbortError and launches no replacement read", async () => {
+  const clock = new ManualClock();
+  const cf = new ControlledFetch();
+  const store = makeStore(clock, cf.fetcher);
+  const handle = store.register<{ n: number }>({ url: "/api/a2-commit", normalize: normalizeNumber });
+  const release = handle.retain();
+
+  // First read settles server truth so an optimistic overlay is allowed.
+  assert.equal(cf.calls.length, 1);
+  cf.resolve(0, jsonOk({ n: 1 }, "e1"));
+  await flush();
+  await flush();
+  assert.equal(handle.snapshot().data?.n, 1);
+
+  const id = store.applyOptimistic("/api/a2-commit", (data) => ({ n: data.n + 10 }));
+  assert.equal(handle.snapshot().optimistic, true);
+
+  // The commit's fresh reconciliation read is in flight (call index 1).
+  const commit = store.commitMutation(id);
+  await flush();
+  assert.equal(cf.calls.length, 2, "commit starts exactly one fresh read");
+  assert.equal(cf.calls[1].signal.aborted, false);
+
+  // The last consumer releases mid-reconciliation: the entry is terminal.
+  release();
+  assert.equal(cf.calls[1].signal.aborted, true);
+
+  // Settle the abandoned read as an abort; the commit must reject AbortError
+  // and must not join-and-loop into a replacement read.
+  cf.reject(1, new DOMException("aborted", "AbortError"));
+  await assert.rejects(
+    commit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  await flush();
+  await flush();
+  assert.equal(cf.calls.length, 2, "no replacement read after the terminal release");
+
+  // The overlay record survives the release; a later commit with nobody held
+  // hits the refcount guard at start and issues no fetch at all.
+  const secondCommit = store.commitMutation(id);
+  await assert.rejects(
+    secondCommit,
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(cf.calls.length, 2, "the start guard launches no read");
+
+  store.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Wave 6 Slice 2 — B1: strict ResourceSpec union for custom loaders shares
+// the whole kernel lifecycle.
+// ---------------------------------------------------------------------------
+
+test("Wave 6 Slice 2 B1: a custom-loader spec folds through the shared lifecycle and fresh-marks reads", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({}));
+  let markerCalls = 0;
+  const markFreshSpy = (signal: AbortSignal): AbortSignal => {
+    markerCalls += 1;
+    return signal;
+  };
+  const store = makeStore(clock, sf.fetcher, { markFresh: markFreshSpy });
+
+  const signals: AbortSignal[] = [];
+  let loadCalls = 0;
+  const handle = store.register<{ value: string }>({
+    key: "custom-lifecycle",
+    load: async (signal) => {
+      loadCalls += 1;
+      signals.push(signal);
+      return { value: `answer-${loadCalls}` };
+    },
+    topics: ["missions"],
+    intervalMs: 10_000,
+    liveIntervalMs: 40_000,
+  });
+
+  const release = handle.retain();
+  assert.equal(loadCalls, 1);
+  assert.equal(markerCalls, 0, "the initial retain read is a normal backstop read");
+  await flush();
+  assert.equal(handle.snapshot().data?.value, "answer-1");
+  assert.equal(handle.snapshot().serverData?.value, "answer-1");
+  assert.equal(handle.snapshot().status, "ready");
+  assert.deepEqual(store.urlsForTopic("missions"), ["custom-lifecycle"]);
+
+  // A direct fresh refresh wraps its signal through the injected marker.
+  const refreshed = await handle.refresh({ fresh: true });
+  assert.equal(refreshed.value, "answer-2");
+  assert.equal(markerCalls, 1);
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+
+  release();
+  store.dispose();
+});
+
+test("Wave 6 Slice 2 B1: the load-form initial thunk paints once as a non-server seed and resetData clears it", async () => {
+  const clock = new ManualClock();
+  const sf = new ScriptedFetch(() => jsonOk({}));
+  const store = makeStore(clock, sf.fetcher);
+  let thunkCalls = 0;
+  const thunk = (): string => {
+    thunkCalls += 1;
+    return `seed-${thunkCalls}`;
+  };
+  const handle = store.register<string>({
+    key: "hydrate-key",
+    load: async () => "server-answer",
+    initial: thunk,
+  });
+
+  const snap = handle.snapshot();
+  assert.equal(snap.data, "seed-1", "the thunk paints immediately");
+  assert.equal(snap.serverData, null, "a paint seed is not reconciled server truth");
+  assert.equal(snap.status, "idle");
+  assert.equal(snap.revision, 0, "registration itself publishes no bump");
+
+  // A render-phase re-register with a fresh thunk/loader must not re-run it.
+  store.register<string>({
+    key: "hydrate-key",
+    load: async () => "server-answer-2",
+    initial: thunk,
+  });
+  assert.equal(thunkCalls, 1);
+  assert.equal(handle.snapshot().data, "seed-1");
+
+  // A real sign-out wipe rebuilds the snapshot without the paint seed.
+  store.resetData({ revalidate: false });
+  assert.equal(store.isSuspended, true);
+  assert.equal(handle.snapshot().data, null);
+  assert.equal(handle.snapshot().serverData, null);
+
+  // A first registration while suspended never evaluates the hydration thunk.
+  const store2 = makeStore(new ManualClock(), new ScriptedFetch(() => jsonOk({})).fetcher);
+  store2.resetData({ revalidate: false });
+  let suspendedThunkCalls = 0;
+  store2.register<string>({
+    key: "suspended-key",
+    load: async () => "x",
+    initial: () => {
+      suspendedThunkCalls += 1;
+      return "seed";
+    },
+  });
+  assert.equal(suspendedThunkCalls, 0);
+  assert.equal(store2.getSnapshot<string>("suspended-key").data, null);
+
+  store.dispose();
+  store2.dispose();
+});
+
+test("Wave 6 Slice 2 B1: releasing the last claim aborts a custom loader's signal", async () => {
+  const clock = new ManualClock();
+  const store = makeStore(clock, new ScriptedFetch(() => jsonOk({})).fetcher);
+  let signal: AbortSignal | null = null;
+  const handle = store.register<string>({
+    key: "abort-custom",
+    load: (sig) => {
+      signal = sig;
+      return new Promise<string>(() => {});
+    },
+  });
+
+  const release = handle.retain();
+  await flush();
+  assert.ok(signal);
+  assert.equal(signal!.aborted, false);
+  release();
+  assert.equal(signal!.aborted, true);
+
+  store.dispose();
+});
+
+test("Wave 6 Slice 2 B1: re-register reconciles topics and re-arms changed cadence without resetting data", async () => {
+  const clock = new ManualClock();
+  let loadCalls = 0;
+  const store = makeStore(clock, new ScriptedFetch(() => jsonOk({})).fetcher);
+  const handle = store.register<{ n: number }>({
+    key: "cadence-key",
+    load: async () => {
+      loadCalls += 1;
+      return { n: loadCalls };
+    },
+    topics: ["missions"],
+    intervalMs: 10_000,
+    liveIntervalMs: 40_000,
+  });
+
+  const release = handle.retain();
+  await flush();
+  assert.equal(loadCalls, 1);
+  assert.equal(handle.snapshot().data?.n, 1);
+  const revisionAfterRead = handle.snapshot().revision;
+  assert.equal(revisionAfterRead, 2, "loading bump plus the fold bump");
+  assert.equal(clock.pendingTimers, 1, "the backstop poll is armed at 10s (SSE down)");
+
+  // Render-phase re-register with new topic tags and cadence for the same key.
+  store.register<{ n: number }>({
+    key: "cadence-key",
+    load: async () => {
+      loadCalls += 1;
+      return { n: 999 };
+    },
+    topics: ["nodes"],
+    intervalMs: 5_000,
+    liveIntervalMs: 20_000,
+  });
+
+  assert.deepEqual(store.urlsForTopic("missions"), [], "the dropped topic tag is removed from the index");
+  assert.deepEqual(store.urlsForTopic("nodes"), ["cadence-key"], "the new topic tag is indexed");
+  assert.equal(loadCalls, 1, "a live spec update starts no read");
+  assert.equal(handle.snapshot().revision, revisionAfterRead, "no snapshot bump on a live update");
+  assert.equal(handle.snapshot().data?.n, 1, "the current data is untouched");
+  assert.equal(clock.pendingTimers, 1, "the old timer was cleared and the new cadence armed");
 
   release();
   store.dispose();

@@ -12,15 +12,15 @@ Scope: `web/src` (the React/Vite console that `spawn serve` serves) and the brow
 | Shell and overlays | [App.tsx](../web/src/App.tsx) | Which polls run in which view, the three overlays, chunk splitting |
 | Side and mobile navigation | [Sidebar.tsx](../web/src/components/Sidebar.tsx) | Sections, Diagnostics fold, mobile menu, Devices and Master entries |
 | Drawer frame | [ui.tsx](../web/src/components/ui.tsx) `Drawer`, `DrawerFrame`, `DRAWER_ROW` | One header row: actions, `esc`, Close |
-| Polling | [api.ts](../web/src/api.ts) `usePoll`, [stream.ts](../web/src/stream.ts) | Intervals, live-stream stretch, cached first paint |
+| Polling | [storePoll.ts](../web/src/storePoll.ts) `useStorePoll` over the [appStore.ts](../web/src/appStore.ts) singleton; [stream.ts](../web/src/stream.ts) | One kernel owns intervals, the 4× live stretch (`resolveSseIntervalMs` / `LIVE_STRETCH`), cached and thunk first paint, refcount retention and abort lifecycle |
 | Writes | [approvals.ts](../web/src/approvals.ts), [input.ts](../web/src/input.ts) | Probe first, one idempotency key per act |
 | Browser suite | [web/e2e/](../web/e2e) and [scripts/web-e2e.sh](../scripts/web-e2e.sh) | The journeys of section 4 |
-| Pure tests | [web/test/](../web/test) (`node --test`, run by `rsi/scenarios/check-web.sh`) | Read models, the geometry predicates (`e2eGeometry.test.ts`), the framework boundary ratchet and the MiniDom behavior suites |
+| Pure tests | [web/test/](../web/test) (`node --test`, run by `rsi/scenarios/check-web.sh`) | Read models, the geometry predicates (`e2eGeometry.test.ts`), the framework boundary ratchet, the cadence/topic scanners and the MiniDom behavior suites (including [storePoll.test.ts](../web/test/storePoll.test.ts) for the unified hook) |
 | Framework kernel | [framework/store.ts](../web/src/framework/store.ts) | Zero-import `ResourceStore<TSignal, TTopic>`: the reader, fresh-signal marker, topic resolver and every clock/timer/visibility/SSE/headers/fail/cadence knob are constructor-injected |
-| Boundary ratchet | [frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) | Comment-aware TypeScript-AST gate: no upward `../` specifier in `framework/`, every relative ref resolves inside it, the framework graph and the six app-shell modules are acyclic with pinned edges, `store.ts` is import-free, and the barrel exports `useKeyScrollAnchor` without re-exporting `../keys`/`../theme` |
-| App-shell wiring | [appStore.ts](../web/src/appStore.ts), [homeResource.ts](../web/src/homeResource.ts), [taskGateResource.ts](../web/src/taskGateResource.ts) | The shared `ResourceStore` singleton: `APP_STORE_MAX_ENTRIES = 64` LRU with pinned Home; `markFresh` from [validated.ts](../web/src/validated.ts) and `topicsOf` from [stream.ts](../web/src/stream.ts) injected; explicit `LiveSignal`/`LiveTopic` generics on both resources |
+| Boundary ratchet | [frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) | Comment-aware TypeScript-AST gate that recurses into nested `framework/`, inspects static, dynamic, template-literal and `import type` refs, bans upward `../` specifiers and any `api.ts` edge into `framework/` / `appStore` / `storePoll` or the bare legacy polling identifier, pins the acyclic seven-module app-shell graph with its exact induced edges, asserts `store.ts` is import-free, and pins the barrel's `useKeyScrollAnchor` export |
+| App-shell wiring | [appStore.ts](../web/src/appStore.ts), [storePoll.ts](../web/src/storePoll.ts), [homeResource.ts](../web/src/homeResource.ts), [taskGateResource.ts](../web/src/taskGateResource.ts) | The shared `ResourceStore` singleton: `APP_STORE_MAX_ENTRIES = 64` LRU with the protected new-key sweep and pinned Home; `markFresh` from [validated.ts](../web/src/validated.ts) and `topicsOf` from [stream.ts](../web/src/stream.ts) injected; explicit `LiveSignal`/`LiveTopic` generics; every board poll reaches the kernel through the one `useStorePoll` projection |
 | Triage and anchor behavior | [triage.ts](../web/src/triage.ts), [TriagePanel.tsx](../web/src/components/home/TriagePanel.tsx), [useKeyScrollAnchor.ts](../web/src/framework/useKeyScrollAnchor.ts) | Enabled-gated keyboard triage with the exact `spawn alert judge …` clipboard command; the scroll anchor survives consecutive zero-adjustment restores |
-| DOM-behavior teeth | [triage.test.ts](../web/test/triage.test.ts), [frameworkW5Hardening.test.ts](../web/test/frameworkW5Hardening.test.ts), [frameworkStore.test.ts](../web/test/frameworkStore.test.ts) | Zero-dependency fake window/document/clipboard/scroll harnesses mounting the real React 19 production tree: keydown attach/detach, clipboard parity, gate-log jump timestamp, anchor retention, LRU eviction, poll re-arm and sign-out AbortError |
+| DOM-behavior teeth | [triage.test.ts](../web/test/triage.test.ts), [frameworkW5Hardening.test.ts](../web/test/frameworkW5Hardening.test.ts), [frameworkStore.test.ts](../web/test/frameworkStore.test.ts), [storePoll.test.ts](../web/test/storePoll.test.ts) | Zero-dependency fake window/document/clipboard/scroll harnesses mounting the real React 19 production tree: keydown attach/detach, clipboard parity, gate-log jump timestamp, anchor retention, LRU eviction with the protected new-key sweep, poll re-arm and sign-out AbortError, and the unified hook's render-phase register, thunk first paint, identity-stable projections, 30 s checked-at throttle, key switch and refcount release. MiniDom proves listener lifecycle and DOM-visible state only; real-browser focus, layout and geometry stay in the `web/e2e/` Chromium journeys |
 
 ## 2. Information architecture
 
@@ -65,7 +65,7 @@ Each overlay is a lazy chunk. While its chunk loads, `DrawerFrame` paints the ba
 
 Overview is one read: `/api/home` carries everything Home shows (system status and its reasons, the cluster, the supervisor, always-on, agents, missions and the folded Action Required queue), computed by the server (`crates/spawn-cli/src/serve/home.rs`). The page counts nothing; the sidebar's badge is the answer's `action_required.act_count`. `/api/alerts` and `/api/approvals` are no longer polled by the page.
 
-While the live stream (`/api/stream`) is live, a poll that names live topics reads four times less often (`LIVE_STRETCH`), and an event of its topic reads it at once. A hidden tab polls nothing.
+While the live stream (`/api/stream`) is live, a poll that names live topics reads four times less often: `resolveSseIntervalMs(base, { live, checked })` applies `LIVE_STRETCH = 4` against `LIVE_MIN_GAP_MS = 750`, and an event of its topic kicks the kernel read at once through `invalidateTopics`. A hidden tab is suspended by the shared visibility bridge and polls nothing until it returns.
 
 ## 3. The four-layer audit standard
 
@@ -99,7 +99,7 @@ Every flow is checked across these three axes. The fixtures (`web/e2e/fixtures.m
 | Budget | Rule | Enforced by |
 | --- | --- | --- |
 | Click feedback < 16 ms | A click paints its result or its frame in the same frame; no `Suspense fallback={null}` on a click target | `DrawerFrame`, `PageFrame`; J-UI-05 |
-| 0 ms secondary paint | A view or filter the page has read paints from its last answer (`usePoll` `initial`, `peekApi`), and then reads again | J-UI-04 (cached scope and window switches) |
+| 0 ms secondary paint | A view or filter the page has read paints from its last answer: URL resources seed from the shared kept copy (`peekApi` for the API cache, `peekHome` for the Home session copy), and custom-loader polls may pass an `initial` thunk evaluated only at first registration while the entry is idle and not suspended; the paint seed is replaced by the first server fold and the kernel reads again | J-UI-04 (cached scope and window switches) |
 | Non-blocking GET | No GET handler does synchronous disk syncs (`fs::sync_all`) or samples `/proc/stat` itself; hardware GETs read the sampler's snapshot, cached 5 s | Server side (#378) |
 | Capped off-screen polling | Views not showing the board poll it 5× slower; nothing is polled every few seconds off its own view | J-UI-06 |
 | Remote pane | A pane this host cannot read is asked every 30 s, not every 3 s | J-UI-02 |
@@ -177,7 +177,7 @@ The Wave 6 web decouple turns `web/src/framework/` into a self-contained, acycli
 
 [framework/react.ts](../web/src/framework/react.ts) threads the two generics through `useResource` / `useResourceData`. [framework/index.ts](../web/src/framework/index.ts) exports `useKeyScrollAnchor` directly and no longer re-exports the app-shell `../keys.ts` / `../theme.ts` modules; consumers import those from their own modules. [appStore.ts](../web/src/appStore.ts) constructs the singleton with the real `Validated` reader, `markFresh`, `resolveTopics: topicsOf`, `maxEntries: APP_STORE_MAX_ENTRIES` (64) and the shared headers/fail builders. [homeResource.ts](../web/src/homeResource.ts) and [taskGateResource.ts](../web/src/taskGateResource.ts) name the app signal/topic generics explicitly (`<Home, LiveSignal, LiveTopic>` and `<RsiTaskDetail, LiveSignal, LiveTopic>`).
 
-[frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) ratchets the boundary with the TypeScript compiler API. The AST is comment-aware, so header prose that names `../validated.ts` is not a violation. It asserts: every `framework/*.ts(x)` relative specifier has no `../` and resolves to a file inside `framework/`; the internal import graph is acyclic; `store.ts` has no module refs at all; the induced six-module graph (`appStore`, `homeResource`, `taskGateResource`, `causalTrace`, `triage`, `api`) is acyclic with the exact decoupled edges (`appStore → api`; the two resources → `api` + `appStore`; the other three leaf modules); and the barrel carries the value export `useKeyScrollAnchor` with no keys/theme upward re-export.
+[frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) ratchets the boundary with the TypeScript compiler API. The AST is comment-aware, so header prose that names `../validated.ts` is not a violation. It asserts: every `framework/*.ts(x)` relative specifier has no `../` and resolves to a file inside `framework/` (the walk is recursive into nested directories); the internal import graph is acyclic; `store.ts` has no module refs at all; the induced app-shell graph is acyclic with the exact decoupled edges; and the barrel carries the value export `useKeyScrollAnchor` with no keys/theme upward re-export. Slice 2 rewrote this ratchet to see dynamic/template/import-type specifiers and expanded the pinned induced graph from six to seven modules with `storePoll` at its centre; the exact edge map is in §8.1 and the ratchet's new teeth in §8.5.
 
 ### 7.2 The seven #484 fixes
 
@@ -205,3 +205,93 @@ Exactly 15 paths were associated in [registry.json](../docs/feature-map/registry
 - `./node_modules/.bin/tsc --noEmit` clean; `./node_modules/.bin/vite build` succeeds; `node scripts/contrast.mjs` reports every color pair within its minimum.
 - Repository root: `python3 -I scripts/check-docs.py` OK (33 markdown files, 281 links / 22 anchors, checksum sections, 51 registry features / 2598 file refs).
 - Rust: `cargo test --offline --locked -p spawn-core --test feature_coverage` → 16/16, including `real_project_registry_covers_every_in_scope_file_with_zero_drift`; `cargo test --offline --locked -p spawn-cli --test help offline_json_commands_return_stable_contract_schemas` → pass.
+
+## 8. Wave 6 Slice 2 — delete-first polling unification
+
+Slice 2 deletes the page's second polling implementation and routes every board read through the one kernel Slice 1 decoupled. It is delete-first: the legacy ad-hoc hook in [api.ts](../web/src/api.ts) — its interval timers, SSE stretch, checked-at bookkeeping, option/result types and the `backstopTickSkipped` rule — is removed only after every call expression moves to [storePoll.ts](../web/src/storePoll.ts)'s `useStorePoll` with identical arguments. The slice touches only `web/**`, this blueprint and [registry.json](./feature-map/registry.json): no `Cargo.toml` / `Cargo.lock`, `crates/**`, `web/package.json`, `web/pnpm-lock.yaml`, `specs/**` or [homeLegacy.ts](../web/src/homeLegacy.ts) change.
+
+### 8.1 One hook over one kernel
+
+`useStorePoll<T>(key, load, intervalMs = 2000, options?)` returns the same `PollResult<T>` shape (`data`, `error`, `checkedAt`) the migrated callers already consume; `StorePollOptions<T>` carries `checked`, `live`, `keepInterval` and `initial`. The hook is a thin React projection over the page-wide [appStore.ts](../web/src/appStore.ts) singleton:
+
+- **Render-phase registration.** The hook calls `appStore.register({ key, load, topics, intervalMs, liveIntervalMs, initial })` before reading the external snapshot, so a dynamic key switch paints the new key's cached or hydrated state on the first render with no stale-key flash. The retain effect claims the key for the mounted lifetime and returns the kernel's release closure as its cleanup; a key change releases the old key and retains the new one.
+- **Stable loader delegate.** Callers may pass an inline arrow closing over changing props (for example `(signal) => fetchCost(picked, signal)`); the hook keeps a `loadRef` and a stable `useCallback` delegate, so the kernel stores one stable callback and always invokes the newest loader. Loader identity never restarts a read.
+- **The kernel owns the lifecycle.** Per-entry sequence epochs, abort controllers, active-read arbitration, dedupe, snapshot structural sharing, refcount retention, the 64-entry LRU, visibility/SSE-aware scheduling, the suspended sign-out ADT and the fail-callback epoch guard all live in [framework/store.ts](../web/src/framework/store.ts). Custom loaders bypass the URL reader but traverse the identical fold/catch/finally path.
+- **Pure cadence decisions.** `resolveSseIntervalMs(intervalMs, hasLiveTopics, keepInterval)` applies `LIVE_STRETCH = 4` (with the documented `LIVE_MIN_GAP_MS = 750` contract) unless `keepInterval` opts out — Core Lines' own 60 s fold must not stretch to four minutes while the stream is healthy. `nextCheckedAt` with `CHECKED_AT_INTERVAL_MS = 30_000` decides `checkedAt` emissions: a checked poll emits on data change, first settled answer, or the 30 s throttle; otherwise the previous timestamp is retained. The projection cache keyed by `(key, checked, revision)` returns the exact same `PollResult` reference when projected fields are equal, so `useSyncExternalStore` bails out on 304-only ticks.
+
+The pinned seven-module induced graph (asserted by [frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts)) is the exact edge map after the unification:
+
+| Module | Edges inside the seven-module set |
+| --- | --- |
+| `appStore.ts` | `api.ts` |
+| `storePoll.ts` | `appStore.ts` |
+| `homeResource.ts` | `appStore.ts`, `storePoll.ts` |
+| `taskGateResource.ts` | `appStore.ts`, `storePoll.ts` |
+| `causalTrace.ts` | none |
+| `triage.ts` | none |
+| `api.ts` | none (low-level reader leaf) |
+
+Edges to `framework/store.ts`, `framework/react.ts`, `stream.ts`, `validated.ts`, `homeApi.ts` and `homeModel.ts` leave the induced set and are checked by the recursive framework boundary and the normal TypeScript build. The ratchet additionally bans every `api.ts` relative edge into `./framework/*`, `./appStore` or `./storePoll`, and walks `api.ts`'s AST for any identifier node carrying the deleted legacy hook's exact name — declaration, binding, import or call — so the old family cannot return under a different export.
+
+The URL reader contract from §7.1 is unchanged and now carries the required failure contract: `ResourceReader.read<T>(url, normalize, opts)` with `ResourceReadOptions` containing `signal`, `headers?`, `fail?` and `isCurrent?`, plus `etagOf(url)`. The app singleton injects `fail: (status, detail) => Error`, which calls `reportUnauthorizedStatus(status)` (a 401 still raises the page's token gate) and returns `apiError(status, detail, "read")` — the same bilingual-prefixed error the old polls surfaced. The kernel wraps that builder with its currentness predicate; a failure invoked after supersession, an auth-epoch reset, suspension or the final release throws `AbortError` and never runs the app's side effects.
+
+### 8.2 `serverData` stability and the two kinds of seed
+
+The snapshot keeps `data` (server data plus pending optimistic overlays) distinct from `serverData` (the last reconciled server reference). A 304 confirmation returns the same normalized object through the injected `Validated` structural sharing: `dataChanged` is false and both references stay identical, but `confirmedUnchanged` still advances `updatedAt` and bumps the monotonic revision so "last updated" affordances refresh. The hook's memoized projection then keeps the same `PollResult` and React skips the render — the 304 path updates freshness metadata without replacing `serverData` with an optimistic overlay or a new object.
+
+The two registration forms seed differently by design:
+
+- A URL spec's `initial` (the pinned Home singleton passes `peekHome()` from [homeApi.ts](../web/src/homeApi.ts), the sessionStorage kept copy) is reconciled server truth: `hasServer = true`, status `ready`, `updatedAt` set.
+- A load spec's `initial` is a synchronous thunk `() => T | null`, evaluated only at first registration, only while the store is not suspended and the entry is idle. Its result paints immediately but is held as a paint seed with `hasServer = false`; the first real fold becomes server truth and counts as the first settled answer. `resetData({ revalidate: false })` (a real sign-out) wipes every entry including paint seeds; the thunk is not re-invoked for the same key.
+
+### 8.3 Strict union, protected sweep and terminal release
+
+- **Strict discriminated `ResourceSpec<T, TTopic>` union (B1).** The URL form is `{ url, normalize, load?: undefined, initial?: T, …cadence }`; the load form is `{ key, load: (signal: AbortSignal) => Promise<T>, url?: undefined, normalize?: undefined, initial?: () => T | null, …cadence }`. The forms can never mix; `typeof spec.load === "function"` is the runtime branch and the union makes a mixed spec a compile error. Re-registering an existing key on every hook render runs `applySpecUpdate`: the loader, normalizer, topic reverse-index membership and cadence are refreshed, and a changed cadence re-arms the idle timer promptly — with no snapshot bump, no reset and no forced fetch. There is no `keepInterval` in the kernel: it is a hook-only input to the pure stretch decision.
+- **Protected new-key sweep (A1).** Capacity enforcement runs after the new entry is inserted at size `cap + 1`; the sweep excludes the just-registered key for that sweep, because the hook's immediate retain has not run yet and the brand-new refcount-0 entry would otherwise be the sole eligible victim and evict itself before its consumer claims it. Other entries are reclaimed oldest-first among `refcount === 0` and non-`pinned`; when every older entry is pinned or retained the cap is exceeded rather than evicting a protected entry (the soft-exceed rule). A `frameworkStore` regression registers at the cap and immediately calls the returned retain, asserting the new key survives and the cap accounting is exact.
+- **Terminal final release (A2).** `release()` at refcount 0 clears the poll timer and aborts every controller. The read currentness predicate includes `entry.refcount > 0`; a final release does not bump `readSeq`, so without that clause an abort-ignoring loader settling after release would still pass the sequence check and run the injected `fail` builder — including the app's 401 unauthorized sync. The `fail` wrapper converts the non-current case to `AbortError`, which the fold records as a superseded/aborted outcome. `commitMutation()` now fast-fails with `AbortError` when the entry has no live consumer before launching its quiet reconciliation read, and its settlement loop treats `refcount <= 0` as terminal: the optimistic record is kept, nothing is published, and the commit never joins or starts a replacement read (the release aborted every controller). Dedicated cases in [frameworkStore.test.ts](../web/test/frameworkStore.test.ts) and [storePoll.test.ts](../web/test/storePoll.test.ts) pin the suppressed released-read failure and the unmount abort.
+
+### 8.4 Migration census and retained surface
+
+The authoritative census is a regex over `web/src` counting `useStorePoll` call expressions with optional generic arguments; it yields **21 real call sites in 12 files** (the hook's own definition in `storePoll.ts` and a doc-example mention in [stream.ts](../web/src/stream.ts) are not calls):
+
+| File | Calls | Keys / purpose |
+| --- | --- | --- |
+| [App.tsx](../web/src/App.tsx) | 5 | `overview`, `fleet`, `attention`, the `Missions` aggregate, and the dynamic `sessionKey` session-tail poll |
+| [AgentDetail.tsx](../web/src/components/fleet/AgentDetail.tsx) | 5 | judgements, command records, session tail, remote pane, discovered terminals |
+| [ScorecardView.tsx](../web/src/components/scorecard/ScorecardView.tsx) | 2 | scorecard load and the fleet-window fold |
+| [Timeline.tsx](../web/src/components/Timeline.tsx) | 1 | command records |
+| [CostView.tsx](../web/src/components/cost/CostView.tsx) | 1 | dynamic `` `cost-${picked}` `` key |
+| [FeatureMapView.tsx](../web/src/components/features/FeatureMapView.tsx) | 1 | `features` |
+| [GradingView.tsx](../web/src/components/grading/GradingView.tsx) | 1 | `grading` with the `peekGrading` thunk seed |
+| [HardwareView.tsx](../web/src/components/hardware/HardwareView.tsx) | 1 | hardware response |
+| [MissionsView.tsx](../web/src/components/missions/MissionsView.tsx) | 1 | `objectives` with `live: ["missions"]` |
+| [Objectives.tsx](../web/src/components/missions/Objectives.tsx) | 1 | whole objectives fold |
+| [CoreLines.tsx](../web/src/components/scorecard/CoreLines.tsx) | 1 | `core-lines` with `keepInterval` |
+| [ShowView.tsx](../web/src/components/show/ShowView.tsx) | 1 | `show-missions` dashboard |
+
+Every call keeps its original interval and options (`checked`, `live`, `keepInterval`, `initial`); the `PollResult` type imports move to `storePoll.ts` (for example [FleetView.tsx](../web/src/components/fleet/FleetView.tsx) and the view props in `ShowView`/`MissionsView`), and [homeResource.ts](../web/src/homeResource.ts)'s `useHomePoll` returns the same `PollResult<Home>` over the pinned URL registration, so `App.tsx` and the sidebar badge consume it unchanged.
+
+[api.ts](../web/src/api.ts) loses the legacy hook family, its `PollOptions`/`PollResult` types, the `LIVE_STRETCH` / `LIVE_MIN_GAP_MS` constants, `backstopTickSkipped` and the now-unused React imports, plus the pruned `markFresh` / `pageHidden` / `LiveTopic` / `topicsOf` re-exports. It keeps the fetchers and session machinery the unified polls call — `fetchActiveAlerts`, `fetchSession` / `SessionTail` / `fetchSessionTail`, `sessionReader`, `useLiveStatus`, `readApi`, `peekApi`, the auth-epoch and token gates, and the shared `reads` (`Validated`) / `apiHeaders` / `apiError` builders. [homeLegacy.ts](../web/src/homeLegacy.ts) is untouched, so the `rsi/scenarios/nightly/*.sh` raw JSON imports keep working. A raw-source scanner test in [liveTopics.test.ts](../web/test/liveTopics.test.ts) asserts the legacy bare identifier has zero occurrences anywhere under `web/src` — comments and string literals included — matching the `git grep` hygiene check; the AST ratchet in §8.1 is the structural backstop.
+
+### 8.5 Tests, registry sync and the MiniDom scope
+
+The slice adds and rewrites behavior teeth under `web/test/` (all run by the same `node --test test/*.test.ts` glob the web gate uses):
+
+- [storePoll.test.ts](../web/test/storePoll.test.ts) — **10/10**: the pure cadence and checked-at tables; a mounted probe's first read, pending abort signal and resolved fold; error fold with data retention and recovery; the `initial` thunk seed painted once and cleared by `resetData({ revalidate: false })`; result-reference identity across a confirmed-unchanged revision (the `useSyncExternalStore` bail); the 30 s checked-at clock with a stubbed `Date.now`; dynamic key switch with no stale flash and the old key's late settlement rejected by the terminal guard; unmount abort; and the signed-out suspension ADT gating invalidation until `resume()`.
+- [frameworkBoundary.test.ts](../web/test/frameworkBoundary.test.ts) — **7/7** (rewritten as described in §8.1).
+- [pollCadence.test.ts](../web/test/pollCadence.test.ts) — **5/5** for the pure stretch/checked decisions and the scanner cadence pins.
+- [navigation.test.ts](../web/test/navigation.test.ts) — **5/5** with the generic-aware call pin for the dynamic session key.
+- [liveTopics.test.ts](../web/test/liveTopics.test.ts) — **14/14**, including the exact eight live-poll graph re-scanned against `useStorePoll`, the two URL resource registrations, endpoint/topic parity and the zero-legacy-token source scan.
+- [frameworkStore.test.ts](../web/test/frameworkStore.test.ts) — **34/34**, including the A1 cap/immediate-retain regression and the A2 terminal-release/commit cases.
+
+The MiniDom harness (the same hand-rolled fake window/document/clipboard/storage plus the real React 19 production tree used by the W5 hardening suite) proves listener attach/detach lifecycle, clipboard payload parity, gate-callback invocation, anchor restoration and the hook's render/projection/release lifecycle against the real `useSyncExternalStore`. It does **not** prove real-browser focus, hit-testing, layout or geometry; those remain the standalone Chromium journeys `J-UI-01`–`J-UI-08` in [web/e2e/](../web/e2e) with the [geometry.mjs](../web/e2e/geometry.mjs) predicates (section 4 and section 5).
+
+[registry.json](./feature-map/registry.json) associates the two new paths — `web/src/storePoll.ts` and `web/test/storePoll.test.ts` — with `cap-web-shell-design-system`, alongside the Slice 1 kernel paths. A disk-vs-registry audit over every `.ts/.tsx/.css/.js/.mjs` file under `web/src` and `web/test` reports **266 disk files, 280 registered web refs, 0 wild and 0 stale**.
+
+### 8.6 Verification inventory
+
+- `cd web && node --test test/*.test.ts` → **1026 tests, 1026 pass, 0 fail, rc 0**; the six Slice 2-touched files together are **75/75** (`storePoll` 10, `frameworkBoundary` 7, `pollCadence` 5, `navigation` 5, `liveTopics` 14, `frameworkStore` 34).
+- `./node_modules/.bin/tsc --noEmit` → rc 0; `./node_modules/.bin/vite build` → rc 0; `node scripts/contrast.mjs` → rc 0.
+- Repository root: `python3 -I scripts/check-docs.py` → OK, rc 0: **33 markdown files, 349 links / 22 anchors, 27 checksum entries, 51 registry features / 2500 file refs**.
+- Hygiene: the word-boundary source scan for the deleted legacy hook's exact identifier over `web/src/` returns no matches (grep exit 1), and the plain-substring scan for that same identifier across `docs/` returns no matches; the registry coverage audit exits 0 with 0 wild / 0 stale.
+- Scope check: the commit's paths are exactly `web/**` (including the two new files), `docs/ui-blueprint.md` and `docs/feature-map/registry.json`; the Slice 1 Rust gate baseline and the #488 `coord/fission.rs` registry entries are untouched.

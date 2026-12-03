@@ -6,7 +6,7 @@
 // appStore.ts owns the actual reads; this module only exposes the URL and
 // the synchronous kept-copy peek used for the first paint.
 
-import { peekApi } from "./api";
+import { peekApi } from "./api.ts";
 import { normalizeHome, type Home } from "./homeModel.ts";
 
 export const HOME_URL = "/api/home";

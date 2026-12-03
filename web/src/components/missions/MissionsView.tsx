@@ -4,8 +4,7 @@ import type { ReactNode } from "react";
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
-import type { PollResult } from "../../api";
-import { usePoll } from "../../api";
+import { useStorePoll, type PollResult } from "../../storePoll";
 import type { SourceHold } from "../../attention";
 import { absoluteTitle, formatDuration, relativeTime } from "../../format";
 import type { Mission, Missions, Resident } from "../../missions";
@@ -107,7 +106,7 @@ export function MissionsView({ missions }: { missions: PollResult<Missions> }) {
 function MissionsBody({ data }: { data: Missions }) {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<number | null>(null);
-  const objectives = usePoll("objectives", fetchDashboard, 15_000, { live: ["missions"] });
+  const objectives = useStorePoll("objectives", fetchDashboard, 15_000, { live: ["missions"] });
   // The mission in focus: the one picked, or the only one still open.
   const open = data.missions.filter((mission) => missionClass(mission) !== "closed");
   const focus =

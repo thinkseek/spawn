@@ -1,7 +1,9 @@
 // The page-wide [`ResourceStore`](./framework/store.ts) singleton adopted by
-// Wave 5 Track 5B / issue #472: the aggregate Home read (`/api/home`) and
-// the per-task gate detail (`/api/tasks/<n>/gate`) move onto the shared
-// framework store while every other board keeps `usePoll`.
+// Wave 5 Track 5B / issue #472 and unified further in Wave 6 Slice 2: the
+// aggregate Home read (`/api/home`) and the per-task gate detail
+// (`/api/tasks/<n>/gate`) are URL-backed entries, and every board poll
+// registers a custom-loader spec through `storePoll.ts`'s `useStorePoll`,
+// so all 21 polls share this one kernel, bridge and lifecycle.
 //
 // The store's reader is api.ts's one `Validated` instance (`reads`), so the
 // adopted resources keep the exact ETag / 304 / sessionStorage snapshot
@@ -52,10 +54,10 @@ export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
 // sessionStorage seed (`peekHome`) paints the last answer at once; the
 // store's first retained read revalidates with the ETag. Cadence is
 // refined per view by `useHomePoll` (5s on Overview, 15s elsewhere); the
-// defaults here are the fast tab values with the same 4x live stretch the
-// old `usePoll({ live })` backstop used (api.ts LIVE_STRETCH). `pinned`
-// keeps the aggregate Home entry out of the LRU even when no view holds it
-// between route switches.
+// defaults here are the fast tab values with the same 4x live stretch
+// `resolveSseIntervalMs` applies to the unified polls
+// (`storePoll.ts` `LIVE_STRETCH`). `pinned` keeps the aggregate Home entry
+// out of the LRU even when no view holds it between route switches.
 appStore.register<Home>({
   url: HOME_URL,
   normalize: normalizeHome,

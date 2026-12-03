@@ -3,7 +3,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
-import { usePoll } from "../../api";
+import { useStorePoll } from "../../storePoll";
 import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
@@ -85,7 +85,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const { locale } = useLocale();
   // The map paints at once from the page's last read, then reads again; a
   // landing or task change (the stream's "missions") reads it sooner.
-  const poll = usePoll("features", fetchFeatureMap, 15_000, {
+  const poll = useStorePoll("features", fetchFeatureMap, 15_000, {
     checked: true,
     live: ["missions"],
     initial: peekFeatureMap,

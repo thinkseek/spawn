@@ -121,15 +121,46 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
   // Home and its badge read one model, the server's (`GET /api/home`).
   // Wave 5 / #472 adopts that read onto the shared ResourceStore singleton:
-  // App consumes the `useHomePoll` binding (same PollResult shape) instead of
-  // the ad-hoc `usePoll("home", fetchHome)` call, so there is still exactly
-  // one Home read and no alerts/approvals read of their own.
+  // App consumes the `useHomePoll` binding (a URL-spec registration on
+  // appStore read through `useResource`, returning the same `PollResult`
+  // shape re-exported from storePoll.ts) instead of the deleted ad-hoc
+  // api.ts board hook, so there is still exactly one Home read and no
+  // alerts/approvals read of their own.
   assert.ok(
     appSrc.includes('useHomePoll(view === "fleet" ? 5_000 : 15_000)'),
     "App reads Home's one model through useHomePoll",
   );
   assert.ok(appSrc.includes('import { useHomePoll } from "./homeResource";'), "App imports the Home ResourceStore binding");
-  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the ad-hoc home usePoll");
+  assert.equal(appSrc.includes('usePoll("home"'), false, "Home no longer uses the deleted ad-hoc home poll call");
+  // Wave 6 Slice 2: every remaining board poll is the unified
+  // `useStorePoll` custom-loader hook over the same appStore kernel. App
+  // owns exactly five call sites (overview, fleet, attention, the
+  // missions summary/board key, the session-tail key); the Home URL
+  // resource stays on the `useHomePoll` URL-spec binding.
+  assert.ok(
+    appSrc.includes('import { useStorePoll, type PollResult } from "./storePoll";'),
+    "App imports the unified useStorePoll hook and PollResult from storePoll",
+  );
+  assert.equal(
+    (appSrc.match(/\buseStorePoll(?:\s*<[^>]*>)?\s*\(/g) ?? []).length,
+    5,
+    "App has exactly five useStorePoll call sites (one generic)",
+  );
+  const appCallPins: Array<[RegExp, string]> = [
+    [/useStorePoll\(\s*"overview"/, "overview"],
+    [/useStorePoll\("fleet"/, "fleet"],
+    [/useStorePoll\("attention"/, "attention"],
+    [/useStorePoll<Missions>\(\s*missionsKey/, "missionsKey"],
+    [/useStorePoll(?:\s*<[^>]*>)?\(\s*sessionKey/, "sessionKey"],
+  ];
+  for (const [pattern, key] of appCallPins) {
+    assert.match(appSrc, pattern, `App polls the ${key} key through useStorePoll`);
+  }
+  assert.equal(
+    /\busePoll\b/.test(appSrc),
+    false,
+    "App contains no bare legacy usePoll token (useStorePoll/useHomePoll are distinct identifiers)",
+  );
   const homeResourceSrc = readFileSync(new URL("../src/homeResource.ts", import.meta.url), "utf8");
   // Wave 6 Slice 1 decouples `ResourceStore` on `TSignal`/`TTopic`; the Home
   // binding threads the app-shell `LiveSignal`/`LiveTopic` generics explicitly.
