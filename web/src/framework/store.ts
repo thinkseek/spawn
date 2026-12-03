@@ -136,9 +136,11 @@ interface Entry {
   readonly url: string;
   readonly normalize: (raw: unknown) => unknown;
   readonly topics: ReadonlySet<LiveTopic>;
-  readonly intervalMs: number;
-  readonly liveIntervalMs: number;
-  readonly hiddenIntervalMs: number;
+  // Cadence is registration default but may be refined at runtime by
+  // configureCadence (a view switching fast/slow).
+  intervalMs: number;
+  liveIntervalMs: number;
+  hiddenIntervalMs: number;
   refcount: number;
   server: unknown;
   hasServer: boolean;

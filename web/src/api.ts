@@ -670,8 +670,10 @@ function browserSessionStorage(): SnapshotStorageLike | null {
 }
 
 /** The page's last answer at each URL, with its tag (validated.ts), backed by
- * safe same-session storage for allowlisted dashboard boards. */
-const reads = new Validated(sameOriginFetch, {
+ * safe same-session storage for allowlisted dashboard boards. Exported so the
+ * shared ResourceStore singleton (appStore.ts, #472) reads through the same
+ * ETag/persistence instance as every `readApi` poll. */
+export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
     saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
   },

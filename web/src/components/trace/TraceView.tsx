@@ -7,6 +7,7 @@ import { VirtualViewport } from "../../framework/VirtualViewport.tsx";
 import { VirtualLayout, scrollTopForIndex } from "../../framework/virtualList.ts";
 import type { VirtualRange } from "../../framework/virtualList.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
+import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import type { TimelineEvent } from "../../api";
 import { pairs } from "../../eventFormat";
 import { clockTime, formatDuration } from "../../format";
@@ -157,14 +158,20 @@ export function TraceView({
   // All rows are a fixed ROW_H tall; the framework layout owns the prefix
   // sums, O(log N) hit testing and the scroll-into-view geometry.
   const layout = useMemo(() => VirtualLayout.fixed(rows.length, ROW_H), [rows.length]);
+  // Stable-key anchor (#472): unfold/collapse and live row inserts above the
+  // viewport must keep the reader's row at the same offset. The stick-to-
+  // bottom branch owns the bottom while `following` is true.
+  const keyAnchor = useKeyScrollAnchor<string>();
+  const rowKeys = useMemo(() => rows.map((row) => row.key), [rows]);
   const revealRow = useCallback(
     (index: number) => {
       const element = scrollRef.current;
       if (!element) return;
+      keyAnchor.capture(element, rowKeys, layout);
       const target = scrollTopForIndex(layout, index, element.scrollTop, element.clientHeight);
       if (target !== null) element.scrollTop = target;
     },
-    [layout],
+    [layout, keyAnchor, rowKeys],
   );
 
   const view = useTimeWindow(extent, plotW, reduceMotion);
@@ -215,13 +222,20 @@ export function TraceView({
     fitRun(null);
   }, [trace, plotW, fitRun]);
 
-  // Stick to the newest rows while the reader is at the bottom.
+  // Stick to the newest rows while the reader is at the bottom; otherwise
+  // preserve the keyed reading position across the rows/layout commit (#472).
   const stickToBottom = useRef(true);
   const [following, setFollowing] = useState(true);
   useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (element && stickToBottom.current) element.scrollTop = element.scrollHeight;
-  }, [rows.length]);
+    if (!element) return;
+    if (stickToBottom.current) {
+      keyAnchor.clear();
+      element.scrollTop = element.scrollHeight;
+      return;
+    }
+    keyAnchor.restore(element, rowKeys, layout);
+  }, [rows.length, keyAnchor, rowKeys, layout]);
 
   // Pointer: hover, click to select, drag to pan, all on the row stack.
   const locate = (event: PointerEvent | MouseEvent) => {
@@ -439,13 +453,15 @@ export function TraceView({
               "relative select-none outline-none",
               pan.dragging ? "cursor-grabbing" : "cursor-default",
             )}
-            onScroll={() => {
+            onScroll={(event) => {
               const element = scrollRef.current;
               if (!element) return;
               const atBottom =
                 element.scrollHeight - element.scrollTop - element.clientHeight <
                 BOTTOM_SLACK_PX;
               stickToBottom.current = atBottom;
+              if (atBottom) keyAnchor.clear();
+              else keyAnchor.handleScroll(event, rowKeys, layout);
               if (atBottom !== following) setFollowing(atBottom);
             }}
             contentProps={{
@@ -543,6 +559,7 @@ export function TraceView({
             const element = scrollRef.current;
             if (!element) return;
             stickToBottom.current = true;
+            keyAnchor.clear();
             setFollowing(true);
             element.scrollTo({
               top: element.scrollHeight,

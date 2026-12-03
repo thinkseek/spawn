@@ -13,6 +13,9 @@ import { Button } from "../aui/kit";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { CopyCommand, ResumeButton } from "../missions/MissionActions";
 import { FOCUS_RING, cx, sinceText, tr, useLocale, useNow } from "../ui";
+import { CausalStatusBadge } from "../causal/CausalChain";
+import { chainFromAlertAction } from "../../causalTrace.ts";
+import { TriageArmBar, TriageKeyHint, TriagePreview, useTriage } from "./TriagePanel";
 
 type Probe = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
 
@@ -316,6 +319,9 @@ export function ActionRequired({
 
   const acts = shown.filter((item) => item.tone === "act");
   const knows = shown.filter((item) => item.tone === "know");
+  // The keyboard-first triage layer owns the act queue only; it must be
+  // installed before the empty-queue early return so hook order is stable.
+  const triage = useTriage(acts);
   if (!error && shown.length === 0 && sent.length === 0) return null;
 
   const setOutcome = (key: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(key, outcome));
@@ -379,7 +385,7 @@ export function ActionRequired({
     return false;
   };
 
-  const row = (item: HomeActionItem) => {
+  const row = (item: HomeActionItem, actIndex?: number) => {
     const words = subjectWords(item, locale, now);
     const at = target(item);
     const probe: Probe = at ? (probes.get(at) ?? { state: "checking" }) : { state: "no", reason: "" };
@@ -392,6 +398,13 @@ export function ActionRequired({
     const capability = item.capability;
     const subject = item.subject;
     const prompt = subject.kind === "prompt" ? subject : null;
+    // Triage wiring exists only for the act queue (actIndex passed by the
+    // acts map); to-know rows render exactly as before.
+    const triageActive = actIndex !== undefined && actIndex === triage.activeIndex;
+    const triageExpanded = triage.state.expanded.has(item.key);
+    const triageArmedVerdict =
+      triage.state.armed?.itemKey === item.key ? triage.state.armed.verdict : null;
+    const alertChain = subject.kind === "alert" ? chainFromAlertAction(item) : null;
     const icon =
       capability.kind === "choices" ? (
         <ShieldQuestion size={13} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
@@ -401,7 +414,16 @@ export function ActionRequired({
         <Info size={13} className="mt-0.5 shrink-0 text-faint-foreground" aria-label={tr(locale, "仅知悉", "To know")} />
       );
     return (
-      <li key={item.key} data-action-key={item.key} className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 py-2.5 first:pt-0 last:pb-0">
+      <li
+        key={item.key}
+        data-action-key={item.key}
+        data-triage-active={actIndex !== undefined ? (triageActive ? "true" : "false") : undefined}
+        onClick={actIndex !== undefined ? () => triage.setActive(actIndex) : undefined}
+        className={cx(
+          "flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 rounded-md py-2.5 first:pt-0 last:pb-0",
+          triageActive && "relative z-10 bg-surface-hover/60 ring-2 ring-ring/70",
+        )}
+      >
         {icon}
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
@@ -411,6 +433,7 @@ export function ActionRequired({
                 {kindText(prompt.approval_kind as ApprovalKind, locale)}
               </span>
             )}
+            {alertChain && <CausalStatusBadge status={alertChain.status} className="self-center" />}
             {item.since_ms !== null && (
               <span className="tnum ml-auto shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
             )}
@@ -450,7 +473,29 @@ export function ActionRequired({
             {item.session_id && (
               <OpenAgent session={item.session_id} onOpenAgent={onOpenAgent} reply={capability.kind === "inline_text"} />
             )}
+            {actIndex !== undefined && (
+              <button
+                type="button"
+                onClick={() => triage.toggle(item.key)}
+                aria-expanded={triageExpanded}
+                data-triage-toggle={item.key}
+                className={cx(
+                  "inline-flex h-7 items-center gap-1 rounded-control px-2.5 text-caption font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  triageExpanded
+                    ? "bg-info-tint text-info ring-1 ring-inset ring-info/30"
+                    : "bg-surface text-foreground shadow-btn hover:bg-surface-hover",
+                )}
+              >
+                {triageExpanded
+                  ? tr(locale, "收起因果预览", "Hide causal preview")
+                  : tr(locale, "因果 / 证据", "Causal / evidence")}
+              </button>
+            )}
           </div>
+          {actIndex !== undefined && triageExpanded && <TriagePreview item={item} />}
+          {actIndex !== undefined && triageArmedVerdict && (
+            <TriageArmBar item={item} verdict={triageArmedVerdict} onCancel={triage.disarm} />
+          )}
           {capability.kind === "choices" && probe.state === "no" && probe.reason && (
             <p className="mt-1.5 text-caption text-muted-foreground">
               {tr(locale, `此处只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
@@ -481,8 +526,8 @@ export function ActionRequired({
         </p>
       )}
       {(acts.length > 0 || sent.length > 0) && (
-        <ul className="divide-y divide-surface-border">
-          {acts.map(row)}
+        <ul ref={triage.listRef} data-triage-list="acts" className="divide-y divide-surface-border">
+          {acts.map((item, index) => row(item, index))}
           {sent.map((item) => (
             <li key={`sent:${item.key}`} data-action-sent="true" className="flex min-w-0 items-start gap-3 py-2.5 first:pt-0 last:pb-0">
               <CircleCheck size={13} className="mt-0.5 shrink-0 text-success" aria-hidden="true" />
@@ -496,6 +541,7 @@ export function ActionRequired({
           ))}
         </ul>
       )}
+      {acts.length > 0 && <TriageKeyHint className="mt-2" />}
       {knows.length > 0 && (
         <div className={cx(acts.length > 0 && "mt-2 border-t border-surface-border pt-2")}>
           <button
@@ -508,7 +554,7 @@ export function ActionRequired({
               ? tr(locale, "收起仅知悉项", "Hide to-know items")
               : tr(locale, `${knows.length} 项已交给主控，仅知悉`, `${knows.length} handed to the supervisor, to know`)}
           </button>
-          {knowOpen && <ul className="mt-2 divide-y divide-surface-border">{knows.map(row)}</ul>}
+          {knowOpen && <ul className="mt-2 divide-y divide-surface-border">{knows.map((item) => row(item))}</ul>}
         </div>
       )}
     </HomeCard>
