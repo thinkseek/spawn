@@ -6078,6 +6078,14 @@ impl Judge {
             ])
             .output()
             .map_err(|error| format!("resolve judge d6 sync main {main}: {error}"))?;
+        if !present.stderr.is_empty() {
+            return Err(format!(
+                "resolve judge d6 sync main {main} in mirror {} failed with {}: {}",
+                mirror.display(),
+                present.status,
+                String::from_utf8_lossy(&present.stderr).trim()
+            ));
+        }
         match present.status.code() {
             Some(0) => {}
             Some(1) => {
@@ -6225,8 +6233,15 @@ impl Judge {
             .args(["cat-file", "-t", rev])
             .output()
             .map_err(|error| format!("git cat-file -t {rev}: {error}"))?;
-        if out.status.success() {
+        if out.status.success() && out.stderr.is_empty() {
             return Ok(String::from_utf8_lossy(&out.stdout).trim() == "commit");
+        }
+        if out.status.success() {
+            return Err(format!(
+                "git cat-file -t {rev} emitted warnings in mirror {}: {}",
+                mirror.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
 
         // `cat-file` uses 128 for both an absent object and a broken mirror.
@@ -6240,7 +6255,7 @@ impl Judge {
             .output()
             .map_err(|error| format!("resolve judge branch object {rev}: {error}"))?;
         match resolved.status.code() {
-            Some(1) => Ok(false),
+            Some(1) if resolved.stderr.is_empty() => Ok(false),
             _ => Err(format!(
                 "git cat-file -t {rev} failed in mirror {} with {}: {}",
                 mirror.display(),
@@ -6263,6 +6278,13 @@ impl Judge {
                 .arg(spec)
                 .output()
                 .map_err(|error| format!("resolve judge tracking ref {tracking}: {error}"))?;
+            if !out.stderr.is_empty() {
+                return Err(format!(
+                    "resolve judge tracking ref {tracking} failed with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
             match out.status.code() {
                 Some(0) => Ok(Some(
                     String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -6315,6 +6337,51 @@ impl Judge {
         Ok(None)
     }
 
+    fn peel_nested_judge_tag(
+        mirror: &Path,
+        tag_oid: &str,
+    ) -> Result<Option<spawn_cas::GitOid>, String> {
+        let resolved = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["rev-parse", "--verify"])
+            .arg(format!("{tag_oid}^{{}}"))
+            .output()
+            .map_err(|error| format!("resolve nested judge tag {tag_oid}: {error}"))?;
+        if !resolved.status.success() || !resolved.stderr.is_empty() {
+            return Err(format!(
+                "resolve nested judge tag {tag_oid} in mirror {} failed with {}: {}",
+                mirror.display(),
+                resolved.status,
+                String::from_utf8_lossy(&resolved.stderr).trim()
+            ));
+        }
+        let final_oid = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+        let kind = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["cat-file", "-t", &final_oid])
+            .output()
+            .map_err(|error| format!("inspect nested judge tag {tag_oid}: {error}"))?;
+        if !kind.status.success() || !kind.stderr.is_empty() {
+            return Err(format!(
+                "inspect nested judge tag {tag_oid} in mirror {} failed with {}: {}",
+                mirror.display(),
+                kind.status,
+                String::from_utf8_lossy(&kind.stderr).trim()
+            ));
+        }
+        match String::from_utf8_lossy(&kind.stdout).trim() {
+            "commit" => spawn_cas::GitOid::parse_hex(&final_oid)
+                .map(Some)
+                .map_err(|error| format!("invalid nested judge tag tip {final_oid}: {error}")),
+            "tree" | "blob" => Ok(None),
+            other => Err(format!(
+                "nested judge tag {tag_oid} peeled to unsupported object type {other:?}"
+            )),
+        }
+    }
+
     /// A live ref that reaches `branch`: the judge's own commit tracking ref
     /// first, then any head or tag. An unreachable or unpinned object is `None`.
     fn pinned_judge_branch_ref(
@@ -6334,14 +6401,14 @@ impl Judge {
             .args([
                 "for-each-ref",
                 "--count=1",
-                "--format=%(refname)%00%(objectname)%00%(*objectname)",
+                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
                 &format!("--contains={branch}"),
                 "refs/heads",
                 "refs/tags",
             ])
             .output()
             .map_err(|error| format!("find a head or tag containing {branch}: {error}"))?;
-        if !out.status.success() {
+        if !out.status.success() || !out.stderr.is_empty() {
             return Err(format!(
                 "find a head or tag containing {branch} failed with {}: {}",
                 out.status,
@@ -6351,21 +6418,36 @@ impl Judge {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if let Some(line) = stdout.lines().find(|line| !line.is_empty()) {
             let fields: Vec<&str> = line.split('\0').collect();
-            let [ref_name, object_hex, peeled_hex] = fields.as_slice() else {
+            let [ref_name, object_type, object_hex, peeled_type, peeled_hex] = fields.as_slice()
+            else {
                 return Err(format!(
                     "malformed for-each-ref output while finding a public ref containing {branch}"
                 ));
             };
-            // An annotated tag names its tag object; its peeled field is
-            // the commit the import must capture exactly.
-            let tip_hex = if peeled_hex.is_empty() {
-                object_hex
-            } else {
-                peeled_hex
+            // An annotated tag names its tag object; its one-level peeled
+            // field is the commit the import must capture exactly. Git 2.39
+            // does not recursively peel nested tags in this format.
+            let tip_oid = match (*object_type, *peeled_type) {
+                ("commit", _) => spawn_cas::GitOid::parse_hex(object_hex).map_err(|error| {
+                    format!("invalid public ref tip {object_hex} for {ref_name}: {error}")
+                })?,
+                ("tag", "commit") => spawn_cas::GitOid::parse_hex(peeled_hex).map_err(|error| {
+                    format!("invalid public tag tip {peeled_hex} for {ref_name}: {error}")
+                })?,
+                ("tag", "tag") => {
+                    let Some(oid) = Self::peel_nested_judge_tag(mirror, peeled_hex)? else {
+                        return Ok(None);
+                    };
+                    oid
+                }
+                ("tag", "tree" | "blob") | ("tree" | "blob", _) => return Ok(None),
+                _ => {
+                    return Err(format!(
+                        "unsupported public ref object types {object_type:?}/{peeled_type:?} \
+                         for {ref_name}"
+                    ));
+                }
             };
-            let tip_oid = spawn_cas::GitOid::parse_hex(tip_hex).map_err(|error| {
-                format!("invalid public ref tip {tip_hex} for {ref_name}: {error}")
-            })?;
             return Ok(Some(JudgeBranchPin::PublicRef {
                 ref_name: (*ref_name).to_string(),
                 tip_oid,

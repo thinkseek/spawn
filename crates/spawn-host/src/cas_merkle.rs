@@ -1193,16 +1193,22 @@ impl CasMerkleStore {
             Ok(_) => match self.cas.stream_blob(blob, &mut io::sink()) {
                 Ok(_) => {}
                 Err(error) if error.is_not_found() || error.is_mismatch() => {
+                    // A legacy oversized whole object is verified in place,
+                    // without the bounded reader's automatic removal. Remove
+                    // a still-present mismatching file before reimport.
+                    if error.is_mismatch() && self.cas.has(blob) {
+                        self.cas.remove_object_file(blob)?;
+                    }
                     return Ok(Some(blob.clone()));
                 }
                 Err(error) => return Err(error.into()),
             },
             Err(error) if error.is_not_found() => {
                 // `open_object` looks for the whole-object path. A chunked
-                // blob has only its index there, so verify the index and the
+                // blob has only its index there, so validate the index and the
                 // complete chunk closure rather than assuming absence.
-                match self.cas.verify_stored_chunk_index(blob) {
-                    Ok(_) => {}
+                let index = match self.cas.read_chunk_index(blob) {
+                    Ok(index) => index,
                     Err(error)
                         if error.is_not_found()
                             || error.is_mismatch()
@@ -1214,6 +1220,32 @@ impl CasMerkleStore {
                         return Ok(Some(blob.clone()));
                     }
                     Err(error) => return Err(error.into()),
+                };
+                let declared_sum = index
+                    .chunks
+                    .iter()
+                    .try_fold(0_u64, |sum, chunk| sum.checked_add(u64::from(chunk.len)));
+                if index.file_size > spawn_cas::MAX_VERIFIED_CHUNKED_FILE_BYTES
+                    || declared_sum != Some(index.file_size)
+                {
+                    return Ok(Some(blob.clone()));
+                }
+                match self.cas.stream_blob(blob, &mut io::sink()) {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.is_not_found()
+                            || error.is_mismatch()
+                            || matches!(
+                                &error,
+                                CasError::CorruptIndex { .. } | CasError::BadFormat(_)
+                            ) =>
+                    {
+                        if matches!(&error, CasError::CorruptIndex { .. }) {
+                            self.remove_oversized_corrupt_chunks(&index)?;
+                        }
+                        return Ok(Some(blob.clone()));
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
             Err(error) if error.is_mismatch() => return Ok(Some(blob.clone())),
@@ -1221,6 +1253,37 @@ impl CasMerkleStore {
         }
         complete.blobs.insert(blob.clone());
         Ok(None)
+    }
+
+    /// `stream_blob` cannot remove an on-disk chunk longer than its index
+    /// entry: the bounded read reports `TooLarge`, which chunk verification
+    /// turns into `CorruptIndex`. Verify those objects explicitly and unlink
+    /// mismatching ones so the next Git reimport can replace them.
+    fn remove_oversized_corrupt_chunks(
+        &self,
+        index: &spawn_cas::ChunkIndex,
+    ) -> Result<(), D6StoreError> {
+        for chunk in &index.chunks {
+            match self.cas.read(&chunk.id) {
+                Ok(_) => {}
+                Err(error) if error.is_not_found() || error.is_mismatch() => {}
+                Err(CasError::TooLarge { .. }) => match self.cas.verify(&chunk.id) {
+                    Ok(()) => {}
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) if error.is_mismatch() => {
+                        self.cas.remove_object_file(&chunk.id)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error)
+                    if matches!(
+                        &error,
+                        CasError::CorruptIndex { .. } | CasError::BadFormat(_)
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     /// Read and decode a canonical `spawn-tree-v1` object through the immutable in-memory cache.
@@ -3119,6 +3182,98 @@ fn mirror_git_failure(command: &str, output: &std::process::Output) -> D6StoreEr
     }
 }
 
+fn reject_mirror_ref_symlinks(dir: &Path) -> Result<(), D6StoreError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(D6StoreError::InvalidInput(format!(
+                "mirror ref {} cannot be a symlink",
+                path.display()
+            )));
+        }
+        if metadata.is_dir() {
+            reject_mirror_ref_symlinks(&path)?;
+        } else if !metadata.is_file() {
+            return Err(D6StoreError::InvalidInput(format!(
+                "mirror ref {} must be a regular file or directory",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Git can skip unreadable/broken refs while still exiting successfully.
+/// Inspect the loose-ref tree and packed-refs before enumerating so GC never
+/// mistakes an incomplete ref view for authorization roots that disappeared.
+fn validate_mirror_ref_storage(mirror: &Path) -> Result<(), D6StoreError> {
+    let refs = mirror.join("refs");
+    match fs::symlink_metadata(&refs) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(D6StoreError::InvalidInput(format!(
+                    "mirror refs {} must be a non-symlink directory",
+                    refs.display()
+                )));
+            }
+            reject_mirror_ref_symlinks(&refs)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let packed = mirror.join("packed-refs");
+    match fs::symlink_metadata(&packed) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(D6StoreError::InvalidInput(format!(
+                    "mirror packed-refs {} must be a non-symlink regular file",
+                    packed.display()
+                )));
+            }
+            let mut file = open_regular_nofollow(&packed)?;
+            io::copy(&mut file, &mut io::sink())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn peel_nested_mirror_tag(mirror: &Path, tag_oid: &str) -> Result<Option<GitOid>, D6StoreError> {
+    let output = crate::git_process::git_command("git")
+        .arg("--git-dir")
+        .arg(mirror)
+        .args(["rev-parse", "--verify"])
+        .arg(format!("{tag_oid}^{{}}"))
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(mirror_git_failure("rev-parse nested tag^{}", &output));
+    }
+    let final_oid = String::from_utf8(output.stdout).map_err(|error| {
+        D6StoreError::InvalidInput(format!("rev-parse returned non-UTF-8 OID: {error}"))
+    })?;
+    let final_oid = final_oid.trim();
+    let kind_output = crate::git_process::git_command("git")
+        .arg("--git-dir")
+        .arg(mirror)
+        .args(["cat-file", "-t", final_oid])
+        .output()?;
+    if !kind_output.status.success() || !kind_output.stderr.is_empty() {
+        return Err(mirror_git_failure("cat-file -t nested tag", &kind_output));
+    }
+    let kind = String::from_utf8_lossy(&kind_output.stdout);
+    match kind.trim() {
+        "commit" => Ok(Some(GitOid::parse_hex(final_oid)?)),
+        "tree" | "blob" => Ok(None),
+        other => Err(D6StoreError::InvalidInput(format!(
+            "nested tag {tag_oid} peeled to unsupported object type {other:?}"
+        ))),
+    }
+}
+
 /// The commit OIDs pinned by a live bare mirror's refs and detached `HEAD`.
 /// A non-mirror project path yields no roots; real failures are propagated so
 /// GC and authorization cannot silently drop live source-history roots.
@@ -3131,6 +3286,7 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
     if !head_is_file || !objects_is_dir {
         return Ok(HashSet::new());
     }
+    validate_mirror_ref_storage(mirror)?;
 
     let output = crate::git_process::git_command("git")
         .arg("--git-dir")
@@ -3140,7 +3296,7 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
             "--format=%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
         ])
         .output()?;
-    if !output.status.success() {
+    if !output.status.success() || !output.stderr.is_empty() {
         return Err(mirror_git_failure("for-each-ref", &output));
     }
 
@@ -3158,8 +3314,23 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
         };
         if *object_type == "commit" {
             oids.insert(GitOid::parse_hex(object_name.trim())?);
-        } else if *peeled_type == "commit" {
-            oids.insert(GitOid::parse_hex(peeled_name.trim())?);
+        } else if *object_type == "tag" {
+            match *peeled_type {
+                "commit" => {
+                    oids.insert(GitOid::parse_hex(peeled_name.trim())?);
+                }
+                "tag" => {
+                    if let Some(oid) = peel_nested_mirror_tag(mirror, peeled_name.trim())? {
+                        oids.insert(oid);
+                    }
+                }
+                "tree" | "blob" => {}
+                other => {
+                    return Err(D6StoreError::InvalidInput(format!(
+                        "tag {object_name} has unsupported peeled object type {other:?}"
+                    )));
+                }
+            }
         }
     }
 
@@ -3171,6 +3342,9 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
                 .arg(mirror)
                 .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
                 .output()?;
+            if !output.stderr.is_empty() {
+                return Err(mirror_git_failure("rev-parse HEAD^{commit}", &output));
+            }
             match output.status.code() {
                 Some(0) => {
                     let oid = String::from_utf8(output.stdout).map_err(|error| {
@@ -3594,5 +3768,109 @@ mod tests {
             None
         );
         assert!(complete.blobs.contains(&blob));
+    }
+
+    fn simple_commit_mirror(label: &str) -> (Scratch, PathBuf, String) {
+        let scratch = Scratch::new(label);
+        let work = scratch.join("work");
+        let init = crate::git_process::git_command("git")
+            .args(["init", "-q", "--initial-branch=main"])
+            .arg(&work)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "{init:?}");
+        let run = |args: &[&str]| {
+            let output = crate::git_process::git_command("git")
+                .current_dir(&work)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).expect("UTF-8 git output")
+        };
+        run(&["config", "user.name", "Mirror Test"]);
+        run(&["config", "user.email", "mirror@example.invalid"]);
+        fs::write(work.join("file.txt"), b"first\n").expect("first file");
+        run(&["add", "file.txt"]);
+        run(&["commit", "--no-gpg-sign", "-qm", "first"]);
+        let commit = run(&["rev-parse", "HEAD"]).trim().to_string();
+        (scratch, work.join(".git"), commit)
+    }
+
+    fn run_mirror_git(mirror: &Path, args: &[&str]) -> String {
+        let output = crate::git_process::git_command("git")
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 git output")
+    }
+
+    #[test]
+    fn mirror_ref_oids_recursively_peels_nested_annotated_tags() {
+        let (_scratch, mirror, commit) = simple_commit_mirror("mirror-nested-tags");
+        run_mirror_git(&mirror, &["tag", "-a", "inner", "-m", "inner", &commit]);
+        let inner = run_mirror_git(&mirror, &["rev-parse", "refs/tags/inner"])
+            .trim()
+            .to_string();
+        run_mirror_git(&mirror, &["tag", "-a", "outer", "-m", "outer", &inner]);
+        run_mirror_git(&mirror, &["update-ref", "-d", "refs/heads/main"]);
+
+        let expected = GitOid::parse_hex(&commit).expect("commit OID");
+        let oids = mirror_ref_oids(&mirror).expect("recursively enumerate nested tag");
+        assert_eq!(oids, HashSet::from([expected]));
+    }
+
+    struct RestorePermissions {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let mut permissions = fs::metadata(&self.path)
+                .expect("stat directory before restoring permissions")
+                .permissions();
+            permissions.set_mode(self.mode);
+            let _ = fs::set_permissions(&self.path, permissions);
+        }
+    }
+
+    #[test]
+    fn mirror_ref_oids_fails_closed_on_unreadable_refs_directory() {
+        let (_scratch, mirror, _commit) = simple_commit_mirror("mirror-unreadable-refs");
+        let locked = mirror.join("refs/heads/locked");
+        fs::create_dir(&locked).expect("create unreadable ref directory");
+        let mode = fs::metadata(&locked)
+            .expect("stat ref directory")
+            .permissions()
+            .mode();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))
+            .expect("remove directory read permission");
+        let restore = RestorePermissions {
+            path: locked.clone(),
+            mode,
+        };
+
+        let error = mirror_ref_oids(&mirror).expect_err("unreadable refs must fail closed");
+        assert!(
+            matches!(error, D6StoreError::Io(_)),
+            "expected propagated read_dir I/O error: {error}"
+        );
+        drop(restore);
+    }
+
+    #[test]
+    fn mirror_ref_oids_fails_closed_on_broken_loose_ref_warning() {
+        let (_scratch, mirror, _commit) = simple_commit_mirror("mirror-broken-loose-ref");
+        fs::write(mirror.join("refs/heads/broken"), b"not-an-oid\n")
+            .expect("plant broken loose ref");
+
+        let error = mirror_ref_oids(&mirror).expect_err("broken-ref warning must fail closed");
+        let detail = error.to_string();
+        assert!(detail.contains("for-each-ref"), "{detail}");
+        assert!(detail.contains("broken ref"), "{detail}");
     }
 }
