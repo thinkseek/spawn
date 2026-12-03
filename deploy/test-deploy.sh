@@ -2464,8 +2464,14 @@ check "R9-3 pin: all-zero normalized value becomes 0" \
   grep -qF '[ -n "$own" ] || own=0' "$r5_tmpd/r9-stop.fn"
 check "R9-3 pin: non-numeric persisted value keeps the raw trimmed text for the warning arm" \
   grep -qF 'own=$own_trimmed' "$r5_tmpd/r9-stop.fn"
-check "R9-3 pin: caller/default resolution survives only in the persisted-unset else branch" \
-  bash -c '[ "$(grep -cF "own=\${SPAWN_INTEGRATE_DRAIN_SECS:-7200}" "$1")" -eq 1 ]' _ "$r5_tmpd/r9-stop.fn"
+check "R10-2 pin: the old env-read fallback own=\${SPAWN_INTEGRATE_DRAIN_SECS:-7200} is gone from stop_integrator" \
+  bash -c '! grep -qF "own=\${SPAWN_INTEGRATE_DRAIN_SECS:-7200}" "$1"' _ "$r5_tmpd/r9-stop.fn"
+check "R10-2 pin: persisted-unset branch keys on the startup caller marker integrate_drain_env" \
+  grep -qF 'elif [ -n "${integrate_drain_env-}" ]; then' "$r5_tmpd/r9-stop.fn"
+check "R10-2 pin: caller-marker branch derives own from the captured integrate_drain_env_val" \
+  grep -qF 'own=${integrate_drain_env_val:-7200}' "$r5_tmpd/r9-stop.fn"
+check "R10-2 pin: no-persisted/no-caller branch hard-defaults own=7200 (startup truth)" \
+  grep -qxF '    own=7200' "$r5_tmpd/r9-stop.fn"
 check "R9-3 pin: below-deploy warning still names the derived own bound and deploy bound" \
   grep -qF "is below the deploy's (\$drain_secs s)" "$r5_tmpd/r9-stop.fn"
 check "R9-3 pin: false all-verdicts phrase stays gated on an empty short" \
@@ -2541,16 +2547,27 @@ timeout() {
   exec "$@"
 }
 
-run_case() { # <name> <pset:set|unset> <pval> <caller|-> <want-fixed> <unwant-fixed|->
-  local name=$1 pset=$2 pval=$3 caller=$4 want=$5 unwant=$6 out rc=0
-  live="$work/live" drain_secs=3600 deploy_stop_mode=drain deploy_stop_units_pid=""
+run_case() { # <name> <pset:set|unset> <pval> <caller|-> <want-fixed> <unwant-fixed|-> [drain-secs]
+  local name=$1 pset=$2 pval=$3 caller=$4 want=$5 unwant=$6 drain_override=${7-} out rc=0
+  live="$work/live" drain_secs="${drain_override:-3600}" deploy_stop_mode=drain deploy_stop_units_pid=""
   if [ "$pset" = set ]; then
     persisted_integrate_drain_set=set
     persisted_integrate_drain_val="$pval"
   else
     unset persisted_integrate_drain_set persisted_integrate_drain_val
   fi
-  if [ "$caller" = - ]; then unset SPAWN_INTEGRATE_DRAIN_SECS; else export SPAWN_INTEGRATE_DRAIN_SECS="$caller"; fi
+  # R10-2: the persisted-unset branch reads the STARTUP caller capture
+  # markers (integrate_drain_env=set / integrate_drain_env_val), exactly as
+  # deploy.sh records them around the startup source/restore block; it must
+  # not read a value a mid-build refresh exported into the live shell.
+  if [ "$caller" = - ]; then
+    unset SPAWN_INTEGRATE_DRAIN_SECS integrate_drain_env_val
+    integrate_drain_env=""
+  else
+    export SPAWN_INTEGRATE_DRAIN_SECS="$caller"
+    integrate_drain_env=set
+    integrate_drain_env_val="$caller"
+  fi
   out=$(stop_integrator 2>&1) || rc=$?
   if [ "$rc" -ne 0 ]; then
     r9f_bad "$name: stop_integrator rc=$rc out=$(printf '%s' "$out" | tr '\n' '|' | head -c 500)"
@@ -2574,9 +2591,11 @@ run_case "R9-3 persisted=1 + caller=86000 warns with the persisted 1s bound" \
   set 1 86000 \
   "SPAWN_INTEGRATE_DRAIN_SECS, 1 s) is below the deploy's (3600 s)" \
   "drained: every gate that was running recorded its verdict"
-# Regression A: no persisted key + caller 60 keeps the historical caller
-# resolution and the below-deploy warning (the test-deploy caller-60 case).
-run_case "R9-3 regression: persisted unset + caller=60 warns with 60s" \
+# Regression A: no persisted key + caller 60. run_case explicitly sets the
+# R10-2 startup capture markers integrate_drain_env=set and
+# integrate_drain_env_val=60 (the invocation capture), so the fixed
+# persisted-unset branch derives own=60 and the below-deploy warning fires.
+run_case "R9-3/R10-2 regression: persisted unset + caller=60 markers warn with 60s" \
   unset "" 60 \
   "SPAWN_INTEGRATE_DRAIN_SECS, 60 s) is below the deploy's (3600 s)" \
   "drained: every gate that was running recorded its verdict"
@@ -2594,16 +2613,241 @@ run_case "R9-3 non-numeric persisted value hits the own-bound warning arm" \
   "is 'bogus', not a bound the running integrator started with" \
   "drained: every gate that was running recorded its verdict"
 
+# R10-2 Case 5 (Codex CR R9 P2-1): persisted key absent at startup AND no
+# caller override (integrate_drain_env is set-but-empty), while the R9-2
+# mid-build refresh has exported SPAWN_INTEGRATE_DRAIN_SECS=86000 in this
+# shell. The fixed fallback must ignore that refreshed variable, derive
+# own=7200 (the integrator's compiled default), compare against the deploy's
+# drain_secs=8000, warn the exact 7200-vs-8000 mismatch, and withhold the
+# false all-verdicts phrase.
+r10c5_out="" r10c5_rc=0
+live="$work/live" drain_secs=8000 deploy_stop_mode=drain deploy_stop_units_pid=""
+unset persisted_integrate_drain_set persisted_integrate_drain_val
+integrate_drain_env=""
+unset integrate_drain_env_val
+export SPAWN_INTEGRATE_DRAIN_SECS=86000
+r10c5_out=$(stop_integrator 2>&1) || r10c5_rc=$?
+if [ "$r10c5_rc" -ne 0 ]; then
+  r9f_bad "R10-2 Case5: stop_integrator rc=$r10c5_rc out=$(printf '%s' "$r10c5_out" | tr '\n' '|' | head -c 500)"
+elif ! printf '%s' "$r10c5_out" | grep -qF "SPAWN_INTEGRATE_DRAIN_SECS, 7200 s) is below the deploy's (8000 s)"; then
+  r9f_bad "R10-2 Case5: missing 7200-vs-8000 warning out=$(printf '%s' "$r10c5_out" | tr '\n' '|' | head -c 700)"
+elif printf '%s' "$r10c5_out" | grep -qF "drained: every gate that was running recorded its verdict"; then
+  r9f_bad "R10-2 Case5: false all-verdicts phrase present out=$(printf '%s' "$r10c5_out" | tr '\n' '|' | head -c 700)"
+else
+  r9f_ok "R10-2 Case5: mid-build 86000 ignored; own=7200 warns below deploy 8000; no false verdict"
+fi
+
 if [ "$r9f_fail" -ne 0 ]; then
   echo "r9-selftest: FAILURES above ($r9f_fail)"
   exit 1
 fi
-echo "r9-selftest: all 4 R9 stop_integrator derivation cases passed"
+echo "r9-selftest: all 5 R9/R10 stop_integrator derivation cases passed (4 R9 + R10-2 Case5)"
 R9SELF
-check "R9 behavioral: extracted stop_integrator R9-3 derivation teeth (4 cases)" \
+check "R9 behavioral: extracted stop_integrator R9-3/R10-2 derivation teeth (5 cases)" \
   bash "$r5_tmpd/r9-selftest.sh" "$r5_tmpd/r9-work" "$r5_tmpd/r9-stop-helpers.fn"
 
 echo "== R9 static pins done =="
+
+# ===========================================================================
+# R10 static + behavioral contract (Codex CR R9: single blocking P1 + 2 P2)
+#   R10-1 spawn.env is sourced exactly once at startup behind
+#        spawn_env_loaded; run_with_spawn_env funnels ALL post-startup spawn
+#        calls (list / release / record / 3 holds / main landing) and never
+#        re-sources a mid-build rewrite; the hold TTL uses the pure reader;
+#   R10-2 stop_integrator's persisted-unset branch uses the startup caller
+#        capture integrate_drain_env/val or the hard 7200 default, never the
+#        mid-build-refreshed shell variable (the R9 selftest Case 5 tooth);
+#   R10-3 README documents the deleted-assignment unset path and the funnel.
+# ===========================================================================
+echo "== R10 static pins: startup-loaded env funnel + startup-truth drain =="
+r10_deploy="$R7_DEPLOY"
+r10_readme="$R7_README"
+r10_test_self=${BASH_SOURCE[0]}
+r5_func_body run_with_spawn_env "$r5_tmpd/r10-run-env.fn"
+r5_func_body check_env_file "$r5_tmpd/r10-check-env.fn"
+r5_func_body mission_holds_json "$r5_tmpd/r10-holds-json.fn"
+r5_func_body release_owned_hold "$r5_tmpd/r10-release-own.fn"
+r5_func_body record_finished "$r5_tmpd/r10-record-finished.fn"
+r5_func_body hold_landings "$r5_tmpd/r10-hold.fn"
+r5_func_body stop_integrator "$r5_tmpd/r10-stop.fn"
+
+# --- R10-1: latch lifecycle and the single startup source ------------------
+r10_flag0=$(grep -nF 'spawn_env_loaded=0' "$r10_deploy" | head -1 | cut -d: -f1 || true)
+r10_trap_line=$(grep -nF 'trap on_exit EXIT' "$r10_deploy" | head -1 | cut -d: -f1 || true)
+r10_flag1=$(grep -nF 'spawn_env_loaded=1' "$r10_deploy" | head -1 | cut -d: -f1 || true)
+r10_start_src=$(grep -nE '^[[:space:]]*\. "\$live/spawn\.env"[[:space:]]*$' "$r10_deploy" | head -1 | cut -d: -f1 || true)
+check "R10-1 pin: spawn_env_loaded=0 is initialized before trap on_exit EXIT (lines $r10_flag0/$r10_trap_line)" \
+  bash -c 'a=$1; b=$2; [ -n "$a$b" ] && [ "$a" -lt "$b" ]' _ "$r10_flag0" "$r10_trap_line"
+check "R10-1 pin: spawn_env_loaded=1 is set after the startup source (lines $r10_start_src/$r10_flag1)" \
+  bash -c 'a=$1; b=$2; [ -n "$a$b" ] && [ "$a" -lt "$b" ]' _ "$r10_start_src" "$r10_flag1"
+r10_real_sources=$(grep -cE '^[[:space:]]*\. "\$live/spawn\.env"[[:space:]]*$' "$r10_deploy" || true)
+check "R10-1 pin: exactly one real . \"\$live/spawn.env\" source line remains (startup), got $r10_real_sources" \
+  [ "$r10_real_sources" -eq 1 ]
+r10_legacy_blocks=$(grep -cF 'set -a && . "$live/spawn.env"' "$r10_deploy" || true)
+check "R10-1 pin: zero legacy one-line source blocks remain, got $r10_legacy_blocks" \
+  [ "$r10_legacy_blocks" -eq 0 ]
+check "R10-1 pin: run_with_spawn_env is defined with the mandated body" \
+  grep -qF 'run_with_spawn_env() {' "$r10_deploy"
+check "R10-1 pin: helper fast path keys on the spawn_env_loaded latch" \
+  grep -qF 'if [ "${spawn_env_loaded-0}" = 1 ]; then' "$r5_tmpd/r10-run-env.fn"
+check "R10-1 pin: helper early path fail-closed re-checks via check_env_file in a subshell" \
+  grep -qF 'check_env_file "$env_file" >/dev/null 2>&1 || exit 1' "$r5_tmpd/r10-run-env.fn"
+check "R10-1 pin: helper early path sources the validated env file" \
+  grep -qF '. "$env_file"' "$r5_tmpd/r10-run-env.fn"
+
+# --- R10-1: every post-startup site funnels through the helper -------------
+check "R10-1 pin: mission_holds_json calls run_with_spawn_env mission list" \
+  grep -qF 'run_with_spawn_env "$bin" mission list 2>/dev/null' "$r5_tmpd/r10-holds-json.fn"
+check "R10-1 pin: release_owned_hold calls run_with_spawn_env mission release --expect-hold" \
+  grep -qF 'run_with_spawn_env "$hbin" mission release --source "$missions" --expect-hold "$target" 2>&1' "$r5_tmpd/r10-release-own.fn"
+check "R10-1 pin: record_finished calls run_with_spawn_env mission deployed" \
+  grep -qF 'run_with_spawn_env "$live/bin/spawn" mission deployed --head "$commit" --ok "$ok"' "$r5_tmpd/r10-record-finished.fn"
+r10_hold_helper_calls=$(grep -cF 'run_with_spawn_env env SPAWN_SOURCE_HOLD_SECS="$hold_ttl"' "$r5_tmpd/r10-hold.fn" || true)
+check "R10-1 pin: hold_landings routes all 3 hold create/renew calls through the helper (got $r10_hold_helper_calls)" \
+  [ "$r10_hold_helper_calls" -eq 3 ]
+check "R10-1 pin: hold_landings reads SPAWN_SOURCE_HOLD_SECS via the pure reader" \
+  grep -qF 'read_env_var_from_file "$live/spawn.env" SPAWN_SOURCE_HOLD_SECS configured_hold_secs' "$r5_tmpd/r10-hold.fn"
+check "R10-1 pin: the main --main landing read funnels through the helper" \
+  grep -qF 'main_landing=$(run_with_spawn_env "$live/bin/spawn" mission landing --source "$missions")' "$r10_deploy"
+check "R10-1 pin: the old main_landing raw source block is gone" \
+  bash -c '! grep -qF "main_landing=\$(set -a && . \"\$live/spawn.env\"" "$1"' _ "$r10_deploy"
+for r10_pair in "mission_holds_json:$r5_tmpd/r10-holds-json.fn" \
+                 "release_owned_hold:$r5_tmpd/r10-release-own.fn" \
+                 "record_finished:$r5_tmpd/r10-record-finished.fn" \
+                 "hold_landings:$r5_tmpd/r10-hold.fn"; do
+  r10_fn_name=${r10_pair%%:*}
+  r10_fn_file=${r10_pair#*:}
+  check "R10-1 pin: $r10_fn_name body contains zero raw . \"\$live/spawn.env\" sources" \
+    bash -c '! grep -qF ". \"\$live/spawn.env\"" "$1"' _ "$r10_fn_file"
+done
+check "R10-2 pin (R10 section): stop_integrator R10-2 branch markers present in the extracted body" \
+  bash -c 'grep -qF "elif [ -n \"\${integrate_drain_env-}\" ]; then" "$1" && grep -qF "own=\${integrate_drain_env_val:-7200}" "$1" && grep -qxF "    own=7200" "$1"' _ "$r5_tmpd/r10-stop.fn"
+
+# --- R10-3: README contract wording ----------------------------------------
+check "R10-3 pin: README has the Round 10 startup-env funnel section" \
+  grep -qF 'Round 10: the startup-validated environment funnel' "$r10_readme"
+check "R10-3 pin: README fixes the deleted spawn.env file / garbled line wording" \
+  grep -qF 'deleted spawn.env file or garbled line' "$r10_readme"
+check "R10-3 pin: README documents deleting only the DRAIN assignment line as the unset path" \
+  grep -qF 'deleting only the `SPAWN_INTEGRATE_DRAIN_SECS` assignment line' "$r10_readme"
+check "R10-3 pin: README names the spawn_env_loaded latch and run_with_spawn_env helper" \
+  bash -c 'grep -qF "spawn_env_loaded=1" "$1" && grep -qF "run_with_spawn_env" "$1"' _ "$r10_readme"
+check "R10-3 pin: README states cleanup never re-sources the mid-build file" \
+  grep -qF 'never re-sources `spawn.env` from disk' "$r10_readme"
+check "R10-3 pin: README documents the R10-2 capture fallback immune to a mid-build refresh" \
+  bash -c 'grep -qF "integrate_drain_env_val" "$1" && grep -qF "immune to a mid-build refresh" "$1"' _ "$r10_readme"
+check "R10-3 pin: README documents the truthful 7200-vs-8000 warning" \
+  bash -c 'grep -qF "7200 s) is below the deploy" "$1" && grep -qF "(8000 s)" "$1"' _ "$r10_readme"
+
+# --- R10-4: the updated selftest source carries the marker/Case-5 teeth -----
+check "R10-4 pin: the R9 selftest run_case explicitly sets the R10 caller markers" \
+  grep -qF 'integrate_drain_env_val="$caller"' "$r10_test_self"
+check "R10-4 pin: the R9 selftest adds the R10-2 Case 5 mid-build-86000 tooth" \
+  grep -qF 'R10-2 Case5' "$r10_test_self"
+check "R10-4 pin: the R9 selftest summary reports 5 cases" \
+  grep -qF 'all 5 R9/R10 stop_integrator derivation cases passed' "$r10_test_self"
+
+# --- R10-1 behavioral teeth: the extracted helper's latch/source semantics --
+cat > "$r5_tmpd/r10-selftest.sh" <<'R10SELF'
+#!/bin/bash
+# R10-1 teeth for run_with_spawn_env against the extracted REAL helper +
+# check_env_file bodies. Proves: loaded=1 fast path execs without sourcing
+# (a cmd-sub poison in the file never runs); loaded=0 valid file passes the
+# fail-closed gate and is sourced for the child; loaded=0 cmd-sub poison is
+# rejected non-zero and its command substitution never executes; a missing
+# file fails closed.
+set -u
+work=${1:?usage: r10-selftest.sh <workdir> <run-env.fn> <check-env.fn>}
+runfn=${2:?}
+checkfn=${3:?}
+# check_env_file's fail-closed message interpolates the deploy's $missions
+# global; the extracted body has no other deploy-global dependency.
+missions=r10-selftest-missions
+# shellcheck disable=SC1090
+. "$checkfn"
+# shellcheck disable=SC1090
+. "$runfn"
+r10f_fail=0
+r10f_ok() { printf 'r10-selftest ok: %s\n' "$1"; }
+r10f_bad() { printf 'r10-selftest FAIL: %s\n' "$1"; r10f_fail=$((r10f_fail + 1)); }
+die() { printf 'DIE|%s\n' "$*" >&2; exit 42; }
+
+# Write an env file whose poison line is LITERAL text: the escaped \$( keeps
+# the command substitution out of the writer shell so it can only execute if
+# a later shell actually sources the file (the bug R10-1 closes).
+write_poison_env() { # <file> <sentinel-path>
+  printf '%s\n' "POISON=\$(touch '$2')" >"$1"
+  chmod 600 "$1"
+}
+
+# Case 1: latch=1 -> direct exec; the file is never read/sourced even when it
+# carries a command-substitution poison payload.
+c1="$work/case1"; mkdir -p "$c1/live"
+write_poison_env "$c1/live/spawn.env" "$c1/pwned-c1"
+printf '%s\n' 'R10_KEEP=from-file' >>"$c1/live/spawn.env"
+live="$c1/live"; spawn_env_loaded=1
+export R10_KEEP=startup-value
+rc=0
+out=$(run_with_spawn_env sh -c 'printf "%s" "$R10_KEEP"') || rc=$?
+if [ "$rc" -ne 0 ]; then
+  r10f_bad "case1 helper rc=$rc"
+elif [ "$out" != "startup-value" ]; then
+  r10f_bad "case1 expected startup-value passthrough, got [$out]"
+elif [ -e "$c1/pwned-c1" ]; then
+  r10f_bad "case1 poison command substitution executed despite spawn_env_loaded=1"
+else
+  r10f_ok "case1 loaded=1 execs with the startup env and never sources the file"
+fi
+
+# Case 2: latch=0 + valid file -> gate passes, the file is sourced in the
+# helper subshell and the child sees the file-assigned value.
+c2="$work/case2"; mkdir -p "$c2/live"
+printf '%s\n' 'R10_FROM_FILE=file-value' >"$c2/live/spawn.env"
+chmod 600 "$c2/live/spawn.env"
+live="$c2/live"; spawn_env_loaded=0
+unset R10_FROM_FILE
+rc=0
+out=$(run_with_spawn_env sh -c 'printf "%s" "$R10_FROM_FILE"') || rc=$?
+if [ "$rc" -ne 0 ]; then
+  r10f_bad "case2 helper rc=$rc"
+elif [ "$out" != "file-value" ]; then
+  r10f_bad "case2 expected file-value, got [$out]"
+else
+  r10f_ok "case2 loaded=0 valid env file is gated and sourced for the child"
+fi
+
+# Case 3: latch=0 + cmd-sub poison -> check_env_file rejects inside the
+# helper subshell; the helper returns non-zero and the payload never runs.
+c3="$work/case3"; mkdir -p "$c3/live"
+write_poison_env "$c3/live/spawn.env" "$c3/pwned-c3"
+live="$c3/live"; spawn_env_loaded=0
+if run_with_spawn_env true >/dev/null 2>&1; then
+  r10f_bad "case3 poison file was accepted by the helper fail-closed path"
+elif [ -e "$c3/pwned-c3" ]; then
+  r10f_bad "case3 poison command substitution executed around the gate"
+else
+  r10f_ok "case3 loaded=0 cmd-sub poison rejected fail-closed; sentinel absent"
+fi
+
+# Case 4: latch=0 + missing file -> fail-closed non-zero.
+c4="$work/case4"; mkdir -p "$c4/live"
+live="$c4/live"; spawn_env_loaded=0
+if run_with_spawn_env true >/dev/null 2>&1; then
+  r10f_bad "case4 missing env file was accepted"
+else
+  r10f_ok "case4 loaded=0 missing env file fails closed"
+fi
+
+if [ "$r10f_fail" -ne 0 ]; then
+  echo "r10-selftest: FAILURES above ($r10f_fail)"
+  exit 1
+fi
+echo "r10-selftest: all 4 run_with_spawn_env latch cases passed"
+R10SELF
+check "R10 behavioral: run_with_spawn_env latch/source teeth (4 cases)" \
+  bash "$r5_tmpd/r10-selftest.sh" "$r5_tmpd/r10-work" "$r5_tmpd/r10-run-env.fn" "$r5_tmpd/r10-check-env.fn"
+
+echo "== R10 static pins done =="
 
 rm -rf "$r5_tmpd"
 

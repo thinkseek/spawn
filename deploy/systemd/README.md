@@ -218,10 +218,16 @@ The stop action differs by mode:
   continued onto the next line by systemd's `EnvironmentFile=` parser, so a
   poisoned assignment such as `SPAWN_INTEGRATE_DRAIN_SECS=0` can hide behind
   the continued comment from the shell-side classifier), an `export ` prefix,
-  an unclosed quote, a metacharacter, or a deleted/garbled line dies
+  an unclosed quote, a metacharacter, or a deleted spawn.env file or garbled line dies
   fail-closed at this pre-hold gate with zero holds taken and zero stops
   issued — the deploy's EXIT trap only restarts a stopped integrator, and
-  `stopped` is still 0 here. The `trim_ends` helper used on
+  `stopped` is still 0 here. Deleting the whole `spawn.env` file is
+  refused by the gate (the startup gate already requires the file);
+  deleting only the `SPAWN_INTEGRATE_DRAIN_SECS` assignment line inside
+  an otherwise valid `spawn.env` is a valid edit and triggers the
+  unset-default path (the reader reports the key absent and
+  `stop_integrator` falls back to the startup caller capture or the
+  integrator's compiled `7200` default). The `trim_ends` helper used on
   `TimeoutStopUSec` and on persisted drain values strips only leading and
   trailing POSIX `[[:space:]]`; an interior CR or other control byte is
   preserved and the strict full-string span/numeric checks reject it instead
@@ -250,6 +256,46 @@ The stop action differs by mode:
   (`SPAWN_INTEGRATE_DRAIN_SECS, 1 s`) is below the deploy's, and the rc-0
   ending reports the bounded-drain outcome rather than the false
   `drained: every gate that was running recorded its verdict` claim.
+
+  **Round 10: the startup-validated environment funnel and the
+  startup-truth drain fallback.** The deploy validates and sources
+  `$live/spawn.env` exactly once, at startup, behind a process-wide
+  `spawn_env_loaded` latch initialized to `0` before the EXIT trap is
+  registered; immediately after the startup `set -a; . "$live/spawn.env";
+  set +a` block it sets `spawn_env_loaded=1`. Every later spawn CLI call —
+  `mission_holds_json`, `release_owned_hold`, `record_finished`, the three
+  `hold_landings` hold create/renew calls (the per-call TTL rides an
+  `env SPAWN_SOURCE_HOLD_SECS=...` prefix), and the `--main`
+  `mission landing` read — goes through the `run_with_spawn_env` helper.
+  With `spawn_env_loaded=1` the helper execs the command directly in the
+  shell that already carries the startup-validated, exported environment,
+  so the EXIT cleanup (the exact-id hold release, the hold list and the
+  `deploy.finished` record) never re-sources `spawn.env` from disk. A
+  mid-build rewrite that the Round 9 `check_env_file` gate rejects inside
+  `hold_landings` — for example a `POISON=$(touch ...)` command
+  substitution — is therefore never sourced during cleanup: its shell
+  metacharacters never execute (the sentinel file is never created), the
+  owned hold is still released by its exact CAS id, and
+  `deploy.finished ok=false` is still written with the startup database
+  URL. On an early exit before the startup source completed (latch still
+  `0`), the helper runs the same fail-closed `check_env_file` classifier
+  inside a subshell and only then sources the file. The
+  `SPAWN_SOURCE_HOLD_SECS` TTL lookup in `hold_landings` uses the pure
+  `read_env_var_from_file` byte reader instead of a sourcing subshell.
+  Separately, the `stop_integrator` short-bound diagnostic no longer reads
+  the live `SPAWN_INTEGRATE_DRAIN_SECS` shell variable in the
+  persisted-unset branch: it uses the startup caller capture
+  (`integrate_drain_env=set` with `integrate_drain_env_val`, so a caller
+  `SPAWN_INTEGRATE_DRAIN_SECS=60` still derives `own=60`) and otherwise
+  the integrator's compiled default `own=7200`. The persisted-unset
+  fallback is immune to a mid-build refresh: a refresh that exports
+  `86000` after the startup capture cannot move the diagnostic, because
+  with no persisted key and no caller override the running integrator is
+  still credited with its `7200` default; `SPAWN_DEPLOY_DRAIN_SECS=8000`
+  then still produces the truthful
+  `SPAWN_INTEGRATE_DRAIN_SECS, 7200 s) is below the deploy's (8000 s)`
+  warning and the false `drained: every gate that was running recorded
+  its verdict` line stays absent.
 - **`drain` (children mode / fail-closed) and `now` (completing a pending
   deploy):** the deploy first runs `spawn integrate --drain` and waits up
   to `SPAWN_DEPLOY_DRAIN_SECS` (a whole number from 1 to 85800: drain plus

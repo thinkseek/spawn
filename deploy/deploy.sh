@@ -1823,6 +1823,38 @@ check_env_file() {
 }
 check_env_file "$live/spawn.env"
 
+# R10-1 (Codex CR R9 P1): the startup block below is the ONE authoritative
+# source of $live/spawn.env for this process. spawn_env_loaded starts 0 (it is
+# initialized before the EXIT trap is registered); the startup validation +
+# `set -a; . "$live/spawn.env"; set +a` block sets it to 1 immediately after
+# the source. Every post-startup spawn CLI call must go through
+# run_with_spawn_env: with the latch at 1 it execs the command directly in this
+# shell, which already carries the startup-validated, exported environment —
+# so the EXIT cleanup paths (mission_holds_json, release_owned_hold,
+# record_finished) and the hold/landing calls NEVER re-read or re-source a
+# file the build window may have rewritten. A mid-build poison rewrite that
+# the second check_env_file gate rejects inside hold_landings therefore can
+# never be sourced during the trap: its shell metacharacters (e.g. a
+# `POISON=$(touch ...)` payload) never execute, while release/record still use
+# the startup-validated database URL. On an early exit before the startup
+# source completed (latch still 0), the helper runs the same fail-closed
+# classifier inside a subshell and only sources the file when it passes.
+run_with_spawn_env() {
+  if [ "${spawn_env_loaded-0}" = 1 ]; then
+    "$@"
+  else
+    local env_file=$live/spawn.env
+    (
+      check_env_file "$env_file" >/dev/null 2>&1 || exit 1
+      set -a
+      # shellcheck disable=SC1091
+      . "$env_file"
+      set +a
+      "$@"
+    )
+  fi
+}
+
 # binary_supports_hold_cas <path>: the binary speaks the R4 hold CAS flags
 # (`mission hold --if-unheld | --expect-hold <id>`, `mission release
 # --expect-hold <id>`). BOTH hold-side markers must be present in the same
@@ -1933,8 +1965,10 @@ stage_pending_cas_binary() {
 mission_holds_json() {
   local bin
   bin=$(hold_bin 2>/dev/null) || bin="$live/bin/spawn"
-  set -a && . "$live/spawn.env" && set +a &&
-    "$bin" mission list 2>/dev/null
+  # R10-1: reuse the startup-validated environment (or the fail-closed
+  # re-check/source subshell on a pre-startup exit) instead of re-sourcing
+  # the mutable spawn.env on every list call, including the EXIT trap.
+  run_with_spawn_env "$bin" mission list 2>/dev/null
 }
 
 # release_owned_hold <hold-id>: release ONLY the exact hold id this deploy
@@ -1952,8 +1986,9 @@ release_owned_hold() {
       "$live" "$live" "$target" "$missions" "$missions" "$target" >&2
     return 1
   }
-  set -a && . "$live/spawn.env" && set +a &&
-    "$hbin" mission release --source "$missions" --expect-hold "$target" 2>&1
+  # R10-1: the exact-id CAS release runs with the startup-validated
+  # environment; the trap must never re-source a mid-build poisoned file.
+  run_with_spawn_env "$hbin" mission release --source "$missions" --expect-hold "$target" 2>&1
 }
 
 # release_hold: end the hold this deploy owns on every exit path. The exact
@@ -2119,13 +2154,20 @@ record_finished() {
     reason=${last_error:-exit $1}
     reason=$(printf '%s' "$reason" | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g' | head -c 500)
   fi
-  if ! out=$(set -a && . "$live/spawn.env" && set +a &&
-    "$live/bin/spawn" mission deployed --head "$commit" --ok "$ok" \
+  # R10-1: record the ending through run_with_spawn_env so the EXIT trap's
+  # deploy.finished write uses the startup-validated DATABASE_URL even when
+  # hold_landings died on a mid-build poisoned spawn.env.
+  if ! out=$(run_with_spawn_env "$live/bin/spawn" mission deployed --head "$commit" --ok "$ok" \
       --by "$([ -n "${on_main-}" ] && echo landing || echo owner)" --reason "$reason" 2>&1); then
     printf 'deploy: could not record how the deploy ended (%s)\n' "$(printf '%s' "$out" | head -c 300 | tr '\n' ' ')" >&2
   fi
   return 0
 }
+# R10-1: the spawn.env latch MUST exist before the EXIT trap is registered:
+# an exit between here and the startup source block below runs on_exit with
+# the latch still 0, and run_with_spawn_env takes the fail-closed
+# re-check/source subshell path instead of assuming a loaded environment.
+spawn_env_loaded=0
 trap on_exit EXIT
 
 landed="" on_main=""
@@ -2170,6 +2212,11 @@ set -a
 # shellcheck disable=SC1091
 . "$live/spawn.env"
 set +a
+# R10-1: the single authoritative startup source is complete and the file
+# passed check_env_file at L1824 (and is the same bytes just sourced). From
+# here on run_with_spawn_env reuses this exported environment and never
+# re-sources spawn.env, even from the EXIT trap after a mid-build poison die.
+spawn_env_loaded=1
 persisted_integrate_drain_set=${SPAWN_INTEGRATE_DRAIN_SECS+set}
 persisted_integrate_drain_val=${SPAWN_INTEGRATE_DRAIN_SECS-}
 [ -n "$mirror_env" ] || mirror=${SPAWN_DEPLOY_MIRROR-}
@@ -2600,8 +2647,11 @@ hold_landings() {
     need_basis="SPAWN_DEPLOY_DRAIN_SECS=$drain_secs drain wait plus 600s margin (the drain bound is capped at 85800)"
   fi
   configured_hold_secs=${SPAWN_SOURCE_HOLD_SECS-}
-  if [ -z "$configured_hold_secs" ] && [ -r "$live/spawn.env" ]; then
-    configured_hold_secs=$(set -a && . "$live/spawn.env" 2>/dev/null && printf '%s' "${SPAWN_SOURCE_HOLD_SECS-}") || configured_hold_secs=""
+  if [ -z "$configured_hold_secs" ]; then
+    # R10-1: read the persisted TTL with the pure byte reader (never a source,
+    # never shell evaluation), exactly like the R9-2 drain refresh; the value
+    # still goes through the strict numeric/clamp validation below.
+    read_env_var_from_file "$live/spawn.env" SPAWN_SOURCE_HOLD_SECS configured_hold_secs
   fi
   [[ $configured_hold_secs =~ ^[1-9][0-9]*$ ]] || configured_hold_secs=10800
   [ "$configured_hold_secs" -le 86400 ] || configured_hold_secs=86400
@@ -2623,8 +2673,9 @@ hold_landings() {
     # always atomic with --if-unheld so a hold won in the list→hold race is
     # not stolen (a 40001 conflict fails the deploy closed).
     local held
-    held=$(set -a && . "$live/spawn.env" && set +a &&
-      SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+    # R10-1: the per-call TTL override is passed via `env` on top of the
+    # startup-validated environment; no re-source of the mutable file.
+    held=$(run_with_spawn_env env SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
       "$HOLD_BIN" mission hold --source "$missions" --reason "deploy: no landing while the integrator drains and stops" --if-unheld 2>&1) ||
       die "could not hold landings on $missions before stopping the integrator (above); the integrator was not touched"
     deploy_hold_id=$(printf '%s' "$held" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
@@ -2652,8 +2703,7 @@ hold_landings() {
   if [ -n "${deploy_hold_id-}" ] && [ "$existing_id" = "$deploy_hold_id" ]; then
     if [ "$rem_secs" -lt "$need_secs" ]; then
       local renewed_self
-      renewed_self=$(set -a && . "$live/spawn.env" && set +a &&
-        SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+      renewed_self=$(run_with_spawn_env env SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
         "$HOLD_BIN" mission hold --source "$missions" --reason "$existing_reason" --expect-hold "$deploy_hold_id" 2>&1) ||
         die "could not renew our own hold $existing_id on $missions atomically before stopping the integrator (above); the integrator was not touched"
       deploy_hold_id=$(printf '%s' "$renewed_self" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
@@ -2679,8 +2729,7 @@ hold_landings() {
     deploy_hold_id="$existing_id"
     if [ "$rem_secs" -lt "$need_secs" ]; then
       local renewed
-      renewed=$(set -a && . "$live/spawn.env" && set +a &&
-        SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
+      renewed=$(run_with_spawn_env env SPAWN_SOURCE_HOLD_SECS="$hold_ttl" \
         "$HOLD_BIN" mission hold --source "$missions" --reason "$existing_reason" --expect-hold "$existing_id" 2>&1) ||
         die "could not renew the owner-gate hold $existing_id on $missions atomically before stopping the integrator (above); the integrator was not touched"
       deploy_hold_id=$(printf '%s' "$renewed" | jq -r '.hold // empty' 2>/dev/null) || deploy_hold_id=""
@@ -2751,10 +2800,23 @@ stop_integrator() {
     else
       own=$own_trimmed
     fi
+  elif [ -n "${integrate_drain_env-}" ]; then
+    # R10-2 (Codex CR R9 P2-1): no persisted key in spawn.env at startup, but
+    # the CALLER invoked deploy with SPAWN_INTEGRATE_DRAIN_SECS. That
+    # invocation value was captured into integrate_drain_env_val before the
+    # startup source/restore block and is the operator-stated bound the
+    # caller-60 warning regression compares against. Read the CAPTURE, never
+    # the live shell variable: R9-2's mid-build refresh exports a fresh value
+    # (e.g. 86000) into this shell inside hold_landings, and that refresh must
+    # not leak into this diagnostic's claim about the running integrator.
+    own=${integrate_drain_env_val:-7200}
   else
-    # No persisted key at startup: preserve the historical caller/default
-    # resolution (the test-deploy caller-60 warning case drives this path).
-    own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200}
+    # R10-2: neither the persisted file nor a caller override named a bound at
+    # startup. The already-running integrator started with integrate.rs's
+    # compiled default 7200; a mid-build spawn.env refresh (or a poisoned
+    # rewrite that died at the gate) cannot change what that process started
+    # with, so the warning must use 7200 rather than the refreshed shell var.
+    own=7200
   fi
   # The drain comparison below keeps the original regex/arithmetic on $own;
   # a non-numeric persisted value (rejected by the pre-hold validator in
@@ -3010,8 +3072,8 @@ old=$(git --git-dir="$missions" rev-parse main)
 if [ -n "$on_main" ]; then
   # Main as a gate accepted it (see the header, --main): the store says so.
   [ "$old" = "$head" ] || die "the missions main is $old, not HEAD $head: --main deploys the missions main itself"
-  main_landing=$(set -a && . "$live/spawn.env" && set +a &&
-    "$live/bin/spawn" mission landing --source "$missions") ||
+  # R10-1: the main landing read uses the startup-validated environment.
+  main_landing=$(run_with_spawn_env "$live/bin/spawn" mission landing --source "$missions") ||
     die "could not read main's landing from the store (above)"
   [ "$(printf '%s' "$main_landing" | jq -r '.main')" = "$head" ] ||
     die "the missions main moved since HEAD was read: deploy again"
