@@ -406,7 +406,7 @@ impl ContextPack {
         let Some(slice) = slice else {
             return (self, true);
         };
-        let without = std::mem::replace(&mut self.feature_slice, Some(slice));
+        let without = self.feature_slice.replace(slice);
         if self.within(cap).is_ok() {
             return (self, true);
         }
