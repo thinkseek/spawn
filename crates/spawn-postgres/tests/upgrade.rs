@@ -11,7 +11,7 @@
 //! A real database is required (`SPAWN_TEST_DATABASE_URL`).
 
 use postgres::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 use spawn_core::event::{ENGINE, EventKind, GlobalPosition, ModelProfile, NewEvent, Source};
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::{EventLog, StoreError};
@@ -165,6 +165,273 @@ fn the_first_shape_of_every_table_migrates_to_the_current_columns() {
     let before = columns(&mut client, &schema);
     upgraded.migrate().expect("migrate again");
     assert_eq!(columns(&mut client, &schema), before);
+}
+
+/// R2 of PR #521: the live control plane runs `be5549499`, whose
+/// `mission_source_reds` is the f57186e75 birth shape (source-only PRIMARY
+/// KEY, fused `probed_ms`) with the d577a35ce (#456) `probed_candidates`
+/// column appended after `tasks`. Applying the current schema must run the
+/// catalog-guarded migration in `schema.sql`: backfill the source-keyed
+/// `mission_source_red_probes` ledger from the fused columns, rebuild the
+/// episode table with `PRIMARY KEY (source, scenario)` in the canonical
+/// physical column order under the canonical constraint/index name, keep
+/// every row, leave the composite fold working, and be idempotent. The
+/// `rsi/scenarios/check-schema-upgrade.sh` oracle proves whole-file catalog
+/// parity against `be5549499` and `92a768369`; this test pins the data
+/// migration and the post-migration behavior in the Rust harness.
+#[allow(clippy::too_many_lines)] // legacy seed + backfill + rebuild + fold + idempotency, case by case
+#[test]
+fn legacy_source_pk_reds_migrates_with_probe_backfill_and_composite_key() {
+    let (schema, mut client) = first_shapes("upgrade_reds_legacy");
+    // Reproduce the d577a35ce (#456) shape actually present at be5549499:
+    // the historical `alter table ... add column` appends
+    // probed_candidates AFTER the birth `tasks` column.
+    client
+        .batch_execute(
+            "alter table mission_source_reds add column probed_candidates \
+             jsonb not null default '[]'::jsonb",
+        )
+        .expect("the #456 fused candidates column");
+
+    let source_one = "/data01/legacy-one";
+    let source_two = "/data01/legacy-two";
+    let main_a = "a".repeat(40);
+    let main_b = "b".repeat(40);
+    // Two legacy source-keyed rows, each carrying its fused probe accounting.
+    client
+        .execute(
+            "insert into mission_source_reds \
+                (source, event, main, scenario, failures, since_ms, red_ms, probed_ms, tasks, \
+                 probed_candidates) \
+             values ($1, 900001, $2, 'check-tests.sh', \
+                     jsonb_build_array(jsonb_build_object('test', 'legacy::case', 'message', 'old', \
+                                                        'class', 'Class::Work')), \
+                     1000, 2000, 1500, jsonb_build_array(7), \
+                     jsonb_build_array('cand-one'))",
+            &[&source_one, &main_a],
+        )
+        .expect("legacy row one");
+    client
+        .execute(
+            "insert into mission_source_reds \
+                (source, event, main, scenario, failures, since_ms, red_ms, probed_ms, tasks, \
+                 probed_candidates) \
+             values ($1, 900002, $2, 'check-web.sh', \
+                     jsonb_build_array(jsonb_build_object('test', 'legacy-web::case', 'message', \
+                                                        'old', 'class', 'Class::Gate')), \
+                     3000, 4000, null, jsonb_build_array(8), '[]'::jsonb)",
+            &[&source_two, &main_b],
+        )
+        .expect("legacy row two");
+
+    // Connecting runs the whole current schema, including the R2 migration.
+    let store = PostgresStore::connect_in_schema_with_options(
+        &url(),
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("connect and migrate the legacy reds shape");
+
+    // A mission on the migrated source so the polled GATED/BLOCKERS reads
+    // actually project the rebuilt table (gate set directly: mission_add
+    // leaves the gate unconfigured).
+    let mission = store
+        .mission_add("Legacy reds migration", &json!([source_one]), "human")
+        .expect("add a mission on the migrated source");
+    client
+        .execute(
+            "update mission_missions set gate = 'check-tests.sh' where id = $1",
+            &[&mission],
+        )
+        .expect("configure the mission gate");
+
+    // Canonical physical column order and the fused columns gone.
+    let schema_name: &str = &schema;
+    let ordered: Vec<String> = client
+        .query(
+            "select column_name from information_schema.columns \
+              where table_schema = $1 and table_name = 'mission_source_reds' \
+              order by ordinal_position",
+            &[&schema_name],
+        )
+        .expect("reds columns")
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "source", "scenario", "event", "main", "failures", "since_ms", "red_ms", "tasks"
+        ],
+        "the rebuild puts the canonical columns in canonical order"
+    );
+    let fused: i64 = client
+        .query_one(
+            "select count(*) from information_schema.columns \
+              where table_schema = $1 and table_name = 'mission_source_reds' \
+                and column_name in ('probed_ms', 'probed_candidates')",
+            &[&schema_name],
+        )
+        .expect("fused column count")
+        .get(0);
+    assert_eq!(
+        fused, 0,
+        "the fused probe columns are dropped after backfill"
+    );
+
+    // The canonical constraint name and composite definition.
+    let pk_row = client
+        .query_one(
+            "select c.conname, pg_get_constraintdef(c.oid) from pg_constraint c \
+              join pg_class r on r.oid = c.conrelid \
+              join pg_namespace n on n.oid = r.relnamespace \
+             where n.nspname = $1 and r.relname = 'mission_source_reds' and c.contype = 'p'",
+            &[&schema_name],
+        )
+        .expect("the migrated primary key");
+    let conname: String = pk_row.get(0);
+    let def: String = pk_row.get(1);
+    assert_eq!(conname, "mission_source_reds_pkey");
+    assert_eq!(def, "PRIMARY KEY (source, scenario)");
+
+    // The probe ledger was backfilled from the fused columns, one row per
+    // legacy source; the missing-probed_ms branch decodes as SQL null.
+    let probes: Vec<(String, Option<i64>, Value)> = client
+        .query(
+            "select source, probed_ms, probed_candidates from mission_source_red_probes \
+              order by source",
+            &[],
+        )
+        .expect("backfilled probes")
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        probes,
+        vec![
+            (source_one.to_string(), Some(1500), json!(["cand-one"])),
+            (source_two.to_string(), None, json!([])),
+        ],
+        "fused probe accounting moves to the source-keyed ledger"
+    );
+
+    // The episode rows survive with their identity and accumulated tasks.
+    let red_count: i64 = client
+        .query_one("select count(*) from mission_source_reds", &[])
+        .expect("red count")
+        .get(0);
+    assert_eq!(red_count, 2);
+    let row_one_tasks: Value = client
+        .query_one(
+            "select tasks from mission_source_reds \
+              where source = $1 and scenario = 'check-tests.sh'",
+            &[&source_one],
+        )
+        .expect("row one tasks")
+        .get(0);
+    assert_eq!(row_one_tasks, json!([7]));
+
+    // The composite fold now accepts a SECOND scenario for the migrated
+    // source (against the legacy source-only key the `(source, scenario)`
+    // conflict target had no matching constraint).
+    store
+        .integrator_record(&json!({
+            "type": "source.main_red",
+            "source": source_one,
+            "main": main_a,
+            "scenario": "check-web.sh",
+            "failures": [{"test": "new_web::case", "message": "fresh", "class": "Class::Work"}],
+            "task": 1,
+        }))
+        .expect("a second scenario folds onto the composite key");
+    let source_one_rows: i64 = client
+        .query_one(
+            "select count(*) from mission_source_reds where source = $1",
+            &[&source_one],
+        )
+        .expect("source one rows")
+        .get(0);
+    assert_eq!(source_one_rows, 2, "both scenarios survive the fold");
+    let new_web_tasks: Value = client
+        .query_one(
+            "select tasks from mission_source_reds \
+              where source = $1 and scenario = 'check-web.sh'",
+            &[&source_one],
+        )
+        .expect("new web row tasks")
+        .get(0);
+    assert_eq!(new_web_tasks, json!([1]));
+
+    // A probe for the migrated source with a fresh candidate is admitted by
+    // the due guard and appends to the backfilled ledger: the old candidate
+    // survives and the new SHA is dedup-appended.
+    let fresh = "d".repeat(40);
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe",
+            "source": source_one,
+            "main": main_a,
+            "probe_ms": 3_600_000,
+            "task": 1,
+            "candidate": fresh,
+        }))
+        .expect("the fresh-candidate probe is due and folds");
+    let probe_row = client
+        .query_one(
+            "select probed_ms, probed_candidates from mission_source_red_probes where source = $1",
+            &[&source_one],
+        )
+        .expect("migrated probe row");
+    let probed_ms: Option<i64> = probe_row.get(0);
+    let candidates: Value = probe_row.get(1);
+    assert!(
+        probed_ms.is_some_and(|ms| ms > 2000),
+        "probed_ms advances to the record clock: {probed_ms:?}"
+    );
+    assert_eq!(candidates, json!(["cand-one", fresh]));
+
+    // The polled reads plan and run against the rebuilt shape, and GATED
+    // projects the migrated source's newest episode.
+    let gated = store
+        .gated_missions()
+        .expect("GATED reads the migrated table");
+    let gated_mission = gated
+        .as_array()
+        .expect("gated is a list")
+        .iter()
+        .find(|row| row["id"] == mission)
+        .expect("the migrated-source mission is gated");
+    assert_eq!(gated_mission["red"]["scenario"], "check-web.sh");
+    assert_eq!(gated_mission["red"]["main"], main_a);
+    assert!(
+        store.mission_blockers().is_ok(),
+        "MISSION_BLOCKERS reads the migrated table"
+    );
+
+    // Applying the schema again changes no catalog entry and keeps the data
+    // (the DO block's legacy-PK detection early-returns on the canonical key).
+    let before = columns(&mut client, &schema);
+    store.migrate().expect("migrate again is idempotent");
+    assert_eq!(
+        columns(&mut client, &schema),
+        before,
+        "second apply changes no catalog entry"
+    );
+    let red_count_after: i64 = client
+        .query_one("select count(*) from mission_source_reds", &[])
+        .expect("red count after re-migrate")
+        .get(0);
+    let probe_count_after: i64 = client
+        .query_one("select count(*) from mission_source_red_probes", &[])
+        .expect("probe count after re-migrate")
+        .get(0);
+    assert_eq!(red_count_after, 3);
+    assert_eq!(probe_count_after, 2);
+
+    // The control refold replays over the rebuilt tables without error.
+    client
+        .batch_execute("select spawn_control_refold()")
+        .expect("control refold runs over the migrated tables");
 }
 
 /// The one-time `over_budget` backfill reads a logged overrun's task id as

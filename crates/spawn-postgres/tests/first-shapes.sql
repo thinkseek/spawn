@@ -1,8 +1,11 @@
 -- The first shape of every table the schema has made, each as the commit
 -- that introduced it created it: spawn_events, spawn_commands and
--- spawn_grants (2d1eddb), spawn_session_state (0a7c637), and mission_*
+-- spawn_grants (2d1eddb), spawn_session_state (0a7c637), mission_*
 -- (a26b913), with the checks
--- they had then (mission_tasks' states before landing); and, at the end,
+-- they had then (mission_tasks' states before landing), and
+-- mission_source_reds as f57186e75 created it (2026-11-09: the source-only
+-- PRIMARY KEY with the fused probed_ms column; d577a35ce later appended
+-- probed_candidates, which the upgrade test adds itself). And, at the end,
 -- the functions whose signatures the schema has since dropped. A database
 -- from any of those installs has at least these; tests/upgrade.rs migrates
 -- over them and compares the result with a fresh schema.
@@ -99,6 +102,26 @@ create table mission_tasks (
     created_by    text   not null,
     created_at_ms bigint not null,
     updated_at_ms bigint not null
+);
+
+-- mission_source_reds exactly as f57186e75 created it (2026-11-09): one row
+-- per SOURCE under a source-only primary key, with the probe accounting fused
+-- into `probed_ms`. d577a35ce (#456) added `probed_candidates` with an
+-- `alter table ... add column` (appended after `tasks`); the dedicated
+-- upgrade test adds that column itself to reproduce the be5549499 live
+-- shape. The R2 migration in schema.sql backfills mission_source_red_probes
+-- and rebuilds this table with PRIMARY KEY (source, scenario) in the
+-- canonical column order.
+create table mission_source_reds (
+    source    text   primary key,
+    event     bigint not null,
+    main      text   not null,
+    scenario  text   not null,
+    failures  jsonb  not null,
+    since_ms  bigint not null,
+    red_ms    bigint not null,
+    probed_ms bigint,
+    tasks     jsonb  not null default '[]'::jsonb
 );
 
 -- Functions earlier schemas made with signatures the current one no longer

@@ -1221,20 +1221,27 @@ impl<'de> Deserialize<'de> for Mission {
 /// is red"; issue #373): the store's fold of its `source.main_red` records
 /// less the scenario-scoped `source.main_green` that ends the episode. The
 /// ledger's identity is `(source, scenario)` — one `Red` per red episode;
-/// the GATED read picks the oldest episode for the mission's source because
-/// the integrator judges one gate's `BASE_CHECK` at a time, while the alert
-/// read enumerates every scenario. `main` is the main last found red,
-/// `scenario` the check, `since_ms` the first red record's time, `latest_ms`
-/// the latest's and `probed_ms` the latest source probe gate's (the
-/// store's `clock_timestamp()` wall clock all three, so ordering is not
-/// monotonic and consumers use saturating arithmetic). `probed_candidates`
-/// is the append-only ledger of candidate SHAs a probe gate has already
-/// spent on this source's red main; it is folded in the separate
-/// source-keyed `mission_source_red_probes` table and joined onto the
-/// episode read (the JSON shape here is unchanged): a task whose candidate
-/// SHA is absent probes immediately (the fresh-SHA bypass of the one-hour
-/// `MAIN_RED_PROBE_MS` wait), while a SHA present in the ledger keeps the
-/// interval backoff.
+/// the GATED read restricts the episodes to the mission's baseline main
+/// (commit-mapped, the same set the server's probe due guard uses) and
+/// picks the NEWEST episode (`red_ms` desc, then `since_ms` desc, then
+/// scenario) as the scenario the integrator judges — never the oldest,
+/// which let a permanently stuck episode on an older main shadow the
+/// current red. Every episode stays visible through the alert read.
+/// `main` is the picked episode's main mapped through the commit map,
+/// `scenario` the check, `since_ms` the first red record's time of the
+/// picked episode, `latest_ms` the commit-mapped `max(red_ms)` over ALL of
+/// the source's episodes on this main (the exact anchor the server due
+/// guard compares, so this client's interval decision cannot disagree with
+/// the `source.main_probe` rejection), and `probed_ms` the latest source
+/// probe gate's (the store's `clock_timestamp()` wall clock all three, so
+/// ordering is not monotonic and consumers use saturating arithmetic).
+/// `probed_candidates` is the append-only ledger of candidate SHAs a probe
+/// gate has already spent on this source's red main; it is folded in the
+/// separate source-keyed `mission_source_red_probes` table and joined onto
+/// the episode read (the JSON shape here is unchanged): a task whose
+/// candidate SHA is absent probes immediately (the fresh-SHA bypass of the
+/// one-hour `MAIN_RED_PROBE_MS` wait), while a SHA present in the ledger
+/// keeps the interval backoff.
 #[derive(Debug, Clone)]
 pub(crate) struct Red {
     pub(crate) main: String,
