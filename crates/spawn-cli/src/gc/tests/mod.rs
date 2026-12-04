@@ -10,8 +10,10 @@ mod options;
 mod releases;
 
 use std::fs::{self, OpenOptions};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use spawn_postgres::ActiveRemoteJobRefs;
 
@@ -30,21 +32,39 @@ use super::releases::sweep_releases;
 use super::report::ArtifactGcOutcome;
 use super::trash::GC_TRASH_PREFIX;
 
+static GC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(label: &str) -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "spawn_gc_test_{}_{}_{}",
-            label,
-            std::process::id(),
-            unique
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+    /// Creates the scratch tree atomically and exclusively at mode 0700 under
+    /// a short root (`/tmp` when available, else `std::env::temp_dir()`).
+    ///
+    /// A long `TMPDIR` (the CI umask/SUN_LEN contract exercises a ~92-byte
+    /// one) would push the sandbox socket under `tmp/spawn-sock/` past the
+    /// 108-byte `sun_path` limit, so the label is intentionally omitted from
+    /// the directory name. An existing entry (symlink included) on the
+    /// predictable pid/seq name forces a fresh sequence instead of a
+    /// `create_dir_all` reuse.
+    fn new(_label: &str) -> Self {
+        let root = if Path::new("/tmp").is_dir() {
+            fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        for _ in 0..32 {
+            let seq = GC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("sp-gc-{}-{seq}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create gc temp dir {}: {error}", dir.display()),
+            }
+        }
+        panic!(
+            "could not allocate a unique gc temp dir under {}",
+            root.display()
+        )
     }
 }
 

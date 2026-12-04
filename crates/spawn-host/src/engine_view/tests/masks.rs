@@ -63,3 +63,30 @@ fn a_refused_engine_home_is_not_created() {
     );
     assert_eq!(mode & 0o777, 0o700);
 }
+
+/// `empty_file` always lands as an exact 0444, zero-byte regular file. The
+/// open mode alone is masked by the process umask (under `umask 0077` a
+/// 0444 open creates a 0400 file), so the permissions are set explicitly
+/// before the atomic rename. A second call reuses the sound file as-is.
+#[test]
+fn empty_file_is_exact_0444_and_zero_bytes_regardless_of_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = crate::Scratch::new("spawn-view-empty-file");
+    let (view, _workspace, _engine_home) = view_in(&scratch);
+
+    let empty = view.empty_file().expect("empty_file creates the mask");
+    let meta = std::fs::symlink_metadata(&empty).expect("mask metadata");
+    assert!(meta.is_file(), "the mask is a regular file");
+    assert_eq!(meta.len(), 0, "the mask is empty");
+    assert_eq!(
+        meta.permissions().mode() & 0o7777,
+        0o444,
+        "the mask keeps exact 0444 bits even under a restrictive umask"
+    );
+
+    let again = view.empty_file().expect("empty_file is idempotent");
+    assert_eq!(again, empty, "the sound mask is reused, never recreated");
+    let reused = std::fs::symlink_metadata(&again).expect("reused metadata");
+    assert!(reused.is_file() && reused.len() == 0);
+    assert_eq!(reused.permissions().mode() & 0o7777, 0o444);
+}

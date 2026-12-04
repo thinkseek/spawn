@@ -48,6 +48,15 @@ Checks
    valid JSON, unique feature IDs, no ``*``/``?`` globs in file lists,
    no absolute/``..`` paths, and every listed file (and provenance
    test/artifact path) exists on disk.
+8. Fail-closed wild-file audit against the registry's own
+   ``boundary.exclusions`` glob rules (a Python port of the
+   ``feature_coverage.rs`` spawn-boundary matcher: ``*``/``?`` within a
+   path segment, ``**`` for zero or more segments, and a trailing
+   ``/**`` that also matches the directory itself). Every non-excluded
+   file on disk must be registered to at least one feature; symlinked
+   directories are never crawled and only in-root file symlinks count,
+   exactly as the Rust inventory does. A registry without a ``boundary``
+   key is audited with an empty exclusion list.
 """
 
 from __future__ import annotations
@@ -55,6 +64,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -128,6 +138,7 @@ class Report:
         self.checksums_verified = 0
         self.features = 0
         self.registry_file_refs = 0
+        self.wild_files = 0
 
     def rel(self, path: Path) -> str:
         try:
@@ -697,6 +708,166 @@ def check_registry(root: Path, report: Report) -> None:
                             f"provenance.{key} path does not exist on disk: {entry}",
                         )
 
+    check_wild_files(root, data, report)
+
+
+# ---------------------------------------------------------------------------
+# Wild-file audit (stdlib Python port of feature_coverage.rs boundary rules)
+# ---------------------------------------------------------------------------
+
+def _segment_matches(pattern: str, text: str) -> bool:
+    """Match one path segment with ``*`` (any run) and ``?`` (one char).
+
+    Direct port of ``segment_matches`` in feature_coverage.rs, including
+    its backtracking on a star.
+    """
+    pat = list(pattern)
+    seg = list(text)
+    pi = ti = 0
+    star_idx: int | None = None
+    match_idx = 0
+    while ti < len(seg):
+        if pi < len(pat) and (pat[pi] == "?" or pat[pi] == seg[ti]):
+            pi += 1
+            ti += 1
+        elif pi < len(pat) and pat[pi] == "*":
+            star_idx = pi
+            match_idx = ti
+            pi += 1
+        elif star_idx is not None:
+            pi = star_idx + 1
+            match_idx += 1
+            ti = match_idx
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+
+
+def _match_segments(pat: list[str], path: list[str]) -> bool:
+    """Match segment lists where ``**`` means zero or more segments."""
+    if not pat:
+        return not path
+    if pat[0] == "**":
+        return _match_segments(pat[1:], path) or (
+            bool(path) and _match_segments(pat, path[1:])
+        )
+    if not path:
+        return False
+    return _segment_matches(pat[0], path[0]) and _match_segments(pat[1:], path[1:])
+
+
+def boundary_glob_matches(pattern: str, path: str) -> bool:
+    """Mirror ``glob_matches`` in feature_coverage.rs exactly."""
+    pattern = pattern.rstrip("/")
+    path = path.rstrip("/")
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        if boundary_glob_matches(prefix, path):
+            return True
+    return _match_segments(pattern.split("/"), path.split("/"))
+
+
+def _exclusion_patterns(data: dict) -> list[str]:
+    """Read ``boundary.exclusions[*].pattern``; a missing boundary means
+    no exclusions (fixture registries are allowed to omit the key)."""
+    boundary = data.get("boundary")
+    if not isinstance(boundary, dict):
+        return []
+    raw = boundary.get("exclusions", [])
+    if not isinstance(raw, list):
+        return []
+    patterns: list[str] = []
+    for rule in raw:
+        if isinstance(rule, dict) and isinstance(rule.get("pattern"), str):
+            patterns.append(rule["pattern"])
+    return patterns
+
+
+def _directory_is_excluded(patterns: list[str], dir_rel: str) -> bool:
+    """Port of ``match_directory_exclusion``: only whole-subtree
+    (``/**``) rules can prune a directory, and the rule matches the
+    directory itself or a probe path below it."""
+    probe = f"{dir_rel}/__probe__"
+    for pattern in patterns:
+        if pattern.endswith("/**") and (
+            boundary_glob_matches(pattern, dir_rel)
+            or boundary_glob_matches(pattern, probe)
+        ):
+            return True
+    return False
+
+
+def _file_is_excluded(patterns: list[str], rel: str) -> bool:
+    return any(boundary_glob_matches(pattern, rel) for pattern in patterns)
+
+
+def _is_within_root(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _walk_in_scope_files(root: Path, patterns: list[str]) -> set[str]:
+    """Every non-excluded regular file below ``root`` as repo-relative
+    POSIX paths. Symlinked directories are never crawled; a symlinked
+    file counts only when its target is a regular file inside ``root``,
+    matching the Rust inventory walker."""
+    resolved_root = root.resolve()
+    in_scope: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if _directory_is_excluded(patterns, rel):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if os.path.islink(full):
+                if not os.path.isfile(full) or not _is_within_root(
+                    resolved_root, Path(full)
+                ):
+                    continue
+            if _file_is_excluded(patterns, rel):
+                continue
+            in_scope.add(rel)
+    return in_scope
+
+
+def check_wild_files(root: Path, data: dict, report: Report) -> None:
+    """Fail closed on every in-scope disk file no feature registers."""
+    patterns = _exclusion_patterns(data)
+    registered: set[str] = set()
+    features = data.get("features")
+    if isinstance(features, list):
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+            files = feature.get("files")
+            if isinstance(files, list):
+                registered.update(
+                    entry for entry in files if isinstance(entry, str)
+                )
+    for rel in sorted(_walk_in_scope_files(root, patterns) - registered):
+        report.wild_files += 1
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild file not registered to any feature: {rel}",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -753,7 +924,8 @@ def main(argv: list[str] | None = None) -> int:
         "check-docs: OK — "
         f"{report.md_files} markdown files, {report.links_checked} links "
         f"({report.anchors_checked} anchors), {report.checksums_verified} checksum entries, "
-        f"{report.features} registry features / {report.registry_file_refs} file refs"
+        f"{report.features} registry features / {report.registry_file_refs} file refs, "
+        f"{report.wild_files} wild files"
     )
     return 0
 

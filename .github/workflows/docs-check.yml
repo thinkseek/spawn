@@ -4,7 +4,9 @@ name: Docs Check
 # slugs, strict GitHub GFM "each whitespace -> one hyphen" slugs with the
 # non-collapsing `--` behaviour, and real <a id>/<a name> HTML anchors),
 # EN/ZH heading parity, embedded SHA-256 manifests (fail-closed on zero
-# entries), and registry.json structural validity (test suites run in CR).
+# entries), registry.json structural validity, and the fail-closed
+# wild-file audit against the registry's boundary.exclusions rules (the
+# checker's own fixture suite runs in Lint via test-check-docs.sh).
 on:
   pull_request:
     branches: [main]
