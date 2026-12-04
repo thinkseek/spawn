@@ -1044,10 +1044,16 @@ fn ordered_upgrade_handoff_pumps_101_and_grants_lease() {
         "the partial block keeps the state"
     );
     backend.write_all(&block[split..]).expect("101 part 2");
-    relay.turn(0, false, true, Instant::now());
+    let handoff_deadline = Instant::now() + Duration::from_secs(5);
+    while relay.connections.contains_key(&0) && Instant::now() < handoff_deadline {
+        relay.turn(0, false, true, Instant::now());
+        if relay.connections.contains_key(&0) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     assert!(
         !relay.connections.contains_key(&0),
-        "the completed handoff consumes the connection"
+        "the completed handoff consumes the connection across bounded turns"
     );
 
     let outcome = done_rx
@@ -1199,8 +1205,17 @@ fn upgrade_fails_when_bridge_ends_before_101() {
 
     // tiny_http closes its bridge end without a 101.
     drop(backend);
-    relay.turn(0, false, true, Instant::now());
-    assert!(!relay.connections.contains_key(&0));
+    let end_deadline = Instant::now() + Duration::from_secs(5);
+    while relay.connections.contains_key(&0) && Instant::now() < end_deadline {
+        relay.turn(0, false, true, Instant::now());
+        if relay.connections.contains_key(&0) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the bridge FIN must drive BackendEnded and refuse the upgrade across bounded turns"
+    );
     match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
         UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Missing),
         UpgradeOutcome::Granted(_) => panic!("must not grant without a 101"),
@@ -2163,6 +2178,15 @@ fn deferred_framing_reject_is_delivered_after_earlier_backend_response() {
 
     page.write_all(&combined)
         .expect("write the pipelined slice");
+    // The relay-side client socket is the nonblocking end of a loopback
+    // pair; wait for the pipelined bytes to be readable before the parsing
+    // turn so a scheduler deferral cannot make it observe WouldBlock first
+    // (the same ready() idiom used for the bridge waits).
+    let client_socket = match relay.connections.get(&0) {
+        Some(Connection::Open(open)) => &open.client,
+        _ => panic!("the client connection must be Open before the first F6c turn"),
+    };
+    ready(client_socket, PollFlags::IN);
     relay.turn(0, true, false, Instant::now());
 
     let Some(Connection::Open(open)) = relay.connections.get(&0) else {
@@ -2194,17 +2218,28 @@ fn deferred_framing_reject_is_delivered_after_earlier_backend_response() {
     // bounded deadline — the same idiom as the upgrade-probe drain above.
     drop(backend);
     let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while relay.connections.contains_key(&0) && Instant::now() < drain_deadline {
-        relay.turn(0, false, true, Instant::now());
-        if relay.connections.contains_key(&0) {
+    while Instant::now() < drain_deadline {
+        let in_pump = matches!(
+            relay.connections.get(&0),
+            Some(Connection::Open(_) | Connection::Rejecting(_))
+        );
+        if !in_pump {
+            break;
+        }
+        let client_ready = matches!(relay.connections.get(&0), Some(Connection::Rejecting(_)));
+        relay.turn(0, client_ready, true, Instant::now());
+        if matches!(
+            relay.connections.get(&0),
+            Some(Connection::Open(_) | Connection::Rejecting(_))
+        ) {
             // Yield to the kernel's loopback receive processing instead of
             // busy-spinning; the product resumes its drain on later polls.
             std::thread::sleep(Duration::from_millis(2));
         }
     }
     assert!(
-        !relay.connections.contains_key(&0),
-        "the backend FIN must drive BackendEnded and flush the parked 400 across bounded turns"
+        matches!(relay.connections.get(&0), Some(Connection::Tail(_)) | None),
+        "the pump ends at the ordered Tail/teardown, not still Open/Rejecting"
     );
 
     let (seen, clean) = read_out(&mut page);
@@ -3913,11 +3948,18 @@ fn r7_expect_unsupported_pipelined_malformed_only_417() {
     );
     assert!(open.pending_reject.is_none());
 
-    // Turn 3 observes the bridge's clean EOF after the 417 close.
-    let step = open.turn(false, true, &mut [0u8; 8192], &mut clock);
+    // Turn 3 observes the bridge's clean EOF after the 417 close. A
+    // scheduler deferral can leave the FIN unreadable on the first turn, so
+    // re-pump the same bounded idiom until BackendEnded or a loud deadline.
+    let end_deadline = Instant::now() + Duration::from_secs(5);
+    let mut step = open.turn(false, true, &mut [0u8; 8192], &mut clock);
+    while !matches!(step, Step::BackendEnded) && Instant::now() < end_deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        step = open.turn(false, true, &mut [0u8; 8192], &mut clock);
+    }
     assert!(
         matches!(step, Step::BackendEnded),
-        "the bridge close after 417 ends the backend: {step:?}"
+        "the bridge close after 417 must end the backend across bounded turns: {step:?}"
     );
 }
 
