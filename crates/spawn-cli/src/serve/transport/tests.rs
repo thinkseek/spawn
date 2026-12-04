@@ -1266,10 +1266,12 @@ fn upgrade_fails_when_client_hangs_up_during_handoff() {
 }
 
 /// A client that sends one byte and then closes during the handoff: the
-/// bounded drain reads the byte into the frozen tail and then immediately
-/// sees the FIN (`Ok(0)`) in the SAME turn, so the handoff is refused
-/// `Severed` at once (R3.1 drain semantics replace the old one-byte probe
-/// that needed a second turn to observe EOF).
+/// bounded drain reads the byte into the frozen tail and then sees the FIN
+/// (`Ok(0)`), refusing the handoff `Severed`. Under high libtest fan-out
+/// the loopback FIN's receive-side processing can land after the first
+/// `Relay::turn` (the product drain resumes on later polls), so the test
+/// drives the real turn loop until teardown within a loud bounded deadline
+/// instead of assuming the EOF is observed in the first turn.
 #[test]
 fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
     let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -1290,15 +1292,26 @@ fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
         Ok(())
     );
 
-    // One byte followed by FIN. The drain loop keeps the byte and then reads
-    // EOF within the same turn.
+    // One byte followed by FIN. The drain loop keeps the byte and reads EOF
+    // as the loopback FIN is processed; under 192-thread fan-out the FIN's
+    // receive-side processing can land after this turn's WouldBlock resume,
+    // so drive the real turn loop with the same bounded-deadline idiom the
+    // over-cap pipeline test uses instead of assuming one turn observes EOF.
     page.write_all(b"Z").expect("browser byte");
     drop(page);
 
-    relay.turn(0, true, false, Instant::now());
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while relay.connections.contains_key(&0) && Instant::now() < drain_deadline {
+        relay.turn(0, true, false, Instant::now());
+        if relay.connections.contains_key(&0) {
+            // Yield to the kernel's loopback receive processing instead of
+            // busy-spinning; the product resumes its chunk drain on later polls.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     assert!(
         !relay.connections.contains_key(&0),
-        "the buffered byte plus the immediate FIN tear the handoff down in one turn"
+        "the buffered byte plus the immediate FIN tear the handoff down across bounded turns"
     );
     match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
         UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
