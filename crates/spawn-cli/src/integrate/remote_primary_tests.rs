@@ -2987,6 +2987,11 @@ struct BridgeState {
     /// The next this many result reads are answered `503` (the gateway
     /// busy, a tunnel's blip).
     busy_reads: usize,
+    /// The next this many artifact `PUT`s are answered `400 short_body`
+    /// exactly as the real gateway does when the body ends short of
+    /// Content-Length (a tunnel truncation/reset or the body deadline):
+    /// the gateway stores nothing for them.
+    short_body_puts: usize,
     /// Every `DELETE` answered `503`, nothing removed.
     refuse_deletes: bool,
     /// The most names one page of the listing holds (the gateway's 1000
@@ -3108,9 +3113,21 @@ impl FakeBridge {
                     ),
                     None => status(404),
                 },
-                "PUT" if format!("sha256:{}", core_sha256(&body)) == digest => {
-                    state.artifacts.insert(digest.to_string(), body);
-                    Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                "PUT" => {
+                    // Scripted short-body verdicts come first: the real
+                    // gateway answers this after its body reader ends short
+                    // and before any store write, so the digest need not
+                    // match the (whole) body this fake read.
+                    if state.short_body_puts > 0 {
+                        state.short_body_puts -= 1;
+                        Response::from_data(b"{\"error\":\"short_body\"}".to_vec())
+                            .with_status_code(400)
+                    } else if format!("sha256:{}", core_sha256(&body)) == digest {
+                        state.artifacts.insert(digest.to_string(), body);
+                        Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                    } else {
+                        status(400)
+                    }
                 }
                 _ => status(400),
             }
@@ -3323,6 +3340,92 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     let calls = std::mem::take(&mut fake.state.lock().unwrap().calls);
     assert_eq!(calls.len(), 1);
     assert!(!calls[0].2, "sent without the bridge's token");
+}
+
+/// A `400 short_body` on the first artifact PUT is the gateway's verdict
+/// when the body arrives short of Content-Length (a tunnel truncation, a
+/// reset, or the body deadline): it stores nothing. The publication is
+/// content-addressed and idempotent, so the client retries on a fresh
+/// connection (a fresh HEAD first) and the retry lands the exact bytes.
+/// This is the production `integrate: task N: ... 400 short_body` failure
+/// that used to fall back to the local control-plane judge.
+#[test]
+fn a_short_body_put_is_retried_on_a_fresh_connection_and_then_lands() {
+    let dir = Scratch::new("admin-short-body-retry-ok");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging, bridge);
+
+    let source = dir.0.join("controller-pack.tar");
+    let content: Vec<u8> = (0..500_000_u32)
+        .map(|n| (n.wrapping_mul(31) % 251) as u8)
+        .collect();
+    std::fs::write(&source, &content).unwrap();
+
+    // The first PUT is cut short exactly as the faulting tunnel does;
+    // every later PUT is the real content-addressed success.
+    fake.state.lock().unwrap().short_body_puts = 1;
+
+    let published = artifacts
+        .put_copy(&source, &|| false)
+        .expect("the retried publish lands after one short_body");
+    let target = format!("/internal/v1/artifacts/{}", published.digest);
+    assert_eq!(published.size, content.len() as u64);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {target}"),
+            format!("PUT {target}"),  // first try: 400 short_body
+            format!("HEAD {target}"), // retry: fresh connection, HEAD again
+            format!("PUT {target}"),  // retry: whole body, 200
+        ]
+    );
+    let state = fake.state.lock().unwrap();
+    assert_eq!(state.short_body_puts, 0, "the scripted fault was consumed");
+    assert_eq!(
+        state.artifacts.get(&published.digest.to_string()),
+        Some(&content),
+        "the retry uploaded the exact bytes under the content name"
+    );
+}
+
+/// When every publication try is answered `400 short_body`, the bounded
+/// loop stops after the configured number of HEAD+PUT pairs and the
+/// returned error keeps the bridge's exact production diagnostic (so the
+/// journal line and any alerting stay grep-stable); nothing is stored.
+#[test]
+fn publish_stops_after_the_bounded_short_body_tries_and_keeps_the_diagnostic() {
+    let tries = remote::ADMIN_PUBLISH_TRIES as usize;
+    let dir = Scratch::new("admin-short-body-retry-exhaust");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging, bridge);
+
+    let source = dir.0.join("controller-pack.tar");
+    let content: Vec<u8> = (0..123_456_u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&source, &content).unwrap();
+    let digest = format!("sha256:{}", core_sha256(&content));
+    let target = format!("/internal/v1/artifacts/{digest}");
+
+    fake.state.lock().unwrap().short_body_puts = tries;
+
+    let error = artifacts
+        .put_copy(&source, &|| false)
+        .expect_err("every try short: the publish must fail");
+    assert!(
+        error.contains(&format!("the admin bridge PUT {target}: 400 short_body")),
+        "the exhausted error must stay the exact production string: {error}"
+    );
+    let expected_calls: Vec<String> = (0..tries)
+        .flat_map(|_| [format!("HEAD {target}"), format!("PUT {target}")])
+        .collect();
+    assert_eq!(fake.take_calls(), expected_calls);
+    assert!(
+        !fake.state.lock().unwrap().artifacts.contains_key(&digest),
+        "the gateway stores nothing when every PUT is short"
+    );
 }
 
 /// A gateway busy (`503`) or a tunnel's blip while a result is read is
@@ -4026,6 +4129,9 @@ fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails
 struct Scripted {
     url: String,
     seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Each answered connection's request line (`METHOD target HTTP/1.1`),
+    /// in acceptance order.
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
     serving: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4042,6 +4148,8 @@ impl Scripted {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&seen);
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept_lines = Arc::clone(&lines);
         let serving = std::thread::spawn(move || {
             for answer in answers {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -4055,6 +4163,12 @@ impl Scripted {
                 while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
                     head.push(byte[0]);
                 }
+                let request_line = head
+                    .split(|b| *b == b'\r')
+                    .next()
+                    .map(|line| String::from_utf8_lossy(line).into_owned())
+                    .unwrap_or_default();
+                kept_lines.lock().unwrap().push(request_line);
                 let _ = stream.write_all(answer.as_bytes());
                 stream.set_read_timeout(Some(linger)).unwrap();
                 let mut rest = Vec::new();
@@ -4065,6 +4179,7 @@ impl Scripted {
         Self {
             url,
             seen,
+            lines,
             serving: Some(serving),
         }
     }
@@ -4075,6 +4190,17 @@ impl Scripted {
             serving.join().unwrap();
         }
         std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+
+    /// Like [`Self::finish`], additionally returning each connection's
+    /// request line (`METHOD target HTTP/1.1`) in acceptance order.
+    fn finish_trace(mut self) -> (Vec<Vec<u8>>, Vec<String>) {
+        if let Some(serving) = self.serving.take() {
+            serving.join().unwrap();
+        }
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+        let lines = std::mem::take(&mut *self.lines.lock().unwrap());
+        (seen, lines)
     }
 }
 
@@ -4267,6 +4393,58 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
         }
         script.finish();
     }
+}
+
+/// The discrimination the retry safety argument rests on: a `400` carrying
+/// any error code other than `short_body` is a permanent verdict of a
+/// different fault (here `digest_mismatch`). The publish loop must return
+/// the bridge's exact diagnostic on the first PUT, wait no backoff, and
+/// issue exactly one HEAD-miss plus one PUT — never a second HEAD+PUT
+/// retry pair. A mutant that retried on every `400` would instead sleep
+/// the 500 ms/1 s/2 s backoffs and drive extra connections.
+#[test]
+fn a_non_short_body_400_is_not_retried_and_keeps_its_diagnostic() {
+    let dir = Scratch::new("admin-400-digest-no-retry");
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, vec![1_u8; 4 * 1024 * 1024]).unwrap();
+    let digest = spawn_cas::Digest::parse(&format!(
+        "sha256:{}",
+        core_sha256(&std::fs::read(&staged).unwrap())
+    ))
+    .unwrap();
+    let published = remote::Published {
+        digest,
+        size: 4 * 1024 * 1024,
+    };
+    let target = format!("/internal/v1/artifacts/{}", published.digest);
+
+    // HEAD misses; the PUT is refused as soon as its head is in with a
+    // permanent, non-short `400 digest_mismatch`.
+    let script = Scripted::start(vec![
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        scripted_answer(400, r#"{"error":"digest_mismatch"}"#),
+    ]);
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let refused = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("a 400 digest_mismatch is permanent, not retried");
+    assert!(refused.contains("400 digest_mismatch"), "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "a non-short 400 must not enter the retry/backoff loop"
+    );
+    let (seen, lines) = script.finish_trace();
+    assert_eq!(seen.len(), 2, "exactly one HEAD and one PUT connection");
+    assert!(seen[1].is_empty(), "no body byte after the early refusal");
+    assert_eq!(
+        lines,
+        vec![
+            format!("HEAD {target} HTTP/1.1"),
+            format!("PUT {target} HTTP/1.1"),
+        ],
+        "the script saw the HEAD-miss + one PUT once, not a retry pair"
+    );
 }
 
 /// Through the bridge, a node's verdict is judged and settled on the ledger
