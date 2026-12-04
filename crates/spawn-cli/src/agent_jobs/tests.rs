@@ -469,7 +469,7 @@ impl World {
     /// [`Self::new`], its task's worker of `kind` (`ephemeral`,
     /// `resident`).
     fn of_kind(case: &str, brief: &str, kind: &str) -> Self {
-        let schema = TestSchema::new(&format!("agent_jobs_{case}"));
+        let schema = TestSchema::new(&format!("aj_{case}"));
         let store = PostgresStore::connect_in_schema_with_options(
             schema.url(),
             &schema,
@@ -2321,14 +2321,25 @@ fn a_recovered_contracted_delivery_is_reported_from_its_successors_return() {
     assert!(!fenced.answer, "a fenced job's result is not taken");
     // The predecessor's row is then put by hand into the one shape that
     // makes the collection judge both returns in a single pass: its
-    // result stored and completed at the epoch it ran on. Nothing but
-    // the chain can tell the two apart from here.
+    // result stored and completed at the epoch it ran on, in every column
+    // a completed job is read from (`decode_completed_progress`: what it
+    // finished with and what it wrote, and no lease timer still running).
+    // Nothing but the chain can tell the two apart from here.
     world
         .admin()
         .execute(
             "update spawn_remote_jobs
-                set state = 'completed', lease_epoch = $2::bigint, node_id = $4,
-                    result = $3::jsonb || jsonb_build_object('lease_epoch', $2::bigint)
+                set state = 'completed',
+                    finished_at_ms = coalesce(finished_at_ms, spawn_now_ms()),
+                    exit_code = ($3::jsonb ->> 'exit_code')::integer,
+                    lease_epoch = $2::bigint,
+                    node_id = $4,
+                    result = $3::jsonb || jsonb_build_object('lease_epoch', $2::bigint),
+                    result_sha256 = $3::jsonb ->> 'result_sha256',
+                    log_sha256 = $3::jsonb ->> 'log_sha256',
+                    log_bytes = ($3::jsonb ->> 'log_bytes')::bigint,
+                    lease_expires_ms = null,
+                    grace_until_ms = null
               where job_id = $1",
             &[&j0, &epoch, &late, &world.node],
         )
