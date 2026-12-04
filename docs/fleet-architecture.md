@@ -1719,13 +1719,20 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   with the excess. Admission overloads use the single static route
   `/overload` (never the caller's path), so queue storms cannot mint one
   episode per URL. The `build_sha` carried in every record and alert
-  evidence comes from `spawn-core`'s zero-dependency `build.rs`: the
-  `SPAWN_BUILD_SHA` environment value wins at build time, otherwise the
-  script runs `git rev-parse --short=12 HEAD` when `.git` exists, and
-  `build_sha()` allows a runtime env override; `deploy/deploy.sh` stamps
-  the deployed HEAD into `SPAWN_BUILD_SHA` for the sandboxed
-  `git archive` build (which has no `.git`) and `scripts/sandbox.sh`
-  forwards a caller-supplied value through its environment clear. Panic
+  evidence comes from `spawn-core`'s `server_error::build_sha()`: a
+  non-blank runtime `SPAWN_BUILD_SHA` wins, otherwise the compile-time
+  value read directly by `option_env!("SPAWN_BUILD_SHA")` from the build
+  environment, otherwise `None`. There is no build script:
+  `crates/spawn-core/build.rs` (which used to inject the env value and fall
+  back to `git rev-parse --short=12 HEAD` for developer builds) was deleted
+  because the gate's absolute `NoBuildTimeCode` check rejects every
+  candidate whose workspace contains a build-script target, and main itself
+  had acquired one through a GitHub-path merge that does not run the gate.
+  The git fallback is the accepted loss; `deploy/deploy.sh` stamps the
+  deployed HEAD into `SPAWN_BUILD_SHA` for the sandboxed `git archive`
+  build (which has no `.git`) via `sandbox_env`, and `scripts/sandbox.sh`
+  forwards a caller-supplied value through its environment clear, so
+  production attribution is unchanged. Panic
   boundaries install a chained hook: inside a `RequestScope` (RAII,
   cleared on return and unwind) the hook stores the `PanicNote` but does
   not forward the raw payload to the previous stderr/journald hook, and
