@@ -99,11 +99,26 @@ impl<'a> D6Tree<'a> {
             .collect()
     }
 
-    /// The bytes of the blob `digest`, whole (chunked or not) and verified;
-    /// none when the store does not hold it.
+    /// The bytes of the blob `digest`, whole (chunked or not) and
+    /// verified, within [`MAX_SEAL_BLOB_BYTES`]: none when the store does
+    /// not hold it. Streamed into a capped writer, never read whole
+    /// first, so an object larger than anything a seal reads — whatever
+    /// a tree entry said of it — is an error here and never this
+    /// process's memory.
     fn read_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>, String> {
-        match self.cas.cas().read_blob_with(digest, OnDamage::Keep) {
-            Ok(bytes) => Ok(Some(bytes)),
+        let mut read = Capped::within(MAX_SEAL_BLOB_BYTES);
+        let streamed = self
+            .cas
+            .cas()
+            .stream_blob_with(digest, &mut read, OnDamage::Keep);
+        if read.over {
+            return Err(format!(
+                "the store holds {digest} larger than the {MAX_SEAL_BLOB_BYTES} bytes a seal \
+                 reads"
+            ));
+        }
+        match streamed {
+            Ok(_) => Ok(Some(read.bytes)),
             Err(error) if error.is_not_found() => Ok(None),
             Err(error) => Err(format!("read {digest}: {error}")),
         }
@@ -149,6 +164,47 @@ impl std::io::Write for Capped {
     }
 }
 
+/// What a blob is streamed into when only whether the store holds it
+/// matters: nothing is kept, and `over` is set once more than `cap` bytes
+/// have come through, so verifying an object never allocates its bytes
+/// however large it turns out to be.
+struct BoundedSink {
+    seen: u64,
+    cap: u64,
+    /// Set once more than `cap` bytes came through.
+    over: bool,
+}
+
+impl BoundedSink {
+    /// A sink taking at most `cap` bytes.
+    fn within(cap: usize) -> Self {
+        Self {
+            seen: 0,
+            cap: u64::try_from(cap).unwrap_or(u64::MAX),
+            over: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedSink {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let coming = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
+        if self.seen.saturating_add(coming) > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other(format!(
+                "more than {} bytes",
+                self.cap
+            )));
+        }
+        self.seen = self.seen.saturating_add(coming);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The main a `base_merged` merge (the commit `merge`, with the snapshot
 /// parents `parents`) took in: its second parent (a merge of main into a
 /// branch has the branch first). A merge with one parent is refused,
@@ -183,6 +239,11 @@ impl D6Tree<'_> {
             let last = index + 1 == names.len();
             match (entry.kind, last) {
                 (TreeEntryKind::File | TreeEntryKind::Executable, true) => {
+                    // Told from the entry's own size, so a file larger
+                    // than a seal reads is never looked up in the store.
+                    if !fits(entry.size, MAX_SEAL_BLOB_BYTES) {
+                        return Ok(Some((Entry::Oversized(entry.size), entry.size)));
+                    }
                     return sha_of_id(entry.id).map(|blob| Some((Entry::Blob(blob), entry.size)));
                 }
                 (TreeEntryKind::Dir, true) => return Ok(Some((Entry::Directory, entry.size))),
@@ -210,20 +271,31 @@ impl CommitView for D6Tree<'_> {
         Ok(self.lookup(path)?.map(|(entry, _)| entry))
     }
 
+    /// Streamed through a sink that keeps nothing ([`BoundedSink`]): a
+    /// blob is verified without its bytes ever being held, so an object
+    /// the tree understated the size of cannot fill this process.
+    ///
+    /// Only a store that hands the whole object over verifies it. Every
+    /// other answer — the object gone, its bytes hashing to another
+    /// address, a corrupt index, more bytes than a seal reads — is the
+    /// host's own error ([`super::seal::SealRefusal::Store`], tried again
+    /// on a later pass), never the worker's forgery: a D6 tree's entry is
+    /// the store's own record of what it holds, so a blob missing under
+    /// it is the store's loss and no fault of the handoff that cites it.
     fn blob_verifies(&self, digest: &Sha256) -> Result<bool, String> {
-        match self
-            .cas
-            .cas()
-            .read_blob_with(&digest_of(digest), OnDamage::Keep)
-        {
+        let mut seen = BoundedSink::within(MAX_SEAL_BLOB_BYTES);
+        let streamed =
+            self.cas
+                .cas()
+                .stream_blob_with(&digest_of(digest), &mut seen, OnDamage::Keep);
+        if seen.over {
+            return Err(format!(
+                "the store holds {digest} larger than the {MAX_SEAL_BLOB_BYTES} bytes a seal \
+                 cites, whatever the tree says of it"
+            ));
+        }
+        match streamed {
             Ok(_) => Ok(true),
-            Err(error)
-                if error.is_not_found()
-                    || error.is_mismatch()
-                    || matches!(error, spawn_cas::CasError::CorruptIndex { .. }) =>
-            {
-                Ok(false)
-            }
             Err(error) => Err(format!("verify {digest}: {error}")),
         }
     }
@@ -248,8 +320,15 @@ impl Sources for D6Tree<'_> {
     /// tries again instead of refusing the return.
     fn registry(&self) -> Result<RegistryFile, String> {
         let path = RepoPath::new(REGISTRY).map_err(|error| error.to_string())?;
-        let (blob, size) = match self.lookup(&path)? {
-            Some((Entry::Blob(blob), size)) => (blob, size),
+        let blob = match self.lookup(&path)? {
+            Some((Entry::Blob(blob), _)) => blob,
+            // Over the cap by its own entry's size: nothing of it read.
+            Some((Entry::Oversized(size), _)) => {
+                return Ok(RegistryFile::Unreadable(format!(
+                    "`{REGISTRY}` is {size} bytes in the tree, over the {MAX_SEAL_BLOB_BYTES} a \
+                     seal reads"
+                )));
+            }
             Some((other, _)) => {
                 return Ok(RegistryFile::Unreadable(format!(
                     "`{REGISTRY}` is {}, not a file",
@@ -262,12 +341,6 @@ impl Sources for D6Tree<'_> {
                 )));
             }
         };
-        if !fits(size, MAX_SEAL_BLOB_BYTES) {
-            return Ok(RegistryFile::Unreadable(format!(
-                "`{REGISTRY}` is {size} bytes in the tree, over the {MAX_SEAL_BLOB_BYTES} a seal \
-                 reads"
-            )));
-        }
         let mut read = Capped::within(MAX_SEAL_BLOB_BYTES);
         let streamed =
             self.cas

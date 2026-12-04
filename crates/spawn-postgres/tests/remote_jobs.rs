@@ -8523,6 +8523,243 @@ fn a_recovered_delivery_is_current_at_the_end_of_its_chain() {
     assert_eq!(swept.as_deref(), Some(j2), "over the swept hop");
 }
 
+/// A durable checkpoint of `job` written straight into the ledger: what a
+/// synthetic chain needs to be recoverable at all, with no node to hold a
+/// lease of it.
+fn checkpoint_row(client: &mut Client, job: &str) {
+    client
+        .execute(
+            "insert into spawn_remote_checkpoints
+                 (job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
+                  source_event_id, idempotency_key, recorded_at_ms)
+             values ($1, 1, 1, 'node-chain', 'sha256:' || repeat('a', 64),
+                     'sha256:' || repeat('b', 64), 'evt-' || $1, 'idem-' || $1, spawn_now_ms())",
+            &[&job],
+        )
+        .expect("a checkpoint");
+}
+
+/// One `remote_job.recovery_enqueued` record, as `spawn_remote_job_recover`
+/// writes it, with `fields` beside the two job ids.
+fn recovery_record(client: &mut Client, old: &str, new: &str, fields: &Value) {
+    client
+        .query_one(
+            "select spawn_node_event('control', 'remote_job.recovery_enqueued',
+                                     jsonb_build_object('old_job_id', $1, 'new_job_id', $2)
+                                     || $3::jsonb,
+                                     'remote_job:' || $2 || ':recovery')",
+            &[&old, &new, fields],
+        )
+        .expect("a recovery record");
+}
+
+/// A task of a mission of its own, delivered to the agent job `job`: the
+/// task, with `task.delivered` naming that job.
+fn delivered_task(store: &PostgresStore, agent: &str, job: &str) -> i64 {
+    let mission = store
+        .mission_add(&format!("a chain of {job}"), &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            agent,
+            &format!("the brief of {job}"),
+            "default",
+        )
+        .expect("a task");
+    let mut queued = agent_job(job, None);
+    deliver_agent_job(store, task, mission, &mut queued);
+    task
+}
+
+/// Phase 2A (SQL half): a recovery chain is bounded at the 64 hops its
+/// reader walks. A job 63 recoveries deep is recovered once more — the
+/// 64th hop, which the reader still reaches — and the job that makes is
+/// refused another: the 65th would be past the walk, so the reader would
+/// read the whole chain as no job at all and the task would wait
+/// forever. Refused before anything is fenced, with the 64th hop exactly
+/// as it was and nothing queued.
+#[test]
+fn a_recovery_past_the_64_hops_the_reader_walks_is_refused_unfenced() {
+    let (owner, schema) = store("rj_chain_depth");
+    let mut client = admin(&schema);
+    let root = "agent-rjd-root-0001";
+    owner
+        .remote_job_enqueue(&agent_job(root, None))
+        .expect("the root job");
+    // 63 hops behind it, each the recovery of the one before, as the
+    // ledger holds them.
+    let hops = client
+        .execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, cell_id, priority, mission_id, task_id, spec, requires, cost,
+                  base_commit, excluded_nodes, max_attempts, enqueued_at_ms, queue_deadline_ms,
+                  state)
+             select format('agent-rjd-hop-%s', lpad(n::text, 4, '0')), 'agent', j.cell_id,
+                    j.priority, j.mission_id, j.task_id,
+                    j.spec || jsonb_build_object('recovered_from_job_id',
+                        case when n = 1 then $1
+                             else format('agent-rjd-hop-%s', lpad((n - 1)::text, 4, '0'))
+                        end),
+                    j.requires, j.cost, j.base_commit, '{}', j.max_attempts,
+                    j.enqueued_at_ms, j.queue_deadline_ms, 'queued'
+               from generate_series(1, 63) n, spawn_remote_jobs j
+              where j.job_id = $1",
+            &[&root],
+        )
+        .expect("the chain");
+    assert_eq!(hops, 63);
+    let hop = |n: i32| format!("agent-rjd-hop-{n:04}");
+    checkpoint_row(&mut client, &hop(63));
+    let within = owner
+        .remote_job_recover(&hop(63), &hop(64), None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(within["ok"], true, "the 64th hop: {within}");
+    checkpoint_row(&mut client, &hop(64));
+    let past = owner
+        .remote_job_recover(&hop(64), &hop(65), None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(past["error"], "bad_request", "{past}");
+    assert_eq!(past["problem"], "recovery_depth", "{past}");
+    // Nothing fenced, nothing queued.
+    let kept = state(&owner, &hop(64));
+    assert_eq!(kept.state(), RemoteJobState::Queued);
+    assert_eq!(kept.lease_epoch, 0);
+    assert!(owner.remote_job(&hop(65)).expect("the ledger").is_none());
+}
+
+/// Phase 2A (SQL half): a successor's id was never used before. A
+/// recovery naming the job it recovers, one naming a job the ledger still
+/// holds, and one naming a job some recovery already enqueued — even
+/// after the sweep took that job's row, since the record of it stays — is
+/// each refused before anything is fenced: a reused id joins two chains,
+/// and the reader walking one delivery would walk into another's job.
+#[test]
+fn a_recovery_naming_a_job_id_already_used_is_refused_unfenced() {
+    let (owner, schema) = store("rj_chain_reuse");
+    let mut client = admin(&schema);
+    let (first, second) = ("agent-rjr-first-001", "agent-rjr-second-01");
+    let other = "agent-rjr-other-001";
+    for job in [first, other] {
+        owner
+            .remote_job_enqueue(&agent_job(job, None))
+            .expect("a job");
+        checkpoint_row(&mut client, job);
+    }
+    let made = owner
+        .remote_job_recover(first, second, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    // The sweep takes the successor's row; its recovery's record stays,
+    // as every record does.
+    client
+        .execute(
+            "delete from spawn_remote_jobs where job_id = $1",
+            &[&second],
+        )
+        .expect("the swept hop");
+    let rows = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs",
+        &[],
+    );
+    for (label, old, new, problem) in [
+        ("itself", first, first, "recovery_cycle"),
+        ("a job the ledger holds", first, other, "job_id_reused"),
+        ("a swept hop", first, second, "job_id_reused"),
+        ("a hop of another chain", other, second, "job_id_reused"),
+    ] {
+        let refused = owner
+            .remote_job_recover(old, new, None, &json!({}))
+            .expect("the recovery answers");
+        assert_eq!(refused["ok"], false, "{label}: {refused}");
+        assert_eq!(refused["error"], "bad_request", "{label}: {refused}");
+        assert_eq!(refused["problem"], problem, "{label}: {refused}");
+    }
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_remote_jobs",
+            &[]
+        ),
+        rows,
+        "every refusal wrote no job"
+    );
+}
+
+/// Phase 2A (SQL half): a recovery chain the reader cannot trust names no
+/// job at all, so its task waits rather than have a fenced job's return
+/// published as this delivery's: a hop with two recorded successors to
+/// choose between, a chain that comes back on itself, and one longer than
+/// the 64 hops it walks. A chain of exactly 64 is walked whole. A record
+/// bound to another task, or to an earlier delivery of this one, is not
+/// this chain's and is passed over.
+#[test]
+fn a_recovery_chain_the_reader_cannot_trust_names_no_job() {
+    let (owner, schema) = store("rj_chain_untrusted");
+    let mut client = admin(&schema);
+    let (amb, amb_job) = ("w_amb", "agent-rjc-amb-0001");
+    let ambiguous = delivered_task(&owner, amb, amb_job);
+    recovery_record(&mut client, amb_job, "agent-rjc-amb-one1", &json!({}));
+    recovery_record(&mut client, amb_job, "agent-rjc-amb-two2", &json!({}));
+    assert_eq!(
+        task_remote_job(&mut client, ambiguous),
+        None,
+        "two successors to choose between"
+    );
+    let cyc_job = "agent-rjc-cyc-0001";
+    let cycled = delivered_task(&owner, "w_cyc", cyc_job);
+    recovery_record(&mut client, cyc_job, "agent-rjc-cyc-back1", &json!({}));
+    recovery_record(&mut client, "agent-rjc-cyc-back1", cyc_job, &json!({}));
+    assert_eq!(
+        task_remote_job(&mut client, cycled),
+        None,
+        "a chain back on itself"
+    );
+    // 64 hops are walked whole; the 65th is one too many for the reader,
+    // which then trusts none of the chain.
+    let hop = |tag: &str, n: i32| format!("agent-rjc-{tag}-{n:04}");
+    for (tag, agent, hops, reaches) in [
+        ("deep", "w_deep", 65, None),
+        ("long", "w_long", 64, Some(64)),
+    ] {
+        let task = delivered_task(&owner, agent, &hop(tag, 0));
+        for n in 1..=hops {
+            recovery_record(&mut client, &hop(tag, n - 1), &hop(tag, n), &json!({}));
+        }
+        assert_eq!(
+            task_remote_job(&mut client, task),
+            reaches.map(|n| hop(tag, n)),
+            "{tag}"
+        );
+    }
+    // Neither of these records is this delivery's: both are passed over,
+    // so the job the delivery named is still its job (and were either
+    // taken, the one left would be read as the chain's end instead).
+    let own_job = "agent-rjc-own-0001";
+    let own = delivered_task(&owner, "w_own", own_job);
+    recovery_record(
+        &mut client,
+        own_job,
+        "agent-rjc-own-other",
+        &json!({"task_id": ambiguous}),
+    );
+    recovery_record(
+        &mut client,
+        own_job,
+        "agent-rjc-own-stale",
+        &json!({"delivery_event_id": 1}),
+    );
+    assert_eq!(
+        task_remote_job(&mut client, own).as_deref(),
+        Some(own_job),
+        "neither record is this delivery's"
+    );
+}
+
 /// R3-3 + R3-2 (SQL half): a 1-strike host fault dead-letters the pinned
 /// job JP with the faulting node F in `excluded_nodes` and one strike on F;
 /// recovering JP onto the excluded F is refused `ineligible_target` with
