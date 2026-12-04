@@ -8397,6 +8397,132 @@ fn a_recovery_that_drops_its_predecessors_context_pack_is_refused() {
     assert_eq!(successor.spec["artifact_urls"], artifacts(&pack));
 }
 
+/// The remote job task `task` is delivered as now: the end of that
+/// delivery's recovery chain (`spawn_task_remote_job`).
+fn task_remote_job(client: &mut Client, task: i64) -> Option<String> {
+    sql_scalar(
+        client,
+        "the task's remote job",
+        "select spawn_task_remote_job($1)",
+        &[&task],
+    )
+}
+
+/// Whether job `job`'s return stored at `epoch` may still be published for
+/// task `task` (`spawn_task_remote_return_current`).
+fn return_current(client: &mut Client, task: i64, job: &str, epoch: i64) -> bool {
+    sql_scalar(
+        client,
+        "whether the return may still be published",
+        "select spawn_task_remote_return_current($1, $2, $3)",
+        &[&task, &job, &epoch],
+    )
+}
+
+/// Phase 2A (SQL half): a recovery is the same delivery, so the task's
+/// remote job is the END of its recovery chain. `spawn_remote_job_recover`
+/// cancels the job the delivery named and enqueues its successor, and
+/// records nothing of the task: read from the delivery record alone a
+/// recovered task would wait forever on a cancelled J0, and the return of
+/// the job actually running would be dropped. The chain is walked over the
+/// live successors — and over the append-only record a recovery wrote, for
+/// a hop swept since — so J0's and J1's returns are past and only J2's is
+/// the delivery's, however each hop's ledger row ends.
+#[test]
+fn a_recovered_delivery_is_current_at_the_end_of_its_chain() {
+    let (owner, schema) = store("rj_recover_chain");
+    let mut client = admin(&schema);
+    let sha = "5".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "rjc_a", 120, "c0", &sha);
+    let node_b = enroll_agent_sandbox_node_cell(&owner, "rjc_b", 121, "c0", &sha);
+    let mission = owner
+        .mission_add("a recovered delivery", &json!([]), "human")
+        .expect("a mission");
+    let task = owner
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            "the recovered brief",
+            "default",
+        )
+        .expect("a task");
+    let (j0, j1, j2) = (
+        "agent-rjc-j0-0001",
+        "agent-rjc-j1-0001",
+        "agent-rjc-j2-0001",
+    );
+    let mut delivered = agent_job(j0, None);
+    deliver_agent_job(&owner, task, mission, &mut delivered);
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(j0),
+        "the delivery's own"
+    );
+
+    // Two hops, each granted, checkpointed and recovered. An unpinned
+    // recovery excludes its origin, so the second lands on the cell's
+    // other node.
+    assert_r2_grant(&owner, &node_a, &sha, 2, j0, 1);
+    r2_checkpoint(&owner, &node_a, j0, 1, 1, "rjc-j0");
+    let first = owner
+        .remote_job_recover(j0, j1, None, &json!({}))
+        .expect("the first recovery answers");
+    assert_eq!(first["ok"], true, "{first}");
+    let one_on = task_remote_job(&mut client, task);
+    assert_eq!(one_on.as_deref(), Some(j1), "one hop on");
+    assert_r2_grant(&owner, &node_b, &sha, 2, j1, 1);
+    r2_checkpoint(&owner, &node_b, j1, 1, 2, "rjc-j1");
+    let second = owner
+        .remote_job_recover(j1, j2, None, &json!({}))
+        .expect("the second recovery answers");
+    assert_eq!(second["ok"], true, "{second}");
+    let two_on = task_remote_job(&mut client, task);
+    assert_eq!(two_on.as_deref(), Some(j2), "two hops on");
+
+    // Every hop's ledger row says completed at the epoch it ended on, so
+    // the only thing that can refuse a predecessor's return is the chain.
+    completed_at(&schema, j0, 2);
+    completed_at(&schema, j1, 2);
+    completed_at(&schema, j2, 1);
+    assert!(
+        !return_current(&mut client, task, j0, 2),
+        "the first hop's return is past"
+    );
+    assert!(
+        !return_current(&mut client, task, j1, 2),
+        "the middle hop's return is past"
+    );
+    assert!(
+        return_current(&mut client, task, j2, 1),
+        "the last hop's return is this delivery's"
+    );
+
+    // And the report of the delivery is taken from that hop only.
+    let head = "c".repeat(40);
+    assert!(
+        !owner
+            .task_reported_remote(task, j0, "half the parser", &head)
+            .expect("the first hop's report answers"),
+        "a predecessor never reports the delivery"
+    );
+    assert!(
+        owner
+            .task_reported_remote(task, j2, "done", &head)
+            .expect("the last hop's report answers"),
+        "the job the delivery is now reports it"
+    );
+
+    // A middle hop swept since (`spawn_gc_sweep` keeps no cancelled job
+    // forever) is read from the record its recovery wrote, so the chain
+    // still ends where it ends.
+    client
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&j1])
+        .expect("the swept hop, its checkpoints with it");
+    let swept = task_remote_job(&mut client, task);
+    assert_eq!(swept.as_deref(), Some(j2), "over the swept hop");
+}
+
 /// R3-3 + R3-2 (SQL half): a 1-strike host fault dead-letters the pinned
 /// job JP with the faulting node F in `excluded_nodes` and one strike on F;
 /// recovering JP onto the excluded F is refused `ineligible_target` with

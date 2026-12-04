@@ -5271,20 +5271,68 @@ begin
     return v_id;
 end $$;
 
--- The agent job task `p_task`'s latest `task.delivered` names (AR-5C), or
--- null when it was never delivered to a node or its latest delivery was
--- to its session here.
+-- The agent job task `p_task`'s latest `task.delivered` names (AR-5C),
+-- carried along the recoveries of that delivery, or null when it was
+-- never delivered to a node or its latest delivery was to its session
+-- here.
+--
+-- A recovery is the same delivery: `spawn_remote_job_recover` cancels the
+-- job the delivery named and enqueues its successor carrying
+-- `spec.recovered_from_job_id`, at most one of them
+-- (`spawn_remote_jobs_recovered_from_unique`), and records nothing of the
+-- task. The task's job is the end of that chain, so the successor's
+-- return is this delivery's return (`spawn_task_remote_return_current`,
+-- the collection's own `facts.remote_job`) and the predecessor's is not.
+-- A hop swept since (`spawn_gc_sweep` keeps no cancelled job forever) is
+-- read from the append-only record its recovery wrote, and only when no
+-- live job holds that id for another task. Bounded at 64 hops: a longer
+-- chain, or one that names itself, ends there and the job it reached is
+-- the answer. `plpgsql` because `spawn_remote_jobs` is defined below.
 create or replace function spawn_task_remote_job(p_task bigint)
-returns text language sql stable as $$
-    select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+returns text language plpgsql stable as $$
+declare
+    v_job text;
+    v_next text;
+begin
+    select e.kind -> 'detail' -> 'record' ->> 'remote_job' into v_job
       from spawn_events e
      where e.session_id = 'session_control'
        and e.event_name = 'control.recorded'
        and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
        and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
      order by e.id desc
-     limit 1
-$$;
+     limit 1;
+    if v_job is null then
+        return null;
+    end if;
+    for v_hop in 1..64 loop
+        select j.job_id into v_next
+          from spawn_remote_jobs j
+         where (j.spec ->> 'recovered_from_job_id') = v_job
+           and j.task_id = p_task and j.kind = 'agent'
+         limit 1;
+        if v_next is null then
+            select e.kind -> 'detail' -> 'record' ->> 'new_job_id' into v_next
+              from spawn_events e
+             where e.session_id = 'session_control'
+               and e.event_name = 'node.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'remote_job.recovery_enqueued'
+               and e.kind -> 'detail' -> 'record' ->> 'old_job_id' = v_job
+             order by e.id asc
+             limit 1;
+            if v_next is not null
+               and exists (select 1 from spawn_remote_jobs j
+                            where j.job_id = v_next
+                              and (j.task_id is distinct from p_task
+                                   or j.kind is distinct from 'agent')) then
+                v_next := null;
+            end if;
+        end if;
+        exit when v_next is null or v_next = v_job;
+        v_job := v_next;
+    end loop;
+    return v_job;
+end $$;
 
 -- Whether remote job `p_job` (of `p_kind`, in `p_state`, for task
 -- `p_task`) is a dead-lettered agent job its task still waits on (the task
@@ -13110,17 +13158,6 @@ begin
     if jsonb_typeof(v_spec -> 'inputs') is distinct from 'object' then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', 'inputs');
     end if;
-    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
-        'job_id', p_new_job_id,
-        'kind', 'agent',
-        'spec', v_spec,
-        'cost', coalesce(v_old.cost, '{}'::jsonb),
-        'attended_on', v_old.attended_on
-    ));
-    if v_problem is not null then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
-    end if;
-
     -- Phase 2A: a successor carries its predecessor's context pack. A
     -- contracted task's agent is given its contract and its records as a
     -- pack (`inputs.context_digest`, the pack itself among
@@ -13141,6 +13178,37 @@ begin
        and exists (select 1 from coord_contracts c where c.task = v_old.task_id) then
         return jsonb_build_object('ok', false, 'error', 'bad_request',
                                   'problem', 'context_digest');
+    end if;
+
+    v_problem := spawn_remote_agent_job_problem(jsonb_build_object(
+        'job_id', p_new_job_id,
+        'kind', 'agent',
+        'spec', v_spec,
+        'cost', coalesce(v_old.cost, '{}'::jsonb),
+        'attended_on', v_old.attended_on
+    ));
+    if v_problem is not null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'problem', v_problem);
+    end if;
+    -- And the pack itself is the predecessor's, whole: a recovery keeping
+    -- the digest while replacing the artifact that names it (its URL, its
+    -- size, another entry beside it) would have the successor fetch other
+    -- bytes under the same name. Read after the predicate, which is what
+    -- makes `artifact_urls` an array at all.
+    if (v_old.spec #>> '{inputs,context_digest}') is not null
+       and (select coalesce(jsonb_agg(a order by a), '[]'::jsonb)
+              from jsonb_array_elements(
+                       case when jsonb_typeof(v_spec -> 'artifact_urls') = 'array'
+                            then v_spec -> 'artifact_urls' else '[]'::jsonb end) a
+             where a ->> 'role' = 'context_pack')
+           is distinct from
+           (select coalesce(jsonb_agg(a order by a), '[]'::jsonb)
+              from jsonb_array_elements(
+                       case when jsonb_typeof(v_old.spec -> 'artifact_urls') = 'array'
+                            then v_old.spec -> 'artifact_urls' else '[]'::jsonb end) a
+             where a ->> 'role' = 'context_pack') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'context_pack');
     end if;
 
     -- R3-2: the pin carried inside `p_recovery_spec` must be a JSON string
@@ -14991,6 +15059,13 @@ begin
     execute format('grant select on all tables in schema %I to %I', current_schema(),
                    spawn_login_role('spawn_reader'));
     execute format('grant execute on function spawn_task_stages(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
+    -- The board and the dispatcher's stall facts name the job a delivered
+    -- task waits on now, which is the end of that delivery's recovery
+    -- chain (`spawn_task_remote_job`, SECURITY INVOKER over
+    -- `spawn_events` and `spawn_remote_jobs`, both of which the table
+    -- grant above already exposes to the reader).
+    execute format('grant execute on function spawn_task_remote_job(bigint) to %I',
                    spawn_login_role('spawn_reader'));
     -- The coordinator view (coord_view.rs) folds every open task's contract
     -- chain through spawn_coord_held_digests; that SECURITY INVOKER function

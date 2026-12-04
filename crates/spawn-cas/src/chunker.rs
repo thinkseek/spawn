@@ -537,8 +537,10 @@ impl Store {
     }
 
     /// [`stream_blob`](Self::stream_blob), with a damaged object or chunk
-    /// removed or kept as `on_damage` says.
-    fn stream_blob_with(
+    /// removed or kept as `on_damage` says. A reader that must remove
+    /// nothing (sealing) streams through here with [`OnDamage::Keep`],
+    /// as [`read_blob_with`](Self::read_blob_with) reads whole.
+    pub fn stream_blob_with(
         &self,
         digest: &Digest,
         writer: &mut impl Write,

@@ -681,7 +681,7 @@ const HUMAN_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 12] = [
+const READER_FUNCTIONS: [&str; 13] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -696,6 +696,9 @@ const READER_FUNCTIONS: [&str; 12] = [
     "spawn_node_latest(text,text,bigint) EXECUTE",
     // The fleet board offers a reassign by the store's rule (PR #352).
     "spawn_task_may_reassign(bigint) EXECUTE",
+    // The board names the job a delivered task waits on now: the end of
+    // that delivery's recovery chain.
+    "spawn_task_remote_job(bigint) EXECUTE",
     "spawn_task_stages(bigint) EXECUTE",
     "spawn_verify_device_token(text) EXECUTE",
     // Whether a Bridge vouches for an execution now (PR #352).

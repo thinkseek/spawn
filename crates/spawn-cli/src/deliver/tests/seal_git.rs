@@ -746,6 +746,38 @@ fn a_run_is_stopped_at_its_deadline_whatever_holds_its_pipes() {
     assert_eq!(run.read(), (true, b"done".as_slice()));
 }
 
+/// A run whose standard error a descendant still holds open is the
+/// host's own error, though the child itself ended well: a caller that
+/// accepts the status a run ended with (a `merge-tree` conflict ends 1)
+/// is never handed a run whose message could not be read.
+#[test]
+fn a_run_holding_its_stderr_open_is_an_error_though_it_ended_well() {
+    // Its output written and closed, its standard error left open by a
+    // descendant of its own, and gone at once, well.
+    let child = Command::new("/bin/sh")
+        .args(["-c", "printf done; (exec 1>&-; sleep 5) & exit 0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("a child");
+    let began = Instant::now();
+    let deadline = began
+        .checked_add(Duration::from_secs(1))
+        .expect("a deadline");
+    let run = piped(child, "holds its stderr", 64, deadline);
+    assert!(
+        matches!(&run, Err(why) if why.contains("stderr held open")),
+        "{run:?}"
+    );
+    // Within the quarter second a pipe of a run that is over is drained
+    // for, never the whole deadline.
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "answered in {:?}",
+        began.elapsed()
+    );
+}
+
 /// A child that writes past its cap and is gone before the run is looked
 /// in on again is over its cap, never a run that ended well with nothing
 /// to show: its own drain sets that flag before it hands its output over,
