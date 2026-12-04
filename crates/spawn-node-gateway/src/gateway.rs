@@ -341,6 +341,29 @@ impl Gateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn evict_displaced_bridge_sessions(
+        &self,
+        evicted_ids: Vec<String>,
+        node_name: Option<&str>,
+        keep_node_id: &str,
+    ) {
+        for old_id in evicted_ids {
+            self.terminal_bridge.evict_node(&old_id);
+        }
+        if let Some(name) = node_name {
+            self.terminal_bridge
+                .evict_node_name_if_other(name, keep_node_id);
+        }
+    }
+
+    fn evict_superseded_node_name(&self, node_name: Option<&str>, keep_node_id: &str) {
+        let Some(name) = node_name else {
+            return;
+        };
+        let evicted_ids = self.keys.evict_by_name_except(name, keep_node_id);
+        self.evict_displaced_bridge_sessions(evicted_ids, Some(name), keep_node_id);
+    }
+
     fn publish_verified_key(
         &self,
         node_id: &str,
@@ -351,12 +374,7 @@ impl Gateway {
         let evicted_ids =
             self.keys
                 .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned));
-        for old_id in evicted_ids {
-            self.terminal_bridge.evict_node(&old_id);
-        }
-        if let Some(name) = node_name {
-            self.terminal_bridge.evict_node_name_if_other(name, node_id);
-        }
+        self.evict_displaced_bridge_sessions(evicted_ids, node_name, node_id);
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -803,7 +821,7 @@ impl Gateway {
                 );
             }
             let node_name = enrolled.answer.get("name").and_then(Value::as_str);
-            self.publish_verified_key(&envelope.node_id, pubkey, &envelope.boot_id, node_name);
+            self.evict_superseded_node_name(node_name, &envelope.node_id);
         }
         let answer = EnrollAnswer {
             v: VERSION,
@@ -1740,13 +1758,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn reenroll_test_gateway() -> (PathBuf, Arc<Gateway>) {
+    fn reenroll_test_gateway(case: &str) -> (PathBuf, Arc<Gateway>) {
         let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
             PathBuf::from("/tmp")
         } else {
             std::env::temp_dir()
         };
-        let dir = base_tmp.join(format!("sngw-reenroll-{}", std::process::id()));
+        let dir = base_tmp.join(format!("sngw-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let artifacts = dir.join("artifacts");
         let results = dir.join("results");
@@ -1767,6 +1785,78 @@ mod tests {
             .unwrap(),
         );
         (dir, gw)
+    }
+
+    fn send_signed_gateway_request(
+        addr: std::net::SocketAddr,
+        signer: &spawn_node_proto::NodeSigner,
+        target: &str,
+        seq: u64,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, String, Vec<u8>) {
+        use std::fmt::Write as _;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let now = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let envelope = signer.sign(Method::Get, target, seq, now, b"").unwrap();
+        let mut req = format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n");
+        for &(k, v) in extra_headers {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        for (k, v) in envelope.to_headers() {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        req.push_str("\r\n");
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        sock.write_all(req.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let sep = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading gateway response");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = std::str::from_utf8(&buf[..sep]).unwrap().to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Content-Length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[sep + 4..].to_vec();
+        while body.len() < content_len {
+            let n = sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading response body");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        (status, head, body)
     }
 
     fn push_test_inventory_frame(
@@ -1833,7 +1923,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
-        let (dir, gw) = reenroll_test_gateway();
+        let (dir, gw) = reenroll_test_gateway("reenroll");
         let old_id = "1".repeat(64);
         let new_id = "2".repeat(64);
         let old_boot = "a".repeat(32);
@@ -1862,11 +1952,11 @@ mod tests {
 
         {
             let _enroll = gw.lock_enroll_auth();
-            gw.publish_verified_key(&new_id, new_key, &new_boot, Some("orb"));
+            gw.evict_superseded_node_name(Some("orb"), &new_id);
         }
 
         assert!(gw.keys.get(&old_id).is_none());
-        assert_eq!(gw.keys.get(&new_id).unwrap().boot_id, new_boot);
+        assert!(gw.keys.get(&new_id).is_none());
 
         let mut eof_buf = [0u8; 16];
         assert_eq!(node_old.read(&mut eof_buf).unwrap_or(0), 0);
@@ -1874,11 +1964,18 @@ mod tests {
             gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 99),
             UpgradeAdmission::BeatFirst
         );
+        assert_eq!(
+            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1),
+            UpgradeAdmission::BeatFirst
+        );
+
+        gw.publish_verified_key(&new_id, new_key, &new_boot, Some("orb"));
+        assert_eq!(gw.keys.get(&new_id).unwrap().boot_id, new_boot);
 
         let UpgradeAdmission::Admitted(adm_new) =
             gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1)
         else {
-            panic!("new admission must succeed");
+            panic!("new admission must succeed after beat");
         };
         let (gw_new, mut node_new) = UnixStream::pair().unwrap();
         node_new
@@ -1912,6 +2009,85 @@ mod tests {
             1
         );
 
+        gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reenrollment_enforces_beat_first_over_http_for_upgrade_and_cached_verbs() {
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway("reenroll-http");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+        let addr = server.addr();
+
+        let old_key = SigningKey::from_seed(&[3u8; 32]).unwrap().public_key();
+        let new_signing = SigningKey::from_seed(&[4u8; 32]).unwrap();
+        let new_signer = spawn_node_proto::NodeSigner::new(new_signing, &"c".repeat(32)).unwrap();
+        let new_pub = new_signer.key.public_key();
+
+        gw.publish_verified_key(&"1".repeat(64), old_key, &"a".repeat(32), Some("orb"));
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_superseded_node_name(Some("orb"), &new_signer.node_id);
+        }
+        assert!(gw.keys.get(&new_signer.node_id).is_none());
+
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let ws_headers = [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", ws_key.as_str()),
+            (
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            ),
+        ];
+
+        let (up_status, _, up_body) = send_signed_gateway_request(
+            addr,
+            &new_signer,
+            "/node/v1/terminal-bridge",
+            1,
+            &ws_headers,
+        );
+        assert_eq!(up_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&up_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+
+        let (man_status, _, man_body) = send_signed_gateway_request(
+            addr,
+            &new_signer,
+            "/node/v1/registry-manifest",
+            2,
+            &[("Connection", "close")],
+        );
+        assert_eq!(man_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&man_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+
+        gw.publish_verified_key(
+            &new_signer.node_id,
+            new_pub,
+            &new_signer.boot_id,
+            Some("orb"),
+        );
+        let (ok_status, ok_head, _) = send_signed_gateway_request(
+            addr,
+            &new_signer,
+            "/node/v1/terminal-bridge",
+            3,
+            &ws_headers,
+        );
+        assert_eq!(ok_status, 101, "{ok_head}");
+
+        server.drain(Duration::from_secs(2));
         gw.terminal_bridge.drain(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }

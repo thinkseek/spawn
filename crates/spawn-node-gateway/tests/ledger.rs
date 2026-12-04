@@ -1044,3 +1044,86 @@ fn thousand_concurrent_gateway_requests_stay_bounded_under_1c1g_pg() {
         "total pg_stat_activity {peak_total} must be in 1..=22"
     );
 }
+
+#[test]
+fn enroll_requires_beat_before_terminal_bridge_upgrade() {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL;
+
+    let (_schema, owner, harness) = setup("gw_enroll_beat_first");
+    let node = signer();
+
+    let enrolled = enroll(&owner, &harness);
+    assert_eq!(enrolled.status, 200, "{}", enrolled.json());
+    assert!(harness.gateway.keys().get(&node_id()).is_none());
+
+    let ws_key = BASE64.encode(b"0123456789abcdef");
+    let ws_headers = vec![
+        ("Connection".to_string(), "Upgrade".to_string()),
+        ("Upgrade".to_string(), "websocket".to_string()),
+        ("Sec-WebSocket-Version".to_string(), "13".to_string()),
+        ("Sec-WebSocket-Key".to_string(), ws_key),
+        (
+            "Sec-WebSocket-Protocol".to_string(),
+            BRIDGE_WS_SUBPROTOCOL.to_string(),
+        ),
+    ];
+
+    harness
+        .get(&node, "/node/v1/terminal-bridge", 1, &ws_headers)
+        .assert_refused(Refusal::BeatFirst, 1);
+    harness
+        .get(&node, "/node/v1/registry-manifest", 2, &[])
+        .assert_refused(Refusal::BeatFirst, 2);
+
+    let beaten = beat(&harness, &node, 3);
+    assert_eq!(beaten.status, 200, "{}", beaten.json());
+
+    let envelope = node
+        .sign(Method::Get, "/node/v1/terminal-bridge", 4, now_ms(), b"")
+        .unwrap();
+    let mut raw_req = format!(
+        "GET /node/v1/terminal-bridge HTTP/1.1\r\nHost: {}\r\n",
+        harness.addr
+    );
+    for (k, v) in &ws_headers {
+        let _ = write!(raw_req, "{k}: {v}\r\n");
+    }
+    for (k, v) in envelope.to_headers() {
+        let _ = write!(raw_req, "{k}: {v}\r\n");
+    }
+    raw_req.push_str("\r\n");
+
+    let mut ws_tcp = TcpStream::connect(harness.addr).unwrap();
+    ws_tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    ws_tcp
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    ws_tcp.write_all(raw_req.as_bytes()).unwrap();
+    ws_tcp.flush().unwrap();
+
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 2048];
+    while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = ws_tcp.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for 101");
+        resp.extend_from_slice(&buf[..n]);
+    }
+    let head = std::str::from_utf8(&resp).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{head}"
+    );
+    drop(ws_tcp);
+    harness
+        .gateway
+        .terminal_bridge()
+        .drain(Duration::from_secs(2));
+}

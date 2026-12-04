@@ -115,19 +115,10 @@ impl KeyCache {
                 .filter(|entry| entry.cached.boot_id == boot_id)
                 .and_then(|entry| entry.cached.node_name.clone())
         });
-        let mut evicted_ids = Vec::new();
-        if let Some(ref canonical_name) = preserved_name {
-            entries.retain(|other_id, entry| {
-                if other_id != node_id
-                    && entry.cached.node_name.as_deref() == Some(canonical_name.as_str())
-                {
-                    evicted_ids.push(other_id.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        let evicted_ids = preserved_name
+            .as_deref()
+            .map(|canonical_name| evict_name_entries(&mut entries, canonical_name, node_id))
+            .unwrap_or_default();
         if !entries.contains_key(node_id) && entries.len() >= self.cap {
             let ttl = self.ttl;
             entries.retain(|_, entry| entry.at.elapsed() < ttl);
@@ -160,6 +151,14 @@ impl KeyCache {
         self.lock().remove(node_id);
     }
 
+    /// Removes every cached public key bound to `node_name` whose `node_id`
+    /// differs from `keep_node_id`, returning the evicted `node_id`s without
+    /// inserting `keep_node_id`.
+    pub fn evict_by_name_except(&self, node_name: &str, keep_node_id: &str) -> Vec<String> {
+        let mut entries = self.lock();
+        evict_name_entries(&mut entries, node_name, keep_node_id)
+    }
+
     /// Returns the number of entries currently in the cache (including unexpired and uncollected ones).
     pub fn len(&self) -> usize {
         self.lock().len()
@@ -169,6 +168,23 @@ impl KeyCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn evict_name_entries(
+    entries: &mut HashMap<String, Entry>,
+    node_name: &str,
+    keep_node_id: &str,
+) -> Vec<String> {
+    let mut evicted_ids = Vec::new();
+    entries.retain(|other_id, entry| {
+        if other_id != keep_node_id && entry.cached.node_name.as_deref() == Some(node_name) {
+            evicted_ids.push(other_id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    evicted_ids
 }
 
 #[cfg(test)]
@@ -219,6 +235,32 @@ mod tests {
             cache.get("other_node").unwrap().node_name.as_deref(),
             Some("mac24")
         );
+    }
+
+    #[test]
+    fn evict_by_name_except_removes_superseded_node_without_inserting_replacement() {
+        let cache = KeyCache::new(Duration::from_mins(2), 16);
+        assert!(
+            cache
+                .insert_with_name("old_node", key(1), "b1", Some("orb".to_string()))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert_with_name("other_node", key(2), "b2", Some("mac24".to_string()))
+                .is_empty()
+        );
+
+        let evicted = cache.evict_by_name_except("orb", "new_node");
+        assert_eq!(evicted, vec!["old_node".to_string()]);
+        assert!(cache.get("old_node").is_none());
+        assert!(cache.get("new_node").is_none());
+        assert_eq!(
+            cache.get("other_node").unwrap().node_name.as_deref(),
+            Some("mac24")
+        );
+        assert!(cache.evict_by_name_except("mac24", "other_node").is_empty());
+        assert_eq!(cache.get("other_node").unwrap().key, key(2));
     }
 
     #[test]
