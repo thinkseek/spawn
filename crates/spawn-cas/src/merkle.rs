@@ -537,7 +537,7 @@ impl Store {
     pub fn put_tree(&self, tree: &Tree) -> Result<Digest, CasError> {
         let bytes = tree.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
         Ok(digest)
     }
 
@@ -549,7 +549,11 @@ impl Store {
     /// [`read_tree`](Self::read_tree), with damaged bytes removed or kept as
     /// `on_damage` says.
     pub fn read_tree_with(&self, digest: &Digest, on_damage: OnDamage) -> Result<Tree, CasError> {
-        let bytes = self.read_with(digest, on_damage)?;
+        let bytes = self.read_with_bounded(
+            digest,
+            on_damage,
+            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
+        )?;
         Tree::decode(&bytes)
     }
 
@@ -558,13 +562,17 @@ impl Store {
     pub fn put_merkle_snapshot(&self, snapshot: &Snapshot) -> Result<Digest, CasError> {
         let bytes = snapshot.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
         Ok(digest)
     }
 
     /// Read, verify, and decode a canonical `spawn-snapshot-v1` commit envelope.
     pub fn read_merkle_snapshot(&self, digest: &Digest) -> Result<Snapshot, CasError> {
-        let bytes = self.read(digest)?;
+        let bytes = self.read_with_bounded(
+            digest,
+            OnDamage::Remove,
+            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
+        )?;
         Snapshot::decode(&bytes)
     }
 

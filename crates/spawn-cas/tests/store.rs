@@ -614,41 +614,100 @@ fn linux_dev_major_minor(dev: u64) -> (u64, u64) {
 /// This is the deterministic rendezvous proving a reader thread is blocked
 /// inside `Store::lock_object_repair()`'s `flock` before the test performs
 /// the racing repair rename.
-fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
+fn repair_lock_waiter_count(dev: u64, ino: u64) -> usize {
     let (major, minor) = linux_dev_major_minor(dev);
+    let Ok(text) = fs::read_to_string("/proc/locks") else {
+        return 0;
+    };
+    text.lines()
+        .filter(|line| line.contains("->"))
+        .filter(|line| {
+            line.split_whitespace().any(|token| {
+                let parts: Vec<&str> = token.split(':').collect();
+                if parts.len() != 3 {
+                    return false;
+                }
+                let Ok(token_ino) = parts[2].parse::<u64>() else {
+                    return false;
+                };
+                let Ok(token_major) = u64::from_str_radix(parts[0], 16) else {
+                    return false;
+                };
+                let Ok(token_minor) = u64::from_str_radix(parts[1], 16) else {
+                    return false;
+                };
+                token_ino == ino && token_major == major && token_minor == minor
+            })
+        })
+        .count()
+}
+
+fn wait_for_repair_lock_waiter_count(dev: u64, ino: u64, timeout: Duration, minimum: usize) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Ok(text) = fs::read_to_string("/proc/locks") {
-            for line in text.lines() {
-                if !line.contains("->") {
-                    continue;
-                }
-                let matched = line.split_whitespace().any(|token| {
-                    let parts: Vec<&str> = token.split(':').collect();
-                    if parts.len() != 3 {
-                        return false;
-                    }
-                    let Ok(token_ino) = parts[2].parse::<u64>() else {
-                        return false;
-                    };
-                    let Ok(token_major) = u64::from_str_radix(parts[0], 16) else {
-                        return false;
-                    };
-                    let Ok(token_minor) = u64::from_str_radix(parts[1], 16) else {
-                        return false;
-                    };
-                    token_ino == ino && token_major == major && token_minor == minor
-                });
-                if matched {
-                    return;
-                }
-            }
+        if repair_lock_waiter_count(dev, ino) >= minimum {
+            return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for a /proc/locks repair-lock waiter \
-             (dev={dev} major={major} minor={minor} ino={ino}); /proc/locks:\n{}",
+            "timed out waiting for {minimum} /proc/locks repair-lock waiter(s) \
+             (dev={dev} ino={ino}); observed={}; /proc/locks:\n{}",
+            repair_lock_waiter_count(dev, ino),
             fs::read_to_string("/proc/locks").unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
+    wait_for_repair_lock_waiter_count(dev, ino, timeout, 1);
+}
+
+/// `/proc/locks` prints only one waiter for several threads in this process
+/// parked on the same flock. Count blocked `flock` syscalls through each
+/// task's procfs entry instead, so the race test can rendezvous both the
+/// stale reader and the hard-link publisher before releasing the lock.
+fn repair_lock_syscall_waiter_count(lock_path: &Path) -> usize {
+    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    let flock_number = libc::SYS_flock.to_string();
+    tasks
+        .flatten()
+        .filter(|entry| {
+            let task = entry.path();
+            let Ok(syscall) = fs::read_to_string(task.join("syscall")) else {
+                return false;
+            };
+            let mut fields = syscall.split_whitespace();
+            if fields.next() != Some(flock_number.as_str()) {
+                return false;
+            }
+            let Some(fd) = fields
+                .next()
+                .and_then(|value| u64::from_str_radix(value.strip_prefix("0x")?, 16).ok())
+            else {
+                return false;
+            };
+            let Ok(target) = fs::read_link(task.join("fd").join(fd.to_string())) else {
+                return false;
+            };
+            target == lock_path
+        })
+        .count()
+}
+
+fn wait_for_repair_lock_syscall_waiters(lock_path: &Path, timeout: Duration, minimum: usize) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let observed = repair_lock_syscall_waiter_count(lock_path);
+        if observed >= minimum {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {minimum} blocked flock syscall(s) on {}; observed={observed}",
+            lock_path.display()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1099,4 +1158,118 @@ fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
         (meta.dev(), meta.ino())
     };
     assert_eq!(final_identity, new_identity, "replacement must survive");
+}
+
+fn stage_verified_publish(
+    store: &Store,
+    payload: &[u8],
+) -> (PathBuf, fs::File, spawn_cas::Verified) {
+    let (mut file, path) = store.temp_file("r9-publish").expect("stage publish file");
+    file.write_all(payload).expect("write publish payload");
+    file.flush().expect("flush publish payload");
+    drop(file);
+    let mut verify = fs::File::open(&path).expect("open staged publish for verification");
+    let verified = spawn_cas::verify_reader(&mut verify, &sha256_of(payload))
+        .expect("verify staged publish payload");
+    (path, verify, verified)
+}
+
+fn assert_hardlink_publisher_races_stale_remove(publish: bool) {
+    let mode = if publish { "publish" } else { "hashed" };
+    let scratch = Scratch::new(&format!("r9-hardlink-{mode}"));
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let payload = format!("r9 {mode} hardlink replacement").into_bytes();
+    let digest = sha256_of(&payload);
+    store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("install original object");
+    let object_path = store.object_path(&digest);
+    let mut permissions = fs::metadata(&object_path)
+        .expect("object metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&object_path, permissions).expect("make object writable");
+    let mut damaged = payload.clone();
+    damaged[0] ^= 0xff;
+    fs::write(&object_path, &damaged).expect("corrupt old object in place");
+    let old_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("old inode");
+        (meta.dev(), meta.ino())
+    };
+
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("hold test repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock metadata");
+
+    let reader_store = Arc::clone(&store);
+    let reader_digest = digest.clone();
+    let max_len = u64::try_from(payload.len()).expect("payload length");
+    let reader = std::thread::spawn(move || {
+        reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len)
+    });
+    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+
+    // Simulate the old GC/publish window: the stale reader still pins the old
+    // inode, while its pathname is removed before the replacement hard-link.
+    fs::remove_file(&object_path).expect("remove old pathname under test lock");
+    let publisher_store = Arc::clone(&store);
+    let publisher_digest = digest.clone();
+    let publisher_payload = payload.clone();
+    let staged = if publish {
+        Some(stage_verified_publish(&store, &payload))
+    } else {
+        None
+    };
+    let publisher = std::thread::spawn(move || -> Result<(), CasError> {
+        if let Some((staged_path, staged_file, verified)) = staged {
+            publisher_store.publish(&staged_path, &staged_file, &verified)?;
+        } else {
+            publisher_store.put_hashed_bytes(NS_DATA, &publisher_payload, &publisher_digest)?;
+        }
+        Ok(())
+    });
+    wait_for_repair_lock_syscall_waiters(&lock_path, Duration::from_secs(15), 2);
+    assert!(
+        !object_path.exists(),
+        "{mode} must not hard-link while blocked on the repair lock"
+    );
+
+    drop(test_lock);
+    publisher
+        .join()
+        .expect("publisher thread joined")
+        .unwrap_or_else(|error| panic!("{mode} failed: {error}"));
+    let reader_result = reader.join().expect("reader thread joined");
+    assert!(
+        matches!(reader_result, Err(CasError::Mismatch { .. })),
+        "stale reader must report its original mismatch, got {reader_result:?}"
+    );
+    assert_eq!(
+        store
+            .read(&digest)
+            .expect("new hard-linked object survives"),
+        payload
+    );
+    let final_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("final object");
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(
+        final_identity, old_identity,
+        "{mode} must preserve the newly hard-linked inode"
+    );
+}
+
+#[test]
+fn publish_and_put_hashed_serialize_with_stale_remove() {
+    for publish in [false, true] {
+        assert_hardlink_publisher_races_stale_remove(publish);
+    }
 }
