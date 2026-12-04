@@ -1946,6 +1946,10 @@ mod wire_tests {
             .expect_err("a 0777 non-sticky higher ancestor must be refused");
         let rendered = err.to_string();
         assert!(
+            rendered.contains("higher ancestor"),
+            "the refusal must name the HIGHER tier (not the strict immediate-parent rule): {rendered}"
+        );
+        assert!(
             rendered.contains("sticky bit") && rendered.contains("0777"),
             "refusal must name the sticky rule and mode: {rendered}"
         );
