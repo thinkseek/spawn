@@ -5,7 +5,7 @@ use super::REPORT;
 use super::cancel::Cancelled;
 use super::mounts::Mounts;
 use super::reports::{collect_reports, mark_delivery};
-use super::rows::{Moved, TaskRow};
+use super::rows::{Moved, TaskPlacement, TaskRow};
 use super::waits::Waits;
 use super::work::Work;
 use crate::dispatch::{Facts, Order, Sent};
@@ -76,6 +76,7 @@ pub(super) fn task(id: i64, state: TaskState, kind: &str) -> TaskRow {
         contract: None,
         remote_job: None,
         reassign_from_job: None,
+        placement: TaskPlacement::Local,
     }
 }
 

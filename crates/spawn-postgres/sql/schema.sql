@@ -7958,9 +7958,28 @@ begin
     if not exists (select 1 from mission_missions where id = p_mission and state in ('open', 'active')) then
         raise exception 'mission % is not open', p_mission;
     end if;
-    if p_objectives is not null and (left(coalesce(p_objectives ->> 'backlog', ''), 1) <> '/'
-                                     or coalesce(p_objectives ->> 'resident', '') = '') then
-        raise exception 'objectives need an absolute backlog and a resident';
+    -- A backlog is an absolute directory on this host, or (Phase 3, `spawn
+    -- project up`) a directory of the mission's source read at its main
+    -- from the source's mirror: relative, no `.` or `..` segment, no `-`
+    -- first, and only on a mission that has a source.
+    if p_objectives is not null and (
+           coalesce(p_objectives ->> 'resident', '') = ''
+           or not (left(coalesce(p_objectives ->> 'backlog', ''), 1) = '/'
+                   or (coalesce(p_objectives ->> 'backlog', '')
+                           ~ '^[A-Za-z0-9_.][A-Za-z0-9_.-]*(/[A-Za-z0-9_.-]+)*/?$'
+                       and coalesce(p_objectives ->> 'backlog', '') !~ '(^|/)\.\.?(/|$)'
+                       and exists (select 1 from mission_missions
+                                    where id = p_mission and sources ->> 0 is not null)))) then
+        raise exception 'objectives need an absolute backlog and a resident (or a backlog directory of the mission''s source)';
+    end if;
+    -- Where the mission's resident runs (Phase 3): `local`, a terminal on
+    -- this host the supervisor keeps; `remote`, work dispatched to nodes,
+    -- for which no terminal on this host is ever started or expected.
+    if p_objectives ? 'placement'
+       and (jsonb_typeof(p_objectives -> 'placement') is distinct from 'string'
+            or p_objectives ->> 'placement' not in ('local', 'remote')) then
+        raise exception 'an objective mission''s placement is local or remote, not %',
+            p_objectives -> 'placement';
     end if;
     -- The feature map's mapping is an identity file the page reads
     -- (crates/spawn-cli/src/serve/feature_map.rs): an absolute path, never

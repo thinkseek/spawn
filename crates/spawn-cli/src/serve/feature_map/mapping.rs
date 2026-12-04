@@ -9,8 +9,10 @@ use super::fields::{
     files_of, optional_text, relations_of, required_text, tags_of, validate_feature_id,
 };
 use super::graph::validate_graph;
-use super::model::{Native, Spec};
-use super::provenance::{provenance_of, resolve_objective_binding};
+use super::model::{Native, Source, Spec};
+use super::provenance::{
+    Declared, ObjectiveMissionBinding, provenance_of, resolve_objective_binding,
+};
 use super::sources::sources_of;
 
 /// Allowed values for a feature's `kind` field.
@@ -50,6 +52,83 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
     "status_note",
 ];
 
+/// How a registry's numeric `provenance.objectives` entries bind for
+/// `mission_id`: strictly while the mission's own objectives declare any
+/// capability (Phase 3), since a rebound historical prefix would claim
+/// another mission's objectives as this one's beside the declarations;
+/// else as [`resolve_objective_binding`] reads the registry.
+fn binding_of(features: &[Value], mission_id: i64, declared: &Declared) -> ObjectiveMissionBinding {
+    if declared.is_empty() || mission_id <= 0 {
+        resolve_objective_binding(features, mission_id)
+    } else {
+        ObjectiveMissionBinding::Exact { mission_id }
+    }
+}
+
+/// The objectives `sources` names, in their own order, duplicates and all:
+/// a registry may claim one objective on a parent and a child both.
+fn objectives_named(sources: &[Source]) -> Vec<u32> {
+    sources
+        .iter()
+        .filter_map(|source| match &source.native {
+            Some(Native::Objective { objective, .. }) => Some(*objective),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `sources` with what the mission's own objectives declare of capability
+/// `id` ([`Declared`]), and the objectives the result names.
+///
+/// A native claim on an objective that names another capability is dropped
+/// (whether the registry wrote it bare, `<n>`, or with this mission's
+/// prefix), and an objective that names this capability is bound as a
+/// native `objective` source, with its title. Since that mixes two orders,
+/// the declarations' and the mapping's, the result is then sorted and made
+/// distinct; a mapping nothing is declared over keeps its own order
+/// ([`objectives_named`]) untouched.
+fn declared_objectives(
+    sources: &mut Vec<Source>,
+    id: &str,
+    mission_id: i64,
+    declared: &Declared,
+) -> Vec<u32> {
+    if declared.is_empty() {
+        return objectives_named(sources);
+    }
+    sources.retain(|source| match &source.native {
+        Some(Native::Objective { objective, .. }) => declared.allows(id, *objective),
+        _ => true,
+    });
+    for (objective, title) in declared.objectives_of(id) {
+        let reference = format!("objective:{mission_id}/{objective:03}");
+        if sources.iter().any(|seen| seen.reference == reference) {
+            continue;
+        }
+        sources.push(Source {
+            kind: "objective".to_string(),
+            reference,
+            url: None,
+            title,
+            native: Some(Native::Objective {
+                mission: mission_id,
+                objective,
+            }),
+        });
+    }
+    let mut objectives = objectives_named(sources);
+    objectives.sort_unstable();
+    objectives.dedup();
+    objectives
+}
+
+/// As [`parse_mapping_declared`], with nothing declared: the mapping alone
+/// decides which objectives a capability names.
+#[cfg(test)]
+pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>, String> {
+    parse_mapping_declared(value, mission_id, &Declared::none())
+}
+
 /// Check a feature map file for `mission_id`, a mission's own: the
 /// capabilities' ids and titles, and each capability's provenance sources.
 /// Unknown fields are refused (a typo must not silently drop a source), as
@@ -61,7 +140,15 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
 /// `provenance` instead of `sources` (see `provenance_of`), and one
 /// objective may sit on a parent and its children, since the hierarchy
 /// shows the same work at two depths rather than claiming it twice.
-pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>, String> {
+///
+/// `declared` is what the mission's own objectives say of the registry
+/// (Phase 3, [`Declared`]): an objective that names its capability binds
+/// to that one and no other, whatever the registry's `provenance` claims.
+pub(super) fn parse_mapping_declared(
+    value: &Value,
+    mission_id: i64,
+    declared: &Declared,
+) -> Result<Vec<Spec>, String> {
     let root = value
         .as_object()
         .ok_or("a feature map is a JSON object with a `features` array")?;
@@ -76,7 +163,7 @@ pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>,
             features.len()
         ));
     }
-    let objective_binding = registry.then(|| resolve_objective_binding(features, mission_id));
+    let objective_binding = registry.then(|| binding_of(features, mission_id, declared));
     let mut specs = Vec::with_capacity(features.len());
     let mut ids = BTreeSet::new();
     let mut claims: BTreeMap<u32, String> = BTreeMap::new();
@@ -129,18 +216,12 @@ pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>,
         if registry {
             optional_text(object, "status_note", &at)?;
         }
-        let sources = if let Some(binding) = objective_binding {
+        let mut sources = if let Some(binding) = objective_binding {
             provenance_of(object, &at, binding)?
         } else {
             sources_of(object, &at, mission_id, &id, &mut claims)?
         };
-        let objectives: Vec<u32> = sources
-            .iter()
-            .filter_map(|source| match &source.native {
-                Some(Native::Objective { objective, .. }) => Some(*objective),
-                _ => None,
-            })
-            .collect();
+        let objectives = declared_objectives(&mut sources, &id, mission_id, declared);
         specs.push(Spec {
             id,
             title,

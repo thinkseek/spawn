@@ -12,7 +12,7 @@ use super::engines::{Engines, Runs, delivery_runs, switches_engine};
 use super::pause::pause_orders;
 use super::prompts::{restart_prompt, resume_prompt, task_prompt, typed};
 use super::rows::{
-    Predecessor, Restart, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
+    Predecessor, Restart, TaskPlacement, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
 };
 use super::unfinished_note::notes;
 use super::waits::{NOT_READY_FREE, retry_wait_ms};
@@ -231,14 +231,18 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
 /// turn ([`Turns`]: a revision first, then the oldest new task) with no
 /// open task of the session holding it ([`Work::blocked`]): the ones
 /// delivery tries now. Every other waiting task is queued behind one. A
-/// task sent back from a node's work (AR-5C) is none of them: its revision
-/// is delivered to a node, never here.
+/// task a node works is none of them: its mission places it on one
+/// (Phase 3), or its revision is a node's ([`TaskRow::is_a_nodes_work`]),
+/// and either way it is delivered to a node, never here.
 pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     let blocked = work.blocked();
     let mut turns = Turns::new(work);
     work.tasks
         .iter()
         .filter(|task| matches!(task.state, TaskState::Assigned | TaskState::Revise))
+        // Placed on a node by its mission (Phase 3): its first delivery is
+        // a node's, dispatched by the integrator, never one of these.
+        .filter(|task| task.placement == TaskPlacement::Local)
         // Sent back from a node's work (AR-5C): its revision is a node's
         // too, delivered by `spawn task remote`, never here.
         .filter(|task| !(task.state == TaskState::Revise && task.remote_job.is_some()))
@@ -393,11 +397,11 @@ pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> b
 /// recorded that end, the same native session is resumed
 /// ([`restart_key`], once) with a prompt naming the restart and its reason.
 /// A worker that no longer ran when the restart was asked for is resumed at
-/// once. A task a remote agent works (AR-5C) gets neither, whatever restart
-/// it records: no session here runs it.
+/// once. A task a node works ([`TaskRow::is_a_nodes_work`]) gets neither,
+/// whatever restart it records: no session here runs it.
 fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Order> {
     let resume = restart_key(task.id, restart.n);
-    if task.remote_job.is_some() || facts.sent(&resume).is_some() || facts.open_command {
+    if task.is_a_nodes_work() || facts.sent(&resume).is_some() || facts.open_command {
         return None;
     }
     if facts.live {

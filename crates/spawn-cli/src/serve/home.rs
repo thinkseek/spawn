@@ -14,12 +14,27 @@
 //! - `cluster`: the control plane (this host, [`CONTROL_PLANE`] as
 //!   `/api/hardware` names it) and every enrolled node of `/api/nodes`
 //!   (legacy P1 joins and `spawn-node` v1 alike) as a worker. Its
-//!   `topology` is `single_host` only when no worker is enrolled.
+//!   `topology` is `single_host` only when no worker is enrolled. A worker
+//!   is `live` only while it takes grants, the rule the supervisor's
+//!   capacity section reads it by: one that beats and is drained,
+//!   degraded, draining, unready or owing a new spec is `degraded`, so
+//!   `live` is the capacity the cluster has.
 //! - `supervisor`: always present, one closed state (`active`, `idle`,
 //!   `needs_human`, `unreachable`, `not_started`), with its notes for the
 //!   owner.
 //! - `always_on`: the supervisor and the residents expected to run;
-//!   `running + missing.len() == expected`.
+//!   `running + missing.len() == expected`. A resident placed remotely
+//!   (`objectives.placement` `remote`) is never missing for want of a
+//!   terminal here; each resident's state (`idle`, `working`, `waiting`,
+//!   `down`) is read from its missions' tasks.
+//! - Healthy idle: with no open task on the board and a live worker, a lost
+//!   worker is history and leaves the status healthy; it is an outage while
+//!   work is open or when no worker is live. Open work is counted over the
+//!   whole board (`home_mission_facts`), not over the page
+//!   `/api/missions?summary=1` answers, which holds its newest missions
+//!   only; the same read names the residents every open mission runs
+//!   remotely. A board (or those facts) that could not be read is never
+//!   taken for idle.
 //! - `agents`: every agent that has not ended, in exactly one bucket by its
 //!   status (serve/agent_status.rs): `running + idle + waiting_human +
 //!   unreachable == total`.
@@ -89,6 +104,11 @@ pub(super) struct Inputs {
     pub(super) attention: Result<Value, String>,
     /// `/api/missions?summary=1`.
     pub(super) missions: Result<Value, String>,
+    /// What the store says of the whole mission board, beyond the page
+    /// `missions` answers (`home_mission_facts`: `{open_tasks,
+    /// remote_residents}`); `None` when this answer was built without
+    /// them.
+    pub(super) home_facts: Option<Result<Value, String>>,
     /// `/api/alerts?active=1`.
     pub(super) alerts: Result<Value, String>,
     /// `/api/approvals`' `items`.
@@ -333,18 +353,22 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
     // `label_context`'s cold miss asks for a second one and self-stalls to
     // the busy timeout (R2-1: cold /api/home -> 503).
     let label_ctx = super::label_context(freshness)?;
-    let (agents, restarts_24h, disk, now_ms) = {
+    // The whole board's facts are read inside this one store use, with the
+    // other reads of the same lease: never a second pool slot while this one
+    // is held.
+    let (agents, restarts_24h, disk, now_ms, home_facts) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
         super::agent_status::with_status(&mut agents);
         let health = store.fleet_health().map_err(super::err)?;
         let disk = crate::disk::report(&store.host_disk().map_err(super::err)?);
+        let facts = store.home_mission_facts().map_err(super::err);
         let now = health["generated_at_ms"]
             .as_i64()
             .unwrap_or_else(super::now_ms);
         let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
-        (agents, restarts, disk, now)
+        (agents, restarts, disk, now, facts)
     };
     Ok(Inputs {
         now_ms,
@@ -356,6 +380,7 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
         attention: super::attention::attention(freshness),
         missions: super::missions("summary=1"),
+        home_facts: Some(home_facts),
         alerts: super::alerts("active=1"),
         approvals: super::approvals::approvals().map(|mut answer| answer["items"].take()),
     })
@@ -382,7 +407,22 @@ pub(super) fn build(inputs: &Inputs) -> Home {
     let alerts = take(HomeSource::Alerts, &inputs.alerts);
     let approvals = take(HomeSource::Approvals, &inputs.approvals);
     let now = inputs.now_ms;
-    let context = fleet::Context::new(board.as_ref());
+    let facts = match &inputs.home_facts {
+        None => fleet::Facts::Unread,
+        Some(Ok(facts)) => fleet::Facts::Known(facts),
+        Some(Err(error)) => {
+            // The board is incomplete, whichever of the two reads of it
+            // failed; it is one source, so it is named once.
+            if inputs.missions.is_ok() {
+                incomplete.push(Incomplete {
+                    source: HomeSource::Missions,
+                    error: error.chars().take(ERROR_CHARS).collect(),
+                });
+            }
+            fleet::Facts::Failed
+        }
+    };
+    let context = fleet::Context::new_with_facts(board.as_ref(), facts);
     let rows = inputs.agents.as_array().map_or(&[][..], Vec::as_slice);
     let cluster = fleet::cluster(nodes.as_ref(), now);
     let supervisor = fleet::supervisor(rows, attention.as_ref(), inputs.supervised, now);
@@ -400,7 +440,7 @@ pub(super) fn build(inputs: &Inputs) -> Home {
     let host_resources = host_resources(&inputs.memory, &inputs.disk);
     let mut reasons = Vec::new();
     reasons.extend(outage_reason(alerts.as_ref(), rows));
-    reasons.extend(fleet::node_reasons(&cluster));
+    reasons.extend(fleet::node_reasons(&cluster, context.idle()));
     if let Some(halted) = missions.halted_refs() {
         reasons.push(HealthReason::MissionHalted { missions: halted });
     }

@@ -2334,6 +2334,82 @@ pub(crate) fn ref_commit(repo: &Path, reference: &str) -> Option<String> {
     .ok()
 }
 
+/// The text of `path` at `main` of the bare repository `mirror`, read
+/// through the controller's git (never a checkout on this host): `None`
+/// when main holds no file there. `path` is relative to the repository's
+/// root, as a mission's mirror-backed backlog and registry name theirs.
+/// The mirror is held and checked first ([`hold_safe_mirror`]: laid out as
+/// a mirror of its own, no link, no borrowed objects), and the blob read is
+/// the one object the single listing of main named, never main looked up
+/// again.
+pub(crate) fn main_blob(mirror: &Path, path: &str) -> Result<Option<String>, String> {
+    let _hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+    let repo = mirror.to_string_lossy();
+    let Some((_, oid)) = main_listed_blobs(&repo, path)?
+        .into_iter()
+        .find(|(named, _)| named == path)
+    else {
+        return Ok(None);
+    };
+    blob_text(&repo, &oid).map(Some)
+}
+
+/// Every file directly in `directory` at `main` of the bare repository
+/// `mirror` whose name ends with `suffix`, as `(path, text)` by path, read
+/// through the controller's git, under one hold of the checked mirror
+/// ([`main_blob`]), each blob by the object id main's one listing named. A
+/// directory main does not hold has none.
+pub(crate) fn main_blobs(
+    mirror: &Path,
+    directory: &str,
+    suffix: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let _hold = hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+    let repo = mirror.to_string_lossy();
+    let inside = format!("{}/", directory.trim_end_matches('/'));
+    let mut blobs: Vec<(String, String)> = main_listed_blobs(&repo, &inside)?
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(suffix))
+        .collect();
+    blobs.sort_unstable();
+    blobs
+        .into_iter()
+        .map(|(path, oid)| blob_text(&repo, &oid).map(|text| (path, text)))
+        .collect()
+}
+
+/// The blobs `git ls-tree -z` lists at main for `spec` in `repo`, as
+/// `(path, object id)`: trees and submodules are left out, and an entry
+/// whose object id is not hexadecimal is refused.
+fn main_listed_blobs(repo: &str, spec: &str) -> Result<Vec<(String, String)>, String> {
+    let listed = git(&["--git-dir", repo, "ls-tree", "-z", MAIN_REF, spec])
+        .map_err(|error| error.to_string())?;
+    let mut blobs = Vec::new();
+    for (meta, path) in listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+    {
+        let mut fields = meta.split_whitespace();
+        if fields.nth(1) != Some("blob") {
+            continue;
+        }
+        let oid = fields.next().unwrap_or_default();
+        if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("main of {repo} lists {path} with no object id"));
+        }
+        blobs.push((path.to_string(), oid.to_string()));
+    }
+    Ok(blobs)
+}
+
+/// The text of blob `oid` of `repo`.
+fn blob_text(repo: &str, oid: &str) -> Result<String, String> {
+    git(&["--git-dir", repo, "cat-file", "blob", oid]).map_err(|error| error.to_string())
+}
+
+/// The branch a mirror-backed read takes its files from.
+const MAIN_REF: &str = "refs/heads/main";
+
 /// Whether a bare repository already has a branch.
 fn has_branch(repo: &Path, branch: &str) -> bool {
     ref_commit(repo, &format!("refs/heads/{branch}")).is_some()
@@ -7982,5 +8058,66 @@ mod tests {
         assert_eq!(after.max_file_bytes(), cap);
         let policy = after.l1_policy().expect("l1_policy preserved");
         assert_eq!(policy.tmpfs_budget_mb, 64);
+    }
+
+    /// Phase 3: a mirror-backed read (a backlog, a registry) reads only a
+    /// mirror of its own: one borrowing its objects (`objects/info/alternates`)
+    /// or whose `objects` is a link is refused before git reads it, and a
+    /// sound one reads each blob main lists.
+    #[test]
+    fn main_reads_refuse_a_mirror_that_is_not_one_of_its_own() {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-main-blob-layout-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("acme");
+        std::fs::create_dir_all(work.join("backlog/core")).expect("the backlog");
+        std::fs::write(work.join("backlog/core/001.json"), "{\"id\": 1}").expect("one");
+        std::fs::write(work.join("backlog/core/notes.txt"), "notes").expect("notes");
+        std::fs::write(work.join("map.json"), "{\"features\": []}").expect("map");
+        let path = work.display().to_string();
+        super::test_git(&["init", "-q", "-b", "main", &path]).expect("init");
+        super::test_git(&["-C", &path, "add", "-A"]).expect("add");
+        super::test_git(&["-C", &path, "commit", "-q", "-m", "seed"]).expect("commit");
+        let clone = |name: &str, extra: &[&str]| {
+            let mirror = dir.join(name);
+            let target = mirror.display().to_string();
+            let mut words = vec!["clone", "-q", "--bare"];
+            words.extend_from_slice(extra);
+            words.extend([path.as_str(), target.as_str()]);
+            super::test_git(&words).expect("a mirror");
+            mirror
+        };
+        let sound = clone("sound.git", &[]);
+        assert_eq!(
+            super::main_blob(&sound, "map.json"),
+            Ok(Some("{\"features\": []}".to_string()))
+        );
+        assert_eq!(super::main_blob(&sound, "gone.json"), Ok(None));
+        assert_eq!(super::main_blob(&sound, "backlog/core"), Ok(None), "a tree");
+        assert_eq!(
+            super::main_blobs(&sound, "backlog/core", ".json"),
+            Ok(vec![(
+                "backlog/core/001.json".to_string(),
+                "{\"id\": 1}".to_string()
+            )])
+        );
+        assert_eq!(
+            super::main_blobs(&sound, "backlog/web", ".json"),
+            Ok(Vec::new())
+        );
+        let borrowed = clone("borrowed.git", &["--shared"]);
+        assert!(borrowed.join("objects/info/alternates").exists());
+        assert!(super::main_blob(&borrowed, "map.json").is_err());
+        assert!(super::main_blobs(&borrowed, "backlog/core", ".json").is_err());
+        let linked = clone("linked.git", &[]);
+        let moved = dir.join("objects-elsewhere");
+        std::fs::rename(linked.join("objects"), &moved).expect("move the objects");
+        std::os::unix::fs::symlink(&moved, linked.join("objects")).expect("link them back");
+        assert!(super::main_blob(&linked, "map.json").is_err());
+        assert!(super::main_blobs(&linked, "backlog/core", ".json").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

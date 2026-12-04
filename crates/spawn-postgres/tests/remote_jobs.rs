@@ -10561,6 +10561,239 @@ fn remote_agent_revisions_waiting_maps_shape_and_orders_oldest_first() {
     assert_eq!(rows[2].engine.as_deref(), Some("claude"));
 }
 
+// `remote_placement_assigned_waiting` (Phase 3: a mission's placement).
+
+/// One objective mission on a source, placed as `placement` says (none
+/// leaves it local), with one assigned task of its own: `(mission, task,
+/// session)`.
+fn placed_mission(
+    store: &PostgresStore,
+    client: &mut Client,
+    name: &str,
+    placement: Option<&str>,
+) -> (i64, i64, String) {
+    let mission = store
+        .mission_add(name, &json!(["/srv/acme"]), "human")
+        .expect("a mission on a source");
+    let mut objectives = json!({"backlog": "docs/feature-map/backlog/core",
+                                "resident": format!("acme_{name}")});
+    if let Some(placement) = placement {
+        objectives["placement"] = json!(placement);
+    }
+    store
+        .mission_configure(mission, Some("/srv/gate"), "gate", None, Some(&objectives))
+        .expect("an objective mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            &format!("{name} brief"),
+            "default",
+        )
+        .expect("an assigned task");
+    let session: String = sql_scalar(
+        client,
+        "the task's session",
+        "select session_id from mission_tasks where id = $1",
+        &[&task],
+    );
+    (mission, task, session)
+}
+
+/// Phase 3: every condition that makes a delivery of a placed task wrong
+/// now, applied to `remote_mission` and then undone, asserting the query
+/// drops its one waiting row and takes it back. Each statement, the one
+/// that blocks and the one that undoes it, takes the mission as `$1` and
+/// reads `SESSION` as the task's session.
+fn blockers_remove_a_placed_row(
+    store: &PostgresStore,
+    client: &mut Client,
+    remote_mission: i64,
+    session: &str,
+) {
+    let blockers: [(&str, &str, &str); 5] = [
+        (
+            "paused",
+            "update mission_missions set pause_event = spawn_now_ms() where id = $1",
+            "update mission_missions set pause_event = null where id = $1",
+        ),
+        (
+            "halted",
+            "update mission_missions set halted = 'held' where id = $1",
+            "update mission_missions set halted = null where id = $1",
+        ),
+        (
+            "closed",
+            "update mission_missions set state = 'done' where id = $1",
+            "update mission_missions set state = 'open' where id = $1",
+        ),
+        (
+            "publishing a return",
+            "insert into spawn_remote_return_locks
+                 (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id,
+                  fence_token, deadline_ms, state)
+             select k.id, 'agent-placement-lock', 1, repeat('d', 40), spawn_now_ms(),
+                    'collector', 'fence', spawn_now_ms() + 60000, 'publishing'
+               from mission_tasks k where k.mission_id = $1 and k.state = 'assigned'",
+            "delete from spawn_remote_return_locks where job_id = 'agent-placement-lock'
+                and task_id in (select id from mission_tasks where mission_id = $1)",
+        ),
+        (
+            "a sibling still worked",
+            "insert into mission_tasks
+                 (mission_id, kind, agent_id, session_id, brief, state, created_by,
+                  created_at_ms, updated_at_ms)
+             values ($1, 'ephemeral', 'agent_sibling_placement', 'SESSION',
+                     'a delivered sibling', 'delivered', 'human', spawn_now_ms(),
+                     spawn_now_ms())",
+            "delete from mission_tasks where mission_id = $1
+                and agent_id = 'agent_sibling_placement'",
+        ),
+    ];
+    for (what, block, undo) in blockers {
+        client
+            .execute(&block.replace("SESSION", session), &[&remote_mission])
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        let rows = store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows");
+        assert!(rows.is_empty(), "{what} must remove it: {rows:?}");
+        client
+            .execute(&undo.replace("SESSION", session), &[&remote_mission])
+            .unwrap_or_else(|error| panic!("{what} undo: {error}"));
+        let rows = store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows");
+        assert_eq!(rows.len(), 1, "{what} undone: {rows:?}");
+    }
+}
+
+/// Phase 3: the query takes the first delivery of every assigned task its
+/// mission places on a node, oldest first, with the engine and model its
+/// own override or its graded preset names; it takes no task of a mission
+/// placed here, and every condition that makes a delivery wrong now
+/// (paused, halted, no longer open, an open return lock, a sibling of the
+/// session still being worked) removes it.
+#[test]
+fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task() {
+    let (store, schema) = store("rj_placement_assigned_waiting");
+    let mut client = admin(&schema);
+    let (remote_mission, remote_task, session) =
+        placed_mission(&store, &mut client, "remote", Some("remote"));
+    let (_, local_task, _) = placed_mission(&store, &mut client, "local", None);
+    let (_, explicit_local, _) = placed_mission(&store, &mut client, "here", Some("local"));
+
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    let ids: Vec<i64> = rows.iter().map(|row| row.task_id).collect();
+    assert_eq!(ids, vec![remote_task], "{rows:?}");
+    assert!(!ids.contains(&local_task) && !ids.contains(&explicit_local));
+    assert_eq!(rows[0].mission_id, remote_mission);
+    assert_eq!(rows[0].revisions, 0, "its first delivery");
+    assert!(rows[0].updated_at_ms > 0);
+    assert_eq!(rows[0].engine, None, "the default engine");
+    assert_eq!(rows[0].model_label, None);
+    assert_eq!(rows[0].model, "default");
+
+    // Its own engine and model label are projected over its preset's.
+    client
+        .execute(
+            "update mission_tasks set engine = 'codex', model_label = 'codex-gpt-5',
+                    model = 'cheap' where id = $1",
+            &[&remote_task],
+        )
+        .expect("an engine and model override");
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    assert_eq!(rows[0].engine.as_deref(), Some("codex"));
+    assert_eq!(rows[0].model_label.as_deref(), Some("codex-gpt-5"));
+    assert_eq!(rows[0].model, "cheap");
+
+    // Every blocking condition, applied and undone one at a time.
+    blockers_remove_a_placed_row(&store, &mut client, remote_mission, &session);
+
+    // An accepted sibling of a gated mission is still being worked; one of
+    // a mission with no gate is done.
+    client
+        .execute(
+            "insert into mission_tasks
+                 (mission_id, kind, agent_id, session_id, brief, state, created_by,
+                  created_at_ms, updated_at_ms)
+             values ($1, 'ephemeral', 'agent_sibling_accepted', $2, 'an accepted sibling',
+                     'accepted', 'human', spawn_now_ms(), spawn_now_ms())",
+            &[&remote_mission, &session],
+        )
+        .expect("an accepted sibling of the gated mission");
+    assert!(
+        store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows")
+            .is_empty(),
+        "an accepted sibling of a gated mission still has to land"
+    );
+    client
+        .execute(
+            "update mission_missions set gate = null where id = $1",
+            &[&remote_mission],
+        )
+        .expect("ungate the mission");
+    assert_eq!(
+        store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows")
+            .len(),
+        1,
+        "with no gate, an accepted sibling is done"
+    );
+}
+
+/// CR R2: a contracted task its mission places on a node is among the
+/// first deliveries, never stranded. Both `spawn task assign
+/// --contract-file` and `spawn task contract` bind a contract while a task
+/// is `assigned`, and nothing on this host delivers a task placed on a
+/// node (`deliver::TaskRow::is_a_nodes_work`), so a query that skipped a
+/// contracted one would leave it assigned for ever. Its delivery carries
+/// the contract as its context pack and seals the handoff from what it
+/// returns (Phase 2A, `agent_jobs::dispatch`).
+#[test]
+fn a_contracted_task_placed_on_a_node_is_still_its_first_delivery() {
+    use common::coord::contract;
+
+    let (store, schema) = store("rj_placement_contracted");
+    let mut client = admin(&schema);
+    let (mission, task, _) = placed_mission(&store, &mut client, "remote", Some("remote"));
+    assert_eq!(
+        store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows")
+            .len(),
+        1,
+        "the placed task waits for its first delivery"
+    );
+
+    store
+        .task_contract(&contract(task, mission, "/srv/acme", 1, &[]))
+        .expect("a contract taken while the task is assigned");
+    let contracts: i64 = sql_scalar(
+        &mut client,
+        "the task's contract revisions",
+        "select count(*) from coord_contracts where task = $1",
+        &[&task],
+    );
+    assert_eq!(contracts, 1, "the contract is recorded");
+
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    assert_eq!(rows.len(), 1, "a contract strands no placed task: {rows:?}");
+    assert_eq!(rows[0].task_id, task);
+    assert_eq!(rows[0].mission_id, mission);
+    assert_eq!(rows[0].revisions, 0, "still its first delivery");
+}
+
 /// R2 P1-3 CLI-half recheck predicate: `mission_remote_dispatch_open`
 /// tracks exactly the live-mission condition the Auto dispatch tests
 /// immediately before its fenced delivery — state `open`/`active` with

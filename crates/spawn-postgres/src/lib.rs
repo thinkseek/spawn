@@ -310,7 +310,7 @@ pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,
 };
-pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest};
+pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest, ResidentToKeep};
 pub use nodes::StoreConnector;
 pub use passfile::resolve_passfile_path;
 pub use provenance::{
@@ -325,8 +325,8 @@ pub use remote_jobs::{
     NodeEnroll, NodeFailoverPolicy, NodeRelease, NodeReturn, NodeStatus, NodeUpgrade,
     NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
     RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
-    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, Reservation,
-    ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
+    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, RemotePlacementTask,
+    Reservation, ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

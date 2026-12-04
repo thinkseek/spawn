@@ -1,6 +1,7 @@
-//! A registry node's `provenance` lists, as sources ([`provenance_of`]).
+//! A registry node's `provenance` lists, as sources ([`provenance_of`]),
+//! and what a mission's own objectives declare of them ([`Declared`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
@@ -40,6 +41,90 @@ pub(super) enum ObjectiveMissionBinding {
         source_mission: i64,
         target_mission: i64,
     },
+}
+
+/// What a mission's **own** backlog objectives declare of the registry
+/// (Phase 3): each objective may name the capability it advances
+/// (`feature`), so the binding between an objective and a capability is
+/// the objective's own, not a guess from the registry's `provenance`.
+///
+/// While a mission declares any binding, the registry's numeric
+/// `provenance.objectives` entries are read strictly: no historical
+/// prefix is rebound onto this mission ([`resolve_objective_binding`]'s
+/// [`ObjectiveMissionBinding::Rebound`] would claim another mission's
+/// objectives as this one's), and a native claim on a capability the
+/// declaring objective does not name counts for nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Declared {
+    /// Each capability's declaring objectives, with their titles, by
+    /// objective number.
+    by_feature: BTreeMap<String, BTreeMap<u32, Option<String>>>,
+    /// The capability each objective declares.
+    by_objective: BTreeMap<u32, String>,
+}
+
+impl Declared {
+    /// Nothing declared: the registry is read as it always was.
+    pub(super) fn none() -> Self {
+        Self::default()
+    }
+
+    /// What `objectives` (a mission's objective rows, each
+    /// `{id, title, feature}`) declare. A row with no `feature`, or with an
+    /// id no objective number can be, declares nothing.
+    pub(super) fn of(objectives: &Value) -> Self {
+        let mut declared = Self::default();
+        for row in objectives.as_array().into_iter().flatten() {
+            let Some(number) = row["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+                continue;
+            };
+            let Some(feature) = row["feature"]
+                .as_str()
+                .map(str::trim)
+                .filter(|feature| !feature.is_empty())
+            else {
+                continue;
+            };
+            let title = row["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
+            declared
+                .by_feature
+                .entry(feature.to_string())
+                .or_default()
+                .insert(number, title);
+            declared.by_objective.insert(number, feature.to_string());
+        }
+        declared
+    }
+
+    /// Whether any objective declares a capability.
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_objective.is_empty()
+    }
+
+    /// The objectives that declare capability `feature`, lowest first,
+    /// each with its title.
+    pub(super) fn objectives_of(&self, feature: &str) -> Vec<(u32, Option<String>)> {
+        self.by_feature
+            .get(feature)
+            .into_iter()
+            .flatten()
+            .map(|(number, title)| (*number, title.clone()))
+            .collect()
+    }
+
+    /// Whether objective `number` is `feature`'s, as far as the mission's
+    /// objectives say: an objective that declares another capability is
+    /// never counted on this one, and one that declares none is left as
+    /// the registry has it.
+    pub(super) fn allows(&self, feature: &str, number: u32) -> bool {
+        self.by_objective
+            .get(&number)
+            .is_none_or(|declared| declared == feature)
+    }
 }
 
 fn parse_positive_whole(text: &str) -> Option<i64> {

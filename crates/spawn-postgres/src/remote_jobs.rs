@@ -416,6 +416,34 @@ pub struct RemoteAgentRevision {
     pub timeout_s: Option<u64>,
 }
 
+/// An assigned task its mission places on a node
+/// (`objectives.placement` `remote`, Phase 3) that no node holds yet
+/// ([`PostgresStore::remote_placement_assigned_waiting`]), oldest first:
+/// its first delivery is a node's, so nothing on this host delivers it,
+/// and the integrator dispatches it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePlacementTask {
+    /// The task waiting for its first remote delivery.
+    pub task_id: i64,
+    /// Its mission.
+    pub mission_id: i64,
+    /// Its revision round (`0`: this is its first delivery).
+    pub revisions: i32,
+    /// The task's last update time (milliseconds since the epoch), the
+    /// ordering key.
+    pub updated_at_ms: i64,
+    /// The engine its own override or its graded preset names
+    /// (`mission_tasks.engine`, else `grading_presets.engine_label`);
+    /// `None` for the default engine.
+    pub engine: Option<String>,
+    /// The model label its own override or its preset names
+    /// (`mission_tasks.model_label`, else `grading_presets.model_label`);
+    /// `None` to read [`Self::model`] as a profile.
+    pub model_label: Option<String>,
+    /// Its model profile (`mission_tasks.model`: `default` or `cheap`).
+    pub model: String,
+}
+
 /// Stored node enrollment/lifecycle state in `spawn_node_state.status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2336,6 +2364,70 @@ impl PostgresStore {
                     model: row.get(5),
                     timeout_s: timeout_s.and_then(|value| u64::try_from(value).ok()),
                 }
+            })
+            .collect())
+    }
+
+    /// Every assigned task whose mission places it on a node
+    /// (`objectives.placement` `remote`, Phase 3) and that no node holds
+    /// yet, oldest `updated_at_ms` first (then id): the first deliveries
+    /// the integrator dispatches, since nothing on this host delivers a
+    /// task placed remotely.
+    ///
+    /// The predicates, over existing tables only: the task is `assigned`
+    /// in an open, active, non-paused, non-halted mission placed `remote`;
+    /// no return publication lock is open for it; and no sibling task of
+    /// the same session is still being worked (`delivered`, `reported`,
+    /// `landing`, or `accepted` with a gate to land through), so one
+    /// remote session runs one task of a chain at a time. No agent job of
+    /// its own is asked for: this is its first delivery.
+    ///
+    /// A contracted task is among them: a delivery carries its contract as
+    /// its context pack and ends on the handoff footer, and seals the
+    /// handoff from what it returns (Phase 2A, `agent_jobs::dispatch`).
+    /// Excluding it would strand it, since nothing on this host delivers a
+    /// task its mission places on a node.
+    ///
+    /// The engine and model come from its own override, else its graded
+    /// preset; its `model` profile is given for a task that names neither.
+    /// Read-only.
+    pub fn remote_placement_assigned_waiting(
+        &self,
+    ) -> Result<Vec<RemotePlacementTask>, StoreError> {
+        Ok(self
+            .query(
+                "select k.id, k.mission_id, k.revisions, k.updated_at_ms,
+                        coalesce(k.engine, gp.engine_label),
+                        coalesce(k.model_label, gp.model_label),
+                        k.model::text
+                   from mission_tasks k
+                   join mission_missions m on m.id = k.mission_id
+                   left join grading_presets gp on gp.preset_id = k.preset_id
+                  where k.state = 'assigned'
+                    and m.state in ('open', 'active')
+                    and m.pause_event is null
+                    and m.halted is null
+                    and coalesce(m.objectives ->> 'placement', 'local') = 'remote'
+                    and not exists (select 1 from spawn_remote_return_locks l
+                                     where l.task_id = k.id)
+                    and not exists (select 1 from mission_tasks sib
+                                     join mission_missions sm on sm.id = sib.mission_id
+                                    where sib.session_id = k.session_id
+                                      and sib.id <> k.id
+                                      and (sib.state in ('delivered', 'reported', 'landing')
+                                           or (sib.state = 'accepted' and sm.gate is not null)))
+                  order by k.updated_at_ms asc, k.id asc",
+                &[],
+            )?
+            .iter()
+            .map(|row| RemotePlacementTask {
+                task_id: row.get(0),
+                mission_id: row.get(1),
+                revisions: row.get::<_, i32>(2),
+                updated_at_ms: row.get(3),
+                engine: row.get(4),
+                model_label: row.get(5),
+                model: row.get(6),
             })
             .collect())
     }

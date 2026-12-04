@@ -165,6 +165,12 @@ from (
          m.gate is not null as gated,
          m.state as mission_state,
          m.halted is not null as mission_halted,
+         -- Where its mission places its work (`objectives.placement`,
+         -- Phase 3): `remote` means nothing on this host delivers it,
+         -- restarts it, resumes it, reports it or retires a worker for it,
+         -- from its first delivery to its report.
+         case when m.objectives ->> 'placement' = 'remote' then 'remote' else 'local' end
+           as placement,
          r.charter, r.name as resident
     from mission_tasks k
     join mission_missions m on m.id = k.mission_id
@@ -1808,7 +1814,11 @@ pub(crate) const REPORTED_COMMIT: &str = "select coalesce(spawn_commit_now(kind 
 // Residents and workspaces.
 
 /// Approved residents that have run before, as (agent, session, charter).
-pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.charter
+pub(crate) const RESIDENTS_TO_KEEP: &str = "select r.agent_id, r.session_id, r.charter,
+                        exists (select 1 from mission_missions m
+                                 where m.state in ('open', 'active')
+                                   and m.objectives ->> 'resident' = r.name
+                                   and m.objectives ->> 'placement' = 'remote') as remote
                    from mission_residents r
                   where r.state = 'approved'
                     and exists (select 1 from spawn_events e
@@ -1823,6 +1833,29 @@ select coalesce(jsonb_agg(jsonb_build_object('name', name, 'agent_id', agent_id,
                                              'session_id', session_id, 'state', state,
                                              'pool', pool) order by name), '[]'::jsonb)
   from mission_residents";
+
+/// What Home needs of the missions beyond the page of the board it reads
+/// (`MISSION_BOARD` answers at most its limit, newest first, so a long
+/// board hides older missions): how many tasks are open anywhere, and the
+/// residents every open mission runs remotely.
+///
+/// A task is open exactly as the board's reader counts it
+/// (`serve::home::missions::Task::is_open`): not landed, not cancelled,
+/// and `accepted` only while its mission has a gate to land it through.
+pub(crate) const HOME_MISSION_FACTS: &str = r"
+select jsonb_build_object(
+         'open_tasks',
+         (select count(*)::bigint
+            from mission_tasks k join mission_missions m on m.id = k.mission_id
+           where k.state not in ('landed', 'cancelled')
+             and (k.state <> 'accepted' or m.gate is not null)),
+         'remote_residents',
+         (select coalesce(jsonb_agg(distinct m.objectives ->> 'resident'
+                                    order by m.objectives ->> 'resident'), '[]'::jsonb)
+            from mission_missions m
+           where m.state in ('open', 'active')
+             and m.objectives ->> 'placement' = 'remote'
+             and m.objectives ->> 'resident' is not null))";
 
 pub(crate) const RETIRED_RESIDENTS: &str =
     "select agent_id, session_id from mission_residents where state = 'retired'";
@@ -2828,6 +2861,13 @@ impl PostgresStore {
         self.query_json(RESIDENT_ROSTER, &[])
     }
 
+    /// `{open_tasks, remote_residents}` (`HOME_MISSION_FACTS`): the facts
+    /// Home reads of the whole board, not of the page of it the board
+    /// read answers. Read-only.
+    pub fn home_mission_facts(&self) -> Result<Value, StoreError> {
+        self.query_json(HOME_MISSION_FACTS, &[])
+    }
+
     /// Approve a proposed resident. Only the owner's login (a human) may.
     pub fn resident_approve(&self, name: &str) -> Result<(), StoreError> {
         self.execute("select spawn_resident_approve($1)", &[&name])?;
@@ -2839,6 +2879,20 @@ impl PostgresStore {
         self.execute("select spawn_resident_retire($1)", &[&name])?;
         Ok(())
     }
+}
+
+/// One approved resident the liveness rule and the recovery keep
+/// ([`PostgresStore::residents_to_keep`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentToKeep {
+    /// Its agent.
+    pub agent_id: String,
+    /// Its session.
+    pub session_id: String,
+    /// Its approved charter.
+    pub charter: String,
+    /// An open mission names it its resident with `placement` `remote`.
+    pub remote: bool,
 }
 
 /// Reads for the board, the dispatcher and the supervisor's digest.
@@ -2979,12 +3033,20 @@ impl PostgresStore {
     }
 
     /// Approved residents that have run before: the ones the liveness rule
-    /// keeps, as (agent, session, charter).
-    pub fn residents_to_keep(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+    /// keeps (`RESIDENTS_TO_KEEP`), each with whether an open mission runs
+    /// it remotely (`objectives.placement = 'remote'`): such a resident's
+    /// continuity is the dispatch's, and no terminal on this host is kept
+    /// for it.
+    pub fn residents_to_keep(&self) -> Result<Vec<ResidentToKeep>, StoreError> {
         let rows = self.query(RESIDENTS_TO_KEEP, &[])?;
         Ok(rows
             .iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .map(|row| ResidentToKeep {
+                agent_id: row.get(0),
+                session_id: row.get(1),
+                charter: row.get(2),
+                remote: row.get(3),
+            })
             .collect())
     }
 

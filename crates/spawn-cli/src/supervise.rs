@@ -52,7 +52,9 @@ use spawn_core::event::ENGINE;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::mission::TaskState;
 use spawn_core::port::CommandQueue;
-use spawn_postgres::{DEFAULT_NODE_LOST_MS, LivenessFacts, NodeStatus, NodeV1, PostgresStore};
+use spawn_postgres::{
+    DEFAULT_NODE_LOST_MS, LivenessFacts, NodeStatus, NodeV1, PostgresStore, ResidentToKeep,
+};
 
 use crate::config::spawn_program;
 use crate::deliver::{REPORT, Work, resident_role, task_prompt_with};
@@ -836,17 +838,46 @@ fleet` and continue supervising per your charter.{}",
     )
 }
 
-/// Keep every approved resident alive: resumed after an outage, given its
-/// charter (and its current task) when a new native session must start.
-/// Returns the log lines, and the earliest time the rule waits for (a
-/// resident whose revival is backing off).
+/// Where a resident runs (Phase 3): the one fact that decides whether this
+/// host keeps a terminal for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// A terminal on this host, in `session`: the liveness rule starts and
+    /// revives it ([`keep_residents`]).
+    Local { session: String },
+    /// Work dispatched to nodes (an open mission names it its resident with
+    /// `objectives.placement` `remote`): its continuity is the dispatch's
+    /// and the integrator's, and no terminal here is started or expected.
+    Remote,
+}
+
+impl Placement {
+    /// A kept resident's placement, as the store reads it.
+    pub(crate) fn of(resident: &ResidentToKeep) -> Self {
+        if resident.remote {
+            Self::Remote
+        } else {
+            Self::Local {
+                session: resident.session_id.clone(),
+            }
+        }
+    }
+}
+
+/// Keep every approved resident placed on this host alive
+/// ([`Placement::Local`]): resumed after an outage, given its charter (and
+/// its current task) when a new native session must start. A resident
+/// placed remotely is skipped: no terminal is started for it here. Returns
+/// the log lines, and the earliest time the rule waits for (a resident
+/// whose revival is backing off).
 pub(crate) fn keep_residents(store: &PostgresStore) -> Result<(Vec<String>, Option<i64>), String> {
     let mut lines = Vec::new();
     let mut due: Option<i64> = None;
-    for (agent, session, charter) in store
-        .residents_to_keep()
-        .map_err(|error| error.to_string())?
-    {
+    for (agent, session, charter) in local_residents(
+        store
+            .residents_to_keep()
+            .map_err(|error| error.to_string())?,
+    ) {
         let start = |_handoff: bool| {
             let task = Work::load(store).ok().and_then(|work| {
                 work.tasks
@@ -896,6 +927,17 @@ task; when it is finished, {finish}.",
         }
     }
     Ok((lines, due))
+}
+
+/// The residents this host keeps a terminal for, as (agent, session,
+/// charter): those placed [`Placement::Local`], in the store's order.
+fn local_residents(kept: Vec<ResidentToKeep>) -> Vec<(String, String, String)> {
+    kept.into_iter()
+        .filter_map(|resident| match Placement::of(&resident) {
+            Placement::Local { session } => Some((resident.agent_id, session, resident.charter)),
+            Placement::Remote => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1890,5 +1932,49 @@ not_taking_grants=5 (draining: unready 1, self_draining 2, spec_pending 1)\n\
         ] {
             assert!(!shown.contains(name), "{name}: {shown}");
         }
+    }
+
+    /// Phase 3: the liveness rule keeps a terminal only for a resident
+    /// placed on this host; one an open mission runs remotely is skipped,
+    /// in the store's order otherwise.
+    #[test]
+    fn keep_residents_skips_a_remote_resident() {
+        use super::{Placement, local_residents};
+        use spawn_postgres::ResidentToKeep;
+        let kept = |name: &str, remote: bool| ResidentToKeep {
+            agent_id: format!("agent_resident_{name}"),
+            session_id: format!("session_resident_{name}"),
+            charter: format!("{name}'s charter"),
+            remote,
+        };
+        assert_eq!(
+            Placement::of(&kept("docs", false)),
+            Placement::Local {
+                session: "session_resident_docs".to_string()
+            }
+        );
+        assert_eq!(Placement::of(&kept("acme_core", true)), Placement::Remote);
+        let local = local_residents(vec![
+            kept("acme_core", true),
+            kept("docs", false),
+            kept("acme_web", true),
+            kept("pa", false),
+        ]);
+        assert_eq!(
+            local,
+            vec![
+                (
+                    "agent_resident_docs".to_string(),
+                    "session_resident_docs".to_string(),
+                    "docs's charter".to_string()
+                ),
+                (
+                    "agent_resident_pa".to_string(),
+                    "session_resident_pa".to_string(),
+                    "pa's charter".to_string()
+                ),
+            ]
+        );
+        assert!(local_residents(vec![kept("acme_core", true)]).is_empty());
     }
 }

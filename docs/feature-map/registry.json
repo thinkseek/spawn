@@ -2023,6 +2023,7 @@
         "crates/spawn-cli/src/integrate.rs",
         "crates/spawn-cli/src/missions.rs",
         "crates/spawn-cli/src/objectives.rs",
+        "crates/spawn-cli/src/objectives/project.rs",
         "crates/spawn-cli/src/recover/classify.rs",
         "crates/spawn-cli/src/recover/config.rs",
         "crates/spawn-cli/src/recover/credentials.rs",
