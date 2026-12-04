@@ -1047,8 +1047,22 @@ mod tests {
     }
 
     /// A D6 workspace store with README.md and notes.txt on main:
-    /// `(base, source, root, mirror, store)`.
-    fn world(db: Option<&Db>, tag: &str) -> (PathBuf, String, PathBuf, PathBuf, Arc<TestD6Store>) {
+    /// `(base, source, root, mirror, store)`. The first element is a
+    /// [`crate::sources::test_scratch::ScratchBase`]: at the end of the
+    /// owning test scope its `Drop` joins detached export-retry actors rooted
+    /// under the base and removes the tree, so a retry actor that recreates a
+    /// `host/` leaf after the test's own cleanup cannot survive the gate's
+    /// TMPDIR scan. Every caller keeps binding `base` and using it as a path.
+    fn world(
+        db: Option<&Db>,
+        tag: &str,
+    ) -> (
+        crate::sources::test_scratch::ScratchBase,
+        String,
+        PathBuf,
+        PathBuf,
+        Arc<TestD6Store>,
+    ) {
         let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("base");
@@ -1071,11 +1085,26 @@ mod tests {
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         ));
         seed_main_snapshot(&store);
-        (base, source, root, mirror, store)
+        (
+            crate::sources::test_scratch::ScratchBase::wrap(base),
+            source,
+            root,
+            mirror,
+            store,
+        )
     }
 
-    fn world_git_push(tag: &str) -> (PathBuf, String, PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
+    fn world_git_push(
+        tag: &str,
+    ) -> (
+        crate::sources::test_scratch::ScratchBase,
+        String,
+        PathBuf,
+        PathBuf,
+    ) {
+        let base = crate::sources::test_scratch::ScratchBase::wrap(
+            std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id())),
+        );
         let _ = std::fs::remove_dir_all(&base);
         let seed = base.join("seed");
         std::fs::create_dir_all(&seed).expect("seed");
@@ -2822,11 +2851,12 @@ mod tests {
         };
         use std::sync::Arc;
 
-        let base = std::env::temp_dir().join(format!(
-            "spawn-d6-unmarked-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-d6-unmarked-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("root");
         claim_root(&root, WorkspaceBackend::D6).expect("claim d6");
@@ -2947,11 +2977,12 @@ mod tests {
         use spawn_host::{CasMerkleStore, D6RefKind, PublishRequest};
 
         let db = Db::new("d6_linked_workspace");
-        let base = std::env::temp_dir().join(format!(
-            "spawn-d6-linked-workspace-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-d6-linked-workspace-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
@@ -3046,11 +3077,12 @@ mod tests {
         use std::sync::Arc;
 
         let db = Db::new("d6_merge_fork");
-        let base = std::env::temp_dir().join(format!(
-            "spawn-d6-merge-fork-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-d6-merge-fork-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(

@@ -1420,6 +1420,8 @@ impl MissionWorkspaces {
         agent: &str,
     ) {
         let root = root.to_path_buf();
+        #[cfg(test)]
+        let registry_root = root.clone();
         let routed = routed.clone();
         let repo = repo.to_path_buf();
         let source = source.to_string();
@@ -1449,8 +1451,20 @@ impl MissionWorkspaces {
                     }
                 }
             });
-        if let Err(error) = spawned {
-            eprintln!("sources: no export retry thread for {agent}: {error}");
+        match spawned {
+            Ok(handle) => {
+                // In tests the handle is registered so a scratch guard can
+                // join this actor before removing the root it recreates. In
+                // production the handle is dropped and the retry stays
+                // detached exactly as before.
+                #[cfg(test)]
+                crate::sources::test_scratch::register_retry(&registry_root, handle);
+                #[cfg(not(test))]
+                drop(handle);
+            }
+            Err(error) => {
+                eprintln!("sources: no export retry thread for {agent}: {error}");
+            }
         }
     }
 
@@ -4802,11 +4816,12 @@ mod tests {
             )
             .expect("connect and migrate"),
         );
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-locked-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-sources-locked-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
         let _ = std::fs::remove_dir_all(&base);
         let repo = backend_repo(&base);
         let source = repo.to_string_lossy().to_string();
@@ -6270,11 +6285,12 @@ mod tests {
     /// nothing from it to the source.
     #[test]
     fn a_linked_mirror_is_never_read_at_a_fork_or_pushed_from_at_an_unmount() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-linked-mirror-reads-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-sources-linked-mirror-reads-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("base");
         let mission = mission_on_source(&base, "mw_linked_mirror_reads");
@@ -8119,5 +8135,125 @@ mod tests {
         assert!(super::main_blob(&linked, "map.json").is_err());
         assert!(super::main_blobs(&linked, "backlog/core", ".json").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Test-only registry and RAII guards for detached `spawn-export-retry`
+/// actors.
+///
+/// `MissionWorkspaces::retry_export_in_background` spawns detached retry
+/// threads whose first action after their backoff re-enters mirror setup and
+/// can recreate a scratch root *after* the owning test removed its base
+/// directory; the thread's `JoinHandle` is otherwise dropped and the actor is
+/// never drained. Tests wrap their base in [`ScratchBase`] (or, for the
+/// shared `world()`/`world_git_push()` fixtures, receive the wrapped base as
+/// the first tuple element); when the owning scope ends the guard joins every
+/// registered actor whose root is a component-wise descendant of the base and
+/// then removes the tree through `spawn_host::scratch::remove_tree`, so a
+/// real removal errno surfaces instead of being discarded.
+#[cfg(test)]
+pub(crate) mod test_scratch {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::JoinHandle;
+
+    /// One registered detached retry actor: its scratch root and join handle.
+    type RetryActor = (PathBuf, JoinHandle<()>);
+
+    static RETRY_ACTORS: OnceLock<Mutex<Vec<RetryActor>>> = OnceLock::new();
+
+    /// Register a detached export-retry actor rooted at `root`.
+    pub(crate) fn register_retry(root: &Path, handle: JoinHandle<()>) {
+        let actors = RETRY_ACTORS.get_or_init(|| Mutex::new(Vec::new()));
+        let mut actors = actors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        actors.push((root.to_path_buf(), handle));
+    }
+
+    /// Join and drop every registered retry actor whose root lies under
+    /// `base`. Matching is component-wise (`Path::starts_with`), so
+    /// `spawn-merge-prior-fork-<pid>` never drains actors of the sibling
+    /// `spawn-merge-prior-fork-conflict-<pid>` base.
+    fn join_retry_under(base: &Path) {
+        let Some(actors) = RETRY_ACTORS.get() else {
+            return;
+        };
+        let mine = {
+            let mut actors = actors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mine = Vec::new();
+            let mut kept = Vec::with_capacity(actors.len());
+            for (root, handle) in std::mem::take(&mut *actors) {
+                if root.starts_with(base) {
+                    mine.push(handle);
+                } else {
+                    kept.push((root, handle));
+                }
+            }
+            *actors = kept;
+            mine
+        };
+        for handle in mine {
+            // Each actor performs bounded git/FS work and at most five
+            // bounded backoff sleeps; joining makes teardown deterministic.
+            let _ = handle.join();
+        }
+    }
+
+    /// Quiesce retry actors rooted under `base`, then remove the tree. A
+    /// path already gone is `Ok`; any other removal error is returned so the
+    /// caller can surface the actual errno.
+    pub(crate) fn remove(base: &Path) -> std::io::Result<()> {
+        join_retry_under(base);
+        spawn_host::scratch::remove_tree(base)
+    }
+
+    /// A test scratch base whose scope-end cleanup drains detached retry
+    /// actors and removes the tree. It derefs to [`Path`]/[`PathBuf`] usage,
+    /// so existing `base.join(..)`, `&base` and `remove_dir_all(&base)` call
+    /// sites keep compiling unchanged; the guard itself is the cleanup.
+    pub(crate) struct ScratchBase(PathBuf);
+
+    impl ScratchBase {
+        pub(crate) fn wrap(base: PathBuf) -> Self {
+            ScratchBase(base)
+        }
+    }
+
+    impl std::ops::Deref for ScratchBase {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for ScratchBase {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchBase {
+        fn drop(&mut self) {
+            if let Err(error) = remove(&self.0) {
+                // Never panic out of a Drop while another panic is unwinding
+                // (that would abort the test binary); report the errno and let
+                // the gate's maxdepth-1 TMPDIR scan fail the run with names.
+                if std::thread::panicking() {
+                    eprintln!(
+                        "test_scratch: removal of {} failed during unwinding: {error}",
+                        self.0.display()
+                    );
+                } else {
+                    panic!(
+                        "test_scratch: failed to remove scratch {}: {error}",
+                        self.0.display()
+                    );
+                }
+            }
+        }
     }
 }
