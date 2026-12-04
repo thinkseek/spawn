@@ -8,13 +8,21 @@ use crate::config::env_value;
 /// Consecutive `task.gated` `host_fault` verdicts in one mission run before
 /// the `host_fault_streak` backstop alert fires. Hardcoded on purpose: the
 /// Owner direction is to cut alert configuration surface, and this is a
-/// safety-net count (not a tuning knob) — the integrator's counted
-/// plain-fault halt is `HALT_AFTER = 3`, while the uncounted `main_red`
-/// path that hid the 2026-12-01 19-verdict stall never reaches that halt.
-/// Five wakes someone at the fifth verdict (~15 h into the measured
-/// cadence) instead of the nineteenth (~69.5 h). Tests inject other values
-/// through the `Settings` literal; no `SPAWN_ALERT_*` env reader exists for
-/// it (ADR-013).
+/// safety-net count (not a tuning knob). The existing host-fault machinery
+/// does not halt a mission on these verdicts: `HALT_AFTER = 3` in
+/// `crate::integrate` applies only to consecutive `gate_rejections` and
+/// `gate_aborts` (the `mission_halted` path), and plain `gate_host_faults`
+/// "counts toward no halt" (`spawn-postgres/sql/schema.sql`). Plain host
+/// faults do drive doubling backoff and one supervisor escalation at
+/// `HOST_FAULT_ESCALATE_AT = 2`, and a self-disagreeing base raises the
+/// `base_disagrees` alert at `BASE_DISAGREES_ALERT_AT = 3`; the
+/// `evidence: "main_red"` path behind the 2026-12-01 19-verdict stall
+/// increments no counter and escalates not at all. Five sits above the
+/// transient 1-4 verdict blips and both real escalation points, and wakes
+/// someone at the fifth verdict (~15 h into the measured cadence) instead
+/// of the nineteenth (~69.5 h). Tests inject other values through the
+/// `Settings` literal; no `SPAWN_ALERT_*` env reader exists for it
+/// (ADR-013).
 pub(crate) const DEFAULT_HOST_FAULT_STREAK: u32 = 5;
 
 /// The thresholds, bounds and paths the step runs with (`SPAWN_ALERT_*`).

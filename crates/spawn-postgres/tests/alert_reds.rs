@@ -80,10 +80,13 @@ fn record_main_red(
 }
 
 /// A `task.gated` `host_fault` in one of the two evidence shapes the streak
-/// split counts: `main_red` (the incident path, with the required `fact`)
-/// and `cannot_judge` (an ordinary host fault that counts the mission's
-/// halt counter). Repeated calls with the same task are legal: a host fault
-/// leaves the task `reported` at revision 0.
+/// split counts: `main_red` (the incident path, which increments no mission
+/// counter and escalates not at all) and `cannot_judge` (a plain host fault
+/// that increments `gate_host_faults`, which "counts toward no halt" — it
+/// drives doubling backoff and the at-2 supervisor escalation, while
+/// `HALT_AFTER = 3` applies only to rejections/aborts). Repeated calls with
+/// the same task are legal: a host fault leaves the task `reported` at
+/// revision 0.
 fn gated_host_fault(store: &PostgresStore, task: i64, evidence: &str) -> i64 {
     let mut record = json!({
         "type": "task.gated",
@@ -151,9 +154,36 @@ fn source_reds_read_the_ledger_bounded_names_and_stable_episode() {
     assert_eq!(names.len(), 5, "SQL bounds the names to five");
     assert_eq!(names[0], "check_tests::case_00");
     assert_eq!(names[4], "check_tests::case_04");
+    // Ordinality ordering: the bounded slice is the array's first five in
+    // original order, not an unordered `limit 5` pick.
+    let expected_names: Vec<Value> = json!([
+        "check_tests::case_00",
+        "check_tests::case_01",
+        "check_tests::case_02",
+        "check_tests::case_03",
+        "check_tests::case_04",
+    ])
+    .as_array()
+    .unwrap()
+    .clone();
+    assert_eq!(
+        names, &expected_names,
+        "failure_names stay in first-five array order"
+    );
     let classes = row["failure_classes"].as_array().expect("classes");
     assert!(classes.contains(&json!("Class::Work")), "{classes:?}");
     assert!(classes.contains(&json!("Class::Gate")), "{classes:?}");
+    // Distinct classes are aggregated in first-occurrence order
+    // (failure_array alternates Work at even indices, Gate at odd): the
+    // deterministic ordinality list is Work then Gate.
+    let expected_classes: Vec<Value> = json!(["Class::Work", "Class::Gate"])
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        classes, &expected_classes,
+        "failure_classes stay in first-occurrence order: {classes:?}"
+    );
     assert_eq!(
         row["missions"],
         json!([mission]),

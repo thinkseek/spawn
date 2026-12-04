@@ -586,8 +586,11 @@ select coalesce(jsonb_agg(jsonb_build_object(
 /// probes move `main`/`scenario`/`failures`/`red_ms`, and `source.main_green`
 /// deletes the row — so this read is restart-safe and needs no watermark.
 /// `failure_count` stays exact (the incident row carried 21 failures);
-/// `failure_names` is bounded to the first five test names in SQL and the
-/// alert step bounds the line further to three, never dumping the messages.
+/// `failure_names` is bounded to the first five test names in SQL (ordinality
+/// keeps the slice in array order) and the alert step bounds the line further
+/// to three, never dumping the messages; `failure_classes` is the distinct
+/// class list in first-occurrence order, also via ordinality so the alert
+/// evidence is deterministic across reads.
 /// `missions` lists the missions whose `sources` array names this source, so
 /// the alert can cross-reference the spinning work.
 pub(crate) const SOURCE_REDS: &str = r"
@@ -602,12 +605,23 @@ select jsonb_build_object('reds', coalesce((
            'probed_ms', r.probed_ms,
            'failure_count', jsonb_array_length(r.failures),
            'failure_names', (
-             select coalesce(jsonb_agg(top5.elem ->> 'test'), '[]'::jsonb)
-               from (select elem from jsonb_array_elements(r.failures) as bounded(elem)
-                      limit 5) top5),
+             select coalesce(jsonb_agg(top5.name order by top5.ord), '[]'::jsonb)
+               from (
+                 select bounded.elem ->> 'test' as name, bounded.ord as ord
+                   from jsonb_array_elements(r.failures) with ordinality
+                        as bounded(elem, ord)
+                  order by bounded.ord
+                  limit 5
+               ) top5),
            'failure_classes', (
-             select coalesce(jsonb_agg(distinct bounded.elem ->> 'class'), '[]'::jsonb)
-               from jsonb_array_elements(r.failures) as bounded(elem)),
+             select coalesce(jsonb_agg(topc.cls order by topc.ord), '[]'::jsonb)
+               from (
+                 select bounded.elem ->> 'class' as cls,
+                        min(bounded.ord) as ord
+                   from jsonb_array_elements(r.failures) with ordinality
+                        as bounded(elem, ord)
+                  group by bounded.elem ->> 'class'
+               ) topc),
            'tasks', r.tasks,
            'missions', coalesce((
              select jsonb_agg(m.id order by m.id)
@@ -623,15 +637,20 @@ select jsonb_build_object('reds', coalesce((
 /// maximal suffix of a mission's gate verdicts ending at its newest
 /// `task.gated`; any other verdict (`accepted`, `rejected`, `aborted`, …)
 /// breaks it via the running segment counter. The red-main path records
-/// `evidence = 'main_red'` as a `host_fault` verdict but deliberately does
-/// not increment the mission's counted `gate_host_faults` halt counter — the
-/// 2026-12-01 incident had 19 such verdicts in a row with no alert — so they
-/// are counted here and split out as `main_reds` vs `other_host_faults`.
-/// Only missions still `open`/`active` are returned; a finished/dropped
-/// mission's run vanishes and its open alert clears. The threshold is applied
-/// by the alert step from `Settings.host_fault_streak` (a hardcoded default,
-/// no env knob), so the read returns every trailing run with its exact count
-/// and stable run identity (`first_event`).
+/// `evidence = 'main_red'` as a `host_fault` verdict but increments no
+/// mission counter: plain `gate_host_faults` counts toward no halt (the
+/// `HALT_AFTER = 3` halt applies only to rejections/aborts), and the
+/// `main_red` path drives neither backoff escalation nor the base-
+/// disagreement alert — the 2026-12-01 incident had 19 such verdicts in a
+/// row with no alert — so they are counted here and split out as
+/// `main_reds` vs `other_host_faults`. Only missions still `open`/`active`
+/// enter the `gated` CTE (the state filter is applied there, before
+/// windowing, so a closed mission's history is never segmented); a
+/// finished/dropped mission's run vanishes and its open alert clears. The
+/// threshold is applied by the alert step from
+/// `Settings.host_fault_streak` (a hardcoded default of 5, no env knob), so
+/// the read returns every trailing run with its exact count and stable run
+/// identity (`first_event`).
 pub(crate) const HOST_FAULT_STREAKS: &str = r"
 with gated as (
   select e.id as event_id,
@@ -643,9 +662,12 @@ with gated as (
     from spawn_events e
     join mission_tasks k
       on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id'
+    join mission_missions m
+      on m.id = k.mission_id
    where e.session_id = 'session_control'
      and e.event_name = 'control.recorded'
      and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+     and m.state in ('open', 'active')
 ),
 numbered as (
   select g.*,
@@ -681,9 +703,7 @@ select jsonb_build_object('streaks', coalesce((
            'task_ids', r.task_ids
          ) order by r.mission)
     from runs r
-    join mission_missions m on m.id = r.mission
    where r.last_event = (select max(g.event_id) from gated g where g.mission = r.mission)
-     and m.state in ('open', 'active')
 ), '[]'::jsonb)) as payload";
 
 /// The deploys' `deploy.finished` records after the event `$1` and up to

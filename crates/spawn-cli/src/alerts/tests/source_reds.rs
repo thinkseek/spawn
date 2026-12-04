@@ -1,6 +1,8 @@
 //! Pure fold tests for `source_main_red`: fire at the first ledger reading,
 //! stable episode key, bounded text/evidence, in-place update on movement,
-//! clear when the ledger row is gone, and restart/judgement semantics.
+//! clear when the ledger row is gone, key-based stale-episode clear when a
+//! same-source new episode appears after a missed green pass, and
+//! restart/judgement semantics.
 //! The through-store SQL wiring is covered in
 //! `crates/spawn-postgres/tests/alert_reds.rs`.
 
@@ -266,7 +268,147 @@ fn an_owner_judged_episode_key_is_never_refired() {
 }
 
 #[test]
-fn a_new_episode_after_green_uses_a_new_since_key_and_fires() {
+fn a_new_episode_clears_the_stale_open_old_key_and_fires_the_new_key_same_pass() {
+    // R1 review B1 regression: the old episode key must be seeded OPEN, as
+    // `alert_rows()` restores it after a restart — NOT already `cleared`
+    // (the previous fixture seeded it past the defect and never exercised
+    // the stale-key clear). The real incident shape: red(T1) -> green ->
+    // red(T2), but the pass that would have seen the green deletion was
+    // missed (restart during deploy / failed read tick), so the first
+    // reading after restart lists only T2 while the store still holds T1
+    // open. Key-based reconciliation must Clear T1 and Fire T2 in the
+    // same pass; source-only reconciliation left T1 open and stacked two
+    // critical alerts for one source.
+    let mut monitor = Monitor::with(settings());
+    let old_key = fire_key();
+    monitor.known.insert(
+        old_key.clone(),
+        Row {
+            kind: "source_main_red".to_string(),
+            subject: SOURCE.to_string(),
+            state: "open".to_string(),
+            evidence: json!({
+                "source": SOURCE,
+                "main": "6d8e10cbc0000000000000000000000000000000",
+                "scenario": "check-tests.sh",
+                "since_ms": SINCE,
+                "failure_count": 21,
+                "failure_names": ["alpha_test", "beta_test", "gamma_test", "delta_test", "epsilon_test"],
+                "failure_classes": ["ClassA", "ClassB"],
+                "missions": [3],
+                "reading_ms": T0 + 30_000,
+            }),
+            fired_event_id: 77,
+            fired_at_ms: T0 + 30_000,
+        },
+    );
+
+    // A later red episode: the fold starts a fresh ledger row with a new
+    // since_ms (the old row was deleted by source.main_green).
+    let new_since = T0 + 200 * 3_600_000;
+    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let mut new_red = red_row();
+    new_red["since_ms"] = json!(new_since);
+    new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
+
+    let events = read(&mut monitor, new_since + 30_000, &reading(&[new_red]));
+
+    // Exactly two decisions, in reconciliation order: the stale open key
+    // clears first, then the new episode fires.
+    assert_eq!(
+        events.len(),
+        2,
+        "same pass must Clear old + Fire new: {events:?}"
+    );
+    match &events[0] {
+        Event::Clear { key, evidence } => {
+            assert_eq!(key, &old_key, "the stale T1 episode must clear");
+            assert_eq!(evidence["source"], SOURCE);
+            assert_eq!(evidence["red"], false);
+            assert_eq!(evidence["reading_ms"], new_since + 30_000);
+        }
+        other => panic!("first event must be the stale-episode Clear: {other:?}"),
+    }
+    match &events[1] {
+        Event::Fire {
+            key, kind, subject, ..
+        } => {
+            assert_eq!(key, &new_key, "the T2 episode must fire");
+            assert_eq!(*kind, "source_main_red");
+            assert_eq!(subject, SOURCE);
+        }
+        other => panic!("second event must be the new-episode Fire: {other:?}"),
+    }
+    assert_eq!(
+        super::fires(&events).as_slice(),
+        std::slice::from_ref(&new_key)
+    );
+
+    // The commit simulation mirrors the store fold: T1 is now cleared and
+    // T2 is the single open alert for the source.
+    assert!(
+        !monitor.is_open(&old_key),
+        "old episode must be closed after the pass"
+    );
+    assert!(
+        monitor.is_open(&new_key),
+        "new episode must be open after the pass"
+    );
+    assert_eq!(monitor.known[&old_key].state, "cleared");
+    assert_eq!(monitor.known[&new_key].state, "open");
+}
+
+#[test]
+fn a_missed_green_pass_two_reads_reproduce_the_stale_episode() {
+    // Faithful two-pass reproduction through the real `read`/`commit`
+    // helpers: pass 1 fires and commits T1 as an open row (fired_event_id
+    // 1, evidence carrying the T1 reading time); pass 2 sees only the T2
+    // episode with NO intervening empty/green reading — the restart or
+    // failed-tick path. This is the same defect as the seeded test above,
+    // but the old open row is created by the production fold itself rather
+    // than by a hand-built fixture.
+    let mut monitor = Monitor::with(settings());
+    let t1 = read(&mut monitor, T0 + 30_000, &reading(&[red_row()]));
+    assert_eq!(super::fires(&t1), [fire_key()]);
+    assert!(monitor.is_open(&fire_key()));
+
+    let new_since = T0 + 200 * 3_600_000;
+    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let mut new_red = red_row();
+    new_red["since_ms"] = json!(new_since);
+    new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
+
+    let t2 = read(
+        &mut monitor,
+        new_since + 30_000,
+        &reading(std::slice::from_ref(&new_red)),
+    );
+    assert_eq!(t2.len(), 2, "pass 2 must Clear T1 and Fire T2: {t2:?}");
+    assert!(
+        matches!(&t2[0], Event::Clear { key, .. } if key == &fire_key()),
+        "T1 must clear in pass 2: {t2:?}"
+    );
+    assert!(
+        matches!(&t2[1], Event::Fire { key, .. } if key == &new_key),
+        "T2 must fire in pass 2: {t2:?}"
+    );
+    assert!(!monitor.is_open(&fire_key()));
+    assert!(monitor.is_open(&new_key));
+
+    // A repeat of the T2 reading is a no-op and must not clear anything.
+    let repeat = read(
+        &mut monitor,
+        new_since + 60_000,
+        &reading(std::slice::from_ref(&new_red)),
+    );
+    assert!(repeat.is_empty(), "T2 repeat must be quiet: {repeat:?}");
+}
+
+#[test]
+fn an_owner_cleared_old_episode_does_not_emit_a_redundant_clear() {
+    // Contrast with the open-seed regression: if the owner already judged
+    // the old episode (non-open row), the new episode still fires and no
+    // Clear is synthesized for the judged key.
     let mut monitor = Monitor::with(settings());
     let old_key = fire_key();
     monitor.known.insert(
@@ -280,15 +422,21 @@ fn a_new_episode_after_green_uses_a_new_since_key_and_fires() {
             fired_at_ms: T0 + 30_000,
         },
     );
-    // A later red episode: the fold starts a fresh ledger row with a new
-    // since_ms (the old row was deleted by source.main_green first).
-    let mut new_red = red_row();
     let new_since = T0 + 200 * 3_600_000;
+    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let mut new_red = red_row();
     new_red["since_ms"] = json!(new_since);
     new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
     let events = read(&mut monitor, new_since + 30_000, &reading(&[new_red]));
     assert_eq!(
-        super::fires(&events),
-        [format!("source_main_red:{SOURCE}:{new_since}")]
+        super::fires(&events).as_slice(),
+        std::slice::from_ref(&new_key)
     );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Clear { key, .. } if key == &old_key)),
+        "a judged old key must not produce another Clear: {events:?}"
+    );
+    assert!(monitor.is_open(&new_key));
 }

@@ -1,18 +1,22 @@
 //! `host_fault_streak`: one mission's trailing run of consecutive
 //! `task.gated` `host_fault` verdicts past the fixed backstop threshold.
 //! The integrator's red-main path records each believed `MainRed` as a
-//! `host_fault` verdict with evidence `main_red` but deliberately does not
-//! increment the mission's counted `gate_host_faults` halt counter (it is
-//! "not a verdict on the work"), so the ordinary halt-after-3 path never
-//! fires for a multi-day red main: the 2026-12-01 incident accumulated 19
-//! in a row with no alert in the 24 h stream. This reading reconstructs the
-//! trailing run per mission from the control stream and raises exactly one
-//! alert per run, keyed by mission and the run's first event id; count
-//! growth updates it in place, and a breaking verdict or a closed mission
-//! clears it. Mission level (not task level) is the chosen granularity: the
-//! red source is one shared root cause already named by
-//! `source_main_red`, and a red main can spin many tasks across missions, so
-//! task-level alerts would storm.
+//! `host_fault` verdict with evidence `main_red` and increments no mission
+//! counter: plain `gate_host_faults` "counts toward no halt"
+//! (`sql/schema.sql`), and `HALT_AFTER = 3` in `integrate.rs` applies only
+//! to consecutive `gate_rejections`/`gate_aborts` (the `mission_halted`
+//! path). Ordinary host faults instead drive doubling backoff and one
+//! supervisor escalation at `HOST_FAULT_ESCALATE_AT = 2`; a base that
+//! disagrees with itself alerts once at `BASE_DISAGREES_ALERT_AT = 3`.
+//! The `main_red` path advances neither counter and escalates not at all,
+//! so the 2026-12-01 incident accumulated 19 in a row with no alert in the
+//! 24 h stream. This reading reconstructs the trailing run per mission from
+//! the control stream and raises exactly one alert per run, keyed by mission
+//! and the run's first event id; count growth updates it in place, and a
+//! breaking verdict or a closed mission clears it. Mission level (not task
+//! level) is the chosen granularity: the red source is one shared root cause
+//! already named by `source_main_red`, and a red main can spin many tasks
+//! across missions, so task-level alerts would storm.
 
 use std::collections::BTreeSet;
 
@@ -143,9 +147,12 @@ fn streak_evidence(now: i64, threshold: u32, streak: &Value) -> Value {
 }
 
 /// The one-line backstop text: mission, exact consecutive count, the
-/// main-red vs other split (which cross-references `source_main_red`), the
-/// run's start and how long it has lasted at `now`, and the number of tasks
-/// it spun.
+/// main-red vs other split (which cross-references `source_main_red` only
+/// when the run actually contains main-red verdicts), the run's start and
+/// how long it has lasted at `now`, and the number of tasks it spun. When
+/// `main_reds == 0` there is no `source_main_red` alert to point at (the
+/// run is plain host/database/sandbox faults), so the tail instead directs
+/// the operator to the gate logs and the host-fault records.
 fn streak_text(now: i64, streak: &Value) -> String {
     let mission = streak["mission"].as_i64().unwrap_or_default();
     let count = streak["count"].as_i64().unwrap_or_default();
@@ -169,10 +176,20 @@ fn streak_text(now: i64, streak: &Value) -> String {
     } else {
         String::new()
     };
+    // The cross-reference is truthful only when the source_main_red kind
+    // can actually exist for this run: main_reds > 0 means the ledger has
+    // (or had) a red gate scenario. A pure other-fault run (cannot_judge,
+    // database crash, sandbox fault) has no such alert.
+    let pointer = if main_reds > 0 {
+        "; the source_main_red alert names the red scenario and its failing tests".to_string()
+    } else {
+        "; no source main is red on a gate scenario — inspect the gate logs and the \
+         host-fault verdict records for the underlying host or database fault"
+            .to_string()
+    };
     format!(
         "mission #{mission} has {count} consecutive host-fault gate verdicts ({breakdown}{tasks}) \
-         since {} UTC ({}): the factory is running but no candidate can be judged; the \
-         source_main_red alert names the red scenario and its failing tests",
+         since {} UTC ({}): the factory is running but no candidate can be judged{pointer}",
         time_text(first_ms),
         idle_words(now.saturating_sub(first_ms)),
     )
@@ -209,5 +226,40 @@ mod tests {
             "{mixed_text}"
         );
         assert!(!mixed_text.contains("across"), "{mixed_text}");
+        assert!(mixed_text.contains("source_main_red"), "{mixed_text}");
+    }
+
+    #[test]
+    fn the_text_without_main_reds_points_at_gate_logs_not_a_red_main_alert() {
+        // R1 review B2: a pure other-host-fault run (five cannot_judge /
+        // database-crash / sandbox faults) has main_reds == 0 and therefore
+        // no source_main_red alert; the old text still named one, which was
+        // misleading. The tail must point at the gate logs instead and must
+        // not mention the red-main kind.
+        let zero = json!({
+            "mission": 5, "count": 5, "first_event": 9500, "last_event": 9504,
+            "first_ms": 1_733_000_000_000_i64, "last_ms": 1_733_018_000_000_i64,
+            "main_reds": 0, "other_host_faults": 5,
+            "task_ids": ["task-1"],
+        });
+        let text = streak_text(1_733_018_000_000, &zero);
+        assert!(
+            text.contains("mission #5 has 5 consecutive host-fault gate verdicts"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(5 host-fault verdicts across 1 task)"),
+            "{text}"
+        );
+        assert!(text.contains("gate logs"), "{text}");
+        assert!(text.contains("host-fault verdict records"), "{text}");
+        assert!(
+            !text.contains("source_main_red"),
+            "no red-main alert exists for a zero-main-red run: {text}"
+        );
+        assert!(
+            !text.contains("red scenario and its failing tests"),
+            "{text}"
+        );
     }
 }
