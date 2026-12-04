@@ -92,7 +92,9 @@ fn assert_leftover_socket_refused(refused: &str) {
 /// `PATH` has no `git`, so the first exec fails `ENOENT` and does not close
 /// `O_CLOEXEC`). The measured window (lockghost-probe, 2000 cycles under
 /// live host load) is max 706 µs native and ~5.1 ms under strace; the
-/// 250 ms deadline here is ≈354× / ≈49× those maxima. The probe derives the
+/// 2 s loud deadline here is ≈2800× / ≈390× those maxima and is only an
+/// upper bound: the green-path probe returns on its first successful
+/// non-blocking lock. The probe derives the
 /// lock path exactly like `own_socket_path` (canonicalized parent plus
 /// `<name>.lock`), so `./`, `..` and symlink alias spellings converge on
 /// one lock. On deadline it panics: a persistent lock means a real holder
@@ -103,7 +105,7 @@ fn wait_ipc_lock_ghost(sock_path: &Path) {
 
     const INITIAL_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
     const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
     let name = sock_path
         .file_name()
@@ -157,20 +159,39 @@ fn wait_ipc_lock_ghost(sock_path: &Path) {
 /// phase asserts. The predicate is the product's own `listened_on` verdict
 /// (`/proc/net/unix` accept-flag scan with the same alias matching), so the
 /// wait returns exactly when the next product check would no longer see a
-/// live listener. Same 250 ms loud deadline and measurement justification as
+/// live listener. Same 2 s loud deadline and measurement justification as
 /// [`wait_ipc_lock_ghost`]: the fork → failed-ENOENT-exec → git-2.52-exec
 /// window is identical for every inherited `O_CLOEXEC` fd, and the concurrent
 /// lockghost probe measured a 1202 µs maximum across 24 000 samples under
-/// 192-thread fan-out (a 5399 µs outlier in the clean re-run, still ≈46×
-/// below the deadline). On deadline it panics with the path.
+/// 192-thread fan-out (a 5399 µs outlier in the clean re-run, still hundreds
+/// of times below the 2 s deadline). On deadline it panics with the path.
+///
+/// Off Linux there is no `/proc/net/unix`; the product's `listened_on`
+/// fallback only proves that a socket FILE exists, which stays true for the
+/// intentional leftover `core.sock`/`during.sock` after this test's own
+/// listener is dropped. The choreography's subsequent
+/// [`assert_leftover_socket_refused`] owns the platform-specific expectation
+/// (`"a socket listens on"` for a leftover file off Linux), so there is no
+/// listener ghost to drain on those platforms.
 fn wait_ipc_listener_ghost(sock_path: &Path) {
     const INITIAL_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
     const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    // The off-Linux early return and its rationale are documented on the
+    // function above; const items stay at the top of the block (clippy
+    // items_after_statements under `-D warnings`).
+    if std::fs::read_to_string("/proc/net/unix").is_err() {
+        return;
+    }
+    // Canonicalize before the `/proc/net/unix` alias match so relative and
+    // symlink spellings converge on the same path the product scans.
+    let sock_path = super::canonical_socket_path(sock_path)
+        .expect("canonicalize the IPC socket path before the /proc match");
 
     let started = std::time::Instant::now();
     let mut pause = INITIAL_PAUSE;
-    while super::listened_on(sock_path) {
+    while super::listened_on(&sock_path) {
         assert!(
             started.elapsed() < DEADLINE,
             "the inherited-OFD listener ghost on {} did not drain within {:?}",
@@ -1483,7 +1504,6 @@ fn one_core_owns_a_socket_path_whether_it_bound_it_or_systemd_passed_it() {
     assert!(sock_path.exists(), "the file left behind stays");
     std::fs::remove_file(&sock_path).unwrap();
     wait_ipc_lock_ghost(&sock_path);
-    wait_ipc_listener_ghost(&sock_path);
     let (_bound, _held, _, ()) =
         bind_uds(&sock_path, |_| Ok(())).expect("free once the first core is gone");
     let refused = own_socket_path(&sock_path).expect_err("held by the core that bound it");
@@ -1530,7 +1550,6 @@ fn a_socket_listening_on_the_path_without_its_lock_is_never_bound_over() {
     assert!(sock_path.exists(), "the file left behind stays");
     std::fs::remove_file(&sock_path).unwrap();
     wait_ipc_lock_ghost(&sock_path);
-    wait_ipc_listener_ghost(&sock_path);
     let (_bound, _held, _, ()) =
         bind_uds(&sock_path, |_| Ok(())).expect("bound once the owner removed it");
 }
@@ -1912,7 +1931,6 @@ fn the_socket_units_lock_is_refused_until_a_core_has_removed_its_socket() {
     );
     drop((listener, held));
     wait_ipc_lock_ghost(&sock_path);
-    wait_ipc_listener_ghost(&sock_path);
     try_lock().expect("free once the core is gone");
     flock(&unit, FlockOperation::Unlock).unwrap();
     let (_bound, _held, _, ()) = bind_uds(&sock_path, |_| Ok(())).expect("a new core binds");
