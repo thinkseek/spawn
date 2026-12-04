@@ -139,6 +139,7 @@ test("classifyCausalStatus pins the four-badge decision table", () => {
   // A single hard rejection on the active line is main_red.
   assert.equal(classifyCausalStatus({ taskState: "accepted", gateVerdicts: ["rejected"] }), "main_red");
   assert.equal(classifyCausalStatus({ alertKind: "scenario_red" }), "main_red");
+  assert.equal(classifyCausalStatus({ alertKind: "source_main_red" }), "main_red");
   assert.equal(classifyCausalStatus({ alertKind: "command_failed" }), "main_red");
   assert.equal(classifyCausalStatus({ alertKind: "deploy_failed" }), "main_red");
   assert.equal(classifyCausalStatus({ alertKind: "some_new_failure" }), "main_red");
@@ -160,6 +161,9 @@ test("classifyCausalStatus pins the four-badge decision table", () => {
   assert.equal(classifyCausalStatus({ alertKind: "mission_halted" }), "holding");
   assert.equal(classifyCausalStatus({ alertKind: "gate_base_disagrees" }), "holding");
   assert.equal(classifyCausalStatus({ alertKind: "source_away" }), "holding");
+  // The streak is a sustained owner stall; the `/host/` flaky regex must
+  // not classify the backstop alert as a transient host blip.
+  assert.equal(classifyCausalStatus({ alertKind: "host_fault_streak" }), "holding");
   assert.equal(classifyCausalStatus({ taskState: "cancelled" }), "holding");
 
   // Unknown/unclassifiable stays in the owner queue, never a false green.

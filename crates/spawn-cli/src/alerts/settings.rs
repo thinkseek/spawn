@@ -5,6 +5,18 @@ use std::path::PathBuf;
 
 use crate::config::env_value;
 
+/// Consecutive `task.gated` `host_fault` verdicts in one mission run before
+/// the `host_fault_streak` backstop alert fires. Hardcoded on purpose: the
+/// Owner direction is to cut alert configuration surface, and this is a
+/// safety-net count (not a tuning knob) — the integrator's counted
+/// plain-fault halt is `HALT_AFTER = 3`, while the uncounted `main_red`
+/// path that hid the 2026-12-01 19-verdict stall never reaches that halt.
+/// Five wakes someone at the fifth verdict (~15 h into the measured
+/// cadence) instead of the nineteenth (~69.5 h). Tests inject other values
+/// through the `Settings` literal; no `SPAWN_ALERT_*` env reader exists for
+/// it (ADR-013).
+pub(crate) const DEFAULT_HOST_FAULT_STREAK: u32 = 5;
+
 /// The thresholds, bounds and paths the step runs with (`SPAWN_ALERT_*`).
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
@@ -100,6 +112,10 @@ pub(crate) struct Settings {
     /// tails (`SPAWN_SERVER_ERRORS_LOG`; the core helper's per-user default
     /// state path when the variable is unset).
     pub(crate) server_error_log: Option<PathBuf>,
+    /// Consecutive `host_fault` gate verdicts in one mission run at which
+    /// `host_fault_streak` fires ([`DEFAULT_HOST_FAULT_STREAK`]); injected,
+    /// never read from the environment.
+    pub(crate) host_fault_streak: u32,
 }
 
 /// A database URL, which holds a password: never shown, not even by
@@ -213,6 +229,8 @@ impl Settings {
             // (`install_default`): trimmed `SPAWN_SERVER_ERRORS_LOG` or the
             // default `$HOME/.local/share/spawn-rsi/server-errors.jsonl`.
             server_error_log: spawn_core::server_error::resolve_spool_path(),
+            // Fixed safety-net threshold; deliberately no env knob.
+            host_fault_streak: DEFAULT_HOST_FAULT_STREAK,
         };
         (settings, warnings)
     }
