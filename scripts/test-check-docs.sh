@@ -629,6 +629,37 @@ case "$OUT" in
     ;;
 esac
 
+# Registering the tracked dangling symlink clears both wild-file and existence checks.
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" "web/src/dangling-wild.ts" <<'PY'
+import json
+import sys
+
+path, rel = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["features"][0]["files"].append(rel)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc0 "T30 registering tracked dangling symlink clears the finding"
+
+# Registering an untracked dangling symlink stays rejected as missing on disk.
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" "web/src/untracked-dangling.ts" <<'PY'
+import json
+import sys
+
+path, rel = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["features"][0]["files"].append(rel)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc1 "T30 registering untracked dangling symlink is rejected"
+expect_contains "T30 reports missing disk target for untracked symlink" "listed file does not exist on disk"
+
 # --- T31: unreadable directory inside scope fails closed (never silent skip) -
 if [ "$(id -u)" -ne 0 ]; then
   FIX=$(new_fixture)
