@@ -799,9 +799,19 @@ impl TerminalBridge {
         }
     }
 
+    /// Evicts any active bridge session currently registered under `node_name`,
+    /// preserving replay high-water marks.
+    pub fn evict_node_name(&self, node_name: &str) {
+        self.evict_node_name_inner(node_name, None);
+    }
+
     /// Evicts any active bridge session currently registered under `node_name`
     /// if its `node_id` differs from `keep_node_id`.
     pub fn evict_node_name_if_other(&self, node_name: &str, keep_node_id: &str) {
+        self.evict_node_name_inner(node_name, Some(keep_node_id));
+    }
+
+    fn evict_node_name_inner(&self, node_name: &str, keep_node_id: Option<&str>) {
         let evicted = {
             let mut reg = self
                 .inner
@@ -811,7 +821,7 @@ impl TerminalBridge {
             let Some(cur) = reg.sessions_by_name.get(node_name) else {
                 return;
             };
-            if cur.node_id == keep_node_id {
+            if keep_node_id.is_some_and(|keep| cur.node_id == keep) {
                 return;
             }
             reg.inventories.remove(node_name);

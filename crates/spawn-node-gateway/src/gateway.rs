@@ -341,27 +341,15 @@ impl Gateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn evict_displaced_bridge_sessions(
-        &self,
-        evicted_ids: Vec<String>,
-        node_name: Option<&str>,
-        keep_node_id: &str,
-    ) {
+    fn evict_enrolled_node(&self, node_id: &str, node_name: Option<&str>) {
+        let evicted_ids = self.keys.evict_by_id_or_name(node_id, node_name);
         for old_id in evicted_ids {
             self.terminal_bridge.evict_node(&old_id);
         }
+        self.terminal_bridge.evict_node(node_id);
         if let Some(name) = node_name {
-            self.terminal_bridge
-                .evict_node_name_if_other(name, keep_node_id);
+            self.terminal_bridge.evict_node_name(name);
         }
-    }
-
-    fn evict_superseded_node_name(&self, node_name: Option<&str>, keep_node_id: &str) {
-        let Some(name) = node_name else {
-            return;
-        };
-        let evicted_ids = self.keys.evict_by_name_except(name, keep_node_id);
-        self.evict_displaced_bridge_sessions(evicted_ids, Some(name), keep_node_id);
     }
 
     fn publish_verified_key(
@@ -374,7 +362,12 @@ impl Gateway {
         let evicted_ids =
             self.keys
                 .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned));
-        self.evict_displaced_bridge_sessions(evicted_ids, node_name, node_id);
+        for old_id in evicted_ids {
+            self.terminal_bridge.evict_node(&old_id);
+        }
+        if let Some(name) = node_name {
+            self.terminal_bridge.evict_node_name_if_other(name, node_id);
+        }
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -821,7 +814,7 @@ impl Gateway {
                 );
             }
             let node_name = enrolled.answer.get("name").and_then(Value::as_str);
-            self.evict_superseded_node_name(node_name, &envelope.node_id);
+            self.evict_enrolled_node(&envelope.node_id, node_name);
         }
         let answer = EnrollAnswer {
             v: VERSION,
@@ -988,7 +981,8 @@ impl Gateway {
             let (Some(key), true) = (verified, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
-            self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+            self.keys
+                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
             called
         };
         let answer = SpecAnswer {
@@ -1041,7 +1035,8 @@ impl Gateway {
             let (Some(key), true) = (verified, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
-            self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+            self.keys
+                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
             called
         };
         // The node's answer stays as it was; the usage only goes to the log.
@@ -1952,7 +1947,7 @@ mod tests {
 
         {
             let _enroll = gw.lock_enroll_auth();
-            gw.evict_superseded_node_name(Some("orb"), &new_id);
+            gw.evict_enrolled_node(&new_id, Some("orb"));
         }
 
         assert!(gw.keys.get(&old_id).is_none());
@@ -2030,7 +2025,7 @@ mod tests {
         gw.publish_verified_key(&"1".repeat(64), old_key, &"a".repeat(32), Some("orb"));
         {
             let _enroll = gw.lock_enroll_auth();
-            gw.evict_superseded_node_name(Some("orb"), &new_signer.node_id);
+            gw.evict_enrolled_node(&new_signer.node_id, Some("orb"));
         }
         assert!(gw.keys.get(&new_signer.node_id).is_none());
 
@@ -2046,31 +2041,7 @@ mod tests {
             ),
         ];
 
-        let (up_status, _, up_body) = send_signed_gateway_request(
-            addr,
-            &new_signer,
-            "/node/v1/terminal-bridge",
-            1,
-            &ws_headers,
-        );
-        assert_eq!(up_status, 409);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&up_body).unwrap()["error"].as_str(),
-            Some("beat_first")
-        );
-
-        let (man_status, _, man_body) = send_signed_gateway_request(
-            addr,
-            &new_signer,
-            "/node/v1/registry-manifest",
-            2,
-            &[("Connection", "close")],
-        );
-        assert_eq!(man_status, 409);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&man_body).unwrap()["error"].as_str(),
-            Some("beat_first")
-        );
+        assert_http_beat_first(addr, &new_signer, &ws_headers, 1);
 
         gw.publish_verified_key(
             &new_signer.node_id,
@@ -2081,6 +2052,122 @@ mod tests {
         let (ok_status, ok_head, _) = send_signed_gateway_request(
             addr,
             &new_signer,
+            "/node/v1/terminal-bridge",
+            3,
+            &ws_headers,
+        );
+        assert_eq!(ok_status, 101, "{ok_head}");
+
+        server.drain(Duration::from_secs(2));
+        gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_http_beat_first(
+        addr: std::net::SocketAddr,
+        signer: &spawn_node_proto::NodeSigner,
+        ws_headers: &[(&str, &str)],
+        seq_start: u64,
+    ) {
+        let (upgrade_status, _, upgrade_body) = send_signed_gateway_request(
+            addr,
+            signer,
+            "/node/v1/terminal-bridge",
+            seq_start,
+            ws_headers,
+        );
+        assert_eq!(upgrade_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&upgrade_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+
+        let (manifest_status, _, manifest_body) = send_signed_gateway_request(
+            addr,
+            signer,
+            "/node/v1/registry-manifest",
+            seq_start + 1,
+            &[("Connection", "close")],
+        );
+        assert_eq!(manifest_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&manifest_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+    }
+
+    #[test]
+    fn same_key_reenrollment_evicts_own_cache_and_session_until_next_beat() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway("same-key-reenroll");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+        let addr = server.addr();
+
+        let same_boot_signer = spawn_node_proto::NodeSigner::new(
+            SigningKey::from_seed(&[5u8; 32]).unwrap(),
+            &"a".repeat(32),
+        )
+        .unwrap();
+        let next_boot_signer = spawn_node_proto::NodeSigner::new(
+            SigningKey::from_seed(&[5u8; 32]).unwrap(),
+            &"b".repeat(32),
+        )
+        .unwrap();
+        let shared_pub = same_boot_signer.key.public_key();
+
+        gw.publish_verified_key(
+            &same_boot_signer.node_id,
+            shared_pub,
+            &same_boot_signer.boot_id,
+            Some("orb"),
+        );
+        let (gw_live, mut node_live) = UnixStream::pair().unwrap();
+        node_live
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_node(
+            &same_boot_signer.node_id,
+            &same_boot_signer.boot_id,
+            "orb",
+            Box::new(gw_live),
+            Vec::new(),
+        );
+
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_enrolled_node(&same_boot_signer.node_id, Some("orb"));
+        }
+        assert!(gw.keys.get(&same_boot_signer.node_id).is_none());
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(node_live.read(&mut eof_buf).unwrap_or(0), 0);
+
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let ws_headers = [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", ws_key.as_str()),
+            (
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            ),
+        ];
+        assert_http_beat_first(addr, &same_boot_signer, &ws_headers, 1);
+        assert_http_beat_first(addr, &next_boot_signer, &ws_headers, 1);
+
+        gw.publish_verified_key(
+            &next_boot_signer.node_id,
+            shared_pub,
+            &next_boot_signer.boot_id,
+            Some("orb"),
+        );
+        let (ok_status, ok_head, _) = send_signed_gateway_request(
+            addr,
+            &next_boot_signer,
             "/node/v1/terminal-bridge",
             3,
             &ws_headers,
