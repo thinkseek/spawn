@@ -596,14 +596,23 @@ mod tests {
             "{lines:?}"
         );
         // Task 10 waits for its backoff; task 11 succeeded and has no key.
-        let lines = dispatch_placements(&rows, true, t0, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11, 11], "{lines:?}");
+        let waiting = dispatch_placements(&rows, true, t0, &mut state, dispatch);
+        assert_eq!(*attempted.borrow(), vec![10, 11, 11], "{waiting:?}");
+        assert!(
+            waiting.is_empty(),
+            "a task waiting for its backoff is no failure to log: {waiting:?}"
+        );
         // Its key is its own: a revision of the same task is unaffected.
         assert!(state.is_due((10, 1), t0), "revision 1 of task 10 is due");
         // Past the backoff it is tried again.
         let later = t0 + Duration::from_mins(5);
-        let lines = dispatch_placements(&rows, true, later, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11, 11, 10, 11], "{lines:?}");
+        let retried = dispatch_placements(&rows, true, later, &mut state, dispatch);
+        assert_eq!(*attempted.borrow(), vec![10, 11, 11, 10, 11], "{retried:?}");
+        assert_eq!(retried.len(), 1, "{retried:?}");
+        assert!(
+            retried[0].contains("task 10") && retried[0].contains("consecutive failure 2"),
+            "{retried:?}"
+        );
     }
 
     #[test]

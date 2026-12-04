@@ -10612,7 +10612,7 @@ fn blockers_remove_a_placed_row(
     remote_mission: i64,
     session: &str,
 ) {
-    let blockers: [(&str, &str, &str); 6] = [
+    let blockers: [(&str, &str, &str); 5] = [
         (
             "paused",
             "update mission_missions set pause_event = spawn_now_ms() where id = $1",
@@ -10627,15 +10627,6 @@ fn blockers_remove_a_placed_row(
             "closed",
             "update mission_missions set state = 'done' where id = $1",
             "update mission_missions set state = 'open' where id = $1",
-        ),
-        (
-            "contracted",
-            "insert into coord_contracts
-                 (task, revision, mission, source, digest, contract, event, at_ms)
-             select k.id, 1, k.mission_id, 'source', 'sha256:' || repeat('0', 64),
-                    '{\"blocked\": \"contract\"}'::jsonb, 0, spawn_now_ms()
-               from mission_tasks k where k.mission_id = $1 and k.state = 'assigned'",
-            "delete from coord_contracts where mission = $1",
         ),
         (
             "publishing a return",
@@ -10682,8 +10673,8 @@ fn blockers_remove_a_placed_row(
 /// mission places on a node, oldest first, with the engine and model its
 /// own override or its graded preset names; it takes no task of a mission
 /// placed here, and every condition that makes a delivery wrong now
-/// (paused, halted, no longer open, a contract, an open return lock, a
-/// sibling of the session still being worked) removes it.
+/// (paused, halted, no longer open, an open return lock, a sibling of the
+/// session still being worked) removes it.
 #[test]
 fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task() {
     let (store, schema) = store("rj_placement_assigned_waiting");
@@ -10757,6 +10748,50 @@ fn remote_placement_assigned_waiting_takes_the_first_delivery_of_a_placed_task()
         1,
         "with no gate, an accepted sibling is done"
     );
+}
+
+/// CR R2: a contracted task its mission places on a node is among the
+/// first deliveries, never stranded. Both `spawn task assign
+/// --contract-file` and `spawn task contract` bind a contract while a task
+/// is `assigned`, and nothing on this host delivers a task placed on a
+/// node (`deliver::TaskRow::is_a_nodes_work`), so a query that skipped a
+/// contracted one would leave it assigned for ever. Its delivery carries
+/// the contract as its context pack and seals the handoff from what it
+/// returns (Phase 2A, `agent_jobs::dispatch`).
+#[test]
+fn a_contracted_task_placed_on_a_node_is_still_its_first_delivery() {
+    use common::coord::contract;
+
+    let (store, schema) = store("rj_placement_contracted");
+    let mut client = admin(&schema);
+    let (mission, task, _) = placed_mission(&store, &mut client, "remote", Some("remote"));
+    assert_eq!(
+        store
+            .remote_placement_assigned_waiting()
+            .expect("the waiting rows")
+            .len(),
+        1,
+        "the placed task waits for its first delivery"
+    );
+
+    store
+        .task_contract(&contract(task, mission, "/srv/acme", 1, &[]))
+        .expect("a contract taken while the task is assigned");
+    let contracts: i64 = sql_scalar(
+        &mut client,
+        "the task's contract revisions",
+        "select count(*) from coord_contracts where task = $1",
+        &[&task],
+    );
+    assert_eq!(contracts, 1, "the contract is recorded");
+
+    let rows = store
+        .remote_placement_assigned_waiting()
+        .expect("the waiting rows");
+    assert_eq!(rows.len(), 1, "a contract strands no placed task: {rows:?}");
+    assert_eq!(rows[0].task_id, task);
+    assert_eq!(rows[0].mission_id, mission);
+    assert_eq!(rows[0].revisions, 0, "still its first delivery");
 }
 
 /// R2 P1-3 CLI-half recheck predicate: `mission_remote_dispatch_open`
