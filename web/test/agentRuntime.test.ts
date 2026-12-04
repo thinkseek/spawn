@@ -137,6 +137,23 @@ import {
   type SnapshotLoadState,
   type TuiSnapshot,
 } from "../src/agentRuntime.ts";
+import {
+  AttachTicketHttpError,
+} from "../src/agentAttach.ts";
+import {
+  fetchGlobalAgents,
+  peekGlobalAgents,
+  postGlobalAgentAttachTicket,
+  sanitizeAgentsListForCache,
+} from "../src/agentRuntimeApi.ts";
+import { reportUnauthorizedStatus, setServeToken, subscribeAuthSync } from "../src/api.ts";
+import {
+  getLinkHealth,
+  recordReadCancel,
+  recordReadStart,
+  resetLinkHealthForTests,
+} from "../src/linkHealth.ts";
+import { SNAPSHOT_PREFIX, tokenScope } from "../src/snapshotCache.ts";
 import { classifyTokenRole, type SessionRole } from "../src/token.ts";
 
 function fakeResponse(
@@ -5560,5 +5577,315 @@ test("R3 R2-3: an abort landing while a deferred 401 body is read wins over onUn
     assert.equal(writeResult.ok, false);
     if (!writeResult.ok) assert.equal(writeResult.error.kind, "unauthorized");
     assert.equal(writeCalls, 1, "a live 401 write fires onUnauthorized exactly once");
+  }
+});
+
+test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secrets & evicts malformed payloads", async () => {
+  // 1. fetchAgentsWithFetch rejects stale auth epochs BEFORE writing etagCache or invoking onUnauthorized.
+  {
+    const etags = new Map<string, AgentEtagEntry<AgentsListResponse>>();
+    let current = true;
+    let unauthCalls = 0;
+
+    let release200: (() => void) | null = null;
+    const delayed200: AgentFetch = async () => {
+      await new Promise<void>((r) => {
+        release200 = r;
+      });
+      return fakeResponse(200, { agents: [], count: 0 }, { ETag: 'W/"stale-200"' });
+    };
+    const p200 = fetchAgentsWithFetch(delayed200, {}, false, {
+      etagCache: etags,
+      isCurrent: () => current,
+    });
+    await new Promise((r) => setImmediate(r));
+    current = false;
+    release200?.();
+    await assert.rejects(p200, (err: unknown) => err instanceof Error && err.name === "AbortError");
+    assert.equal(etags.size, 0, "stale epoch 200 must never write ETag cache");
+
+    current = true;
+    let release401: (() => void) | null = null;
+    const delayed401: AgentFetch = async () => {
+      await new Promise<void>((r) => {
+        release401 = r;
+      });
+      return fakeResponse(401, { error: "expired" });
+    };
+    const p401 = fetchAgentsWithFetch(delayed401, {}, false, {
+      isCurrent: () => current,
+      onUnauthorized: () => {
+        unauthCalls += 1;
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    current = false;
+    release401?.();
+    await assert.rejects(p401, (err: unknown) => err instanceof Error && err.name === "AbortError");
+    assert.equal(unauthCalls, 0, "stale epoch 401 must never invoke onUnauthorized");
+  }
+
+  // 2. sanitizeAgentsListForCache scrubs argv/labels/cwd/title/session/telemetry while keeping parseAgentsListResponse valid.
+  {
+    const rawWithSecrets = {
+      agents: [
+        {
+          address: "n252/w1",
+          machine: "n252",
+          name: "worker-one",
+          origin: {
+            kind: "spawn_managed" as const,
+            owner_session: "sess-1",
+            terminal_name: "w1",
+            workspace: "/secret/workspace",
+          },
+          state: { state: "live" as const },
+          cwd: "/home/secret/project",
+          title: "SECRET_TITLE_TOKEN",
+          argv: ["claude", "--token=super-secret"],
+          labels: { api_key: "sk-secret" },
+          cols: 120,
+          rows: 40,
+          agent: "claude",
+          agent_status: "working" as const,
+          session: { format: "claude_jsonl", path: "/secret/session.jsonl", resolved_at_ms: 1 },
+          telemetry: {
+            process_count: 1,
+            child_count: 0,
+            total_rss_kib: 1024,
+            active_command: "curl -H 'Authorization: Bearer secret'",
+            discovery_status: { status: "matched" as const },
+            session_bytes: 10,
+            session_mtime_ms: 1,
+          },
+          turn: 3,
+          keep: true,
+        },
+      ],
+      count: 1,
+    } satisfies AgentsListResponse;
+
+    const clean = sanitizeAgentsListForCache(rawWithSecrets);
+    const parsed = parseAgentsListResponse(clean);
+    assert.equal(parsed.agents.length, 1);
+    assert.equal(parsed.agents[0].address, "n252/w1");
+    assert.equal(
+      parsed.agents[0].origin.kind === "spawn_managed" ? parsed.agents[0].origin.workspace : "bad",
+      null,
+    );
+    assert.equal(parsed.agents[0].cwd, "");
+    assert.equal(parsed.agents[0].title, "");
+    assert.deepEqual(parsed.agents[0].argv, []);
+    assert.deepEqual(parsed.agents[0].labels, {});
+    assert.equal(parsed.agents[0].session, undefined);
+    assert.equal(parsed.agents[0].telemetry, undefined);
+  }
+
+  // 3. Browser wrapper: malformed sessionStorage snapshot with null item is discarded fail-closed,
+  // and stale token A response never writes cache or telemetry after switching to token B.
+  {
+    const storageMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+    try {
+      setServeToken("token-alpha");
+      const mockStorage = {
+        get length() {
+          return storageMap.size;
+        },
+        key: (idx: number) => [...storageMap.keys()][idx] ?? null,
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => void storageMap.set(k, v),
+        removeItem: (k: string) => void storageMap.delete(k),
+      };
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: { sessionStorage: mockStorage },
+      });
+
+      const malformedKey = `${SNAPSHOT_PREFIX}${tokenScope("token-alpha")}:/api/agents`;
+      storageMap.set(
+        malformedKey,
+        JSON.stringify({
+          url: "/api/agents",
+          etag: 'W/"bad"',
+          raw: { agents: [null], count: 1 },
+          savedAtMs: Date.now(),
+        }),
+      );
+      assert.equal(peekGlobalAgents(), null, "malformed cached entry fails closed");
+      assert.equal(storageMap.has(malformedKey), false, "malformed cached entry is evicted from storage");
+
+      resetLinkHealthForTests(true);
+      let releaseDelayed: (() => void) | null = null;
+      globalThis.fetch = (async () => {
+        await new Promise<void>((r) => {
+          releaseDelayed = r;
+        });
+        return new Response(JSON.stringify({ agents: [], count: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: 'W/"from-alpha"' },
+        });
+      }) as typeof fetch;
+
+      const ac = new AbortController();
+      const pendingAlpha = fetchGlobalAgents(false, ac.signal);
+      await new Promise((r) => setImmediate(r));
+      setServeToken("token-beta");
+      releaseDelayed?.();
+      await assert.rejects(pendingAlpha, (err: unknown) => err instanceof Error && err.name === "AbortError");
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "delayed alpha response never writes into beta storage scope",
+      );
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 4. Same-epoch 401 unauthorized clears cacheGeneration and invalidates in-flight reads.
+      let releaseAfter401: (() => void) | null = null;
+      globalThis.fetch = (async () => {
+        await new Promise<void>((r) => {
+          releaseAfter401 = r;
+        });
+        return new Response(
+          JSON.stringify({
+            agents: [],
+            count: 0,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", ETag: 'W/"late-200"' },
+          },
+        );
+      }) as typeof fetch;
+
+      const ac401 = new AbortController();
+      const pendingBefore401 = fetchGlobalAgents(false, ac401.signal);
+      await new Promise((r) => setImmediate(r));
+      reportUnauthorizedStatus(401);
+      releaseAfter401?.();
+      await assert.rejects(
+        pendingBefore401,
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(peekGlobalAgents(), null, "late 200 after 401 never repopulates memory cache");
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "late 200 after 401 never writes sessionStorage",
+      );
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 5. 401 clears persisted /api/agents from sessionStorage so peekGlobalAgents() is immediately null.
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ agents: [], count: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: 'W/"populated"' },
+        })) as typeof fetch;
+      const populated = await fetchGlobalAgents(false, new AbortController().signal);
+      assert.equal(populated.ok, true);
+      assert.notEqual(peekGlobalAgents(), null);
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        true,
+      );
+      reportUnauthorizedStatus(401);
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "401 removes /api/agents from sessionStorage",
+      );
+      assert.equal(peekGlobalAgents(), null, "peekGlobalAgents returns null immediately after 401");
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 6. Reset landing between getAgentJson returning and fetchGlobalAgents resuming decrements inFlight once.
+      resetLinkHealthForTests(true);
+      recordReadStart();
+      assert.equal(getLinkHealth().inFlight, 1);
+      globalThis.fetch = (async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: 'W/"race-200"' }),
+          async json() {
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                reportUnauthorizedStatus(401);
+              });
+            });
+            return { agents: [], count: 0 };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        }) as unknown as Response) as typeof fetch;
+
+      await assert.rejects(
+        fetchGlobalAgents(false, new AbortController().signal),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(
+        getLinkHealth().inFlight,
+        1,
+        "reset race during fetchGlobalAgents settlement must decrement inFlight only once",
+      );
+      recordReadCancel();
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 7. postGlobalAgentAttachTicket own 401 surfaces AttachTicketHttpError(401) and notifies unauthorized;
+      // stale 401 after token swap aborts without notifying unauthorized.
+      const unauthEvents: string[] = [];
+      const unsub = subscribeAuthSync((ev) => unauthEvents.push(ev.kind));
+      try {
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ error: "token expired" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          })) as typeof fetch;
+        await assert.rejects(
+          postGlobalAgentAttachTicket("t1"),
+          (err: unknown) =>
+            err instanceof AttachTicketHttpError && err.status === 401,
+        );
+        assert.deepEqual(unauthEvents, ["unauthorized"]);
+
+        unauthEvents.length = 0;
+        let releaseStaleAttach: (() => void) | null = null;
+        globalThis.fetch = (async () => {
+          await new Promise<void>((r) => {
+            releaseStaleAttach = r;
+          });
+          return new Response(JSON.stringify({ error: "stale 401" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }) as typeof fetch;
+        const staleAttach = postGlobalAgentAttachTicket("t1");
+        await new Promise((r) => setImmediate(r));
+        setServeToken("token-gamma");
+        releaseStaleAttach?.();
+        await assert.rejects(
+          staleAttach,
+          (err: unknown) => err instanceof Error && err.name === "AbortError",
+        );
+        assert.deepEqual(unauthEvents, [], "stale attach-ticket 401 must not emit unauthorized");
+      } finally {
+        unsub();
+      }
+    } finally {
+      setServeToken(null);
+      resetLinkHealthForTests(true);
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.defineProperty(globalThis, "window", {
+          configurable: true,
+          writable: true,
+          value: prevWindow,
+        });
+      }
+      globalThis.fetch = prevFetch;
+    }
   }
 });

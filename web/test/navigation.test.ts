@@ -298,3 +298,22 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
   assert.match(composer, /"离线待发送", "Offline, will send"/);
   assert.equal((sidebar.match(/"发消息给主控", "Message Master"\)\}<\/span>/g) ?? []).length, 1, "only the desktop rail's labelled Master button");
 });
+
+test("#/terminal standalone route and #/hardware?node= deep links round-trip cleanly", () => {
+  assert.equal(
+    NAV_ENTRIES.some((entry) => (entry.id as string) === "terminal"),
+    false,
+    "standalone terminal stays unlisted outside primary/secondary nav",
+  );
+  assert.deepEqual(routeFromHash("#/terminal"), { view: "terminal", detail: null });
+  assert.equal(hashFor({ view: "terminal", detail: null }), "#/terminal");
+
+  assert.deepEqual(routeFromHash("#/terminal/n252%2Fw1"), { view: "terminal", detail: "n252/w1" });
+  assert.deepEqual(routeFromHash("#/terminal/n252/w1"), { view: "terminal", detail: "n252/w1" });
+  assert.equal(hashFor({ view: "terminal", detail: "n252/w1" }), "#/terminal/n252%2Fw1");
+
+  assert.deepEqual(routeFromHash("#/hardware"), { view: "hardware", detail: null });
+  assert.equal(hashFor({ view: "hardware", detail: null }), "#/hardware");
+  assert.deepEqual(routeFromHash("#/hardware?node=n252"), { view: "hardware", detail: "n252" });
+  assert.equal(hashFor({ view: "hardware", detail: "n252" }), "#/hardware?node=n252");
+});

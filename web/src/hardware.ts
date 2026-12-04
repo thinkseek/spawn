@@ -230,7 +230,9 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
   for (const item of root.nodes) {
     const n = obj(item);
     const name = txt(n?.name);
-    if (!n || !name) continue;
+    if (!n || !name) {
+      throw new Error("not a valid hardware telemetry payload: malformed node entry");
+    }
     const rawKind = txt(n.kind);
     const kind: HardwareNodeKind =
       rawKind === "node-p1" || rawKind === "control-plane" ? rawKind : "node-v1";
@@ -272,7 +274,9 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
   for (const item of root.series) {
     const pt = obj(item);
     const atMs = num(pt?.at_ms);
-    if (!pt || atMs === null) continue;
+    if (!pt || atMs === null) {
+      throw new Error("not a valid hardware telemetry payload: malformed series entry");
+    }
     series.push({
       at_ms: atMs,
       cpu_pct: num(pt.cpu_pct),
@@ -289,6 +293,9 @@ export function normalizeHardware(raw: unknown): HardwareResponse {
     });
   }
 
+  if (root.summary !== undefined && !obj(root.summary)) {
+    throw new Error("not a valid hardware telemetry payload: malformed summary");
+  }
   const sum = obj(root.summary) ?? {};
   return {
     generated_at_ms: num(root.generated_at_ms),
