@@ -560,12 +560,76 @@ fn validate_unix_socket_source(path: &Path) -> Result<(PathBuf, std::fs::Metadat
     Ok((normalized, metadata))
 }
 
+/// Kernel overflow uid reported for uids unmapped inside a user namespace.
+///
+/// An unprivileged bubblewrap enters a user namespace whose uid map covers
+/// only the invoking user; host inodes owned by unmapped uids (notably host
+/// root on the read-only root bind) then stat as the kernel overflow uid,
+/// normally `65534` (the value of `/proc/sys/kernel/overflowuid`). The value
+/// is read from the kernel interface so the check tracks the host rather than
+/// a hard-coded guess; the fallback is the kernel's compiled-in default. This
+/// is a system fact read at validation time, never a test-only environment
+/// seam (ADR-013).
+#[cfg(unix)]
+fn kernel_overflow_uid() -> u32 {
+    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(65534)
+}
+
+/// Whether an ancestor directory's owner is a trusted principal for a pinned
+/// mount source.
+///
+/// Trusted owners are:
+/// - uid `0` (root) on a normal host;
+/// - the pinned source's own owner (`leaf_uid`), i.e. the gate/test user that
+///   created the scratch chain;
+/// - the kernel overflow uid **only at the filesystem root `/`**. In the
+///   gate's unprivileged bwrap the terminal `/` is the bind-mounted host root
+///   whose host-root owner is absent from the namespace uid map and therefore
+///   appears as the overflow uid (ledger shape: `uid=65534, source uid=501`
+///   at path `/`). The exemption is deliberately limited to `/`: a real
+///   directory owned by `nobody`/overflow on the host is not a trusted owner,
+///   and every lower ancestor in the gate topology is a gate-private temp bind
+///   or a test-created directory owned by the run uid.
+#[cfg(unix)]
+fn ancestor_owner_is_trusted(path: &Path, uid: u32, leaf_uid: u32, overflow_uid: u32) -> bool {
+    uid == 0 || uid == leaf_uid || (path.as_os_str() == "/" && uid == overflow_uid)
+}
+
+/// Whether a group/other-writable ancestor is still safe against entry swaps.
+///
+/// The ancestor checks exist because an actor who can write a directory in the
+/// chain could rename or replace the pinned mount source and make the sandbox
+/// bind an attacker-controlled inode. The exact mitigation for a
+/// world-writable directory is the sticky bit (`S_ISVTX`, `0o1000`, the
+/// `/tmp`/`/var/tmp` pattern): in a sticky directory only the entry owner, the
+/// directory owner, or `CAP_FOWNER` may rename or unlink an entry, so a third
+/// party cannot swap a source it does not own. A group/other-writable
+/// directory WITHOUT the sticky bit (modes `0o0777`, `0o0775`, `0o0770`,
+/// ...) lets any writer swap entries and is refused at every tier, including
+/// the immediate parent of the pinned source.
+#[cfg(unix)]
+fn writable_ancestor_is_sticky_safe(mode: u32) -> bool {
+    (mode & 0o022) == 0 || (mode & 0o1000) != 0
+}
+
 /// Validate the full trusted ancestor chain of a pinned mount source.
 ///
 /// Every ancestor must be a real directory whose canonical path equals its
-/// lexical path. The immediate parent must be root/source-owner owned and not
-/// group/other writable. Higher ancestors allow only the root-owned sticky
-/// directory exception (the `/tmp` pattern).
+/// lexical path (no symlink component). At every tier the directory must be
+/// owned by root or the pinned source owner, with the narrow user-namespace
+/// overflow-uid exception at `/` (see [`ancestor_owner_is_trusted`]); and any
+/// group/other-write permission bits are accepted only when the sticky bit is
+/// set (see [`writable_ancestor_is_sticky_safe`]).
+///
+/// These rules are the launch boundary against a swapped mount source:
+/// symlink components are rejected outright; non-sticky writable ancestors are
+/// refused at every tier; and sticky world-writable temp roots (`/tmp`,
+/// `/var/tmp`, or a gate-private sticky scratch root, regardless of their
+/// owner) are accepted because sticky semantics block third-party entry
+/// replacement.
 pub(super) fn validate_trusted_ancestor_chain(
     leaf: &Path,
     leaf_meta: &std::fs::Metadata,
@@ -574,10 +638,10 @@ pub(super) fn validate_trusted_ancestor_chain(
     {
         use std::os::unix::fs::MetadataExt;
         let leaf_uid = leaf_meta.uid();
+        let overflow_uid = kernel_overflow_uid();
         let mut current = leaf
             .parent()
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-        let mut immediate = true;
         loop {
             let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
                 invalid_path(
@@ -607,49 +671,30 @@ pub(super) fn validate_trusted_ancestor_chain(
                     ),
                 ));
             }
-            if immediate {
-                if metadata.uid() != 0 && metadata.uid() != leaf_uid {
-                    return Err(invalid_path(
-                        &current,
-                        format!(
-                            "immediate parent of the pinned source must be owned by root or the \
-                             source owner (parent uid={}, source uid={leaf_uid})",
-                            metadata.uid()
-                        ),
-                    ));
-                }
-                if metadata.mode() & 0o022 != 0 {
-                    return Err(invalid_path(
-                        &current,
-                        format!(
-                            "immediate parent of the pinned source is group/other-writable \
-                             (mode {:04o}); an attacker could swap the mount source",
-                            metadata.mode() & 0o7777
-                        ),
-                    ));
-                }
-            } else if metadata.uid() != 0 && metadata.uid() != leaf_uid {
+            let mode = metadata.mode();
+            if !ancestor_owner_is_trusted(&current, metadata.uid(), leaf_uid, overflow_uid) {
                 return Err(invalid_path(
                     &current,
                     format!(
-                        "ancestor directory must be owned by root or the source owner \
-                         (uid={}, source uid={leaf_uid})",
+                        "ancestor directory must be owned by root or the pinned source owner \
+                         (directory uid={}, source uid={leaf_uid}); the kernel overflow uid \
+                         ({overflow_uid}) is accepted as an unmapped namespace root only at `/`",
                         metadata.uid()
                     ),
                 ));
-            } else if metadata.mode() & 0o022 != 0
-                && !(metadata.uid() == 0 && metadata.mode() & 0o1000 != 0)
-            {
+            }
+            if !writable_ancestor_is_sticky_safe(mode) {
                 return Err(invalid_path(
                     &current,
                     format!(
                         "ancestor directory is group/other-writable (mode {:04o}) without the \
-                         root-owned sticky bit (the /tmp pattern); refuse the pinned mount source",
-                        metadata.mode() & 0o7777
+                         sticky bit (0o1000); in a non-sticky writable directory any user can \
+                         rename or replace the pinned mount source, so the chain is refused \
+                         (sticky world-writable roots such as /tmp and /var/tmp are accepted)",
+                        mode & 0o7777
                     ),
                 ));
             }
-            immediate = false;
             if current.as_os_str() == "/" {
                 break;
             }
@@ -1237,6 +1282,190 @@ mod wire_tests {
             err.to_string()
                 .contains("pinned UnixSocket source is no longer a Unix domain socket"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn sticky_mode_rule_accepts_sticky_writable_and_rejects_plain_writable() {
+        // No group/other write bits: the mode rule is satisfied.
+        for mode in [0o755, 0o700, 0o444, 0o750, 0o711, 0o644] {
+            assert!(
+                writable_ancestor_is_sticky_safe(mode),
+                "mode {mode:04o} has no group/other-write bits and must pass"
+            );
+        }
+        // Group/other-writable WITH the sticky bit: the /tmp and /var/tmp
+        // pattern; sticky blocks third-party entry replacement at every tier.
+        for mode in [0o1777, 0o1775, 0o1770, 0o1666] {
+            assert!(
+                writable_ancestor_is_sticky_safe(mode),
+                "sticky bit must make writable mode {mode:04o} safe"
+            );
+        }
+        // Group/other-writable WITHOUT sticky: any writer can swap entries.
+        for mode in [0o0777, 0o0775, 0o0770, 0o0666, 0o0722] {
+            assert!(
+                !writable_ancestor_is_sticky_safe(mode),
+                "non-sticky writable mode {mode:04o} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_uid_is_trusted_only_at_filesystem_root() {
+        let overflow = 65534;
+        let leaf_uid = 1000;
+        // Root and the pinned source owner are always trusted.
+        assert!(ancestor_owner_is_trusted(
+            Path::new("/"),
+            0,
+            leaf_uid,
+            overflow
+        ));
+        assert!(ancestor_owner_is_trusted(
+            Path::new("/tmp"),
+            leaf_uid,
+            leaf_uid,
+            overflow
+        ));
+        assert!(ancestor_owner_is_trusted(
+            Path::new("/tmp/x"),
+            1000,
+            leaf_uid,
+            overflow
+        ));
+        // The namespace overflow uid at `/` is the unmapped bind-mounted host
+        // root (the gate red shape): accepted.
+        assert!(ancestor_owner_is_trusted(
+            Path::new("/"),
+            overflow,
+            leaf_uid,
+            overflow
+        ));
+        // The same overflow uid at any other ancestor is NOT trusted: a real
+        // nobody-owned directory on the host must still fail closed.
+        assert!(!ancestor_owner_is_trusted(
+            Path::new("/tmp"),
+            overflow,
+            leaf_uid,
+            overflow
+        ));
+        assert!(!ancestor_owner_is_trusted(
+            Path::new("/var/tmp"),
+            overflow,
+            leaf_uid,
+            overflow
+        ));
+        assert!(!ancestor_owner_is_trusted(
+            Path::new("/data01/x"),
+            overflow,
+            leaf_uid,
+            overflow
+        ));
+        // An unrelated ordinary uid is never trusted, even at `/`.
+        assert!(!ancestor_owner_is_trusted(
+            Path::new("/"),
+            501,
+            leaf_uid,
+            overflow
+        ));
+        assert!(!ancestor_owner_is_trusted(
+            Path::new("/tmp"),
+            501,
+            leaf_uid,
+            overflow
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_overflow_uid_reads_a_usable_uid() {
+        let uid = kernel_overflow_uid();
+        assert!(uid >= 1, "overflow uid must be a real uid, got {uid}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sticky_world_writable_ancestor_chain_validates_at_every_tier() {
+        use std::os::unix::fs::PermissionsExt;
+        // A scratch root that is itself a user-owned 1777 sticky directory:
+        // the owner-independent analogue of root-owned /tmp (the remote red
+        // also had gate-user-owned sticky scratch roots under a long TMPDIR).
+        let root = crate::Scratch::new_in(
+            &std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir"),
+            "spawn-wire-sticky-accept",
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777))
+            .expect("chmod sticky scratch root");
+
+        // The sticky root is the IMMEDIATE parent of the pinned 0444 mask.
+        let immediate_mask = empty_mask(root.path(), "empty");
+        validate_mask_file_checked(&immediate_mask)
+            .expect("a sticky world-writable immediate parent must be accepted");
+
+        // The same sticky root is a HIGHER ancestor behind a normal chain.
+        let deep = root.path().join("nested").join("deeper");
+        std::fs::create_dir_all(&deep).expect("deep chain");
+        let deep_mask = empty_mask(&deep, "empty");
+        validate_mask_file_checked(&deep_mask)
+            .expect("a sticky world-writable higher ancestor must be accepted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_sticky_world_writable_immediate_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // Mandatory narrow negative: a world-writable NON-sticky immediate
+        // parent (mode 0777) must be refused even though it is owned by the
+        // source user (so the owner rule cannot excuse it).
+        let root = crate::Scratch::new_in(
+            &std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir"),
+            "spawn-wire-nonsticky-refuse",
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o0777))
+            .expect("chmod non-sticky writable scratch root");
+        let mask = empty_mask(root.path(), "empty");
+        let err = validate_mask_file_checked(&mask)
+            .expect_err("a 0777 non-sticky immediate parent must be refused");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("sticky bit"),
+            "refusal must state the real sticky-bit rule: {rendered}"
+        );
+        assert!(
+            rendered.contains("0777"),
+            "diagnostic must name the offending mode: {rendered}"
+        );
+        assert!(matches!(err, WireError::InvalidPath { .. }), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_sticky_world_writable_higher_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // The same refusal must hold at a higher tier: the bug's original
+        // message family was the higher-ancestor mode check.
+        let root = crate::Scratch::new_in(
+            &std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir"),
+            "spawn-wire-nonsticky-higher",
+        );
+        let bad = root.path().join("bad-ancestor");
+        std::fs::create_dir(&bad).expect("bad ancestor");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o0777))
+            .expect("chmod non-sticky writable higher ancestor");
+        let inside = bad.join("chain");
+        std::fs::create_dir_all(&inside).expect("chain under bad ancestor");
+        let mask = empty_mask(&inside, "empty");
+        let err = validate_mask_file_checked(&mask)
+            .expect_err("a 0777 non-sticky higher ancestor must be refused");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("sticky bit") && rendered.contains("0777"),
+            "refusal must name the sticky rule and mode: {rendered}"
+        );
+        assert!(
+            rendered.contains("bad-ancestor"),
+            "the error must name the offending ancestor path: {rendered}"
         );
     }
 
