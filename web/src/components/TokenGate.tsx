@@ -398,7 +398,7 @@ export function TokenGate({
 
               {statusNote && (
                 <p
-                  role={error ? "alert" : "status"}
+                  role={error || problem ? "alert" : "status"}
                   className={cx(
                     "rounded-control px-3 py-2 text-caption",
                     error || reason === "rejected_token"

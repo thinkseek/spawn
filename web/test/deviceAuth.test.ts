@@ -1272,7 +1272,7 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     let token: string | null = "sd1.dev_curr.secret";
     let epoch = 10;
     let sync = 4;
-    let signedOutCount = 0;
+    let signedOutDetails: Array<{ problem: string | null }> = [];
     let invalidateCount = 0;
     let stopCount = 0;
     let resolveLogout!: (value: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void;
@@ -1300,9 +1300,9 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
         epoch += 1;
         return true;
       },
-      onSignedOut: () => {
+      onSignedOut: (detail) => {
         // Simulates App completion independent of drawerMounted.
-        signedOutCount += 1;
+        signedOutDetails.push(detail);
       },
     });
 
@@ -1318,9 +1318,11 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
 
     epoch += 1; // Server 200 inside logoutCurrentDevice advances epoch once.
     resolveLogout({ ok: true, data: { signed_out: true, revoked: false } });
-    await Promise.all([pDirect, pRevokeSignOut]);
+    const [directRes, revokeRes] = await Promise.all([pDirect, pRevokeSignOut]);
+    assert.deepEqual(directRes, { kind: "signed_out", revoked: false });
+    assert.deepEqual(revokeRes, { kind: "signed_out", revoked: false });
     assert.equal(token, null);
-    assert.equal(signedOutCount, 1);
+    assert.deepEqual(signedOutDetails, [{ problem: null }]);
 
     // 5. Coordinator skips onSignedOut if final clear returns false (replacement installed during stop),
     // and allows signing out the replacement session without stale in-flight interference.
@@ -1356,12 +1358,12 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     assert.equal(callIdx, 2, "newer session is not blocked by stale logout");
 
     resolveFirst({ ok: true, data: { signed_out: true, revoked: false } });
-    await pOld;
+    assert.deepEqual(await pOld, { kind: "stale" });
     assert.equal(secondSignedOut, 0);
 
     epoch += 1;
     resolveSecond({ ok: true, data: { signed_out: true, revoked: false } });
-    await pNew;
+    assert.deepEqual(await pNew, { kind: "stale" });
     assert.equal(secondSignedOut, 0, "clearTokenForSignOut returning false skips onSignedOut");
 
     // 6. Late 401 response from an aborted earlier probe must not clear newer probe's cached overview.
@@ -1395,12 +1397,12 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     await olderProbe;
     assert.equal(reads.etagOf("/api/overview"), 'W/"retry-fresh"');
 
-    // 7. Pending plain sign-out upgrades cleanly when "Sign out & revoke" arrives,
-    // without letting the aborted plain logout resolve prematurely or leave device active.
+    // 7. Pending plain sign-out upgrades cleanly when "Sign out & revoke" arrives
+    // before the server clears the cookie, and resolves both callers as revoked.
     let upToken: string | null = "sd1.curr_revoke.secret";
     let upEpoch = 40;
     const upSync = 9;
-    let upSignedOutCount = 0;
+    const upSignedOutDetails: Array<{ problem: string | null }> = [];
     const logoutCallsSpec: Array<{ revoke_current?: boolean; signal?: AbortSignal }> = [];
     const resolveCalls: Array<(v: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void> = [];
     const coordUpgrade = createSignOutCoordinator({
@@ -1421,8 +1423,8 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
         upEpoch += 1;
         return true;
       },
-      onSignedOut: () => {
-        upSignedOutCount += 1;
+      onSignedOut: (detail) => {
+        upSignedOutDetails.push(detail);
       },
     });
 
@@ -1448,13 +1450,111 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     resolveCalls[0]({ ok: true, data: { signed_out: true, revoked: false } });
     await Promise.resolve();
     assert.equal(upToken, "sd1.curr_revoke.secret");
-    assert.equal(upSignedOutCount, 0);
+    assert.equal(upSignedOutDetails.length, 0);
 
     upEpoch += 1;
     resolveCalls[1]({ ok: true, data: { signed_out: true, revoked: true } });
-    await Promise.all([pPlain, pRevoke, pExtraPlain]);
+    const [resPlain, resRevoke, resExtra] = await Promise.all([pPlain, pRevoke, pExtraPlain]);
+    assert.deepEqual(resPlain, { kind: "signed_out", revoked: true });
+    assert.deepEqual(resRevoke, { kind: "signed_out", revoked: true });
+    assert.deepEqual(resExtra, { kind: "signed_out", revoked: true });
     assert.equal(upToken, null);
-    assert.equal(upSignedOutCount, 1);
+    assert.deepEqual(upSignedOutDetails, [{ problem: null }]);
+
+    // 8. Real logoutCurrentDevice + mocked cookie clearing on response headers:
+    // if plain logout already cleared the cookie before abort and upgrade sees revoked:false,
+    // coordinator reports revoke_failed(signedOut:true) with an explicit warning.
+    setServeToken(null);
+    let cookieActive = true;
+    const realLogoutBodies: Array<boolean | undefined> = [];
+    let resolvePlainBody!: () => void;
+    const plainBodyGate = new Promise<void>((resolve) => {
+      resolvePlainBody = resolve;
+    });
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { revoke_current?: boolean };
+      realLogoutBodies.push(parsed.revoke_current);
+      if (!parsed.revoke_current) {
+        // Headers arrive and clear the browser cookie immediately while body read stays pending.
+        cookieActive = false;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          async json() {
+            await plainBodyGate;
+            return { signed_out: true, revoked: false };
+          },
+        } as unknown as Response;
+      }
+      const hadCookie = cookieActive;
+      cookieActive = false;
+      return new Response(
+        JSON.stringify({ signed_out: true, revoked: hadCookie }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const pendingTransitions: boolean[] = [];
+    const realSignedOutDetails: Array<{ problem: string | null }> = [];
+    const realCoord = createSignOutCoordinator({
+      isAppMounted: () => true,
+      getToken: getServeToken,
+      getEpoch: getAuthEpoch,
+      getSync: getAuthSyncEpoch,
+      stopLive: () => live.stop(),
+      invalidatePendingOps: () => {},
+      logout: (body, signal) => logoutCurrentDevice(body, signal),
+      clearTokenForSignOut: clearServeTokenForSignOut,
+      onSignedOut: (detail) => realSignedOutDetails.push(detail),
+      onPendingChange: (pending) => pendingTransitions.push(pending),
+    });
+
+    const pCookiePlain = realCoord.runSignOut({ revokeCurrent: false });
+    await Promise.resolve();
+    const pCookieRevoke = realCoord.runSignOut({ revokeCurrent: true });
+    resolvePlainBody();
+    const [plainOutcome, revokeOutcome] = await Promise.all([pCookiePlain, pCookieRevoke]);
+    assert.deepEqual(realLogoutBodies, [false, true]);
+    assert.equal(plainOutcome.kind, "revoke_failed");
+    assert.equal(revokeOutcome.kind, "revoke_failed");
+    if (revokeOutcome.kind === "revoke_failed") {
+      assert.equal(revokeOutcome.signedOut, true);
+      assert.ok(revokeOutcome.message.length > 0);
+      assert.deepEqual(realSignedOutDetails, [{ problem: revokeOutcome.message }]);
+    }
+    assert.deepEqual(pendingTransitions, [true, false]);
+
+    // 9. Direct revokeCurrent: true failure (HTTP 500) keeps session, SSE, and bearer intact.
+    setServeToken("sd1.keep_on_500.secret");
+    let stopLiveOn500 = 0;
+    let signedOutOn500 = 0;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "db down" }), { status: 500 })) as typeof fetch;
+    const coord500 = createSignOutCoordinator({
+      isAppMounted: () => true,
+      getToken: getServeToken,
+      getEpoch: getAuthEpoch,
+      getSync: getAuthSyncEpoch,
+      stopLive: () => {
+        stopLiveOn500 += 1;
+      },
+      invalidatePendingOps: () => {},
+      logout: (body, signal) => logoutCurrentDevice(body, signal),
+      clearTokenForSignOut: clearServeTokenForSignOut,
+      onSignedOut: () => {
+        signedOutOn500 += 1;
+      },
+    });
+    const res500 = await coord500.runSignOut({ revokeCurrent: true });
+    assert.equal(res500.kind, "revoke_failed");
+    if (res500.kind === "revoke_failed") {
+      assert.equal(res500.signedOut, false);
+      assert.match(res500.message, /db down/);
+    }
+    assert.equal(stopLiveOn500, 0);
+    assert.equal(signedOutOn500, 0);
+    assert.equal(getServeToken(), "sd1.keep_on_500.secret");
   } finally {
     setServeToken(null);
     reads.clear();
@@ -1540,7 +1640,13 @@ test("superseded signed_out epoch and unauthorized sync stop before reaching lat
     });
 
     replaceOnUnauthorized = true;
+    const epochBefore401 = getAuthEpoch();
+    const syncBefore401 = getAuthSyncEpoch();
     reportUnauthorizedStatus(401);
+    const shouldMarkSseOffline =
+      getAuthEpoch() === epochBefore401 &&
+      getAuthSyncEpoch() === syncBefore401 + 1;
+    assert.equal(shouldMarkSseOffline, false);
     assert.equal(getServeToken(), "spw_after_401_swap");
     assert.deepEqual(lateSyncEvents, []);
   } finally {

@@ -1,3 +1,4 @@
+import { getLocale, tr } from "./i18n.ts";
 import {
   URL_TOKEN_FRAGMENT,
   classifyTokenRole,
@@ -276,6 +277,11 @@ export function shouldClearAfterLogout(
   );
 }
 
+export type SignOutResult =
+  | { kind: "signed_out"; revoked: boolean }
+  | { kind: "revoke_failed"; signedOut: boolean; message: string }
+  | { kind: "stale" };
+
 export interface SignOutCoordinatorDeps {
   isAppMounted: () => boolean;
   getToken: () => string | null;
@@ -288,27 +294,37 @@ export interface SignOutCoordinatorDeps {
     signal?: AbortSignal,
   ) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
   clearTokenForSignOut: () => boolean;
-  onSignedOut: () => void;
+  onSignedOut: (detail: { problem: string | null }) => void;
+  onPendingChange?: (pending: boolean) => void;
 }
 
 /** App-lifetime single-flight sign-out coordinator shared across sidebar sign-out,
  * modal sign-out, and current-device revocation so closing the drawer never cancels
- * local sign-out completion, concurrent equal-or-weaker actions share one logout, and
- * a pending plain sign-out upgrades to `revoke_current: true` when requested. */
+ * local sign-out completion, concurrent equal-or-weaker actions share one logout,
+ * pending plain sign-out upgrades to `revoke_current: true`, and unrevoked
+ * revocation attempts fail closed or surface an explicit warning. */
 export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
-  runSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
+  runSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 } {
   interface InFlightSignOut {
-    promise: Promise<void>;
+    promise: Promise<SignOutResult>;
     token: string | null;
     epoch: number;
     sync: number;
     revokeCurrent: boolean;
     controller: AbortController;
-    supersededBy: Promise<void> | null;
+    supersededBy: Promise<SignOutResult> | null;
   }
 
   let inFlight: InFlightSignOut | null = null;
+  let pendingActive = false;
+
+  const setPending = (next: boolean) => {
+    if (pendingActive !== next) {
+      pendingActive = next;
+      deps.onPendingChange?.(next);
+    }
+  };
 
   return {
     runSignOut(options) {
@@ -336,9 +352,10 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
         revokeCurrent
           ? existing
           : null;
+      const wasUpgrade = upgrading !== null;
 
-      let resolvePromise!: () => void;
-      const promise = new Promise<void>((resolve) => {
+      let resolvePromise!: (result: SignOutResult) => void;
+      const promise = new Promise<SignOutResult>((resolve) => {
         resolvePromise = resolve;
       });
       const controller = new AbortController();
@@ -352,49 +369,60 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
         supersededBy: null,
       };
       inFlight = entry;
+      setPending(true);
       if (upgrading !== null) {
         upgrading.supersededBy = promise;
         upgrading.controller.abort();
       }
 
-      const finish = () => {
-        if (inFlight === entry) inFlight = null;
-        if (entry.supersededBy !== null) {
-          void entry.supersededBy.finally(resolvePromise);
-          return;
+      let settled = false;
+      const finish = (result: SignOutResult): SignOutResult => {
+        if (settled) return result;
+        settled = true;
+        if (inFlight === entry) {
+          inFlight = null;
+          setPending(false);
         }
-        resolvePromise();
+        if (entry.supersededBy !== null) {
+          void entry.supersededBy.then(resolvePromise);
+          return result;
+        }
+        resolvePromise(result);
+        return result;
       };
+
+      const isSupersededOrStale = () =>
+        controller.signal.aborted ||
+        entry.supersededBy !== null ||
+        !deps.isAppMounted();
 
       let logoutPromise: Promise<DeviceAuthResult<LogoutDeviceResponse> | null>;
       try {
         deps.invalidatePendingOps();
-        deps.stopLive();
+        if (!revokeCurrent) {
+          deps.stopLive();
+        }
         if (
-          controller.signal.aborted ||
-          entry.supersededBy !== null ||
-          !deps.isAppMounted() ||
+          isSupersededOrStale() ||
           deps.getToken() !== tokenBeforeLogout ||
           deps.getEpoch() !== epochBeforeLogout ||
           deps.getSync() !== syncBeforeLogout
         ) {
-          finish();
+          finish({ kind: "stale" });
           return promise;
         }
         logoutPromise = Promise.resolve(
           deps.logout({ revoke_current: revokeCurrent }, controller.signal),
         ).catch(() => null);
       } catch {
-        finish();
+        finish({ kind: "stale" });
         return promise;
       }
 
       void logoutPromise
         .then((logoutRes) => {
           if (
-            controller.signal.aborted ||
-            entry.supersededBy !== null ||
-            !deps.isAppMounted() ||
+            isSupersededOrStale() ||
             !shouldClearAfterLogout(
               logoutRes,
               tokenBeforeLogout,
@@ -405,20 +433,47 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
               deps.getSync(),
             )
           ) {
-            return;
+            return finish({ kind: "stale" });
           }
-          if (
-            !deps.clearTokenForSignOut() ||
-            controller.signal.aborted ||
-            entry.supersededBy !== null ||
-            !deps.isAppMounted()
-          ) {
-            return;
+
+          if (revokeCurrent && !(logoutRes?.ok && logoutRes.data.revoked)) {
+            const cookieMayHaveCleared = Boolean(logoutRes?.ok) || wasUpgrade;
+            if (!cookieMayHaveCleared) {
+              const message =
+                logoutRes && !logoutRes.ok && logoutRes.message
+                  ? logoutRes.message
+                  : tr(
+                      getLocale(),
+                      "无法吊销当前设备，请重试或改为普通退出登录。",
+                      "Could not revoke this device; try again or use plain sign out.",
+                    );
+              return finish({ kind: "revoke_failed", signedOut: false, message });
+            }
+
+            if (!deps.clearTokenForSignOut() || isSupersededOrStale()) {
+              return finish({ kind: "stale" });
+            }
+            const warning = tr(
+              getLocale(),
+              "此浏览器已退出登录，但服务端未能吊销该记住的设备凭据；请重新登录后在「设备与访问」中手动吊销。",
+              "Signed out of this browser, but the remembered device credential was not revoked on the server. Sign in again and revoke it under Devices & access.",
+            );
+            deps.invalidatePendingOps();
+            deps.onSignedOut({ problem: warning });
+            return finish({ kind: "revoke_failed", signedOut: true, message: warning });
+          }
+
+          if (!deps.clearTokenForSignOut() || isSupersededOrStale()) {
+            return finish({ kind: "stale" });
           }
           deps.invalidatePendingOps();
-          deps.onSignedOut();
+          deps.onSignedOut({ problem: null });
+          return finish({
+            kind: "signed_out",
+            revoked: Boolean(logoutRes?.ok && logoutRes.data.revoked),
+          });
         })
-        .finally(finish);
+        .catch(() => finish({ kind: "stale" }));
 
       return promise;
     },

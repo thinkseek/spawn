@@ -37,6 +37,7 @@ import {
   sessionRoleForVerifiedSession,
   shouldClearAfterLogout,
   shouldClearBearerAfterAutoBind,
+  type SignOutResult,
 } from "./deviceAuth";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -162,6 +163,7 @@ export default function App() {
   const { locale } = useLocale();
   const [auth, setAuth] = useState<AuthGateState>({ kind: "checking" });
   const [probeSeq, setProbeSeq] = useState(0);
+  const [signingOut, setSigningOut] = useState(false);
   const mounted = useRef(true);
   const probeGenRef = useRef(0);
   const activeProbeControllerRef = useRef<AbortController | null>(null);
@@ -222,13 +224,16 @@ export default function App() {
       invalidatePendingOps: () => invalidateAuthOpsRef.current(),
       logout: (body, signal) => logoutCurrentDevice(body, signal),
       clearTokenForSignOut: clearServeTokenForSignOut,
-      onSignedOut: () =>
+      onSignedOut: ({ problem }) =>
         setAuth({
           kind: "needs_token",
           reason: "missing_token",
-          problem: null,
+          problem,
           hasStoredToken: false,
         }),
+      onPendingChange: (pending) => {
+        if (mounted.current) setSigningOut(pending);
+      },
     });
   }
 
@@ -591,7 +596,7 @@ export default function App() {
   return (
     <DashboardShell
       hasStoredToken={auth.hasStoredToken}
-      onUnauthorized={dropToGate}
+      signingOut={signingOut}
       onSignOut={handleSignOut}
     />
   );
@@ -599,12 +604,12 @@ export default function App() {
 
 function DashboardShell({
   hasStoredToken,
-  onUnauthorized,
+  signingOut,
   onSignOut,
 }: {
   hasStoredToken: boolean;
-  onUnauthorized: () => void;
-  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
+  signingOut: boolean;
+  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 }) {
   const { locale } = useLocale();
   // The live log (stream.ts, shared among tabs): every poll that names a
@@ -616,9 +621,15 @@ function DashboardShell({
       if (signal.kind === "status") {
         const { state: sseState, error: sseError } = signal.status;
         if (sseState === "unauthorized") {
-          updateSseLinkState("offline", sseError ?? "HTTP 401");
+          const epochBeforeReport = getAuthEpoch();
+          const syncBeforeReport = getAuthSyncEpoch();
           reportUnauthorizedStatus(401);
-          onUnauthorized();
+          if (
+            getAuthEpoch() === epochBeforeReport &&
+            getAuthSyncEpoch() === syncBeforeReport + 1
+          ) {
+            updateSseLinkState("offline", sseError ?? "HTTP 401");
+          }
           return;
         }
         if (sseState === "live") {
@@ -634,7 +645,7 @@ function DashboardShell({
       unsubscribe();
       live.stop();
     };
-  }, [onUnauthorized]);
+  }, []);
   useEffect(() => {
     return scheduleIdlePrefetch(currentRoute().view);
   }, []);
@@ -1082,6 +1093,7 @@ function DashboardShell({
             <DeviceAuthModal
               session={authSession}
               hasStoredToken={hasStoredToken}
+              appSigningOut={signingOut}
               onClose={() => setDevicesOpen(false)}
               onSessionChanged={() => {
                 setAuthSessionState(null);
