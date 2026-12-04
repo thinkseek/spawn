@@ -240,6 +240,108 @@ impl Monitor {
         }
     }
 
+    /// A `backup.drilled.*` verdict (the controllers drill's per-controller
+    /// records and the flat missions/transcripts/sync drills). It reuses the
+    /// `drill_failed` kind and the per-occurrence key
+    /// `drill_failed:<event_id>` that [`Self::verified_record`] established,
+    /// so the Home critical action, the web titles and the kind drift
+    /// contract need no new kind. The subject is the controller name for a
+    /// compared controller, the resource suffix for a flat drill, and
+    /// `controllers` for the one controller-less record a run writes when
+    /// the backup itself cannot be restored. A passing record clears the
+    /// open occurrence of its subject; any record that names a controller
+    /// also closes a run-level unrestorable failure, because reaching the
+    /// per-controller loop means the run restored its bundle.
+    pub(super) fn drilled_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
+        let resource = record["type"].as_str().unwrap_or("");
+        let subject = Self::drill_subject(resource, record);
+        if record["ok"].as_bool() == Some(false) {
+            let text = Self::drill_alert_text(resource, &subject, record);
+            out.push(Event::Fire {
+                key: format!("drill_failed:{event_id}"),
+                kind: "drill_failed",
+                subject,
+                evidence: json!({
+                    "drill": resource,
+                    "controller": record["controller"],
+                    "failure_category": record["failure_category"],
+                    "reason": record["reason"],
+                    "mismatches": record["mismatches"],
+                    "bundle": record["bundle"],
+                    "bundle_event_id": record["bundle_event_id"],
+                    "run": record["run"],
+                    "event_id": event_id,
+                }),
+                text,
+                notice: false,
+            });
+        } else {
+            for open in self.open_keys("drill_failed", &subject) {
+                out.push(Event::Clear {
+                    key: open,
+                    evidence: json!({"event_id": event_id, "ok": true}),
+                });
+            }
+        }
+        if resource == "backup.drilled.controllers"
+            && record["controller"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        {
+            for open in self.open_keys("drill_failed", "controllers") {
+                out.push(Event::Clear {
+                    key: open,
+                    evidence: json!({"event_id": event_id, "ok": true}),
+                });
+            }
+        }
+    }
+
+    /// The alert subject of a `backup.drilled.*` record.
+    fn drill_subject(resource: &str, record: &Value) -> String {
+        if resource == "backup.drilled.controllers" {
+            return record["controller"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| "controllers".to_string(), str::to_string);
+        }
+        resource
+            .strip_prefix("backup.drilled.")
+            .filter(|suffix| !suffix.is_empty())
+            .map_or_else(|| "drill".to_string(), str::to_string)
+    }
+
+    /// The one-line alert text for a drilled failure: the resource and
+    /// controller, the machine category the drill writer classified the
+    /// failure with (`unclassified` for records written before the field
+    /// existed, which restart replay still reads), and the reason summary
+    /// capped for the alert line. The `"<controller>: "` prefix the
+    /// controllers writer adds to its reason is stripped so the name is
+    /// not printed twice.
+    fn drill_alert_text(resource: &str, subject: &str, record: &Value) -> String {
+        let category = record["failure_category"]
+            .as_str()
+            .filter(|category| !category.is_empty())
+            .unwrap_or("unclassified");
+        let reason = record["reason"].as_str().unwrap_or("").trim();
+        let reason = reason
+            .strip_prefix(&format!("{subject}: "))
+            .unwrap_or(reason);
+        let reason: String = reason.chars().take(300).collect();
+        if resource == "backup.drilled.controllers" {
+            if record["controller"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+            {
+                format!("restore drill controller '{subject}' failed ({category}): {reason}")
+            } else {
+                format!("restore drill controllers run failed ({category}): {reason}")
+            }
+        } else {
+            format!("restore drill {subject} failed ({category}): {reason}")
+        }
+    }
+
     /// How a deploy of the live system ended (#54, deploy/deploy.sh): a
     /// failure fires `deploy_failed` while none is open (deploy-on-landing
     /// tries a failed main again after a while, and its failure then is the

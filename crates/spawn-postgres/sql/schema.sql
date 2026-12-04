@@ -14128,14 +14128,25 @@ begin
     -- there is none), what was left out; each of its kind, nothing else.
     -- Each tree may say what the backup holds of it (objective 199): held,
     -- null (no commit of its history) or {commit, lag_commits, lag_hours,
-    -- ok, files, differing}. A run that cannot restore the backup records
-    -- one failed record of the drill record's fields alone.
+    -- ok, files, differing, counts}. PR #523 adds the failure
+    -- classification (`failure_category` at the record and `category` /
+    -- `error` / `held_error` on each tree) and the four diff facets
+    -- (`live.counts` / `held.counts`); all additive and optional for
+    -- records written before them. A run that cannot restore the backup
+    -- records one failed record of the drill record's fields alone, plus
+    -- its derived `failure_category` when the writer classifies it.
     if p_record ->> 'type' = 'backup.drilled.controllers' then
         if exists (select 1 from jsonb_object_keys(p_record) k
                     where k not in ('type', 'ok', 'reason', 'bundle', 'bundle_event_id',
                                     'mismatches', 'duration_ms', 'run', 'controller',
-                                    'missions', 'source', 'current', 'prev', 'left_out')) then
-            raise exception 'a controllers drill record has type, ok, reason, bundle, bundle_event_id, mismatches, duration_ms, run, controller, missions, source, current, prev and left_out, and nothing else';
+                                    'missions', 'source', 'current', 'prev', 'left_out',
+                                    'failure_category')) then
+            raise exception 'a controllers drill record has type, ok, reason, bundle, bundle_event_id, mismatches, duration_ms, run, controller, missions, source, current, prev, left_out and optionally failure_category, and nothing else';
+        end if;
+        if coalesce(jsonb_typeof(p_record -> 'failure_category'), 'absent')
+               not in ('string', 'null', 'absent')
+           or length(p_record ->> 'failure_category') > 64 then
+            raise exception 'a controllers drill record''s failure_category, when present, is a short (at most 64 characters) string';
         end if;
     end if;
     if p_record ->> 'type' = 'backup.drilled.controllers'
@@ -14162,12 +14173,21 @@ begin
            or exists (select 1 from (values (p_record -> 'current'), (p_record -> 'prev')) t(tree)
                        where jsonb_typeof(tree) = 'object'
                          and (exists (select 1 from jsonb_object_keys(tree) k
-                                       where k not in ('commit', 'live', 'held'))
+                                       where k not in ('commit', 'live', 'held',
+                                                       'category', 'error', 'held_error'))
+                              or coalesce(jsonb_typeof(tree -> 'category'), 'absent')
+                                   not in ('string', 'null', 'absent')
+                              or coalesce(jsonb_typeof(tree -> 'error'), 'absent')
+                                   not in ('string', 'null', 'absent')
+                              or coalesce(jsonb_typeof(tree -> 'held_error'), 'absent')
+                                   not in ('string', 'null', 'absent')
+                              or length(tree ->> 'error') > 1000
+                              or length(tree ->> 'held_error') > 1000
                               or coalesce(jsonb_typeof(tree -> 'held'), 'null') not in ('object', 'null')
                               or (jsonb_typeof(tree -> 'held') = 'object'
                                   and (exists (select 1 from jsonb_object_keys(tree -> 'held') k
                                                 where k not in ('commit', 'lag_commits', 'lag_hours',
-                                                                'ok', 'files', 'differing'))
+                                                                'ok', 'files', 'differing', 'counts'))
                                        or jsonb_typeof(tree -> 'held' -> 'commit') is distinct from 'string'
                                        or jsonb_typeof(tree -> 'held' -> 'ok') is distinct from 'boolean'
                                        or exists (select 1 from unnest(array['lag_commits', 'lag_hours', 'files']) f
@@ -14178,11 +14198,25 @@ begin
                                        or jsonb_typeof(tree -> 'held' -> 'differing') is distinct from 'array'
                                        or jsonb_array_length(tree -> 'held' -> 'differing') > 20
                                        or exists (select 1 from jsonb_array_elements(tree -> 'held' -> 'differing') d
-                                                   where jsonb_typeof(d) is distinct from 'string')))
+                                                   where jsonb_typeof(d) is distinct from 'string')
+                                       or coalesce(jsonb_typeof(tree -> 'held' -> 'counts'), 'absent')
+                                            not in ('object', 'absent')
+                                       or (jsonb_typeof(tree -> 'held' -> 'counts') = 'object'
+                                           and (exists (select 1 from jsonb_object_keys(tree -> 'held' -> 'counts') k
+                                                         where k not in ('live_only', 'archive_only',
+                                                                         'changed_bytes', 'mode_or_symlink'))
+                                                or exists (select 1 from unnest(array['live_only', 'archive_only',
+                                                                                                    'changed_bytes',
+                                                                                                    'mode_or_symlink']) f
+                                                            where jsonb_typeof(tree -> 'held' -> 'counts' -> f)
+                                                                  is distinct from 'number'
+                                                               or (tree -> 'held' -> 'counts' ->> f)::numeric < 0
+                                                               or (tree -> 'held' -> 'counts' ->> f)::numeric
+                                                                  <> trunc((tree -> 'held' -> 'counts' ->> f)::numeric))))))
                               or jsonb_typeof(tree -> 'commit') is distinct from 'string'
                               or jsonb_typeof(tree -> 'live') is distinct from 'object'
                               or exists (select 1 from jsonb_object_keys(tree -> 'live') k
-                                          where k not in ('ok', 'files', 'differing'))
+                                          where k not in ('ok', 'files', 'differing', 'counts'))
                               or jsonb_typeof(tree -> 'live' -> 'ok') is distinct from 'boolean'
                               or jsonb_typeof(tree -> 'live' -> 'files') is distinct from 'number'
                               or (tree -> 'live' ->> 'files')::numeric < 0
@@ -14191,8 +14225,22 @@ begin
                               or jsonb_typeof(tree -> 'live' -> 'differing') is distinct from 'array'
                               or jsonb_array_length(tree -> 'live' -> 'differing') > 20
                               or exists (select 1 from jsonb_array_elements(tree -> 'live' -> 'differing') d
-                                          where jsonb_typeof(d) is distinct from 'string'))) then
-            raise exception 'a controllers drill record is {run: a whole number, controller: a name, source: a string, missions: mission ids, left_out: strings, current: {commit: a string, live: {ok: boolean, files: a whole number, differing: at most 20 strings}, held (optional): null or {commit: a string, ok: boolean, lag_commits, lag_hours and files whole numbers, differing: at most 20 strings}}, prev: the same or null}';
+                                          where jsonb_typeof(d) is distinct from 'string')
+                              or coalesce(jsonb_typeof(tree -> 'live' -> 'counts'), 'absent')
+                                   not in ('object', 'absent')
+                              or (jsonb_typeof(tree -> 'live' -> 'counts') = 'object'
+                                  and (exists (select 1 from jsonb_object_keys(tree -> 'live' -> 'counts') k
+                                                where k not in ('live_only', 'archive_only',
+                                                                'changed_bytes', 'mode_or_symlink'))
+                                       or exists (select 1 from unnest(array['live_only', 'archive_only',
+                                                                                           'changed_bytes',
+                                                                                           'mode_or_symlink']) f
+                                                   where jsonb_typeof(tree -> 'live' -> 'counts' -> f)
+                                                         is distinct from 'number'
+                                                      or (tree -> 'live' -> 'counts' ->> f)::numeric < 0
+                                                      or (tree -> 'live' -> 'counts' ->> f)::numeric
+                                                         <> trunc((tree -> 'live' -> 'counts' ->> f)::numeric)))))) then
+            raise exception 'a controllers drill record is {run: a whole number, controller: a name, source: a string, missions: mission ids, left_out: strings, failure_category (optional): a short string, current: {commit: a string, category/error/held_error (optional): strings or null, live: {ok: boolean, files: a whole number, differing: at most 20 strings, counts (optional): {live_only, archive_only, changed_bytes, mode_or_symlink} whole numbers}, held (optional): null or {commit: a string, ok: boolean, lag_commits, lag_hours and files whole numbers, differing: at most 20 strings, counts: the same four facets}}, prev: the same or null}';
         end if;
     end if;
     if p_record ->> 'type' in ('backup.drilled.transcripts', 'backup.drilled.missions',
