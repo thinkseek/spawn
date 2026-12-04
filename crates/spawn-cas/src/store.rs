@@ -728,6 +728,7 @@ impl Store {
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
         let digest = verified.digest();
         let _gc_guard = self.lock_gc_shared()?;
+        let _repair_lock = self.lock_object_repair()?;
         self.object_dir(digest)?;
         match fs::hard_link(staged, self.object_path(digest)) {
             Ok(()) => Ok(Publish::Created),
@@ -752,7 +753,7 @@ impl Store {
 
     /// Store pre-hashed in-memory `bytes` (`<= 4 MiB` by callers of D6 objects)
     /// into `objects/`, recording `namespace` use.
-    pub(crate) fn put_hashed_bytes(
+    pub fn put_hashed_bytes(
         &self,
         namespace: &str,
         bytes: &[u8],
@@ -761,6 +762,7 @@ impl Store {
         check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
         let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
+        let _repair_lock = self.lock_object_repair()?;
         if self.has(digest) {
             if persistent {
                 self.refresh_file_mtime(&self.object_path(digest))?;

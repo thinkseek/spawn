@@ -1128,7 +1128,11 @@ impl CasMerkleStore {
     ) -> Result<Option<Digest>, D6StoreError> {
         match self.cas.get_commit_object(snapshot) {
             Ok(_) => {}
-            Err(error) if error.is_not_found() || error.is_mismatch() => {
+            Err(error)
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(&error, CasError::TooLarge { .. } | CasError::BadFormat(_)) =>
+            {
                 return Ok(Some(snapshot.clone()));
             }
             Err(error) => return Err(error.into()),
@@ -1147,7 +1151,11 @@ impl CasMerkleStore {
         }
         match self.cas.open_object(tree) {
             Ok(_) => {}
-            Err(error) if error.is_not_found() || error.is_mismatch() => {
+            Err(error)
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(&error, CasError::TooLarge { .. } | CasError::BadFormat(_)) =>
+            {
                 return Ok(Some(tree.clone()));
             }
             Err(error) => return Err(error.into()),
@@ -1156,7 +1164,11 @@ impl CasMerkleStore {
         // object may have been removed or damaged since it was cached.
         let node = match self.cas.read_tree(tree) {
             Ok(node) => node,
-            Err(error) if error.is_not_found() || error.is_mismatch() => {
+            Err(error)
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(&error, CasError::TooLarge { .. } | CasError::BadFormat(_)) =>
+            {
                 return Ok(Some(tree.clone()));
             }
             Err(error) => return Err(error.into()),
@@ -1208,7 +1220,9 @@ impl CasMerkleStore {
                             || error.is_mismatch()
                             || matches!(
                                 &error,
-                                CasError::CorruptIndex { .. } | CasError::BadFormat(_)
+                                CasError::CorruptIndex { .. }
+                                    | CasError::BadFormat(_)
+                                    | CasError::TooLarge { .. }
                             ) =>
                     {
                         return Ok(Some(blob.clone()));
@@ -1231,7 +1245,9 @@ impl CasMerkleStore {
                             || error.is_mismatch()
                             || matches!(
                                 &error,
-                                CasError::CorruptIndex { .. } | CasError::BadFormat(_)
+                                CasError::CorruptIndex { .. }
+                                    | CasError::BadFormat(_)
+                                    | CasError::TooLarge { .. }
                             ) =>
                     {
                         return Ok(Some(blob.clone()));
@@ -3359,6 +3375,53 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
     Ok(oids)
 }
 
+/// Preserve the nearest present commit envelopes behind a mirror tip whose
+/// own CAS object is gone. A present ancestor is a complete GC root: the
+/// reachability walk expands its parents, tree, and blob closure. Missing
+/// ancestors are followed through ledger parent links until a present row
+/// or the end of the recorded DAG. Other filesystem/CAS errors fail closed.
+fn collect_present_ledger_ancestors<L: RefLedger + ?Sized>(
+    store: &CasMerkleStore,
+    ledger: &L,
+    row: &LedgerSnapshot,
+    visited: &mut HashSet<Digest>,
+    roots: &mut BTreeSet<Digest>,
+) -> Result<(), D6StoreError> {
+    if !visited.insert(row.id.clone()) {
+        return Ok(());
+    }
+    match store.cas().open_object(&row.id) {
+        Ok(_) => {
+            roots.insert(row.id.clone());
+            return Ok(());
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut pending = row.parents.clone();
+    let mut next = 0;
+    while next < pending.len() {
+        let ancestor = pending[next].clone();
+        next += 1;
+        if !visited.insert(ancestor.clone()) {
+            continue;
+        }
+        match store.cas().open_object(&ancestor) {
+            Ok(_) => {
+                roots.insert(ancestor);
+            }
+            Err(error) if error.is_not_found() => {
+                if let Some(ancestor_row) = ledger.get_snapshot(&ancestor)? {
+                    pending.extend(ancestor_row.parents);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
 /// [`Store::gc_persistent`] pass protected by `.gc-fence`.
 ///
@@ -3385,8 +3448,10 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     project_names.extend(ledger.list_projects()?);
     // A live mirror ref is an authorization root and a GC root even when the
     // corresponding private tracking/external-main commit was never published
-    // as a D6 ref. Only rows whose envelopes exist can contribute; unimported
-    // mirror OIDs are ignored, while real filesystem/CAS errors fail closed.
+    // as a D6 ref. A present row roots its full closure; for a missing tip
+    // envelope, ledger parent links preserve the nearest present ancestors.
+    // Unimported mirror OIDs are ignored, while real filesystem/CAS errors
+    // fail closed.
     for project in project_names {
         let oids = mirror_ref_oids(Path::new(&project))?;
         if oids.is_empty() {
@@ -3394,14 +3459,9 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
         }
         let oids: Vec<GitOid> = oids.into_iter().collect();
         let recorded = ledger.recorded_snapshots(&oids)?;
+        let mut visited = HashSet::new();
         for row in recorded.into_values() {
-            match store.cas().open_object(&row.id) {
-                Ok(_) => {
-                    unique_roots.insert(row.id);
-                }
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error.into()),
-            }
+            collect_present_ledger_ancestors(store, ledger, &row, &mut visited, &mut unique_roots)?;
         }
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();

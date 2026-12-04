@@ -5506,7 +5506,15 @@ impl Judge {
             }
             let commit = match d6.store().cas().get_commit_object(&id) {
                 Ok(commit) => commit,
-                Err(error) if error.is_not_found() || error.is_mismatch() => {
+                Err(error)
+                    if error.is_not_found()
+                        || error.is_mismatch()
+                        || matches!(
+                            &error,
+                            spawn_cas::CasError::TooLarge { .. }
+                                | spawn_cas::CasError::BadFormat(_)
+                        ) =>
+                {
                     return Ok(JudgeD6Side::MissingCasObject(format!(
                         "snapshot {} for {rev} is missing CAS commit object {id}",
                         snap.id
@@ -6032,7 +6040,12 @@ impl Judge {
                 MergeBaseError::NoCommonAncestor { .. } | MergeBaseError::MultipleMergeBases { .. },
             ) => return Ok(None),
             Err(MergeBaseError::Store(spawn_host::D6StoreError::Cas(error)))
-                if error.is_not_found() || error.is_mismatch() =>
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(
+                        &error,
+                        spawn_cas::CasError::TooLarge { .. } | spawn_cas::CasError::BadFormat(_)
+                    ) =>
             {
                 return Ok(Some("commit".to_string()));
             }
@@ -6043,7 +6056,14 @@ impl Judge {
         }
         let commit = match d6.store().cas().get_commit_object(&base) {
             Ok(commit) => commit,
-            Err(error) if error.is_not_found() || error.is_mismatch() => {
+            Err(error)
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(
+                        &error,
+                        spawn_cas::CasError::TooLarge { .. } | spawn_cas::CasError::BadFormat(_)
+                    ) =>
+            {
                 return Ok(Some(base.to_string()));
             }
             Err(error) => return Err(error.to_string()),

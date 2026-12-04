@@ -625,8 +625,11 @@ impl Store {
             );
             if grace_eligible && !protected_by_retained_index.contains(&digest) {
                 self.remove_persistent_access(&digest)?;
-                if !ephemeral.contains(&digest) && remove_missing_ok(&obj_path)? {
-                    report.freed_bytes += obj_meta.len();
+                if !ephemeral.contains(&digest) {
+                    let _repair_lock = self.lock_object_repair()?;
+                    if remove_missing_ok(&obj_path)? {
+                        report.freed_bytes += obj_meta.len();
+                    }
                 }
                 report.deleted_objects.push(digest);
             } else {

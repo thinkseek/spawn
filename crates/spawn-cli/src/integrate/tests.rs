@@ -5923,8 +5923,7 @@ fn damage_worker_blob_for_repair<L: spawn_host::RefLedger>(
     (blob, corrupt_chunk)
 }
 
-#[test]
-fn judge_repairs_corrupt_chunked_blob_from_git() {
+fn chunk_repair_payload() -> Vec<u8> {
     let mut bytes = vec![0_u8; 5 * 1024 * 1024 + 123];
     let mut random = 0x5eed_c0de_f00d_beef_u64;
     for byte in &mut bytes {
@@ -5933,6 +5932,12 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
         random ^= random << 17;
         *byte = random.to_le_bytes()[0];
     }
+    bytes
+}
+
+#[test]
+fn judge_repairs_corrupt_chunked_blob_from_git() {
+    let bytes = chunk_repair_payload();
 
     for (case, oversized, missing_index, missing_first) in [
         ("flipped", false, false, false),
@@ -6225,4 +6230,362 @@ fn judge_tracked_mirror_tags_authorize_and_gc_root_after_a_ref_disappears() {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+fn assert_recorded_snapshot_complete<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    snapshot: &spawn_cas::Digest,
+    tree: &spawn_cas::Digest,
+) {
+    let missing = d6
+        .store()
+        .missing_object(
+            snapshot,
+            tree,
+            &mut spawn_host::VerifiedCasObjects::default(),
+        )
+        .expect("inspect recorded snapshot content");
+    assert_eq!(missing, None, "snapshot {snapshot} is missing {missing:?}");
+}
+
+fn make_sparse_oversized_file(path: &std::path::Path, len: u64) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut permissions = std::fs::metadata(path)
+        .expect("oversized target metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(path, permissions.clone()).expect("make target writable");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open target for sparse growth");
+    file.set_len(len).expect("grow target without allocating");
+    drop(file);
+    permissions.set_mode(0o444);
+    std::fs::set_permissions(path, permissions).expect("restore read-only mode");
+    assert_eq!(
+        std::fs::metadata(path)
+            .expect("sparse target metadata")
+            .len(),
+        len
+    );
+}
+
+#[test]
+fn judge_repairs_sparse_oversized_commit_and_tree_from_git() {
+    let tag = format!("d6-judge-sparse-metadata-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_hex =
+        crate::sources::test_git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"])
+            .expect("main oid");
+    let (worker_hex, tracking_ref) =
+        fetch_remote_worker_into_private_tracking(&base, &source, &mirror, "agent_sparse_meta_r9");
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+    seed_mirror_project_main_ref(d6, &main_hex);
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("initial metadata import");
+    let worker_oid = spawn_cas::GitOid::parse_hex(&worker_hex).expect("worker oid");
+    let row = d6
+        .ledger()
+        .get_snapshot_by_oid(&worker_oid)
+        .expect("read worker row")
+        .expect("worker row exists");
+
+    let oversized = 256_u64 * 1024 * 1024;
+    let commit_path = d6.store().cas().object_path(&row.id);
+    let tree_path = d6.store().cas().object_path(&row.tree);
+    make_sparse_oversized_file(&commit_path, oversized);
+    make_sparse_oversized_file(&tree_path, oversized);
+    let commit_error = d6
+        .store()
+        .cas()
+        .get_commit_object(&row.id)
+        .expect_err("oversized commit must not be read into memory");
+    assert!(
+        matches!(commit_error, spawn_cas::CasError::TooLarge { .. }),
+        "commit read must be bounded, got {commit_error:?}"
+    );
+    let tree_error = d6
+        .store()
+        .cas()
+        .read_tree(&row.tree)
+        .expect_err("oversized tree must not be read into memory");
+    assert!(
+        matches!(tree_error, spawn_cas::CasError::TooLarge { .. }),
+        "tree read must be bounded, got {tree_error:?}"
+    );
+    assert!(commit_path.exists() && tree_path.exists());
+
+    let missing = d6
+        .store()
+        .missing_object(
+            &row.id,
+            &row.tree,
+            &mut spawn_host::VerifiedCasObjects::default(),
+        )
+        .expect("oversized metadata is repairable");
+    assert_eq!(missing.as_ref(), Some(&row.id));
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("first Judge retry repairs commit and tree from Git");
+    assert_d6_snapshot_complete(d6, &worker_hex);
+    for path in [&commit_path, &tree_path] {
+        let repaired_len = std::fs::metadata(path).expect("repaired metadata").len();
+        assert!(
+            repaired_len <= spawn_cas::CHUNK_MAX as u64,
+            "repair must replace the sparse giant inode ({repaired_len} bytes)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn judge_repairs_oversized_chunk_index_from_git_first_retry() {
+    let bytes = chunk_repair_payload();
+    let tag = format!("d6-judge-sparse-index-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_hex =
+        crate::sources::test_git(&["--git-dir", &mirror_s, "rev-parse", "refs/heads/main"])
+            .expect("main oid");
+    let (worker_hex, tracking_ref) = fetch_large_blob_worker(&base, &source, &mirror, &bytes);
+    let local = local_d6_for_project(&store, &root, &mirror_s);
+    let d6 = local.d6_workspace();
+    seed_mirror_project_main_ref(d6, &main_hex);
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("initial chunked import");
+    let worker_oid = spawn_cas::GitOid::parse_hex(&worker_hex).expect("worker oid");
+    let row = d6
+        .ledger()
+        .get_snapshot_by_oid(&worker_oid)
+        .expect("read worker row")
+        .expect("worker row exists");
+    let leaves = d6.store().flatten_tree(&row.tree).expect("flatten worker");
+    let blob = leaves
+        .get(b"big.bin".as_slice())
+        .and_then(spawn_cas::TreeEntry::digest)
+        .expect("large worker blob")
+        .clone();
+    let index_path = d6.store().cas().chunk_index_path(&blob);
+    make_sparse_oversized_file(
+        &index_path,
+        u64::try_from(spawn_cas::CHUNK_MAX + 1).expect("index bound"),
+    );
+
+    let index_error = d6
+        .store()
+        .cas()
+        .read_chunk_index(&blob)
+        .expect_err("oversized index must not be read into memory");
+    assert!(
+        matches!(index_error, spawn_cas::CasError::TooLarge { .. }),
+        "index read must be bounded, got {index_error:?}"
+    );
+    let missing = d6
+        .store()
+        .missing_object(
+            &row.id,
+            &row.tree,
+            &mut spawn_host::VerifiedCasObjects::default(),
+        )
+        .expect("oversized chunk index is repairable");
+    assert_eq!(missing.as_ref(), Some(&blob));
+    super::Judge::sync_judge_main_into_d6(
+        d6,
+        &mirror,
+        &main_hex,
+        Some(&worker_hex),
+        Some(&tracking_ref),
+    )
+    .expect("first Judge retry repairs the oversized chunk index");
+    d6.store()
+        .cas()
+        .verify_stored_chunk_index(&blob)
+        .expect("repaired index and chunks verify");
+    assert_eq!(
+        d6.store().cas().read_blob(&blob).expect("repaired blob"),
+        bytes
+    );
+    assert_d6_snapshot_complete(d6, &worker_hex);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn add_ordinary_git_tip_above_native_b(
+    store: &TestD6Store,
+    project_b: &std::path::Path,
+    pair: &NativeJudgePair,
+) -> (String, spawn_host::LedgerSnapshot) {
+    use spawn_host::RefLedger as _;
+
+    let project_b_s = project_b.to_string_lossy().into_owned();
+    let worker_hex = pair.worker_git_oid.to_hex();
+    let worker_tree = crate::sources::test_git(&[
+        "--git-dir",
+        &project_b_s,
+        "rev-parse",
+        &format!("{worker_hex}^{{tree}}"),
+    ])
+    .expect("read B tree");
+    let tip_hex = crate::sources::test_git(&[
+        "--git-dir",
+        &project_b_s,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit-tree",
+        &worker_tree,
+        "-p",
+        &worker_hex,
+        "-m",
+        "ordinary Git tip C",
+    ])
+    .expect("create C");
+    crate::sources::test_git(&[
+        "--git-dir",
+        &project_b_s,
+        "tag",
+        "-f",
+        "native-root",
+        &tip_hex,
+    ])
+    .expect("move the only mirror tag to C");
+    let tip_git_oid = spawn_cas::GitOid::parse_hex(&tip_hex).expect("C oid");
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_commit(
+            store.store(),
+            store.ledger().as_ref(),
+            &project_b_s,
+            project_b,
+            tip_git_oid,
+            "refs/tags/native-root",
+        )
+        .expect("record C above native B");
+    let tip_row = store
+        .ledger()
+        .get_snapshot_by_oid(&tip_git_oid)
+        .expect("read C row")
+        .expect("C row exists");
+    (tip_hex, tip_row)
+}
+
+#[test]
+fn persistent_gc_missing_mirror_tip_preserves_native_ancestor_for_judge_retry() {
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-missing-tip-gc-{}", fastrand_name());
+    let (base, _source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_row = store
+        .main_snapshot()
+        .expect("main row")
+        .expect("main exists");
+    let pair = seed_native_judge_pair(&store, &main_row, &mirror_s);
+    let project_b = native_tag_only_project_mirror(&base, &store, &pair);
+    let project_b_s = project_b.to_string_lossy().into_owned();
+
+    // C is an ordinary Git-built child of native B. Unlike an irrecoverable
+    // native v2 tip, C can be reimported from Git after GC; B and A are the
+    // canonical native ancestors the fallback must preserve.
+    let (tip_hex, tip_row) = add_ordinary_git_tip_above_native_b(&store, &project_b, &pair);
+
+    store
+        .ledger()
+        .cas_ref(
+            "other-project",
+            "refs/heads/native-a",
+            spawn_host::D6RefKind::Branch,
+            None,
+            &pair.ancestor_snapshot,
+            "temporary A ref",
+        )
+        .expect("seed A ref");
+    store
+        .ledger()
+        .0
+        .retire_project_refs("other-project", "remove A's temporary ref")
+        .expect("retire A ref");
+
+    let local_b = local_d6_for_project(&store, &root, &project_b_s);
+    let d6_b = local_b.d6_workspace();
+    let ancestor_row = d6_b
+        .ledger()
+        .get_snapshot(&pair.ancestor_snapshot)
+        .expect("read A row")
+        .expect("A row exists");
+    let ancestor_leaves = d6_b
+        .store()
+        .flatten_tree(&ancestor_row.tree)
+        .expect("flatten A tree before GC");
+    assert!(!ancestor_leaves.is_empty());
+    assert_recorded_snapshot_complete(d6_b, &pair.ancestor_snapshot, &ancestor_row.tree);
+
+    assert!(
+        d6_b.store()
+            .cas()
+            .remove_object(&tip_row.id)
+            .expect("remove C envelope"),
+        "C envelope must exist before removal"
+    );
+    run_test_persistent_gc(d6_b);
+
+    assert!(
+        d6_b.store().cas().has(&pair.worker_snapshot),
+        "missing C mirror tip must preserve its immediate native B parent"
+    );
+    assert!(
+        d6_b.store().cas().has(&pair.ancestor_snapshot),
+        "missing C mirror tip must not make A eligible for GC"
+    );
+    assert!(
+        matches!(
+            d6_b.store()
+                .cas()
+                .get_commit_object(&pair.ancestor_snapshot),
+            Ok(spawn_cas::CommitObject::V2(_))
+        ),
+        "canonical native v2 A envelope must survive"
+    );
+    assert!(d6_b.store().cas().has(&ancestor_row.tree));
+    for leaf in ancestor_leaves.values() {
+        if let Some(digest) = leaf.digest() {
+            assert!(
+                d6_b.store().cas().has(&digest),
+                "A blob {digest} must survive GC"
+            );
+        }
+    }
+    assert_recorded_snapshot_complete(d6_b, &pair.ancestor_snapshot, &ancestor_row.tree);
+
+    let main_hex = main_row.git_oid.to_hex();
+    super::Judge::sync_judge_main_into_d6(d6_b, &project_b, &main_hex, Some(&tip_hex), None)
+        .expect("Judge reimports missing C through its live native tag");
+    assert_d6_snapshot_complete(d6_b, &tip_hex);
+    assert!(d6_b.store().cas().has(&pair.ancestor_snapshot));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
