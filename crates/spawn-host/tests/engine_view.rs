@@ -56,6 +56,22 @@ impl Fixture {
         std::fs::create_dir_all(&parent).expect("target tmp");
         let scratch = Scratch::new_in(&parent, "spawn-view");
         let fixture = Self { scratch };
+        // R3 umask matrix: pin the fixture root and the simulated
+        // XDG_RUNTIME_DIR (`run`) to explicit private modes. `Scratch` and
+        // `create_dir_all` inherit the process umask, so under the integrator
+        // service UMask=0002 these are 0775 and the merged strict ancestor
+        // chain refuses the fixture's own `run` Higher ancestor (22 EV tests
+        // failed at plan time at umask 0002 before this pin). Production
+        // creates `$XDG_RUNTIME_DIR/spawn-engine-view-<uid>` with explicit
+        // 0700 and re-checks `mode & 0o077 == 0`; `/run/user/<uid>` is 0700.
+        std::fs::set_permissions(
+            fixture.scratch.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("pin the EV fixture scratch root to 0700");
+        std::fs::create_dir_all(fixture.runtime()).expect("runtime dir");
+        std::fs::set_permissions(fixture.runtime(), std::fs::Permissions::from_mode(0o700))
+            .expect("pin the simulated XDG_RUNTIME_DIR to 0700");
         let home = fixture.home();
         for dir in [
             ".claude",
