@@ -9,7 +9,11 @@ import {
   setServeToken,
   verifyAndApplyToken,
 } from "../api";
-import { suggestDefaultDeviceLabel } from "../deviceAuth";
+import {
+  shouldCompleteGateBind,
+  shouldCompleteGateVerify,
+  suggestDefaultDeviceLabel,
+} from "../deviceAuth";
 import type { AuthPromptReason } from "../token";
 import { LocaleSwitch, ThemeSwitch } from "./Sidebar";
 import { FOCUS_RING, cx, tr, useLocale } from "./ui";
@@ -87,78 +91,132 @@ export function TokenGate({
     setBusy(true);
     setError(null);
     setClearedNote(null);
+    let stepEpoch = getAuthEpoch();
+    let stepSync = getAuthSyncEpoch();
     try {
       if (rememberDevice) {
-        const epochBeforeBind = getAuthEpoch();
-        const syncBeforeBind = getAuthSyncEpoch();
+        const epochBeforeBind = stepEpoch;
+        const syncBeforeBind = stepSync;
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
-        if (!mountedRef.current || bind.kind === "stale") return;
-        if (bind.kind === "bound") {
-          // Recheck both auth counters immediately before clearing the bearer
-          // and entering the dashboard (`bindDeviceCookieWithToken` advances
-          // authEpoch by 1 on `bound`).
-          if (
-            getAuthEpoch() !== epochBeforeBind + 1 ||
-            getAuthSyncEpoch() !== syncBeforeBind
-          ) {
+        if (!mountedRef.current) return;
+        let fallBackToBearer = false;
+        switch (bind.kind) {
+          case "stale":
             return;
+          case "bound":
+            // Recheck both auth counters immediately before clearing the bearer
+            // and entering the dashboard (`bindDeviceCookieWithToken` advances
+            // authEpoch by 1 on `bound`).
+            if (
+              !shouldCompleteGateBind(
+                bind,
+                epochBeforeBind,
+                getAuthEpoch(),
+                syncBeforeBind,
+                getAuthSyncEpoch(),
+              )
+            ) {
+              return;
+            }
+            // The browser sent the HttpOnly cookie back: it holds the
+            // credential now, so any secret saved in localStorage goes.
+            setServeToken(null);
+            setToken("");
+            onAuthenticated();
+            return;
+          case "cookie_not_kept":
+            if (
+              getAuthEpoch() !== epochBeforeBind ||
+              getAuthSyncEpoch() !== syncBeforeBind
+            ) {
+              return;
+            }
+            fallBackToBearer = true;
+            break;
+          case "refused":
+            if (
+              getAuthEpoch() !== epochBeforeBind ||
+              getAuthSyncEpoch() !== syncBeforeBind
+            ) {
+              return;
+            }
+            if (bind.status === 401) {
+              setError(
+                tr(
+                  locale,
+                  "令牌无效或已过期，请核对后重试。",
+                  "Token rejected or expired. Please check and try again.",
+                ),
+              );
+              return;
+            }
+            if (bind.status === 400) {
+              setError(bind.message);
+              return;
+            }
+            fallBackToBearer = true;
+            break;
+          default: {
+            const _exhaustive: never = bind;
+            return _exhaustive;
           }
-          // The browser sent the HttpOnly cookie back: it holds the
-          // credential now, so any secret saved in localStorage goes.
-          setServeToken(null);
-          setToken("");
-          onAuthenticated();
-          return;
-        }
-        if (
-          getAuthEpoch() !== epochBeforeBind ||
-          getAuthSyncEpoch() !== syncBeforeBind
-        ) {
-          return;
-        }
-        if (bind.kind === "refused" && bind.status === 401) {
-          setError(
-            tr(
-              locale,
-              "令牌无效或已过期，请核对后重试。",
-              "Token rejected or expired. Please check and try again.",
-            ),
-          );
-          return;
-        }
-        if (bind.kind === "refused" && bind.status === 400) {
-          setError(bind.message);
-          return;
         }
         // The cookie was not kept, or this token binds none (a read-only
         // viewer token, no device store): the token itself signs in below
         // and stays saved.
+        if (!fallBackToBearer) return;
       }
 
-      const epochBeforeVerify = getAuthEpoch();
-      const syncBeforeVerify = getAuthSyncEpoch();
+      const epochBeforeVerify = (stepEpoch = getAuthEpoch());
+      const syncBeforeVerify = (stepSync = getAuthSyncEpoch());
       const verdict = await verifyAndApplyToken(token);
-      if (!mountedRef.current || (!verdict.ok && verdict.stale)) return;
-      if (verdict.ok) {
-        if (
-          getAuthEpoch() !== epochBeforeVerify + 1 ||
-          getAuthSyncEpoch() !== syncBeforeVerify
-        ) {
+      if (!mountedRef.current) return;
+      switch (verdict.kind) {
+        case "stale":
           return;
+        case "applied":
+          if (
+            !shouldCompleteGateVerify(
+              verdict,
+              epochBeforeVerify,
+              getAuthEpoch(),
+              syncBeforeVerify,
+              getAuthSyncEpoch(),
+            )
+          ) {
+            return;
+          }
+          setToken("");
+          onAuthenticated();
+          return;
+        case "error":
+          if (
+            getAuthEpoch() !== epochBeforeVerify ||
+            getAuthSyncEpoch() !== syncBeforeVerify
+          ) {
+            return;
+          }
+          setError(verdict.message);
+          return;
+        default: {
+          const _exhaustive: never = verdict;
+          return _exhaustive;
         }
-        setToken("");
-        onAuthenticated();
-        return;
       }
+    } catch (cause) {
       if (
-        getAuthEpoch() !== epochBeforeVerify ||
-        getAuthSyncEpoch() !== syncBeforeVerify
+        mountedRef.current &&
+        getAuthEpoch() === stepEpoch &&
+        getAuthSyncEpoch() === stepSync
       ) {
-        return;
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : tr(locale, "登录请求失败，请稍后重试。", "Sign-in request failed; try again."),
+        );
       }
-      setError(verdict.message);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -172,7 +230,7 @@ export function TokenGate({
     try {
       setToken("");
       const stillNeedsToken = await onClearStoredAndRetry();
-      if (stillNeedsToken) {
+      if (mountedRef.current && stillNeedsToken) {
         setClearedNote(
           tr(
             locale,
@@ -182,7 +240,7 @@ export function TokenGate({
         );
       }
     } finally {
-      setClearing(false);
+      if (mountedRef.current) setClearing(false);
     }
   };
 

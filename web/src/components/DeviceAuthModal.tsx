@@ -162,61 +162,81 @@ export function DeviceAuthModal({
     const bearerBeforeBind = getServeToken();
     const epochBeforeBind = getAuthEpoch();
     const syncBeforeBind = getAuthSyncEpoch();
-    const bind = await bindCurrentDeviceCookie({
-      label: bindLabel.trim() || defaultLabel,
-      role: "operator",
-      mint_new: false,
-    });
-    if (!mountedRef.current) return;
-    setBindingBrowser(false);
-    switch (bind.kind) {
-      case "stale":
-        return;
-      case "refused":
-        setActionError(bind.message);
-        return;
-      case "cookie_not_kept":
-        setActionError(
-          bind.left_active === null
-            ? tr(
-                locale,
-                "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
-                "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
-              )
-            : tr(
-                locale,
-                `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
-                `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
-              ),
-        );
-        void loadDevices();
-        return;
-      case "bound": {
-        const stillCurrent =
-          bearerBeforeBind !== null
-            ? shouldClearBearerAfterAutoBind(
-                bind,
-                bearerBeforeBind,
-                getServeToken(),
-                epochBeforeBind,
-                getAuthEpoch(),
-                syncBeforeBind,
-                getAuthSyncEpoch(),
-              )
-            : getServeToken() === null &&
-              getAuthEpoch() === epochBeforeBind + 1 &&
-              getAuthSyncEpoch() === syncBeforeBind;
-        if (!stillCurrent) return;
-        if (bearerBeforeBind !== null) {
-          setServeToken(null, { keepLive: true });
+    try {
+      const bind = await bindCurrentDeviceCookie({
+        label: bindLabel.trim() || defaultLabel,
+        role: "operator",
+        mint_new: false,
+      });
+      if (!mountedRef.current) return;
+      switch (bind.kind) {
+        case "stale":
+          return;
+        case "refused":
+          setActionError(bind.message);
+          return;
+        case "cookie_not_kept":
+          setActionError(
+            bind.left_active === null
+              ? tr(
+                  locale,
+                  "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
+                  "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
+                )
+              : tr(
+                  locale,
+                  `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
+                  `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
+                ),
+          );
+          void loadDevices();
+          return;
+        case "bound": {
+          const stillCurrent =
+            bearerBeforeBind !== null
+              ? shouldClearBearerAfterAutoBind(
+                  bind,
+                  bearerBeforeBind,
+                  getServeToken(),
+                  epochBeforeBind,
+                  getAuthEpoch(),
+                  syncBeforeBind,
+                  getAuthSyncEpoch(),
+                )
+              : getServeToken() === null &&
+                getAuthEpoch() === epochBeforeBind + 1 &&
+                getAuthSyncEpoch() === syncBeforeBind;
+          if (!stillCurrent) return;
+          if (bearerBeforeBind !== null) {
+            setServeToken(null, { keepLive: true });
+          }
+          setBindLabel("");
+          setBindFeedback(
+            tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
+          );
+          onSessionChanged();
+          void loadDevices();
+          return;
         }
-        setBindLabel("");
-        setBindFeedback(
-          tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
-        );
-        onSessionChanged();
-        void loadDevices();
+        default: {
+          const _exhaustive: never = bind;
+          return _exhaustive;
+        }
       }
+    } catch (cause) {
+      if (
+        mountedRef.current &&
+        getAuthEpoch() === epochBeforeBind &&
+        getAuthSyncEpoch() === syncBeforeBind
+      ) {
+        setActionError(
+          cause instanceof Error
+            ? cause.message
+            : tr(locale, "绑定当前设备失败，请稍后重试。", "Could not remember this device; try again."),
+        );
+      }
+    } finally {
+      if (mountedRef.current) setBindingBrowser(false);
     }
   };
 

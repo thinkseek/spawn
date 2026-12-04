@@ -105,10 +105,16 @@ export type TokenSubmitValidation =
   | { ok: true; token: string }
   | { ok: false; message: string };
 
-/** Closed result of submitting a candidate token through the login gate. */
+/** Closed result of probing `/api/overview` with a candidate token. */
 export type TokenVerifyResult =
   | { ok: true }
-  | { ok: false; message: string; stale?: boolean };
+  | { ok: false; message: string };
+
+/** Closed outcome of verifying and applying a candidate token in the browser. */
+export type ApplyTokenResult =
+  | { kind: "applied" }
+  | { kind: "error"; message: string }
+  | { kind: "stale" };
 
 /** Canonical auth synchronization events emitted at HTTP boundaries or storage events. */
 export type AuthSyncEvent =
@@ -208,7 +214,8 @@ export async function probeAuthWithFetch(
       }
       onPayload?.(payload, response.headers?.get("ETag") ?? null);
       return { kind: "authenticated" };
-    } catch {
+    } catch (cause) {
+      if (isAbortError(cause)) throw cause;
       return {
         kind: "unreachable",
         message: say("服务端返回了非 JSON 响应（可能是代理或网关错误），请检查后重试。", "The server did not answer with JSON (likely a proxy or gateway page); check and retry."),
@@ -281,7 +288,8 @@ export async function verifyTokenWithFetch(
       onVerified(checked.token);
       onPayload?.(payload, response.headers?.get("ETag") ?? null);
       return { ok: true };
-    } catch {
+    } catch (cause) {
+      if (isAbortError(cause)) throw cause;
       return {
         ok: false,
         message: say("服务端返回了非 JSON 响应（可能是代理或网关错误），请确认后重试。", "The server did not answer with JSON (likely a proxy or gateway page); check and retry."),

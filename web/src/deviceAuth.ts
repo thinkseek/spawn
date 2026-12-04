@@ -1,4 +1,11 @@
-import { URL_TOKEN_FRAGMENT, classifyTokenRole, serveCredential, type SessionRole } from "./token.ts";
+import {
+  URL_TOKEN_FRAGMENT,
+  classifyTokenRole,
+  isAbortError,
+  serveCredential,
+  type ApplyTokenResult,
+  type SessionRole,
+} from "./token.ts";
 import { isRecord, readOptionalTextAny as asString, readOptionalNumber as asFiniteNumber } from "./wire.ts";
 
 export type DeviceRole = "operator" | "viewer";
@@ -217,6 +224,58 @@ export function shouldClearBearerAfterAutoBind(
   );
 }
 
+/** True only when a gate cookie bind succeeded and no concurrent auth change
+ * landed after `bindDeviceCookieWithToken` advanced the auth epoch by 1. */
+export function shouldCompleteGateBind(
+  bind: CookieBindResult,
+  epochBeforeBind: number,
+  epochAfterBind: number,
+  syncBeforeBind: number,
+  syncAfterBind: number,
+): boolean {
+  return (
+    bind.kind === "bound" &&
+    epochAfterBind === epochBeforeBind + 1 &&
+    syncAfterBind === syncBeforeBind
+  );
+}
+
+/** True only when `verifyAndApplyToken` applied the token and no concurrent
+ * auth change landed after `setServeToken` advanced the auth epoch by 1. */
+export function shouldCompleteGateVerify(
+  verdict: ApplyTokenResult,
+  epochBeforeVerify: number,
+  epochAfterVerify: number,
+  syncBeforeVerify: number,
+  syncAfterVerify: number,
+): boolean {
+  return (
+    verdict.kind === "applied" &&
+    epochAfterVerify === epochBeforeVerify + 1 &&
+    syncAfterVerify === syncBeforeVerify
+  );
+}
+
+/** True only when a sign-out / clear-and-retry logout settled without an
+ * intervening credential swap or auth-sync update. */
+export function shouldClearAfterLogout(
+  logout: DeviceAuthResult<LogoutDeviceResponse> | null,
+  tokenBeforeLogout: string | null,
+  currentToken: string | null,
+  epochBeforeLogout: number,
+  epochAfterLogout: number,
+  syncBeforeLogout: number,
+  syncAfterLogout: number,
+): boolean {
+  if (logout && !logout.ok && logout.code === "stale") return false;
+  const expectedEpoch = logout?.ok ? epochBeforeLogout + 1 : epochBeforeLogout;
+  return (
+    currentToken === tokenBeforeLogout &&
+    epochAfterLogout === expectedEpoch &&
+    syncAfterLogout === syncBeforeLogout
+  );
+}
+
 export function normalizeDeviceRecord(raw: unknown): DeviceTokenRecord | null {
   if (!isRecord(raw)) return null;
   const id = asString(raw.id);
@@ -361,7 +420,7 @@ async function requestJson<T>(
       ...init,
     });
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") throw err;
+    if (isAbortError(err)) throw err;
     return {
       ok: false,
       status: 0,
@@ -370,7 +429,18 @@ async function requestJson<T>(
     };
   }
 
-  const payload = await readJsonSafe(response);
+  let payload: unknown;
+  try {
+    payload = await readJsonSafe(response);
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    return {
+      ok: false,
+      status: 0,
+      message: err instanceof Error ? err.message : String(err),
+      code: "network_error",
+    };
+  }
   if (!response.ok) {
     const { message, code } = errorMessageFromPayload(payload, response.status);
     return { ok: false, status: response.status, message, ...(code ? { code } : {}) };

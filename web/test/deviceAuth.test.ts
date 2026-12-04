@@ -15,7 +15,10 @@ import {
   revokeDeviceWithFetch,
   sessionRoleForVerifiedSession,
   sessionRoleFromAuthSession,
+  shouldClearAfterLogout,
   shouldClearBearerAfterAutoBind,
+  shouldCompleteGateBind,
+  shouldCompleteGateVerify,
   suggestDefaultDeviceLabel,
   type AuthSessionInfo,
 } from "../src/deviceAuth.ts";
@@ -27,11 +30,15 @@ import {
   getAuthEpoch,
   getAuthSyncEpoch,
   getServeToken,
+  logoutCurrentDevice,
+  reads,
   reportUnauthorizedStatus,
   setServeToken,
+  subscribeAuthEpoch,
   subscribeAuthSync,
   verifyAndApplyToken,
 } from "../src/api.ts";
+import { SNAPSHOT_PREFIX, tokenScope } from "../src/snapshotCache.ts";
 import { TOKEN_KEY, takeUrlToken } from "../src/token.ts";
 
 test("isDeviceTokenFormat accepts valid sd1 tokens and rejects malformed ones", () => {
@@ -799,7 +806,7 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ sessions: [] }), { status: 200 })) as typeof fetch;
     const freshVerify = await verifyAndApplyToken("spw_fresh");
-    assert.deepEqual(freshVerify, { ok: true });
+    assert.deepEqual(freshVerify, { kind: "applied" });
     assert.equal(getServeToken(), "spw_fresh");
     assert.equal(store.get(TOKEN_KEY), "spw_fresh");
 
@@ -814,7 +821,7 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     await new Promise((r) => setImmediate(r));
     setServeToken("spw_newer");
     releaseVerifySwap();
-    assert.deepEqual(await pVerifySwap, { ok: false, stale: true, message: "" });
+    assert.deepEqual(await pVerifySwap, { kind: "stale" });
     assert.equal(getServeToken(), "spw_newer");
     assert.equal(store.get(TOKEN_KEY), "spw_newer");
 
@@ -829,7 +836,7 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     await new Promise((r) => setImmediate(r));
     reportUnauthorizedStatus(401);
     releaseVerify401();
-    assert.deepEqual(await pVerify401, { ok: false, stale: true, message: "" });
+    assert.deepEqual(await pVerify401, { kind: "stale" });
     assert.equal(getServeToken(), "spw_newer");
 
     globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
@@ -847,8 +854,250 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     const pVerifyAbort = verifyAndApplyToken("spw_abort", verifyAc.signal);
     await new Promise((r) => setImmediate(r));
     verifyAc.abort();
-    assert.deepEqual(await pVerifyAbort, { ok: false, stale: true, message: "" });
+    assert.deepEqual(await pVerifyAbort, { kind: "stale" });
     assert.equal(getServeToken(), "spw_newer");
+
+    // 200 response body read rejecting with AbortError while signal is live becomes stale without applying token.
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"live-body-abort"' }),
+        async json() {
+          throw new DOMException("stream aborted", "AbortError");
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }) as unknown as Response) as typeof fetch;
+    const liveAc = new AbortController();
+    assert.deepEqual(await verifyAndApplyToken("spw_body_abort", liveAc.signal), { kind: "stale" });
+    assert.equal(liveAc.signal.aborted, false);
+    assert.equal(getServeToken(), "spw_newer");
+
+    // Listener-reentrant replacement during setServeToken stops verifyAndApplyToken from caching under replacement scope.
+    const sessMap = new Map<string, string>();
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const mockSessionStorage = {
+      get length() {
+        return sessMap.size;
+      },
+      key: (i: number) => [...sessMap.keys()][i] ?? null,
+      getItem: (k: string) => sessMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void sessMap.set(k, v),
+      removeItem: (k: string) => void sessMap.delete(k),
+    };
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: { sessionStorage: mockSessionStorage },
+      });
+      reads.clear();
+      let swappedInListener = false;
+      const unsubReentrantVerify = subscribeAuthEpoch(() => {
+        if (!swappedInListener && getServeToken() === "spw_orig") {
+          swappedInListener = true;
+          setServeToken("spw_listener_replacement");
+        }
+      });
+      try {
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ sessions: [] }), {
+            status: 200,
+            headers: { ETag: 'W/"orig-etag"' },
+          })) as typeof fetch;
+        assert.deepEqual(await verifyAndApplyToken("spw_orig"), { kind: "stale" });
+        assert.equal(getServeToken(), "spw_listener_replacement");
+        assert.equal(reads.etagOf("/api/overview"), null);
+        assert.equal(
+          sessMap.has(`${SNAPSHOT_PREFIX}${tokenScope("spw_listener_replacement")}:/api/overview`),
+          false,
+        );
+      } finally {
+        unsubReentrantVerify();
+      }
+    } finally {
+      if (prevWindowDesc) {
+        Object.defineProperty(globalThis, "window", prevWindowDesc);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+
+    // Listener-reentrant signal abort on bind advance returns stale instead of bound.
+    for (const mode of ["current", "token"] as const) {
+      setServeToken("sd1.dev_1.secret");
+      const listenerAc = new AbortController();
+      const unsubAbortBind = subscribeAuthEpoch(() => {
+        listenerAc.abort();
+      });
+      try {
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "/api/auth/device/bind") {
+            return new Response(
+              JSON.stringify({ device, reused: true, cookie_bound: true }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              principal: "device_operator",
+              role: "operator",
+              can_mutate: true,
+              persistent: true,
+              expires_at_ms: null,
+              cookie_bound: true,
+              device: { id: "dev_1", label: "Mac", role: "operator" },
+            }),
+            { status: 200 },
+          );
+        }) as typeof fetch;
+        const listenerBind =
+          mode === "current"
+            ? await bindCurrentDeviceCookie({ mint_new: false }, listenerAc.signal)
+            : await bindDeviceCookieWithToken("sd1.dev_1.secret", { mint_new: false }, listenerAc.signal);
+        assert.deepEqual(listenerBind, { kind: "stale" });
+      } finally {
+        unsubAbortBind();
+      }
+    }
+
+    // Bind response body-read rejections: AbortError -> stale, 401-raced stream failure -> stale, live stream failure -> refused.
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async text() {
+          throw new DOMException("body aborted", "AbortError");
+        },
+      }) as unknown as Response) as typeof fetch;
+    const bindLiveAc = new AbortController();
+    assert.deepEqual(await bindCurrentDeviceCookie({ mint_new: false }, bindLiveAc.signal), { kind: "stale" });
+    assert.deepEqual(
+      await bindDeviceCookieWithToken("sd1.dev_1.secret", { mint_new: false }, bindLiveAc.signal),
+      { kind: "stale" },
+    );
+
+    let releaseBodyErr!: () => void;
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async text() {
+          await new Promise<void>((r) => {
+            releaseBodyErr = r;
+          });
+          throw new Error("body stream broken");
+        },
+      }) as unknown as Response) as typeof fetch;
+
+    const pRacedBindBody = bindCurrentDeviceCookie({ mint_new: false });
+    await new Promise((r) => setImmediate(r));
+    reportUnauthorizedStatus(401);
+    releaseBodyErr();
+    assert.deepEqual(await pRacedBindBody, { kind: "stale" });
+
+    const pRacedTokenBindBody = bindDeviceCookieWithToken("sd1.dev_1.secret", { mint_new: false });
+    await new Promise((r) => setImmediate(r));
+    reportUnauthorizedStatus(401);
+    releaseBodyErr();
+    assert.deepEqual(await pRacedTokenBindBody, { kind: "stale" });
+
+    const pLiveBindBodyErr = bindCurrentDeviceCookie({ mint_new: false });
+    await new Promise((r) => setImmediate(r));
+    releaseBodyErr();
+    assert.deepEqual(await pLiveBindBodyErr, {
+      kind: "refused",
+      status: 0,
+      message: "body stream broken",
+      code: "network_error",
+    });
+
+    // logoutCurrentDevice racing a replacement token returns stale without wiping the new token.
+    setServeToken("sd1.old.secret");
+    let releaseLogout!: () => void;
+    globalThis.fetch = (async () => {
+      await new Promise<void>((r) => {
+        releaseLogout = r;
+      });
+      return new Response(JSON.stringify({ signed_out: true, revoked: false }), { status: 200 });
+    }) as typeof fetch;
+    const epochBeforeLogoutRace = getAuthEpoch();
+    const syncBeforeLogoutRace = getAuthSyncEpoch();
+    const pLogoutRace = logoutCurrentDevice({ revoke_current: false });
+    await new Promise((r) => setImmediate(r));
+    setServeToken("spw_replacement");
+    const epochAfterSwapBeforeLogout = getAuthEpoch();
+    releaseLogout();
+    const logoutRaceRes = await pLogoutRace;
+    assert.deepEqual(logoutRaceRes, { ok: false, status: 0, message: "", code: "stale" });
+    assert.equal(getAuthEpoch(), epochAfterSwapBeforeLogout);
+    assert.equal(getServeToken(), "spw_replacement");
+    assert.equal(
+      shouldClearAfterLogout(
+        logoutRaceRes,
+        "sd1.old.secret",
+        getServeToken(),
+        epochBeforeLogoutRace,
+        getAuthEpoch(),
+        syncBeforeLogoutRace,
+        getAuthSyncEpoch(),
+      ),
+      false,
+    );
+
+    // Pure UI continuation helpers match expected +1 epoch & unchanged sync invariants.
+    assert.equal(shouldCompleteGateBind({ kind: "bound", device }, 4, 5, 2, 2), true);
+    assert.equal(shouldCompleteGateBind({ kind: "bound", device }, 4, 6, 2, 2), false);
+    assert.equal(shouldCompleteGateBind({ kind: "bound", device }, 4, 5, 2, 3), false);
+    assert.equal(shouldCompleteGateBind({ kind: "stale" }, 4, 5, 2, 2), false);
+
+    assert.equal(shouldCompleteGateVerify({ kind: "applied" }, 8, 9, 1, 1), true);
+    assert.equal(shouldCompleteGateVerify({ kind: "applied" }, 8, 10, 1, 1), false);
+    assert.equal(shouldCompleteGateVerify({ kind: "applied" }, 8, 9, 1, 2), false);
+    assert.equal(shouldCompleteGateVerify({ kind: "stale" }, 8, 9, 1, 1), false);
+
+    assert.equal(
+      shouldClearAfterLogout(
+        { ok: true, data: { signed_out: true, revoked: false } },
+        "old",
+        "old",
+        3,
+        4,
+        1,
+        1,
+      ),
+      true,
+    );
+    assert.equal(
+      shouldClearAfterLogout(
+        { ok: false, status: 500, message: "err" },
+        "old",
+        "old",
+        3,
+        3,
+        1,
+        1,
+      ),
+      true,
+    );
+    assert.equal(
+      shouldClearAfterLogout(
+        { ok: false, status: 500, message: "err" },
+        "old",
+        "new",
+        3,
+        4,
+        1,
+        2,
+      ),
+      false,
+    );
   } finally {
     setServeToken(null);
     globalThis.fetch = prevFetch;

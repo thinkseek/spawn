@@ -8,6 +8,7 @@ import {
   fetchOverview,
   fetchSessionTail,
   getAuthEpoch,
+  getAuthSyncEpoch,
   getInitialTokenProblem,
   getServeToken,
   live,
@@ -32,6 +33,7 @@ import { TokenGate } from "./components/TokenGate";
 import {
   isDeviceTokenFormat,
   sessionRoleForVerifiedSession,
+  shouldClearAfterLogout,
   shouldClearBearerAfterAutoBind,
 } from "./deviceAuth";
 import {
@@ -178,10 +180,26 @@ export default function App() {
 
   const handleSignOut = useCallback(() => {
     live.stop();
+    const tokenBeforeLogout = getServeToken();
+    const epochBeforeLogout = getAuthEpoch();
+    const syncBeforeLogout = getAuthSyncEpoch();
     void logoutCurrentDevice({ revoke_current: false })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!mounted.current) return;
+      .catch(() => null)
+      .then((logoutRes) => {
+        if (
+          !mounted.current ||
+          !shouldClearAfterLogout(
+            logoutRes,
+            tokenBeforeLogout,
+            getServeToken(),
+            epochBeforeLogout,
+            getAuthEpoch(),
+            syncBeforeLogout,
+            getAuthSyncEpoch(),
+          )
+        ) {
+          return;
+        }
         setServeToken(null);
         setAuth({
           kind: "needs_token",
@@ -193,10 +211,35 @@ export default function App() {
   }, []);
 
   const handleClearStoredAndRetry = useCallback(async (): Promise<boolean> => {
-    await logoutCurrentDevice({ revoke_current: false }).catch(() => undefined);
+    const tokenBeforeLogout = getServeToken();
+    const epochBeforeLogout = getAuthEpoch();
+    const syncBeforeLogout = getAuthSyncEpoch();
+    const logoutRes = await logoutCurrentDevice({ revoke_current: false }).catch(() => null);
+    if (
+      !mounted.current ||
+      !shouldClearAfterLogout(
+        logoutRes,
+        tokenBeforeLogout,
+        getServeToken(),
+        epochBeforeLogout,
+        getAuthEpoch(),
+        syncBeforeLogout,
+        getAuthSyncEpoch(),
+      )
+    ) {
+      return false;
+    }
     setServeToken(null);
+    const epochBeforeProbe = getAuthEpoch();
+    const syncBeforeProbe = getAuthSyncEpoch();
     const result = await probeAuth();
-    if (!mounted.current) return result.kind === "needs_token";
+    if (
+      !mounted.current ||
+      getAuthEpoch() !== epochBeforeProbe ||
+      getAuthSyncEpoch() !== syncBeforeProbe
+    ) {
+      return false;
+    }
     setAuth(authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem()));
     return result.kind === "needs_token";
   }, []);
@@ -208,13 +251,30 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const requestEpoch = getAuthEpoch();
+    const requestSync = getAuthSyncEpoch();
     void probeAuth(controller.signal)
       .then((result) => {
-        if (controller.signal.aborted || !mounted.current) return;
+        if (
+          controller.signal.aborted ||
+          !mounted.current ||
+          getAuthEpoch() !== requestEpoch ||
+          getAuthSyncEpoch() !== requestSync
+        ) {
+          return;
+        }
         setAuth(authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem()));
       })
       .catch((cause: unknown) => {
-        if (isAbortError(cause) || controller.signal.aborted || !mounted.current) return;
+        if (
+          isAbortError(cause) ||
+          controller.signal.aborted ||
+          !mounted.current ||
+          getAuthEpoch() !== requestEpoch ||
+          getAuthSyncEpoch() !== requestSync
+        ) {
+          return;
+        }
         setAuth({
           kind: "unreachable",
           message: cause instanceof Error ? cause.message : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
