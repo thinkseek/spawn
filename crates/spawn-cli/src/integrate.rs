@@ -2931,6 +2931,12 @@ struct Integrator {
     /// re-dispatch of unattended remote `revise` tasks, advanced once per
     /// pass in [`Integrator::pass_on`].
     redispatch: RefCell<crate::remote_redispatch::RedispatchState>,
+    /// Process-local streak of identical non-verdict judging errors per
+    /// task, bounding the silent "shown, not recorded, judged again" loop
+    /// (watchdog-1204 item 1). The durable bound is the host-fault record
+    /// and its fold-backed backoff; this only stops the fast in-process
+    /// repeat before that record exists.
+    silent_repeats: Arc<SilentRepeatTracker>,
 }
 
 /// A drain: no gate, owner judging or base warm starts any more; the
@@ -3347,6 +3353,7 @@ impl Integrator {
             unlanded: std::cell::Cell::new(false),
             remote_reclaimed: std::cell::Cell::new(false),
             redispatch: RefCell::new(crate::remote_redispatch::RedispatchState::default()),
+            silent_repeats: SilentRepeatTracker::new(),
         }
     }
 
@@ -4365,6 +4372,15 @@ impl Integrator {
     ) -> Result<(), String> {
         let missions =
             parse_gated_missions(store.gated_missions().map_err(|error| error.to_string())?)?;
+        // Watchdog-1204 f2/f3: prune the process-local silent-repeat ledger
+        // for tasks absent from the live gated projection (landed, aborted,
+        // cancelled or otherwise gone). Episodes still reset themselves on
+        // success, a terminal cap abort and a main-move stale outcome.
+        let live_tasks: std::collections::HashSet<i64> = missions
+            .iter()
+            .flat_map(|mission| mission.tasks.iter().map(|task| task.id))
+            .collect();
+        self.silent_repeats.prune(&live_tasks);
         // The judgings an earlier integrator left: their gates are taken
         // over before any mission's step, so none is judged again (D5).
         self.adopt(store, &missions);
@@ -4477,6 +4493,26 @@ impl Integrator {
             }
             match Self::adoption(missions, &left) {
                 Ok(Some(adopted)) => {
+                    // Watchdog-1204 item 3: the ready loop honors the
+                    // recorded room/host-fault backoff via `backs_off`, but
+                    // adoption re-attached a leftover judging with no due
+                    // check at all. A restart/deploy (the measured loops
+                    // ended only at a restart) therefore re-ran a task whose
+                    // `due_ms` was still an hour out, producing records
+                    // 60-90 s apart carrying `backoff_ms 3600000`. Apply
+                    // the same guard here: stop the leftover gate, drop its
+                    // directory, and leave the task to the fold-backed due
+                    // time; a later pass judges it when due.
+                    if self.backs_off(&adopted.mission, &adopted.task).is_some() {
+                        println!(
+                            "integrate: judging {id} left by an earlier integrator: task {} is \
+                             inside its recorded backoff; the leftover gate is stopped and the \
+                             task waits for its due time",
+                            adopted.task.id
+                        );
+                        left.judging.abandon();
+                        continue;
+                    }
                     if let Err(error) = self.start_adopted(store, left, adopted) {
                         eprintln!("integrate: adopt judging {id}: {error}");
                     }
@@ -4595,6 +4631,9 @@ impl Integrator {
         let (store, source_owned) = (Arc::clone(store), source.clone());
         let halt = Arc::new(gate::Halt::default());
         let thread_halt = Arc::clone(&halt);
+        let silent_repeats = Arc::clone(&self.silent_repeats);
+        let host_backoff = self.judge.host.backoff;
+        let host_cap = self.judge.host.cap;
         let handle = std::thread::Builder::new()
             .name(format!("gate-{task_id}"))
             .spawn(move || {
@@ -4603,22 +4642,33 @@ impl Integrator {
                     gate::stop_with(Arc::clone(&stop.flag));
                 }
                 judging.run_adopted(gate, || {
-                    judged_or_aborted(&store, &task, &main, mission_id, || {
-                        judge.judge(
-                            &store,
-                            &mirror,
-                            &source_owned,
-                            &main,
-                            &mission,
-                            count,
-                            &task,
-                            jobs,
-                            // An adopted judging has no selection-resolved
-                            // SHA to pin: keep the judge's own freshness
-                            // resolution of the pushed head.
-                            None,
-                        )
-                    });
+                    judged_or_aborted(
+                        &store,
+                        &task,
+                        &main,
+                        mission_id,
+                        &silent_repeats,
+                        host_backoff,
+                        host_cap,
+                        count,
+                        mission.scenarios_now.as_deref().unwrap_or_default(),
+                        || {
+                            judge.judge(
+                                &store,
+                                &mirror,
+                                &source_owned,
+                                &main,
+                                &mission,
+                                count,
+                                &task,
+                                jobs,
+                                // An adopted judging has no selection-resolved
+                                // SHA to pin: keep the judge's own freshness
+                                // resolution of the pushed head.
+                                None,
+                            )
+                        },
+                    );
                 });
             })
             .map_err(|error| format!("start the adopted judging of task {task_id}: {error}"))?;
@@ -5061,6 +5111,9 @@ impl Integrator {
     }
 
     /// Judge a ready task on a thread of its own.
+    // One linear setup plus the judging-thread spawn; extracting the closure
+    // would pass a dozen captured values as arguments.
+    #[allow(clippy::too_many_lines)]
     fn start_judging(
         &self,
         store: &Arc<PostgresStore>,
@@ -5130,6 +5183,9 @@ impl Integrator {
         let (store, source_owned) = (Arc::clone(store), source.clone());
         let halt = Arc::new(gate::Halt::default());
         let thread_halt = Arc::clone(&halt);
+        let silent_repeats = Arc::clone(&self.silent_repeats);
+        let host_backoff = self.judge.host.backoff;
+        let host_cap = self.judge.host.cap;
         let handle = std::thread::Builder::new()
             .name(format!("gate-{task_id}"))
             .spawn(move || {
@@ -5138,19 +5194,30 @@ impl Integrator {
                     gate::stop_with(Arc::clone(&stop.flag));
                 }
                 judging.run(|| {
-                    judged_or_aborted(&store, &task, &main, mission_id, || {
-                        judge.judge(
-                            &store,
-                            &mirror,
-                            &source_owned,
-                            &main,
-                            &gated,
-                            count,
-                            &task,
-                            jobs,
-                            pinned_candidate.as_deref(),
-                        )
-                    });
+                    judged_or_aborted(
+                        &store,
+                        &task,
+                        &main,
+                        mission_id,
+                        &silent_repeats,
+                        host_backoff,
+                        host_cap,
+                        count,
+                        gated.scenarios_now.as_deref().unwrap_or_default(),
+                        || {
+                            judge.judge(
+                                &store,
+                                &mirror,
+                                &source_owned,
+                                &main,
+                                &gated,
+                                count,
+                                &task,
+                                jobs,
+                                pinned_candidate.as_deref(),
+                            )
+                        },
+                    );
                 });
             })
             .map_err(|error| format!("start the judging of task {task_id}: {error}"))?;
@@ -7676,23 +7743,404 @@ impl Judge {
     }
 }
 
-/// Run a judging. When it panics, record its abort unless it recorded
-/// something already: a panic that ends a judging without a record of its
-/// own would recur on every pass, forever, and an abort counts toward the
-/// mission's three-aborts halt. An error is shown and records nothing: no
-/// verdict on the work (objective 008), and a later pass judges again.
+/// How many consecutive failures of one normalized judging-error shape for
+/// one task episode (same revision) may be shown-only before the loop is
+/// bounded with a recorded `host_fault` ([`bound_silent_repeat`]).
+///
+/// Chosen from the measured watchdog-1204 loops: the RefLedger error
+/// printed 2,748 times at ~12.7 s per pass and the criss-cross error ~290
+/// times at ~25 s per pass, so three same-shape failures still burn only
+/// roughly a minute of the source's single judging slot before a verdict
+/// exists; and three matches the factory's existing "3 by default, like
+/// the halts" bounds ([`HOST_FAULT_CAP`],
+/// `watchdog::DEFAULT_RECOVERY_LIMIT`). The recorded fault then escalates the
+/// existing backoff (5 min, 10 min, … capped at 1 h) and the fold holds
+/// the slot durably across restarts; the per-episode ledger caps these
+/// bounds at [`HOST_FAULT_CAP`] and converts the episode to `aborted`.
+const SILENT_REPEAT_LIMIT: u32 = 3;
+
+/// The `scenario` token of the bound record: it must match the control
+/// record scenario shape (`^[^[:space:]|]+$`) and names the mechanism so
+/// the ledger and the alerts can tell a bounded silent loop from a gate's
+/// own `cannot_judge` fact.
+const SILENT_REPEAT_SCENARIO: &str = "integrator-silent-repeat";
+
+/// Normalize a non-verdict judging error to its stable episode shape for the
+/// silent-repeat streak key. The measured loop-2 text
+/// (`refusing criss-cross merge between sha256:<hashA>… and sha256:<hashB>…`)
+/// changes its two digests on every pass, and loop-1's RefLedger error
+/// carries a commit id; absolute paths, ISO/13-digit timestamps and
+/// durations vary the same way. Every such variable run becomes a fixed
+/// token and whitespace runs collapse, so passes that differ only in those
+/// values accumulate one streak instead of resetting at count 1. The FULL
+/// error text is still quoted in the bound record's reason; this key only
+/// decides episode identity.
+pub(crate) fn silent_repeat_key(reason: &str) -> String {
+    let chars: Vec<char> = reason.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(reason.len());
+    let mut i = 0;
+    while i < n {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(len) = iso_timestamp_len(&chars, i) {
+            out.push_str("<ts>");
+            i += len;
+            continue;
+        }
+        if ch == '/' {
+            // An absolute path: consume the whole path token (including hex
+            // file-name segments) so it normalizes as one variable.
+            let mut j = i + 1;
+            while j < n
+                && matches!(
+                    chars[j],
+                    'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' | '~' | '/'
+                )
+            {
+                j += 1;
+            }
+            if j > i + 1 {
+                out.push_str("<path>");
+                i = j;
+                continue;
+            }
+        }
+        if ch.is_ascii_hexdigit() {
+            // A duration (`12.7 s`, `300ms`) is a digit-leading numeric
+            // token with a unit and wins over hex classification.
+            if ch.is_ascii_digit()
+                && let Some(len) = duration_token_len(&chars, i)
+            {
+                out.push_str("<dur>");
+                i += len;
+                continue;
+            }
+            // The maximal hex run is ONE variable token. A SHA-256 digest
+            // may start with decimal digits and not show its first a-f
+            // letter until many chars in; splitting on the leading decimal
+            // run would tokenize the same digest as `<ms><hex>` on one pass
+            // and `<hex>` on another, defeating the streak key.
+            let mut hex_end = i;
+            while hex_end < n && chars[hex_end].is_ascii_hexdigit() {
+                hex_end += 1;
+            }
+            let hex_len = hex_end - i;
+            if hex_len >= 7 {
+                let all_digits = chars[i..hex_end].iter().all(char::is_ascii_digit);
+                if all_digits && hex_len == 13 {
+                    // A 13-digit epoch millis (the measured clock shape).
+                    out.push_str("<ms>");
+                } else {
+                    // Hex digest / short commit id / long numeric id.
+                    out.push_str("<hex>");
+                }
+                i = hex_end;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+/// Length in chars of an ISO-8601 timestamp starting at `start`
+/// (`YYYY-MM-DD`, optionally `T`/space `HH:MM:SS[.fraction][Z|±HH:MM]`),
+/// or `None` when the date prefix is not shaped like one.
+fn iso_timestamp_len(text: &[char], start: usize) -> Option<usize> {
+    let len = text.len();
+    let two_digits =
+        |pos: usize| pos + 1 < len && text[pos].is_ascii_digit() && text[pos + 1].is_ascii_digit();
+    if !(two_digits(start)
+        && two_digits(start + 2)
+        && text[start + 4] == '-'
+        && two_digits(start + 5)
+        && text[start + 7] == '-'
+        && two_digits(start + 8))
+    {
+        return None;
+    }
+    let mut pos = start + 10;
+    if pos < len && (text[pos] == 'T' || text[pos] == ' ') {
+        let time_start = pos + 1;
+        if two_digits(time_start)
+            && text[time_start + 2] == ':'
+            && two_digits(time_start + 3)
+            && text[time_start + 5] == ':'
+            && two_digits(time_start + 6)
+        {
+            pos = time_start + 8;
+            if pos < len && text[pos] == '.' {
+                let mut frac_end = pos + 1;
+                if frac_end < len && text[frac_end].is_ascii_digit() {
+                    while frac_end < len && text[frac_end].is_ascii_digit() {
+                        frac_end += 1;
+                    }
+                    pos = frac_end;
+                }
+            }
+            if pos < len && (text[pos] == 'Z' || text[pos] == 'z') {
+                pos += 1;
+            } else if pos < len && (text[pos] == '+' || text[pos] == '-') && two_digits(pos + 1) {
+                let mut tz_end = pos + 3;
+                if tz_end < len && text[tz_end] == ':' && two_digits(tz_end + 1) {
+                    tz_end += 3; // `:MM`
+                } else if two_digits(tz_end) {
+                    tz_end += 2; // `MM` without the colon
+                }
+                pos = tz_end;
+            }
+        }
+    }
+    Some(pos - start)
+}
+
+/// Duration unit tokens accepted by [`duration_token_len`], longest first so
+/// `seconds` is not read as `s`.
+const DURATION_UNITS: &[&str] = &[
+    "milliseconds",
+    "millisecond",
+    "msecs",
+    "msec",
+    "seconds",
+    "second",
+    "secs",
+    "sec",
+    "minutes",
+    "minute",
+    "mins",
+    "min",
+    "hours",
+    "hour",
+    "hrs",
+    "hr",
+    "ms",
+    "s",
+    "m",
+    "h",
+];
+
+/// Length in chars of a duration token starting at `start`: a number (with an
+/// optional fraction) followed by an optional space and a unit
+/// (`ms`, `s`, `sec`, `min`, `m`, `h`, and their long forms). `None` when
+/// no unit follows, so ordinary numbers are copied verbatim.
+fn duration_token_len(text: &[char], start: usize) -> Option<usize> {
+    let len = text.len();
+    let mut pos = start;
+    while pos < len && text[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos < len && text[pos] == '.' {
+        let mut frac_end = pos + 1;
+        if frac_end < len && text[frac_end].is_ascii_digit() {
+            while frac_end < len && text[frac_end].is_ascii_digit() {
+                frac_end += 1;
+            }
+            pos = frac_end;
+        }
+    }
+    let mut unit_start = pos;
+    while unit_start < len && text[unit_start].is_whitespace() {
+        unit_start += 1;
+    }
+    for unit in DURATION_UNITS {
+        let unit_chars: Vec<char> = unit.chars().collect();
+        let unit_len = unit_chars.len();
+        if unit_start + unit_len <= len
+            && unit_chars
+                .iter()
+                .enumerate()
+                .all(|(offset, ch)| text[unit_start + offset] == *ch)
+        {
+            let after = unit_start + unit_len;
+            if after >= len || !text[after].is_ascii_alphabetic() {
+                return Some(after - start);
+            }
+        }
+    }
+    None
+}
+
+/// Process-local ledger of non-verdict judging failures, per task and
+/// episode. An episode is one `(revision, normalized reason shape)` pair;
+/// the exact text is not part of the key (see [`silent_repeat_key`]) so a
+/// loop whose error varies only in digests, paths or timestamps still
+/// accumulates. `streak` counts consecutive same-shape failures since the
+/// last bound record; `bounds` counts the bound `host_fault` records already
+/// emitted for the episode. This ledger is the cap authority: the bound
+/// records carry evidence [`verdicts::CANNOT_JUDGE`], which
+/// `spawn_postgres::missions::TASK_HOST_FAULTS` excludes and the
+/// `Judge::gated` cap never counts ([`base_only_fault`]), so without the
+/// ledger the episode would emit host faults forever with the backoff pinned
+/// at its 1 h cap.
+#[derive(Default)]
+struct SilentRepeatTracker {
+    episodes: std::sync::Mutex<std::collections::HashMap<i64, SilentRepeatEpisode>>,
+}
+
+#[derive(Default)]
+struct SilentRepeatEpisode {
+    revision: i32,
+    shape: String,
+    streak: u32,
+    bounds: u32,
+}
+
+/// The fold of one noted failure, handed to [`judged_or_aborted`].
+struct SilentNote {
+    /// Consecutive same-shape failures after this one (1-based).
+    streak: u32,
+    /// Bound records already taken for this episode before this failure.
+    bounds: u32,
+}
+
+impl SilentRepeatTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Note one non-verdict failure of `task` at `revision` with `reason`.
+    /// A new revision or a new normalized shape starts a fresh episode
+    /// (streak and bound ledger reset); the same shape advances the streak.
+    fn note(&self, task: i64, revision: i32, reason: &str) -> SilentNote {
+        let shape = silent_repeat_key(reason);
+        let mut episodes = self
+            .episodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let episode = episodes.entry(task).or_default();
+        if episode.revision == revision && episode.shape == shape {
+            episode.streak = episode.streak.saturating_add(1);
+        } else {
+            *episode = SilentRepeatEpisode {
+                revision,
+                shape,
+                streak: 1,
+                bounds: 0,
+            };
+        }
+        SilentNote {
+            streak: episode.streak,
+            bounds: episode.bounds,
+        }
+    }
+
+    /// A non-terminal bound record was taken for the current streak: the
+    /// next [`SILENT_REPEAT_LIMIT`] same-shape failures start a fresh
+    /// streak, while the episode's bound ledger grows so the cap eventually
+    /// terminates the episode.
+    fn mark_bound(&self, task: i64) {
+        let mut episodes = self
+            .episodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(episode) = episodes.get_mut(&task) {
+            episode.streak = 0;
+            episode.bounds = episode.bounds.saturating_add(1);
+        }
+    }
+
+    /// Forget a task's episode after a successful judging, a terminal abort,
+    /// a stale/main-move outcome, a gone projection or an explicit reset.
+    fn reset(&self, task: i64) {
+        let mut episodes = self
+            .episodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        episodes.remove(&task);
+    }
+
+    /// Drop episodes for tasks absent from the pass's live gated projection
+    /// (landed, aborted, cancelled or otherwise gone): the per-pass prune
+    /// keeps the map bounded to tasks the integrator still judges.
+    fn prune(&self, live: &std::collections::HashSet<i64>) {
+        let mut episodes = self
+            .episodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        episodes.retain(|task, _| live.contains(task));
+    }
+}
+
+/// Run a judging closure and record its outcome. A successful `Ok(_)` resets
+/// the task's silent-repeat episode. A returned `Err(error)` is no verdict on
+/// the work (objective 008): it is printed and normally retried later with
+/// no record, but a streak of [`SILENT_REPEAT_LIMIT`] failures sharing one
+/// normalized shape is bounded via [`bound_silent_repeat`]; the episode
+/// ledger then converts the cap-exceeding repetition to the existing
+/// `aborted` verdict through [`verdicts::capped_host_fault`]. A panic is
+/// formatted and recorded as an `aborted` via [`abort_unrecorded`] unless
+/// the shared projection/main-move guard suppresses it.
+#[allow(clippy::too_many_arguments)] // one judging outcome path: tracker/cap plus the stale envelope
 fn judged_or_aborted(
     store: &PostgresStore,
     task: &Task,
     main: &str,
     mission: i64,
+    silent: &SilentRepeatTracker,
+    backoff_base: Duration,
+    host_cap: u32,
+    scenarios: u32,
+    scenario_names: &[String],
     judging: impl FnOnce() -> Result<bool, String>,
 ) {
     let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(judging)) {
-        Ok(Ok(_)) => return,
+        Ok(Ok(_)) => {
+            silent.reset(task.id);
+            return;
+        }
         // An error is no verdict: shown, not recorded, judged again later.
+        // Watchdog-1204 items 1-3: a streak of the SAME normalized failure
+        // shape is bounded instead of looping forever silently and starving
+        // the source's only judging slot; the episode ledger then caps the
+        // bound host faults and terminates the episode as `aborted`.
         Ok(Err(error)) => {
             eprintln!("integrate: mission {mission}: task {}: {error}", task.id);
+            let note = silent.note(task.id, task.revisions, &error);
+            if note.streak < SILENT_REPEAT_LIMIT {
+                return;
+            }
+            // The streak reached the bound threshold. `note.bounds` is the
+            // number of bound host-fault records already taken for this
+            // episode; the next one is the cap-exceeding abort once the
+            // ledger has `host_cap` bounds.
+            match bound_silent_repeat(
+                store,
+                task,
+                main,
+                mission,
+                &error,
+                backoff_base,
+                note.bounds,
+                host_cap,
+                scenarios,
+                scenario_names,
+            ) {
+                Ok(Some(verdict)) => {
+                    println!("integrate: task {} gated: {verdict}", task.id);
+                    if verdict == "host_fault" {
+                        silent.mark_bound(task.id);
+                    } else {
+                        // `aborted` (the cap terminal) or `stale` (main
+                        // moved): the episode is over.
+                        silent.reset(task.id);
+                    }
+                }
+                // The task moved on (state/revision or a main move recorded
+                // `stale`): the episode is over either way.
+                Ok(None) => silent.reset(task.id),
+                Err(error) => eprintln!(
+                    "integrate: mission {mission}: task {}: record the bounded repeat: {error}",
+                    task.id
+                ),
+            }
             return;
         }
         Err(panic) => format!(
@@ -7705,13 +8153,198 @@ fn judged_or_aborted(
         ),
     };
     eprintln!("integrate: mission {mission}: task {}: {reason}", task.id);
-    match abort_unrecorded(store, task, main, &reason) {
+    match abort_unrecorded(store, task, main, &reason, scenarios, scenario_names) {
         Ok(Some(verdict)) => println!("integrate: task {} gated: {verdict}", task.id),
         Ok(None) => {}
         Err(error) => eprintln!(
             "integrate: mission {mission}: task {}: record the abort: {error}",
             task.id
         ),
+    }
+}
+
+/// Record the bounded outcome of a non-verdict judging error that repeated
+/// [`SILENT_REPEAT_LIMIT`] times under one normalized shape. For the first
+/// [`HOST_FAULT_CAP`] bound episodes of a `(task, revision, shape)` ledger
+/// the codebase's existing non-verdict path is used: a `task.gated`
+/// `host_fault` with evidence [`verdicts::CANNOT_JUDGE`] and scenario
+/// [`SILENT_REPEAT_SCENARIO`], carrying the mission's next host-fault count
+/// and the backoff the store injects `due_ms` from. Once the ledger already
+/// holds `host_cap` bound faults (`prior_bounds >= host_cap`), this
+/// repetition is the cap-exceeding one and is recorded as the existing
+/// `aborted` verdict built by [`verdicts::capped_host_fault`] — the same
+/// taxonomy `Judge::gated` uses for a counted host fault past the cap — so a
+/// permanently failing episode reaches a terminal record instead of endless
+/// uncounted host faults with the backoff pinned at its 1 h cap.
+///
+/// The projection guard and the main-move `stale` conversion are shared with
+/// [`abort_unrecorded`] via [`record_unverdict_outcome`]; the stale record
+/// carries the `scenarios`/`scenario_names` envelope the ordinary verdict
+/// path writes (parity with the `Judge::gated` stale branch). Returns the
+/// verdict recorded (`host_fault`, `aborted` or `stale`), or `None` when
+/// the task is gone from the projection.
+#[allow(clippy::too_many_arguments)] // one ordered record path: ledger ordinal/cap plus the scenario envelope
+fn bound_silent_repeat(
+    store: &PostgresStore,
+    task: &Task,
+    main: &str,
+    mission: i64,
+    error: &str,
+    backoff_base: Duration,
+    prior_bounds: u32,
+    host_cap: u32,
+    scenarios: u32,
+    scenario_names: &[String],
+) -> Result<Option<&'static str>, String> {
+    let missions =
+        parse_gated_missions(store.gated_missions().map_err(|error| error.to_string())?)?;
+    let Some(current) = missions
+        .iter()
+        .flat_map(|mission| &mission.tasks)
+        .find(|now| now.id == task.id)
+    else {
+        return Ok(None);
+    };
+    if current.state != task.state || current.revisions != task.revisions {
+        return Ok(None);
+    }
+    let faults = missions
+        .iter()
+        .find(|candidate| candidate.id == mission)
+        .map_or(1, |candidate| candidate.gate_host_faults.saturating_add(1));
+    let backoff = host_fault_backoff(backoff_base, faults);
+    let reason = format!(
+        "host fault: the same judging failure shape repeated {SILENT_REPEAT_LIMIT} times in a row and \
+         the silent re-judge loop was bounded; the last error was: {error}; not a verdict on the \
+         work, judged again in {}",
+        spoken(backoff)
+    );
+    let fault = json!({
+        "type": "task.gated",
+        "id": task.id,
+        "verdict": "host_fault",
+        "revision": task.revisions,
+        "base": main,
+        "reason": reason,
+        "evidence": verdicts::CANNOT_JUDGE,
+        "scenario": SILENT_REPEAT_SCENARIO,
+        "host_faults": faults,
+        "backoff_ms": u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+        "escalate": faults == HOST_FAULT_ESCALATE_AT,
+    });
+    if prior_bounds >= host_cap {
+        // The episode ledger's cap is reached: convert THIS repetition to
+        // the terminal aborted record through the shared cap taxonomy. The
+        // fault payload is nested under `host_fault`, exactly as the
+        // `Judge::gated` cap path nests the capped fault.
+        let capped =
+            verdicts::capped_host_fault(task, main, i64::from(prior_bounds), host_cap, fault);
+        let mut aborted = json!({
+            "type": "task.gated",
+            "id": task.id,
+            "verdict": "aborted",
+            "revision": task.revisions,
+            "base": main,
+        });
+        if let (Some(record), Some(capped)) = (aborted.as_object_mut(), capped.as_object()) {
+            for (key, value) in capped {
+                record.insert(key.clone(), value.clone());
+            }
+        }
+        return record_unverdict_outcome(
+            store,
+            task,
+            main,
+            &missions,
+            aborted,
+            "aborted",
+            scenarios,
+            scenario_names,
+        );
+    }
+    record_unverdict_outcome(
+        store,
+        task,
+        main,
+        &missions,
+        fault,
+        "host_fault",
+        scenarios,
+        scenario_names,
+    )
+}
+
+/// Record a `task.gated` outcome for a judging that returned no verdict of
+/// its own ([`abort_unrecorded`]'s panic/error abort or
+/// [`bound_silent_repeat`]'s bounded loop), after the shared projection
+/// guard and main-move check. `record` is the fully built record for the
+/// main the judging ran against. When the task is no longer at the judged
+/// state/revision, nothing is recorded and `Ok(None)` is returned. When
+/// main moved while the judging ran, `record` is replaced by a `stale`
+/// envelope from [`stale_on_main_move`] labelled with `stale_label` (the
+/// verdict the judging would have carried, e.g. `"aborted"` or
+/// `"host_fault"`) and carrying the `scenarios`/`scenario_names` envelope
+/// the ordinary verdict path writes. A main-read error annotates the record
+/// with `main_read` and records it as built. Returns the verdict label
+/// actually recorded.
+#[allow(clippy::too_many_arguments)] // one ordered record path: projection guard, main-move stale, scenario envelope
+fn record_unverdict_outcome(
+    store: &PostgresStore,
+    task: &Task,
+    main: &str,
+    missions: &[Mission],
+    mut record_value: Value,
+    stale_label: &str,
+    scenarios: u32,
+    scenario_names: &[String],
+) -> Result<Option<&'static str>, String> {
+    let Some(current) = missions
+        .iter()
+        .flat_map(|mission| &mission.tasks)
+        .find(|now| now.id == task.id)
+    else {
+        return Ok(None);
+    };
+    if current.state != task.state || current.revisions != task.revisions {
+        return Ok(None);
+    }
+    let source = missions
+        .iter()
+        .find(|mission| mission.tasks.iter().any(|now| now.id == task.id))
+        .and_then(|mission| mission.source.clone());
+    match source.map(|source| main_moved(&source, main)) {
+        Some(Ok(Some(now))) => {
+            let reason = record_value["reason"].as_str().unwrap_or_default();
+            let mut stale = stale_on_main_move(main, &now, stale_label, reason);
+            stale["id"] = json!(task.id);
+            stale["revision"] = json!(task.revisions);
+            stale["scenarios"] = json!(scenarios);
+            stale["scenario_names"] = json!(scenario_names);
+            record(store, &stale)?;
+            Ok(Some("stale"))
+        }
+        Some(Err(error)) => {
+            eprintln!("integrate: task {}: where main is now: {error}", task.id);
+            record_value["main_read"] = json!(error);
+            record(store, &record_value)?;
+            Ok(Some(record_verdict_label(&record_value)))
+        }
+        Some(Ok(None)) | None => {
+            record(store, &record_value)?;
+            Ok(Some(record_verdict_label(&record_value)))
+        }
+    }
+}
+
+/// The static verdict label of a record built by
+/// [`record_unverdict_outcome`] (the label is one of the `'static` literals
+/// the callers print).
+fn record_verdict_label(record: &Value) -> &'static str {
+    match record["verdict"].as_str() {
+        Some("aborted") => "aborted",
+        Some("host_fault") => "host_fault",
+        Some("stale") => "stale",
+        _ => "recorded",
     }
 }
 
@@ -7743,46 +8376,31 @@ fn gate_log(judged: &Result<gate::Verdict, GateFailure>) -> Option<&str> {
 /// Record `task.gated aborted` for a judging that ended in an error, when
 /// the log shows it recorded nothing: the task is still in the state and at
 /// the revision it was judged from. `stale` instead when main moved since
-/// (`main` is no longer main). The verdict it recorded, if any.
+/// (`main` is no longer main), via the shared
+/// [`record_unverdict_outcome`] guard (which also carries the scenario
+/// envelope on the stale record). The verdict it recorded, if any.
 fn abort_unrecorded(
     store: &PostgresStore,
     task: &Task,
     main: &str,
     reason: &str,
+    scenarios: u32,
+    scenario_names: &[String],
 ) -> Result<Option<&'static str>, String> {
     let missions =
         parse_gated_missions(store.gated_missions().map_err(|error| error.to_string())?)?;
-    let unrecorded = missions
-        .iter()
-        .flat_map(|mission| &mission.tasks)
-        .any(|now| now.id == task.id && now.state == task.state && now.revisions == task.revisions);
-    if !unrecorded {
-        return Ok(None);
-    }
-    // Main moved while it ran: no abort of a judging on a main that is no
-    // longer main, counted toward the halt; `stale`, judged again.
-    let source = missions
-        .iter()
-        .find(|mission| mission.tasks.iter().any(|now| now.id == task.id))
-        .and_then(|mission| mission.source.clone());
-    let mut aborted = json!({"type": "task.gated", "id": task.id, "verdict": "aborted",
-                             "revision": task.revisions, "base": main, "reason": reason});
-    match source.map(|source| main_moved(&source, main)) {
-        Some(Ok(Some(now))) => {
-            let mut stale = stale_on_main_move(main, &now, "aborted", reason);
-            stale["id"] = json!(task.id);
-            stale["revision"] = json!(task.revisions);
-            record(store, &stale)?;
-            return Ok(Some("stale"));
-        }
-        Some(Err(error)) => {
-            eprintln!("integrate: task {}: where main is now: {error}", task.id);
-            aborted["main_read"] = json!(error);
-        }
-        Some(Ok(None)) | None => {}
-    }
-    record(store, &aborted)?;
-    Ok(Some("aborted"))
+    let aborted = json!({"type": "task.gated", "id": task.id, "verdict": "aborted",
+                         "revision": task.revisions, "base": main, "reason": reason});
+    record_unverdict_outcome(
+        store,
+        task,
+        main,
+        &missions,
+        aborted,
+        "aborted",
+        scenarios,
+        scenario_names,
+    )
 }
 
 fn now_ms() -> i64 {

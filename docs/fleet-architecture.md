@@ -1630,7 +1630,21 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   mission and no `source`, as one item per landing and scenario naming
   every mission), `task_undelivered` (assigned longer than
   `SPAWN_ALERT_UNDELIVERED_SECS`, default 300, while its agent holds no
-  delivered or reported task), `mission_halted` (cleared at its
+  delivered or reported task), `task_revise_stalled` (a task in `revise`
+  with no new `task.delivered` for `SPAWN_ALERT_TASK_REVISE_STALL_SECS`, default
+  3600; key `task_revise_stalled:<id>:<revise-entry-ms>`, one fire per
+  episode, cleared by the next delivery, a pause or a close, and re-keyed on
+  a later re-entry; a restart reconstructs the entry time with
+  `TASK_STALL_SINCE` from the control stream's state runs),
+  `task_gate_wait_stalled` (a task in `reported` on a mission configured
+  with a gate directory — `mission_missions.gate` not null via
+  `mission_configure`; a plain `mission_add` leaves gate NULL with accept
+  `review` and never raises this kind — with no gate verdict moving it out
+  for `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS`, default 7800 s = 130 min,
+  above the 120-min `SPAWN_GATE_WALL_CLOCK_MINUTES` gate wall clock so a
+  gate still inside its budget is not alerted; repeated `host_fault`
+  records map to no state change and leave the episode timestamp untouched;
+  either threshold `0` disables its watch), `mission_halted` (cleared at its
   `mission.resumed`), `node_lost` (`node <name>`, key
   `node_lost:<name>:<its node.lost event>`, multi-host P1: raised and
   cleared only by the P1 SSH heartbeat worker, retired in ADR-008
@@ -3588,6 +3602,34 @@ are per-agent uids or a mount per engine.
      the failures and the crash lines named in the record, the wait on the
      recorded `due_ms`, never on the reason's text alone or on time without
      a record (design.md §14).
+
+     **A judging failure that yields no verdict is bounded, not re-judged
+     forever (watchdog-1204).** `judged_or_aborted` is the single
+     chokepoint for a judging call's `Err`/panic; its `SilentRepeatTracker`
+     counts, per task and revision, identical non-verdict error reasons
+     across passes. The first two repeats are printed and the task is judged
+     again on the next pass exactly as before; the third identical failure
+     stops re-judging that episode and records one ordinary `task.gated`
+     `host_fault` through the existing path — reason quoting the exact error
+     and `repeated 3 times`, `evidence` `cannot_judge`, `scenario`
+     `integrator-silent-repeat`, the mission's next `host_faults` count and
+     its `host_fault_backoff` (300 s base, doubling, one hour cap), with
+     `escalate` at the second fault — so the task releases the source's one
+     judging slot and the store's injected `due_ms` fold honours the wait
+     durably across restarts. A changed reason, a new revision or a
+     successful verdict resets the streak; a panic still goes through
+     `abort_unrecorded`; a main that moved while the repeats ran gets the
+     existing `stale` record. The limit is 3 because the host-fault cap and
+     the watchdog recovery limit are both 3 and the measured silent prints
+     came ~12.7–25 s apart, so three failures bound a burn to tens of
+     seconds instead of 2,748 prints over 9 h 40 m. The adoption path
+     applies the same backoff guard the ready loop has always had: a leftover
+     `<root>/judgings/<id>` whose task is inside its recorded backoff is
+     printed, `abandon()`ed and skipped (`continue`), so a restart after a
+     host-fault storm does not re-judge before `due_ms` (the task-19 shape
+     with 279 faults and a one-hour backoff). The `NotMounted`
+     workspace-merge failure stays a `conflict` verdict — it is a
+     consequence of the conflict, not a retryable host fault.
 
      **A base that disagrees with itself is the host's too, not an abort.**
      The gate judges every objective scenario on the base before any

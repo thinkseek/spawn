@@ -493,6 +493,93 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
        limit $2) x"
 );
 
+/// The entry time of each task's current `revise`/`reported` episode
+/// (`TASK_STALL_SINCE`), reconstructed for a restarted alerts loop.
+/// [`MIRROR`] carries only the folded current state with no entry time, and
+/// [`HISTORY`] replays only alert-family record types (its revision guard
+/// would also skip an old task record against the folded revision count), so
+/// the two stall bounds in `alerts/tasks.rs` rebuild their `since` fields
+/// from the control stream here. The state mapping mirrors
+/// `tasks.rs::task_state_after`; a *run* is a maximal contiguous stretch of
+/// one mapped state per task (unmapped records such as `host_fault` are
+/// invisible, exactly as in the fold), and the start of the run matching the
+/// task's folded current state is the timestamp the live fold assigned when
+/// that state was entered — same-state repeats do not re-time the episode.
+pub(crate) const TASK_STALL_SINCE: &str = r"
+with ev as (
+  select e.id as event_id,
+         e.recorded_at_ms as at_ms,
+         e.kind -> 'detail' -> 'record' ->> 'id' as task_id,
+         case
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned' then 'assigned'
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered' then 'delivered'
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported' then 'reported'
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' then case
+             e.kind -> 'detail' -> 'record' ->> 'verdict'
+             when 'accepted' then 'landing'
+             when 'rejected' then 'revise'
+             when 'conflict' then 'revise'
+             when 'incompatible' then 'revise'
+             when 'stale' then case when m.accept = 'gate' then 'reported' else 'accepted' end
+             else null
+           end
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed' then case
+             when e.kind -> 'detail' -> 'record' ->> 'accepted' = 'true' then 'accepted'
+             else 'revise'
+           end
+           when e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed' then 'landed'
+           when e.kind -> 'detail' -> 'record' ->> 'type' in
+                ('task.aborted', 'task.over_budget', 'task.cancelled') then 'cancelled'
+           else null
+         end as state
+    from spawn_events e
+    join mission_tasks k on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id'
+    join mission_missions m on m.id = k.mission_id
+   where e.session_id = 'session_control'
+     and e.event_name = 'control.recorded'
+     -- Only tasks currently sitting in one of the two watched states are
+     -- reconstructed; every mapped record of such a task still feeds the
+     -- run numbering below.
+     and k.state in ('revise', 'reported')
+),
+tr as (
+  select task_id, state, at_ms, event_id,
+         lag(state) over (partition by task_id order by event_id) as prev_state
+    from ev
+   where state is not null
+),
+runs as (
+  select task_id, state, at_ms, event_id,
+         sum(case when prev_state is null or prev_state <> state then 1 else 0 end)
+           over (partition by task_id order by event_id
+                 rows between unbounded preceding and current row) as run_no
+    from tr
+),
+current_run as (
+  select k.id as task_id,
+         k.state as current_state,
+         max(r.run_no) filter (where r.state = k.state) as run_no
+    from mission_tasks k
+    left join runs r on r.task_id = k.id::text
+   where k.state in ('revise', 'reported')
+   group by k.id, k.state
+)
+select coalesce(jsonb_agg(jsonb_build_object(
+         'task_id', c.task_id,
+         'state', c.current_state,
+         -- The run's first record in event order is the state-entry record
+         -- the live fold timed with `note_stall_entry` (it feeds the
+         -- record's `at_ms`); `min(at_ms)` could pick a later event whose
+         -- recorded clock lagged, disagreeing with the in-memory fold.
+         'since_ms', (select r.at_ms from runs r
+                       where r.task_id = c.task_id::text
+                         and r.run_no = c.run_no
+                         and r.state = c.current_state
+                       order by r.event_id asc
+                       limit 1))
+       order by c.task_id), '[]'::jsonb) as payload
+  from current_run c";
+
 /// The deploys' `deploy.finished` records after the event `$1` and up to
 /// `$2` (or visible in textual snapshot `$5` when non-null) in
 /// `(commit_xid, id)` order, recorded since `$3`, at most `$4`: what a restarted
@@ -878,6 +965,13 @@ impl PostgresStore {
         snapshot: Option<&str>,
     ) -> Result<Value, StoreError> {
         self.query_json(HISTORY, &[&since_ms, &limit, &snapshot])
+    }
+
+    /// The current `revise`/`reported` episode entry time per task
+    /// (`TASK_STALL_SINCE`), so a restarted alerts loop times stalls that
+    /// were already in progress instead of waiting for a new record.
+    pub fn alert_task_stall_since(&self) -> Result<Value, StoreError> {
+        self.query_json(TASK_STALL_SINCE, &[])
     }
 
     /// The `deploy.finished` records after the event `after` and up to
