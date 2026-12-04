@@ -1157,6 +1157,28 @@ mod wire_tests {
         path
     }
 
+    /// A [`crate::Scratch`] rooted under the canonical temp dir with its root
+    /// mode pinned to `0o700`.
+    ///
+    /// `Scratch::new_in` creates the root with `create_dir_all`, whose mode is
+    /// `0o777 & !umask`: under the integrator service `UMask=0002` (the
+    /// production judging shape, 2026-12-04 R3 relay) that is `0o775`, so a
+    /// scratch used as the immediate parent of a validated mask/socket source
+    /// trips the strict Immediate-tier rule and makes the test's own fixture
+    /// fail. Pinning the mode explicitly makes every fixture identical at
+    /// umask `0002`, `0022` and `0077`, mirroring the production private
+    /// directory (`BwrapView::private_dir` creates it with explicit `0o700`
+    /// and re-checks `mode & 0o077 == 0`).
+    #[cfg(unix)]
+    fn private_scratch(prefix: &str) -> crate::Scratch {
+        use std::os::unix::fs::PermissionsExt;
+        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
+        let scratch = crate::Scratch::new_in(&tempdir, prefix);
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("pin the scratch root to mode 0700 regardless of umask");
+        scratch
+    }
+
     /// A private 0700 scratch directory under a short, canonical root
     /// (`/tmp` when it exists, else `std::env::temp_dir()`), so the Unix
     /// domain socket paths created below stay well under `SUN_LEN` (108)
@@ -1330,8 +1352,10 @@ mod wire_tests {
         // macOS exposes TMPDIR through /var -> /private/var. Construct every
         // source below the canonical tempdir so the strict ancestor validator
         // sees lexical and canonical paths that are identical by construction.
-        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
-        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-mask-validation");
+        // `private_scratch` pins the root to 0700: under the integrator
+        // service UMask=0002 an inherited `Scratch::new_in` root is 0775 and
+        // the Immediate-tier rule (correctly) refuses the fixture itself.
+        let scratch = private_scratch("spawn-host-wire-mask-validation");
         let sound = empty_mask(&scratch, "sound");
         validate_mask_file_checked(&sound).expect("sound mask validates");
 
@@ -1417,8 +1441,9 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn pin_verification_uses_full_mode_and_exact_tamper_diagnostics() {
-        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
-        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-pin-tamper");
+        // Explicit 0700 scratch so the chain check is umask-independent
+        // (UMask=0002 would otherwise leave the root at 0775).
+        let scratch = private_scratch("spawn-host-wire-pin-tamper");
         let mask = empty_mask(&scratch, "empty");
         let meta = std::fs::symlink_metadata(&mask).expect("mask metadata");
         let full = pin_from_metadata(
@@ -1719,15 +1744,48 @@ mod wire_tests {
         // It is a HIGHER ancestor here (the mask sits two levels below it),
         // so the sticky swap protection applies and the chain must validate:
         // the owner-independent analogue of root-owned /tmp and /var/tmp.
-        let root = crate::Scratch::new_in(
-            &std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir"),
-            "spawn-wire-sticky-higher-accept",
-        );
+        //
+        // The root starts as an explicit 0700 `private_scratch` and is then
+        // chmod'd to exactly 1777; the two intermediate dirs are pinned
+        // explicitly too, because under the integrator UMask=0002 a
+        // `create_dir_all` chain would inherit 0775 and the strict Immediate
+        // tier (deeper) would refuse the fixture before the 1777 Higher tier
+        // under test is ever reached.
+        let root = private_scratch("spawn-wire-sticky-higher-accept");
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777))
             .expect("chmod sticky higher ancestor");
 
-        let deep = root.path().join("nested").join("deeper");
+        let nested = root.path().join("nested");
+        let deep = nested.join("deeper");
         std::fs::create_dir_all(&deep).expect("deep chain");
+        std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700))
+            .expect("pin the immediate parent (deeper) to 0700");
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
+            .expect("pin the middle higher ancestor (nested) to 0755");
+        assert_eq!(
+            std::fs::symlink_metadata(&deep)
+                .expect("deep metadata")
+                .mode()
+                & 0o777,
+            0o700,
+            "immediate parent mode must be umask-independent"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested)
+                .expect("nested metadata")
+                .mode()
+                & 0o777,
+            0o755,
+            "middle ancestor mode must be umask-independent"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(root.path())
+                .expect("root metadata")
+                .mode()
+                & 0o7777,
+            0o1777,
+            "the higher ancestor under test must stay exactly 1777"
+        );
         let deep_mask = empty_mask(&deep, "empty");
         validate_mask_file_checked(&deep_mask)
             .expect("a sticky world-writable HIGHER ancestor must be accepted");
@@ -1870,16 +1928,19 @@ mod wire_tests {
         use std::os::unix::fs::PermissionsExt;
         // The same refusal must hold at a higher tier: the bug's original
         // message family was the higher-ancestor mode check.
-        let root = crate::Scratch::new_in(
-            &std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir"),
-            "spawn-wire-nonsticky-higher",
-        );
+        let root = private_scratch("spawn-wire-nonsticky-higher");
         let bad = root.path().join("bad-ancestor");
         std::fs::create_dir(&bad).expect("bad ancestor");
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o0777))
             .expect("chmod non-sticky writable higher ancestor");
         let inside = bad.join("chain");
         std::fs::create_dir_all(&inside).expect("chain under bad ancestor");
+        // Pin the chain (the leaf's IMMEDIATE parent) to 0755: under the
+        // integrator UMask=0002 the inherited mode would be 0775 and the
+        // Immediate tier would fire first, masking the Higher-tier rule this
+        // test asserts. 0755 is exactly the umask-0022 shape.
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o755))
+            .expect("pin the chain immediate parent to 0755");
         let mask = empty_mask(&inside, "empty");
         let err = validate_mask_file_checked(&mask)
             .expect_err("a 0777 non-sticky higher ancestor must be refused");

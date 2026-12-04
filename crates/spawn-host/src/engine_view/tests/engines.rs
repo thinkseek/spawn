@@ -164,6 +164,18 @@ fn codex_fixture(
     canonical: Option<PathBuf>,
     secret_file: Option<&Path>,
 ) -> (BwrapView, PathBuf, PathBuf) {
+    // R3 umask matrix: pin the scratch root to an explicit private mode.
+    // `Scratch::new` inherits the process umask (0775 under the integrator
+    // service UMask=0002), and this root is a Higher ancestor of the mask
+    // source chain; the merged strict ancestor rule correctly refuses a
+    // non-sticky group-writable Higher ancestor. Explicit 0700 makes the
+    // fixture identical at umask 0002/0022/0077.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("pin codex fixture scratch root to 0700");
+    }
     let home = scratch.join("home");
     let workspace = scratch.join("ws");
     let codex_home = home.join(".codex");
@@ -172,6 +184,15 @@ fn codex_fixture(
     std::fs::create_dir_all(&codex_home).expect("codex home");
     let runtime = scratch.join("run");
     std::fs::create_dir_all(&runtime).expect("runtime");
+    // The simulated XDG_RUNTIME_DIR stands in for `/run/user/<uid>`, which
+    // systemd creates mode 0700; pin it so the chain is umask-independent
+    // (under UMask=0002 create_dir_all would leave it 0775).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("pin the simulated XDG_RUNTIME_DIR to 0700");
+    }
     let mut extra_files = Vec::new();
     if let Some(secret) = secret_file {
         if let Some(parent) = secret.parent() {
