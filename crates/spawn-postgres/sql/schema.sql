@@ -5219,7 +5219,7 @@ begin
                      and spawn_task_local_delivery_claimed(k.id))
        or exists (select 1 from mission_tasks k
                    where k.id = p_task and k.state = 'revise'
-                     and spawn_task_remote_job(k.id) is not null)
+                     and spawn_task_is_remote_delivery(k.id))
        or exists (select 1 from spawn_remote_return_locks l
                     join mission_tasks k on k.id = l.task_id
                    where k.agent_id = p_agent)
@@ -5264,7 +5264,7 @@ begin
     if (v_type not in ('stop', 'discard') or (v_type = 'stop' and p_key like 'pause-%'))
        and exists (select 1 from mission_tasks k
                     where k.session_id = p_session and k.state = 'delivered'
-                      and spawn_task_remote_job(k.id) is not null) then
+                      and spawn_task_is_remote_delivery(k.id)) then
         return null;
     end if;
     select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
@@ -5287,15 +5287,24 @@ end $$;
 -- read from the append-only record its recovery wrote: only one recorded
 -- after this delivery began, only one the record binds to this task and
 -- this delivery (or binds to neither, as a record written before Phase
--- 2A does), and only while no live job holds that id for another task.
+-- 2A does), and only while the ledger holds no job of that id bound to
+-- another task, to work that is no agent's, or to another predecessor.
+-- The live rows and the records are read as one set of hops, never the
+-- records only when no row answers: a row and a record that disagree are
+-- a fork, and taking the row would walk one of two chains as the only
+-- one.
 --
 -- Everything else is null, and nothing is current: a chain of more than
 -- 64 hops, a chain that comes back on itself, and a hop with more than
 -- one successor to choose between. Null leaves the task waiting rather
 -- than naming a job that may not be the one running — a predecessor read
 -- as current would have a fenced job's return published as this
--- delivery's. The writer refuses the recovery that would make a chain
--- longer than this walks, so the two never disagree.
+-- delivery's. A task whose chain reads as nothing is still a delivery to
+-- a node (`spawn_task_is_remote_delivery`), so none of what only a local
+-- delivery may do is admitted in its place. The writer refuses the
+-- recovery that would make a chain longer than this walks, or a second
+-- successor of a job one was already recorded for, so the two never
+-- disagree.
 -- `plpgsql` because `spawn_remote_jobs` is defined below.
 create or replace function spawn_task_remote_job(p_task bigint)
 returns text language plpgsql stable as $$
@@ -5320,38 +5329,51 @@ begin
     end if;
     v_seen := array[v_job];
     for v_hop in 1..65 loop
-        select count(distinct j.job_id), min(j.job_id) into v_fan, v_next
-          from spawn_remote_jobs j
-         where (j.spec ->> 'recovered_from_job_id') = v_job
-           and j.task_id = p_task and j.kind = 'agent';
+        -- One hop's successors: the live rows of this task's agent jobs
+        -- that name this job as the one they recovered, and the hops the
+        -- append-only log records of it, as one set. Read together, never
+        -- the record only when no row answers: a live row saying one
+        -- thing and a record another is a fork nobody can read, and
+        -- taking the row would walk one of two chains as though it were
+        -- the only one. `union` makes the hop that is both one.
+        select count(distinct cand.next_job_id), min(cand.next_job_id)
+          into v_fan, v_next
+          from (
+              select j.job_id as next_job_id
+                from spawn_remote_jobs j
+               where (j.spec ->> 'recovered_from_job_id') = v_job
+                 and j.task_id = p_task and j.kind = 'agent'
+              union
+              select r.new_job_id
+                from (
+                    select e.kind -> 'detail' -> 'record' ->> 'new_job_id' as new_job_id
+                      from spawn_events e
+                     where e.session_id = 'session_control'
+                       and e.event_name = 'node.recorded'
+                       and e.kind -> 'detail' -> 'record' ->> 'type'
+                           = 'remote_job.recovery_enqueued'
+                       and e.kind -> 'detail' -> 'record' ->> 'old_job_id' = v_job
+                       and e.id > v_delivery
+                       and ((e.kind -> 'detail' -> 'record' ->> 'task_id') is null
+                            or (e.kind -> 'detail' -> 'record' ->> 'task_id') = p_task::text)
+                       and ((e.kind -> 'detail' -> 'record' ->> 'delivery_event_id') is null
+                            or (e.kind -> 'detail' -> 'record' ->> 'delivery_event_id')
+                               = v_delivery::text)
+                ) r
+               where r.new_job_id is not null
+                 -- The ledger has the last word on a job it still holds:
+                 -- one bound to another task, to work that is no agent's,
+                 -- or to a predecessor other than this hop is not what
+                 -- the record says it is, so the record is passed over.
+                 and not exists (select 1 from spawn_remote_jobs j
+                                  where j.job_id = r.new_job_id
+                                    and (j.task_id is distinct from p_task
+                                         or j.kind is distinct from 'agent'
+                                         or (j.spec ->> 'recovered_from_job_id')
+                                            is distinct from v_job))
+          ) cand;
         if v_fan > 1 then
             return null;
-        end if;
-        if v_next is null then
-            select count(distinct r.new_job_id), min(r.new_job_id) into v_fan, v_next
-              from (
-                  select e.kind -> 'detail' -> 'record' ->> 'new_job_id' as new_job_id
-                    from spawn_events e
-                   where e.session_id = 'session_control'
-                     and e.event_name = 'node.recorded'
-                     and e.kind -> 'detail' -> 'record' ->> 'type'
-                         = 'remote_job.recovery_enqueued'
-                     and e.kind -> 'detail' -> 'record' ->> 'old_job_id' = v_job
-                     and e.id > v_delivery
-                     and ((e.kind -> 'detail' -> 'record' ->> 'task_id') is null
-                          or (e.kind -> 'detail' -> 'record' ->> 'task_id') = p_task::text)
-                     and ((e.kind -> 'detail' -> 'record' ->> 'delivery_event_id') is null
-                          or (e.kind -> 'detail' -> 'record' ->> 'delivery_event_id')
-                             = v_delivery::text)
-              ) r
-             where r.new_job_id is not null
-               and not exists (select 1 from spawn_remote_jobs j
-                                where j.job_id = r.new_job_id
-                                  and (j.task_id is distinct from p_task
-                                       or j.kind is distinct from 'agent'));
-            if v_fan > 1 then
-                return null;
-            end if;
         end if;
         if v_next is null then
             return v_job;
@@ -5364,6 +5386,33 @@ begin
     end loop;
     return null;
 end $$;
+
+-- Whether task `p_task`'s latest delivery went to a node (AR-5C): its
+-- latest `task.delivered` names a remote job, whatever became of that
+-- job's recovery chain since.
+--
+-- This, not `spawn_task_remote_job(p_task) is not null`, is what tells a
+-- remote delivery from a local one. The chain reader is fail-closed: a
+-- chain it cannot trust (longer than it walks, back on itself, forked)
+-- reads as null, which is right for anything that must name the job
+-- running now — a return is refused and the task waits — and wrong for
+-- anything that asks whether the task is a node's at all. Asked of the
+-- chain, a broken chain would read as a task nobody delivered, and a
+-- local report, a local delivery, a session command, a new contract or a
+-- restart would be admitted for work a node may still be doing.
+create or replace function spawn_task_is_remote_delivery(p_task bigint)
+returns boolean language sql stable as $$
+    select coalesce(
+        (select (e.kind -> 'detail' -> 'record' ->> 'remote_job') is not null
+           from spawn_events e
+          where e.session_id = 'session_control'
+            and e.event_name = 'control.recorded'
+            and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+            and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
+          order by e.id desc
+          limit 1),
+        false)
+$$;
 
 -- Whether remote job `p_job` (of `p_kind`, in `p_state`, for task
 -- `p_task`) is a dead-lettered agent job its task still waits on (the task
@@ -5850,7 +5899,16 @@ declare
     v_latest text;
 begin
     perform spawn_task_report_lock(p_task);
-    if spawn_task_remote_job(p_task) is distinct from p_expected_remote_job then
+    -- A local report names no remote job, so it is refused for any task
+    -- a node holds — including one whose recovery chain reads as nothing
+    -- (`spawn_task_remote_job` is fail-closed), which is a delivery to a
+    -- node all the same. A remote report names the job it came from, and
+    -- that must be the one the delivery is now.
+    if p_expected_remote_job is null then
+        if spawn_task_is_remote_delivery(p_task) then
+            return false;
+        end if;
+    elsif spawn_task_remote_job(p_task) is distinct from p_expected_remote_job then
         return false;
     end if;
     if (p_handoff is null) <> (p_handoff_digest is null) then
@@ -6569,7 +6627,7 @@ begin
     -- A task delivered to a node (AR-5C) works under the context pack it
     -- was sent with: a new contract would reach it only with its next
     -- delivery, so none is taken until it is sent back or its work returns.
-    if v_state = 'delivered' and spawn_task_remote_job(v_task) is not null then
+    if v_state = 'delivered' and spawn_task_is_remote_delivery(v_task) then
         raise exception 'task % is delivered to a remote node: it takes no new contract; send it back or wait for its return first',
             v_task using errcode = '22023';
     end if;
@@ -7418,7 +7476,7 @@ begin
             p_task, v_task.state using errcode = '55000';
     end if;
     -- A remote agent works it (AR-5C): no local session runs it to restart.
-    if spawn_task_remote_job(p_task) is not null then
+    if spawn_task_is_remote_delivery(p_task) then
         raise exception 'task % is delivered to a remote node: its remote job cannot be restarted locally',
             p_task using errcode = '55000';
     end if;
@@ -13165,32 +13223,55 @@ begin
         return jsonb_build_object('ok', false, 'error', 'bad_request',
                                   'problem', 'job_id_reused');
     end if;
-    -- Back along the chain to the job the delivery named: a hop the
-    -- ledger still holds, else the record its recovery wrote (scoped to
-    -- this job's task where it has one).
+    -- R11 (PR#495 R7 P1): this job was recovered once already. The dedup
+    -- above answers while the ledger still holds that successor; once the
+    -- sweep takes its row only the record is left, and a second recovery
+    -- would fork the chain where the reader cannot tell which hop is this
+    -- delivery's — it would then trust neither, and the task would wait
+    -- forever. Refused here, after the argument checks above and before
+    -- anything is fenced, so `v_old` is left exactly as it was and the
+    -- chain stays the one already recorded.
+    if exists (select 1 from spawn_events e
+                where e.session_id = 'session_control'
+                  and e.event_name = 'node.recorded'
+                  and e.kind -> 'detail' -> 'record' ->> 'type'
+                      = 'remote_job.recovery_enqueued'
+                  and (e.kind -> 'detail' -> 'record' ->> 'old_job_id') = p_job_id) then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'already_recovered');
+    end if;
+    -- Back along the chain to the job the delivery named. Each hop's
+    -- predecessors are the live row's `recovered_from_job_id` and the
+    -- records of recoveries into it (scoped to this job's task where it
+    -- has one) as one set, the same way the reader reads them forward: a
+    -- row and a record that disagree are a chain nobody can read, not a
+    -- row to be preferred.
     v_cur := p_job_id;
     v_seen := array[p_job_id];
     loop
-        select count(*), min(j.spec ->> 'recovered_from_job_id') into v_fan, v_prev
-          from spawn_remote_jobs j
-         where j.job_id = v_cur and (j.spec ->> 'recovered_from_job_id') is not null;
-        if v_prev is null then
-            select count(distinct e.kind -> 'detail' -> 'record' ->> 'old_job_id'),
-                   min(e.kind -> 'detail' -> 'record' ->> 'old_job_id')
-              into v_fan, v_prev
-              from spawn_events e
-             where e.session_id = 'session_control'
-               and e.event_name = 'node.recorded'
-               and e.kind -> 'detail' -> 'record' ->> 'type'
-                   = 'remote_job.recovery_enqueued'
-               and (e.kind -> 'detail' -> 'record' ->> 'new_job_id') = v_cur
-               and (v_old.task_id is null
-                    or (e.kind -> 'detail' -> 'record' ->> 'task_id') is null
-                    or (e.kind -> 'detail' -> 'record' ->> 'task_id') = v_old.task_id::text);
-            if v_fan > 1 then
-                return jsonb_build_object('ok', false, 'error', 'bad_request',
-                                          'problem', 'recovery_ambiguous');
-            end if;
+        select count(distinct prev.old_job_id), min(prev.old_job_id)
+          into v_fan, v_prev
+          from (
+              select j.spec ->> 'recovered_from_job_id' as old_job_id
+                from spawn_remote_jobs j
+               where j.job_id = v_cur
+                 and (j.spec ->> 'recovered_from_job_id') is not null
+              union
+              select e.kind -> 'detail' -> 'record' ->> 'old_job_id'
+                from spawn_events e
+               where e.session_id = 'session_control'
+                 and e.event_name = 'node.recorded'
+                 and e.kind -> 'detail' -> 'record' ->> 'type'
+                     = 'remote_job.recovery_enqueued'
+                 and (e.kind -> 'detail' -> 'record' ->> 'new_job_id') = v_cur
+                 and (v_old.task_id is null
+                      or (e.kind -> 'detail' -> 'record' ->> 'task_id') is null
+                      or (e.kind -> 'detail' -> 'record' ->> 'task_id') = v_old.task_id::text)
+          ) prev
+         where prev.old_job_id is not null;
+        if v_fan > 1 then
+            return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                      'problem', 'recovery_ambiguous');
         end if;
         exit when v_prev is null;
         if v_prev = any(v_seen) or p_new_job_id = any(v_seen) then
@@ -15108,6 +15189,7 @@ begin
         'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
         'spawn_agent_remote_return_gen(text)', 'spawn_agent_handoff_gen(text)',
         'spawn_task_remote_job(bigint)',
+        'spawn_task_is_remote_delivery(bigint)',
         'spawn_session_local_submit(text, text, text, text, jsonb)',
         'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
         'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
@@ -15202,6 +15284,13 @@ begin
     -- `spawn_events` and `spawn_remote_jobs`, both of which the table
     -- grant above already exposes to the reader).
     execute format('grant execute on function spawn_task_remote_job(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
+    -- The board also tells a delivery to a node from a local one, which
+    -- the chain reader cannot answer (it is fail-closed, so a chain it
+    -- cannot trust reads as no job at all): the delivery record itself
+    -- says so, over `spawn_events`, which the table grant above already
+    -- exposes to the reader.
+    execute format('grant execute on function spawn_task_is_remote_delivery(bigint) to %I',
                    spawn_login_role('spawn_reader'));
     -- The coordinator view (coord_view.rs) folds every open task's contract
     -- chain through spawn_coord_held_digests; that SECURITY INVOKER function

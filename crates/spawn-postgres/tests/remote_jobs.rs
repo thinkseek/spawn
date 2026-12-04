@@ -8545,12 +8545,47 @@ fn recovery_record(client: &mut Client, old: &str, new: &str, fields: &Value) {
     client
         .query_one(
             "select spawn_node_event('control', 'remote_job.recovery_enqueued',
-                                     jsonb_build_object('old_job_id', $1, 'new_job_id', $2)
+                                     jsonb_build_object('old_job_id', $1::text,
+                                                        'new_job_id', $2::text)
                                      || $3::jsonb,
-                                     'remote_job:' || $2 || ':recovery')",
+                                     'remote_job:' || $2::text || ':recovery')",
             &[&old, &new, fields],
         )
         .expect("a recovery record");
+}
+
+/// A live agent-job row `new` of `old`'s task, copied from `old`'s own
+/// row, naming `from` as the job it recovered (none: naming none): the
+/// ledger's half of a hop, with no recovery to write it.
+fn successor_row(client: &mut Client, old: &str, new: &str, from: Option<&str>) {
+    let rows = client
+        .execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, cell_id, priority, mission_id, task_id, spec, requires, cost,
+                  base_commit, excluded_nodes, max_attempts, enqueued_at_ms, queue_deadline_ms,
+                  state)
+             select $2::text, 'agent', j.cell_id, j.priority, j.mission_id, j.task_id,
+                    case when $3::text is null then j.spec
+                         else j.spec || jsonb_build_object('recovered_from_job_id', $3::text)
+                    end,
+                    j.requires, j.cost, j.base_commit, '{}', j.max_attempts,
+                    j.enqueued_at_ms, j.queue_deadline_ms, 'queued'
+               from spawn_remote_jobs j
+              where j.job_id = $1::text",
+            &[&old, &new, &from],
+        )
+        .expect("a successor row");
+    assert_eq!(rows, 1);
+}
+
+/// The state task `task` is in now.
+fn task_state(client: &mut Client, task: i64) -> String {
+    sql_scalar(
+        client,
+        "the task's state",
+        "select state from mission_tasks where id = $1",
+        &[&task],
+    )
 }
 
 /// A task of a mission of its own, delivered to the agent job `job`: the
@@ -8757,6 +8792,185 @@ fn a_recovery_chain_the_reader_cannot_trust_names_no_job() {
         task_remote_job(&mut client, own).as_deref(),
         Some(own_job),
         "neither record is this delivery's"
+    );
+}
+
+/// Phase 2A (SQL half): a job is recovered once. While the ledger holds
+/// the successor the retry is the idempotent dedup; once the sweep takes
+/// that row only the record of the recovery is left, and a second one
+/// would fork the chain — a fork the reader trusts none of, so the task
+/// would wait forever. Refused before anything is fenced, with the job
+/// exactly as the first recovery left it and nothing queued.
+#[test]
+fn a_job_recovered_once_is_never_recovered_again_though_its_successor_was_swept() {
+    let (owner, schema) = store("rj_chain_once");
+    let mut client = admin(&schema);
+    let (j0, j1, j2) = (
+        "agent-rjo-j0-0001",
+        "agent-rjo-j1-0001",
+        "agent-rjo-j2-0001",
+    );
+    owner
+        .remote_job_enqueue(&agent_job(j0, None))
+        .expect("the job");
+    checkpoint_row(&mut client, j0);
+    let made = owner
+        .remote_job_recover(j0, j1, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    // A retry while the successor is there is the dedup, not a refusal.
+    let retry = owner
+        .remote_job_recover(j0, j2, None, &json!({}))
+        .expect("the retry answers");
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["dedup"], true, "{retry}");
+    assert_eq!(retry["new_job_id"], j1, "{retry}");
+    // The sweep takes the successor's row; the record of its recovery
+    // stays, as every record does.
+    client
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&j1])
+        .expect("the swept hop");
+    let fenced = r2_job_json(&mut client, j0);
+    let again = owner
+        .remote_job_recover(j0, j2, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(again["ok"], false, "{again}");
+    assert_eq!(again["error"], "bad_request", "{again}");
+    assert_eq!(again["problem"], "already_recovered", "{again}");
+    assert_eq!(
+        r2_job_json(&mut client, j0),
+        fenced,
+        "nothing of the job touched"
+    );
+    assert!(owner.remote_job(j2).expect("the ledger").is_none());
+}
+
+/// Phase 2A (SQL half): a hop's live successor and the hops the log
+/// records of it are read as one set. A chain forked between the two —
+/// the ledger holding one successor, the log recording another — names no
+/// job at all: taking the ledger's would walk one of two chains as though
+/// it were the only one, and a fenced job's return would be published as
+/// this delivery's.
+#[test]
+fn a_chain_forked_between_a_live_row_and_a_record_names_no_job() {
+    let (owner, schema) = store("rj_chain_forked");
+    let mut client = admin(&schema);
+    let j0 = "agent-rjf-j0-0001";
+    let (row, recorded) = ("agent-rjf-row-0002", "agent-rjf-rec-0003");
+    let task = delivered_task(&owner, "w_fork", j0);
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(j0),
+        "the delivery's own"
+    );
+    successor_row(&mut client, j0, row, Some(j0));
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(row),
+        "one hop on, by the row alone"
+    );
+    recovery_record(&mut client, j0, recorded, &json!({"task_id": task}));
+    assert_eq!(
+        task_remote_job(&mut client, task),
+        None,
+        "a row and a record that disagree are a chain nobody can read"
+    );
+}
+
+/// Phase 2A (SQL half): the ledger has the last word on a job it still
+/// holds. A recorded hop whose job the ledger holds for this task, as an
+/// agent's, but with another predecessor — or with none — is not what the
+/// record says it is, and is passed over: the delivery's own job is still
+/// its job. The same record, over a job that does name this hop's
+/// predecessor, is the chain's hop.
+#[test]
+fn a_record_whose_live_job_names_another_predecessor_is_not_this_chains_hop() {
+    let (owner, schema) = store("rj_chain_disagree");
+    let mut client = admin(&schema);
+    for (tag, agent, names) in [
+        ("none", "w_none", None),
+        ("else", "w_else", Some("agent-rjd-else-0009")),
+        ("same", "w_same", Some("agent-rjd-same-0001")),
+    ] {
+        let j0 = format!("agent-rjd-{tag}-0001");
+        let hop = format!("agent-rjd-{tag}-0002");
+        let task = delivered_task(&owner, agent, &j0);
+        successor_row(&mut client, &j0, &hop, names);
+        recovery_record(&mut client, &j0, &hop, &json!({"task_id": task}));
+        // Only where the ledger's job names this very predecessor is the
+        // record the chain's hop; `same` is that case, and not vacuous.
+        let reaches = if names == Some(j0.as_str()) {
+            &hop
+        } else {
+            &j0
+        };
+        assert_eq!(
+            task_remote_job(&mut client, task).as_deref(),
+            Some(reaches.as_str()),
+            "{tag}"
+        );
+    }
+}
+
+/// Phase 2A (SQL half): a task delivered to a node takes no local report,
+/// however its recovery chain reads. The chain reader is fail-closed — a
+/// chain forked, back on itself, or longer than it walks reads as no job
+/// — and a local report names no job either, so read from the chain alone
+/// the two would match and a session here would report work a node may
+/// still be doing. The delivery record itself says a node holds it
+/// (`spawn_task_is_remote_delivery`), and that is what the fence asks.
+#[test]
+fn a_delivery_to_a_node_takes_no_local_report_though_its_chain_reads_as_nothing() {
+    let (owner, schema) = store("rj_chain_local");
+    let mut client = admin(&schema);
+    let hop = |tag: &str, n: i32| format!("agent-rjl-{tag}-{n:04}");
+    let (forked, back) = ([(0, 1), (0, 2)], [(0, 1), (1, 0)]);
+    let deep: Vec<(i32, i32)> = (1..=65).map(|n| (n - 1, n)).collect();
+    for (tag, agent, chain) in [
+        ("amb", "w_amb", &forked[..]),
+        ("cyc", "w_cyc", &back[..]),
+        ("deep", "w_deep", &deep[..]),
+    ] {
+        let task = delivered_task(&owner, agent, &hop(tag, 0));
+        for &(old, new) in chain {
+            recovery_record(
+                &mut client,
+                &hop(tag, old),
+                &hop(tag, new),
+                &json!({"task_id": task}),
+            );
+        }
+        assert_eq!(
+            task_remote_job(&mut client, task),
+            None,
+            "{tag}: no job the reader trusts"
+        );
+        assert!(
+            !owner
+                .task_reported(task, "local prose")
+                .expect("the report answers"),
+            "{tag}: a node holds it, so no session here reports it"
+        );
+        assert_eq!(task_state(&mut client, task), "delivered", "{tag}");
+    }
+    // Not vacuous: the very same report of a task no node holds lands.
+    let mission = owner
+        .mission_add("a local report", &json!([]), "human")
+        .expect("a mission");
+    let local = owner
+        .task_assign(
+            mission,
+            "ephemeral",
+            "w_local",
+            "the local brief",
+            "default",
+        )
+        .expect("a task");
+    owner.task_delivered(local, 1).expect("delivered here");
+    assert!(
+        owner
+            .task_reported(local, "local prose")
+            .expect("the report answers")
     );
 }
 

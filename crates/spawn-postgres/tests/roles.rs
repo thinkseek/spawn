@@ -681,7 +681,7 @@ const HUMAN_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 13] = [
+const READER_FUNCTIONS: [&str; 14] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -694,6 +694,10 @@ const READER_FUNCTIONS: [&str; 13] = [
     "spawn_coord_valid_digests(bigint,integer,text,jsonb) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
+    // The board tells a delivery to a node from a local one, which the
+    // chain reader cannot answer: it is fail-closed, so a chain it
+    // cannot trust reads as no job at all.
+    "spawn_task_is_remote_delivery(bigint) EXECUTE",
     // The fleet board offers a reassign by the store's rule (PR #352).
     "spawn_task_may_reassign(bigint) EXECUTE",
     // The board names the job a delivered task waits on now: the end of

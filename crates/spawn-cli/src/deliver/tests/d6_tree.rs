@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use spawn_cas::{Digest, TreeEntryKind, TreeMutation, empty_tree_digest};
-use spawn_core::coord::{HandoffDraft, Invariant, RepoPath};
+use spawn_core::coord::{Canonical, HandoffDraft, Invariant, RepoPath};
 use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
 
