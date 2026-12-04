@@ -792,3 +792,249 @@ fn m_unsafe_mirror_with_both_commits_in_d6_fails_closed_on_hold() {
         "the both-in-D6 path must fail on the mirror hold, not the preflight: {alternates_err}"
     );
 }
+
+/// Run a git command against `dir` without asserting success; returns whether
+/// it exited zero (used for negative object-presence probes).
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    spawn_host::test_git_command()
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Recursively collect paths whose file name equals `name` (a leak check for
+/// `objects/info/alternates` scratch files).
+fn collect_named_files(root: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|found| found == name) {
+            out.push(path.clone());
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            collect_named_files(&path, name, out);
+        }
+    }
+}
+
+/// N Phase 3: a symlink standing in for the mirror path is an unsafe mirror;
+/// the hold gate must reject it with `unsafe bare mirror` rather than the
+/// ledger preflight or a silent CAS-only fallback.
+fn assert_n_unsafe_symlink_fails_closed(
+    root: &Path,
+    fixture_repo: &Path,
+    base: &str,
+    candidate: &str,
+    cas: Arc<CasMerkleStore>,
+    ledger: DynRefLedger,
+) {
+    let symlink_repo = root.join("unsafe-symlink.git");
+    std::os::unix::fs::symlink(fixture_repo, &symlink_repo).unwrap();
+    let error = publish(root, &symlink_repo, base, candidate, cas, ledger).unwrap_err();
+    assert!(error.contains("unsafe bare mirror"), "{error}");
+    assert!(
+        !error.contains("missing from D6 RefLedger"),
+        "the both-in-D6 path must fail on the mirror gate, not preflight: {error}"
+    );
+}
+
+/// N (R2 P1): a shallow bare mirror whose `shallow` boundary is the requested
+/// base tip (holds c2..c4, lacks c1) is detected right after the safe hold and
+/// the export switches to CAS-only, producing verifiable bundles with exactly
+/// the c3/c4 delta tail. The same truncated object set with the `shallow`
+/// marker removed reaches `git bundle create` through alternates and fails on
+/// the missing c1 parent; the one-shot CAS-only retry then succeeds. An
+/// unsafe symlink mirror still fails closed with `unsafe bare mirror`.
+#[test]
+fn n_shallow_and_incomplete_mirrors_fall_back_to_cas_only() {
+    let dir = Scratch::new("d6-fallback-n");
+    let fixture = GitFixture::new(&dir.0);
+    let oids = five_commit_chain(&fixture, "n");
+    // c0..c4 linear; a depth-3 shallow clone from c4 keeps c4,c3,c2 and marks
+    // c2 (= oids[2]) as the shallow boundary — the requested base.
+    let base = oids[2].clone();
+    let candidate = oids[4].clone();
+
+    let shallow = dir.0.join("shallow-mirror.git");
+    // A plain local-path clone uses the hardlink transport and modern git
+    // ignores `--depth` for it ("use file:// instead"); the file:// transport
+    // honors the depth bound and writes the `shallow` boundary marker.
+    let source_url = format!("file://{}", fixture.repo.display());
+    let clone = spawn_host::test_git_command()
+        .args(["clone", "-q", "--bare", "--depth=3"])
+        .arg(&source_url)
+        .arg(shallow.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        clone.status.success(),
+        "shallow clone: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    let shallow_marker =
+        std::fs::read_to_string(shallow.join("shallow")).expect("shallow boundary marker");
+    assert!(
+        shallow_marker.lines().any(|line| line.trim() == base),
+        "shallow marker must name the base tip {base}: {shallow_marker:?}"
+    );
+    assert!(
+        !git_ok(
+            &shallow,
+            &["cat-file", "-e", &format!("{}^{{commit}}", oids[1])]
+        ),
+        "the pre-boundary parent c1 must be absent from the shallow mirror"
+    );
+
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    // Phase 1: the `shallow` file triggers the upfront CAS-only fallback.
+    let (delta, baseline) = publish(
+        &dir.0,
+        &shallow,
+        &base,
+        &candidate,
+        cas.clone(),
+        ledger.clone(),
+    )
+    .unwrap();
+    let delta = delta.expect("base and candidate differ: a delta is required");
+    assert_delta_on_base(&dir.0, &base, &candidate, &delta, &baseline);
+    assert_eq!(
+        git(
+            &dir.0.join("check.git"),
+            &[
+                "rev-list",
+                "--count",
+                &format!("{base}..refs/gate/candidate")
+            ]
+        ),
+        "2",
+        "CAS-only delta carries exactly c3 and c4"
+    );
+
+    // Phase 2: same truncated objects with the shallow marker removed. The
+    // alternates attempt fails at bundle create; the CAS-only retry wins.
+    let root2 = dir.0.join("phase2");
+    std::fs::create_dir_all(&root2).unwrap();
+    let truncated = root2.join("truncated-mirror.git");
+    std::fs::rename(&shallow, &truncated).unwrap();
+    std::fs::remove_file(truncated.join("shallow")).unwrap();
+    assert!(!truncated.join("shallow").exists());
+    assert!(
+        !git_ok(
+            &truncated,
+            &["cat-file", "-e", &format!("{}^{{commit}}", oids[1])]
+        ),
+        "c1 stays absent after removing the shallow marker"
+    );
+
+    let (delta2, baseline2) = publish(
+        &root2,
+        &truncated,
+        &base,
+        &candidate,
+        cas.clone(),
+        ledger.clone(),
+    )
+    .unwrap();
+    let delta2 = delta2.expect("base and candidate differ: a delta is required");
+    assert_delta_on_base(&root2, &base, &candidate, &delta2, &baseline2);
+    assert_eq!(
+        git(
+            &root2.join("check.git"),
+            &[
+                "rev-list",
+                "--count",
+                &format!("{base}..refs/gate/candidate")
+            ]
+        ),
+        "2",
+        "retried CAS-only delta carries exactly c3 and c4"
+    );
+
+    // Phase 3: an unsafe mirror is still a strict fail-closed error.
+    assert_n_unsafe_symlink_fails_closed(&dir.0, &fixture.repo, &base, &candidate, cas, ledger);
+}
+
+/// O (R2 P1 bytes): a mirror object path containing a literal LF is rejected
+/// with `unsafe bare mirror` before any alternates scratch directory or file
+/// is written (no newline-split alternate entry, no lossy UTF-8).
+#[test]
+fn o_mirror_path_with_newline_fails_closed_without_alternates_file() {
+    let dir = Scratch::new("d6-fallback-o");
+    let fixture = GitFixture::new(&dir.0);
+    let candidate = fixture.add_candidate();
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    let weird = dir.0.join("mirror\nwith-newline.git");
+    std::fs::create_dir_all(&weird).unwrap();
+    git(&weird, &["init", "-q", "--bare"]);
+    assert!(
+        weird.join("HEAD").is_file(),
+        "the newline path is a valid bare repo"
+    );
+
+    let error = publish(&dir.0, &weird, &fixture.base, &candidate, cas, ledger).unwrap_err();
+    assert!(error.contains("unsafe bare mirror"), "{error}");
+    assert!(
+        error.contains("cannot be represented safely in Git alternates"),
+        "{error}"
+    );
+
+    let mut alternates_files = Vec::new();
+    collect_named_files(&dir.0, "alternates", &mut alternates_files);
+    assert!(
+        alternates_files.is_empty(),
+        "no alternates scratch file may be written for an unsafe path: {alternates_files:?}"
+    );
+}
+
+/// P (R2 P2): a dangling `.sources` symlink — the mirror path's parent is a
+/// link to a nonexistent target — makes the final-component lstat fail with
+/// `NotFound`; the parent-link check routes through `hold_safe_mirror`,
+/// which rejects the link layout with `unsafe bare mirror` instead of a
+/// silent CAS-only fallback.
+#[test]
+fn p_dangling_sources_parent_symlink_fails_closed() {
+    let dir = Scratch::new("d6-fallback-p");
+    let fixture = GitFixture::new(&dir.0);
+    let candidate = fixture.add_candidate();
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    let project = dir.0.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let dangling_target = dir.0.join("missing-sources-target");
+    std::os::unix::fs::symlink(&dangling_target, project.join(".sources")).unwrap();
+    let mirror = project.join(".sources").join("mirror.git");
+    assert!(matches!(
+        std::fs::symlink_metadata(&mirror),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(
+        std::fs::symlink_metadata(project.join(".sources"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let error = publish(&dir.0, &mirror, &fixture.base, &candidate, cas, ledger).unwrap_err();
+    assert!(error.contains("unsafe bare mirror"), "{error}");
+}
