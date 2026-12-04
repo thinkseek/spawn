@@ -2188,9 +2188,24 @@ fn deferred_framing_reject_is_delivered_after_earlier_backend_response() {
     relay.turn(0, false, true, Instant::now());
 
     // tiny_http ends its side: BackendEnded flushes the parked 400 AFTER
-    // the already-pumped 200 bytes.
+    // the already-pumped 200 bytes. Under high libtest fan-out the loopback
+    // FIN can land after this turn's non-blocking bridge read (WouldBlock),
+    // so re-pump the real turn loop until ordered flush/teardown or a loud
+    // bounded deadline — the same idiom as the upgrade-probe drain above.
     drop(backend);
-    relay.turn(0, false, true, Instant::now());
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while relay.connections.contains_key(&0) && Instant::now() < drain_deadline {
+        relay.turn(0, false, true, Instant::now());
+        if relay.connections.contains_key(&0) {
+            // Yield to the kernel's loopback receive processing instead of
+            // busy-spinning; the product resumes its drain on later polls.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the backend FIN must drive BackendEnded and flush the parked 400 across bounded turns"
+    );
 
     let (seen, clean) = read_out(&mut page);
     let expected = [
