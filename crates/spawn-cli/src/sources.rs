@@ -1420,6 +1420,8 @@ impl MissionWorkspaces {
         agent: &str,
     ) {
         let root = root.to_path_buf();
+        #[cfg(test)]
+        let registry_root = root.clone();
         let routed = routed.clone();
         let repo = repo.to_path_buf();
         let source = source.to_string();
@@ -1449,8 +1451,20 @@ impl MissionWorkspaces {
                     }
                 }
             });
-        if let Err(error) = spawned {
-            eprintln!("sources: no export retry thread for {agent}: {error}");
+        match spawned {
+            Ok(handle) => {
+                // In tests the handle is registered so a scratch cleanup can
+                // join this actor before deleting the root it recreates. In
+                // production the handle is dropped and the retry stays
+                // detached exactly as before.
+                #[cfg(test)]
+                crate::sources::test_scratch::register_retry(&registry_root, handle);
+                #[cfg(not(test))]
+                drop(handle);
+            }
+            Err(error) => {
+                eprintln!("sources: no export retry thread for {agent}: {error}");
+            }
         }
     }
 
@@ -4807,7 +4821,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the locked-mirror test scratch after quiescing retry actors");
         let repo = backend_repo(&base);
         let source = repo.to_string_lossy().to_string();
         let mission = store
@@ -4905,7 +4920,8 @@ mod tests {
             "the D6 worker ref is the truth, not the mirror copy"
         );
         workspaces.unmount(&workspace).expect("unmount");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the locked-mirror test scratch after quiescing retry actors");
     }
 
     /// The Git backend through [`MissionWorkspaces`], for an agent no mission
@@ -6275,7 +6291,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the linked-mirror-reads scratch after quiescing retry actors");
         std::fs::create_dir_all(&base).expect("base");
         let mission = mission_on_source(&base, "mw_linked_mirror_reads");
         let agent = mission.agent.as_str();
@@ -6342,7 +6359,8 @@ mod tests {
             "nothing pushed from the linked repository"
         );
         assert_eq!(super::ref_commit(&elsewhere, &worker_ref), Some(theirs));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the linked-mirror-reads scratch after quiescing retry actors");
     }
 
     /// A mission on a [`seeded_source`] under `base`, and the agent whose
@@ -8119,5 +8137,75 @@ mod tests {
         assert!(super::main_blob(&linked, "map.json").is_err());
         assert!(super::main_blobs(&linked, "backlog/core", ".json").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Test-only registry for detached `spawn-export-retry` actors.
+///
+/// `MissionWorkspaces::retry_export_in_background` spawns detached retry
+/// threads whose first action after their backoff re-enters mirror setup and
+/// can recreate a scratch root *after* the owning test removed its base
+/// directory; the thread's `JoinHandle` is otherwise dropped and the thread
+/// is never drained. Tests remove their scratch through `test_scratch::remove`,
+/// which first joins every registered actor whose root is a component-wise
+/// descendant of the base, then removes the tree through
+/// `spawn_host::scratch::remove_tree` so a real removal errno surfaces.
+#[cfg(test)]
+pub(crate) mod test_scratch {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::JoinHandle;
+
+    /// One registered detached retry actor: its scratch root and join handle.
+    type RetryActor = (PathBuf, JoinHandle<()>);
+
+    static RETRY_ACTORS: OnceLock<Mutex<Vec<RetryActor>>> = OnceLock::new();
+
+    /// Register a detached export-retry actor rooted at `root`.
+    pub(crate) fn register_retry(root: &Path, handle: JoinHandle<()>) {
+        let actors = RETRY_ACTORS.get_or_init(|| Mutex::new(Vec::new()));
+        let mut actors = actors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        actors.push((root.to_path_buf(), handle));
+    }
+
+    /// Join and drop every registered retry actor whose root lies under
+    /// `base`. Matching is component-wise (`Path::starts_with`), so
+    /// `spawn-merge-prior-fork-<pid>` never drains actors of the sibling
+    /// `spawn-merge-prior-fork-conflict-<pid>` base.
+    fn join_retry_under(base: &Path) {
+        let Some(actors) = RETRY_ACTORS.get() else {
+            return;
+        };
+        let mine = {
+            let mut actors = actors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut mine = Vec::new();
+            let mut kept = Vec::with_capacity(actors.len());
+            for (root, handle) in std::mem::take(&mut *actors) {
+                if root.starts_with(base) {
+                    mine.push(handle);
+                } else {
+                    kept.push((root, handle));
+                }
+            }
+            *actors = kept;
+            mine
+        };
+        for handle in mine {
+            // Each actor performs bounded git/FS work and at most five
+            // bounded backoff sleeps; joining makes teardown deterministic.
+            let _ = handle.join();
+        }
+    }
+
+    /// Quiesce retry actors rooted under `base`, then remove the tree. A
+    /// path already gone is `Ok`; any other removal error is returned so the
+    /// calling test panics with the actual errno instead of discarding it.
+    pub(crate) fn remove(base: &Path) -> std::io::Result<()> {
+        join_retry_under(base);
+        spawn_host::scratch::remove_tree(base)
     }
 }

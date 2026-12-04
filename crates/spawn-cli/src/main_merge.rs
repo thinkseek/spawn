@@ -1050,7 +1050,8 @@ mod tests {
     /// `(base, source, root, mirror, store)`.
     fn world(db: Option<&Db>, tag: &str) -> (PathBuf, String, PathBuf, PathBuf, Arc<TestD6Store>) {
         let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
         std::fs::create_dir_all(&base).expect("base");
         let source = base.join("source.git").to_string_lossy().into_owned();
         let root = base.join("host");
@@ -1076,7 +1077,8 @@ mod tests {
 
     fn world_git_push(tag: &str) -> (PathBuf, String, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
         let seed = base.join("seed");
         std::fs::create_dir_all(&seed).expect("seed");
         git(&[
@@ -1397,7 +1399,8 @@ mod tests {
             Merge::Merged { .. }
         ));
         assert!(root.join(agent).join("added.txt").exists());
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// Issue #8: the push of a merge commit fails once (a ref lock lost to
@@ -1445,7 +1448,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(published, Some(commit2), "the retry published the merge");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// Issue #8: a recorded checkpoint the source lacks (its push lost with
@@ -1476,7 +1480,8 @@ mod tests {
             fetch_pushed_into(&mirror, &source, agent, &landing).expect("fetch"),
             Some(recorded)
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// Issue #11, at the integrator's verdict: the note for a conflict
@@ -1512,7 +1517,8 @@ mod tests {
                 .expect("the copy the note names"),
             "notes, revised\n"
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// An agent with work returned from a node recorded but no mission
@@ -1818,7 +1824,8 @@ mod tests {
             !branch_exists(&store, &agent),
             "its branch forks from main at the Start"
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// The prior-work fork when main conflicts with the work: the markers
@@ -1892,7 +1899,8 @@ mod tests {
             "main is the second parent: {:?}",
             head_snap.parents
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// A checkpoint `commit` recorded in `task`'s session, with `reason`
@@ -2046,7 +2054,8 @@ mod tests {
         );
         // Objective 177: after a history rewrite, the work by its new commit.
         fork_reads_the_rewritten_work(&db, second.0, first.0, &work);
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// `task`'s fork reads `prior`'s `work` by its new commit once the commit
@@ -2149,7 +2158,8 @@ mod tests {
         ];
         want.sort();
         assert_eq!(keys, want);
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// D5: a set-aside is published after it is recorded, and again on the
@@ -2233,7 +2243,8 @@ mod tests {
             Some(commit.as_str()),
             "the recovery path publishes the set-aside too"
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// GitHub #16 item 1: the set-aside moves the branch before it is
@@ -2304,7 +2315,8 @@ mod tests {
         set_aside(&db.store, &root, &cancelled(&session)).expect("again");
         assert_eq!(recorded(), std::slice::from_ref(&aside));
         assert_eq!(head(&store, &agent), aside, "no second commit");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// rev-e on a114a9e: a fork that fails every pass. Its first failure is
@@ -2375,7 +2387,8 @@ mod tests {
             i64::MAX,
             "an absurd setting saturates"
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// The fork when main conflicts with the work in a way markers cannot
@@ -2418,7 +2431,8 @@ mod tests {
             "one\ntwo (main)\nthree\n"
         );
         assert!(directory.join("work.txt").exists(), "the work is there");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// Issue #7 through `merge_main` in pure D6: with an input in flight in
@@ -2479,7 +2493,8 @@ mod tests {
                 "recorded"
             );
         }
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// Issue #7, at the dispatcher: a task about to be typed into a live
@@ -2533,7 +2548,8 @@ mod tests {
         );
         assert_eq!(head(&store, &agent), before, "nothing merged");
         assert!(!root.join(&agent).join("added.txt").exists());
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// A resident of a mission on `source` whose engine runs: its task's
@@ -2749,7 +2765,8 @@ mod tests {
                 "nothing recorded or submitted"
             );
         }
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// GitHub #76 (F1 of the group-1 review): a resident whose engine runs,
@@ -2810,7 +2827,8 @@ mod tests {
         };
         assert!(text.contains("Its work was set aside, not lost"), "{text}");
         assert_eq!(head(&store, &agent), aside, "no second set-aside");
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     #[test]
@@ -2827,7 +2845,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
         let root = base.join("root");
         claim_root(&root, WorkspaceBackend::D6).expect("claim d6");
 
@@ -2934,7 +2953,8 @@ mod tests {
             Some((m2_snap_id.to_string(), vec!["notes.txt".to_string()]))
         );
         assert!(!nonexistent_mirror.exists());
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     /// An agent's workspace path that is a link (to a directory elsewhere)
@@ -2952,7 +2972,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
             WorkspaceBackend::D6,
@@ -3035,7 +3056,8 @@ mod tests {
             0,
             "nothing written where the link points"
         );
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 
     #[test]
@@ -3051,7 +3073,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
             WorkspaceBackend::D6,
@@ -3204,6 +3227,7 @@ mod tests {
         );
         assert!(!mirror.exists());
         assert!(!root.join(".sources").exists());
-        let _ = std::fs::remove_dir_all(&base);
+        crate::sources::test_scratch::remove(&base)
+            .expect("remove the test scratch after quiescing detached export-retry actors");
     }
 }
