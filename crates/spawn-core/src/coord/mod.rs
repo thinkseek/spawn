@@ -22,9 +22,11 @@
 //! [`DriftRecord`]); drift classification ([`classify()`]); the facts a
 //! mission's sealed handoffs established, as a bundle names them
 //! ([`fact_digests`]) and as drift reads the files they cite ([`cited`]);
-//! and what a checkpoint does to its task's leases ([`extension`]).
+//! what a checkpoint does to its task's leases ([`extension`]); and
+//! stateless verification of a chain bundle ([`verify_chain`]).
 
 mod bundle;
+mod chain;
 mod classify;
 mod contract;
 mod digest;
@@ -43,6 +45,10 @@ mod wire;
 mod tests;
 
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
+pub use chain::{
+    ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ProductionSource,
+    SplitEdge, compute_proof_digest, find_test_env_in_production, verify_chain,
+};
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};
 pub use digest::Sha256;

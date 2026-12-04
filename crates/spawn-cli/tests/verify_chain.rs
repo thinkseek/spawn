@@ -1,0 +1,189 @@
+//! End-to-end tests exercising the real `spawn context verify-chain` CLI
+//! binary against valid, file-backed, tampered, and malformed chain bundles.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use spawn_core::coord::{
+    Acceptance, BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ContextRef,
+    FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, NonEmpty, Outcome, RepoPath,
+    Sha256, TaskContract, Text, compute_proof_digest,
+};
+use spawn_core::id::CommitId;
+
+struct ScratchFile(PathBuf);
+
+impl ScratchFile {
+    fn new(tag: &str, bytes: &[u8]) -> Self {
+        let path = PathBuf::from(format!(
+            "/tmp/spawn-verify-chain-{tag}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("write scratch bundle");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn build_valid_bundle() -> (ChainBundle, TaskContract, ChainLink) {
+    let base = BaseRef {
+        commit: CommitId::new("0000000000000000000000000000000000000001").expect("base commit"),
+        snapshot: Sha256::of(b"snap-0"),
+    };
+    let result = BaseRef {
+        commit: CommitId::new("0000000000000000000000000000000000000002").expect("result commit"),
+        snapshot: Sha256::of(b"snap-1"),
+    };
+    let target = RepoPath::new("crates/spawn-core/src/coord/chain.rs").expect("path");
+    let contract = TaskContract {
+        task: 700,
+        revision: 1,
+        mission: 12,
+        source: Text::new("spawn").expect("source"),
+        base: base.clone(),
+        goal: Text::new("Verify chain from real spawn binary").expect("goal"),
+        non_goals: Vec::new(),
+        leases: BTreeSet::from([FileLockLease {
+            path: LeasePath::File(target.clone()),
+            mode: LeaseMode::Exclusive,
+        }]),
+        invariants: BTreeSet::from([Invariant::LeasesRespected]),
+        acceptance: NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("tests").expect("check"),
+        }])
+        .expect("acceptance"),
+        context: ContextRef {
+            bundle: Sha256::of(b"bundle"),
+            through_event: 1,
+        },
+    };
+    let contract_digest = contract.digest().expect("digest");
+    let attestation = ChainAttestation::Gate {
+        verifier_digest: Sha256::of(b"gate-bin"),
+        evidence_digest: Sha256::of(b"gate-log"),
+    };
+    let proof =
+        compute_proof_digest(&base, &contract_digest, &result, &attestation).expect("proof digest");
+    let handoff = HandoffPacket {
+        task: 700,
+        contract: contract_digest,
+        commit: result.commit.clone(),
+        outcome: Outcome::Done,
+        summary: Text::new("done").expect("summary"),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched: BTreeSet::from([target]),
+        open: Vec::new(),
+    };
+    let link = ChainLink {
+        contract: contract.clone(),
+        handoff,
+        result,
+        producer: Text::new("worker-cli").expect("producer"),
+        attestation,
+        proof,
+        touched_production_sources: Vec::new(),
+    };
+    let bundle = ChainBundle {
+        anchor: base,
+        links: NonEmpty::new(vec![link.clone()]).expect("links"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+    };
+    (bundle, contract, link)
+}
+
+fn run_verify_stdin(input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .args(["context", "verify-chain", "-"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn verify-chain");
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(input)
+        .expect("write bundle to stdin");
+    child.wait_with_output().expect("wait for spawn")
+}
+
+#[test]
+fn cli_verify_chain_stdin_and_file_return_deterministic_receipt() {
+    let (bundle, _, _) = build_valid_bundle();
+    let valid_json = serde_json::to_vec(&bundle).expect("serialize valid bundle");
+
+    let first = run_verify_stdin(&valid_json);
+    assert_eq!(first.status.code(), Some(0));
+    assert!(first.stderr.is_empty(), "unexpected stderr");
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).expect("stdout JSON");
+    assert_eq!(first_json["ok"], true);
+    assert_eq!(first_json["receipt"]["link_count"], 1);
+
+    let second = run_verify_stdin(&valid_json);
+    assert_eq!(second.status.code(), Some(0));
+    let second_json: serde_json::Value =
+        serde_json::from_slice(&second.stdout).expect("stdout JSON");
+    assert_eq!(
+        first_json["receipt"]["chain_digest"],
+        second_json["receipt"]["chain_digest"]
+    );
+
+    let scratch = ScratchFile::new("ok", &valid_json);
+    let from_file = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .arg("context")
+        .arg("verify-chain")
+        .arg(&scratch.0)
+        .env_clear()
+        .output()
+        .expect("run verify-chain file");
+    assert_eq!(from_file.status.code(), Some(0));
+    assert!(from_file.stderr.is_empty(), "unexpected file stderr");
+    let file_json: serde_json::Value =
+        serde_json::from_slice(&from_file.stdout).expect("file stdout JSON");
+    assert_eq!(
+        first_json["receipt"]["chain_digest"],
+        file_json["receipt"]["chain_digest"]
+    );
+}
+
+#[test]
+fn cli_verify_chain_refuses_tampered_and_malformed_bundles() {
+    let (bundle, mut tampered_contract, link) = build_valid_bundle();
+    tampered_contract.goal = Text::new("Tampered goal without resealing").expect("goal");
+    let tampered = ChainBundle {
+        links: NonEmpty::new(vec![ChainLink {
+            contract: tampered_contract,
+            ..link
+        }])
+        .expect("links"),
+        ..bundle
+    };
+    let tampered_json = serde_json::to_vec(&tampered).expect("serialize tampered");
+    let output = run_verify_stdin(&tampered_json);
+    assert_eq!(output.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(body["ok"], false);
+    let types: Vec<&str> = body["violations"]
+        .as_array()
+        .expect("violations array")
+        .iter()
+        .filter_map(|item| item.get("type").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(types.contains(&"contract_digest_mismatch"), "{types:?}");
+    assert!(types.contains(&"proof_digest_mismatch"), "{types:?}");
+
+    let malformed = run_verify_stdin(b"{not json");
+    assert!(!malformed.status.success());
+}
