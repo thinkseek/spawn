@@ -2991,6 +2991,7 @@
         "crates/spawn-cli/src/alerts/tests/mod.rs",
         "crates/spawn-cli/src/alerts/tests/restarts.rs",
         "crates/spawn-cli/src/alerts/tests/server_errors.rs",
+        "crates/spawn-cli/src/alerts/tests/stalls.rs",
         "crates/spawn-cli/src/alerts/tests/through_the_store.rs",
         "crates/spawn-cli/src/alerts/time.rs",
         "crates/spawn-cli/src/alerts/unverified.rs",
