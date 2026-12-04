@@ -480,8 +480,11 @@ from (
      -- Its latest delivery went to a node (AR-5C): the resident's session
      -- here ran none of it, so nothing is stopped, set aside or told. Read
      -- after `latest` chose the resident's latest delivery, so an older
-     -- cancelled task is never found instead.
-     and spawn_task_remote_job(k.id) is null
+     -- cancelled task is never found instead. Asked of the delivery, not
+     -- of the job its recovery chain ends at: a chain the reader cannot
+     -- trust reads as no job, and this would then set aside work a node
+     -- may still be doing.
+     and not spawn_task_is_remote_delivery(k.id)
 ) t";
 
 /// What the dispatcher measures stalls from (`dispatch/stall.rs`,

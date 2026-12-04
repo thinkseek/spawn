@@ -834,26 +834,35 @@ fn a_run_holding_its_stderr_open_is_an_error_though_it_ended_well() {
 /// A run that wrote more to its standard error than may be read is the
 /// host's own error, however well it ended and however little it wrote
 /// to its output: a message read in part says nothing dependable about
-/// what git did, so no answer is taken from such a run.
+/// what git did, so no answer is taken from such a run. Told from the
+/// drain's own answer, so a child that wrote it all in one go and was
+/// gone before the run was looked in on again is that error too — read
+/// from the flag alone, a run that outran it would have ended well.
 #[test]
 fn a_run_past_its_stderr_cap_is_an_error_though_it_ended_well() {
-    let child = Command::new("/bin/sh")
-        .args([
-            "-c",
-            // One byte on its output, far more than the cap on its
-            // standard error, and a clean exit.
+    // One byte on its output and a clean exit either way; far more than
+    // the cap on its standard error, written slowly enough to be seen
+    // while it runs, and written at once and gone.
+    for (what, script) in [
+        (
+            "slowly",
             "printf x; i=0; while [ $i -lt 64 ]; do printf '%01024d' $i >&2; \
              i=$((i + 1)); done; exit 0",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("a child");
-    let run = piped(child, "says too much", 64, soon());
-    assert!(
-        matches!(&run, Err(why) if why.contains("standard error")),
-        "{run:?}"
-    );
+        ),
+        ("at once", "printf x; printf '%020480d' 0 >&2; exit 0"),
+    ] {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("a child");
+        let run = piped(child, "says too much", 64, soon());
+        assert!(
+            matches!(&run, Err(why) if why.contains("standard error")),
+            "{what}: {run:?}"
+        );
+    }
 }
 
 /// A child that writes past its cap and is gone before the run is looked

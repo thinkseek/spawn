@@ -798,7 +798,19 @@ fn publish_context(
         let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
         crate::deliver::feature_slice_at(&mirror, base, &held.contract.leases, probe_deadline())
     });
-    let archive = context.with_feature_slice(slice).archive()?;
+    // The slice is a hint, and the baseline this pack was built against
+    // is published by now: a pack that would cross the cap with it goes
+    // without it rather than leave a published baseline nothing was
+    // delivered for.
+    let cap = crate::deliver::pack_cap();
+    let (context, took) = context.with_feature_slice_if_fits(slice, cap);
+    if !took {
+        eprintln!(
+            "integrate: the feature-map slice of the base's registry is left out of the \
+             context pack: with it the pack would be over the {cap} bytes a node is sent"
+        );
+    }
+    let archive = context.archive()?;
     crate::integrate::publish_context_pack(root, &archive, lookup)
 }
 

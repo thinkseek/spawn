@@ -213,7 +213,7 @@ pub(crate) use cancel::{Cancelled, notice_task};
 pub(crate) use context_files::{context_store, materialize_contexts};
 #[cfg(test)]
 pub(crate) use context_pack::unpack;
-pub(crate) use context_pack::{ContextPack, remote_context};
+pub(crate) use context_pack::{ContextPack, pack_cap, remote_context};
 pub(crate) use engines::{EngineReady, Engines};
 pub(crate) use mounts::{Mount, Mounts};
 pub(crate) use news::news_items;

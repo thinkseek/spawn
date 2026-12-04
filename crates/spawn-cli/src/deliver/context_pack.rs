@@ -73,7 +73,7 @@ const BLOCK: usize = 512;
 
 /// The most bytes a pack's archive may be: what a grant takes as its
 /// `context_pack` artifact.
-fn pack_cap() -> usize {
+pub(crate) fn pack_cap() -> usize {
     usize::try_from(CONTEXT_PACK_MAX_BYTES).unwrap_or(usize::MAX)
 }
 
@@ -266,6 +266,11 @@ pub(crate) struct ContextPack {
     feature_slice: Option<Record>,
     /// Every record the others name, by digest.
     records: BTreeMap<Sha256, Vec<u8>>,
+    /// The decisions read back from the control log because the store no
+    /// longer held them, still to be written into it
+    /// ([`Self::keep_restored`]). Kept apart so nothing is written for a
+    /// pack that turns out to be over the cap a node is sent.
+    restored: Vec<Sha256>,
 }
 
 impl ContextPack {
@@ -274,17 +279,25 @@ impl ContextPack {
     /// names, and every record either names (the contract's own record, its
     /// bundle's and protected lists'; the bundle's facts, decisions and
     /// protected lists, `bundled`), from `cas`. A decision `cas` no longer
-    /// holds is written again from the control log through `store` and
-    /// pinned under the task ([`restored`]); any other record missing, or a
-    /// bundle that is none, is an error: nothing is sent that names a file
-    /// the worker cannot read.
+    /// holds is read back from the control log through `store`
+    /// ([`restored`]) and, the pack counted whole, written into `cas`
+    /// again and pinned under the task ([`Self::keep_restored`]); any
+    /// other record missing, or a bundle that is none, is an error:
+    /// nothing is sent that names a file the worker cannot read.
+    ///
+    /// What a delivery here takes, which is the pack as it stands. A
+    /// delivery to a node attaches a memory to it first, so it builds the
+    /// pack with [`Self::contracted_within`] and keeps its restored
+    /// decisions itself, once that whole pack is within its cap.
     pub(crate) fn contracted(
         task: i64,
         held: &HeldContract,
         cas: &ContextCas,
         store: Option<&PostgresStore>,
     ) -> Result<Self, String> {
-        Self::contracted_within(task, held, cas, store, pack_cap())
+        let pack = Self::contracted_within(task, held, cas, store, pack_cap())?;
+        pack.keep_restored(task, Ok(cas))?;
+        Ok(pack)
     }
 
     /// [`Self::contracted`] within `cap` bytes of archive ([`Budget`]):
@@ -326,6 +339,7 @@ impl ContextPack {
                 format!("{bundle}, the bundle its contract names, is no bundle: {error}")
             })?;
         budget.spend(BUNDLE, records.get(&bundle).map_or(0, Vec::len))?;
+        let mut from_log = Vec::new();
         for digest in named.iter().flat_map(bundled) {
             if records.contains_key(&digest) {
                 continue;
@@ -334,15 +348,21 @@ impl ContextPack {
                 .as_ref()
                 .is_some_and(|bundle| bundle.decisions.contains(&digest));
             let name = record_entry(&digest);
-            let bytes = match cas.get_bounded(&digest, budget.left_for(&name))? {
-                Some(bytes) => bytes,
+            let (bytes, read_back) = match cas.get_bounded(&digest, budget.left_for(&name))? {
+                Some(bytes) => (bytes, false),
                 // A decision is in the log as well as the store: evicted
-                // here, it is written again and pinned, so the worker
-                // reads what its bundle names.
-                None if decision => restored(task, digest, cas, store)?,
+                // here, it is read back from there, so the worker reads
+                // what its bundle names. Written into the store only once
+                // the whole pack is within its cap.
+                None if decision => (restored(task, digest, store)?, true),
                 None => return Err(absent(task, digest, "bundle")),
             };
+            // Charged before it is one of the pack's: a record the budget
+            // refuses leaves nothing of itself behind to write.
             budget.spend(&name, bytes.len())?;
+            if read_back {
+                from_log.push(digest);
+            }
             records.insert(digest, bytes);
         }
         Ok(Self {
@@ -357,6 +377,7 @@ impl ContextPack {
             memory: None,
             feature_slice: None,
             records,
+            restored: from_log,
         })
     }
 
@@ -371,10 +392,52 @@ impl ContextPack {
         self
     }
 
-    /// This pack with `slice`, a domain feature-map slice.
-    pub(crate) fn with_feature_slice(mut self, slice: Option<Record>) -> Self {
-        self.feature_slice = slice;
-        self
+    /// This pack with `slice`, a domain feature-map slice, where the pack
+    /// is then still within `cap`, and whether it took it. The slice is a
+    /// hint read from the published base's registry: a pack already at
+    /// its cap is delivered without the hint rather than refused, since
+    /// by then the baseline it was built against is published and the
+    /// delivery is the only thing left to do.
+    pub(crate) fn with_feature_slice_if_fits(
+        mut self,
+        slice: Option<Record>,
+        cap: usize,
+    ) -> (Self, bool) {
+        let Some(slice) = slice else {
+            return (self, true);
+        };
+        let without = std::mem::replace(&mut self.feature_slice, Some(slice));
+        if self.within(cap).is_ok() {
+            return (self, true);
+        }
+        self.feature_slice = without;
+        (self, false)
+    }
+
+    /// Every decision this pack read back from the control log written
+    /// into `cas` again and pinned under task `task`: its bytes are the
+    /// digest's, checked when they were read, so this puts back exactly
+    /// what the bundle names.
+    ///
+    /// Called only once the whole pack is counted within its cap, so a
+    /// pack refused for its size leaves the store and its pins exactly as
+    /// they were. A pack that read none wants no store at all, which is
+    /// why `cas` is the store's own answer rather than a store.
+    fn keep_restored(&self, task: i64, cas: Result<&ContextCas, String>) -> Result<(), String> {
+        if self.restored.is_empty() {
+            return Ok(());
+        }
+        let cas = cas?;
+        for digest in &self.restored {
+            let bytes = self.records.get(digest).ok_or_else(|| {
+                format!("the decision {digest} is not in the pack it was read for")
+            })?;
+            let put = cas.put_bytes(bytes)?;
+            if put != *digest {
+                return Err(format!("the decision {digest} was kept as {put}"));
+            }
+        }
+        cas.pin_task(task, &self.restored)
     }
 
     /// Whether it carries a contract: its worker's report is a handoff.
@@ -484,15 +547,12 @@ fn absent(task: i64, digest: Sha256, by: &str) -> String {
     )
 }
 
-/// The decision `digest`, written into `cas` again from the control log
-/// through `store` and pinned under task `task`: its canonical bytes. A
-/// digest the log holds as no decision, or no store to read, is an error.
-fn restored(
-    task: i64,
-    digest: Sha256,
-    cas: &ContextCas,
-    store: Option<&PostgresStore>,
-) -> Result<Vec<u8>, String> {
+/// The decision `digest` read back from the control log through `store`
+/// for task `task`: its canonical bytes, which are that digest's. A digest
+/// the log holds as no decision, or no store to read, is an error. Nothing
+/// is written here — [`ContextPack::keep_restored`] puts it back in the
+/// store, once the pack it is part of is counted whole.
+fn restored(task: i64, digest: Sha256, store: Option<&PostgresStore>) -> Result<Vec<u8>, String> {
     let store = store.ok_or_else(|| absent(task, digest, "bundle"))?;
     let record = store
         .context_record(&digest)
@@ -502,11 +562,10 @@ fn restored(
         return Err(format!("{digest}, which its bundle names, is no decision"));
     };
     let bytes = decision.encode().map_err(|error| error.to_string())?;
-    let put = cas.put_bytes(&bytes)?;
-    if put != digest {
-        return Err(format!("the decision {digest} was kept as {put}"));
+    let read = Sha256::of(&bytes);
+    if read != digest {
+        return Err(format!("the decision {digest} reads back as {read}"));
     }
-    cas.pin_task(task, &[digest])?;
     Ok(bytes)
 }
 
@@ -768,11 +827,12 @@ pub(crate) fn remote_context(
     }
     let cas = context_store(root);
     let pack = match held {
-        Some(held) => ContextPack::contracted(
+        Some(held) => ContextPack::contracted_within(
             task,
             held,
             cas.as_ref().map_err(String::clone)?,
             Some(store),
+            pack_cap(),
         )?,
         None => ContextPack::default(),
     }
@@ -781,6 +841,9 @@ pub(crate) fn remote_context(
     // over what a node is sent is refused here, not after a baseline is
     // published and the archive is built.
     pack.within_pack_cap()?;
+    // And only now is anything written for it: a decision read back from
+    // the log for a pack refused above leaves the store as it was.
+    pack.keep_restored(task, cas.as_ref().map_err(String::clone))?;
     match (&cas, pack.memory()) {
         (Ok(cas), Some(memory)) => {
             let kept = keep(cas, task, &memory.bytes, pack.records());

@@ -19,7 +19,8 @@ use spawn_core::coord::{
 use super::super::context_files::referenced;
 use super::super::context_pack::{
     BUNDLE, CONTRACT, ContextPack, FEATURE_SLICE, MANIFEST, MEMORY, MEMORY_PACKET_BYTES,
-    MEMORY_RECORD_CAP, PACK_VERSION, ResidentMemory, feature_slice, record_entry, unpack, ustar,
+    MEMORY_RECORD_CAP, PACK_VERSION, Record, ResidentMemory, feature_slice, pack_cap, record_entry,
+    unpack, ustar,
 };
 use super::context_files::{Scratch, bundle, store, stored};
 
@@ -340,7 +341,9 @@ fn a_feature_slice_is_the_features_the_leases_fall_in() {
     assert_eq!(feature_slice(registry.as_bytes(), &elsewhere), None);
     assert_eq!(feature_slice(b"not json", &leases), None);
     // Written here as it is sent: a pack with a slice names it.
-    let pack = ContextPack::default().with_feature_slice(Some(slice.clone()));
+    let (pack, took) =
+        ContextPack::default().with_feature_slice_if_fits(Some(slice.clone()), pack_cap());
+    assert!(took);
     assert_eq!(pack.entries()[FEATURE_SLICE], slice.bytes);
 }
 
@@ -388,5 +391,40 @@ fn a_pack_is_bounded_exactly_and_a_record_over_its_room_is_never_read() {
             .expect("read")
             .is_some_and(|bytes| Sha256::of(&bytes) == bundle),
         "not vacuous: the same record within its room is read"
+    );
+}
+
+/// The feature-map slice is a hint, attached after the baseline the pack
+/// was built against is published: one that fits is in the pack, and one
+/// that would take the pack past its cap is left out — the pack goes
+/// without the hint rather than the delivery not going at all — and what
+/// goes is a whole archive within that cap either way.
+#[test]
+fn a_feature_slice_that_would_cross_the_cap_is_left_out_of_the_pack() {
+    let scratch = Scratch::new("pack-slice-cap");
+    let cas = store(&scratch);
+    let held = stored(&cas, 706, "slice");
+    let pack = ContextPack::contracted(706, &held, &cas, None).expect("a pack");
+    let bare = pack.within(usize::MAX).expect("counted");
+    let slice = Record::of(
+        serde_json::json!({"version": PACK_VERSION, "features": []})
+            .to_string()
+            .into_bytes(),
+    );
+    let (carried, fits) = pack
+        .clone()
+        .with_feature_slice_if_fits(Some(slice.clone()), usize::MAX);
+    assert!(fits, "room for the hint");
+    assert_eq!(carried.entries()[FEATURE_SLICE], slice.bytes);
+    // Exactly the room the pack takes without it: the hint does not fit.
+    let (left_out, fits) = pack.with_feature_slice_if_fits(Some(slice), bare);
+    assert!(!fits, "no room for the hint");
+    assert!(!left_out.entries().contains_key(FEATURE_SLICE));
+    let archive = left_out.archive_within(bare).expect("an archive within it");
+    assert_eq!(archive.len(), bare);
+    assert_eq!(
+        unpack(&archive).expect("a plain ustar").len(),
+        left_out.entries().len(),
+        "every member of the pack, and nothing of the hint"
     );
 }

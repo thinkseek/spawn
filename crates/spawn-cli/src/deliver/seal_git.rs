@@ -157,24 +157,36 @@ fn noisy(named: &str) -> String {
     format!("git {named} wrote more than {STDERR_BYTES_CAP} bytes to its standard error")
 }
 
+/// What one pipe of a run held: all of it, or more than its cap. The
+/// drain's own answer, so a caller that reads it reads what the whole
+/// pipe turned out to be and never a flag a fast run could outrun.
+#[derive(Debug)]
+enum ReadCap {
+    /// Everything the pipe held, within the cap.
+    Fit(Vec<u8>),
+    /// More than the cap: nothing of it is handed over.
+    Over,
+}
+
 /// `reader` read to its end, at most `cap` bytes; `over` is set, and
-/// reading stops, past that. What was read, where a pipe that could not
-/// be read at all is an error of its own: a short read is never taken for
-/// the whole of a run's output.
+/// reading stops, past that ([`ReadCap::Over`]). What was read, where a
+/// pipe that could not be read at all is an error of its own: a short
+/// read is never taken for the whole of a run's output. The flag is only
+/// how a run is stopped early; what it wrote is told from this answer.
 fn read_capped(
     mut reader: impl std::io::Read,
     cap: usize,
     over: &AtomicBool,
-) -> Result<Vec<u8>, String> {
+) -> Result<ReadCap, String> {
     let mut bytes = Vec::new();
     let mut buffer = vec![0u8; CHUNK];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(bytes),
+            Ok(0) => return Ok(ReadCap::Fit(bytes)),
             Ok(read) => {
                 if bytes.len() + read > cap {
-                    over.store(true, Ordering::Relaxed);
-                    return Ok(bytes);
+                    over.store(true, Ordering::Release);
+                    return Ok(ReadCap::Over);
                 }
                 bytes.extend_from_slice(&buffer[..read]);
             }
@@ -195,7 +207,7 @@ struct Drained {
     over: Arc<AtomicBool>,
     /// What was read, handed over once the pipe ends, or why it could
     /// not be.
-    pipe: Receiver<Result<Vec<u8>, String>>,
+    pipe: Receiver<Result<ReadCap, String>>,
 }
 
 /// `reader` drained within `cap` on a thread of its own, so a git that
@@ -203,7 +215,7 @@ struct Drained {
 /// nobody reads.
 fn drain(reader: impl std::io::Read + Send + 'static, cap: usize) -> Drained {
     let over = Arc::new(AtomicBool::new(false));
-    let (send, pipe) = sync_channel::<Result<Vec<u8>, String>>(1);
+    let (send, pipe) = sync_channel::<Result<ReadCap, String>>(1);
     let flag = Arc::clone(&over);
     std::thread::spawn(move || {
         let _ = send.send(read_capped(reader, cap, &flag));
@@ -214,7 +226,7 @@ fn drain(reader: impl std::io::Read + Send + 'static, cap: usize) -> Drained {
 impl Drained {
     /// What was read, waited for until `until` only: a pipe a descendant
     /// of the run still holds open is never waited on past it.
-    fn taken(&self, until: Instant) -> Option<Result<Vec<u8>, String>> {
+    fn taken(&self, until: Instant) -> Option<Result<ReadCap, String>> {
         self.pipe
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .ok()
@@ -286,11 +298,11 @@ fn waited(
                 return Err(format!("wait for git {named}: {error}"));
             }
         }
-        if said.is_some_and(|said| said.load(Ordering::Relaxed)) {
+        if said.is_some_and(|said| said.load(Ordering::Acquire)) {
             stop(child);
             return Err(noisy(named));
         }
-        if over.is_some_and(|over| over.load(Ordering::Relaxed)) {
+        if over.is_some_and(|over| over.load(Ordering::Acquire)) {
             stop(child);
             return Ok(Ended::Over);
         }
@@ -330,52 +342,50 @@ pub(super) fn piped(
         Some(out.over.as_ref()),
         Some(err.over.as_ref()),
     )?;
-    // Read after the run ended, as the output's own flag is: a run that
-    // wrote past the standard error cap and was gone before [`waited`]
-    // looked in on it again is the host's error all the same, and no
-    // answer is taken from it.
-    if err.over.load(Ordering::Relaxed) {
-        return Err(noisy(named));
-    }
     let until = drain_by(deadline);
     let Some(read) = out.taken(until) else {
         return Err(format!(
             "git {named} left its output held open past its deadline"
         ));
     };
-    // Its own drain sets the flag before it hands its output over, so the
-    // flag is read here, after that: a run that wrote past its cap and
-    // ended before [`waited`] looked in on it again is over its cap, not
-    // a run that ended well with nothing to show.
-    let ended = if out.over.load(Ordering::Relaxed) {
-        Ended::Over
-    } else {
-        ended
-    };
-    let over = matches!(ended, Ended::Over);
+    // Over its cap is read from the drain's own answer, never from the
+    // flag alone: a run that wrote past its cap and ended before
+    // [`waited`] looked in on it again is over its cap, not a run that
+    // ended well with nothing to show.
+    let over = matches!(ended, Ended::Over) || matches!(read, Ok(ReadCap::Over));
     let read = match read {
-        Ok(read) => read,
+        Ok(ReadCap::Fit(read)) => read,
         // Over its cap: what it wrote is not kept whatever the pipe did.
-        Err(_) if over => Vec::new(),
-        Err(why) => return Err(format!("git {named}: {why}")),
+        Ok(ReadCap::Over) => Vec::new(),
+        Err(why) => {
+            if over {
+                Vec::new()
+            } else {
+                return Err(format!("git {named}: {why}"));
+            }
+        }
     };
     // What it said is read as strictly as what it wrote, since a caller
     // may accept the status it ended with (a `merge-tree` conflict ends
     // 1): a standard error that could not be read, or that a descendant
     // still holds open, is the host's own error and no answer at all.
-    // Past its cap the run is stopped and nothing of it is read.
-    let said = match (over, err.taken(until)) {
-        (true, _) => Vec::new(),
-        (false, Some(Ok(said))) => said,
-        (false, Some(Err(why))) => return Err(format!("git {named} stderr: {why}")),
-        (false, None) => {
+    // Past the standard error cap it is the host's error too, taken from
+    // the drain's own answer and so never outrun by a run that wrote it
+    // and was gone before [`waited`] looked in again. Past its output cap
+    // the run is stopped and nothing of its standard error is read.
+    let said = match err.taken(until) {
+        Some(Ok(ReadCap::Over)) => return Err(noisy(named)),
+        Some(Ok(ReadCap::Fit(said))) => said,
+        Some(Err(_)) | None if over => Vec::new(),
+        Some(Err(why)) => return Err(format!("git {named} stderr: {why}")),
+        None => {
             return Err(format!(
                 "git {named} left its stderr held open past its deadline"
             ));
         }
     };
     Ok(Run {
-        ended,
+        ended: if over { Ended::Over } else { ended },
         out: read,
         err: said,
     })
@@ -1021,6 +1031,7 @@ fn meets_main(mirror: &Path, head: &str, deadline: Instant) -> Result<String, St
 
 /// What a return changed, told against the task's contract: the paths it
 /// touched and, of those, the ones it added.
+#[derive(Debug)]
 pub(super) struct Changes {
     pub(super) touched: BTreeSet<RepoPath>,
     pub(super) added: BTreeSet<RepoPath>,

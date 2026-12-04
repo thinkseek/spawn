@@ -2503,7 +2503,9 @@ fn a_contracted_revision_is_redispatched_with_its_context_pack() {
 /// A decision its bundle names, evicted from the context store since the
 /// contract was written, is written again from the control log and pinned
 /// under the task: the pack is assembled all the same, here and for a
-/// node, and a store to read it from is what makes the difference.
+/// node, and a store to read it from is what makes the difference. It is
+/// read back before it is written back, so a pack the cap refuses leaves
+/// the store exactly as it was.
 #[test]
 fn a_decision_evicted_since_the_contract_is_restored_from_the_log() {
     let world = World::new("decision_restored", "Fix the parser.");
@@ -2538,8 +2540,45 @@ fn a_decision_evicted_since_the_contract_is_restored_from_the_log() {
     let refused = crate::deliver::ContextPack::contracted(world.task, &contract, &cas, None)
         .expect_err("no store to restore it from");
     assert!(refused.contains("does not hold"), "{refused}");
-    // With one, it is written again, pinned under the task, and in the pack
-    // the worker reads here.
+    // With one, it is read back from the log and nothing is written for
+    // it yet: a pack with no room for the whole of it is refused with the
+    // store and its pins exactly as they were.
+    let pins = cas.pinned(world.task).expect("its pin");
+    let read_back = crate::deliver::ContextPack::contracted_within(
+        world.task,
+        &contract,
+        &cas,
+        Some(&world.store),
+        usize::MAX,
+    )
+    .expect("read back");
+    assert_eq!(
+        cas.get(&decision).expect("read"),
+        None,
+        "read back from the log, and nothing of it written"
+    );
+    let exact = read_back.within(usize::MAX).expect("counted");
+    let over = crate::deliver::ContextPack::contracted_within(
+        world.task,
+        &contract,
+        &cas,
+        Some(&world.store),
+        exact - 1,
+    )
+    .expect_err("one byte over");
+    assert!(over.contains("over the"), "{over}");
+    assert_eq!(
+        cas.get(&decision).expect("read"),
+        None,
+        "nothing written for a pack refused"
+    );
+    assert_eq!(
+        cas.pinned(world.task).expect("its pin"),
+        pins,
+        "and nothing pinned for one"
+    );
+    // With room for it, it is written again, pinned under the task, and in
+    // the pack the worker reads here.
     let pack =
         crate::deliver::ContextPack::contracted(world.task, &contract, &cas, Some(&world.store))
             .expect("restored");
