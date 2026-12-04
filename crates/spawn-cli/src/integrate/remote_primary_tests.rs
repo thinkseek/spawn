@@ -120,6 +120,192 @@ fn cargo_home(dir: &Path) -> PathBuf {
     home
 }
 
+/// A cargo-home-shaped tree that REALLY contains hardlinks, mirroring the
+/// production registry pack whose first TypeHardLink refusal the deployed
+/// Go node logged (`spawn-node 5a578ace`, n252, 2026-12-04 05:49 UTC):
+/// `git/db/ghostty-03934180e5966fca/objects/pack/pack-d1a71f9f….idx:
+/// entry type '1' refused`. Six hardlink groups — ghostty and herdr-core,
+/// each with `idx`/`pack`/`rev` — alias the `git/db` names (which GNU tar
+/// emits as type `'1'` because the `git/checkouts` aliases sort first) to
+/// their checkout-side names. A fixture that merely writes distinct files
+/// cannot exercise the bug; the hard links are created with `hard_link`.
+fn hardlinked_registry_cargo_home(dir: &Path) -> PathBuf {
+    let home = dir.join("cargo-hardlink");
+    let ghost = "ghostty-03934180e5966fca";
+    let ghost_pack = "pack-d1a71f9f3716c1792c9a4caafe32bf89cea79b3e";
+    let herdr = "herdr-core-120e0152b949989d";
+    let herdr_pack = "pack-8475c1cd077d591bd91f90155ef3a342687e6331";
+    let rev = "329cb66";
+
+    let write_file = |rel: &str, bytes: &[u8]| {
+        let path = home.join(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(path, bytes).expect("write fixture file");
+    };
+    let hardlink = |src_rel: &str, dst_rel: &str| {
+        let src = home.join(src_rel);
+        let dst = home.join(dst_rel);
+        std::fs::create_dir_all(dst.parent().expect("a parent")).expect("mkdir");
+        std::fs::hard_link(&src, &dst).expect("create the deliberate hard link");
+    };
+
+    // Canonical db-side files with distinct, non-empty content.
+    write_file(
+        &format!("git/db/{ghost}/objects/pack/{ghost_pack}.idx"),
+        b"ghostty pack idx fixture content\n",
+    );
+    write_file(
+        &format!("git/db/{ghost}/objects/pack/{ghost_pack}.pack"),
+        &vec![0xAB_u8; 200_000],
+    );
+    write_file(
+        &format!("git/db/{ghost}/rev"),
+        b"0123456789abcdef0123456789abcdefd1a71f9f\n",
+    );
+    write_file(
+        &format!("git/db/{herdr}/objects/pack/{herdr_pack}.idx"),
+        b"herdr-core pack idx fixture content\n",
+    );
+    write_file(
+        &format!("git/db/{herdr}/objects/pack/{herdr_pack}.pack"),
+        &vec![0xCD_u8; 120_000],
+    );
+    write_file(&format!("git/db/{herdr}/rev"), b"329cb66\n");
+    write_file(
+        &format!("git/db/{ghost}/config"),
+        b"[core]\n\trepositoryformatversion = 0\n",
+    );
+    write_file(
+        &format!("git/db/{herdr}/config"),
+        b"[core]\n\trepositoryformatversion = 0\n",
+    );
+
+    // Checkout-side aliases are the SAME inodes (real hard links).
+    hardlink(
+        &format!("git/db/{ghost}/objects/pack/{ghost_pack}.idx"),
+        &format!("git/checkouts/{herdr}/{rev}/vendor/ghostty/.git/objects/pack/{ghost_pack}.idx"),
+    );
+    hardlink(
+        &format!("git/db/{ghost}/objects/pack/{ghost_pack}.pack"),
+        &format!("git/checkouts/{herdr}/{rev}/vendor/ghostty/.git/objects/pack/{ghost_pack}.pack"),
+    );
+    hardlink(
+        &format!("git/db/{ghost}/rev"),
+        &format!("git/checkouts/{herdr}/{rev}/vendor/ghostty/rev"),
+    );
+    hardlink(
+        &format!("git/db/{herdr}/objects/pack/{herdr_pack}.idx"),
+        &format!("git/checkouts/{herdr}/{rev}/.git/objects/pack/{herdr_pack}.idx"),
+    );
+    hardlink(
+        &format!("git/db/{herdr}/objects/pack/{herdr_pack}.pack"),
+        &format!("git/checkouts/{herdr}/{rev}/.git/objects/pack/{herdr_pack}.pack"),
+    );
+    hardlink(
+        &format!("git/db/{herdr}/rev"),
+        &format!("git/checkouts/{herdr}/{rev}/rev"),
+    );
+
+    // Ordinary registry tree plus the lock files the pack excludes.
+    write_file(
+        "registry/index/crates.io-1949cf8c6b5b557f/foo",
+        b"{\"name\":\"foo\",\"vers\":\"1.0.0\"}\n",
+    );
+    write_file(
+        "registry/cache/index.crates.io-1949cf8c6b5b557f/foo-1.0.0.crate",
+        &vec![0xEF_u8; 5_000],
+    );
+    write_file("registry/.package-cache", b"lock\n");
+    write_file("registry/.package-cache-mutate", b"mutate\n");
+
+    home
+}
+
+/// Number of tar headers with typeflag `'1'` (archive/tar TypeHardLink) in
+/// `archive`. Walks 512-byte headers and skips each entry's data blocks by
+/// its octal size, so PAX extended headers (`x`/`g`) are traversed safely.
+fn tar_hardlink_entry_count(archive: &Path) -> usize {
+    let bytes = std::fs::read(archive).expect("read the produced registry pack");
+    let mut offset = 0usize;
+    let mut hardlinks = 0usize;
+    while offset + 512 <= bytes.len() {
+        let header = &bytes[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break; // the two zero blocks at end of archive
+        }
+        let typeflag = header[156];
+        let size_field = std::str::from_utf8(&header[124..136])
+            .unwrap_or("")
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        let size = usize::try_from(u64::from_str_radix(size_field, 8).unwrap_or(0)).unwrap_or(0);
+        if typeflag == b'1' {
+            hardlinks += 1;
+        }
+        offset += 512 + size.div_ceil(512) * 512;
+    }
+    hardlinks
+}
+
+/// The `tar -tvf` lines for hardlink entries (the first column is the type
+/// indicator `h`, followed by the entry's permission bits, e.g. `hrw-r--r--`
+/// for a 0644 file or `hr--r--r--` for a read-only git pack), for diagnostics.
+fn tar_verbose_hardlink_lines(archive: &Path) -> Vec<String> {
+    let output = std::process::Command::new("tar")
+        .env("LC_ALL", "C")
+        .args(["-tvf"])
+        .arg(archive)
+        .output()
+        .expect("tar -tvf the produced pack");
+    assert!(output.status.success(), "tar -tvf failed: {output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with('h'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Regression for the remote-gate blockage: the registry pack contained tar
+/// hardlink entries (type `'1'`) that the deployed Go extractor refuses at
+/// `untar.go`'s default arm, so the node never installed the registry tree
+/// and never reported the `registry:<sha>` hold; the SQL grant loop then
+/// skipped every queued gate (`requires <@ effective_holds` fails) and the
+/// 30 s lease took the job back. The packer must dereference hard links
+/// (`tar --hard-dereference`) so every packed entry is a regular file.
+#[test]
+fn registry_pack_dereferences_hardlinks_so_every_entry_is_regular() {
+    let scratch = Scratch::new("registry-hardlink-deref");
+    let cargo = hardlinked_registry_cargo_home(&scratch.0);
+    let artifacts = remote::Artifacts::new(scratch.0.join("artifacts"));
+
+    let manifest = artifacts
+        .registry_manifest(&cargo, &|| false)
+        .expect("the registry pack is built and published");
+    assert_eq!(
+        manifest.registry,
+        remote::registry_sha256(&cargo).expect("the fixture tree digest"),
+        "the manifest digest must bind the whole git/ + registry/ tree"
+    );
+    let pack_path = artifacts.path_of(&manifest.pack.digest);
+
+    let hardlink_lines = tar_verbose_hardlink_lines(&pack_path);
+    let hardlink_count = tar_hardlink_entry_count(&pack_path);
+    eprintln!(
+        "REGISTRY_PACK={}\nTREE_SHA={}\nHARDLINK_ENTRIES={hardlink_count}\n{}",
+        pack_path.display(),
+        manifest.registry,
+        hardlink_lines.join("\n")
+    );
+    assert_eq!(
+        hardlink_count,
+        0,
+        "the registry pack must contain no tar hardlink (type '1') entries: \
+         the Go node extractor refuses them and the registry hold is never \
+         acquired, so every queued gate is taken back after the lease. \
+         Offending entries:\n{}",
+        hardlink_lines.join("\n")
+    );
+}
+
 /// The primary path's settings for a test: artifacts, results and cargo
 /// home under `dir`, a lease awaited `wait`, looked at every 20 ms.
 fn settings(dir: &Path, believe_reject: bool, wait: Duration) -> PrimarySettings {
