@@ -1394,10 +1394,162 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     resolveLate401(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }));
     await olderProbe;
     assert.equal(reads.etagOf("/api/overview"), 'W/"retry-fresh"');
+
+    // 7. Pending plain sign-out upgrades cleanly when "Sign out & revoke" arrives,
+    // without letting the aborted plain logout resolve prematurely or leave device active.
+    let upToken: string | null = "sd1.curr_revoke.secret";
+    let upEpoch = 40;
+    const upSync = 9;
+    let upSignedOutCount = 0;
+    const logoutCallsSpec: Array<{ revoke_current?: boolean; signal?: AbortSignal }> = [];
+    const resolveCalls: Array<(v: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void> = [];
+    const coordUpgrade = createSignOutCoordinator({
+      isAppMounted: () => true,
+      getToken: () => upToken,
+      getEpoch: () => upEpoch,
+      getSync: () => upSync,
+      stopLive: () => {},
+      invalidatePendingOps: () => {},
+      logout: (body, signal) => {
+        logoutCallsSpec.push({ revoke_current: body.revoke_current, signal });
+        return new Promise((resolve) => {
+          resolveCalls.push(resolve);
+        });
+      },
+      clearTokenForSignOut: () => {
+        upToken = null;
+        upEpoch += 1;
+        return true;
+      },
+      onSignedOut: () => {
+        upSignedOutCount += 1;
+      },
+    });
+
+    const pPlain = coordUpgrade.runSignOut({ revokeCurrent: false });
+    assert.equal(logoutCallsSpec.length, 1);
+    assert.equal(logoutCallsSpec[0].revoke_current, false);
+    assert.equal(logoutCallsSpec[0].signal?.aborted, false);
+
+    // Clicking "Sign out & revoke" while plain sign-out is held pending aborts the plain one
+    // and issues the revoke_current: true request immediately.
+    const pRevoke = coordUpgrade.runSignOut({ revokeCurrent: true });
+    assert.equal(logoutCallsSpec[0].signal?.aborted, true);
+    assert.equal(logoutCallsSpec.length, 2);
+    assert.equal(logoutCallsSpec[1].revoke_current, true);
+    assert.equal(logoutCallsSpec[1].signal?.aborted, false);
+
+    // An equal-or-weaker plain sign-out while revoke is in flight shares the revoke promise.
+    const pExtraPlain = coordUpgrade.runSignOut({ revokeCurrent: false });
+    assert.equal(logoutCallsSpec.length, 2);
+    assert.equal(pExtraPlain, pRevoke);
+
+    // Even if the superseded plain response resolves before the revoke response, local sign-out waits.
+    resolveCalls[0]({ ok: true, data: { signed_out: true, revoked: false } });
+    await Promise.resolve();
+    assert.equal(upToken, "sd1.curr_revoke.secret");
+    assert.equal(upSignedOutCount, 0);
+
+    upEpoch += 1;
+    resolveCalls[1]({ ok: true, data: { signed_out: true, revoked: true } });
+    await Promise.all([pPlain, pRevoke, pExtraPlain]);
+    assert.equal(upToken, null);
+    assert.equal(upSignedOutCount, 1);
   } finally {
     setServeToken(null);
     reads.clear();
     globalThis.fetch = prevFetch;
+    if (prevStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+});
+
+test("superseded signed_out epoch and unauthorized sync stop before reaching later subscribers or suspending appStore", async () => {
+  const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const store = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => [...store.keys()][i] ?? null,
+    removeItem: (k: string) => void store.delete(k),
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+
+  let unsubEarlyEpoch: (() => void) | null = null;
+  let unsubLateEpoch: (() => void) | null = null;
+  let unsubEarlySync: (() => void) | null = null;
+  let unsubLateSync: (() => void) | null = null;
+
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: mockLocalStorage,
+    });
+
+    // Register earlier epoch listener BEFORE appStore loads so it precedes appStore in authEpochListeners.
+    let replaceOnSignedOut = false;
+    unsubEarlyEpoch = subscribeAuthEpoch((_epoch, reason) => {
+      if (replaceOnSignedOut && reason === "signed_out") {
+        replaceOnSignedOut = false;
+        setServeToken("spw_replacement_keeps_store_live");
+        reads.seed("/api/overview", 'W/"replacement-live"', { sessions: [] });
+      }
+    });
+
+    const { appStore } = await import("../src/appStore.ts");
+    const trailingEpochEvents: string[] = [];
+    unsubLateEpoch = subscribeAuthEpoch((_epoch, reason) => {
+      trailingEpochEvents.push(reason);
+    });
+
+    setServeToken("sd1.superseded.secret");
+    appStore.resetData({ revalidate: true });
+    assert.equal(appStore.isSuspended, false);
+    trailingEpochEvents.length = 0;
+
+    replaceOnSignedOut = true;
+    const completed = clearServeTokenForSignOut();
+    assert.equal(completed, false);
+    assert.equal(getServeToken(), "spw_replacement_keeps_store_live");
+    assert.equal(reads.etagOf("/api/overview"), 'W/"replacement-live"');
+    assert.equal(
+      appStore.isSuspended,
+      false,
+      "superseded signed_out epoch must never reach appStore after replacement activates",
+    );
+    assert.deepEqual(trailingEpochEvents, ["updated"]);
+
+    // emitAuthSync stops delivering superseded "unauthorized" events once a listener updates token/epoch.
+    let replaceOnUnauthorized = false;
+    const lateSyncEvents: string[] = [];
+    unsubEarlySync = subscribeAuthSync((ev) => {
+      if (replaceOnUnauthorized && ev.kind === "unauthorized") {
+        replaceOnUnauthorized = false;
+        setServeToken("spw_after_401_swap");
+      }
+    });
+    unsubLateSync = subscribeAuthSync((ev) => {
+      lateSyncEvents.push(ev.kind);
+    });
+
+    replaceOnUnauthorized = true;
+    reportUnauthorizedStatus(401);
+    assert.equal(getServeToken(), "spw_after_401_swap");
+    assert.deepEqual(lateSyncEvents, []);
+  } finally {
+    unsubEarlyEpoch?.();
+    unsubLateEpoch?.();
+    unsubEarlySync?.();
+    unsubLateSync?.();
+    setServeToken(null);
+    reads.clear();
     if (prevStorageDesc) {
       Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
     } else {

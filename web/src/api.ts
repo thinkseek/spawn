@@ -485,9 +485,13 @@ export function subscribeAuthEpoch(listener: AuthEpochListener): () => void {
 }
 
 function advanceAuthEpoch(reason: AuthEpochReason = "updated"): void {
-  authEpoch += 1;
+  const nextEpoch = ++authEpoch;
   reads.clear();
-  for (const listener of authEpochListeners) listener(authEpoch, reason);
+  for (const listener of [...authEpochListeners]) {
+    if (authEpoch !== nextEpoch) return;
+    if (!authEpochListeners.has(listener)) continue;
+    listener(nextEpoch, reason);
+  }
 }
 
 const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
@@ -507,8 +511,13 @@ export function getAuthSyncEpoch(): number {
 }
 
 function emitAuthSync(event: AuthSyncEvent): void {
-  authSyncEpoch += 1;
-  for (const listener of authSyncListeners) listener(event);
+  const startEpoch = authEpoch;
+  const nextSyncEpoch = ++authSyncEpoch;
+  for (const listener of [...authSyncListeners]) {
+    if (authSyncEpoch !== nextSyncEpoch || authEpoch !== startEpoch) return;
+    if (!authSyncListeners.has(listener)) continue;
+    listener(event);
+  }
 }
 
 /** Notify subscribers ONLY when the HTTP boundary returned 401 (never on 403 read-only refusals). */
@@ -749,7 +758,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("hashchange", () => {
     const token = serveCredential(takeAddressToken());
     if (token === null || token === serveToken) return;
-    setServeToken(token);
+    if (!applyServeToken(token)) return;
     emitAuthSync({ kind: "token_updated", token });
   });
 }

@@ -283,52 +283,86 @@ export interface SignOutCoordinatorDeps {
   getSync: () => number;
   stopLive: () => void;
   invalidatePendingOps: () => void;
-  logout: (body: LogoutDeviceRequest) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
+  logout: (
+    body: LogoutDeviceRequest,
+    signal?: AbortSignal,
+  ) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
   clearTokenForSignOut: () => boolean;
   onSignedOut: () => void;
 }
 
 /** App-lifetime single-flight sign-out coordinator shared across sidebar sign-out,
  * modal sign-out, and current-device revocation so closing the drawer never cancels
- * local sign-out completion and concurrent actions never issue duplicate logouts. */
+ * local sign-out completion, concurrent equal-or-weaker actions share one logout, and
+ * a pending plain sign-out upgrades to `revoke_current: true` when requested. */
 export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
   runSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
 } {
-  let inFlight: {
+  interface InFlightSignOut {
     promise: Promise<void>;
     token: string | null;
     epoch: number;
     sync: number;
-  } | null = null;
+    revokeCurrent: boolean;
+    controller: AbortController;
+    supersededBy: Promise<void> | null;
+  }
+
+  let inFlight: InFlightSignOut | null = null;
 
   return {
     runSignOut(options) {
+      const revokeCurrent = Boolean(options?.revokeCurrent);
       const tokenBeforeLogout = deps.getToken();
       const epochBeforeLogout = deps.getEpoch();
       const syncBeforeLogout = deps.getSync();
+      const existing = inFlight;
       if (
-        inFlight !== null &&
-        inFlight.token === tokenBeforeLogout &&
-        inFlight.epoch === epochBeforeLogout &&
-        inFlight.sync === syncBeforeLogout
+        existing !== null &&
+        existing.token === tokenBeforeLogout &&
+        existing.epoch === epochBeforeLogout &&
+        existing.sync === syncBeforeLogout &&
+        (!revokeCurrent || existing.revokeCurrent)
       ) {
-        return inFlight.promise;
+        return existing.promise;
       }
+
+      const upgrading =
+        existing !== null &&
+        existing.token === tokenBeforeLogout &&
+        existing.epoch === epochBeforeLogout &&
+        existing.sync === syncBeforeLogout &&
+        !existing.revokeCurrent &&
+        revokeCurrent
+          ? existing
+          : null;
 
       let resolvePromise!: () => void;
       const promise = new Promise<void>((resolve) => {
         resolvePromise = resolve;
       });
-      const entry = {
+      const controller = new AbortController();
+      const entry: InFlightSignOut = {
         promise,
         token: tokenBeforeLogout,
         epoch: epochBeforeLogout,
         sync: syncBeforeLogout,
+        revokeCurrent,
+        controller,
+        supersededBy: null,
       };
       inFlight = entry;
+      if (upgrading !== null) {
+        upgrading.supersededBy = promise;
+        upgrading.controller.abort();
+      }
 
       const finish = () => {
         if (inFlight === entry) inFlight = null;
+        if (entry.supersededBy !== null) {
+          void entry.supersededBy.finally(resolvePromise);
+          return;
+        }
         resolvePromise();
       };
 
@@ -337,6 +371,8 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
         deps.invalidatePendingOps();
         deps.stopLive();
         if (
+          controller.signal.aborted ||
+          entry.supersededBy !== null ||
           !deps.isAppMounted() ||
           deps.getToken() !== tokenBeforeLogout ||
           deps.getEpoch() !== epochBeforeLogout ||
@@ -346,7 +382,7 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
           return promise;
         }
         logoutPromise = Promise.resolve(
-          deps.logout({ revoke_current: Boolean(options?.revokeCurrent) }),
+          deps.logout({ revoke_current: revokeCurrent }, controller.signal),
         ).catch(() => null);
       } catch {
         finish();
@@ -356,6 +392,8 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
       void logoutPromise
         .then((logoutRes) => {
           if (
+            controller.signal.aborted ||
+            entry.supersededBy !== null ||
             !deps.isAppMounted() ||
             !shouldClearAfterLogout(
               logoutRes,
@@ -369,7 +407,12 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
           ) {
             return;
           }
-          if (!deps.clearTokenForSignOut() || !deps.isAppMounted()) {
+          if (
+            !deps.clearTokenForSignOut() ||
+            controller.signal.aborted ||
+            entry.supersededBy !== null ||
+            !deps.isAppMounted()
+          ) {
             return;
           }
           deps.invalidatePendingOps();

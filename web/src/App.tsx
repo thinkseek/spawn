@@ -220,7 +220,7 @@ export default function App() {
       getSync: getAuthSyncEpoch,
       stopLive: () => live.stop(),
       invalidatePendingOps: () => invalidateAuthOpsRef.current(),
-      logout: (body) => logoutCurrentDevice(body),
+      logout: (body, signal) => logoutCurrentDevice(body, signal),
       clearTokenForSignOut: clearServeTokenForSignOut,
       onSignedOut: () =>
         setAuth({
@@ -713,6 +713,9 @@ function DashboardShell({
   const [devicesOpen, setDevicesOpen] = useState(false);
   const openMaster = useCallback(() => setMasterOpen(true), []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
+  const handleSidebarSignOut = useCallback(() => {
+    void onSignOut({ revokeCurrent: false });
+  }, [onSignOut]);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
   const authSyncGenRef = useRef(0);
   const shellMountedRef = useRef(true);
@@ -958,10 +961,6 @@ function DashboardShell({
       </div>
     );
   }
-
-  const handleSidebarSignOut = useCallback(() => {
-    void onSignOut({ revokeCurrent: false });
-  }, [onSignOut]);
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
