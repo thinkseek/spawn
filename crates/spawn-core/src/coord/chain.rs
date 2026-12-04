@@ -1530,12 +1530,20 @@ fn shell_comment_boundary(bytes: &[u8], idx: usize) -> bool {
         )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ShellQuote {
+    #[default]
+    None,
+    Single {
+        ansi_c: bool,
+    },
+    Double,
+    Backtick,
+}
+
 #[derive(Default)]
 struct ShellState {
-    in_single: bool,
-    ansi_c_single: bool,
-    in_double: bool,
-    in_backtick: bool,
+    quote: ShellQuote,
     escaped: bool,
     param_brace_depth: usize,
     arith_depth: usize,
@@ -1547,32 +1555,39 @@ impl ShellState {
             self.escaped = false;
             return true;
         }
-        if self.in_single {
-            if self.ansi_c_single && b == b'\\' {
-                self.escaped = true;
-            } else if b == b'\'' {
-                self.in_single = false;
-                self.ansi_c_single = false;
+        match self.quote {
+            ShellQuote::Single { ansi_c } => {
+                if ansi_c && b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'\'' {
+                    self.quote = ShellQuote::None;
+                }
+                true
             }
-            return true;
-        }
-        if b == b'\\' {
-            self.escaped = true;
-            return true;
-        }
-        if self.in_double {
-            if b == b'"' {
-                self.in_double = false;
+            ShellQuote::Double => {
+                if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.quote = ShellQuote::None;
+                }
+                true
             }
-            return true;
-        }
-        if self.in_backtick {
-            if b == b'`' {
-                self.in_backtick = false;
+            ShellQuote::Backtick => {
+                if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'`' {
+                    self.quote = ShellQuote::None;
+                }
+                true
             }
-            return true;
+            ShellQuote::None => {
+                if b == b'\\' {
+                    self.escaped = true;
+                    return true;
+                }
+                false
+            }
         }
-        false
     }
 }
 
@@ -1688,8 +1703,7 @@ fn strip_shell_comments(content: &str) -> String {
                 continue;
             }
             b'$' if bytes.get(idx + 1) == Some(&b'\'') => {
-                state.in_single = true;
-                state.ansi_c_single = true;
+                state.quote = ShellQuote::Single { ansi_c: true };
                 idx += 2;
                 continue;
             }
@@ -1708,9 +1722,9 @@ fn strip_shell_comments(content: &str) -> String {
                 idx += 2;
                 continue;
             }
-            b'\'' => state.in_single = true,
-            b'"' => state.in_double = true,
-            b'`' => state.in_backtick = true,
+            b'\'' => state.quote = ShellQuote::Single { ansi_c: false },
+            b'"' => state.quote = ShellQuote::Double,
+            b'`' => state.quote = ShellQuote::Backtick,
             b'}' => state.param_brace_depth = state.param_brace_depth.saturating_sub(1),
             b'<' if state.arith_depth == 0
                 && bytes[idx..].starts_with(b"<<")
