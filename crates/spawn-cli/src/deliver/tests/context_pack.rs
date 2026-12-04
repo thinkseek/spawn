@@ -343,3 +343,50 @@ fn a_feature_slice_is_the_features_the_leases_fall_in() {
     let pack = ContextPack::default().with_feature_slice(Some(slice.clone()));
     assert_eq!(pack.entries()[FEATURE_SLICE], slice.bytes);
 }
+
+/// The archive a node is sent is bounded exactly, and the bound is read
+/// before anything is allocated: a pack counts every header, every byte,
+/// every pad block and its manifest, so one whose archive is a single
+/// byte over what it may be is refused with nothing built, and the very
+/// same pack at exactly that size is built whole. A budget with no room
+/// for a member refuses it before the store is asked, and a record the
+/// store holds larger than the room left for it is refused by the
+/// bounded read itself, its bytes never held.
+#[test]
+fn a_pack_is_bounded_exactly_and_a_record_over_its_room_is_never_read() {
+    let scratch = Scratch::new("pack-bounded");
+    let cas = store(&scratch);
+    let held = stored(&cas, 705, "bounded");
+    let pack = ContextPack::contracted(705, &held, &cas, None).expect("a pack");
+    // What the pack counts for its archive is what the archive is.
+    let archive = pack.archive().expect("an archive");
+    assert_eq!(pack.within(usize::MAX), Ok(archive.len()));
+    assert_eq!(pack.within(archive.len()), Ok(archive.len()));
+    assert_eq!(
+        pack.archive_within(archive.len()).expect("it fits").len(),
+        archive.len(),
+        "the same bytes at exactly its own size"
+    );
+    // One byte less than it needs: refused, and nothing is built.
+    let tight = archive.len() - 1;
+    let counted = pack.within(tight).expect_err("one byte over");
+    assert!(counted.contains("over the"), "{counted}");
+    let refused = pack.archive_within(tight).expect_err("one byte over");
+    assert!(refused.contains("over the"), "{refused}");
+    // A budget with no room for the contract itself is refused before
+    // the store is asked for one record.
+    let short = ContextPack::contracted_within(705, &held, &cas, None, 1024)
+        .expect_err("no room for a pack at all");
+    assert!(short.contains("over the"), "{short}");
+    // And the records are read within the room left for them: the store
+    // says how large the object is and hands over none of it.
+    let bundle = held.contract.context.bundle;
+    let over = cas.get_bounded(&bundle, 8).expect_err("over its room");
+    assert!(over.contains("over the"), "{over}");
+    assert!(
+        cas.get_bounded(&bundle, 64 * 1024)
+            .expect("read")
+            .is_some_and(|bytes| Sha256::of(&bytes) == bundle),
+        "not vacuous: the same record within its room is read"
+    );
+}

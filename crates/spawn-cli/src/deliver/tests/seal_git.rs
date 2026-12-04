@@ -697,6 +697,59 @@ fn a_head_behind_its_base_is_no_descendant_of_it() {
     assert!(holds_commit(&repo.bare, &repo.main_later, within).expect("read"));
 }
 
+/// A contract base the mirror cannot be asked about at all is the host's
+/// own error, and one it answers for with no such commit is an error too:
+/// never a measurement from main instead. Measured from main, the branch
+/// tip's own work would be read as this task's and refused outside its
+/// leases, and a fetch the pass still owes would be taken for a base the
+/// task never had. An object that is not a commit is told apart from
+/// both, without an error.
+#[test]
+fn a_contract_base_git_cannot_look_up_is_an_error_never_measured_from_main() {
+    let scratch = Scratch::new("seal-git-base-absent");
+    let repo = branched(&scratch);
+    let within = soon();
+    // A directory that is no repository: git fails every lookup in it,
+    // and that is not an answer about the commit.
+    let nowhere = scratch.0.join("not-a-repository");
+    std::fs::create_dir_all(&nowhere).expect("a directory");
+    let broken = holds_commit(&nowhere, &repo.main_later, within);
+    assert!(broken.is_err(), "{broken:?}");
+    // A tree is an object the mirror holds and no commit, said without
+    // an error.
+    let bare = repo.bare.to_string_lossy().to_string();
+    let tree = git(&[
+        "--git-dir",
+        &bare,
+        "rev-parse",
+        &format!("{}^{{tree}}", repo.main_later),
+    ])
+    .expect("the tree of main");
+    assert!(
+        !holds_commit(&repo.bare, tree.trim(), within).expect("read"),
+        "a tree is no commit"
+    );
+    // And a base the mirror holds no object for leaves the seal for a
+    // later pass, with nothing measured.
+    let absent = changes(
+        &repo.bare,
+        &"0".repeat(40),
+        &tree_of(&repo.bare, &repo.work_one),
+        ContextAccess::Absent,
+        within,
+    );
+    assert!(
+        matches!(&absent, Err(why) if why.contains("does not hold contract base")),
+        "{absent:?}"
+    );
+    // Not vacuous: the same return, from a base the mirror does hold, is
+    // measured as before.
+    assert_eq!(
+        names(&changed_from(&repo.bare, &repo.tip, &repo.work_one).touched),
+        ["src/work.rs"]
+    );
+}
+
 /// Every bounded run is stopped at its deadline, whatever the child does:
 /// one that stalls before writing, one that closes its output and then
 /// stalls, and one that exits leaving a descendant holding its output
@@ -775,6 +828,31 @@ fn a_run_holding_its_stderr_open_is_an_error_though_it_ended_well() {
         began.elapsed() < Duration::from_secs(1),
         "answered in {:?}",
         began.elapsed()
+    );
+}
+
+/// A run that wrote more to its standard error than may be read is the
+/// host's own error, however well it ended and however little it wrote
+/// to its output: a message read in part says nothing dependable about
+/// what git did, so no answer is taken from such a run.
+#[test]
+fn a_run_past_its_stderr_cap_is_an_error_though_it_ended_well() {
+    let child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            // One byte on its output, far more than the cap on its
+            // standard error, and a clean exit.
+            "printf x; i=0; while [ $i -lt 64 ]; do printf '%01024d' $i >&2; \
+             i=$((i + 1)); done; exit 0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("a child");
+    let run = piped(child, "says too much", 64, soon());
+    assert!(
+        matches!(&run, Err(why) if why.contains("standard error")),
+        "{run:?}"
     );
 }
 

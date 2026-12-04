@@ -632,8 +632,9 @@ impl World {
     }
 
     /// The node's result stored as the gateway stores it: the files under
-    /// `<results>/<job>.<epoch>/`, then the ledger's completion.
-    fn finish(&self, meta: &ResultMeta, log: &[u8], bundle: &[u8]) {
+    /// `<results>/<job>.<epoch>/`, and the result line the ledger is then
+    /// given for it.
+    fn stage(&self, meta: &ResultMeta, log: &[u8], bundle: &[u8]) -> Value {
         let dir = self.result_dir(&meta.job_id, meta.lease_epoch);
         std::fs::create_dir_all(&dir).expect("a results directory");
         let mut line = meta.to_bytes();
@@ -646,6 +647,34 @@ impl World {
         let mut result = serde_json::to_value(meta).expect("the result");
         result["result_sha256"] = json!(sha256_hex(&meta.to_bytes()));
         result["log_bytes"] = json!(meta.log_bytes.to_string());
+        result
+    }
+
+    /// The node's durable checkpoint of `job` at `epoch`, committed: what
+    /// a recovery of that job carries on from.
+    fn checkpointed(&self, job: &str, epoch: i64, tag: &str) {
+        let payload = json!({
+            "turn_seq": 1,
+            "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+            "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+            // The direct checkpoint path requires a 40-hex Git OID.
+            "git_oid": "cc".repeat(20),
+            "source_event_id": format!("evt-{tag}"),
+            "idempotency_key": format!("idem-{tag}"),
+            "summary": "a turn to carry on from"
+        });
+        let committed = self
+            .store
+            .node_gw_checkpoint(&self.node, BOOT, job, epoch, &payload, |answer| {
+                answer["ok"] == true
+            })
+            .expect("the checkpoint call");
+        assert!(committed.committed, "{}", committed.answer);
+    }
+
+    /// [`Self::stage`], then the ledger's completion through the gateway.
+    fn finish(&self, meta: &ResultMeta, log: &[u8], bundle: &[u8]) {
+        let result = self.stage(meta, log, bundle);
         let epoch = i64::try_from(meta.lease_epoch).expect("an epoch");
         let done = self
             .store
@@ -884,6 +913,12 @@ impl World {
         contract.task = self.task;
         contract.mission = mission;
         contract.source = Text::new(self.source.as_str()).expect("a source");
+        // The base a real contract names is the source's own main at the
+        // moment the task was contracted, which its mirror holds: a seal
+        // measures the turn from there, and refuses to measure at all
+        // from a base the mirror has no commit for.
+        let main = git(&["--git-dir", &self.source, "rev-parse", "HEAD"]);
+        contract.base.commit = CommitId::new(main.as_str()).expect("a commit");
         contract.leases = leases.iter().cloned().collect();
         contract.invariants = invariants.iter().copied().collect();
         contract.context.bundle = if stored {
@@ -2237,9 +2272,12 @@ fn a_handoff_with_credential_shaped_text_is_refused_and_keeps_nothing() {
 
 /// Phase 2A: a recovery is the same delivery, so the collection reads the
 /// task's remote job as the END of its recovery chain. A contracted task
-/// delivered as J0, checkpointed and recovered onto its node as J1, is
-/// reported from J1's sealed return; J0's own late return — stored before
-/// the recovery and collected in the very same pass — is judged valid and
+/// delivered as J0 is checkpointed and recovered onto its node as J1 while
+/// J0 still holds the lease; J0's own work reaches the gateway's spool all
+/// the same, and the ledger's fence refuses the late result. Its ledger
+/// row is then put by hand into the one shape that leaves both returns
+/// for a single pass to judge, so nothing but the chain tells them apart:
+/// J1's sealed return reports the task, and J0's is judged valid and
 /// claimed by nothing. Read from the delivery record alone the pass would
 /// seal the predecessor's work and leave the running job's return
 /// unclaimed forever.
@@ -2249,38 +2287,9 @@ fn a_recovered_contracted_delivery_is_reported_from_its_successors_return() {
     let contract = world.contract(&[dir_lease("src")], true);
     world.dispatch().expect("delivered with its context");
     let (j0, epoch, _) = world.lease();
-    // The turn's own durable checkpoint, which a recovery carries on.
-    let checkpoint = json!({
-        "turn_seq": 1,
-        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
-        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
-        "git_oid": "cc".repeat(20),
-        "source_event_id": "evt-recovered-1",
-        "idempotency_key": "idem-recovered-1",
-        "summary": "half the parser"
-    });
-    let committed = world
-        .store
-        .node_gw_checkpoint(&world.node, BOOT, &j0, epoch, &checkpoint, |answer| {
-            answer["ok"] == true
-        })
-        .expect("the checkpoint call");
-    assert!(committed.committed, "{}", committed.answer);
-    // J0's own work reaches the gateway's spool before the recovery: the
-    // node was lost, not what it had written.
-    let half = handoff_draft(&contract, "Half the parser.");
-    let (base, half_head, half_bundle) = world.work_with(&[
-        ("src/fix.rs", "pub fn half() {}\n"),
-        (".spawn/handoff.json", half.as_str()),
-    ]);
-    let (half_meta, half_log) = meta(
-        &j0,
-        epoch,
-        Some(agent_return(&base, &half_head, &half_bundle, "half")),
-    );
-    world.finish(&half_meta, &half_log, &half_bundle);
-    // Recovered onto the same node (so no origin is excluded): the
-    // successor is the one job this delivery is now.
+    world.checkpointed(&j0, epoch, "recovered");
+    // Recovered onto the same node (so no origin is excluded) while J0 is
+    // still leased: the successor is the one job this delivery is now.
     let j1 = "agent-recovered-0001";
     let recovered = world
         .store
@@ -2292,6 +2301,39 @@ fn a_recovered_contracted_delivery_is_reported_from_its_successors_return() {
         Some(j1),
         "the delivery is its successor's"
     );
+    // J0's own work reaches the spool all the same — the node was lost,
+    // not what it had written — and the ledger's fence refuses it.
+    let half = handoff_draft(&contract, "Half the parser.");
+    let (base, half_head, half_bundle) = world.work_with(&[
+        ("src/fix.rs", "pub fn half() {}\n"),
+        (".spawn/handoff.json", half.as_str()),
+    ]);
+    let (half_meta, half_log) = meta(
+        &j0,
+        epoch,
+        Some(agent_return(&base, &half_head, &half_bundle, "half")),
+    );
+    let late = world.stage(&half_meta, &half_log, &half_bundle);
+    let fenced = world
+        .store
+        .node_gw_result(&world.node, &j0, epoch, &late, |_| true)
+        .expect("the gateway answers");
+    assert!(!fenced.answer, "a fenced job's result is not taken");
+    // The predecessor's row is then put by hand into the one shape that
+    // makes the collection judge both returns in a single pass: its
+    // result stored and completed at the epoch it ran on. Nothing but
+    // the chain can tell the two apart from here.
+    world
+        .admin()
+        .execute(
+            "update spawn_remote_jobs
+                set state = 'completed', lease_epoch = $2::bigint, node_id = $4,
+                    result = $3::jsonb || jsonb_build_object('lease_epoch', $2::bigint)
+              where job_id = $1",
+            &[&j0, &epoch, &late, &world.node],
+        )
+        .expect("the late return in the ledger");
+    // The successor's own turn, leased, worked and completed as any is.
     let (leased, next_epoch, _) = world.lease();
     assert_eq!(leased, j1, "the node takes the successor");
     let draft = handoff_draft(&contract, "Fixed the parser.");
@@ -2300,7 +2342,7 @@ fn a_recovered_contracted_delivery_is_reported_from_its_successors_return() {
         (".spawn/handoff.json", draft.as_str()),
     ]);
     let (done_meta, done_log) = meta(
-        &j1,
+        j1,
         next_epoch,
         Some(agent_return(&base, &head, &bundle, "done")),
     );

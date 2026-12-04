@@ -27,6 +27,7 @@
 //! starts (`PromptMode::Resume` or not). It is kept in the context store as
 //! any record is, pinned under the task it was sent with.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -36,6 +37,7 @@ use spawn_core::coord::{
     RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
+use spawn_core::node_proto::grant::CONTEXT_PACK_MAX_BYTES;
 use spawn_postgres::{ContextRecord, HeldContract, PostgresStore};
 
 use super::context_files::{context_store, referenced};
@@ -68,6 +70,81 @@ pub(crate) const RECORDS: &str = "records";
 const USTAR_NAME: usize = 100;
 /// A tar block.
 const BLOCK: usize = 512;
+
+/// The most bytes a pack's archive may be: what a grant takes as its
+/// `context_pack` artifact.
+fn pack_cap() -> usize {
+    usize::try_from(CONTEXT_PACK_MAX_BYTES).unwrap_or(usize::MAX)
+}
+
+/// Why a pack of `bytes` is more than `cap` allows.
+fn over_cap(bytes: usize, cap: usize) -> String {
+    format!("the task's context pack is {bytes} bytes as an archive, over the {cap} a node is sent")
+}
+
+/// The bytes a member of `size` bytes takes in an archive: its header, its
+/// bytes, and the padding to the next block.
+fn member_bytes(size: usize) -> usize {
+    BLOCK + size.div_ceil(BLOCK) * BLOCK
+}
+
+/// The bytes one member takes in the manifest's JSON: its name and a
+/// `sha256:` digest, each quoted, the `:` between them and the `,` after.
+fn manifest_line(name: &str) -> usize {
+    name.len() + "\"\":\"sha256:\",".len() + 64
+}
+
+/// A running account of what a pack's archive would take, kept while its
+/// records are read so a record is refused before its bytes are ever
+/// allocated: per member its header, bytes and padding and the line
+/// naming it in the manifest, and for the archive its two closing blocks
+/// and the manifest's own header and padding. Rounded up, never down, so
+/// whatever this allows the exact count of [`ContextPack::archive`]
+/// allows too.
+struct Budget {
+    spent: usize,
+    cap: usize,
+}
+
+impl Budget {
+    /// A pack's budget within `cap`: its two closing blocks, and the
+    /// manifest's own header and two blocks of room for the fixed part of
+    /// its JSON and the padding of the last block.
+    const fn within(cap: usize) -> Self {
+        Self {
+            spent: 5 * BLOCK,
+            cap,
+        }
+    }
+
+    /// The most bytes a member named `name` may hold and still fit; none
+    /// when it cannot fit at all. Its padding is counted whole, so what
+    /// fits here fits the archive, and never more than one whole pack,
+    /// which a bounded read can always read one byte past.
+    fn left_for(&self, name: &str) -> u64 {
+        let fixed = self
+            .spent
+            .saturating_add(BLOCK)
+            .saturating_add(BLOCK - 1)
+            .saturating_add(manifest_line(name));
+        u64::try_from(self.cap.saturating_sub(fixed))
+            .unwrap_or(CONTEXT_PACK_MAX_BYTES)
+            .min(CONTEXT_PACK_MAX_BYTES)
+    }
+
+    /// `name`'s `size` bytes taken from the budget; refused when the
+    /// archive would then be over its cap.
+    fn spend(&mut self, name: &str, size: usize) -> Result<(), String> {
+        self.spent = self
+            .spent
+            .saturating_add(member_bytes(size))
+            .saturating_add(manifest_line(name));
+        if self.spent > self.cap {
+            return Err(over_cap(self.spent, self.cap));
+        }
+        Ok(())
+    }
+}
 
 /// The entry of the record `digest`, relative to the context directory:
 /// `records/<hex>.json`.
@@ -207,11 +284,37 @@ impl ContextPack {
         cas: &ContextCas,
         store: Option<&PostgresStore>,
     ) -> Result<Self, String> {
+        Self::contracted_within(task, held, cas, store, pack_cap())
+    }
+
+    /// [`Self::contracted`] within `cap` bytes of archive ([`Budget`]):
+    /// every record is read within what is left of that budget, so a
+    /// store object larger than the pack has room for is refused before
+    /// one byte of it is allocated and no archive is ever built over the
+    /// cap a node is sent.
+    pub(crate) fn contracted_within(
+        task: i64,
+        held: &HeldContract,
+        cas: &ContextCas,
+        store: Option<&PostgresStore>,
+        cap: usize,
+    ) -> Result<Self, String> {
         held.check(task)?;
         let contract = held.contract.encode().map_err(|error| error.to_string())?;
+        // The contract's bytes are two members of the archive: the file
+        // the worker reads, and the record its digest names.
+        let mut budget = Budget::within(cap);
+        budget.spend(CONTRACT, contract.len())?;
+        budget.spend(&record_entry(&held.digest), contract.len())?;
         let mut records = BTreeMap::from([(held.digest, contract.clone())]);
         for digest in referenced(held) {
-            records.insert(digest, fetch(cas, digest, "contract", task)?);
+            if records.contains_key(&digest) {
+                continue;
+            }
+            let name = record_entry(&digest);
+            let bytes = fetch(cas, digest, "contract", task, budget.left_for(&name))?;
+            budget.spend(&name, bytes.len())?;
+            records.insert(digest, bytes);
         }
         let bundle = held.contract.context.bundle;
         let named = records
@@ -222,11 +325,16 @@ impl ContextPack {
             .map_err(|error| {
                 format!("{bundle}, the bundle its contract names, is no bundle: {error}")
             })?;
+        budget.spend(BUNDLE, records.get(&bundle).map_or(0, Vec::len))?;
         for digest in named.iter().flat_map(bundled) {
+            if records.contains_key(&digest) {
+                continue;
+            }
             let decision = named
                 .as_ref()
                 .is_some_and(|bundle| bundle.decisions.contains(&digest));
-            let bytes = match cas.get(&digest)? {
+            let name = record_entry(&digest);
+            let bytes = match cas.get_bounded(&digest, budget.left_for(&name))? {
                 Some(bytes) => bytes,
                 // A decision is in the log as well as the store: evicted
                 // here, it is written again and pinned, so the worker
@@ -234,6 +342,7 @@ impl ContextPack {
                 None if decision => restored(task, digest, cas, store)?,
                 None => return Err(absent(task, digest, "bundle")),
             };
+            budget.spend(&name, bytes.len())?;
             records.insert(digest, bytes);
         }
         Ok(Self {
@@ -287,7 +396,17 @@ impl ContextPack {
     /// each part present, every record as `records/<hex>.json`, and the
     /// manifest naming the sha256 of every other file.
     pub(crate) fn entries(&self) -> BTreeMap<String, Vec<u8>> {
-        let mut entries = BTreeMap::new();
+        self.laid_out()
+            .into_iter()
+            .map(|(name, bytes)| (name, bytes.into_owned()))
+            .collect()
+    }
+
+    /// [`Self::entries`] with the pack's own bytes borrowed and only the
+    /// manifest's built here: what both serializers read, so neither
+    /// copies every record to count or write it.
+    fn laid_out(&self) -> BTreeMap<String, Cow<'_, [u8]>> {
+        let mut entries: BTreeMap<String, Cow<'_, [u8]>> = BTreeMap::new();
         for (name, part) in [
             (CONTRACT, &self.contract),
             (BUNDLE, &self.bundle),
@@ -295,33 +414,66 @@ impl ContextPack {
             (FEATURE_SLICE, &self.feature_slice),
         ] {
             if let Some(record) = part {
-                entries.insert(name.to_string(), record.bytes.clone());
+                entries.insert(name.to_string(), Cow::Borrowed(&record.bytes));
             }
         }
         for (digest, bytes) in &self.records {
-            entries.insert(record_entry(digest), bytes.clone());
+            entries.insert(record_entry(digest), Cow::Borrowed(bytes));
         }
         let digests: BTreeMap<&str, String> = entries
             .iter()
             .map(|(name, bytes)| (name.as_str(), Sha256::of(bytes).to_string()))
             .collect();
         let manifest = serde_json::json!({"version": PACK_VERSION, "digests": digests});
-        entries.insert(MANIFEST.to_string(), manifest.to_string().into_bytes());
+        entries.insert(
+            MANIFEST.to_string(),
+            Cow::Owned(manifest.to_string().into_bytes()),
+        );
         entries
     }
 
     /// The pack as one deterministic plain ustar archive of
     /// [`Self::entries`]: what a node unpacks under the workspace's
-    /// `.spawn/context/`. The same pack is always the same bytes.
+    /// `.spawn/context/`. The same pack is always the same bytes. Refused
+    /// when it would be over the cap a node is sent, before it is built.
     pub(crate) fn archive(&self) -> Result<Vec<u8>, String> {
-        ustar(&self.entries())
+        self.archive_within(pack_cap())
+    }
+
+    /// [`Self::archive`] within `cap` bytes: counted exactly — every
+    /// header, every byte, every pad block, the manifest and the two
+    /// closing blocks — and refused before anything is allocated.
+    pub(crate) fn archive_within(&self, cap: usize) -> Result<Vec<u8>, String> {
+        written(&self.laid_out(), cap)
+    }
+
+    /// How many bytes this pack's archive is, refused when that is over
+    /// `cap`: what a delivery asks before it publishes anything.
+    pub(crate) fn within(&self, cap: usize) -> Result<usize, String> {
+        let bytes = archive_bytes(&self.laid_out());
+        if bytes > cap {
+            return Err(over_cap(bytes, cap));
+        }
+        Ok(bytes)
+    }
+
+    /// [`Self::within`] the cap a node is sent.
+    pub(crate) fn within_pack_cap(&self) -> Result<usize, String> {
+        self.within(pack_cap())
     }
 }
 
 /// The record `digest` from `cas`, which task `task`'s `by` (its contract,
-/// its bundle) names.
-fn fetch(cas: &ContextCas, digest: Sha256, by: &str, task: i64) -> Result<Vec<u8>, String> {
-    cas.get(&digest)?.ok_or_else(|| absent(task, digest, by))
+/// its bundle) names, within `room` bytes.
+fn fetch(
+    cas: &ContextCas,
+    digest: Sha256,
+    by: &str,
+    task: i64,
+    room: u64,
+) -> Result<Vec<u8>, String> {
+    cas.get_bounded(&digest, room)?
+        .ok_or_else(|| absent(task, digest, by))
 }
 
 /// Why a record task `task`'s `by` names is not there.
@@ -437,19 +589,51 @@ fn header(name: &[u8], size: u64) -> Result<[u8; BLOCK], String> {
     Ok(block)
 }
 
+/// How many bytes the archive of `entries` is, exactly ([`written`]).
+fn archive_bytes(entries: &BTreeMap<String, Cow<'_, [u8]>>) -> usize {
+    entries
+        .values()
+        .map(|bytes| member_bytes(bytes.len()))
+        .sum::<usize>()
+        + 2 * BLOCK
+}
+
 /// A plain ustar archive of `entries` (regular files, in name order) and
-/// its two closing zero blocks.
-pub(crate) fn ustar(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
-    let mut archive = Vec::new();
-    for (name, bytes) in entries {
+/// its two closing zero blocks, within `cap` bytes: its whole length is
+/// counted and every header built before one byte of the archive is
+/// allocated, so nothing over the cap is ever held.
+fn written(entries: &BTreeMap<String, Cow<'_, [u8]>>, cap: usize) -> Result<Vec<u8>, String> {
+    let total = archive_bytes(entries);
+    if total > cap {
+        return Err(over_cap(total, cap));
+    }
+    // Every member's name is a name a header holds before the archive is
+    // allocated: a pack is never half built and then refused.
+    let names: Vec<&[u8]> = entries
+        .keys()
+        .map(|name| member_name(name))
+        .collect::<Result<_, _>>()?;
+    let mut archive = Vec::with_capacity(total);
+    for (name, bytes) in names.into_iter().zip(entries.values()) {
         let size = u64::try_from(bytes.len()).map_err(|error| error.to_string())?;
-        archive.extend_from_slice(&header(member_name(name)?, size)?);
+        archive.extend_from_slice(&header(name, size)?);
         archive.extend_from_slice(bytes);
         let pad = (BLOCK - bytes.len() % BLOCK) % BLOCK;
         archive.resize(archive.len() + pad, 0);
     }
     archive.resize(archive.len() + 2 * BLOCK, 0);
     Ok(archive)
+}
+
+/// [`written`] of owned `entries`, unbounded: what a test builds an
+/// archive of members of its own with.
+#[cfg(test)]
+pub(crate) fn ustar(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    let borrowed: BTreeMap<String, Cow<'_, [u8]>> = entries
+        .iter()
+        .map(|(name, bytes)| (name.clone(), Cow::Borrowed(bytes.as_slice())))
+        .collect();
+    written(&borrowed, usize::MAX)
 }
 
 /// The members of the plain ustar `archive` ([`ustar`]), each header's
@@ -593,6 +777,10 @@ pub(crate) fn remote_context(
         None => ContextPack::default(),
     }
     .with_memory(folded);
+    // The whole archive, counted before anything is published: a pack
+    // over what a node is sent is refused here, not after a baseline is
+    // published and the archive is built.
+    pack.within_pack_cap()?;
     match (&cas, pack.memory()) {
         (Ok(cas), Some(memory)) => {
             let kept = keep(cas, task, &memory.bytes, pack.records());

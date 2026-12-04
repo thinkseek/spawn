@@ -14,8 +14,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use spawn_cas::{CAS_MARKER, Digest, NS_CONTEXT, OnDamage, Store};
+use spawn_cas::{CAS_MARKER, CasError, Digest, NS_CONTEXT, OnDamage, Store};
 use spawn_core::coord::{Canonical, Sha256};
+use spawn_core::node_proto::grant::CONTEXT_PACK_MAX_BYTES;
 
 /// The pin owner of every task's records.
 const PIN_OWNER: &str = "context";
@@ -110,13 +111,27 @@ impl ContextCas {
     /// The bytes of the context record `digest`, verified, and their use
     /// recorded in `context`; none when the `context` namespace does not
     /// hold it (evicted, never put, or an object only another namespace
-    /// stores: a D6 tree or blob is never read through here). Membership is
+    /// stores: a D6 tree or blob is never read through here). Within what
+    /// the largest pack a node takes could hold
+    /// ([`CONTEXT_PACK_MAX_BYTES`]); a caller with a tighter budget asks
+    /// for that instead ([`Self::get_bounded`]).
+    pub(crate) fn get(&self, digest: &Sha256) -> Result<Option<Vec<u8>>, String> {
+        self.get_bounded(digest, CONTEXT_PACK_MAX_BYTES)
+    }
+
+    /// [`Self::get`] within `max_bytes`: an object the store holds larger
+    /// than that is an error and not one byte of it is read, so a budget
+    /// bounds the read before anything is allocated. Membership is
     /// checked before a byte is read or a use recorded. Bytes that do not
     /// hash to `digest` are an error and stay as they are: nothing is
     /// removed from here, since another namespace may record a use of the
     /// object or publish it again between any check and an unlink, and
     /// only the store's synchronized writers replace objects.
-    pub(crate) fn get(&self, digest: &Sha256) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn get_bounded(
+        &self,
+        digest: &Sha256,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         let key = digest_of(digest);
         let record = self.store.access_path(NS_CONTEXT, &key);
         match std::fs::symlink_metadata(&record) {
@@ -125,7 +140,10 @@ impl ContextCas {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{}: {error}", record.display())),
         }
-        match self.store.read_with(&key, OnDamage::Keep) {
+        match self
+            .store
+            .read_with_bounded(&key, OnDamage::Keep, max_bytes)
+        {
             Ok(bytes) => {
                 self.store
                     .touch(NS_CONTEXT, &key)
@@ -136,6 +154,10 @@ impl ContextCas {
             Err(error) if error.is_mismatch() => Err(format!(
                 "the context store holds {digest} damaged (its bytes hash to another digest): \
                  it is left as it is, and nothing is read from it"
+            )),
+            Err(CasError::TooLarge { size, max, .. }) => Err(format!(
+                "the context store holds {digest} as {size} bytes, over the {max} there is room \
+                 for: nothing of it is read"
             )),
             Err(error) => Err(format!("read {digest} from the context store: {error}")),
         }

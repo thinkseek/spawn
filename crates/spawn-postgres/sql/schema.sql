@@ -5284,17 +5284,30 @@ end $$;
 -- return is this delivery's return (`spawn_task_remote_return_current`,
 -- the collection's own `facts.remote_job`) and the predecessor's is not.
 -- A hop swept since (`spawn_gc_sweep` keeps no cancelled job forever) is
--- read from the append-only record its recovery wrote, and only when no
--- live job holds that id for another task. Bounded at 64 hops: a longer
--- chain, or one that names itself, ends there and the job it reached is
--- the answer. `plpgsql` because `spawn_remote_jobs` is defined below.
+-- read from the append-only record its recovery wrote: only one recorded
+-- after this delivery began, only one the record binds to this task and
+-- this delivery (or binds to neither, as a record written before Phase
+-- 2A does), and only while no live job holds that id for another task.
+--
+-- Everything else is null, and nothing is current: a chain of more than
+-- 64 hops, a chain that comes back on itself, and a hop with more than
+-- one successor to choose between. Null leaves the task waiting rather
+-- than naming a job that may not be the one running — a predecessor read
+-- as current would have a fenced job's return published as this
+-- delivery's. The writer refuses the recovery that would make a chain
+-- longer than this walks, so the two never disagree.
+-- `plpgsql` because `spawn_remote_jobs` is defined below.
 create or replace function spawn_task_remote_job(p_task bigint)
 returns text language plpgsql stable as $$
 declare
     v_job text;
     v_next text;
+    v_fan bigint;
+    v_seen text[];
+    v_delivery bigint;
 begin
-    select e.kind -> 'detail' -> 'record' ->> 'remote_job' into v_job
+    select e.kind -> 'detail' -> 'record' ->> 'remote_job', e.id
+      into v_job, v_delivery
       from spawn_events e
      where e.session_id = 'session_control'
        and e.event_name = 'control.recorded'
@@ -5305,33 +5318,51 @@ begin
     if v_job is null then
         return null;
     end if;
-    for v_hop in 1..64 loop
-        select j.job_id into v_next
+    v_seen := array[v_job];
+    for v_hop in 1..65 loop
+        select count(distinct j.job_id), min(j.job_id) into v_fan, v_next
           from spawn_remote_jobs j
          where (j.spec ->> 'recovered_from_job_id') = v_job
-           and j.task_id = p_task and j.kind = 'agent'
-         limit 1;
+           and j.task_id = p_task and j.kind = 'agent';
+        if v_fan > 1 then
+            return null;
+        end if;
         if v_next is null then
-            select e.kind -> 'detail' -> 'record' ->> 'new_job_id' into v_next
-              from spawn_events e
-             where e.session_id = 'session_control'
-               and e.event_name = 'node.recorded'
-               and e.kind -> 'detail' -> 'record' ->> 'type' = 'remote_job.recovery_enqueued'
-               and e.kind -> 'detail' -> 'record' ->> 'old_job_id' = v_job
-             order by e.id asc
-             limit 1;
-            if v_next is not null
-               and exists (select 1 from spawn_remote_jobs j
-                            where j.job_id = v_next
-                              and (j.task_id is distinct from p_task
-                                   or j.kind is distinct from 'agent')) then
-                v_next := null;
+            select count(distinct r.new_job_id), min(r.new_job_id) into v_fan, v_next
+              from (
+                  select e.kind -> 'detail' -> 'record' ->> 'new_job_id' as new_job_id
+                    from spawn_events e
+                   where e.session_id = 'session_control'
+                     and e.event_name = 'node.recorded'
+                     and e.kind -> 'detail' -> 'record' ->> 'type'
+                         = 'remote_job.recovery_enqueued'
+                     and e.kind -> 'detail' -> 'record' ->> 'old_job_id' = v_job
+                     and e.id > v_delivery
+                     and ((e.kind -> 'detail' -> 'record' ->> 'task_id') is null
+                          or (e.kind -> 'detail' -> 'record' ->> 'task_id') = p_task::text)
+                     and ((e.kind -> 'detail' -> 'record' ->> 'delivery_event_id') is null
+                          or (e.kind -> 'detail' -> 'record' ->> 'delivery_event_id')
+                             = v_delivery::text)
+              ) r
+             where r.new_job_id is not null
+               and not exists (select 1 from spawn_remote_jobs j
+                                where j.job_id = r.new_job_id
+                                  and (j.task_id is distinct from p_task
+                                       or j.kind is distinct from 'agent'));
+            if v_fan > 1 then
+                return null;
             end if;
         end if;
-        exit when v_next is null or v_next = v_job;
+        if v_next is null then
+            return v_job;
+        end if;
+        if v_next = any(v_seen) or v_hop = 65 then
+            return null;
+        end if;
+        v_seen := array_append(v_seen, v_next);
         v_job := v_next;
     end loop;
-    return v_job;
+    return null;
 end $$;
 
 -- Whether remote job `p_job` (of `p_kind`, in `p_state`, for task
@@ -13004,6 +13035,21 @@ declare
     v_excluded text[];
     v_cand spawn_remote_jobs;
     v_facts jsonb := '[]'::jsonb;
+    -- R10 (PR#495 R6 P1): the chain behind `p_job_id`, walked back before
+    -- anything is fenced. `v_root` is the job the delivery itself named,
+    -- `v_depth` how many hops are already behind this one, `v_seen` the
+    -- jobs the walk passed (a cycle ends it), and `v_fan` how many
+    -- predecessors one hop had (more than one is a chain nobody can
+    -- read). `v_delivery_event_id` is the `task.delivered` event the
+    -- chain hangs from, recorded with the successor so the reader can
+    -- tell this delivery's recoveries from another delivery's.
+    v_cur text;
+    v_prev text;
+    v_root text;
+    v_seen text[];
+    v_depth integer := 0;
+    v_fan bigint;
+    v_delivery_event_id bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner recovers remote jobs; % may not', session_user
@@ -13085,6 +13131,93 @@ begin
             'target_node_id', v_existing.spec ->> 'target_node_id',
             'recovery_plan', coalesce(v_existing.spec -> 'recovery_plan', 'null'::jsonb)
         );
+    end if;
+
+    -- R10 (PR#495 R6 P1): a recovery chain is bounded, acyclic, single,
+    -- and made of job ids nothing else ever used. Checked here, after the
+    -- idempotent dedup and before anything is fenced, so every refusal
+    -- below leaves `v_old` exactly as it was and writes nothing at all.
+    -- The reader of the chain (`spawn_task_remote_job`) returns null
+    -- rather than guess past any of these, which leaves the task waiting;
+    -- refusing the recovery that would create one keeps the chain
+    -- readable instead.
+    if p_new_job_id = p_job_id then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'recovery_cycle');
+    end if;
+    -- A successor's id was never used: not by a job the ledger holds, not
+    -- by either end of any recovery ever recorded, and not by any
+    -- delivery. A reused id joins two chains once the first job is swept,
+    -- and the reader would then walk from one delivery into another.
+    if exists (select 1 from spawn_remote_jobs j where j.job_id = p_new_job_id)
+       or exists (select 1 from spawn_events e
+                   where e.session_id = 'session_control'
+                     and e.event_name = 'node.recorded'
+                     and e.kind -> 'detail' -> 'record' ->> 'type'
+                         = 'remote_job.recovery_enqueued'
+                     and ((e.kind -> 'detail' -> 'record' ->> 'old_job_id') = p_new_job_id
+                          or (e.kind -> 'detail' -> 'record' ->> 'new_job_id') = p_new_job_id))
+       or exists (select 1 from spawn_events e
+                   where e.session_id = 'session_control'
+                     and e.event_name = 'control.recorded'
+                     and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+                     and (e.kind -> 'detail' -> 'record' ->> 'remote_job') = p_new_job_id) then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'job_id_reused');
+    end if;
+    -- Back along the chain to the job the delivery named: a hop the
+    -- ledger still holds, else the record its recovery wrote (scoped to
+    -- this job's task where it has one).
+    v_cur := p_job_id;
+    v_seen := array[p_job_id];
+    loop
+        select count(*), min(j.spec ->> 'recovered_from_job_id') into v_fan, v_prev
+          from spawn_remote_jobs j
+         where j.job_id = v_cur and (j.spec ->> 'recovered_from_job_id') is not null;
+        if v_prev is null then
+            select count(distinct e.kind -> 'detail' -> 'record' ->> 'old_job_id'),
+                   min(e.kind -> 'detail' -> 'record' ->> 'old_job_id')
+              into v_fan, v_prev
+              from spawn_events e
+             where e.session_id = 'session_control'
+               and e.event_name = 'node.recorded'
+               and e.kind -> 'detail' -> 'record' ->> 'type'
+                   = 'remote_job.recovery_enqueued'
+               and (e.kind -> 'detail' -> 'record' ->> 'new_job_id') = v_cur
+               and (v_old.task_id is null
+                    or (e.kind -> 'detail' -> 'record' ->> 'task_id') is null
+                    or (e.kind -> 'detail' -> 'record' ->> 'task_id') = v_old.task_id::text);
+            if v_fan > 1 then
+                return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                          'problem', 'recovery_ambiguous');
+            end if;
+        end if;
+        exit when v_prev is null;
+        if v_prev = any(v_seen) or p_new_job_id = any(v_seen) then
+            return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                      'problem', 'recovery_cycle');
+        end if;
+        v_depth := v_depth + 1;
+        -- 64 hops already behind this job would make the successor the
+        -- 65th, one past what the reader walks: refused, nothing written.
+        if v_depth >= 64 then
+            return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                      'problem', 'recovery_depth');
+        end if;
+        v_seen := array_append(v_seen, v_prev);
+        v_cur := v_prev;
+    end loop;
+    v_root := v_cur;
+    if v_old.task_id is not null then
+        select e.id into v_delivery_event_id
+          from spawn_events e
+         where e.session_id = 'session_control'
+           and e.event_name = 'control.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+           and e.kind -> 'detail' -> 'record' ->> 'id' = v_old.task_id::text
+           and (e.kind -> 'detail' -> 'record' ->> 'remote_job') = v_root
+         order by e.id desc
+         limit 1;
     end if;
 
     -- R2-1: only a runtime-2 agent job whose spec carries an object `inputs`
@@ -13380,7 +13513,10 @@ begin
         'fields', jsonb_build_object(
             'old_job_id', p_job_id, 'new_job_id', p_new_job_id,
             'target_node_id', v_effective_target, 'snapshot_digest', v_ckpt.snapshot_digest,
-            'turn_seq', v_ckpt.turn_seq
+            'turn_seq', v_ckpt.turn_seq,
+            -- What delivery this hop belongs to, so the reader walking a
+            -- swept hop never follows a record of another delivery's.
+            'task_id', v_old.task_id, 'delivery_event_id', v_delivery_event_id
         ),
         'key', 'remote_job:' || p_new_job_id || ':recovery'
     ));

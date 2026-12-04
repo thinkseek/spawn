@@ -9,13 +9,16 @@
 use std::collections::BTreeSet;
 
 use spawn_cas::{Digest, TreeEntryKind, TreeMutation, empty_tree_digest};
-use spawn_core::coord::{Invariant, RepoPath};
+use spawn_core::coord::{HandoffDraft, Invariant, RepoPath};
+use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
 
 use super::super::invariants::{REGISTRY, Violation, added, check};
-use super::super::seal::{CommitView, Entry};
+use super::super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, seal};
 use super::super::seal_d6::{D6Tree, main_parent};
 use super::context_files::Scratch;
+
+const DRAFT: &[u8] = include_bytes!("../../../../spawn-core/testdata/context-v1/handoff-draft.ctx");
 
 fn segments(path: &str) -> Vec<Vec<u8>> {
     path.split('/')
@@ -218,4 +221,63 @@ fn a_d6_registry_over_the_cap_refuses_and_one_gone_from_the_store_errs() {
         .expect("checked")
         .is_empty()
     );
+}
+
+/// A file past [`MAX_SEAL_BLOB_BYTES`] in a D6 tree is told from its own
+/// entry, never looked up in the store, and cited by a draft is refused
+/// as too large: the handoff's own fault, said to its worker. A blob the
+/// store cannot hand over whole where the tree holds a regular-file
+/// entry — gone, or larger than that entry said — is the host's error
+/// instead, tried again on a later pass, and never read into memory
+/// whatever its size turns out to be.
+#[test]
+fn a_cited_file_over_the_cap_is_refused_and_one_the_store_cannot_hand_over_errs() {
+    let scratch = Scratch::new("d6-cited");
+    let cas = CasMerkleStore::open(scratch.0.join("cas")).expect("a store");
+    let empty = empty_tree_digest();
+    let big = vec![b'b'; MAX_SEAL_BLOB_BYTES + 1];
+    let size = u64::try_from(big.len()).expect("a size");
+    let (kept, _) = cas.put_bytes_blob(&big).expect("a blob");
+    let cited = RepoPath::new("src/big.bin").expect("a path");
+    let at = |id: [u8; 32], size: u64| TreeMutation::Upsert {
+        path: segments("src/big.bin"),
+        kind: TreeEntryKind::File,
+        id,
+        size,
+    };
+    // Its own entry says how large it is: `Oversized`, a leaf, unread.
+    let over = D6Tree::of_root(&cas, tree(&cas, &empty, &[at(kept.as_bytes(), size)]));
+    assert_eq!(over.entry(&cited), Ok(Some(Entry::Oversized(size))));
+    assert!(over.is_leaf(&cited).expect("listed"));
+    let sealed = |root: Digest| {
+        let mut draft = HandoffDraft::decode(DRAFT).expect("the golden draft");
+        draft.artifacts = vec![cited.clone()];
+        draft.facts.clear();
+        let sealing = Sealing {
+            task: 612,
+            contract: draft.contract,
+            commit: CommitId::new("c".repeat(40)).expect("a commit"),
+            touched: paths(&["src/big.bin"]),
+        };
+        seal(draft, sealing, &D6Tree::of_root(&cas, root)).map(drop)
+    };
+    assert_eq!(
+        sealed(tree(&cas, &empty, &[at(kept.as_bytes(), size)])),
+        Err(SealRefusal::TooLarge {
+            path: cited.clone(),
+            size
+        })
+    );
+    // An entry that understates its blob, and one naming a blob this
+    // store never held: both the store's own answer, neither a forgery.
+    for (what, root) in [
+        ("understated", at(kept.as_bytes(), 10)),
+        ("lost", at([7u8; 32], 64)),
+    ] {
+        let refused = sealed(tree(&cas, &empty, &[root]));
+        assert!(
+            matches!(&refused, Err(SealRefusal::Store(_))),
+            "{what}: {refused:?}"
+        );
+    }
 }
