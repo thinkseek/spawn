@@ -1619,6 +1619,7 @@ fn verdicts(db: &Db, task: i64) -> Vec<String> {
 /// abort, so the three-aborts halt bounds a bug; one that returns an
 /// error records nothing (objective 008: an environment error is shown,
 /// not judged); one that recorded something gets no abort on top of it.
+#[allow(clippy::too_many_lines)] // one ordered panic/error/recorded scenario
 #[test]
 fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let (base, source, scenarios, integrator) = world("judging-fails", "exit 1\n");
@@ -1636,6 +1637,9 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
         mission,
         &silent,
         backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || Err("fetch the pushed branch: no such repository".to_string()),
     );
     assert!(verdicts(&db, task).is_empty(), "an error is no verdict");
@@ -1646,6 +1650,9 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
         mission,
         &silent,
         backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || panic!("a bug in the judging"),
     );
     super::judged_or_aborted(
@@ -1655,6 +1662,9 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
         mission,
         &silent,
         backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || panic!("another bug, {}", "formatted"),
     );
     assert_eq!(verdicts(&db, task), vec!["aborted", "aborted"]);
@@ -1676,13 +1686,24 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
 
     // One that recorded its verdict, then failed: no abort on top.
     let judged = ready_task(&db, task);
-    super::judged_or_aborted(&db.store, &judged, &main, mission, &silent, backoff, || {
-        db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+    super::judged_or_aborted(
+        &db.store,
+        &judged,
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || {
+            db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                           "verdict": "stale", "reason": "behind"}));
-        db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+            db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                           "verdict": "rejected", "base": main, "note": "no"}));
-        Err("then the landing failed".to_string())
-    });
+            Err("then the landing failed".to_string())
+        },
+    );
     assert_eq!(
         verdicts(&db, task),
         vec!["aborted", "aborted", "stale", "rejected"]
@@ -1699,6 +1720,9 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
             mission,
             &silent,
             backoff,
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
             || panic!("again"),
         );
     }
@@ -3030,6 +3054,9 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
         mission,
         &silent,
         std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || Err(error.to_string()),
     );
     super::judged_or_aborted(
@@ -3039,6 +3066,9 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
         mission,
         &silent,
         std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || Err(error.to_string()),
     );
     assert!(
@@ -3054,6 +3084,9 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
         mission,
         &silent,
         std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || Err(error.to_string()),
     );
     let records = control_records(&db, "task.gated");
@@ -3132,37 +3165,390 @@ fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
     let _ = std::fs::remove_dir_all(&marks);
 }
 
-/// The tracker's streak semantics: identical `(revision, reason)` counts
-/// up to the bound; a changed reason or revision starts a fresh episode;
-/// tasks are independent; `reset` (after success or a taken bound) clears.
+/// The tracker's streak/ledger semantics: identical normalized
+/// `(revision, shape)` counts up to the bound; a changed shape or revision
+/// starts a fresh episode (streak AND bound ledger); tasks are independent;
+/// `mark_bound` resets the streak but grows the bound ledger; `reset`
+/// clears; `prune` drops tasks outside the live set.
 #[test]
-fn silent_repeat_tracker_counts_identical_streak_and_resets() {
+fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
     let tracker = super::SilentRepeatTracker::new();
-    assert_eq!(tracker.note(7, 0, "same error"), 1);
-    assert_eq!(tracker.note(7, 0, "same error"), 2);
-    assert_eq!(tracker.note(7, 0, "same error"), 3);
+    assert_eq!(tracker.note(7, 0, "same error").streak, 1);
+    assert_eq!(tracker.note(7, 0, "same error").streak, 2);
+    let third = tracker.note(7, 0, "same error");
+    assert_eq!(third.streak, 3);
+    assert_eq!(third.bounds, 0, "no bound taken yet");
+
+    // A bound record was taken: the streak restarts but the ledger grows.
+    tracker.mark_bound(7);
+    let next = tracker.note(7, 0, "same error");
+    assert_eq!(next.streak, 1);
+    assert_eq!(next.bounds, 1, "the episode remembers its bound count");
+    assert_eq!(tracker.note(7, 0, "same error").streak, 2);
+    let at_cap = tracker.note(7, 0, "same error");
+    assert_eq!(at_cap.streak, 3);
+    assert_eq!(at_cap.bounds, 1);
+    tracker.mark_bound(7);
+    assert_eq!(tracker.note(7, 0, "same error").bounds, 2);
+
+    // A different normalized shape (here a different exact reason) restarts
+    // the whole episode, including the bound ledger.
+    let changed = tracker.note(7, 0, "a different error");
+    assert_eq!(changed.streak, 1);
+    assert_eq!(changed.bounds, 0, "a new shape is a new episode");
+    assert_eq!(tracker.note(7, 0, "a different error").streak, 2);
     assert_eq!(
-        tracker.note(7, 0, "a different error"),
-        1,
-        "a new reason restarts"
-    );
-    assert_eq!(tracker.note(7, 0, "a different error"), 2);
-    assert_eq!(
-        tracker.note(7, 1, "a different error"),
+        tracker.note(7, 1, "a different error").streak,
         1,
         "a new revision restarts"
     );
     assert_eq!(
-        tracker.note(8, 0, "same error"),
+        tracker.note(8, 0, "same error").streak,
         1,
         "another task has its own episode"
     );
-    tracker.reset(7);
+
+    // Prune keeps only the live task set.
+    let live = std::collections::HashSet::from([8]);
+    tracker.prune(&live);
     assert_eq!(
-        tracker.note(7, 1, "a different error"),
+        tracker.note(7, 0, "a different error").streak,
+        1,
+        "prune dropped task 7's episode"
+    );
+    assert_eq!(
+        tracker.note(8, 0, "same error").streak,
+        2,
+        "task 8 survived prune"
+    );
+
+    tracker.reset(8);
+    assert_eq!(
+        tracker.note(8, 0, "same error").streak,
         1,
         "reset clears the episode"
     );
+}
+
+/// Finding 2's normalization-key proof for the measured loop-2 text: two
+/// `refusing criss-cross merge between sha256:<hashA>… and sha256:<hashB>…`
+/// errors whose four digests all differ between passes must hash to the
+/// SAME streak key (and the key must not retain any digest). Run with
+/// `--nocapture` to see the two normalized keys. Other variable shapes
+/// (short commit ids, ISO timestamps, durations) normalize the same way.
+#[test]
+fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
+    let pair_a = "refusing criss-cross merge between sha256:\
+                   0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+                   … and sha256:\
+                   fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let pair_b = "refusing criss-cross merge between sha256:\
+                   aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                   … and sha256:\
+                   bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let key_a = super::silent_repeat_key(pair_a);
+    let key_b = super::silent_repeat_key(pair_b);
+    println!("CRISS_CROSS_KEY_A={key_a}");
+    println!("CRISS_CROSS_KEY_B={key_b}");
+    assert_eq!(
+        key_a, key_b,
+        "the varying hash pairs must share one streak key"
+    );
+    assert!(key_a.contains("<hex>"), "digests become tokens: {key_a}");
+    assert_eq!(
+        key_a.matches("<hex>").count(),
+        2,
+        "both hash slots normalized: {key_a}"
+    );
+    assert!(
+        !key_a.contains("0123456789abcdef"),
+        "no digest survives the key"
+    );
+    assert!(
+        !key_a.contains("aaaaaaaaaaaaaaaa"),
+        "no digest survives the key"
+    );
+
+    let shape_a = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger \
+                   at 2026-12-04T06:34:20Z after 12.7 s";
+    let shape_b = "workspace unavailable: commit 99b88c1d4e20 missing from D6 RefLedger \
+                   at 2026-12-04T07:01:03Z after 25.0 s";
+    let key_c = super::silent_repeat_key(shape_a);
+    let key_d = super::silent_repeat_key(shape_b);
+    println!("REFLEDGER_KEY_A={key_c}");
+    println!("REFLEDGER_KEY_B={key_d}");
+    assert_eq!(
+        key_c, key_d,
+        "commit/timestamp/duration variation collapses too"
+    );
+    assert!(key_c.contains("<hex>") && key_c.contains("<ts>") && key_c.contains("<dur>"));
+
+    // Absolute paths collapse as well.
+    let path_a = "cannot open /data01/factory/repo-a/.git/objects/ab/c123456789abcdef";
+    let path_b = "cannot open /home/tiger/factory/repo-b/.git/objects/de/ad9876543210fedc";
+    assert_eq!(
+        super::silent_repeat_key(path_a),
+        super::silent_repeat_key(path_b),
+        "absolute paths and their hex segments normalize"
+    );
+
+    // An all-decimal 64-hex digest (rare, but a valid sha256) must stay one
+    // atomic <hex> token and share the key with mixed-letter hash pairs.
+    let all_digit = criss_cross_error("1111111111111111", "2222222222222222");
+    let key_all_digit = super::silent_repeat_key(&all_digit);
+    println!("CRISS_CROSS_KEY_ALL_DIGIT={key_all_digit}");
+    assert_eq!(
+        key_all_digit, key_a,
+        "digit-only digest pairs normalize to the same shape as mixed pairs"
+    );
+    assert_eq!(key_all_digit.matches("<hex>").count(), 2);
+
+    // A 13-digit epoch millis is its own token but still collapses across
+    // passes with different clock values.
+    let ms_a = "stalled since 1733318000000 with no gate verdict";
+    let ms_b = "stalled since 1733318005999 with no gate verdict";
+    let key_ms_a = super::silent_repeat_key(ms_a);
+    let key_ms_b = super::silent_repeat_key(ms_b);
+    println!("MILLIS_KEY_A={key_ms_a}");
+    println!("MILLIS_KEY_B={key_ms_b}");
+    assert_eq!(key_ms_a, key_ms_b);
+    assert!(
+        key_ms_a.contains("<ms>"),
+        "13-digit millis tokenizes: {key_ms_a}"
+    );
+}
+
+/// Build the measured loop-2 text with two 64-hex digest slots from
+/// 16-hex patterns (repeated four times), so every pass can carry wholly
+/// different hashes while keeping the exact production sentence shape.
+fn criss_cross_error(pattern_a: &str, pattern_b: &str) -> String {
+    let hash_a = pattern_a.repeat(4);
+    let hash_b = pattern_b.repeat(4);
+    format!("refusing criss-cross merge between sha256:{hash_a}… and sha256:{hash_b}")
+}
+
+/// Finding 2's end-to-end tooth: three non-verdict failures whose criss-cross
+/// text changes BOTH hash pairs on every pass (the measured loop-2 shape,
+/// where the raw-text streak key stayed at 1 forever) must still accumulate
+/// one normalized streak and bound on the third attempt. The bound record
+/// quotes the FULL third error — including its varying digests — proving the
+/// key normalizes only for episode identity while the recorded reason keeps
+/// the exact last text.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn varying_hash_reasons_still_bound_on_the_third_attempt() {
+    let marks = fresh_marks("spawn-silent-varying");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, _integrator) = world("silent-varying", &gate);
+    let db = Db::new("silent_varying");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
+
+    let e1 = criss_cross_error("0123456789abcdef", "fedcba9876543210");
+    let e2 = criss_cross_error("1111222233334444", "aaaabbbbccccdddd");
+    let e3 = criss_cross_error("5555666677778888", "9999aaaabbbbcccc");
+    let hash_e3_a = "5555666677778888".repeat(4);
+    let hash_e3_b = "9999aaaabbbbcccc".repeat(4);
+    let hash_e1_a = "0123456789abcdef".repeat(4);
+
+    for error in [&e1, &e2] {
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, task),
+            &main,
+            mission,
+            &silent,
+            backoff,
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
+            || Err(error.clone()),
+        );
+    }
+    assert!(
+        control_records(&db, "task.gated").is_empty(),
+        "the first two varying-hash failures stay shown-only"
+    );
+    assert!(verdicts(&db, task).is_empty());
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err(e3.clone()),
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        1,
+        "the third same-shape failure with new hashes records one bound"
+    );
+    let record = &records[0];
+    assert_eq!(record["type"], "task.gated");
+    assert_eq!(record["id"], task);
+    assert_eq!(record["verdict"], "host_fault");
+    assert_eq!(record["evidence"], "cannot_judge");
+    assert_eq!(record["scenario"], "integrator-silent-repeat");
+    let reason = record["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains(&hash_e3_a) && reason.contains(&hash_e3_b),
+        "the full third error with its new hash pairs is quoted: {reason}"
+    );
+    assert!(
+        !reason.contains(&hash_e1_a),
+        "only the last error is quoted, not an earlier pass's digests: {reason}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Finding 3's terminal tooth: a permanently failing silent loop must not
+/// emit uncounted `cannot_judge` host faults forever with the backoff pinned
+/// at 1 h. The per-episode ledger counts the bound records itself (those
+/// faults are excluded from `TASK_HOST_FAULTS` and the `Judge::gated` cap),
+/// and once `host_cap` bounds are on the ledger the next streak converts the
+/// episode to the existing terminal `aborted` verdict built by
+/// `verdicts::capped_host_fault`. With `host_cap = 1` the cadence is six
+/// calls: failures 1-2 shown, call 3 takes bound #1 (`host_fault`),
+/// failures 4-5 rebuild the streak, call 6 is the cap-exceeding `aborted`.
+/// One frozen `Task` snapshot is used for every call: production likewise
+/// captures the selected task snapshot, and the terminal record ends the
+/// episode.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap() {
+    let marks = fresh_marks("spawn-silent-terminal");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, _integrator) = world("silent-terminal", &gate);
+    let db = Db::new("silent_terminal");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
+    let cap = 1_u32;
+    let judged = ready_task(&db, task);
+
+    // Six passes, each with wholly different criss-cross digests but the
+    // same normalized shape (the real endless loop).
+    let errors = [
+        criss_cross_error("0123456789abcdef", "fedcba9876543210"),
+        criss_cross_error("1111222233334444", "aaaabbbbccccdddd"),
+        criss_cross_error("5555666677778888", "9999aaaabbbbcccc"),
+        criss_cross_error("1234abcd5678ef01", "deadbeefdeadbeef"),
+        criss_cross_error("cafebabe00001111", "0f0f0f0f0f0f0f0f"),
+        criss_cross_error("6b6b6b6b6b6b6b6b", "7c7c7c7c7c7c7c7c"),
+    ];
+    let last_hash_a = "6b6b6b6b6b6b6b6b".repeat(4);
+
+    for error in &errors {
+        super::judged_or_aborted(
+            &db.store,
+            &judged,
+            &main,
+            mission,
+            &silent,
+            backoff,
+            cap,
+            0,
+            &[],
+            || Err(error.clone()),
+        );
+    }
+
+    assert_eq!(
+        verdicts(&db, task),
+        vec!["host_fault", "aborted"],
+        "one non-terminal bound then the cap terminal abort"
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        2,
+        "exactly the bound and the terminal record"
+    );
+    let bound = &records[0];
+    assert_eq!(bound["verdict"], "host_fault");
+    assert_eq!(bound["scenario"], "integrator-silent-repeat");
+    assert_eq!(bound["evidence"], "cannot_judge");
+
+    let terminal = &records[1];
+    assert_eq!(terminal["type"], "task.gated");
+    assert_eq!(terminal["id"], task);
+    assert_eq!(terminal["revision"], 0);
+    assert_eq!(terminal["base"], main);
+    assert_eq!(terminal["verdict"], "aborted");
+    // The cap taxonomy nests the capped fault exactly as Judge::gated does.
+    let nested = &terminal["host_fault"];
+    assert_eq!(
+        nested["verdict"], "host_fault",
+        "the capped bound fault is preserved under host_fault"
+    );
+    assert_eq!(nested["evidence"], "cannot_judge");
+    assert_eq!(nested["scenario"], "integrator-silent-repeat");
+    assert_eq!(nested["revision"], 0);
+    let terminal_reason = terminal["reason"].as_str().expect("a terminal reason");
+    assert!(
+        terminal_reason.contains("has had 1"),
+        "the cap message names the ledger ordinal: {terminal_reason}"
+    );
+    assert!(
+        terminal_reason.contains("allows is 1"),
+        "the cap message names the configured cap: {terminal_reason}"
+    );
+    assert!(
+        terminal_reason.contains(&last_hash_a),
+        "the terminal abort's quoted prefix keeps the last error text: {terminal_reason}"
+    );
+    assert!(
+        nested["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&last_hash_a),
+        "the nested bound fault keeps the full last error reason"
+    );
+
+    // The terminal record folds as exactly one real gate abort; the
+    // mission's host-fault run ends with it (the record trigger resets
+    // `gate_host_faults`/`gate_host_task` on an `aborted` verdict), so the
+    // episode cannot keep re-bounding against a stale run.
+    let folded = gated(&db, mission);
+    assert_eq!(
+        folded.gate_aborts, 1,
+        "the terminal aborted record folds as exactly one gate abort (got {})",
+        folded.gate_aborts
+    );
+    assert_eq!(
+        folded.gate_host_faults, 0,
+        "the terminal abort resets the mission's host-fault run"
+    );
+    assert!(
+        folded.gate_host_task.is_none(),
+        "no task waits on the ended host-fault run"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
 }
 
 /// A judging an earlier integrator left, made by hand as it leaves one:
@@ -7609,6 +7995,9 @@ fn a_judging_that_panics_after_main_moved_is_stale() {
             mission,
             &silent,
             std::time::Duration::from_mins(5),
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
             || panic!("a bug in the judging"),
         );
     }
@@ -7678,6 +8067,9 @@ fn a_verdict_whose_main_cannot_be_read_is_recorded_as_found_with_main_read() {
         mission,
         &super::SilentRepeatTracker::new(),
         std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
         || panic!("a bug in the judging"),
     );
     let (record, _, _) = last_verdict(&db);
