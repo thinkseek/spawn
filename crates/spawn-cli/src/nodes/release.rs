@@ -1135,6 +1135,22 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         assert!(parse_version_build_sha(b"nothing here\n").is_none());
     }
 
+    /// Write a fake release source binary at the canonical non-executable
+    /// mode `0o644` explicitly: `fs::write` honors the process umask, and the
+    /// CI contract runs the suite under umask `0077`, which would otherwise
+    /// leave the fake source at `0o600` and break the `0o744` staging check.
+    #[cfg(unix)]
+    fn write_fake_source_binary(path: &Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn write_fake_source_binary(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+    }
+
     /// Build a release directory with two fake Linux binaries and a
     /// Build a fake release directory. The amd64 binary and its manifest
     /// line are always present; the arm64 file and its manifest line are
@@ -1146,7 +1162,7 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         let dir = TempDir::new("rel");
         let amd64_bytes = b"fake spawn-node linux/amd64 binary contents\n";
         let arm64_bytes = b"fake spawn-node linux/arm64 binary contents\n";
-        fs::write(dir.path().join("spawn-node-linux-amd64"), amd64_bytes).unwrap();
+        write_fake_source_binary(&dir.path().join("spawn-node-linux-amd64"), amd64_bytes);
         let amd64_hex = sha256_hex(amd64_bytes);
         let arm64_hex = sha256_hex(arm64_bytes);
         // The manifest names exactly the platforms whose files are present,
@@ -1156,7 +1172,7 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
              f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-darwin-arm64\n"
         );
         if with_arm64_file {
-            fs::write(dir.path().join("spawn-node-linux-arm64"), arm64_bytes).unwrap();
+            write_fake_source_binary(&dir.path().join("spawn-node-linux-arm64"), arm64_bytes);
             let _ = writeln!(sums, "{arm64_hex}  spawn-node-linux-arm64");
         }
         fs::write(dir.path().join("SHA256SUMS"), sums).unwrap();
@@ -1211,7 +1227,7 @@ f7c42eccee7f185918f7c061129043471862333f214528a6bb97b0edf78f84e8  spawn-node-dar
         // With the arm64 file AND its manifest line added, both platforms
         // are published from the same CAS root (the amd64 blob is reused).
         let arm_bytes = b"fake spawn-node linux/arm64 binary contents\n";
-        fs::write(rel.path().join("spawn-node-linux-arm64"), arm_bytes).unwrap();
+        write_fake_source_binary(&rel.path().join("spawn-node-linux-arm64"), arm_bytes);
         let sums_path = rel.path().join("SHA256SUMS");
         let mut sums_text = fs::read_to_string(&sums_path).unwrap();
         let _ = writeln!(sums_text, "{arm64_hex}  spawn-node-linux-arm64");

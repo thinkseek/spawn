@@ -13,7 +13,9 @@
 # removed affectui.sha256 mention / empty referenced manifest), the GitHub
 # "each whitespace -> one hyphen, no collapse" anchor parity, rejection of
 # Pandoc {#id} attributes, the unclosed-fence error, indented list fences,
-# and code-span <placeholder> slug fidelity (inner words survive).
+# code-span <placeholder> slug fidelity (inner words survive), and the
+# fail-closed feature-map wild-file audit (unregistered in-scope files fail;
+# boundary.exclusions glob rules are honored).
 #
 # Runs in a few seconds with only python3 + coreutils + sha256sum.
 set -u
@@ -237,7 +239,10 @@ EOF
         "deploy/systemd/README.md",
         "deploy/systemd/spawn-x.service",
         "deploy/session-backup.sh",
+        "crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256",
+        "crates/spawn-core/testdata/spawn-ipc-v1/events.ndjson",
         "web/THIRD_PARTY_NOTICES.md",
+        "web/src/inline-lib.js",
         "web/src/components/ui/affectui.sha256",
         "web/src/components/ui/badge.tsx",
         "docs/feature-map/registry.json"
@@ -545,6 +550,48 @@ EOF
 run_check "$FIX"
 expect_rc1 "T27 deleting code-placeholder words via tag stripping is rejected"
 expect_contains "T27 names the over-stripped anchor" "manifest-placeholder-fmjson"
+
+# --- T28: an unregistered in-scope file fails the wild-file audit ----------
+FIX=$(new_fixture)
+printf 'export const fixtureWild = 1;\n' > "$FIX/web/src/wild-module.js"
+run_check "$FIX"
+expect_rc1 "T28 unregistered wild file fails closed"
+expect_contains "T28 reports the wild-file rule" "wild file not registered to any feature"
+expect_contains "T28 names the unregistered path" "web/src/wild-module.js"
+
+# --- T29: boundary.exclusions glob rules keep excluded files out of wild ---
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["boundary"]["exclusions"] = [
+    {
+        "id": "transient-logs",
+        "pattern": "**/*.log",
+        "category": "transient",
+        "reason": "fixture exclusion rule",
+    }
+]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+printf 'noise\n' > "$FIX/web/src/scratch.log"
+printf 'export const stillWild = 1;\n' > "$FIX/web/src/still-wild.ts"
+run_check "$FIX"
+expect_rc1 "T29 a non-excluded wild file still fails while the excluded log is ignored"
+expect_contains "T29 names the non-excluded wild path" "web/src/still-wild.ts"
+case "$OUT" in
+  *"scratch.log"*)
+    not_ok "T29 excluded scratch.log must not be reported as a wild file"
+    ;;
+  *)
+    ok "T29 boundary.exclusions pattern keeps scratch.log out of the wild audit"
+    ;;
+esac
 
 printf '\ncheck-docs-test: %d passed, %d failed\n' "$OK_COUNT" "$BAD_COUNT"
 if [ "$BAD_COUNT" -ne 0 ]; then

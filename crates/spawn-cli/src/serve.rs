@@ -9076,6 +9076,67 @@ mod tests {
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
+    /// Private 0700 scratch directory under a short canonical root (`/tmp`
+    /// when it exists, else `std::env::temp_dir()`) holding a mock-agent
+    /// Unix domain socket, so `hc.sock` stays under `SUN_LEN` (108) even
+    /// with a ~92-byte `TMPDIR`.
+    ///
+    /// The directory is created atomically and exclusively with
+    /// `DirBuilder::create` (never `create_dir_all` over a predictable name
+    /// in the shared `/tmp`: an existing entry, symlink included, makes us
+    /// retry with a fresh sequence). The guard exists before any listener
+    /// binds and removes the directory on drop, panic paths included.
+    struct UdsScratch(PathBuf);
+
+    impl std::ops::Deref for UdsScratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for UdsScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Allocate a short, exclusive 0700 socket scratch named
+    /// `sp-sv-<pid>-<seq>`. `_tag` documents the caller but stays out of the
+    /// path so the final `hc.sock` path is always well under 100 bytes.
+    fn short_uds_sock_dir(_tag: &str) -> UdsScratch {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = if std::path::Path::new("/tmp").is_dir() {
+            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        for _ in 0..32 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("sp-sv-{}-{seq}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let socket = dir.join("hc.sock");
+                    assert!(
+                        socket.as_os_str().len() < 100,
+                        "mock agent socket path must stay under SUN_LEN: {}",
+                        socket.display()
+                    );
+                    return UdsScratch(dir);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create the UDS scratch {}: {error}", dir.display()),
+            }
+        }
+        panic!(
+            "could not allocate a unique UDS scratch under {}",
+            root.display()
+        )
+    }
+
     fn address(text: &str) -> SocketAddr {
         text.parse().expect("a socket address")
     }
@@ -13181,33 +13242,20 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    /// Unique per-process socket directory sequence for the R4 ticket wire
-    /// server (tests run in parallel inside one test binary).
-    static R4_TICKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
     /// A ticket-POST wire server backed by the mock herdr UDS: the real
     /// front-door relay plus the real `serve_requests` worker pool, with the
     /// static bearer token `secret` and `agent_socket` pointing at the mock.
     /// The `BoundServer` moves into the serve thread exactly as in
-    /// [`serving_past`]; the caller stops/joins the mock handle and removes
-    /// the socket directory.
+    /// [`serving_past`]; the returned [`UdsScratch`] guard removes the socket
+    /// directory when the caller drops it.
     fn ticket_mock_server() -> (
         u16,
         PathBuf,
-        PathBuf,
+        UdsScratch,
         std::thread::JoinHandle<()>,
         Arc<MockAgentServerState>,
     ) {
-        use std::sync::atomic::Ordering;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let sock_dir = std::env::temp_dir().join(format!(
-            "spawn-pr460-r4-ticket-{}-{nanos}-{}",
-            std::process::id(),
-            R4_TICKET_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&sock_dir).expect("create ticket sock dir");
+        let sock_dir = short_uds_sock_dir("r4-ticket");
         let mock_sock = sock_dir.join("hc.sock");
         let (mock_handle, mock_state) = spawn_mock_agent_uds(&mock_sock);
         let server = BoundServer::bind("127.0.0.1:0").expect("listen ticket server");
@@ -13319,7 +13367,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn ticket_cl_only_bodies_reuse_one_keep_alive_connection_with_distinct_tickets() {
         use std::io::Write as _;
-        let (port, mock_sock, sock_dir, mock_handle, _mock_state) = ticket_mock_server();
+        let (port, mock_sock, _sock_dir, mock_handle, _mock_state) = ticket_mock_server();
         let mut client = std::io::BufReader::new(
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect ticket client"),
         );
@@ -13393,7 +13441,6 @@ mod tests {
         drop(client);
         stop_mock_agent_uds(&mock_sock);
         let _ = mock_handle.join();
-        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
     /// R5 required test (P1-6; Seed QA R5 calibration for t02 case3 / t16):
@@ -14490,9 +14537,6 @@ mod tests {
         ShedItem, ShedReaper, request_has_lazy_body,
     };
 
-    /// Unique sequence for R10 serve-side socket directories.
-    static R10_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
     /// Poll a caller-owned [`ConnectionInFlight`] count until it reaches `want`
     /// or `timeout` elapses. Returns the final equality.
     fn r10_wait_count(
@@ -15309,7 +15353,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn r10_handle_stream_handoff_keeps_count_until_guarded_upgrade_drops() {
         use std::io::{BufRead as _, Read as _, Write as _};
-        use std::sync::atomic::Ordering;
 
         const ID: u64 = 9_007_001;
         // The mock agent UDS (`spawn_mock_agent_uds` / `mock_agent_get_reply`)
@@ -15320,15 +15363,7 @@ mod tests {
         const ATTACH_ADDRESS: &str = "t1";
         const BARRIER_KEY: &str = "cjEwLXQ1LWtleS0wMDAxMQ==";
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let sock_dir = std::env::temp_dir().join(format!(
-            "spawn-pr460-r10-t5-{}-{nanos}-{}",
-            std::process::id(),
-            R10_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&sock_dir).expect("create r10-t5 sock dir");
+        let sock_dir = short_uds_sock_dir("r10-t5");
         let mock_sock = sock_dir.join("hc.sock");
         let (mock_handle, _mock_state) = spawn_mock_agent_uds(&mock_sock);
 
@@ -15527,7 +15562,6 @@ mod tests {
         mock_handle
             .join()
             .expect("the r10-t5 mock agent UDS thread joined");
-        let _ = std::fs::remove_dir_all(&sock_dir);
         drop(server);
     }
 
@@ -19871,10 +19905,7 @@ mod tests {
 
     #[test]
     fn agent_http_endpoints_enforce_rbac_snapshot_and_action_validation() {
-        let sock_dir =
-            std::env::temp_dir().join(format!("spawn-serve-agent-http-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sock_dir);
-        std::fs::create_dir_all(&sock_dir).expect("create sock dir");
+        let sock_dir = short_uds_sock_dir("agent-http");
         let mock_sock = sock_dir.join("hc.sock");
         let (srv_handle, srv_state) = spawn_mock_agent_uds(&mock_sock);
 
@@ -19904,7 +19935,6 @@ mod tests {
 
         stop_mock_agent_uds(&mock_sock);
         srv_handle.join().expect("mock agent srv join");
-        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
     fn assert_agent_queue_http_viewer_rbac_and_errors(
@@ -20371,12 +20401,7 @@ mod tests {
 
     #[test]
     fn agent_queue_http_lifecycle_replay_and_viewer_rbac() {
-        let sock_dir = std::env::temp_dir().join(format!(
-            "spawn-serve-agent-queue-http-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&sock_dir);
-        std::fs::create_dir_all(&sock_dir).expect("create sock dir");
+        let sock_dir = short_uds_sock_dir("agent-queue-http");
         let mock_sock = sock_dir.join("hc.sock");
         let (srv_handle, srv_state) = spawn_mock_agent_uds(&mock_sock);
 
@@ -20427,7 +20452,6 @@ mod tests {
 
         stop_mock_agent_uds(&mock_sock);
         srv_handle.join().expect("mock agent srv join");
-        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
     /// Exchange a single HTTP request through `handle()` on the calling thread so

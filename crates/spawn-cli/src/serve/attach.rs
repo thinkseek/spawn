@@ -5459,6 +5459,56 @@ mod tests {
     /// frame the session sends is recorded as `(channel, kind, payload)`.
     static R6_MOCK_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// Private 0700 scratch directory under a short canonical root (`/tmp`
+    /// when it exists, else `std::env::temp_dir()`) so the mock herdr
+    /// socket stays under `SUN_LEN` even with a ~92-byte `TMPDIR`.
+    ///
+    /// Created atomically and exclusively (a predictable name already
+    /// present in the shared `/tmp`, symlink included, makes us retry with
+    /// a fresh sequence rather than reuse it) and removed by the RAII guard
+    /// on drop, including when the test panics before the manual cleanup.
+    struct R6Scratch(std::path::PathBuf);
+
+    impl R6Scratch {
+        fn create() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let root = if std::path::Path::new("/tmp").is_dir() {
+                std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::path::PathBuf::from("/tmp"))
+            } else {
+                std::env::temp_dir()
+            };
+            for _ in 0..32 {
+                let seq = R6_MOCK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = root.join(format!("sp-r6-{}-{seq}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        panic!("create the mock herdr scratch {}: {error}", dir.display())
+                    }
+                }
+            }
+            panic!(
+                "could not allocate a unique mock herdr scratch under {}",
+                root.display()
+            )
+        }
+    }
+
+    impl std::ops::Deref for R6Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for R6Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn r6_mock_wire_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(9 + payload.len());
         frame.extend_from_slice(&channel.to_le_bytes());
@@ -5484,7 +5534,7 @@ mod tests {
         after_reply: F,
     ) -> (
         std::path::PathBuf,
-        std::path::PathBuf,
+        R6Scratch,
         R6MockFrames,
         std::thread::JoinHandle<()>,
     )
@@ -5493,10 +5543,15 @@ mod tests {
     {
         use std::os::unix::net::UnixListener;
 
-        let seq = R6_MOCK_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pr460-r6-herdr-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create mock herdr dir");
+        // The RAII guard exists before the listener binds, so a panic during
+        // setup can never leak the scratch directory in the shared /tmp.
+        let dir = R6Scratch::create();
         let sock_path = dir.join("herdr.sock");
+        assert!(
+            sock_path.as_os_str().len() < 100,
+            "mock herdr socket path must stay under SUN_LEN: {}",
+            sock_path.display()
+        );
         let listener = UnixListener::bind(&sock_path).expect("bind mock herdr socket");
         let frames: R6MockFrames = Arc::new(Mutex::new(Vec::new()));
         let frames_for_thread = Arc::clone(&frames);
@@ -5601,7 +5656,7 @@ mod tests {
         frame: Vec<u8>,
         expected_kind: u8,
     ) -> (WsOut, R6FrameLog, R6FrameLog, u64, bool) {
-        let (sock_path, dir, recorded, mock) = spawn_r6_mock_herdr(r6_mock_read_until_eof);
+        let (sock_path, _dir, recorded, mock) = spawn_r6_mock_herdr(r6_mock_read_until_eof);
         let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
             .expect("open observe session to mock herdr");
         let mut decoder = WsDecoder::new(frame).expect("client frame fits decoder cap");
@@ -5655,7 +5710,6 @@ mod tests {
         drop(herdr);
         mock.join().expect("mock herdr thread");
         let all_frames = recorded.lock().expect("recorded frames").clone();
-        std::fs::remove_dir_all(dir).expect("remove mock herdr dir");
         (out, pre_drop, all_frames, pending_ack, close_sent)
     }
 
@@ -5710,7 +5764,7 @@ mod tests {
 
         // Mock core records the session's CLOSE wire frame and holds its end
         // until the half-close path has flushed it.
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
 
         let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
             .expect("HerdrAttachStream::open against mock core");
@@ -5779,7 +5833,6 @@ mod tests {
 
         drop(herdr);
         mock.join().expect("mock herdr thread joined");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5792,7 +5845,7 @@ mod tests {
         // never-flushed queue by the R4 teardown contract).
         let ready_seen = Arc::new(AtomicBool::new(false));
         let ready_seen_mock = Arc::clone(&ready_seen);
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(move |_conn, _frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(move |_conn, _frames| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !ready_seen_mock.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
@@ -5873,7 +5926,6 @@ mod tests {
         drop(mock_frames);
         drop(herdr);
         mock.join().expect("mock herdr thread joined");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reader that always fails, for the ticket body error classification.
@@ -6254,7 +6306,7 @@ mod tests {
         // frame is a terminal event, not a truncation point. The browser must
         // observe ready(TEXT) -> "final output"(BINARY) -> 1000 Close with
         // an empty reason, in that order, with the Close as the final bytes.
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             conn.write_all(&r6_mock_wire_frame(7, 0, b"final output"))
                 .expect("mock writes final Data frame");
             conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
@@ -6333,7 +6385,6 @@ mod tests {
             "the session must queue a channel-7 WIRE_CLOSE: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6345,7 +6396,7 @@ mod tests {
         // PreserveQueued EOF arm must retain the never-flushed ready frame
         // and order the 1000 Close carrying "terminal connection closed"
         // after it (the R4 Truncate contract would have dropped the queue).
-        let (sock_path, dir, _mock_frames, mock) = spawn_r6_mock_herdr(|_conn, _frames| {
+        let (sock_path, _dir, _mock_frames, mock) = spawn_r6_mock_herdr(|_conn, _frames| {
             // No further frames: returning drops the mock UnixStream,
             // delivering a clean EOF to the session.
         });
@@ -6408,7 +6459,6 @@ mod tests {
 
         drop(herdr);
         mock.join().expect("mock herdr thread joined");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6427,7 +6477,7 @@ mod tests {
         let release_reader = Arc::new(AtomicBool::new(false));
         let release_for_fin = Arc::clone(&release_reader);
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(move |conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(move |conn, frames| {
             let payload = vec![0xAB_u8; PAYLOAD_LEN];
             conn.write_all(&r6_mock_wire_frame(7, 0, &payload))
                 .expect("mock writes the 2 MiB Data frame");
@@ -6567,7 +6617,6 @@ mod tests {
             "the plain-FIN arm must queue a channel-7 WIRE_CLOSE: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R7 P2-9: the #444 server-error route attribution captured on the
@@ -6641,7 +6690,7 @@ mod tests {
         ] {
             // A real mock herdr backs the ActiveSession even though the
             // refusal returns before any herdr frame is exchanged.
-            let (sock_path, herdr_dir, _mock_frames, mock) =
+            let (sock_path, _herdr_dir, _mock_frames, mock) =
                 spawn_r6_mock_herdr(|_conn, _frames| {});
             let herdr = HerdrAttachStream::open(&sock_path, ":address", 80, 24)
                 .expect("open the mock herdr for the route-scope case");
@@ -6713,7 +6762,6 @@ mod tests {
             );
 
             mock.join().expect("route-case mock herdr thread joined");
-            let _ = std::fs::remove_dir_all(&herdr_dir);
         }
 
         spawn_core::server_error::flush_sink();
@@ -6856,7 +6904,7 @@ mod tests {
         const PAYLOAD_LEN: usize = 1024 * 1024;
         const PATTERN: u8 = 0xCD;
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             conn.write_all(&r6_mock_wire_frame(7, 0, &vec![PATTERN; PAYLOAD_LEN]))
                 .expect("mock writes the 1 MiB Data frame");
             conn.flush().expect("mock flushes the big Data frame");
@@ -7009,7 +7057,6 @@ mod tests {
             "the Herdr Close arm must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R8 P2-2: the canonical parameterized route templates must attribute
@@ -7142,7 +7189,7 @@ mod tests {
                     "server is draining; reconnect to resume observe",
                 ),
             ] {
-                let (sock_path, herdr_dir, _mock_frames, mock) =
+                let (sock_path, _herdr_dir, _mock_frames, mock) =
                     spawn_r6_mock_herdr(|_conn, _frames| {});
                 let herdr = HerdrAttachStream::open(&sock_path, address, 80, 24)
                     .expect("open the mock herdr for the R8 stream-route case");
@@ -7201,7 +7248,6 @@ mod tests {
                 );
 
                 mock.join().expect("R8 route-case mock herdr thread joined");
-                let _ = std::fs::remove_dir_all(&herdr_dir);
             }
         }
 
@@ -7447,7 +7493,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             // The herdr side closes immediately: the session translates the
             // channel-7 WIRE_CLOSE into the preserved empty-reason 1000
             // Close as its terminal WS frame.
@@ -7627,7 +7673,6 @@ mod tests {
             "the session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- PR #460 R10 F3: close-checkpoint precedence + linger reset teeth --
@@ -7835,7 +7880,7 @@ mod tests {
     fn r10_run_session_expired_principal_resets_socket_with_linger_zero() {
         use std::net::TcpListener;
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
                 .expect("mock writes the empty Herdr Close");
             conn.flush().expect("mock flushes the Herdr Close");
@@ -7900,7 +7945,6 @@ mod tests {
             "expire_session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R10 F5 timed-precedence tooth: the mock herdr immediately sends its
@@ -7917,7 +7961,7 @@ mod tests {
     fn r10_run_session_principal_deadline_precedes_close_grace_and_resets() {
         use std::net::TcpListener;
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             conn.write_all(&r6_mock_wire_frame(7, 2, &[]))
                 .expect("mock writes the empty Herdr Close");
             conn.flush().expect("mock flushes the Herdr Close");
@@ -7994,7 +8038,6 @@ mod tests {
             "expire_session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Walk server→client (unmasked) WebSocket frames, returning
@@ -8068,7 +8111,7 @@ mod tests {
     fn r13_f4_near_cap_legal_prefix_then_live_burst_close_is_clean() {
         use std::net::{Shutdown, TcpListener};
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
         let mut herdr = HerdrAttachStream::open(&sock_path, "t1", 80, 24)
             .expect("HerdrAttachStream::open against mock core");
 
@@ -8182,7 +8225,6 @@ mod tests {
 
         drop(herdr);
         mock.join().expect("mock herdr thread joined");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reader that yields `partial` bytes (< the drain cap) and then fails
@@ -8476,7 +8518,7 @@ mod tests {
     fn r15_run_session_fatal_unmasked_frame_exits_fast_with_1002() {
         use std::net::{Shutdown, TcpListener};
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(r6_mock_read_until_close);
 
         let mut herdr = HerdrAttachStream::open(&sock_path, "r15-a", 80, 24)
             .expect("HerdrAttachStream::open against R15-a mock");
@@ -8573,7 +8615,6 @@ mod tests {
             "the session must queue a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R15-3 tooth (b): the session has already sent the herdr-initiated
@@ -8588,7 +8629,7 @@ mod tests {
     fn r15_run_session_closing_1000_then_malformed_bytes_single_close_fast() {
         use std::net::TcpListener;
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             // The herdr side closes gracefully immediately after the
             // handshake: the session translates the channel-7 WIRE_CLOSE into
             // the preserved empty-reason 1000 Close and arms wait_echo.
@@ -8685,7 +8726,6 @@ mod tests {
              {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ───────────── R16-1: orderly TCP teardown after fatal abort ─────────────
@@ -8764,7 +8804,7 @@ mod tests {
 
         const MARKER: &[u8] = b"R16-T1-QUEUED-DATA-BEFORE-1002-0001";
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             conn.write_all(&r6_mock_wire_frame(7, 0, MARKER))
                 .expect("mock writes the queued channel-7 Data marker");
             conn.flush().expect("mock flushes the queued Data");
@@ -8910,7 +8950,6 @@ mod tests {
             "the session must record a channel-7 WIRE_CLOSE back to the mock: {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R16-1 tooth (b), R17-2 hardened: ≥128 KiB of queued Data frames and
@@ -8927,7 +8966,7 @@ mod tests {
     fn r16_run_session_128k_data_preserved_1000_then_64k_malformed_strict_eof() {
         use std::net::TcpListener;
 
-        let (sock_path, dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
+        let (sock_path, _dir, mock_frames, mock) = spawn_r6_mock_herdr(|conn, frames| {
             // 128 KiB of channel-7 Data (the session fragments it into eight
             // 16 KiB WS continuation frames), THEN the empty herdr Close that
             // becomes the preserved empty-reason 1000.
@@ -9076,7 +9115,6 @@ mod tests {
              {recorded:?}"
         );
         drop(recorded);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R16-1 tooth (c), R17-3 hardened: the direct drain helper discards into
