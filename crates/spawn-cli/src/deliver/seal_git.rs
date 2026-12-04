@@ -1180,8 +1180,16 @@ pub(crate) fn remote_report(
     // the lists read through it are errors a later pass tries again.
     let cas = match &opened {
         Ok(cas) => ContextAccess::Open(cas),
+        // Nothing at all at the configured path (never followed: a
+        // dangling symlink, or a path that cannot be read, is a store
+        // that is there and did not open).
         Err(why) => match context_dir(root) {
-            Ok(dir) if !dir.exists() => ContextAccess::Absent,
+            Ok(dir)
+                if matches!(std::fs::symlink_metadata(&dir),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                ContextAccess::Absent
+            }
             _ => ContextAccess::Unopened(why.as_str()),
         },
     };
