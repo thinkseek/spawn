@@ -79,6 +79,14 @@ pub(crate) struct Settings {
     /// How long a delivered task may stay silent without engine output before
     /// `task_stalled` fires (0: never checked).
     pub(crate) task_stalled_ms: i64,
+    /// How long a task may stay in `revise` with no new `task.delivered`
+    /// (the worker's rework) before `task_revise_stalled` fires
+    /// (`SPAWN_GATE_REVISE_STALL_SECS`, default 3600 s; 0: never checked).
+    pub(crate) revise_stall_ms: i64,
+    /// How long a task may stay `reported` with no gate start (it is still
+    /// waiting for its gate) before `task_gate_wait_stalled` fires
+    /// (`SPAWN_GATE_REPORTED_STALL_SECS`, default 900 s; 0: never checked).
+    pub(crate) reported_stall_ms: i64,
     /// How long a `server_error` shape must have no new spool record before
     /// its alert clears by silence (`SPAWN_ALERT_SERVER_ERROR_QUIET_SECS`,
     /// default 1800 s).
@@ -189,6 +197,8 @@ impl Settings {
             stuck_idle_dwell_ms: secs("SPAWN_ALERT_STUCK_IDLE_DWELL_SECS", 60, &mut warnings),
             stuck_quiet_dwell_ms: secs("SPAWN_ALERT_STUCK_QUIET_DWELL_SECS", 180, &mut warnings),
             task_stalled_ms: secs("SPAWN_ALERT_TASK_STALLED_SECS", 1200, &mut warnings),
+            revise_stall_ms: secs("SPAWN_GATE_REVISE_STALL_SECS", 3600, &mut warnings),
+            reported_stall_ms: secs("SPAWN_GATE_REPORTED_STALL_SECS", 900, &mut warnings),
             server_error_quiet_ms: secs("SPAWN_ALERT_SERVER_ERROR_QUIET_SECS", 1800, &mut warnings),
             // The one resolver shared with the writer bootstrap
             // (`install_default`): trimmed `SPAWN_SERVER_ERRORS_LOG` or the

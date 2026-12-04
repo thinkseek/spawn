@@ -124,6 +124,11 @@ impl Monitor {
             .as_i64()
             .unwrap_or_else(|| store.now_ms().unwrap_or_default());
         self.seed_mirror(&mirror);
+        // The mirror has the folded state but no state-entry time; rebuild
+        // the two stall watches' `since` fields from the control stream so a
+        // restarted loop still alerts on a task already stalled (the
+        // watchdog-1204 loops ended only at a deploy/restart).
+        self.seed_task_stall_since(store)?;
         let rows = store.alert_rows().map_err(|error| error.to_string())?;
         self.seed_rows(&rows["rows"]);
         self.seed_stuck_ended(store)?;
@@ -314,8 +319,47 @@ impl Monitor {
                     assigned_event: task["assigned_event"].as_i64(),
                     assigned_at: task["assigned_at_ms"].as_i64().unwrap_or_default(),
                     agent_free: task["agent_free"].as_bool().unwrap_or(true),
+                    // Filled by [`Monitor::seed_task_stall_since`] from the
+                    // control stream for tasks currently in revise/reported;
+                    // None means the entry time is unknown, and the stall
+                    // bounds neither fire nor clear on that uncertainty.
+                    revise_since_ms: None,
+                    reported_since_ms: None,
                 },
             );
         }
+    }
+
+    /// Fill the stall watches' state-entry times from `TASK_STALL_SINCE`.
+    /// Only a timing that describes the state the mirror folded is adopted:
+    /// a commit racing the two start reads is folded on the first control
+    /// pass, which sets the same fields from the record itself.
+    fn seed_task_stall_since(&mut self, store: &PostgresStore) -> Result<(), String> {
+        let rows = store
+            .alert_task_stall_since()
+            .map_err(|error| error.to_string())?;
+        for row in rows.as_array().into_iter().flatten() {
+            let Some(id) = row["task_id"].as_i64() else {
+                continue;
+            };
+            let Some(state) = row["state"].as_str() else {
+                continue;
+            };
+            let Some(since) = row["since_ms"].as_i64() else {
+                continue;
+            };
+            let Some(task) = self.tasks.get_mut(&id) else {
+                continue;
+            };
+            if task.state.as_deref() != Some(state) {
+                continue;
+            }
+            match state {
+                "revise" => task.revise_since_ms = Some(since),
+                "reported" => task.reported_since_ms = Some(since),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
