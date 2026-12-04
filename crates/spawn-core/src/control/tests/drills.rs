@@ -165,6 +165,41 @@ fn only_a_pass_without_a_reason_or_a_failure_with_one_is_a_drill_outcome() {
     }
 }
 
+/// R3 (PR #525): the controller-less unrestorable record carries the run
+/// start (`run`) so the alert fold can order overlapping runs. With the
+/// six controller identity/tree fields still absent it must read as
+/// `Unrestorable` and round-trip unchanged; a passed run-only record is
+/// still refused (a pass names a compared controller).
+#[test]
+fn a_controllerless_unrestorable_record_may_carry_only_run() {
+    let mut wire = json!({"type": "backup.drilled.controllers", "ok": false,
+        "reason": "the backup cannot be restored: decryption failed",
+        "bundle": "bundle-x", "bundle_event_id": 15556, "mismatches": 0,
+        "duration_ms": 5000});
+    wire["run"] = json!(2_000);
+    let record =
+        ControlRecord::from_value_strict(&wire).unwrap_or_else(|error| panic!("{wire}: {error}"));
+    assert_eq!(record.to_value().expect("serializes"), wire, "round trip");
+    match &record {
+        ControlRecord::BackupDrilledControllers(r) => match r.outcome().expect("reads") {
+            ControllersDrillOutcome::Unrestorable { reason } => {
+                assert_eq!(reason, "the backup cannot be restored: decryption failed");
+            }
+            ControllersDrillOutcome::Compared { .. } => {
+                panic!("expected the controller-less record to read Unrestorable")
+            }
+        },
+        other => panic!("not a controllers record: {other:?}"),
+    }
+    let mut passed = wire.clone();
+    passed["ok"] = json!(true);
+    passed["reason"] = json!("");
+    assert!(
+        ControlRecord::from_value_strict(&passed).is_err(),
+        "a passed controllers record with no controller fields is refused: {passed}"
+    );
+}
+
 /// A controllers record either names every field of the controller it
 /// compared, or none (a failed run that could not restore the backup):
 /// one field short, an empty controller, a `current` that is no object

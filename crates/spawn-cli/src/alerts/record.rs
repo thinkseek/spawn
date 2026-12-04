@@ -16,6 +16,18 @@ use super::state::{Event, Monitor, Row};
 /// is decided, `now`) is taken at or after the alert's reading, or its
 /// firing.
 pub(super) fn after(row: &Row, evidence: &Value, now: i64) -> bool {
+    // R3 (Codex High CR R1): overlapping controller runs are buffered and
+    // flushed out of run order, so an older run's clear can carry a HIGHER
+    // control event id than the newer-run failure it would clear. The run
+    // start is persisted in both alert evidences (`spawn_alerts.evidence`),
+    // so this guard also survives a restart replay. A clear from an older
+    // run never admits, even when its event_id is larger; equal/absent runs
+    // fall through to the event-id rule below (legacy records have no run).
+    if let (Some(by_run), Some(on_run)) = (evidence["run"].as_i64(), row.evidence["run"].as_i64())
+        && by_run < on_run
+    {
+        return false;
+    }
     if let (Some(by), Some(on)) = (
         evidence["event_id"].as_i64(),
         row.evidence["event_id"].as_i64(),

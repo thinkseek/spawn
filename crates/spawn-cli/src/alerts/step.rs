@@ -203,6 +203,16 @@ impl Monitor {
             }
             "backup.dumped" | "backup.bundled" => self.backup_record(event_id, at_ms, record, out),
             "backup.verified" => self.verified_record(event_id, record, out),
+            // The restore drills' verdicts (objective 198/199 and the
+            // missions/transcripts/sync drills) share the `drill_failed`
+            // kind and its per-occurrence key; the handler scopes the
+            // subject to the controller or the drilled resource. Before
+            // PR #523 these four types fell through `_ => {}` and a red
+            // controllers drill reached neither alerts nor Home.
+            "backup.drilled.controllers"
+            | "backup.drilled.missions"
+            | "backup.drilled.transcripts"
+            | "backup.drilled.sync" => self.drilled_record(event_id, record, out),
             "deploy.finished" => self.deploy_record(event_id, record, out),
             "execution.interrupted" | "execution.cleared" => {
                 self.auth_record(event_id, record, out);

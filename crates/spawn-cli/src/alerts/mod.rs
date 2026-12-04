@@ -348,8 +348,19 @@
 //! - `backup_budget`, `r2`, key `backup_budget:<its record>`: a `backup.*`
 //!   record with `over_alert` true (031) while none is open; clears at the
 //!   first later one with `over_alert` false.
-//! - `drill_failed`, `drill`, key `drill_failed:<its record>`: a
-//!   `backup.verified` with `ok` false; clears at the next with `ok` true.
+//! - `drill_failed`, subject `drill` for `backup.verified`, the controller
+//!   name for a `backup.drilled.controllers` record that names one, the
+//!   resource suffix (`missions`, `transcripts`, `sync`) for the flat
+//!   `backup.drilled.*` drills, and `controllers` for the controller-less
+//!   record a controllers run writes when its backup cannot be restored;
+//!   key `drill_failed:<its record>`: any of those drill records with
+//!   `ok` false, carrying the writer's `failure_category` and the reason
+//!   summary in evidence/text. Clears at the next `ok` true record for the
+//!   same subject; any per-controller record also clears a run-level
+//!   `controllers` open, since reaching the per-controller loop means the
+//!   run restored its bundle. Before PR #523 the four `backup.drilled.*`
+//!   types were discarded by the feed's catch-all arm, so a controllers
+//!   drill red for 40 hours reached neither alerts nor Home.
 //! - `deploy_failed`, `deploy`, key `deploy_failed:<its record>`: a
 //!   `deploy.finished` with `ok` false (deploy/deploy.sh, #54), while none
 //!   is open; clears at the next with `ok` true, from any deploy. A deploy
