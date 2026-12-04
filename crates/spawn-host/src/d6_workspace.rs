@@ -928,13 +928,24 @@ impl<L: RefLedger> D6Workspace<L> {
             .list_refs(Some(self.project.as_str()))
             .map_err(map_store_err)?;
         let mut roots: Vec<Digest> = refs.into_iter().map(|row| row.snapshot).collect();
-        for oid in self.mirror_ref_oids()? {
-            if let Some(row) = self
+        let project_tracked = !roots.is_empty()
+            || self
                 .ledger
-                .get_snapshot_by_oid(&oid)
+                .list_projects()
                 .map_err(map_store_err)?
-            {
-                roots.push(row.id);
+                .iter()
+                .any(|project| project == self.project.as_str());
+        // Keep authorization symmetric with `run_persistent_gc_for_ledger`:
+        // an entirely untracked mirror directory is not a source of roots.
+        if project_tracked {
+            for oid in self.mirror_ref_oids()? {
+                if let Some(row) = self
+                    .ledger
+                    .get_snapshot_by_oid(&oid)
+                    .map_err(map_store_err)?
+                {
+                    roots.push(row.id);
+                }
             }
         }
         self.walk_to(&roots, target)

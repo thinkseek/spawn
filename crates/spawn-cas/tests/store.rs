@@ -2,7 +2,7 @@
 //! package (its `cas_test.go`, case for case), verification, pins, and LRU GC.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use spawn_cas::{
-    Algo, CAS_MARKER, CasError, Digest, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_DATA, OnDamage,
-    Quotas, Store, TMP_MAX_AGE, default_quotas, is_valid_name, sha256_of,
+    Algo, CAS_MARKER, CHUNK_MAX, CasError, Digest, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_DATA,
+    OnDamage, Quotas, Store, TMP_MAX_AGE, default_quotas, is_valid_name, sha256_of,
 };
 
 /// A fresh directory under the temporary directory, removed on drop.
@@ -968,4 +968,135 @@ fn read_with_bounded_fd_liveness_and_rename_race() {
         final_identity, new_identity,
         "guard must not unlink the replacement inode"
     );
+}
+
+#[test]
+fn stream_blob_repairs_sparse_256_mib_oversized_whole_object() {
+    let scratch = Scratch::new("r8-sparse-whole");
+    let store = Store::open(scratch.join("cas")).expect("open cas");
+    let payload = b"r8 sparse whole-object prefix".to_vec();
+    let digest = sha256_of(&payload);
+    store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("initial install");
+    let path = store.object_path(&digest);
+
+    let mut permissions = fs::metadata(&path).expect("object metadata").permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&path, permissions).expect("make object writable");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open sparse whole object");
+    file.set_len(256 * 1024 * 1024)
+        .expect("extend whole object to 256 MiB");
+    drop(file);
+    assert_eq!(
+        fs::metadata(&path).expect("sparse metadata").len(),
+        256 * 1024 * 1024
+    );
+
+    let error = store
+        .stream_blob(&digest, &mut io::sink())
+        .expect_err("sparse zero-extended object cannot match its digest");
+    assert!(
+        matches!(error, CasError::Mismatch { .. }),
+        "constant-memory verification must reach the hash mismatch, got {error:?}"
+    );
+    assert!(
+        !path.exists(),
+        "the mismatching oversized object must be removed by inode identity"
+    );
+
+    let (_, stored) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("repair after streaming mismatch");
+    assert!(stored, "repair must install the original small object");
+    assert_eq!(store.read(&digest).expect("repaired object"), payload);
+    assert_eq!(
+        fs::metadata(&path).expect("repaired size").len(),
+        payload.len() as u64
+    );
+}
+
+#[test]
+fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
+    let scratch = Scratch::new("r8-stream-inode-race");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let original = vec![0x6d; CHUNK_MAX + 4097];
+    let digest = sha256_of(&original);
+    store
+        .put_or_repair_bytes(NS_DATA, &original)
+        .expect("initial install");
+    let object_path = store.object_path(&digest);
+
+    let mut permissions = fs::metadata(&object_path)
+        .expect("object metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&object_path, permissions).expect("make object writable");
+    let mut damaged = original.clone();
+    damaged[0] ^= 0xff;
+    fs::write(&object_path, &damaged).expect("corrupt oversized object in place");
+    let old_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("old inode meta");
+        (meta.dev(), meta.ino())
+    };
+
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("test holds exclusive repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
+
+    let reader_store = Arc::clone(&store);
+    let reader_digest = digest.clone();
+    let reader =
+        std::thread::spawn(move || reader_store.stream_blob(&reader_digest, &mut io::sink()));
+    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+
+    let replacement = original.clone();
+    let (mut staged_file, staged_path) = store
+        .temp_file("r8-stream-race-repair")
+        .expect("stage replacement");
+    staged_file
+        .write_all(&replacement)
+        .and_then(|()| staged_file.flush())
+        .and_then(|()| staged_file.sync_all())
+        .and_then(|()| staged_file.set_permissions(fs::Permissions::from_mode(0o444)))
+        .expect("write staged replacement");
+    drop(staged_file);
+    fs::rename(&staged_path, &object_path).expect("racing repair rename");
+    if let Some(parent) = object_path.parent() {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .expect("fsync object shard");
+    }
+    let new_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("new inode meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(old_identity, new_identity);
+
+    drop(test_lock);
+    let result = reader.join().expect("reader thread joined");
+    assert!(
+        matches!(result, Err(CasError::Mismatch { .. })),
+        "stale stream must report its original mismatch, got {result:?}"
+    );
+    let copied = store
+        .stream_blob(&digest, &mut io::sink())
+        .expect("valid oversized replacement streams");
+    assert_eq!(copied, replacement.len() as u64);
+    let final_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("final inode meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(final_identity, new_identity, "replacement must survive");
 }

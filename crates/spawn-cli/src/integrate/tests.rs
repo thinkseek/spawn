@@ -4642,9 +4642,11 @@ fn judge_sync_tracks_tip_when_ancestor_is_another_projects_snapshot() {
         .expect("A row exists");
     assert_eq!(a_row.project, "other-project");
 
-    // The project identifier is the mirror path in production, so this also
-    // exercises the direct-ref roots used by project_authorizes.
+    // The project identifier is the mirror path in production. Seed its main
+    // root explicitly: an otherwise untracked mirror directory grants no
+    // authority merely because Git refs exist on disk.
     let local = local_d6_for_project(&store, &root, &mirror_s);
+    seed_mirror_project_main_ref(local.d6_workspace(), &main);
     assert!(matches!(
         super::Judge::lookup_d6_snapshot(local.d6_workspace(), &main).expect("lookup main"),
         super::D6SnapshotLookup::Found(_)
@@ -5862,6 +5864,7 @@ fn corrupt_worker_chunk<L: spawn_host::RefLedger>(
     d6: &spawn_host::D6Workspace<L>,
     row: &spawn_host::LedgerSnapshot,
     oversized: bool,
+    later: bool,
 ) -> (spawn_cas::Digest, spawn_cas::Digest) {
     let leaves = d6.store().flatten_tree(&row.tree).expect("flatten worker");
     let blob = leaves
@@ -5873,11 +5876,17 @@ fn corrupt_worker_chunk<L: spawn_host::RefLedger>(
         .cas()
         .read_chunk_index(&blob)
         .expect("read blob chunk index");
-    let chunk = index
-        .chunks
-        .iter()
-        .find(|chunk| chunk.len > 1)
-        .expect("corruptible chunk");
+    let first_id = &index.chunks[0].id;
+    let chunk = if later {
+        index
+            .chunks
+            .iter()
+            .rev()
+            .find(|chunk| chunk.len > 1 && &chunk.id != first_id)
+    } else {
+        index.chunks.iter().find(|chunk| chunk.len > 1)
+    }
+    .expect("corruptible chunk");
     let path = d6.store().cas().object_path(&chunk.id);
     let mut damaged = std::fs::read(&path).expect("read original chunk");
     assert_eq!(damaged.len(), chunk.len as usize);
@@ -5891,6 +5900,29 @@ fn corrupt_worker_chunk<L: spawn_host::RefLedger>(
     (blob, chunk.id.clone())
 }
 
+fn damage_worker_blob_for_repair<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    row: &spawn_host::LedgerSnapshot,
+    oversized: bool,
+    missing_index: bool,
+    missing_first: bool,
+) -> (spawn_cas::Digest, spawn_cas::Digest) {
+    let (blob, corrupt_chunk) = corrupt_worker_chunk(d6, row, oversized, missing_first);
+    if missing_first {
+        let index = d6
+            .store()
+            .cas()
+            .read_chunk_index(&blob)
+            .expect("read index before removing first chunk");
+        let first = index.chunks.first().expect("first chunk");
+        std::fs::remove_file(d6.store().cas().object_path(&first.id)).expect("remove first chunk");
+    }
+    if missing_index {
+        std::fs::remove_file(d6.store().cas().chunk_index_path(&blob)).expect("remove chunk index");
+    }
+    (blob, corrupt_chunk)
+}
+
 #[test]
 fn judge_repairs_corrupt_chunked_blob_from_git() {
     let mut bytes = vec![0_u8; 5 * 1024 * 1024 + 123];
@@ -5902,9 +5934,14 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
         *byte = random.to_le_bytes()[0];
     }
 
-    for oversized in [false, true] {
-        let label = if oversized { "oversized" } else { "flipped" };
-        let tag = format!("d6-judge-chunk-{label}-{}", fastrand_name());
+    for (case, oversized, missing_index, missing_first) in [
+        ("flipped", false, false, false),
+        ("oversized", true, false, false),
+        ("missing-index-flipped", false, true, false),
+        ("missing-index-oversized", true, true, false),
+        ("missing-first-corrupt-later", false, false, true),
+    ] {
+        let tag = format!("d6-judge-chunk-{case}-{}", fastrand_name());
         let (base, source, root, mirror, store) = world(&tag);
         let mirror_s = mirror.to_string_lossy().into_owned();
         let main_hex =
@@ -5913,6 +5950,7 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
         let (worker_hex, tracking_ref) = fetch_large_blob_worker(&base, &source, &mirror, &bytes);
         let local = local_d6_for_project(&store, &root, &mirror_s);
         let d6 = local.d6_workspace();
+        seed_mirror_project_main_ref(d6, &main_hex);
 
         super::Judge::sync_judge_main_into_d6(
             d6,
@@ -5928,10 +5966,11 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
             .get_snapshot_by_oid(&worker_oid)
             .expect("read worker row")
             .expect("worker row exists");
-        let (blob, corrupt_chunk) = corrupt_worker_chunk(d6, &row, oversized);
+        let (blob, corrupt_chunk) =
+            damage_worker_blob_for_repair(d6, &row, oversized, missing_index, missing_first);
         assert!(
             d6.store().cas().verify_stored_chunk_index(&blob).is_err(),
-            "{label}: damaged chunk must fail verification"
+            "{case}: damaged chunk must fail verification"
         );
         let missing = d6
             .store()
@@ -5941,11 +5980,14 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
                 &mut spawn_host::VerifiedCasObjects::default(),
             )
             .expect("inspect and repair damaged chunk");
-        assert_eq!(missing.as_ref(), Some(&blob), "{label}: blob is repairable");
-        assert!(
-            !d6.store().cas().has(&corrupt_chunk),
-            "{label}: judge verification must unlink the corrupt chunk"
-        );
+        assert_eq!(missing.as_ref(), Some(&blob), "{case}: blob is repairable");
+        if oversized {
+            assert!(
+                d6.store().cas().has(&corrupt_chunk),
+                "{case}: verification must not unlink an oversized chunk by pathname; \
+                 reimport repairs it by content identity"
+            );
+        }
 
         super::Judge::sync_judge_main_into_d6(
             d6,
@@ -5954,15 +5996,23 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
             Some(&worker_hex),
             Some(&tracking_ref),
         )
-        .unwrap_or_else(|error| panic!("{label}: judge chunk repair failed: {error}"));
+        .unwrap_or_else(|error| panic!("{case}: judge chunk repair failed: {error}"));
         assert_eq!(
             d6.store()
                 .cas()
                 .read_blob(&blob)
                 .expect("intact repaired blob"),
             bytes,
-            "{label}: repaired bytes must match the Git file"
+            "{case}: repaired bytes must match the Git file"
         );
+        assert!(
+            d6.store().cas().has(&corrupt_chunk),
+            "{case}: first reimport must install the expected chunk inode"
+        );
+        d6.store()
+            .cas()
+            .verify_stored_chunk_index(&blob)
+            .unwrap_or_else(|error| panic!("{case}: repaired index must verify: {error}"));
         super::Judge::sync_judge_main_into_d6(
             d6,
             &mirror,
@@ -5972,6 +6022,206 @@ fn judge_repairs_corrupt_chunked_blob_from_git() {
         )
         .expect("retry after chunk repair");
         assert_d6_snapshot_complete(d6, &worker_hex);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+fn native_tag_only_project_mirror(
+    base: &std::path::Path,
+    store: &TestD6Store,
+    pair: &NativeJudgePair,
+) -> std::path::PathBuf {
+    use crate::sources::test_git as git;
+
+    let mirror = base.join(format!("independent-project-b-{}", fastrand_name()));
+    let tracking_ref = format!("refs/spawn-integrate/r8_cross_project_{}", fastrand_name());
+    spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            store.store(),
+            Some(store.ledger().as_ref()),
+            &mirror,
+            &[spawn_host::BorderRefTarget {
+                git_ref: tracking_ref.clone(),
+                snapshot: pair.worker_snapshot.clone(),
+            }],
+        )
+        .expect("export native A/B into independent project B");
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let worker_hex = pair.worker_git_oid.to_hex();
+    git(&["--git-dir", &mirror_s, "tag", "native-root", &worker_hex])
+        .expect("tag worker B in independent mirror");
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", &tracking_ref])
+        .expect("leave only the native tag as B's Git root");
+    mirror
+}
+
+fn record_project_b_tracker(
+    store: &TestD6Store,
+    main_row: &spawn_host::LedgerSnapshot,
+    project_b: &str,
+) -> spawn_cas::Digest {
+    use spawn_host::RefLedger as _;
+
+    let tree = native_test_tree_with_file(
+        store.store(),
+        &main_row.tree,
+        b"project-b-tracked.txt",
+        b"project B is visible in list_projects\n",
+    );
+    let (snapshot, git_oid) = put_native_test_commit(
+        store.store(),
+        tree.clone(),
+        vec![main_row.id.clone()],
+        &[main_row.git_oid],
+        "project B tracker",
+        1_700_000_300_000,
+    );
+    store
+        .ledger()
+        .record_snapshot(
+            &snapshot,
+            &git_oid,
+            &tree,
+            std::slice::from_ref(&main_row.id),
+            project_b,
+            1_700_000_300_000,
+        )
+        .expect("record a snapshot owned by B");
+    snapshot
+}
+
+#[test]
+fn judge_untracked_mirror_tags_do_not_authorize_or_gc_root_native_ancestors() {
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-untracked-b-{}", fastrand_name());
+    let (base, _source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_row = store
+        .main_snapshot()
+        .expect("read main row")
+        .expect("main snapshot exists");
+    let pair = seed_native_judge_pair(&store, &main_row, &mirror_s);
+    let project_b = native_tag_only_project_mirror(&base, &store, &pair);
+    let project_b_s = project_b.to_string_lossy().into_owned();
+    let local_b = local_d6_for_project(&store, &root, &project_b_s);
+    let d6_b = local_b.d6_workspace();
+
+    assert!(
+        !d6_b
+            .ledger()
+            .list_projects()
+            .expect("list tracked projects")
+            .iter()
+            .any(|project| project == &project_b_s),
+        "B must start entirely untracked: no D6 refs or owned snapshot rows"
+    );
+    let ancestor_hex = pair.ancestor_git_oid.to_hex();
+    assert_eq!(
+        d6_b.try_resolve_authorized_snapshot(&ancestor_hex)
+            .expect("authorization check through untracked B"),
+        None,
+        "B's tag must not authorize another project's A while B is untracked"
+    );
+
+    run_test_persistent_gc(d6_b);
+    for (label, id) in [("A", &pair.ancestor_snapshot), ("B", &pair.worker_snapshot)] {
+        assert!(
+            !d6_b.store().cas().has(id),
+            "untracked B's tag must not root native {label} under persistent GC"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn judge_tracked_mirror_tags_authorize_and_gc_root_after_a_ref_disappears() {
+    use spawn_host::RefLedger as _;
+
+    for tracked_by_ref in [false, true] {
+        let label = if tracked_by_ref { "ref" } else { "snapshot" };
+        let tag = format!("d6-judge-tracked-b-{label}-{}", fastrand_name());
+        let (base, _source, root, mirror, store) = world(&tag);
+        let mirror_s = mirror.to_string_lossy().into_owned();
+        let main_row = store
+            .main_snapshot()
+            .expect("read main row")
+            .expect("main snapshot exists");
+        let pair = seed_native_judge_pair(&store, &main_row, &mirror_s);
+        let project_b = native_tag_only_project_mirror(&base, &store, &pair);
+        let project_b_s = project_b.to_string_lossy().into_owned();
+        let tracker = record_project_b_tracker(&store, &main_row, &project_b_s);
+
+        store
+            .ledger()
+            .cas_ref(
+                "other-project",
+                "refs/heads/native-a",
+                spawn_host::D6RefKind::Branch,
+                None,
+                &pair.ancestor_snapshot,
+                "give A a temporary own ref",
+            )
+            .expect("seed A's own ref");
+        if tracked_by_ref {
+            store
+                .ledger()
+                .land_main_ref(
+                    &project_b_s,
+                    "main",
+                    None,
+                    &tracker,
+                    None,
+                    "track B by a D6 main ref",
+                )
+                .expect("seed B's D6 main ref");
+        }
+
+        let local_b = local_d6_for_project(&store, &root, &project_b_s);
+        let d6_b = local_b.d6_workspace();
+        let retired = store
+            .ledger()
+            .0
+            .retire_project_refs("other-project", "R8: remove A's own ref")
+            .expect("retire A's ref");
+        assert_eq!(retired, 1, "A's temporary ref must disappear");
+        assert!(
+            d6_b.ledger()
+                .list_refs(Some("other-project"))
+                .expect("list A refs")
+                .is_empty(),
+            "A must have no own D6 ref before B's tag is the only root"
+        );
+        assert!(
+            d6_b.ledger()
+                .list_projects()
+                .expect("list tracked projects")
+                .iter()
+                .any(|project| project == &project_b_s),
+            "B must be tracked by {label}"
+        );
+
+        let ancestor_hex = pair.ancestor_git_oid.to_hex();
+        assert!(
+            d6_b.try_resolve_authorized_snapshot(&ancestor_hex)
+                .expect("authorization through tracked B")
+                .is_some(),
+            "tracked B ({label}) must authorize cross-project A through its native tag"
+        );
+        run_test_persistent_gc(d6_b);
+        let resolved_a = d6_b
+            .try_resolve_snapshot(&ancestor_hex)
+            .expect("read preserved native A envelope after GC");
+        assert!(
+            resolved_a.is_some(),
+            "tracked B ({label}) must preserve native v2 A after A's own ref disappears"
+        );
+        assert!(
+            d6_b.store().cas().has(&pair.worker_snapshot),
+            "tracked B ({label}) must preserve native v2 B through its tag"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
