@@ -88,6 +88,13 @@ pub(super) struct Task {
     pub(super) assigned_at: i64,
     /// Whether its agent holds no delivered or reported task.
     pub(super) agent_free: bool,
+    /// When the task entered `revise` (the rejection/conflict/send-back
+    /// record's time), for `task_revise_stalled`; cleared on any move out.
+    pub(super) revise_since_ms: Option<i64>,
+    /// When the task entered `reported` (its `task.reported` or a `stale`
+    /// gating back to reported), for `task_gate_wait_stalled`; host-fault
+    /// records leave the state and this untouched.
+    pub(super) reported_since_ms: Option<i64>,
 }
 
 /// A mission's five watched fields, as the fold would have them.

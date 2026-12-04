@@ -291,6 +291,10 @@ impl Monitor {
                 notice: false,
             });
         }
+        // Watchdog-1204 item 2: revise/reported stalls with no record
+        // movement; their dues are planned in `plan` so the loop wakes at
+        // the threshold.
+        self.task_stall_bounds(now, out);
         for (matched, pending) in &self.admitted {
             let due = pending.at_ms.saturating_add(self.settings.admission_ms);
             let key = format!("admission_wait:{}", pending.event_id);
@@ -383,6 +387,28 @@ impl Monitor {
                     task.assigned_at
                         .saturating_add(self.settings.undelivered_ms),
                 );
+            }
+        }
+        // The revise/reported stall bounds (alerts/tasks.rs): wake exactly at
+        // each episode's threshold while its fire key is not known yet.
+        for (id, task) in &self.tasks {
+            if let Some(since) = task.revise_since_ms
+                && self.settings.revise_stall_ms > 0
+                && task.state.as_deref() == Some("revise")
+                && !self
+                    .known
+                    .contains_key(&format!("task_revise_stalled:{id}:{since}"))
+            {
+                next = next.min(since.saturating_add(self.settings.revise_stall_ms));
+            }
+            if let Some(since) = task.reported_since_ms
+                && self.settings.reported_stall_ms > 0
+                && task.state.as_deref() == Some("reported")
+                && !self
+                    .known
+                    .contains_key(&format!("task_gate_wait_stalled:{id}:{since}"))
+            {
+                next = next.min(since.saturating_add(self.settings.reported_stall_ms));
             }
         }
         for pending in self.admitted.values() {

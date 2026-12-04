@@ -105,6 +105,25 @@
 //!   longer than `SPAWN_ALERT_UNDELIVERED_SECS` (default 300) while its
 //!   agent holds no delivered or reported task; clears at the record that
 //!   moves it.
+//! - `task_revise_stalled`, `task #<id>`, key
+//!   `task_revise_stalled:<task>:<the revise-entry record's at_ms>`: a task
+//!   in `revise` (a rejected/conflict/incompatible gate or a send-back) with
+//!   no new `task.delivered` (the worker's rework) for
+//!   `SPAWN_GATE_REVISE_STALL_SECS` (default 3600; 0 disables). This is the
+//!   loop the 2026-12-04 watchdog measurement found dark for hours: a
+//!   non-accepting verdict followed by no handoff. Clears when the task
+//!   leaves `revise`; a later re-entry starts a new episode keyed by the new
+//!   entry time. A paused or closed mission suppresses it.
+//! - `task_gate_wait_stalled`, `task #<id>`, key
+//!   `task_gate_wait_stalled:<task>:<the reported-entry record's at_ms>`: a
+//!   task in `reported` still waiting for its gate for
+//!   `SPAWN_GATE_REPORTED_STALL_SECS` (default 900; 0 disables). The
+//!   measured silent loops (a judging error recorded as nothing, or a
+//!   backoff no longer honoured) left the single gate slot burned with zero
+//!   gate starts for hours; host-fault verdicts leave the task `reported`
+//!   and do not re-time the episode. Clears when a verdict or another
+//!   record moves the task out of `reported`; a paused or closed mission
+//!   suppresses it.
 //! - `mission_halted`, `mission #<id>`, key
 //!   `mission_halted:<mission>:<its mission.halted event>`: clears at the
 //!   mission's `mission.resumed`.
