@@ -7,6 +7,8 @@
 //! A real database is required (`SPAWN_TEST_DATABASE_URL`); each case runs
 //! in a schema of its own.
 
+use std::time::{Duration, Instant};
+
 use postgres::error::SqlState;
 use serde_json::{Value, json};
 
@@ -555,10 +557,56 @@ fn execution_index(client: &mut postgres::Client, schema: &str) -> Option<(u32, 
         .map(|row| (row.get(0), row.get(1)))
 }
 
-/// An advisory lock, `pg_advisory_lock(<args>)`, held by an owner
-/// connection of its own in `schema` and released when dropped: a failed
-/// assertion's unwinding included, so a migration waiting on it never
-/// hangs the test.
+/// Poll interval bounds for [`acquire_held_lock`]: the same 25 ms start,
+/// doubling and 200 ms cap the product migration lock uses
+/// (`spawn_postgres::try_lock_until` and its `LOCK_PAUSES`).
+const HELD_LOCK_INITIAL_PAUSE: Duration = Duration::from_millis(25);
+const HELD_LOCK_MAX_PAUSE: Duration = Duration::from_millis(200);
+
+/// How long a holder lock may wait for a sibling test or migration before
+/// the helper fails loudly. The lock is always released within a test's
+/// own choreography; a timeout here means a real leak or ordering defect,
+/// not a slow machine.
+const HELD_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Acquire a session-level advisory lock through non-blocking
+/// `pg_try_advisory_lock(<args>)` polls with exponential backoff.
+///
+/// The previous blocking `select pg_advisory_lock(<args>)` left the waiting
+/// statement's implicit transaction open, so its virtual transaction id
+/// stayed visible while the backend queued on the advisory lock. A
+/// concurrent `CREATE INDEX CONCURRENTLY` run by the lock's holder waits
+/// for exactly that virtual transaction; the two waits close a deadlock
+/// ring (PostgreSQL E40P01) between this helper and a sibling test's real
+/// migration — observed twice in the check-tests gate (r9/r10, advisory tag
+/// `[databaseOid, 0, 1399957406, 1]`). Every try probe is a short, finished
+/// statement and the client sleeps between probes, so the waiter holds no
+/// open transaction or vxid; the acquired session lock and the Drop
+/// unlock are unchanged. This mirrors the product's own deadlock-avoidance
+/// discipline in `spawn_postgres::DatabaseMigrationLock`.
+fn acquire_held_lock(client: &mut postgres::Client, args: &str) -> bool {
+    let started = Instant::now();
+    let mut pause = HELD_LOCK_INITIAL_PAUSE;
+    loop {
+        let acquired: bool = client
+            .query_one(&format!("select pg_try_advisory_lock({args})"), &[])
+            .expect("the pg_try_advisory_lock probe")
+            .get(0);
+        if acquired {
+            return true;
+        }
+        if started.elapsed() >= HELD_LOCK_ACQUIRE_TIMEOUT {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(HELD_LOCK_MAX_PAUSE);
+    }
+}
+
+/// An advisory lock, acquired with [`acquire_held_lock`] and held by an
+/// owner connection of its own in `schema`, released when the guard is
+/// dropped (a failed assertion's unwinding included), so a migration
+/// waiting on it never hangs the test.
 struct HeldLock {
     client: postgres::Client,
     args: String,
@@ -567,9 +615,10 @@ struct HeldLock {
 impl HeldLock {
     fn take(schema: &str, args: String) -> Self {
         let mut client = admin(schema);
-        client
-            .batch_execute(&format!("select pg_advisory_lock({args})"))
-            .expect("the lock");
+        assert!(
+            acquire_held_lock(&mut client, &args),
+            "timed out acquiring advisory lock ({args}) in schema {schema} after {HELD_LOCK_ACQUIRE_TIMEOUT:?}"
+        );
         Self { client, args }
     }
 
