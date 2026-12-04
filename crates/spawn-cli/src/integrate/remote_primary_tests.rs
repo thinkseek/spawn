@@ -2801,6 +2801,11 @@ struct BridgeState {
     /// The next this many result reads are answered `503` (the gateway
     /// busy, a tunnel's blip).
     busy_reads: usize,
+    /// The next this many artifact `PUT`s are answered `400 short_body`
+    /// exactly as the real gateway does when the body ends short of
+    /// Content-Length (a tunnel truncation/reset or the body deadline):
+    /// the gateway stores nothing for them.
+    short_body_puts: usize,
     /// Every `DELETE` answered `503`, nothing removed.
     refuse_deletes: bool,
     /// The most names one page of the listing holds (the gateway's 1000
@@ -2922,9 +2927,21 @@ impl FakeBridge {
                     ),
                     None => status(404),
                 },
-                "PUT" if format!("sha256:{}", core_sha256(&body)) == digest => {
-                    state.artifacts.insert(digest.to_string(), body);
-                    Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                "PUT" => {
+                    // Scripted short-body verdicts come first: the real
+                    // gateway answers this after its body reader ends short
+                    // and before any store write, so the digest need not
+                    // match the (whole) body this fake read.
+                    if state.short_body_puts > 0 {
+                        state.short_body_puts -= 1;
+                        Response::from_data(b"{\"error\":\"short_body\"}".to_vec())
+                            .with_status_code(400)
+                    } else if format!("sha256:{}", core_sha256(&body)) == digest {
+                        state.artifacts.insert(digest.to_string(), body);
+                        Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                    } else {
+                        status(400)
+                    }
                 }
                 _ => status(400),
             }
@@ -3137,6 +3154,92 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     let calls = std::mem::take(&mut fake.state.lock().unwrap().calls);
     assert_eq!(calls.len(), 1);
     assert!(!calls[0].2, "sent without the bridge's token");
+}
+
+/// A `400 short_body` on the first artifact PUT is the gateway's verdict
+/// when the body arrives short of Content-Length (a tunnel truncation, a
+/// reset, or the body deadline): it stores nothing. The publication is
+/// content-addressed and idempotent, so the client retries on a fresh
+/// connection (a fresh HEAD first) and the retry lands the exact bytes.
+/// This is the production `integrate: task N: ... 400 short_body` failure
+/// that used to fall back to the local control-plane judge.
+#[test]
+fn a_short_body_put_is_retried_on_a_fresh_connection_and_then_lands() {
+    let dir = Scratch::new("admin-short-body-retry-ok");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging, bridge);
+
+    let source = dir.0.join("controller-pack.tar");
+    let content: Vec<u8> = (0..500_000_u32)
+        .map(|n| (n.wrapping_mul(31) % 251) as u8)
+        .collect();
+    std::fs::write(&source, &content).unwrap();
+
+    // The first PUT is cut short exactly as the faulting tunnel does;
+    // every later PUT is the real content-addressed success.
+    fake.state.lock().unwrap().short_body_puts = 1;
+
+    let published = artifacts
+        .put_copy(&source, &|| false)
+        .expect("the retried publish lands after one short_body");
+    let target = format!("/internal/v1/artifacts/{}", published.digest);
+    assert_eq!(published.size, content.len() as u64);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {target}"),
+            format!("PUT {target}"),  // first try: 400 short_body
+            format!("HEAD {target}"), // retry: fresh connection, HEAD again
+            format!("PUT {target}"),  // retry: whole body, 200
+        ]
+    );
+    let state = fake.state.lock().unwrap();
+    assert_eq!(state.short_body_puts, 0, "the scripted fault was consumed");
+    assert_eq!(
+        state.artifacts.get(&published.digest.to_string()),
+        Some(&content),
+        "the retry uploaded the exact bytes under the content name"
+    );
+}
+
+/// When every publication try is answered `400 short_body`, the bounded
+/// loop stops after the configured number of HEAD+PUT pairs and the
+/// returned error keeps the bridge's exact production diagnostic (so the
+/// journal line and any alerting stay grep-stable); nothing is stored.
+#[test]
+fn publish_stops_after_the_bounded_short_body_tries_and_keeps_the_diagnostic() {
+    let tries = remote::ADMIN_PUBLISH_TRIES as usize;
+    let dir = Scratch::new("admin-short-body-retry-exhaust");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging, bridge);
+
+    let source = dir.0.join("controller-pack.tar");
+    let content: Vec<u8> = (0..123_456_u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&source, &content).unwrap();
+    let digest = format!("sha256:{}", core_sha256(&content));
+    let target = format!("/internal/v1/artifacts/{digest}");
+
+    fake.state.lock().unwrap().short_body_puts = tries;
+
+    let error = artifacts
+        .put_copy(&source, &|| false)
+        .expect_err("every try short: the publish must fail");
+    assert!(
+        error.contains(&format!("the admin bridge PUT {target}: 400 short_body")),
+        "the exhausted error must stay the exact production string: {error}"
+    );
+    let expected_calls: Vec<String> = (0..tries)
+        .flat_map(|_| [format!("HEAD {target}"), format!("PUT {target}")])
+        .collect();
+    assert_eq!(fake.take_calls(), expected_calls);
+    assert!(
+        !fake.state.lock().unwrap().artifacts.contains_key(&digest),
+        "the gateway stores nothing when every PUT is short"
+    );
 }
 
 /// A gateway busy (`503`) or a tunnel's blip while a result is read is

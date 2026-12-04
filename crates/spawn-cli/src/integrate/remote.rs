@@ -601,6 +601,13 @@ const ADMIN_RETRY_FIRST: Duration = Duration::from_millis(500);
 const ADMIN_RETRY_MOST: Duration = Duration::from_secs(30);
 /// How many times a result's removal is tried.
 const ADMIN_RECLAIM_TRIES: u32 = 3;
+/// How many publication tries an artifact gets when a `PUT` is answered
+/// `400 short_body` (the gateway's body reader ended before
+/// Content-Length: a cut tunnel, a reset, or the body deadline). The
+/// artifact is content-addressed and the gateway stores nothing for a
+/// short body, so every try opens a fresh connection and re-sends the same
+/// immutable bytes; the final diagnostic stays the bridge's own.
+pub(super) const ADMIN_PUBLISH_TRIES: u32 = 4;
 /// The bridge's error codes said in a diagnostic; anything else of its
 /// answer is never shown.
 const ADMIN_CODES: [&str; 16] = [
@@ -812,6 +819,22 @@ impl AdminAnswer {
             409 | 429 | 502 | 503 | 504 => BridgeFault::Transient(why),
             _ => BridgeFault::Permanent(why),
         }
+    }
+
+    /// Whether this answer is the bridge's `400 short_body`: its JSON
+    /// `error` code is the one the admin bridge emits when the request
+    /// body's reader ends before `Content-Length` (an early FIN/EOF, a
+    /// reset, or the body deadline). The artifact is content-addressed and
+    /// the gateway writes its store only after the whole body is streamed
+    /// and its digest matches, so a short body stored nothing; the same
+    /// bytes may therefore be PUT again on a fresh connection.
+    fn is_short_body(&self) -> bool {
+        self.status == 400
+            && serde_json::from_slice::<Value>(&self.body)
+                .ok()
+                .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+                .as_deref()
+                == Some("short_body")
     }
 }
 
@@ -1299,34 +1322,65 @@ impl AdminBridge {
     }
 
     /// `file` as the artifact `published`: skipped when the gateway holds
-    /// it whole already (a cache hit), uploaded otherwise; within a
-    /// deadline of its size at 1 MiB/s at the least.
+    /// it whole already (a cache hit), uploaded otherwise; each try gets a
+    /// deadline of its size at 1 MiB/s at the least. A `400 short_body`
+    /// (the body ended short of Content-Length on a cut tunnel/reset or at
+    /// the bridge's body deadline) is retried on a fresh connection up to
+    /// [`ADMIN_PUBLISH_TRIES`] times: the PUT is content-addressed and
+    /// idempotent and the gateway stored nothing for the short try. Any
+    /// other answer, and the last short-body verdict, is returned with the
+    /// bridge's own diagnostic unchanged.
     pub(super) fn publish(
         &self,
         file: &Path,
         published: &Published,
         stopped: Stopped<'_>,
     ) -> Result<(), String> {
-        let deadline =
-            Instant::now() + ADMIN_IO + Duration::from_secs(published.size / (1024 * 1024));
-        if self
-            .head_artifact_while(&published.digest, deadline, stopped)
-            .map_err(|fault| fault.to_string())?
-            == Some(published.size)
-        {
-            return Ok(());
-        }
         let target = Self::artifact_target(&published.digest);
-        let answer = self
-            .call("PUT", &target, Upload::File(file), deadline, stopped)
-            .map_err(|fault| fault.to_string())?;
-        if answer.status == 200 {
-            Ok(())
-        } else {
-            Err(answer
-                .fault(&format!("the admin bridge PUT {target}"))
-                .to_string())
+        let what = format!("the admin bridge PUT {target}");
+        let mut pause = ADMIN_RETRY_FIRST;
+        for attempt in 1..=ADMIN_PUBLISH_TRIES {
+            if stopped() {
+                return Err(STOPPED.to_string());
+            }
+            // A fresh absolute budget per try: a slow or cut first
+            // connection must not starve the retry's stream.
+            let deadline =
+                Instant::now() + ADMIN_IO + Duration::from_secs(published.size / (1024 * 1024));
+            if self
+                .head_artifact_while(&published.digest, deadline, stopped)
+                .map_err(|fault| fault.to_string())?
+                == Some(published.size)
+            {
+                return Ok(());
+            }
+            let answer = self
+                .call("PUT", &target, Upload::File(file), deadline, stopped)
+                .map_err(|fault| fault.to_string())?;
+            if answer.status == 200 {
+                return Ok(());
+            }
+            let fault = answer.fault(&what);
+            if !answer.is_short_body() || attempt == ADMIN_PUBLISH_TRIES {
+                return Err(fault.to_string());
+            }
+            eprintln!(
+                "integrate: {fault}; publish try {attempt} of {ADMIN_PUBLISH_TRIES} ended \
+                 short_body; retry in {} ms",
+                pause.as_millis()
+            );
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                if stopped() {
+                    return Err(STOPPED.to_string());
+                }
+                std::thread::sleep(
+                    ADMIN_SLICE.min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+            pause = (pause * 2).min(ADMIN_RETRY_MOST);
         }
+        unreachable!("the publish loop returns on every attempt")
     }
 
     /// The registry manifest's bytes, put where the gateway serves them.
