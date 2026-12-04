@@ -363,3 +363,283 @@ fn host_fault_streaks_are_partitioned_per_mission() {
     assert_eq!(by_mission[&m2]["count"], 2);
     assert_eq!(by_mission[&m2]["other_host_faults"], 2);
 }
+
+/// Cardinality regression for the `mission_source_reds` identity fix: two
+/// scenarios red on one source concurrently must each keep their own row
+/// under the composite primary key `(source, scenario)`, their own failure
+/// arrays and task lists, and each appear in `SOURCE_REDS`. The pre-fix
+/// source-only PRIMARY KEY made the second `source.main_red` overwrite the
+/// first row (`on conflict (source) do update`), so one scenario vanished
+/// from the ledger and the alert stream. This test uses only the store API
+/// plus the red table itself, so it also copies verbatim onto the pre-fix
+/// commit for the red-proof run.
+#[test]
+fn two_scenarios_on_one_source_keep_both_rows_and_ordered_names() {
+    let (store, schema) = store("alert_reds_cardinality");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-card";
+    let (mission, task_a) = add_red_mission(&store, source);
+    let task_b = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker-b",
+            "second scenario brief",
+            "default",
+        )
+        .expect("assign a second task");
+
+    let failures_a = failure_array(3); // check_tests::case_00..02
+    let failures_b = json!([
+        {"test": "check_web::render_one", "message": "web mismatch 1", "class": "Class::Work"},
+        {"test": "check_web::render_two", "message": "web mismatch 2", "class": "Class::Work"},
+    ]);
+
+    let event_a = record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failures_a,
+        task_a,
+        mission,
+    );
+    let event_b = record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-web.sh",
+        &failures_b,
+        task_b,
+        mission,
+    );
+    assert!(event_b > event_a, "the two episodes are distinct records");
+
+    // The fold table holds both identity rows under the composite key.
+    let red_count: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_reds where source = $1",
+            &[&source],
+        )
+        .expect("count red rows")
+        .get(0);
+    assert_eq!(red_count, 2, "one row per (source, scenario)");
+    let keys: Vec<(String, String)> = admin
+        .query(
+            "select source, scenario from mission_source_reds order by scenario",
+            &[],
+        )
+        .expect("composite keys")
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (source.to_string(), "check-tests.sh".to_string()),
+            (source.to_string(), "check-web.sh".to_string()),
+        ]
+    );
+
+    // The alert read enumerates both scenarios with their own bounded names.
+    let reds = store.alert_source_reds().expect("SOURCE_REDS reads")["reds"]
+        .as_array()
+        .expect("reds is a list")
+        .clone();
+    assert_eq!(reds.len(), 2, "both scenario episodes are reading rows");
+    let by_scenario: std::collections::BTreeMap<String, Value> = reds
+        .into_iter()
+        .map(|row| (row["scenario"].as_str().unwrap().to_string(), row))
+        .collect();
+
+    let tests = &by_scenario["check-tests.sh"];
+    assert_eq!(tests["event"], event_a);
+    assert_eq!(tests["failure_count"], 3);
+    assert_eq!(
+        tests["failure_names"],
+        json!([
+            "check_tests::case_00",
+            "check_tests::case_01",
+            "check_tests::case_02"
+        ])
+    );
+    assert_eq!(tests["tasks"], json!([task_a]));
+    assert_eq!(tests["missions"], json!([mission]));
+
+    let web = &by_scenario["check-web.sh"];
+    assert_eq!(web["event"], event_b);
+    assert_eq!(web["failure_count"], 2);
+    assert_eq!(
+        web["failure_names"],
+        json!(["check_web::render_one", "check_web::render_two"])
+    );
+    assert_eq!(web["tasks"], json!([task_b]));
+    assert_eq!(web["missions"], json!([mission]));
+}
+
+/// Green semantics pinned from the producer (`integrate.rs` emits
+/// `source.main_green` only when the gate verdict's `base_check` equals this
+/// episode's `red.scenario`): green is SCENARIO-SCOPED, so it deletes exactly
+/// the matching `(source, scenario)` row and leaves the other scenario. The
+/// source-level probe ledger (`mission_source_red_probes`, one row per
+/// source) is a separate concept shared by the scenarios and is reaped only
+/// when the last red row for the source ends.
+#[allow(clippy::too_many_lines)] // one end-to-end episode: two reds, probe split, two greens, refusal, asserted beat by beat
+#[test]
+fn a_green_for_one_scenario_deletes_only_that_row_and_reaps_probes_last() {
+    let (store, schema) = store("alert_reds_green_card");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-green-card";
+    let (mission, task_a) = add_red_mission(&store, source);
+    let task_b = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker-b",
+            "second scenario brief",
+            "default",
+        )
+        .expect("assign a second task");
+    let failures_a = failure_array(2);
+    let failures_b = json!([{"test": "check_web::x", "message": "m", "class": "Class::Work"}]);
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failures_a,
+        task_a,
+        mission,
+    );
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-web.sh",
+        &failures_b,
+        task_b,
+        mission,
+    );
+
+    // A source-level probe with a fresh candidate is due immediately: the
+    // hour-scale probe_ms makes the interval clause false, so only the
+    // fresh-candidate clause admits it. It lands in the separate probe table
+    // with exactly one row per source.
+    let candidate = "a1".repeat(20);
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "scenario": "check-tests.sh", "task": task_a, "mission": mission,
+            "probe_ms": 3_600_000, "candidate": candidate,
+        }))
+        .expect("the first source probe is due via the fresh-candidate clause");
+    let probe_count: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("count probe rows")
+        .get(0);
+    assert_eq!(probe_count, 1, "the probe ledger is keyed by source alone");
+    let candidates: Value = admin
+        .query_one(
+            "select probed_candidates from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("probe candidates")
+        .get(0);
+    assert_eq!(candidates, json!([candidate]));
+
+    // The SOURCE_REDS read joins the shared probe time onto every scenario row.
+    let reds = store.alert_source_reds().expect("SOURCE_REDS reads")["reds"]
+        .as_array()
+        .expect("reds list")
+        .clone();
+    assert_eq!(reds.len(), 2);
+    for row in &reds {
+        assert!(
+            row["probed_ms"].as_i64().is_some(),
+            "the source probe time is joined onto {row}"
+        );
+    }
+
+    // Green for check-tests only: that row goes; check-web and the probe
+    // ledger survive.
+    store
+        .integrator_record(&json!({
+            "type": "source.main_green", "source": source, "main": MAIN_A,
+            "scenario": "check-tests.sh", "task": task_a, "mission": mission,
+        }))
+        .expect("record the check-tests green");
+    let remaining: Vec<String> = admin
+        .query(
+            "select scenario from mission_source_reds where source = $1 order by scenario",
+            &[&source],
+        )
+        .expect("remaining red rows")
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert_eq!(remaining, vec!["check-web.sh".to_string()]);
+    let probe_after_first_green: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("probe count after first green")
+        .get(0);
+    assert_eq!(
+        probe_after_first_green, 1,
+        "the source probe ledger survives while any scenario is red"
+    );
+    let after_first = store.alert_source_reds().expect("read after first green");
+    let reds = after_first["reds"].as_array().expect("reds list");
+    assert_eq!(reds.len(), 1);
+    assert_eq!(reds[0]["scenario"], "check-web.sh");
+    assert_eq!(reds[0]["failure_count"], 1);
+
+    // Green for the last scenario: the red row and the source probe row are
+    // both reaped.
+    store
+        .integrator_record(&json!({
+            "type": "source.main_green", "source": source, "main": MAIN_A,
+            "scenario": "check-web.sh", "task": task_b, "mission": mission,
+        }))
+        .expect("record the check-web green");
+    assert_eq!(
+        store.alert_source_reds().expect("read after final green")["reds"],
+        json!([]),
+        "no red rows remain"
+    );
+    let red_count: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_reds where source = $1",
+            &[&source],
+        )
+        .expect("final red count")
+        .get(0);
+    let probe_count_final: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("final probe count")
+        .get(0);
+    assert_eq!(red_count, 0);
+    assert_eq!(
+        probe_count_final, 0,
+        "the probe ledger is reaped with the last episode"
+    );
+
+    // A green naming a scenario with no red row is refused fail-closed (the
+    // validation already required the source+scenario row; it stays).
+    let error = store
+        .integrator_record(&json!({
+            "type": "source.main_green", "source": source, "scenario": "check-tests.sh",
+        }))
+        .expect_err("a green without a matching red row is rejected");
+    assert!(
+        error.to_string().contains("is not red on"),
+        "the refusal names the missing identity: {error}"
+    );
+}

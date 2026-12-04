@@ -581,10 +581,16 @@ select coalesce(jsonb_agg(jsonb_build_object(
   from current_run c";
 
 /// The live `mission_source_reds` ledger (`SOURCE_REDS`): one reading row
-/// per source whose main is red on a gate scenario. The fold keeps the first
-/// red record's `since_ms`/`event` for the whole episode while later red
-/// probes move `main`/`scenario`/`failures`/`red_ms`, and `source.main_green`
-/// deletes the row — so this read is restart-safe and needs no watermark.
+/// per red episode — the real identity is `(source, scenario)`, so a source
+/// red on several gate scenarios returns one row per scenario. The fold keeps
+/// the first red record's `since_ms`/`event` for each episode while later red
+/// records for the same episode move `main`/`failures`/`red_ms`, and
+/// `source.main_green` deletes the matching `(source, scenario)` row — so
+/// this read is restart-safe and needs no watermark. The source-level probe
+/// accounting (`probed_ms`, `probed_candidates`) lives in
+/// `mission_source_red_probes`, keyed by source, and is joined onto every
+/// scenario row (the alert evidence carries `probed_ms`; the candidate
+/// ledger feeds the GATED red model).
 /// `failure_count` stays exact (the incident row carried 21 failures);
 /// `failure_names` is bounded to the first five test names in SQL (ordinality
 /// keeps the slice in array order) and the alert step bounds the line further
@@ -602,7 +608,7 @@ select jsonb_build_object('reds', coalesce((
            'scenario', r.scenario,
            'since_ms', r.since_ms,
            'red_ms', r.red_ms,
-           'probed_ms', r.probed_ms,
+           'probed_ms', p.probed_ms,
            'failure_count', jsonb_array_length(r.failures),
            'failure_names', (
              select coalesce(jsonb_agg(top5.name order by top5.ord), '[]'::jsonb)
@@ -627,8 +633,9 @@ select jsonb_build_object('reds', coalesce((
              select jsonb_agg(m.id order by m.id)
                from mission_missions m
               where m.sources @> jsonb_build_array(r.source)), '[]'::jsonb)
-         ) order by r.since_ms, r.source)
+         ) order by r.since_ms, r.source, r.scenario)
     from mission_source_reds r
+    left join mission_source_red_probes p on p.source = r.source
 ), '[]'::jsonb)) as payload";
 
 /// The current trailing run of consecutive `task.gated` `host_fault`
@@ -1100,8 +1107,9 @@ impl PostgresStore {
         self.query_json(TASK_STALL_SINCE, &[])
     }
 
-    /// The live red-source ledger (`SOURCE_REDS`): one row per source whose
-    /// main is red on a gate scenario, feeding the `source_main_red` alert.
+    /// The live red-source ledger (`SOURCE_REDS`): one row per red
+    /// `(source, scenario)` episode, feeding the `source_main_red` alert
+    /// (one alert per episode); the source-level probe ledger is joined.
     pub fn alert_source_reds(&self) -> Result<Value, StoreError> {
         self.query_json(SOURCE_REDS, &[])
     }
