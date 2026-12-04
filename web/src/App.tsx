@@ -1,4 +1,4 @@
-import { Orbit, ShieldAlert, WifiOff } from "lucide-react";
+import { ShieldAlert, WifiOff } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -47,7 +47,10 @@ import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
-import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
+import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch, shouldSkipIdlePrefetch } from "./routePrefetch";
+import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
+import { updateSseLinkState } from "./linkHealth";
+import { Loading, Skeleton } from "./components/ui/skeleton";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
 // diagnostic, trace, and chart view splits into its own on-demand chunk.
@@ -60,6 +63,7 @@ const loadMissionsView = () => import("./components/missions/MissionsView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
 const loadSessionsView = () => import("./components/SessionsView");
 const loadShowView = () => import("./components/show/ShowView");
+const loadStandaloneTerminalView = () => import("./components/agents/StandaloneTerminalView");
 const loadDeviceAuthModal = () => import("./components/DeviceAuthModal");
 const loadMasterDrawer = () => import("./components/MasterDrawer");
 
@@ -79,6 +83,7 @@ registerRouteLoaders({
 // A pointer over a view's link also reads its first answer, so the view
 // opens on it (the devices list is warmed per session, below).
 registerDataWarmers({
+  agents: warmGlobalAgents,
   cost: () => loadCostView().then((module) => module.warmCost()),
   features: () => loadFeatureMapView().then((module) => module.warmFeatureMap()),
   grading: () => loadGradingView().then((module) => module.warmGrading()),
@@ -111,6 +116,9 @@ const SessionsView = retryableLazy(() =>
 );
 const ShowView = retryableLazy(() =>
   loadShowView().then((module) => ({ default: module.ShowView })),
+);
+const StandaloneTerminalView = retryableLazy(() =>
+  loadStandaloneTerminalView().then((module) => ({ default: module.StandaloneTerminalView })),
 );
 const DeviceAuthModal = retryableLazy(() =>
   loadDeviceAuthModal().then((module) => ({
@@ -252,12 +260,44 @@ export default function App() {
 
   if (auth.kind === "checking") {
     return (
-      <div className="grid h-dvh w-full place-items-center bg-page-canvas text-caption text-faint-foreground">
-        <div className="flex items-center gap-2.5">
-          <Orbit size={16} className="animate-spin text-muted-foreground" />
-          <span>{tr(locale, "正在连接 Spawn…", "Connecting to Spawn…")}</span>
+      <Loading
+        label={tr(locale, "正在校验会话并连接控制面…", "Verifying session & connecting control plane…")}
+        className="flex h-dvh w-full overflow-hidden bg-app-shell text-foreground"
+      >
+        <aside className="hidden w-52 shrink-0 border-r border-surface-border bg-surface p-3 md:flex md:flex-col md:gap-2.5">
+          <div className="flex items-center gap-2 px-1 py-1.5">
+            <Skeleton width={22} height={22} radius={6} />
+            <Skeleton width={88} height={14} />
+          </div>
+          <div className="mt-2 space-y-2">
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <Skeleton key={idx} width="100%" height={30} radius={8} />
+            ))}
+          </div>
+        </aside>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
+          <div className="flex h-12 shrink-0 items-center justify-between border-b border-surface-border px-4 sm:px-5">
+            <Skeleton width={120} height={16} />
+            <div className="flex items-center gap-2 text-caption text-faint-foreground">
+              <Skeleton width={76} height={24} radius={8} />
+              <span>{tr(locale, "正在校验会话并连接控制面…", "Verifying session & connecting control plane…")}</span>
+            </div>
+          </div>
+          <div className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-3 p-4 sm:p-5">
+            <Skeleton width="100%" height={156} radius={12} />
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+              <div className="space-y-3 lg:col-span-7">
+                <Skeleton width="100%" height={124} radius={12} />
+                <Skeleton width="100%" height={196} radius={12} />
+              </div>
+              <div className="space-y-3 lg:col-span-5">
+                <Skeleton width="100%" height={160} radius={12} />
+                <Skeleton width="100%" height={160} radius={12} />
+              </div>
+            </div>
+          </div>
         </div>
-      </div>
+      </Loading>
     );
   }
 
@@ -386,8 +426,20 @@ function DashboardShell({
   useEffect(() => {
     live.start();
     const unsubscribe = live.subscribe((signal) => {
-      if (signal.kind === "status" && signal.status.state === "unauthorized") {
-        onUnauthorized();
+      if (signal.kind === "status") {
+        const { state: sseState, error: sseError } = signal.status;
+        if (sseState === "unauthorized") {
+          updateSseLinkState("offline", sseError ?? "HTTP 401");
+          onUnauthorized();
+          return;
+        }
+        if (sseState === "live") {
+          updateSseLinkState("connected", null);
+        } else if (sseState === "retrying") {
+          updateSseLinkState("reconnecting", sseError);
+        } else {
+          updateSseLinkState("connecting", sseError);
+        }
       }
     });
     return () => {
@@ -397,6 +449,16 @@ function DashboardShell({
   }, [onUnauthorized]);
   useEffect(() => {
     return scheduleIdlePrefetch(currentRoute().view);
+  }, []);
+  useEffect(() => {
+    if (shouldSkipIdlePrefetch()) return;
+    const timer = window.setTimeout(() => {
+      void warmGlobalAgents();
+      void loadHardwareView()
+        .then((module) => module.warmHardware())
+        .catch(() => undefined);
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, []);
   const [route, setRoute] = useState<Route>(currentRoute);
   const view = route.view;
@@ -560,6 +622,18 @@ function DashboardShell({
   const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
   const showAgents = useCallback(() => setView("agents"), [setView]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
+  const showHardware = useCallback(
+    (node?: string | null) => setRoute({ view: "hardware", detail: node ?? null }),
+    [],
+  );
+  const selectTerminalAddress = useCallback(
+    (address: string | null) => setRoute({ view: "terminal", detail: address }),
+    [],
+  );
+  const openAgentsConsole = useCallback(
+    (address: string | null) => setRoute({ view: "agents", detail: address }),
+    [],
+  );
   const setCoverage = useCallback(
     (open: boolean) => setRoute({ view: "features", detail: open ? "coverage" : null }),
     [],
@@ -632,6 +706,23 @@ function DashboardShell({
     );
   }
 
+  if (view === "terminal") {
+    return (
+      <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
+        <RouteErrorBoundary resetKey={`terminal:${route.detail ?? ""}`}>
+          <Suspense fallback={<PageFrame title={navLabel("terminal", locale)} />}>
+            <StandaloneTerminalView
+              address={route.detail}
+              role={tokenRole}
+              onSelectAddress={selectTerminalAddress}
+              onBackToConsole={openAgentsConsole}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
       <MobileNav
@@ -664,6 +755,7 @@ function DashboardShell({
           onShowMissions={showMissions}
           onShowAgents={showAgents}
           onOpenMaster={openMaster}
+          onShowHardware={showHardware}
           selectedId={route.detail}
           onSelect={selectFleetAgent}
           onOpenTimeline={openTimeline}
@@ -678,6 +770,7 @@ function DashboardShell({
               onSelectAddress={selectAgentAddress}
               fleet={{ agents: fleet.data?.agents ?? null, error: fleet.error, checkedAt: fleet.checkedAt ?? null }}
               onOpenAgent={selectFleetAgent}
+              initialAgents={peekGlobalAgents()}
             />
           ) : view === "missions" ? (
             <MissionsView missions={missions} />
@@ -694,7 +787,7 @@ function DashboardShell({
           ) : view === "cost" ? (
             <CostView />
           ) : view === "hardware" ? (
-            <HardwareView />
+            <HardwareView initialNode={route.detail} onSelectNode={showHardware} />
           ) : view === "show" ? (
             <ShowView fleet={fleet} present={false} />
           ) : (

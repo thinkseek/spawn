@@ -8,7 +8,19 @@ import {
   parseAttachTicketResponse,
   type AttachTicketResponse,
 } from "./agentAttach.ts";
-import { apiHeaders, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
+import { apiHeaders, getServeToken, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
+import {
+  recordReadCancel,
+  recordReadFailure,
+  recordReadStart,
+  recordReadSuccess,
+} from "./linkHealth.ts";
+import {
+  loadSnapshots,
+  saveSnapshot,
+  tokenScope,
+  type SnapshotStorageLike,
+} from "./snapshotCache.ts";
 import {
   agentEventsUrl,
   agentQueueListUrl,
@@ -72,17 +84,53 @@ function pruneBoundedUrlEtagCache<T>(
   }
 }
 
+let latestGlobalAgents: AgentsListResponse | null = null;
+let hydratedAgentsScope: string | null = null;
+let warmAgentsPromise: Promise<void> | null = null;
+
+function browserSessionStorage(): SnapshotStorageLike | null {
+  try {
+    return typeof window !== "undefined" ? window.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAgentsListPayload(raw: unknown): raw is AgentsListResponse {
+  if (raw === null || typeof raw !== "object") return false;
+  const candidate = raw as { agents?: unknown; count?: unknown };
+  return Array.isArray(candidate.agents) && typeof candidate.count === "number";
+}
+
 subscribeAuthSync(() => {
   listEtagCache.clear();
   snapshotEtagCache.clear();
   eventsEtagCache.clear();
   queueListEtagCache.clear();
   queueItemEtagCache.clear();
+  latestGlobalAgents = null;
+  hydratedAgentsScope = null;
+  warmAgentsPromise = null;
 });
 
 const browserFetch: AgentFetch = (url, init) =>
   fetch(url, { credentials: "same-origin", ...init });
 const onUnauthorized = () => reportUnauthorizedStatus(401);
+
+/** Synchronously return cached global agent list from memory or session storage. */
+export function peekGlobalAgents(): AgentsListResponse | null {
+  const scope = tokenScope(getServeToken());
+  if (hydratedAgentsScope !== scope) {
+    latestGlobalAgents = null;
+    hydratedAgentsScope = scope;
+    const entries = loadSnapshots(browserSessionStorage(), scope);
+    const match = entries.find((entry) => entry.url === "/api/agents");
+    if (match && isAgentsListPayload(match.raw)) {
+      latestGlobalAgents = match.raw;
+    }
+  }
+  return latestGlobalAgents;
+}
 
 export function invalidateGlobalAgentQueueCache(address?: string): void {
   if (!address) {
@@ -103,15 +151,67 @@ export function invalidateGlobalAgentQueueCache(address?: string): void {
   }
 }
 
-export function fetchGlobalAgents(
+export async function fetchGlobalAgents(
   includeAll: boolean,
   signal: AbortSignal,
 ): Promise<AgentResult<AgentsListResponse>> {
-  return fetchAgentsWithFetch(browserFetch, apiHeaders(), includeAll, {
-    signal,
-    etagCache: listEtagCache,
-    onUnauthorized,
-  });
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  recordReadStart();
+  try {
+    const result = await fetchAgentsWithFetch(browserFetch, apiHeaders(), includeAll, {
+      signal,
+      etagCache: listEtagCache,
+      onUnauthorized,
+    });
+    const elapsed =
+      (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+    if (signal.aborted) {
+      recordReadCancel();
+      return result;
+    }
+    if (result.ok) {
+      recordReadSuccess(elapsed);
+      if (!includeAll) {
+        const scope = tokenScope(getServeToken());
+        latestGlobalAgents = result.data;
+        hydratedAgentsScope = scope;
+        const etag = listEtagCache.get("/api/agents")?.etag ?? "live";
+        saveSnapshot(browserSessionStorage(), scope, "/api/agents", etag, result.data);
+      }
+    } else {
+      recordReadFailure(result.error.message || result.error.kind);
+    }
+    return result;
+  } catch (cause) {
+    if (signal.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+      recordReadCancel();
+    } else {
+      recordReadFailure(cause instanceof Error ? cause.message : String(cause));
+    }
+    throw cause;
+  }
+}
+
+/** Pre-fetch global agent discovery into memory and session storage. */
+export function warmGlobalAgents(): Promise<void> {
+  if (warmAgentsPromise) return warmAgentsPromise;
+  const controller = new AbortController();
+  const timer =
+    typeof window !== "undefined"
+      ? window.setTimeout(() => controller.abort(), 10_000)
+      : null;
+  warmAgentsPromise = fetchGlobalAgents(false, controller.signal)
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .finally(() => {
+      if (timer !== null && typeof window !== "undefined") {
+        window.clearTimeout(timer);
+      }
+      warmAgentsPromise = null;
+    });
+  return warmAgentsPromise;
 }
 
 export function fetchGlobalAgentSnapshot(

@@ -4,6 +4,7 @@ import {
   TOKEN_KEY,
   chooseToken,
   classifyStorageTokenEvent,
+  isAbortError,
   probeAuthWithFetch,
   serveCredential,
   takeUrlToken,
@@ -14,6 +15,12 @@ import {
   type TokenChoice,
   type TokenVerifyResult,
 } from "./token.ts";
+import {
+  recordReadCancel,
+  recordReadFailure,
+  recordReadStart,
+  recordReadSuccess,
+} from "./linkHealth.ts";
 import {
   bindDeviceCookieWithFetch,
   bindDeviceWithFetch,
@@ -739,18 +746,37 @@ export function readApi<T>(
   // auth epoch change must surface AbortError and never reach
   // reportUnauthorizedStatus (the global token-gate sync).
   const isCurrent = () => !signal.aborted && getAuthEpoch() === requestEpoch;
-  return reads.read(url, normalize, {
-    signal,
-    headers: apiHeaders(),
-    isCurrent,
-    fail: (status, detail) => {
-      if (signal.aborted || getAuthEpoch() !== requestEpoch) {
-        throw new DOMException("The operation was aborted.", "AbortError");
-      }
-      reportUnauthorizedStatus(status);
-      return apiError(status, detail, "read");
-    },
-  });
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  recordReadStart();
+  return reads
+    .read(url, normalize, {
+      signal,
+      headers: apiHeaders(),
+      isCurrent,
+      fail: (status, detail) => {
+        if (signal.aborted || getAuthEpoch() !== requestEpoch) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        reportUnauthorizedStatus(status);
+        return apiError(status, detail, "read");
+      },
+    })
+    .then(
+      (value) => {
+        const elapsed =
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+        recordReadSuccess(elapsed);
+        return value;
+      },
+      (cause: unknown) => {
+        if (isAbortError(cause) || signal.aborted || getAuthEpoch() !== requestEpoch) {
+          recordReadCancel();
+        } else {
+          recordReadFailure(cause instanceof Error ? cause.message : String(cause));
+        }
+        throw cause;
+      },
+    );
 }
 
 export async function fetchOverview(signal: AbortSignal): Promise<Overview> {

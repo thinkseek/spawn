@@ -13,17 +13,22 @@ import {
   Target,
 } from "lucide-react";
 
+import { peekApi } from "../../api";
 import { relativeTime } from "../../format";
+import { formatPct, hardwareUrl, normalizeHardware, type HardwareNode } from "../../hardware";
 import { conflictText, taskLabelText } from "../../home";
 import type {
   AgentsSummary,
   AlwaysOnSummary,
   ClusterNodesSummary,
+  HomeFreshness,
+  HomeNodeSummary,
   HomeSystemStatus,
   MissionsSummary,
   SupervisorNote,
   SupervisorSummary,
 } from "../../homeModel";
+import { deriveLinkTone, SLOW_RTT_MS } from "../../linkHealth";
 import {
   MISSION_BADGE,
   bucketWords,
@@ -40,7 +45,17 @@ import { tr } from "../../i18n";
 import { HomeCard } from "../aui/HomeCard";
 import { Badge, Button } from "../aui/kit";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
-import { FOCUS_RING, FOCUS_RING_INSET, cx, sinceText, useLocale, useNow } from "../ui";
+import {
+  FOCUS_RING,
+  FOCUS_RING_INSET,
+  LinkHealthBadge,
+  cx,
+  sinceText,
+  useLinkHealth,
+  useLocale,
+  useNow,
+  type Locale,
+} from "../ui";
 
 const TILE =
   "block rounded-control border border-surface-border/70 bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover";
@@ -57,10 +72,36 @@ function TileHead({ icon, label }: { icon: ReactNode; label: string }) {
 
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
 
+function compactHeartbeatAge(ms: number | null, now: number, locale: Locale): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return tr(locale, "未上报", "never");
+  const sec = Math.max(0, Math.floor((now - ms) / 1_000));
+  if (sec < 60) return tr(locale, `${sec}秒前`, `${sec}s ago`);
+  if (sec < 3_600) {
+    const min = Math.floor(sec / 60);
+    return tr(locale, `${min}分前`, `${min}m ago`);
+  }
+  if (sec < 86_400) {
+    const hr = Math.floor(sec / 3_600);
+    return tr(locale, `${hr}时前`, `${hr}h ago`);
+  }
+  const day = Math.floor(sec / 86_400);
+  return tr(locale, `${day}天前`, `${day}d ago`);
+}
+
+function nodeStateTone(state: HomeNodeSummary["state"]): { dot: string; labelZh: string; labelEn: string; text: string } {
+  if (state === "live") {
+    return { dot: "bg-ok-mark", labelZh: "在线", labelEn: "Live", text: "text-success" };
+  }
+  if (state === "degraded") {
+    return { dot: "bg-wait-mark", labelZh: "降级", labelEn: "Degraded", text: "text-warning" };
+  }
+  return { dot: "bg-fail-mark", labelZh: "失联", labelEn: "Lost", text: "text-destructive" };
+}
+
 /**
  * The top of Home: the server's overall tone with every reason behind it
- * beside it (never "Attention" without saying why), then four tiles that
- * each open the page that answers them. Every figure is `GET /api/home`'s.
+ * beside it (never "Attention" without saying why), live transport/source
+ * diagnostics, and four tiles that open the page that answers them.
  */
 export function SystemStatusHero({
   status,
@@ -68,6 +109,8 @@ export function SystemStatusHero({
   alwaysOn,
   agents,
   missions,
+  freshness = null,
+  error = null,
   onShowMissions,
   onShowAgents,
 }: {
@@ -76,10 +119,14 @@ export function SystemStatusHero({
   alwaysOn: AlwaysOnSummary;
   agents: AgentsSummary;
   missions: MissionsSummary;
+  freshness?: HomeFreshness | null;
+  error?: string | null;
   onShowMissions: () => void;
   onShowAgents: () => void;
 }) {
   const { locale } = useLocale();
+  const linkHealth = useLinkHealth();
+  const linkTone = deriveLinkTone(linkHealth);
   const toneMeta =
     status.tone === "degraded"
       ? {
@@ -102,6 +149,9 @@ export function SystemStatusHero({
   const memory = status.host_resources.memory;
   const disk = status.host_resources.disk;
   const alwaysOnDown = alwaysOn.missing.length > 0;
+  const incomplete = freshness?.incomplete ?? [];
+  const hasTransportIssue = linkTone !== "live";
+  const hasDiagnosticsIssue = Boolean(error) || incomplete.length > 0 || hasTransportIssue;
 
   return (
     <section
@@ -120,20 +170,23 @@ export function SystemStatusHero({
             {toneMeta.label}
           </span>
         </div>
-        {(memory || disk) && (
-          <a
-            href="#/hardware"
-            title={tr(locale, "查看硬件与资源", "Open Hardware")}
-            className={cx("tnum ml-auto rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground", FOCUS_RING)}
-          >
-            {[
-              memory ? tr(locale, `内存 ${gib(memory.available_bytes)}`, `Mem ${gib(memory.available_bytes)}`) : null,
-              disk ? tr(locale, `磁盘 ${gib(disk.available_bytes)}`, `Disk ${gib(disk.available_bytes)}`) : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </a>
-        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <LinkHealthBadge compact />
+          {(memory || disk) && (
+            <a
+              href="#/hardware"
+              title={tr(locale, "查看硬件与资源", "Open Hardware")}
+              className={cx("tnum rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground", FOCUS_RING)}
+            >
+              {[
+                memory ? tr(locale, `内存 ${gib(memory.available_bytes)}`, `Mem ${gib(memory.available_bytes)}`) : null,
+                disk ? tr(locale, `磁盘 ${gib(disk.available_bytes)}`, `Disk ${gib(disk.available_bytes)}`) : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </a>
+          )}
+        </div>
       </div>
 
       {status.reasons.length > 0 && (
@@ -160,6 +213,102 @@ export function SystemStatusHero({
           })}
         </ul>
       )}
+
+      <div
+        data-testid="system-diagnostics"
+        className={cx(
+          "mt-3 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
+          error || linkTone === "offline"
+            ? "border border-destructive/25 bg-fail-tint/60 text-destructive"
+            : hasDiagnosticsIssue
+              ? "border border-warning/25 bg-wait-tint/60 text-warning"
+              : "bg-inset text-muted-foreground",
+        )}
+      >
+        {!hasDiagnosticsIssue ? (
+          <>
+            <CheckCircle2 size={12} className="shrink-0 text-success" aria-hidden="true" />
+            <span className="tnum">
+              {tr(
+                locale,
+                `SSE 实时通道在线 · HTTP ${linkHealth.lastRttMs ?? "—"}ms · 全部数据源完整`,
+                `SSE connected · HTTP ${linkHealth.lastRttMs ?? "—"}ms · All sources complete`,
+              )}
+            </span>
+          </>
+        ) : (
+          <>
+            {error && (
+              <span className={cx(PILL, "bg-fail-tint text-destructive")} title={error}>
+                {tr(locale, `控制面拉取异常：${error}`, `Control-plane read error: ${error}`)}
+              </span>
+            )}
+            {incomplete.map((entry) => {
+              const label = tr(
+                locale,
+                `数据源 ${entry.source} 未完整：${entry.error}`,
+                `Source ${entry.source} incomplete: ${entry.error}`,
+              );
+              if (entry.source === "nodes" || entry.source === "alerts") {
+                return (
+                  <a key={entry.source} href="#/hardware" className={cx(PILL, "bg-wait-tint text-warning hover:underline", FOCUS_RING)}>
+                    {label}
+                  </a>
+                );
+              }
+              return (
+                <button
+                  key={entry.source}
+                  type="button"
+                  onClick={entry.source === "missions" ? onShowMissions : onShowAgents}
+                  className={cx(PILL, "bg-wait-tint text-warning hover:underline", FOCUS_RING)}
+                >
+                  {label}
+                </button>
+              );
+            })}
+            {hasTransportIssue && (
+              <span
+                className={cx(
+                  PILL,
+                  linkTone === "offline" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+                )}
+                title={linkHealth.sseError ?? linkHealth.lastError ?? undefined}
+              >
+                {linkTone === "offline"
+                  ? tr(
+                      locale,
+                      `链路离线（${linkHealth.sseError ?? linkHealth.lastError ?? "网络不可达"}）`,
+                      `Link offline (${linkHealth.sseError ?? linkHealth.lastError ?? "unreachable"})`,
+                    )
+                  : linkTone === "slow"
+                    ? tr(
+                        locale,
+                        `接口响应偏慢 ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
+                        `Slow API ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
+                      )
+                    : tr(
+                        locale,
+                        `实时连接${linkHealth.sseState === "reconnecting" ? "重连中" : "建立中"}${linkHealth.sseError ? `：${linkHealth.sseError}` : ""}`,
+                        `SSE ${linkHealth.sseState}${linkHealth.sseError ? `: ${linkHealth.sseError}` : ""}`,
+                      )}
+              </span>
+            )}
+          </>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-2 text-micro">
+          <a href="#/hardware" className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}>
+            {tr(locale, "节点硬件", "Hardware")}
+          </a>
+          <button
+            type="button"
+            onClick={onShowAgents}
+            className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+          >
+            {tr(locale, "Agents 控制台", "Agents")}
+          </button>
+        </div>
+      </div>
 
       <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <a href="#/hardware" className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-nodes">
@@ -231,6 +380,128 @@ export function SystemStatusHero({
         </button>
       </div>
     </section>
+  );
+}
+
+/**
+ * Glanceable cluster nodes matrix directly on Overview: combines server node
+ * state + 1-second live heartbeat ticking with synchronously cached
+ * `/api/hardware` CPU/memory telemetry when available, clicking straight into
+ * `#/hardware?node=<name>`.
+ */
+export function ClusterNodesStrip({
+  cluster,
+  onShowHardware,
+}: {
+  cluster: ClusterNodesSummary;
+  onShowHardware: (nodeName?: string) => void;
+}) {
+  const { locale } = useLocale();
+  const now = useNow(1_000);
+  if (cluster.nodes.length === 0) return null;
+
+  const cachedHardware = peekApi(hardwareUrl("24h", null), normalizeHardware);
+  const hwByName = new Map<string, HardwareNode>(
+    (cachedHardware?.nodes ?? []).map((entry) => [entry.name, entry]),
+  );
+  const liveCount = cluster.nodes.filter((node) => node.state === "live").length;
+
+  return (
+    <HomeCard
+      icon={<Server size={14} />}
+      title={tr(locale, "节点实时矩阵", "Cluster Nodes")}
+      meta={
+        <div className="flex items-center gap-2">
+          <Badge tone={liveCount === cluster.nodes.length ? "success" : "warning"}>
+            {tr(locale, `${liveCount}/${cluster.nodes.length} 在线`, `${liveCount}/${cluster.nodes.length} live`)}
+          </Badge>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => onShowHardware()}
+            iconRight={<ArrowRight size={12} aria-hidden="true" />}
+          >
+            {tr(locale, "硬件监控", "Hardware")}
+          </Button>
+        </div>
+      }
+    >
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {cluster.nodes.map((node) => {
+          const tone = nodeStateTone(node.state);
+          const hw = hwByName.get(node.name) ?? null;
+          return (
+            <button
+              key={node.name}
+              type="button"
+              onClick={() => onShowHardware(node.name)}
+              className={cx(
+                "flex min-w-0 flex-col gap-2 rounded-control border border-surface-border/70 bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="relative flex size-2 shrink-0" aria-hidden="true">
+                  {node.state === "live" && (
+                    <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-ok-mark/50" />
+                  )}
+                  <span className={cx("relative inline-flex size-2 rounded-full", tone.dot)} />
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">
+                  {node.name}
+                </span>
+                <span className="shrink-0 rounded-chip bg-surface px-1.5 py-px text-micro text-muted-foreground shadow-hairline">
+                  {node.kind === "control_plane"
+                    ? tr(locale, "控制面", "Control")
+                    : tr(locale, "节点", "Worker")}
+                </span>
+              </div>
+              <div className="tnum flex items-center justify-between gap-2 text-micro">
+                <span className={cx("font-medium", tone.text)}>{tr(locale, tone.labelZh, tone.labelEn)}</span>
+                <span className="text-faint-foreground">
+                  {tr(locale, "心跳 ", "seen ")}
+                  {compactHeartbeatAge(node.last_seen_ms, now, locale)}
+                </span>
+              </div>
+              {hw ? (
+                <div className="tnum space-y-1 border-t border-surface-border/60 pt-1.5 text-micro">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-faint-foreground">CPU</span>
+                    <span className="text-foreground">
+                      {formatPct(hw.cpu_pct)}
+                      {hw.load1 !== null ? ` · load ${hw.load1.toFixed(2)}` : ""}
+                    </span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-surface">
+                    <div
+                      className="h-full rounded-full bg-hw-cpu transition-[width] duration-300"
+                      style={{ width: `${Math.max(0, Math.min(100, hw.cpu_pct ?? 0))}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-faint-foreground">{tr(locale, "内存", "Mem")}</span>
+                    <span className="text-foreground">
+                      {formatPct(hw.mem_used_pct)}
+                      {hw.cores !== null ? ` · ${hw.cores}c` : ""}
+                    </span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-surface">
+                    <div
+                      className="h-full rounded-full bg-hw-mem transition-[width] duration-300"
+                      style={{ width: `${Math.max(0, Math.min(100, hw.mem_used_pct ?? 0))}%` }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="border-t border-surface-border/60 pt-1.5 text-micro text-faint-foreground">
+                  {tr(locale, "点击查看 CPU 与内存曲线 →", "Open hardware metrics →")}
+                </p>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </HomeCard>
   );
 }
 

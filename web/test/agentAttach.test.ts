@@ -25,11 +25,13 @@ import {
   attachStreamPath,
   attachTicketPath,
   attachWebSocketUrl,
+  diagnoseAttachFailure,
   parseAttachTicketResponse,
   parseAttachTextMessage,
   parseReadyMessage,
   parseSizeMessage,
   reconnectDelayMs,
+  terminalMachine,
   type AgentAttachPorts,
   type AttachBinaryContext,
   type AttachConnectionState,
@@ -1442,4 +1444,55 @@ test("P1-5 composition: late socket1 write callback after 1012 reconnect produce
   h.controller.stop();
   writer1.dispose();
   writer2.dispose();
+});
+
+test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth errors cleanly", () => {
+  assert.equal(terminalMachine("n252/w1"), "n252");
+  assert.equal(terminalMachine("mac24:term"), "mac24");
+  assert.equal(terminalMachine("local-worker"), null);
+  assert.equal(terminalMachine("  "), null);
+
+  const remote503 = diagnoseAttachFailure(
+    {
+      kind: "fallback",
+      reason: "ticket_unavailable",
+      canRetry: true,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+      detail: "HTTP 503 bridge disconnected",
+    },
+    "n252/w1",
+    "zh",
+  );
+  assert.match(remote503.headline, /503/);
+  assert.match(remote503.hint, /n252/);
+  assert.equal(remote503.suggestSnapshot, true);
+  assert.equal(remote503.rawDetail, "HTTP 503 bridge disconnected");
+
+  const unauthEn = diagnoseAttachFailure(
+    {
+      kind: "fallback",
+      reason: "ticket_unauthorized",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    },
+    "mac24/term",
+    "en",
+  );
+  assert.match(unauthEn.headline, /401/);
+  assert.equal(unauthEn.suggestSnapshot, false);
+
+  const forbidden = diagnoseAttachFailure(
+    {
+      kind: "fallback",
+      reason: "ticket_forbidden",
+      canRetry: false,
+      attempt: 1,
+      maxAttempts: ATTACH_MAX_ATTEMPTS,
+    },
+    "local",
+    "en",
+  );
+  assert.equal(forbidden.suggestSnapshot, false);
 });

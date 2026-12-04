@@ -58,6 +58,7 @@ import {
   withStaleGuard,
   type ActionSubmissionState,
   type ActionCapabilities,
+  type AgentsListResponse,
   type BuildRefusal,
   type AgentDiscoveryState,
   type AgentEventsLoadState,
@@ -96,6 +97,7 @@ import {
   postGlobalAgentQueueReorder,
   postGlobalAgentQueueRequeue,
 } from "../../agentRuntimeApi";
+import { terminalMachine } from "../../agentAttach.ts";
 import { agentRoster, noTerminalPicked, terminalsReadState, type FleetRead } from "../../agentRoster.ts";
 import { relativeTime } from "../../format";
 import type { SessionRole } from "../../token.ts";
@@ -105,6 +107,7 @@ import {
   Card,
   EmptyState,
   FOCUS_RING,
+  LinkHealthBadge,
   PageHeader,
   chip,
   cx,
@@ -230,6 +233,8 @@ interface AgentsConsoleViewProps {
   fleet?: FleetRead;
   /** Open an agent that has no terminal on this host: its Fleet page. */
   onOpenAgent?: (sessionId: string) => void;
+  /** Optional initial `/api/agents` snapshot hydrated from session/memory cache. */
+  initialAgents?: AgentsListResponse | null;
 }
 
 const NO_AGENT_PAGE = () => undefined;
@@ -241,9 +246,11 @@ export function AgentsConsoleView({
   onSelectAddress,
   fleet = NO_FLEET,
   onOpenAgent = NO_AGENT_PAGE,
+  initialAgents = null,
 }: AgentsConsoleViewProps) {
   const [includeAll, setIncludeAll] = useState(false);
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
+  const [machineFilter, setMachineFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [refreshSeq, setRefreshSeq] = useState(0);
   // Track 2B: the Live @xterm observe viewport is the default screen source
@@ -271,10 +278,19 @@ export function AgentsConsoleView({
   const isReadOnly = role.kind === "viewer" || serverReadOnlyRefused;
   const { locale } = useLocale();
 
-  const [discovery, setDiscovery] = useState<AgentDiscoveryState>(() => ({
-    kind: "loading",
-    includeAll,
-  }));
+  const [discovery, setDiscovery] = useState<AgentDiscoveryState>(() =>
+    initialAgents
+      ? {
+          kind: "ready",
+          includeAll,
+          agents: visibleAgentsForRole(initialAgents.agents, role),
+          refreshedAtMs: Date.now(),
+        }
+      : {
+          kind: "loading",
+          includeAll,
+        },
+  );
   const [snapshotState, setSnapshotState] = useState<SnapshotLoadState>(() =>
     selectedAddress
       ? { kind: "loading", address: selectedAddress, previous: null }
@@ -598,6 +614,24 @@ export function AgentsConsoleView({
   // Only a discovery that answered may say this host has no terminals.
   const unpicked = noTerminalPicked(rawAgents.length > 0, locale);
 
+  const availableMachines = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const agent of visibleAgentsForRole(rawAgents, role)) {
+      const key = terminalMachine(agent.address) ?? "local";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([key, count]) => ({
+      key,
+      label: key === "local" ? tr(locale, "本地", "Local") : key,
+      count,
+    }));
+  }, [rawAgents, role, locale]);
+
+  const activeMachineFilter =
+    machineFilter === "all" || availableMachines.some((m) => m.key === machineFilter)
+      ? machineFilter
+      : "all";
+
   const visibleAgents = useMemo(() => {
     return roster.terminals.filter((agent) => {
       if (
@@ -609,9 +643,13 @@ export function AgentsConsoleView({
       if (originFilter === "external" && agent.origin.kind !== "external") {
         return false;
       }
+      if (activeMachineFilter !== "all") {
+        const host = terminalMachine(agent.address) ?? "local";
+        if (host !== activeMachineFilter) return false;
+      }
       return matchesSearch(agent, query);
     });
-  }, [roster, originFilter, query]);
+  }, [roster, originFilter, activeMachineFilter, query]);
 
   useEffect(() => {
     if (discovery.kind !== "ready") return;
@@ -2003,6 +2041,7 @@ export function AgentsConsoleView({
           </>
         }
       >
+        <LinkHealthBadge compact />
         <button
           type="button"
           onClick={() => setIncludeAll((v) => !v)}
@@ -2029,6 +2068,66 @@ export function AgentsConsoleView({
           {tr(locale, "刷新", "Refresh")}
         </Button>
       </PageHeader>
+
+      <div
+        data-testid="agents-summary-strip"
+        className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface/60 px-3 py-2 text-micro sm:px-4"
+      >
+        <div className="tnum flex flex-wrap items-center gap-1.5">
+          {roster.agents !== null && (
+            <>
+              <Badge tone="neutral">
+                {tr(locale, `智能体 ${roster.agents.length}`, `Agents ${roster.agents.length}`)}
+              </Badge>
+              <Badge tone="success">
+                {tr(
+                  locale,
+                  `运行 ${roster.agents.filter((r) => r.agent.status?.kind === "working").length}`,
+                  `Working ${roster.agents.filter((r) => r.agent.status?.kind === "working").length}`,
+                )}
+              </Badge>
+              {roster.agents.some((r) => r.agent.status?.kind === "needs_owner") && (
+                <Badge tone="warning">
+                  {tr(
+                    locale,
+                    `等你处理 ${roster.agents.filter((r) => r.agent.status?.kind === "needs_owner").length}`,
+                    `Need you ${roster.agents.filter((r) => r.agent.status?.kind === "needs_owner").length}`,
+                  )}
+                </Badge>
+              )}
+            </>
+          )}
+          <Badge tone="info">
+            {tr(
+              locale,
+              `终端 ${visibleAgentsForRole(rawAgents, role).length}`,
+              `Terminals ${visibleAgentsForRole(rawAgents, role).length}`,
+            )}
+          </Badge>
+        </div>
+
+        {availableMachines.length > 0 && (
+          <div className="ml-auto flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setMachineFilter("all")}
+              className={cx(chip(activeMachineFilter === "all"), FOCUS_RING)}
+            >
+              {tr(locale, "全部主机", "All hosts")} ({visibleAgentsForRole(rawAgents, role).length})
+            </button>
+            {availableMachines.map((m) => (
+              <button
+                key={m.key}
+                type="button"
+                onClick={() => setMachineFilter(m.key)}
+                className={cx(chip(activeMachineFilter === m.key), FOCUS_RING)}
+              >
+                {m.label} ({m.count})
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
         <AgentDiscoverySidebar

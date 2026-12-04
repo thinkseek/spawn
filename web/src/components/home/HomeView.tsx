@@ -1,11 +1,18 @@
 import type { Home } from "../../homeModel";
 import { ActionRequired } from "./ActionRequired";
-import { AgentsNowCard, MissionCompletionCard, SupervisorCard, SystemStatusHero } from "./Home";
+import {
+  AgentsNowCard,
+  ClusterNodesStrip,
+  MissionCompletionCard,
+  SupervisorCard,
+  SystemStatusHero,
+} from "./Home";
 
 /**
- * Home, top to bottom, from `GET /api/home` alone: system status (its tone
- * and every reason), the one "Action Required" card (only while something
- * waits), the supervisor (always), mission progress, and who is working.
+ * Home, top to bottom, from `GET /api/home` alone: full-width system health
+ * + active diagnostics and cluster node matrix, followed by a 2-column
+ * operational cockpit (needs-attention + missions on left, supervisor +
+ * working agents on right).
  */
 export interface HomeData {
   home: Home;
@@ -15,9 +22,26 @@ export interface HomeData {
   onOpenMaster: () => void;
   onShowMissions: () => void;
   onShowAgents: () => void;
+  onShowHardware?: (nodeName?: string) => void;
 }
 
-export function HomeView({ home, error, onOpenAgent, onOpenMaster, onShowMissions, onShowAgents }: HomeData) {
+export function HomeView({
+  home,
+  error,
+  onOpenAgent,
+  onOpenMaster,
+  onShowMissions,
+  onShowAgents,
+  onShowHardware,
+}: HomeData) {
+  const openHardware =
+    onShowHardware ??
+    ((nodeName?: string) => {
+      if (typeof window !== "undefined") {
+        window.location.hash = nodeName ? `#/hardware?node=${encodeURIComponent(nodeName)}` : "#/hardware";
+      }
+    });
+
   return (
     <>
       <SystemStatusHero
@@ -26,18 +50,27 @@ export function HomeView({ home, error, onOpenAgent, onOpenMaster, onShowMission
         alwaysOn={home.always_on}
         agents={home.agents}
         missions={home.missions}
+        freshness={home.freshness}
+        error={error}
         onShowMissions={onShowMissions}
         onShowAgents={onShowAgents}
       />
-      <ActionRequired
-        items={home.action_required.items}
-        actCount={home.action_required.act_count}
-        error={error}
-        onOpenAgent={onOpenAgent}
-      />
-      <SupervisorCard supervisor={home.supervisor} onOpenAgent={onOpenAgent} onOpenMaster={onOpenMaster} />
-      <MissionCompletionCard model={home.missions} onShowMissions={onShowMissions} />
-      <AgentsNowCard model={home.agents} onOpenAgent={onOpenAgent} />
+      <ClusterNodesStrip cluster={home.cluster} onShowHardware={openHardware} />
+      <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-7">
+          <ActionRequired
+            items={home.action_required.items}
+            actCount={home.action_required.act_count}
+            error={error}
+            onOpenAgent={onOpenAgent}
+          />
+          <MissionCompletionCard model={home.missions} onShowMissions={onShowMissions} />
+        </div>
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-5">
+          <SupervisorCard supervisor={home.supervisor} onOpenAgent={onOpenAgent} onOpenMaster={onOpenMaster} />
+          <AgentsNowCard model={home.agents} onOpenAgent={onOpenAgent} />
+        </div>
+      </div>
     </>
   );
 }

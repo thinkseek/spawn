@@ -1,0 +1,210 @@
+/** Client-side transport telemetry for live SSE status, HTTP read RTT, and
+ * in-flight network requests.
+ *
+ * Pure module at import time (`node --test` safe): subscribes via
+ * `useSyncExternalStore` in React components without requiring DOM APIs at
+ * evaluation time.
+ */
+
+import { tr, type Locale } from "./i18n.ts";
+
+export type SseLinkState = "connected" | "connecting" | "reconnecting" | "offline";
+export type LinkTone = "live" | "slow" | "reconnecting" | "offline";
+
+/** HTTP read latency threshold (ms) above which the link is marked slow. */
+export const SLOW_RTT_MS = 1_500;
+
+export interface LinkHealthSnapshot {
+  readonly sseState: SseLinkState;
+  readonly sseError: string | null;
+  readonly inFlight: number;
+  readonly lastRttMs: number | null;
+  readonly avgRttMs: number | null;
+  readonly lastSuccessAt: number | null;
+  readonly lastFailureAt: number | null;
+  readonly lastError: string | null;
+  readonly consecutiveFailures: number;
+  readonly slowReads: number;
+  readonly browserOnline: boolean;
+}
+
+function initialBrowserOnline(): boolean {
+  try {
+    return typeof navigator !== "undefined" && typeof navigator.onLine === "boolean"
+      ? navigator.onLine
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+function createInitialSnapshot(browserOnline = initialBrowserOnline()): LinkHealthSnapshot {
+  return {
+    sseState: browserOnline ? "connecting" : "offline",
+    sseError: null,
+    inFlight: 0,
+    lastRttMs: null,
+    avgRttMs: null,
+    lastSuccessAt: null,
+    lastFailureAt: null,
+    lastError: null,
+    consecutiveFailures: 0,
+    slowReads: 0,
+    browserOnline,
+  };
+}
+
+let snapshot: LinkHealthSnapshot = createInitialSnapshot();
+const listeners = new Set<() => void>();
+let browserEventsBound = false;
+
+function bindBrowserOnlineEvents(): void {
+  if (browserEventsBound || typeof window === "undefined") return;
+  browserEventsBound = true;
+  window.addEventListener("online", () => setBrowserOnline(true));
+  window.addEventListener("offline", () => setBrowserOnline(false));
+}
+
+function commit(next: LinkHealthSnapshot): void {
+  snapshot = next;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+/** Pure derivation of overall transport health tone from the current snapshot. */
+export function deriveLinkTone(snap: LinkHealthSnapshot): LinkTone {
+  if (!snap.browserOnline || snap.sseState === "offline" || snap.consecutiveFailures >= 3) {
+    return "offline";
+  }
+  if (snap.sseState === "reconnecting" || snap.sseState === "connecting") {
+    return "reconnecting";
+  }
+  const slowLast = snap.lastRttMs !== null && snap.lastRttMs >= SLOW_RTT_MS;
+  const slowAvg = snap.avgRttMs !== null && snap.avgRttMs >= SLOW_RTT_MS;
+  if (slowLast || slowAvg || snap.consecutiveFailures > 0) {
+    return "slow";
+  }
+  return "live";
+}
+
+/** Human-readable concise label for the transport badge in the active locale. */
+export function linkStatusLabel(snap: LinkHealthSnapshot, locale: Locale): string {
+  const tone = deriveLinkTone(snap);
+  const rtt = snap.lastRttMs !== null ? `${Math.round(snap.lastRttMs)}ms` : null;
+  switch (tone) {
+    case "offline":
+      if (!snap.browserOnline) {
+        return tr(locale, "网络离线", "Network offline");
+      }
+      return tr(locale, "连接中断", "Disconnected");
+    case "reconnecting":
+      if (snap.sseState === "connecting" && snap.lastSuccessAt === null && snap.lastFailureAt === null) {
+        return tr(locale, "连接中", "Connecting");
+      }
+      return tr(locale, "重连中", "Reconnecting");
+    case "slow":
+      return rtt
+        ? tr(locale, `延迟较高 ${rtt}`, `Slow ${rtt}`)
+        : tr(locale, "响应偏慢", "Slow response");
+    case "live":
+      return rtt ? tr(locale, `在线 ${rtt}`, `Live ${rtt}`) : tr(locale, "实时在线", "Live");
+  }
+}
+
+/** Record an outgoing API read so UI telemetry can show non-blocking sync state. */
+export function recordReadStart(): void {
+  commit({
+    ...snapshot,
+    inFlight: snapshot.inFlight + 1,
+  });
+}
+
+/** Balance an outgoing API read that aborted before settling. */
+export function recordReadCancel(): void {
+  if (snapshot.inFlight === 0) return;
+  commit({
+    ...snapshot,
+    inFlight: Math.max(0, snapshot.inFlight - 1),
+  });
+}
+
+/** Record a successful non-aborted API read with its measured round-trip time. */
+export function recordReadSuccess(rttMs: number, now = Date.now()): void {
+  const clampedRtt = Number.isFinite(rttMs) ? Math.max(0, Math.round(rttMs)) : 0;
+  const nextAvg =
+    snapshot.avgRttMs === null
+      ? clampedRtt
+      : Math.round(snapshot.avgRttMs * 0.65 + clampedRtt * 0.35);
+  commit({
+    ...snapshot,
+    inFlight: Math.max(0, snapshot.inFlight - 1),
+    lastRttMs: clampedRtt,
+    avgRttMs: nextAvg,
+    lastSuccessAt: now,
+    lastError: null,
+    consecutiveFailures: 0,
+    slowReads: clampedRtt >= SLOW_RTT_MS ? snapshot.slowReads + 1 : snapshot.slowReads,
+  });
+}
+
+/** Record a failed non-aborted API read. */
+export function recordReadFailure(error: string, now = Date.now()): void {
+  const normalizedError = error.trim() || "request failed";
+  commit({
+    ...snapshot,
+    inFlight: Math.max(0, snapshot.inFlight - 1),
+    lastFailureAt: now,
+    lastError: normalizedError,
+    consecutiveFailures: snapshot.consecutiveFailures + 1,
+  });
+}
+
+/** Update the live SSE stream state reported by `LiveStream`. */
+export function updateSseLinkState(
+  sseState: SseLinkState,
+  sseError: string | null = null,
+): void {
+  const normalizedError = sseError && sseError.trim() ? sseError.trim() : null;
+  if (snapshot.sseState === sseState && snapshot.sseError === normalizedError) {
+    return;
+  }
+  commit({
+    ...snapshot,
+    sseState,
+    sseError: normalizedError,
+  });
+}
+
+/** Update browser online/offline state from navigator events. */
+export function setBrowserOnline(online: boolean): void {
+  if (snapshot.browserOnline === online) return;
+  commit({
+    ...snapshot,
+    browserOnline: online,
+    sseState: !online ? "offline" : snapshot.sseState === "offline" ? "connecting" : snapshot.sseState,
+  });
+}
+
+/** Current transport snapshot for synchronous reads / `useSyncExternalStore`. */
+export function getLinkHealth(): LinkHealthSnapshot {
+  bindBrowserOnlineEvents();
+  return snapshot;
+}
+
+/** Subscribe to transport telemetry changes. Returns an unsubscribe callback. */
+export function subscribeLinkHealth(listener: () => void): () => void {
+  bindBrowserOnlineEvents();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Reset internal state; test-only helper for deterministic assertions. */
+export function resetLinkHealthForTests(browserOnline = true): void {
+  snapshot = createInitialSnapshot(browserOnline);
+  for (const listener of listeners) {
+    listener();
+  }
+}
