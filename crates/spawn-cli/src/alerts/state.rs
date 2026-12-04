@@ -326,6 +326,14 @@ pub(crate) struct Monitor {
     /// Immutable startup overlap watermark (newest seeded `last_at_ms`)
     /// per `(service slug, fingerprint)` shape.
     pub(super) server_seed_watermarks: BTreeMap<(String, String), i64>,
+    /// The newest drill run (`run` start ms) each [`super::operations::DrillScope`]
+    /// has already seen a PASS for in this fold. R3 overlap ordering: an
+    /// older run's failure that arrives after a newer run's pass is
+    /// suppressed in memory (the persisted `after` run guard handles the
+    /// restart replay and stale clears). A named controller pass also seeds
+    /// the `ControllersRun` scope because reaching the per-controller loop
+    /// proves the run restored its bundle.
+    pub(super) drilled_pass_run: BTreeMap<super::operations::DrillScope, i64>,
 }
 
 /// What the supervisor has to dispatch, as one read of the attention view
@@ -446,6 +454,7 @@ impl Monitor {
             server_error_watch,
             server_shape_current: BTreeMap::new(),
             server_seed_watermarks: BTreeMap::new(),
+            drilled_pass_run: BTreeMap::new(),
         }
     }
 }

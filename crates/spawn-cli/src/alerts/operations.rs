@@ -31,6 +31,85 @@ pub(super) fn deploy_cursor(rows: &Value) -> i64 {
         .unwrap_or(0)
 }
 
+/// The identity scope of a `backup.verified` / `backup.drilled.*` drill
+/// occurrence, matched on the FIRE evidence rather than the alert subject
+/// alone. The subject namespace is shared by design: a per-controller record
+/// for a controller literally named `missions`, `transcripts`, `sync`,
+/// `drill` or `controllers` renders the same subject as a flat resource
+/// drill, the legacy verified drill or the controller-less run record.
+/// Subject-only clearing therefore let one occurrence clear another's open
+/// alert (Codex High CR R1, PR #525 R3).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum DrillScope {
+    /// The legacy `backup.verified` drill: fixed subject `"drill"` and no
+    /// `drill` type in its fire evidence (pre-#525 rows look the same).
+    Verified,
+    /// A flat resource drill (`backup.drilled.missions`,
+    /// `backup.drilled.transcripts`, `backup.drilled.sync`). The variant
+    /// carries the FULL record type string because fire evidence stores
+    /// `record["type"]` under `drill`.
+    Flat(String),
+    /// The controller-less `backup.drilled.controllers` run record (the
+    /// bundle chain could not be restored): subject `"controllers"`,
+    /// `controller` null/empty. Never matches a controller named
+    /// `"controllers"`.
+    ControllersRun,
+    /// One named controller's per-controller record.
+    Controller(String),
+}
+
+impl DrillScope {
+    /// Classify a drilled record from its type and optional controller
+    /// name. A `backup.drilled.controllers` record with a non-empty
+    /// controller is that controller's scope; without one it is the
+    /// run-level unrestorable scope. Every other drilled type is its flat
+    /// resource scope (the full type string).
+    fn from_record(resource: &str, record: &Value) -> Self {
+        if resource == "backup.drilled.controllers" {
+            match record["controller"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => Self::Controller(name.to_string()),
+                None => Self::ControllersRun,
+            }
+        } else {
+            Self::Flat(resource.to_string())
+        }
+    }
+
+    /// Whether an open `drill_failed` row's fire evidence belongs to this
+    /// scope. The match is evidence-scoped so the reserved subject names
+    /// cannot collide across record shapes.
+    fn matches_row(&self, row: &super::state::Row) -> bool {
+        if row.kind != "drill_failed" || !row.open() {
+            return false;
+        }
+        let evidence = &row.evidence;
+        match self {
+            Self::Verified => {
+                // `evidence["drill"]` is Null when the key is absent (the
+                // legacy verified shape) or an explicit JSON null; a
+                // controller named "drill" carries the controllers type
+                // string here and is never matched.
+                row.subject == "drill" && evidence["drill"].is_null()
+            }
+            Self::Flat(resource) => {
+                evidence["drill"].as_str() == Some(resource.as_str())
+                    && evidence["controller"].as_str().is_none_or(str::is_empty)
+            }
+            Self::ControllersRun => {
+                evidence["drill"].as_str() == Some("backup.drilled.controllers")
+                    && evidence["controller"].as_str().is_none_or(str::is_empty)
+            }
+            Self::Controller(name) => {
+                evidence["drill"].as_str() == Some("backup.drilled.controllers")
+                    && evidence["controller"].as_str() == Some(name.as_str())
+            }
+        }
+    }
+}
+
 impl Monitor {
     /// An admission's wait and its clear.
     pub(super) fn admission_record(
@@ -231,13 +310,26 @@ impl Monitor {
                 notice: false,
             });
         } else {
-            for open in self.open_keys("drill_failed", "drill") {
+            // R3: clear only legacy `backup.verified` rows (subject "drill"
+            // with no `drill` type evidence); a per-controller record for a
+            // controller named "drill" is a different scope.
+            for open in self.open_drill_keys(&DrillScope::Verified) {
                 out.push(Event::Clear {
                     key: open,
                     evidence: json!({"key": record["key"], "event_id": event_id}),
                 });
             }
         }
+    }
+
+    /// The keys of the open `drill_failed` rows whose fire evidence is the
+    /// same [`DrillScope`] as `scope` (R3 identity isolation).
+    pub(super) fn open_drill_keys(&self, scope: &DrillScope) -> Vec<String> {
+        self.known
+            .iter()
+            .filter(|(_, row)| scope.matches_row(row))
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// A `backup.drilled.*` verdict (the controllers drill's per-controller
@@ -254,44 +346,84 @@ impl Monitor {
     /// per-controller loop means the run restored its bundle.
     pub(super) fn drilled_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
         let resource = record["type"].as_str().unwrap_or("");
+        let scope = DrillScope::from_record(resource, record);
         let subject = Self::drill_subject(resource, record);
+        let run = record["run"].as_i64();
         if record["ok"].as_bool() == Some(false) {
-            let text = Self::drill_alert_text(resource, &subject, record);
-            out.push(Event::Fire {
-                key: format!("drill_failed:{event_id}"),
-                kind: "drill_failed",
-                subject,
-                evidence: json!({
-                    "drill": resource,
-                    "controller": record["controller"],
-                    "failure_category": record["failure_category"],
-                    "reason": record["reason"],
-                    "mismatches": record["mismatches"],
-                    "bundle": record["bundle"],
-                    "bundle_event_id": record["bundle_event_id"],
-                    "run": record["run"],
-                    "event_id": event_id,
-                }),
-                text,
-                notice: false,
+            // R3 overlap ordering (the in-memory half): an older run's
+            // failure that reaches this fold after a NEWER pass for the same
+            // scope is a buffered stale verdict; its Fire is suppressed.
+            // The persisted `after` run guard is the other half (stale
+            // clears across restarts and despite a higher event id).
+            let stale_older_failure = run.is_some_and(|run| {
+                self.drilled_pass_run
+                    .get(&scope)
+                    .is_some_and(|&passed_run| passed_run > run)
             });
+            if !stale_older_failure {
+                let text = Self::drill_alert_text(resource, &subject, record);
+                out.push(Event::Fire {
+                    key: format!("drill_failed:{event_id}"),
+                    kind: "drill_failed",
+                    subject,
+                    evidence: json!({
+                        "drill": resource,
+                        "controller": record["controller"],
+                        "failure_category": record["failure_category"],
+                        "reason": record["reason"],
+                        "mismatches": record["mismatches"],
+                        "bundle": record["bundle"],
+                        "bundle_event_id": record["bundle_event_id"],
+                        "run": record["run"],
+                        "event_id": event_id,
+                    }),
+                    text,
+                    notice: false,
+                });
+            }
         } else {
-            for open in self.open_keys("drill_failed", &subject) {
+            if let Some(run) = run {
+                self.drilled_pass_run
+                    .entry(scope.clone())
+                    .and_modify(|passed| *passed = (*passed).max(run))
+                    .or_insert(run);
+            }
+            // R3 identity isolation: clear only rows whose fire evidence is
+            // the same scope (a flat `missions` pass never clears a
+            // controller named "missions", and vice versa).
+            for open in self.open_drill_keys(&scope) {
                 out.push(Event::Clear {
                     key: open,
-                    evidence: json!({"event_id": event_id, "ok": true}),
+                    evidence: json!({
+                        "event_id": event_id,
+                        "ok": true,
+                        "run": record["run"],
+                    }),
                 });
             }
         }
-        if resource == "backup.drilled.controllers"
-            && record["controller"]
-                .as_str()
-                .is_some_and(|name| !name.is_empty())
-        {
-            for open in self.open_keys("drill_failed", "controllers") {
+        // Any record that names a non-empty controller — pass OR failure —
+        // means the controllers bundle restored and the per-controller loop
+        // ran, so it also closes the run-level controller-less
+        // unrestorable alert. The evidence-scoped match never touches a
+        // per-controller row for a controller literally named "controllers".
+        // The run watermark for the run scope is seeded from every named
+        // controller record (reaching the loop proves that run restored).
+        if let DrillScope::Controller(_) = &scope {
+            if let Some(run) = run {
+                self.drilled_pass_run
+                    .entry(DrillScope::ControllersRun)
+                    .and_modify(|passed| *passed = (*passed).max(run))
+                    .or_insert(run);
+            }
+            for open in self.open_drill_keys(&DrillScope::ControllersRun) {
                 out.push(Event::Clear {
                     key: open,
-                    evidence: json!({"event_id": event_id, "ok": true}),
+                    evidence: json!({
+                        "event_id": event_id,
+                        "ok": true,
+                        "run": record["run"],
+                    }),
                 });
             }
         }

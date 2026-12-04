@@ -419,6 +419,10 @@ pub(super) fn drill(
                 "bundle_event_id": bundle.event_id,
                 "mismatches": 0,
                 "duration_ms": elapsed_ms(started),
+                // R3: the run start orders overlapping runs in the alert
+                // fold's `after` run guard; the controller-less run record
+                // carries it like every per-controller record does.
+                "run": run,
                 // PR #523: the alert router classifies this controller-less
                 // run record as subject `controllers`; name the class.
                 "failure_category": CATEGORY_BACKUP_RESTORE_UNAVAILABLE,
@@ -817,7 +821,7 @@ fn drill_tree(link: &Path, source: &str, mirror: Result<&Path, &str>, into: &Pat
         },
         Err(error) => Tree::unread(
             &commit,
-            archive_failure_category(error.status, &error.message),
+            archive_failure_category(error.status, &error.stderr),
             &error.message,
         ),
     };
@@ -964,9 +968,18 @@ fn held(source: &str, mirror: &Path, commit: &str, into: &Path) -> Result<Held, 
 /// status when the archive command itself failed. The classifier keys on
 /// rc128 plus the object wording; the status is preserved instead of
 /// flattening every archive failure to a string.
+///
+/// `stderr` is the raw captured git stderr (empty for OS/`tar` failures);
+/// classification uses it alone. `message` additionally embeds the formatted
+/// source path (`git archive <commit> from <source>: <stderr>`), so a path
+/// that itself contains words like "not a tree object" must not feed the
+/// classifier (R3 P2: a non-git directory under such a path was misread as
+/// `source_missing_commit`).
+#[derive(Debug)]
 struct ArchiveError {
     status: Option<i32>,
     message: String,
+    stderr: String,
 }
 
 impl std::fmt::Display for ArchiveError {
@@ -975,16 +988,16 @@ impl std::fmt::Display for ArchiveError {
     }
 }
 
-/// Classify an archive failure from git's exit status and stderr. The
+/// Classify an archive failure from git's exit status and its stderr. The
 /// 2026-12-03 controllers red was a stamped commit (`bca3fafc` /
 /// `a36b6c10`) that never reached the stale source repository: git answers
 /// rc128 `fatal: not a tree object: <full sha>` for a missing full id and
 /// `fatal: not a valid object name` for a short one. A rc128 without that
 /// wording (for example `fatal: not a git repository`) and every other
 /// status mean the source repository itself is unreadable/unusable.
-fn archive_failure_category(status: Option<i32>, message: &str) -> &'static str {
+fn archive_failure_category(status: Option<i32>, stderr: &str) -> &'static str {
     let missing_object =
-        message.contains("not a tree object") || message.contains("not a valid object name");
+        stderr.contains("not a tree object") || stderr.contains("not a valid object name");
     if status == Some(128) && missing_object {
         CATEGORY_SOURCE_MISSING_COMMIT
     } else {
@@ -999,6 +1012,7 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
     fs::create_dir(into).map_err(|error| ArchiveError {
         status: None,
         message: format!("{}: {error}", into.display()),
+        stderr: String::new(),
     })?;
     let mut git = git();
     git.arg("-C")
@@ -1010,11 +1024,13 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
     let mut archiver = git.spawn().map_err(|error| ArchiveError {
         status: None,
         message: format!("{what}: {error}"),
+        stderr: String::new(),
     })?;
     let Some(stream) = archiver.stdout.take() else {
         return Err(ArchiveError {
             status: None,
             message: format!("{what}: no output"),
+            stderr: String::new(),
         });
     };
     let tar = std::process::Command::new("tar")
@@ -1027,18 +1043,19 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
         .map_err(|error| ArchiveError {
             status: None,
             message: format!("tar -x: {error}"),
+            stderr: String::new(),
         })?;
     let git_out = archiver.wait_with_output().map_err(|error| ArchiveError {
         status: None,
         message: format!("{what}: {error}"),
+        stderr: String::new(),
     })?;
     if !git_out.status.success() {
+        let stderr = String::from_utf8_lossy(&git_out.stderr).trim().to_string();
         return Err(ArchiveError {
             status: git_out.status.code(),
-            message: format!(
-                "{what}: {}",
-                String::from_utf8_lossy(&git_out.stderr).trim()
-            ),
+            message: format!("{what}: {stderr}"),
+            stderr,
         });
     }
     if !tar.status.success() {
@@ -1048,6 +1065,7 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
                 "{what}: tar -x: {}",
                 String::from_utf8_lossy(&tar.stderr).trim()
             ),
+            stderr: String::new(),
         });
     }
     Ok(())
@@ -1630,6 +1648,75 @@ mod tests {
         assert!(
             json["held_error"].is_string(),
             "the unavailable mirror is reported as held_error: {json}"
+        );
+        fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    #[test]
+    fn archive_classifies_by_git_stderr_not_a_path_containing_the_object_word() {
+        // Codex High CR R1 R3 P2: `ArchiveError.message` embeds the formatted
+        // source path (`git archive <commit> from <source>: <stderr>`). A
+        // non-git source directory whose PATH literally contains
+        // "not a tree object" made the message-only classifier see the object
+        // wording and misclassify git's rc128 `fatal: not a git repository`
+        // as `source_missing_commit`. Classification must key on the captured
+        // git stderr field alone.
+        let base = drill_base("path-wording");
+        let tricky = base.join("not a tree object");
+        fs::create_dir_all(&tricky).expect("the tricky non-git source directory");
+        let stamp = "d".repeat(40);
+        let into = base.join("into-archive");
+        let error = super::archive(&tricky.display().to_string(), &stamp, &into)
+            .expect_err("git archive on a plain non-git directory fails");
+        assert_eq!(error.status, Some(128), "git exits 128 for a non-repo");
+        assert!(
+            error.stderr.contains("not a git repository"),
+            "the captured stderr is git's own wording: {:?}",
+            error.stderr
+        );
+        assert!(
+            error.message.contains("not a tree object"),
+            "the formatted message still carries the source path that trips the old classifier: {}",
+            error.message
+        );
+        assert_eq!(
+            super::archive_failure_category(error.status, &error.stderr),
+            super::CATEGORY_SOURCE_REPO_UNREADABLE,
+            "classification must use stderr only, not the path-bearing message"
+        );
+        // The old message-based rule would have returned the missing-commit
+        // category for this exact error; pin the contrast so the field split
+        // is what carries the fix.
+        assert_eq!(
+            super::archive_failure_category(error.status, &error.message),
+            super::CATEGORY_SOURCE_MISSING_COMMIT,
+            "the path-laden message alone is the misleading input the R3 fix stops using"
+        );
+
+        // End-to-end through `drill_tree` (the production call site): the
+        // persisted Tree category must be the stderr-based one even though
+        // the persisted error detail (`Tree::unread`'s message) embeds the
+        // source path that literally contains the object wording.
+        let ctrl = live_controller(&base, &stamp, &[("README.md", "readme\n", 0o644)]);
+        let into_tree = base.join("into-tree");
+        let tree = super::drill_tree(
+            &ctrl,
+            &tricky.display().to_string(),
+            Err("it was not restored"),
+            &into_tree,
+        );
+        let json = tree.json();
+        assert_eq!(
+            json["category"],
+            serde_json::json!(super::CATEGORY_SOURCE_REPO_UNREADABLE),
+            "drill_tree must classify the tricky non-git path from git stderr: {json}"
+        );
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not a tree object"),
+            "the path-laden message is still persisted as the Tree error detail: {json}"
         );
         fs::remove_dir_all(&base).expect("clean up");
     }

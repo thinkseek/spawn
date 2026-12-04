@@ -115,7 +115,10 @@ pub enum DrillOutcome<'a> {
 ///
 /// A field a variant does not carry (`run`, `missions`, `source`, `current`,
 /// `prev`, `left_out`) is read from the record; [`Self::Compared`] means each
-/// is present.
+/// is present. R3 (PR #525) lets the controller-less unrestorable record
+/// carry the run start (`run`) for overlap ordering: the six controller
+/// identity/tree fields are the discriminator, so `run` alone still reads as
+/// [`Self::Unrestorable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllersDrillOutcome<'a> {
     /// The backup was restored and this controller compared with it.
@@ -173,15 +176,20 @@ impl BackupDrillRecord {
 impl BackupDrilledControllersRecord {
     /// What the record says ([`ControllersDrillOutcome`]). Refuses, besides
     /// what [`DrillOutcome`] refuses, what `spawn_backup_record` never took:
-    /// a record with only some of the controller's fields (`run`,
-    /// `controller`, `missions`, `source`, `current`, `prev`, `left_out`),
-    /// a passed one with none of them, an empty `controller`, a `current`
-    /// that is not an object, a `prev` that is neither an object nor null.
+    /// a record with only some of the controller's fields (`controller`,
+    /// `missions`, `source`, `current`, `prev`, `left_out`), a passed one
+    /// with none of them, an empty `controller`, a `current` that is not an
+    /// object, a `prev` that is neither an object nor null. The run start
+    /// (`run`) may stand alone on the controller-less unrestorable record
+    /// (R3 overlap ordering); a compared controller record carries all
+    /// seven fields including `run`.
     pub fn outcome(&self) -> Result<ControllersDrillOutcome<'_>, ControlRecordError> {
         let kind = ControlRecordKind::BackupDrilledControllers.as_str();
         let outcome = drill_outcome(kind, self.ok, self.reason.as_deref())?;
-        let present = [
-            self.run.is_some(),
+        // The six controller identity/tree fields discriminate the two
+        // variants; `run` is shared ordering metadata and may be present on
+        // the unrestorable run record alone.
+        let controller_fields_present = [
             self.controller.is_some(),
             self.missions.is_some(),
             self.source.is_some(),
@@ -189,7 +197,8 @@ impl BackupDrilledControllersRecord {
             self.prev.is_some(),
             self.left_out.is_some(),
         ];
-        if present.iter().all(|field| !field) {
+        let all_controller_fields_absent = controller_fields_present.iter().all(|field| !field);
+        if all_controller_fields_absent {
             return match outcome {
                 DrillOutcome::Failed { reason } => {
                     Ok(ControllersDrillOutcome::Unrestorable { reason })
@@ -200,7 +209,18 @@ impl BackupDrilledControllersRecord {
                 )),
             };
         }
-        if present.iter().any(|field| !field) {
+        let all_seven_present = [
+            self.run.is_some(),
+            self.controller.is_some(),
+            self.missions.is_some(),
+            self.source.is_some(),
+            self.current.is_some(),
+            self.prev.is_some(),
+            self.left_out.is_some(),
+        ]
+        .iter()
+        .all(|field| *field);
+        if !all_seven_present {
             return Err(invariant_err(
                 kind,
                 "a compared controller has every one of `run`, `controller`, `missions`, \
