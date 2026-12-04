@@ -2272,6 +2272,17 @@ impl Artifacts {
     /// `exthdr.name` and stripped timestamps deterministic. Requires GNU `tar`
     /// on `PATH` (for `--pax-option`, `--sort=name`, `--mtime`, and
     /// `--owner`/`--group`).
+    ///
+    /// `--hard-dereference` is mandatory: cargo's git db and checkouts trees
+    /// alias the same pack/idx/rev inodes with hard links, and without it GNU
+    /// tar emits the later-sorted names as TypeHardLink (`'1'`) entries. The
+    /// spawn-node security extractor (`internal/untar`) refuses every type
+    /// flag it does not explicitly handle, including `'1'`, so the node never
+    /// installs the registry tree and never reports the `registry:<tree-sha>`
+    /// hold; the grant loop then skips every queued gate and the lease takes
+    /// the job back. Dereferencing turns every alias into a regular entry with
+    /// the same bytes and paths, so [`registry_sha256`] (which hashes regular
+    /// files only) is unchanged and the node's `TreeSHA256V1` still matches.
     fn pack(
         &self,
         dir: &Path,
@@ -2290,6 +2301,9 @@ impl Artifacts {
                     "--owner=0",
                     "--group=0",
                     "--numeric-owner",
+                    // Expand hard-linked aliases (cargo git db <-> checkouts)
+                    // into independent regular files; see the fn docs.
+                    "--hard-dereference",
                     "--exclude=.package-cache",
                     "--exclude=.package-cache-mutate",
                     "-C",
@@ -2308,6 +2322,18 @@ impl Artifacts {
         result
     }
 
+    /// Cache namespace for registry packs. Versioned because the cache key is
+    /// the registry *tree* digest ([`registry_sha256`]), which dereferencing
+    /// hard links does not change (same paths and file bytes), while the pack
+    /// serialization does: `registry-v1` packs could contain TypeHardLink
+    /// (`'1'`) entries that the spawn-node extractor refuses. A warm
+    /// `<artifacts>/.cache/registry-<tree-sha>` from a pre-fix integrator must
+    /// not be reused after upgrade, so the fixed pack is rebuilt under
+    /// `registry-v2` (the old ref file is a tiny orphan; the old blob is
+    /// reaped by artifact GC once `registry-manifest.json` names the new
+    /// pack). Bridge-mode staging is wiped per integrate run anyway.
+    const REGISTRY_PACK_CACHE_KIND: &str = "registry-v2";
+
     /// The registry's manifest: `tree_sha256_v1` of `$CARGO_HOME/registry`
     /// and `$CARGO_HOME/git` ([`registry_sha256`]) and its pack (cached per
     /// digest), written to [`REGISTRY_MANIFEST`] in the directory.
@@ -2318,24 +2344,25 @@ impl Artifacts {
     ) -> Result<RegistryManifest, String> {
         let registry = registry_sha256(cargo_home)
             .map_err(|error| format!("{}: {error}", cargo_home.display()))?;
-        let pack = if let Some(pack) = self.cached("registry", &registry, stopped)? {
-            pack
-        } else {
-            let members: Vec<PathBuf> = ["git", "registry"]
-                .into_iter()
-                .filter(|name| cargo_home.join(name).is_dir())
-                .map(PathBuf::from)
-                .collect();
-            if members.is_empty() {
-                return Err(format!(
-                    "{} has neither registry/ nor git/",
-                    cargo_home.display()
-                ));
-            }
-            let pack = self.pack(cargo_home, &members, stopped)?;
-            self.remember("registry", &registry, &pack);
-            pack
-        };
+        let pack =
+            if let Some(pack) = self.cached(Self::REGISTRY_PACK_CACHE_KIND, &registry, stopped)? {
+                pack
+            } else {
+                let members: Vec<PathBuf> = ["git", "registry"]
+                    .into_iter()
+                    .filter(|name| cargo_home.join(name).is_dir())
+                    .map(PathBuf::from)
+                    .collect();
+                if members.is_empty() {
+                    return Err(format!(
+                        "{} has neither registry/ nor git/",
+                        cargo_home.display()
+                    ));
+                }
+                let pack = self.pack(cargo_home, &members, stopped)?;
+                self.remember(Self::REGISTRY_PACK_CACHE_KIND, &registry, &pack);
+                pack
+            };
         let manifest = RegistryManifest { registry, pack };
         let text = format!("{}\n", manifest.to_json());
         if let Some(bridge) = &self.bridge {
