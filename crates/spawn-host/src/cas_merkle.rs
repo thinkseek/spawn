@@ -1193,12 +1193,6 @@ impl CasMerkleStore {
             Ok(_) => match self.cas.stream_blob(blob, &mut io::sink()) {
                 Ok(_) => {}
                 Err(error) if error.is_not_found() || error.is_mismatch() => {
-                    // A legacy oversized whole object is verified in place,
-                    // without the bounded reader's automatic removal. Remove
-                    // a still-present mismatching file before reimport.
-                    if error.is_mismatch() && self.cas.has(blob) {
-                        self.cas.remove_object_file(blob)?;
-                    }
                     return Ok(Some(blob.clone()));
                 }
                 Err(error) => return Err(error.into()),
@@ -1240,9 +1234,6 @@ impl CasMerkleStore {
                                 CasError::CorruptIndex { .. } | CasError::BadFormat(_)
                             ) =>
                     {
-                        if matches!(&error, CasError::CorruptIndex { .. }) {
-                            self.remove_oversized_corrupt_chunks(&index)?;
-                        }
                         return Ok(Some(blob.clone()));
                     }
                     Err(error) => return Err(error.into()),
@@ -1253,37 +1244,6 @@ impl CasMerkleStore {
         }
         complete.blobs.insert(blob.clone());
         Ok(None)
-    }
-
-    /// `stream_blob` cannot remove an on-disk chunk longer than its index
-    /// entry: the bounded read reports `TooLarge`, which chunk verification
-    /// turns into `CorruptIndex`. Verify those objects explicitly and unlink
-    /// mismatching ones so the next Git reimport can replace them.
-    fn remove_oversized_corrupt_chunks(
-        &self,
-        index: &spawn_cas::ChunkIndex,
-    ) -> Result<(), D6StoreError> {
-        for chunk in &index.chunks {
-            match self.cas.read(&chunk.id) {
-                Ok(_) => {}
-                Err(error) if error.is_not_found() || error.is_mismatch() => {}
-                Err(CasError::TooLarge { .. }) => match self.cas.verify(&chunk.id) {
-                    Ok(()) => {}
-                    Err(error) if error.is_not_found() => {}
-                    Err(error) if error.is_mismatch() => {
-                        self.cas.remove_object_file(&chunk.id)?;
-                    }
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error)
-                    if matches!(
-                        &error,
-                        CasError::CorruptIndex { .. } | CasError::BadFormat(_)
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
     }
 
     /// Read and decode a canonical `spawn-tree-v1` object through the immutable in-memory cache.
@@ -3149,23 +3109,18 @@ fn read_mirror_text(path: &Path) -> Result<Option<String>, D6StoreError> {
     }
 }
 
-/// Return whether `path` has the expected non-symlink file type. Missing
-/// control entries and a project path that is not a directory mean this is
-/// not a logical mirror; other I/O errors must fail closed.
-fn mirror_control_entry_matches(path: &Path, expect_directory: bool) -> Result<bool, D6StoreError> {
+/// Probe a mirror control entry without following a symlink. Missing paths
+/// and a non-directory ancestor are absent; other I/O errors must fail closed.
+fn mirror_control_entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, D6StoreError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(if expect_directory {
-            meta.is_dir()
-        } else {
-            meta.is_file()
-        }),
+        Ok(meta) => Ok(Some(meta)),
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
@@ -3274,6 +3229,51 @@ fn peel_nested_mirror_tag(mirror: &Path, tag_oid: &str) -> Result<Option<GitOid>
     }
 }
 
+fn mirror_root_is_git(mirror: &Path) -> Result<bool, D6StoreError> {
+    match fs::symlink_metadata(mirror) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(D6StoreError::InvalidInput(format!(
+                "mirror root {} cannot be a symlink",
+                mirror.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    let head = mirror_control_entry_metadata(&mirror.join("HEAD"))?;
+    let objects = mirror_control_entry_metadata(&mirror.join("objects"))?;
+    let refs = mirror_control_entry_metadata(&mirror.join("refs"))?;
+    let packed_refs = mirror_control_entry_metadata(&mirror.join("packed-refs"))?;
+    if [&head, &objects, &refs, &packed_refs]
+        .into_iter()
+        .all(Option::is_none)
+    {
+        return Ok(false);
+    }
+    let valid_head = head.as_ref().is_some_and(|meta| meta.file_type().is_file());
+    let valid_objects = objects
+        .as_ref()
+        .is_some_and(|meta| meta.file_type().is_dir());
+    if !valid_head || !valid_objects {
+        return Err(D6StoreError::InvalidInput(format!(
+            "damaged mirror {}: HEAD must be a non-symlink regular file and objects a non-symlink directory",
+            mirror.display()
+        )));
+    }
+    validate_mirror_ref_storage(mirror)?;
+    Ok(true)
+}
+
 /// The commit OIDs pinned by a live bare mirror's refs and detached `HEAD`.
 /// A non-mirror project path yields no roots; real failures are propagated so
 /// GC and authorization cannot silently drop live source-history roots.
@@ -3281,12 +3281,9 @@ fn peel_nested_mirror_tag(mirror: &Path, tag_oid: &str) -> Result<Option<GitOid>
 /// Native `for-each-ref` performs loose-over-packed shadowing and recursive
 /// annotated-tag peeling, avoiding stale packed peeled OIDs and nested tags.
 pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreError> {
-    let head_is_file = mirror_control_entry_matches(&mirror.join("HEAD"), false)?;
-    let objects_is_dir = mirror_control_entry_matches(&mirror.join("objects"), true)?;
-    if !head_is_file || !objects_is_dir {
+    if !mirror_root_is_git(mirror)? {
         return Ok(HashSet::new());
     }
-    validate_mirror_ref_storage(mirror)?;
 
     let output = crate::git_process::git_command("git")
         .arg("--git-dir")
@@ -3872,5 +3869,37 @@ mod tests {
         let detail = error.to_string();
         assert!(detail.contains("for-each-ref"), "{detail}");
         assert!(detail.contains("broken ref"), "{detail}");
+    }
+
+    #[test]
+    fn mirror_ref_oids_fails_closed_on_missing_or_symlink_head() {
+        for symlink_head in [false, true] {
+            let label = if symlink_head {
+                "symlink-head"
+            } else {
+                "missing-head"
+            };
+            let (_scratch, mirror, _commit) = simple_commit_mirror(label);
+            let head = mirror.join("HEAD");
+            fs::remove_file(&head).expect("remove mirror HEAD");
+            if symlink_head {
+                symlink("HEAD-target-missing", &head).expect("replace HEAD with a symlink");
+            }
+            assert!(
+                mirror.join("objects").is_dir(),
+                "{label}: objects must remain so the directory looks damaged rather than plain"
+            );
+
+            let error = mirror_ref_oids(&mirror)
+                .expect_err("{label}: damaged mirror HEAD must fail closed");
+            assert!(
+                matches!(error, D6StoreError::InvalidInput(_)),
+                "{label}: expected InvalidInput, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("HEAD"),
+                "{label}: error must identify HEAD: {error}"
+            );
+        }
     }
 }
