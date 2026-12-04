@@ -62,16 +62,15 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     // Rebase union onto latest origin/main (post-#448 server_error, #444):
     // `spawn-core/src/server_error.rs` is the build-stamp / RSI-spool boundary
     // reader (`build_sha` reads the operator `SPAWN_BUILD_SHA` override and
-    // the compile-time build.rs stamp; `resolve_spool_path` reads
-    // `SPAWN_LOG_PATH` and `$HOME`) with targeted
+    // the compile-time `option_env!("SPAWN_BUILD_SHA")` stamp;
+    // `resolve_spool_path` reads `SPAWN_LOG_PATH` and `$HOME`) with targeted
     // `#[allow(clippy::disallowed_methods)]` and a documented reason that
     // spawn-core cannot route config through the spawn-cli boundary it does
-    // not depend on; `spawn-core/build.rs` reads the build environment while
-    // deriving the injected build SHA. These are reviewed top-level/build
-    // boundary reads, so the file paths join the registry exactly like the
-    // other audited boundary files.
+    // not depend on. These are reviewed top-level boundary reads, so the file
+    // path joins the registry exactly like the other audited boundary files.
+    // The former `crates/spawn-core/build.rs` was deleted to restore the
+    // gate's `NoBuildTimeCode` invariant; it is no longer an audited path.
     "crates/spawn-core/src/server_error.rs",
-    "crates/spawn-core/build.rs",
 ];
 
 const FORBIDDEN_ENV_SYMS: &[&str] = &["var", "var_os", "vars", "vars_os"];

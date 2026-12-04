@@ -65,9 +65,11 @@ use crate::redact::{REDACTED, redact};
 /// blank), [`resolve_spool_path`] falls back to the per-user state directory.
 pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
 
-/// Environment variable carrying the build SHA at build time (read by
-/// `build.rs`) and, when set in the running process, used as a runtime
-/// override of the compiled-in value by [`build_sha`].
+/// Environment variable carrying the build SHA. At compile time
+/// `option_env!` reads it directly from the build environment (the deploy
+/// and sandbox scripts pass the exact release commit through); when set in
+/// the running process it is used as a runtime override of the compiled-in
+/// value by [`build_sha`].
 pub const ENV_BUILD_SHA: &str = "SPAWN_BUILD_SHA";
 
 /// File name of the spool inside the default per-user state directory.
@@ -192,7 +194,7 @@ pub fn now_ms() -> i64 {
 }
 
 /// Resolve the build SHA from the optional runtime environment value and
-/// the compile-time value injected by `build.rs`. The precedence and
+/// the compile-time value read via `option_env!`. The precedence and
 /// trimming/bounding are pure so they are unit-testable without mutating
 /// the process environment (`std::env::set_var` is `unsafe` in edition
 /// 2024, and `spawn-core` forbids `unsafe_code`).
@@ -212,10 +214,19 @@ fn resolve_build_sha(runtime_env: Option<&str>, compiled: Option<&str>) -> Optio
 /// The build SHA attributed to captured errors.
 ///
 /// Precedence: a non-blank runtime `SPAWN_BUILD_SHA` environment variable
-/// (an operator override), then the compile-time value injected by
-/// `build.rs` from the build environment or `git rev-parse --short=12 HEAD`
-/// (read here via `option_env!`), then `None` for builds that supplied
-/// neither. The result is trimmed and character-bounded.
+/// (an operator override), then the compile-time value read directly by
+/// `option_env!("SPAWN_BUILD_SHA")` from the build environment (the deploy
+/// path stamps the deployed commit's short SHA via `deploy/deploy.sh` and
+/// `scripts/sandbox.sh`), then `None` when the variable was not set at
+/// compile time (for example an ordinary developer `cargo build`).
+///
+/// The former `crates/spawn-core/build.rs` additionally fell back to
+/// `git rev-parse --short=12 HEAD` for developer and CI builds. That script
+/// was removed to restore the gate's absolute `NoBuildTimeCode` invariant:
+/// any workspace member with a build-script target rejects every candidate
+/// built on main. The git fallback is the accepted loss — production deploys
+/// always supply `SPAWN_BUILD_SHA`, and a runtime value still overrides the
+/// compiled one. The result is trimmed and character-bounded.
 #[must_use]
 // The build SHA is a build-stamp boundary read, not a runtime configuration
 // knob; the workspace disallowed-methods policy routes ordinary config reads

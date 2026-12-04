@@ -2137,9 +2137,12 @@ sandbox_rw "$export_dir" "$target"
 sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"
 # R2 P1#7: stamp the deployed commit's short SHA into every built binary.
-# The build is a `git archive` export with no `.git`, so spawn-core's
-# build.rs cannot fall back to `git rev-parse` inside the sandbox; the
-# server-error records and alert text carry this SHA as `build_sha`.
+# The build is a `git archive` export with no `.git`, and spawn-core has no
+# build script (the gate's NoBuildTimeCode invariant forbids one); the SHA
+# reaches the binaries because `server_error::build_sha` and the hardware
+# card read `SPAWN_BUILD_SHA` directly through `option_env!` at compile
+# time. The server-error records and alert text carry this SHA as
+# `build_sha`; a runtime `SPAWN_BUILD_SHA` still overrides it.
 sandbox_env SPAWN_BUILD_SHA "$(git rev-parse --short=12 "$head")"
 # A target-less `cargo fetch --locked` downloads every platform's crates (the
 # host release build fetches only the host target's): listenfd pulls uuid and
