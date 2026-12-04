@@ -2,7 +2,7 @@
 //! failed, never a value in what it says, and on a thread of its own.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -35,7 +35,19 @@ fn reloaded(file: &BTreeMap<String, String>) -> Result<Config, crate::config::Co
     Config::from_env_with_credentials(|name| file.get(name).cloned().or_else(|| start(name)), &[])
 }
 
-fn gateway() -> Gateway {
+/// Removes a gateway's private spool directory when the owning test ends,
+/// including during panic unwinding. The `gateway()` helper creates one
+/// spool per call under the process TMPDIR and `rsi/scenarios/check-tests.sh`
+/// fails its maxdepth-1 TMPDIR scan on any entry a test leaves behind.
+struct SpoolGuard(PathBuf);
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn gateway() -> (Gateway, SpoolGuard) {
     // Each gateway its own spool: a spool is locked to one gateway.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let results = std::env::temp_dir().join(format!(
@@ -43,9 +55,10 @@ fn gateway() -> Gateway {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
+    let spool = SpoolGuard(results.clone());
     let connector: Connector =
         Arc::new(|| -> Result<PostgresStore, String> { Err("no ledger here".to_string()) });
-    Gateway::new(Settings {
+    let gateway = Gateway::new(Settings {
         primary: SigningKey::from_seed(&[7; 32]).expect("a key"),
         cells: vec!["c0".to_string()],
         public_prefix: String::new(),
@@ -56,12 +69,13 @@ fn gateway() -> Gateway {
         clock: system_clock(),
         connector,
     })
-    .expect("a spool of its own")
+    .expect("a spool of its own");
+    (gateway, spool)
 }
 
 #[test]
 fn a_reload_swaps_the_allowances_and_refuses_any_other_change() {
-    let gateway = gateway();
+    let (gateway, _spool) = gateway();
     let mut live = Live::new(reloaded(&BTreeMap::new()).expect("the start's configuration"));
     gateway.set_rates(live.config.rates);
     assert_eq!(live.config.rates, Rates::default());
@@ -130,7 +144,7 @@ fn a_reload_swaps_the_allowances_and_refuses_any_other_change() {
 
 #[test]
 fn a_reload_that_cannot_be_read_or_parsed_keeps_the_allowances() {
-    let gateway = gateway();
+    let (gateway, _spool) = gateway();
     let mut live = Live::new(reloaded(&BTreeMap::new()).expect("the start's configuration"));
     let file = BTreeMap::from([(
         "SPAWN_NODE_GATEWAY_API_PER_WINDOW".to_string(),
@@ -152,7 +166,7 @@ fn a_reload_that_cannot_be_read_or_parsed_keeps_the_allowances() {
 #[test]
 fn a_failed_reload_names_the_setting_never_its_malformed_value() {
     const SENTINEL: &str = "s3cr3t-sentinel-0f9a";
-    let gateway = gateway();
+    let (gateway, _spool) = gateway();
     let mut live = Live::new(reloaded(&BTreeMap::new()).expect("the start's configuration"));
     for (key, value) in [
         (
@@ -211,7 +225,8 @@ fn a_hangup_reloads_on_its_own_thread_until_the_stop() {
     let dir = scratch("watch");
     let file = dir.join("node-gateway.env");
     std::fs::write(&file, "SPAWN_NODE_GATEWAY_API_PER_WINDOW=40\n").expect("the file");
-    let gateway = Arc::new(gateway());
+    let (gateway, _spool) = gateway();
+    let gateway = Arc::new(gateway);
     let mut config = reloaded(&BTreeMap::new()).expect("the start's configuration");
     config.reload_file = Some(file);
     gateway.set_rates(config.rates);
