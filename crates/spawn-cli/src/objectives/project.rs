@@ -727,7 +727,7 @@ enum Backlog {
     /// Main holds it: nothing to plan.
     OnMain,
     /// Main holds none: the planner brief to queue, which fits a prompt
-    /// ([`crate::agent_jobs::prompt`]).
+    /// ([`crate::agent_jobs::prompt_with`]).
     ToPlan(String),
 }
 
@@ -740,13 +740,17 @@ struct Ready<'a> {
 }
 
 /// One domain, read ([`Ready`]).
+///
+/// The brief is measured against the longest footer a delivery of it can
+/// carry ([`crate::agent_jobs::Footer::Handoff`]), so a brief that fits
+/// here fits whichever footer its delivery ends up with.
 fn ready_of<'a>(at: &Up<'_>, plan: &'a DomainPlan) -> Result<Ready<'a>, String> {
     let on_main = !crate::sources::main_blobs(at.mirror, &plan.backlog, ".json")?.is_empty();
     let backlog = if on_main {
         Backlog::OnMain
     } else {
         let brief = planner_brief(plan);
-        crate::agent_jobs::prompt(&brief)?;
+        crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)?;
         Backlog::ToPlan(brief)
     };
     Ok(Ready { plan, backlog })
@@ -1126,7 +1130,8 @@ mod tests {
         assert!(brief.contains("401 capabilities"), "{brief}");
         assert!(brief.contains("Number them from 1"), "{brief}");
         assert!(!brief.contains("cap-wide-399"), "{brief}");
-        crate::agent_jobs::prompt(&brief).expect("a prompt the brief fits");
+        crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)
+            .expect("a prompt the brief fits");
     }
 
     /// This project's own feature registry: every domain plans, with a
@@ -1152,7 +1157,7 @@ mod tests {
             );
             assert!(!plan.objectives.is_empty(), "{} plans nothing", plan.id);
             let brief = planner_brief(plan);
-            crate::agent_jobs::prompt(&brief)
+            crate::agent_jobs::prompt_with(&brief, crate::agent_jobs::Footer::Handoff)
                 .unwrap_or_else(|error| panic!("{}: {error}", plan.id));
         }
     }

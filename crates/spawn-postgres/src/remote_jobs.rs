@@ -2376,13 +2376,17 @@ impl PostgresStore {
     ///
     /// The predicates, over existing tables only: the task is `assigned`
     /// in an open, active, non-paused, non-halted mission placed `remote`;
-    /// it has no `coord_contracts` row (a contracted task's report is a
-    /// handoff sealed under it, which a remote agent does not seal); no
-    /// return publication lock is open for it; and no sibling task of the
-    /// same session is still being worked (`delivered`, `reported`,
+    /// no return publication lock is open for it; and no sibling task of
+    /// the same session is still being worked (`delivered`, `reported`,
     /// `landing`, or `accepted` with a gate to land through), so one
     /// remote session runs one task of a chain at a time. No agent job of
     /// its own is asked for: this is its first delivery.
+    ///
+    /// A contracted task is among them: a delivery carries its contract as
+    /// its context pack and ends on the handoff footer, and seals the
+    /// handoff from what it returns (Phase 2A, `agent_jobs::dispatch`).
+    /// Excluding it would strand it, since nothing on this host delivers a
+    /// task its mission places on a node.
     ///
     /// The engine and model come from its own override, else its graded
     /// preset; its `model` profile is given for a task that names neither.
@@ -2404,7 +2408,6 @@ impl PostgresStore {
                     and m.pause_event is null
                     and m.halted is null
                     and coalesce(m.objectives ->> 'placement', 'local') = 'remote'
-                    and not exists (select 1 from coord_contracts c where c.task = k.id)
                     and not exists (select 1 from spawn_remote_return_locks l
                                      where l.task_id = k.id)
                     and not exists (select 1 from mission_tasks sib
