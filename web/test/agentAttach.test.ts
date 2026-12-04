@@ -31,6 +31,7 @@ import {
   parseReadyMessage,
   parseSizeMessage,
   reconnectDelayMs,
+  sanitizeAttachDetail,
   terminalMachine,
   type AgentAttachPorts,
   type AttachBinaryContext,
@@ -1459,7 +1460,7 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
       canRetry: true,
       attempt: 1,
       maxAttempts: ATTACH_MAX_ATTEMPTS,
-      detail: "HTTP 503 bridge disconnected",
+      detail: "attach-ticket 503: bridge disconnected at /run/secret.sock",
     },
     "n252/w1",
     "zh",
@@ -1467,7 +1468,11 @@ test("terminalMachine and diagnoseAttachFailure classify remote bridge and auth 
   assert.match(remote503.headline, /503/);
   assert.match(remote503.hint, /n252/);
   assert.equal(remote503.suggestSnapshot, true);
-  assert.equal(remote503.rawDetail, "HTTP 503 bridge disconnected");
+  assert.equal(remote503.rawDetail, "HTTP 503");
+
+  assert.equal(sanitizeAttachDetail("abnormal_closure", "close 1006: /var/secret"), "close 1006");
+  assert.equal(sanitizeAttachDetail("network_error", "Failed to fetch https://secret"), "network");
+  assert.equal(sanitizeAttachDetail("idle", "leaked string"), null);
 
   const unauthEn = diagnoseAttachFailure(
     {

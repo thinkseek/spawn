@@ -340,3 +340,38 @@ test("seed, peek, fresh window, and persist/clear hooks preserve object identity
   assert.equal(reads.etagOf("/api/overview"), null);
   assert.equal(reads.peek("/api/overview", normalize), null);
 });
+
+test("malformed seeded snapshot fails closed in peek and evicts stale ETag on read and 304", async () => {
+  const evicted: string[] = [];
+  const { seen, fetcher } = server([
+    { body: { n: 41 }, etag: 'W/"bad"' },
+    { body: { n: 42 }, etag: 'W/"good"' },
+  ]);
+  const strictNormalize = (raw: unknown): number => {
+    if (!raw || typeof raw !== "object" || typeof (raw as { n?: unknown }).n !== "number") {
+      throw new Error("bad shape");
+    }
+    return (raw as { n: number }).n;
+  };
+  const reads = new Validated(fetcher, {
+    onEvict: (url) => {
+      evicted.push(url);
+    },
+  });
+
+  // 1. Seed corrupt payload and verify peek() evicts memory, ETag, and fires onEvict instead of throwing.
+  reads.seed("/api/hardware?window=24h", 'W/"bad"', { corrupt: true }, 5_000);
+  assert.equal(reads.peek("/api/hardware?window=24h", strictNormalize), null);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), null);
+  assert.deepEqual(evicted, ["/api/hardware?window=24h"]);
+
+  // 2. Seed corrupt payload with freshMs=0: read() sends ETag, hits 304, fails normalize,
+  // evicts corrupt ETag/snapshot, and immediately retries without If-None-Match.
+  reads.seed("/api/hardware?window=24h", 'W/"bad"', { corrupt: true }, 0);
+  const val = await reads.read("/api/hardware?window=24h", strictNormalize, options());
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].headers["If-None-Match"], 'W/"bad"');
+  assert.equal(seen[1].headers["If-None-Match"], undefined);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"good"');
+  assert.equal(val, 42);
+});

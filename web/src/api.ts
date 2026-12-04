@@ -44,6 +44,7 @@ import {
 import {
   clearSnapshots,
   loadSnapshots,
+  removeSnapshot,
   saveSnapshot,
   tokenScope,
   type SnapshotStorageLike,
@@ -705,6 +706,9 @@ function browserSessionStorage(): SnapshotStorageLike | null {
 export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
     saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
+  },
+  onEvict: (url) => {
+    removeSnapshot(browserSessionStorage(), tokenScope(serveToken), url);
   },
   onClear: () => {
     clearSnapshots(browserSessionStorage());

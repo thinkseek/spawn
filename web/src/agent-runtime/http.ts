@@ -177,6 +177,10 @@ function builtUrlOrError(
   }
 }
 
+function staleAgentAbort(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
 async function getAgentJson<T>(
   fetcher: AgentFetch,
   baseHeaders: Record<string, string>,
@@ -187,8 +191,12 @@ async function getAgentJson<T>(
     etagCache?: Map<string, AgentEtagEntry<T>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<T>> {
+  const stillCurrent = () =>
+    !options.signal?.aborted && (options.isCurrent?.() ?? true);
+  if (!stillCurrent()) throw staleAgentAbort();
   const cached = !options.bypassEtag ? options.etagCache?.get(url) : undefined;
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -207,7 +215,7 @@ async function getAgentJson<T>(
       headers,
     });
   } catch (cause) {
-    if (isAbortError(cause)) throw cause;
+    if (isAbortError(cause) || !stillCurrent()) throw staleAgentAbort();
     return {
       ok: false,
       error: classifyAgentHttpError(
@@ -217,25 +225,25 @@ async function getAgentJson<T>(
       ),
     };
   }
+  if (!stillCurrent()) throw staleAgentAbort();
   if (response.status === 304 && cached) {
     await response.arrayBuffer().catch(() => undefined);
+    if (!stillCurrent()) throw staleAgentAbort();
     return { ok: true, data: cached.data };
   }
   if (response.status === 401) {
     const detail = await readErrorDetail(response);
-    // PR #506 R3 R2-3: the 401 body read can settle AFTER the caller's
-    // signal was aborted (e.g. the AgentDetail loader unmounted mid-body).
-    // The abort must win: throw AbortError before the unauthorized side
-    // effect, so the loader rejects into the store's superseded fold and
-    // `reportUnauthorizedStatus` / the TokenGate never fires for a dead read.
-    if (options.signal?.aborted) {
-      throw new DOMException("The operation was aborted.", "AbortError");
+    // PR #506 R3 R2-3 + PR #513 R2 P1-1: abort or auth-epoch change during
+    // body read must abort before emitting `onUnauthorized`.
+    if (!stillCurrent()) {
+      throw staleAgentAbort();
     }
     options.onUnauthorized?.();
     return { ok: false, error: classifyAgentHttpError(401, detail, "read") };
   }
   if (!response.ok) {
     const detail = await readErrorDetail(response);
+    if (!stillCurrent()) throw staleAgentAbort();
     return {
       ok: false,
       error: classifyAgentHttpError(response.status, detail, "read"),
@@ -245,6 +253,7 @@ async function getAgentJson<T>(
   try {
     raw = await response.json();
   } catch {
+    if (!stillCurrent()) throw staleAgentAbort();
     return {
       ok: false,
       error: {
@@ -253,8 +262,10 @@ async function getAgentJson<T>(
       },
     };
   }
+  if (!stillCurrent()) throw staleAgentAbort();
   try {
     const parsed = parse(raw);
+    if (!stillCurrent()) throw staleAgentAbort();
     const etag = response.headers.get("ETag");
     if (etag && options.etagCache) {
       options.etagCache.set(url, { etag, data: parsed });
@@ -263,6 +274,7 @@ async function getAgentJson<T>(
     }
     return { ok: true, data: parsed };
   } catch (err) {
+    if (isAbortError(err) || !stillCurrent()) throw staleAgentAbort();
     return {
       ok: false,
       error: {
@@ -282,6 +294,7 @@ export async function fetchAgentsWithFetch(
     etagCache?: Map<string, AgentEtagEntry<AgentsListResponse>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<AgentsListResponse>> {
   return getAgentJson(
@@ -302,6 +315,7 @@ export async function fetchAgentSnapshotWithFetch(
     etagCache?: Map<string, AgentEtagEntry<TuiSnapshot>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<TuiSnapshot>> {
   const badAddress = invalidAddress(address);
@@ -326,6 +340,7 @@ export async function fetchAgentEventsWithFetch(
     etagCache?: Map<string, AgentEtagEntry<FusedEventsReport>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<FusedEventsReport>> {
   const badAddress = invalidAddress(address);
@@ -343,6 +358,7 @@ export async function fetchAgentEventsWithFetch(
     etagCache: options.etagCache,
     bypassEtag: options.bypassEtag,
     onUnauthorized: options.onUnauthorized,
+    isCurrent: options.isCurrent,
   });
 }
 
@@ -476,6 +492,7 @@ export async function fetchAgentQueueListWithFetch(
     etagCache?: Map<string, AgentEtagEntry<AgentQueueList>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<AgentQueueList>> {
   const badAddress = invalidAddress(address);
@@ -493,6 +510,7 @@ export async function fetchAgentQueueListWithFetch(
     etagCache: options.etagCache,
     bypassEtag: options.bypassEtag,
     onUnauthorized: options.onUnauthorized,
+    isCurrent: options.isCurrent,
   });
 }
 
@@ -506,6 +524,7 @@ export async function fetchAgentQueueItemWithFetch(
     etagCache?: Map<string, AgentEtagEntry<AgentQueueItem>>;
     bypassEtag?: boolean;
     onUnauthorized?: () => void;
+    isCurrent?: () => boolean;
   } = {},
 ): Promise<AgentResult<AgentQueueItem>> {
   const built = builtUrlOrError(
@@ -523,6 +542,7 @@ export async function fetchAgentQueueItemWithFetch(
       etagCache: options.etagCache,
       bypassEtag: options.bypassEtag,
       onUnauthorized: options.onUnauthorized,
+      isCurrent: options.isCurrent,
     },
   );
 }

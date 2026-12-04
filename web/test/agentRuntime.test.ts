@@ -137,6 +137,14 @@ import {
   type SnapshotLoadState,
   type TuiSnapshot,
 } from "../src/agentRuntime.ts";
+import {
+  fetchGlobalAgents,
+  peekGlobalAgents,
+  sanitizeAgentsListForCache,
+} from "../src/agentRuntimeApi.ts";
+import { setServeToken } from "../src/api.ts";
+import { resetLinkHealthForTests, getLinkHealth } from "../src/linkHealth.ts";
+import { SNAPSHOT_PREFIX, tokenScope } from "../src/snapshotCache.ts";
 import { classifyTokenRole, type SessionRole } from "../src/token.ts";
 
 function fakeResponse(
@@ -5560,5 +5568,183 @@ test("R3 R2-3: an abort landing while a deferred 401 body is read wins over onUn
     assert.equal(writeResult.ok, false);
     if (!writeResult.ok) assert.equal(writeResult.error.kind, "unauthorized");
     assert.equal(writeCalls, 1, "a live 401 write fires onUnauthorized exactly once");
+  }
+});
+
+test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secrets & evicts malformed payloads", async () => {
+  // 1. fetchAgentsWithFetch rejects stale auth epochs BEFORE writing etagCache or invoking onUnauthorized.
+  {
+    const etags = new Map<string, AgentEtagEntry<AgentsListResponse>>();
+    let current = true;
+    let unauthCalls = 0;
+
+    let release200: (() => void) | null = null;
+    const delayed200: AgentFetch = async () => {
+      await new Promise<void>((r) => {
+        release200 = r;
+      });
+      return fakeResponse(200, { agents: [], count: 0 }, { ETag: 'W/"stale-200"' });
+    };
+    const p200 = fetchAgentsWithFetch(delayed200, {}, false, {
+      etagCache: etags,
+      isCurrent: () => current,
+    });
+    await new Promise((r) => setImmediate(r));
+    current = false;
+    release200?.();
+    await assert.rejects(p200, (err: unknown) => err instanceof Error && err.name === "AbortError");
+    assert.equal(etags.size, 0, "stale epoch 200 must never write ETag cache");
+
+    current = true;
+    let release401: (() => void) | null = null;
+    const delayed401: AgentFetch = async () => {
+      await new Promise<void>((r) => {
+        release401 = r;
+      });
+      return fakeResponse(401, { error: "expired" });
+    };
+    const p401 = fetchAgentsWithFetch(delayed401, {}, false, {
+      isCurrent: () => current,
+      onUnauthorized: () => {
+        unauthCalls += 1;
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    current = false;
+    release401?.();
+    await assert.rejects(p401, (err: unknown) => err instanceof Error && err.name === "AbortError");
+    assert.equal(unauthCalls, 0, "stale epoch 401 must never invoke onUnauthorized");
+  }
+
+  // 2. sanitizeAgentsListForCache scrubs argv/labels/cwd/title/session/telemetry while keeping parseAgentsListResponse valid.
+  {
+    const rawWithSecrets = {
+      agents: [
+        {
+          address: "n252/w1",
+          machine: "n252",
+          name: "worker-one",
+          origin: {
+            kind: "spawn_managed" as const,
+            owner_session: "sess-1",
+            terminal_name: "w1",
+            workspace: "/secret/workspace",
+          },
+          state: { state: "live" as const },
+          cwd: "/home/secret/project",
+          title: "SECRET_TITLE_TOKEN",
+          argv: ["claude", "--token=super-secret"],
+          labels: { api_key: "sk-secret" },
+          cols: 120,
+          rows: 40,
+          agent: "claude",
+          agent_status: "working" as const,
+          session: { format: "claude_jsonl", path: "/secret/session.jsonl", resolved_at_ms: 1 },
+          telemetry: {
+            process_count: 1,
+            child_count: 0,
+            total_rss_kib: 1024,
+            active_command: "curl -H 'Authorization: Bearer secret'",
+            discovery_status: { status: "matched" as const },
+            session_bytes: 10,
+            session_mtime_ms: 1,
+          },
+          turn: 3,
+          keep: true,
+        },
+      ],
+      count: 1,
+    } satisfies AgentsListResponse;
+
+    const clean = sanitizeAgentsListForCache(rawWithSecrets);
+    const parsed = parseAgentsListResponse(clean);
+    assert.equal(parsed.agents.length, 1);
+    assert.equal(parsed.agents[0].address, "n252/w1");
+    assert.equal(
+      parsed.agents[0].origin.kind === "spawn_managed" ? parsed.agents[0].origin.workspace : "bad",
+      null,
+    );
+    assert.equal(parsed.agents[0].cwd, "");
+    assert.equal(parsed.agents[0].title, "");
+    assert.deepEqual(parsed.agents[0].argv, []);
+    assert.deepEqual(parsed.agents[0].labels, {});
+    assert.equal(parsed.agents[0].session, undefined);
+    assert.equal(parsed.agents[0].telemetry, undefined);
+  }
+
+  // 3. Browser wrapper: malformed sessionStorage snapshot with null item is discarded fail-closed,
+  // and stale token A response never writes cache or telemetry after switching to token B.
+  {
+    const storageMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+    try {
+      setServeToken("token-alpha");
+      const mockStorage = {
+        get length() {
+          return storageMap.size;
+        },
+        key: (idx: number) => [...storageMap.keys()][idx] ?? null,
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => void storageMap.set(k, v),
+        removeItem: (k: string) => void storageMap.delete(k),
+      };
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: { sessionStorage: mockStorage },
+      });
+
+      const malformedKey = `${SNAPSHOT_PREFIX}${tokenScope("token-alpha")}:/api/agents`;
+      storageMap.set(
+        malformedKey,
+        JSON.stringify({
+          url: "/api/agents",
+          etag: 'W/"bad"',
+          raw: { agents: [null], count: 1 },
+          savedAtMs: Date.now(),
+        }),
+      );
+      assert.equal(peekGlobalAgents(), null, "malformed cached entry fails closed");
+      assert.equal(storageMap.has(malformedKey), false, "malformed cached entry is evicted from storage");
+
+      resetLinkHealthForTests(true);
+      let releaseDelayed: (() => void) | null = null;
+      globalThis.fetch = (async () => {
+        await new Promise<void>((r) => {
+          releaseDelayed = r;
+        });
+        return new Response(JSON.stringify({ agents: [], count: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: 'W/"from-alpha"' },
+        });
+      }) as typeof fetch;
+
+      const ac = new AbortController();
+      const pendingAlpha = fetchGlobalAgents(false, ac.signal);
+      await new Promise((r) => setImmediate(r));
+      setServeToken("token-beta");
+      releaseDelayed?.();
+      await assert.rejects(pendingAlpha, (err: unknown) => err instanceof Error && err.name === "AbortError");
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "delayed alpha response never writes into beta storage scope",
+      );
+      assert.equal(getLinkHealth().inFlight, 0);
+    } finally {
+      setServeToken(null);
+      resetLinkHealthForTests(true);
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.defineProperty(globalThis, "window", {
+          configurable: true,
+          writable: true,
+          value: prevWindow,
+        });
+      }
+      globalThis.fetch = prevFetch;
+    }
   }
 });

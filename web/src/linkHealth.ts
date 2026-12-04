@@ -59,7 +59,13 @@ const listeners = new Set<() => void>();
 let browserEventsBound = false;
 
 function bindBrowserOnlineEvents(): void {
-  if (browserEventsBound || typeof window === "undefined") return;
+  if (
+    browserEventsBound ||
+    typeof window === "undefined" ||
+    typeof window.addEventListener !== "function"
+  ) {
+    return;
+  }
   browserEventsBound = true;
   window.addEventListener("online", () => setBrowserOnline(true));
   window.addEventListener("offline", () => setBrowserOnline(false));
@@ -148,9 +154,30 @@ export function recordReadSuccess(rttMs: number, now = Date.now()): void {
   });
 }
 
-/** Record a failed non-aborted API read. */
+/** Reduce raw network/HTTP/SSE error strings into closed, non-sensitive
+ * telemetry labels so internal URLs, paths, or server bodies never surface. */
+export function sanitizeLinkError(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(trimmed);
+  if (httpMatch) return `HTTP ${httpMatch[1]}`;
+  if (/\b401\b|unauthoriz/i.test(trimmed)) return "HTTP 401";
+  if (/\b403\b|forbidden/i.test(trimmed)) return "HTTP 403";
+  if (/\b404\b|not found/i.test(trimmed)) return "HTTP 404";
+  if (/\b429\b|rate limit/i.test(trimmed)) return "HTTP 429";
+  if (/\b(5\d{2})\b/.test(trimmed)) {
+    const code = /\b(5\d{2})\b/.exec(trimmed)?.[1];
+    return code ? `HTTP ${code}` : "HTTP 5xx";
+  }
+  if (/timeout|timed out|abort/i.test(trimmed)) return "timeout";
+  if (/failed to fetch|network|eof|connection|offline|socket/i.test(trimmed)) return "network";
+  return "transport error";
+}
+
+/** Record a failed non-aborted API read with closed error classification. */
 export function recordReadFailure(error: string, now = Date.now()): void {
-  const normalizedError = error.trim() || "request failed";
+  const normalizedError = sanitizeLinkError(error) ?? "request failed";
   commit({
     ...snapshot,
     inFlight: Math.max(0, snapshot.inFlight - 1),
@@ -165,7 +192,7 @@ export function updateSseLinkState(
   sseState: SseLinkState,
   sseError: string | null = null,
 ): void {
-  const normalizedError = sseError && sseError.trim() ? sseError.trim() : null;
+  const normalizedError = sanitizeLinkError(sseError);
   if (snapshot.sseState === sseState && snapshot.sseError === normalizedError) {
     return;
   }

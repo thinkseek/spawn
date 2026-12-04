@@ -7,6 +7,7 @@ import {
   deriveLinkTone,
   getLinkHealth,
   linkStatusLabel,
+  sanitizeLinkError,
   subscribeLinkHealth,
   type LinkHealthSnapshot,
 } from "../linkHealth";
@@ -215,11 +216,14 @@ export function LinkHealthBadge({
   const tone = deriveLinkTone(health);
   const label = linkStatusLabel(health, locale);
 
+  const safeSseError = sanitizeLinkError(health.sseError);
+  const safeLastError = sanitizeLinkError(health.lastError);
+
   const tooltipLines: string[] = [
     tr(
       locale,
-      `实时通道：${health.sseState}${health.sseError ? ` (${health.sseError})` : ""}`,
-      `Live SSE: ${health.sseState}${health.sseError ? ` (${health.sseError})` : ""}`,
+      `实时通道：${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
+      `Live SSE: ${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
     ),
   ];
   if (health.lastRttMs !== null || health.avgRttMs !== null) {
@@ -236,8 +240,8 @@ export function LinkHealthBadge({
       tr(locale, `并发请求中：${health.inFlight}`, `In-flight requests: ${health.inFlight}`),
     );
   }
-  if (health.lastError) {
-    tooltipLines.push(tr(locale, `最近错误：${health.lastError}`, `Last error: ${health.lastError}`));
+  if (safeLastError) {
+    tooltipLines.push(tr(locale, `最近错误：${safeLastError}`, `Last error: ${safeLastError}`));
   }
 
   const toneClass =

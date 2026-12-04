@@ -46,6 +46,7 @@ interface Kept {
 
 export interface ValidatedHooks {
   onPersist?: (url: string, etag: string, raw: unknown) => void;
+  onEvict?: (url: string) => void;
   onClear?: () => void;
 }
 
@@ -115,16 +116,23 @@ export class Validated {
   }
 
   /** Return the normalized value already held for `url`, lazily normalizing and
-   * memoizing it once so subsequent reads or 304s return the same object. */
+   * memoizing it once so subsequent reads or 304s return the same object.
+   * Malformed entries are evicted fail-closed so callers fall back cleanly. */
   peek<T>(url: string, normalize: (raw: unknown) => T): T | null {
     const kept = this.kept.get(url);
     if (!kept) return null;
     if (kept.normalize === normalize) return kept.normalized as T;
-    const normalized = normalize(kept.raw);
-    kept.normalized = normalized;
-    kept.normalize = normalize;
-    this.touch(url, kept);
-    return normalized;
+    try {
+      const normalized = normalize(kept.raw);
+      kept.normalized = normalized;
+      kept.normalize = normalize;
+      this.touch(url, kept);
+      return normalized;
+    } catch {
+      this.kept.delete(url);
+      this.hooks?.onEvict?.(url);
+      return null;
+    }
   }
 
   /** GET `url` and normalize it, or, answered 304, the value read last
@@ -142,35 +150,41 @@ export class Validated {
       this.generation === readGeneration &&
       (options.isCurrent?.() ?? true);
     if (!stillCurrent()) throw staleReadAbort();
-    const kept = this.kept.get(url);
+    let kept = this.kept.get(url);
     if (
       kept &&
       kept.freshUntilMs > Date.now() &&
       cacheControlFor(options.signal) !== FRESH
     ) {
       kept.freshUntilMs = 0;
-      const value =
-        kept.normalize === normalize
-          ? (kept.normalized as T)
-          : (() => {
-              const normalized = normalize(kept.raw);
-              kept.normalized = normalized;
-              kept.normalize = normalize;
-              return normalized;
-            })();
-      if (kept.etag) {
-        this.touch(url, kept);
-      } else {
+      try {
+        const value =
+          kept.normalize === normalize
+            ? (kept.normalized as T)
+            : (() => {
+                const normalized = normalize(kept!.raw);
+                kept!.normalized = normalized;
+                kept!.normalize = normalize;
+                return normalized;
+              })();
+        if (kept.etag) {
+          this.touch(url, kept);
+        } else {
+          this.kept.delete(url);
+        }
+        return value;
+      } catch {
         this.kept.delete(url);
+        this.hooks?.onEvict?.(url);
+        kept = undefined;
       }
-      return value;
     }
     const headers: Record<string, string> = {
       ...options.headers,
       "Cache-Control": cacheControlFor(options.signal),
     };
     if (kept?.etag) headers["If-None-Match"] = kept.etag;
-    const response = await this.fetcher(url, {
+    let response = await this.fetcher(url, {
       signal: options.signal,
       cache: "no-store",
       headers,
@@ -187,15 +201,33 @@ export class Validated {
       kept.freshUntilMs = 0;
       // Read again by another caller with another reading of the same
       // answer: normalize it its own way.
-      if (kept.normalize !== normalize) {
+      if (kept.normalize === normalize) {
+        this.touch(url, kept);
+        return kept.normalized as T;
+      }
+      try {
         const normalized = normalize(kept.raw);
         kept.normalized = normalized;
         kept.normalize = normalize;
         this.touch(url, kept);
         return normalized;
+      } catch {
+        this.kept.delete(url);
+        this.hooks?.onEvict?.(url);
+        const retryHeaders: Record<string, string> = {
+          ...options.headers,
+          "Cache-Control": cacheControlFor(options.signal),
+        };
+        response = await this.fetcher(url, {
+          signal: options.signal,
+          cache: "no-store",
+          headers: retryHeaders,
+        });
+        if (!stillCurrent()) {
+          void response.body?.cancel?.().catch(() => undefined);
+          throw staleReadAbort();
+        }
       }
-      this.touch(url, kept);
-      return kept.normalized as T;
     }
     if (!response.ok) {
       let detail = "";

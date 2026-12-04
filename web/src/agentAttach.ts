@@ -1134,6 +1134,59 @@ export interface AttachDiagnostic {
   readonly rawDetail: string | null;
 }
 
+/** Reduce raw close reasons / attach-ticket messages to closed status/close
+ * tokens so sensitive server details never appear in the UI. */
+export function sanitizeAttachDetail(
+  reason: AttachReason,
+  rawDetail?: string | null,
+): string | null {
+  if (rawDetail) {
+    const httpMatch = /\b(?:attach-ticket|HTTP)\s+(\d{3})\b/i.exec(rawDetail);
+    if (httpMatch) return `HTTP ${httpMatch[1]}`;
+    const closeMatch = /\bclose(?:\s+code)?\s+(\d{4})\b/i.exec(rawDetail);
+    if (closeMatch) return `close ${closeMatch[1]}`;
+  }
+  switch (reason) {
+    case "ticket_bad_request":
+      return "HTTP 400";
+    case "ticket_unauthorized":
+      return "HTTP 401";
+    case "ticket_forbidden":
+      return "HTTP 403";
+    case "ticket_not_found":
+      return "HTTP 404";
+    case "ticket_rate_limited":
+      return "HTTP 429";
+    case "ticket_unavailable":
+      return "HTTP 503";
+    case "ticket_server_error":
+      return "HTTP 5xx";
+    case "bad_gateway":
+      return "close 1014";
+    case "internal_error":
+      return "close 1011";
+    case "drain":
+    case "service_restart":
+      return "close 1012";
+    case "policy_closed":
+      return "close 1008";
+    case "protocol_error":
+      return "close 1002";
+    case "going_away":
+      return "close 1001";
+    case "abnormal_closure":
+      return "close 1006";
+    case "terminal_exited":
+      return "close 1000";
+    case "retries_exhausted":
+      return "reconnect limit";
+    case "network_error":
+      return "network";
+    default:
+      return null;
+  }
+}
+
 /** Human-facing bilingual diagnosis + next step for any attach failure or
  * stalled live stream, including explicit remote-bridge explanations when a
  * cross-node address fails at 503/5xx/1006/retries. */
@@ -1143,7 +1196,7 @@ export function diagnoseAttachFailure(
   locale: Locale,
 ): AttachDiagnostic {
   const machine = terminalMachine(address);
-  const rawDetail = state.detail ?? null;
+  const rawDetail = sanitizeAttachDetail(state.reason, state.detail);
   const bridgeHint = machine
     ? tr(
         locale,

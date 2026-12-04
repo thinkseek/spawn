@@ -8,7 +8,14 @@ import {
   parseAttachTicketResponse,
   type AttachTicketResponse,
 } from "./agentAttach.ts";
-import { apiHeaders, getServeToken, reportUnauthorizedStatus, subscribeAuthSync } from "./api.ts";
+import {
+  apiHeaders,
+  getAuthEpoch,
+  getServeToken,
+  reportUnauthorizedStatus,
+  subscribeAuthEpoch,
+  subscribeAuthSync,
+} from "./api.ts";
 import {
   recordReadCancel,
   recordReadFailure,
@@ -17,10 +24,12 @@ import {
 } from "./linkHealth.ts";
 import {
   loadSnapshots,
+  removeSnapshot,
   saveSnapshot,
   tokenScope,
   type SnapshotStorageLike,
 } from "./snapshotCache.ts";
+import { isAbortError } from "./token.ts";
 import {
   agentEventsUrl,
   agentQueueListUrl,
@@ -29,6 +38,7 @@ import {
   fetchAgentEventsWithFetch,
   fetchAgentQueueListWithFetch,
   fetchAgentSnapshotWithFetch,
+  parseAgentsListResponse,
   patchAgentQueueItemWithFetch,
   postAgentActionWithFetch,
   postAgentQueueDispatchWithFetch,
@@ -87,6 +97,7 @@ function pruneBoundedUrlEtagCache<T>(
 let latestGlobalAgents: AgentsListResponse | null = null;
 let hydratedAgentsScope: string | null = null;
 let warmAgentsPromise: Promise<void> | null = null;
+let warmAgentsController: AbortController | null = null;
 
 function browserSessionStorage(): SnapshotStorageLike | null {
   try {
@@ -96,13 +107,39 @@ function browserSessionStorage(): SnapshotStorageLike | null {
   }
 }
 
-function isAgentsListPayload(raw: unknown): raw is AgentsListResponse {
-  if (raw === null || typeof raw !== "object") return false;
-  const candidate = raw as { agents?: unknown; count?: unknown };
-  return Array.isArray(candidate.agents) && typeof candidate.count === "number";
+/** Retain only first-paint safe fields when persisting `/api/agents` into
+ * `sessionStorage` so unredacted `argv`, `labels`, `cwd`, `title`,
+ * `session`, and `telemetry` secrets never remain in browser storage. */
+export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsListResponse {
+  const agents = data.agents.map((item) => ({
+    address: item.address,
+    machine: item.machine,
+    name: item.name,
+    origin:
+      item.origin.kind === "spawn_managed"
+        ? {
+            kind: "spawn_managed" as const,
+            owner_session: item.origin.owner_session,
+            terminal_name: item.origin.terminal_name,
+            workspace: null,
+          }
+        : { kind: "external" as const },
+    state: item.state,
+    cwd: "",
+    title: "",
+    argv: [],
+    labels: {},
+    cols: item.cols,
+    rows: item.rows,
+    agent: item.agent,
+    agent_status: item.agent_status,
+    turn: item.turn,
+    keep: item.keep,
+  }));
+  return { agents, count: agents.length };
 }
 
-subscribeAuthSync(() => {
+function clearAgentRuntimeCaches(): void {
   listEtagCache.clear();
   snapshotEtagCache.clear();
   eventsEtagCache.clear();
@@ -110,23 +147,43 @@ subscribeAuthSync(() => {
   queueItemEtagCache.clear();
   latestGlobalAgents = null;
   hydratedAgentsScope = null;
+  warmAgentsController?.abort();
+  warmAgentsController = null;
   warmAgentsPromise = null;
-});
+}
+
+subscribeAuthEpoch(() => clearAgentRuntimeCaches());
+subscribeAuthSync(() => clearAgentRuntimeCaches());
 
 const browserFetch: AgentFetch = (url, init) =>
   fetch(url, { credentials: "same-origin", ...init });
-const onUnauthorized = () => reportUnauthorizedStatus(401);
 
-/** Synchronously return cached global agent list from memory or session storage. */
+function epochGuards(requestEpoch: number, signal?: AbortSignal) {
+  const isCurrent = () => !signal?.aborted && getAuthEpoch() === requestEpoch;
+  const onUnauthorized = () => {
+    if (isCurrent()) reportUnauthorizedStatus(401);
+  };
+  return { isCurrent, onUnauthorized };
+}
+
+/** Synchronously return cached global agent list from memory or session storage.
+ * Validates hydrated payloads strictly and evicts malformed entries + ETags. */
 export function peekGlobalAgents(): AgentsListResponse | null {
   const scope = tokenScope(getServeToken());
   if (hydratedAgentsScope !== scope) {
     latestGlobalAgents = null;
     hydratedAgentsScope = scope;
-    const entries = loadSnapshots(browserSessionStorage(), scope);
+    const storage = browserSessionStorage();
+    const entries = loadSnapshots(storage, scope);
     const match = entries.find((entry) => entry.url === "/api/agents");
-    if (match && isAgentsListPayload(match.raw)) {
-      latestGlobalAgents = match.raw;
+    if (match) {
+      try {
+        latestGlobalAgents = parseAgentsListResponse(match.raw);
+      } catch {
+        removeSnapshot(storage, scope, "/api/agents");
+        listEtagCache.delete("/api/agents");
+        latestGlobalAgents = null;
+      }
     }
   }
   return latestGlobalAgents;
@@ -155,6 +212,12 @@ export async function fetchGlobalAgents(
   includeAll: boolean,
   signal: AbortSignal,
 ): Promise<AgentResult<AgentsListResponse>> {
+  const requestEpoch = getAuthEpoch();
+  const requestScope = tokenScope(getServeToken());
+  const { isCurrent, onUnauthorized } = epochGuards(requestEpoch, signal);
+  if (!isCurrent()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
   const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   recordReadStart();
   try {
@@ -162,28 +225,34 @@ export async function fetchGlobalAgents(
       signal,
       etagCache: listEtagCache,
       onUnauthorized,
+      isCurrent,
     });
     const elapsed =
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
-    if (signal.aborted) {
+    if (!isCurrent()) {
       recordReadCancel();
-      return result;
+      throw new DOMException("The operation was aborted.", "AbortError");
     }
     if (result.ok) {
       recordReadSuccess(elapsed);
       if (!includeAll) {
-        const scope = tokenScope(getServeToken());
         latestGlobalAgents = result.data;
-        hydratedAgentsScope = scope;
+        hydratedAgentsScope = requestScope;
         const etag = listEtagCache.get("/api/agents")?.etag ?? "live";
-        saveSnapshot(browserSessionStorage(), scope, "/api/agents", etag, result.data);
+        saveSnapshot(
+          browserSessionStorage(),
+          requestScope,
+          "/api/agents",
+          etag,
+          sanitizeAgentsListForCache(result.data),
+        );
       }
     } else {
-      recordReadFailure(result.error.message || result.error.kind);
+      recordReadFailure(result.error.kind);
     }
     return result;
   } catch (cause) {
-    if (signal.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+    if (isAbortError(cause) || !isCurrent()) {
       recordReadCancel();
     } else {
       recordReadFailure(cause instanceof Error ? cause.message : String(cause));
@@ -192,15 +261,16 @@ export async function fetchGlobalAgents(
   }
 }
 
-/** Pre-fetch global agent discovery into memory and session storage. */
+/** Pre-fetch global agent discovery into memory and redacted session storage. */
 export function warmGlobalAgents(): Promise<void> {
   if (warmAgentsPromise) return warmAgentsPromise;
   const controller = new AbortController();
+  warmAgentsController = controller;
   const timer =
     typeof window !== "undefined"
       ? window.setTimeout(() => controller.abort(), 10_000)
       : null;
-  warmAgentsPromise = fetchGlobalAgents(false, controller.signal)
+  const run = fetchGlobalAgents(false, controller.signal)
     .then(
       () => undefined,
       () => undefined,
@@ -209,9 +279,13 @@ export function warmGlobalAgents(): Promise<void> {
       if (timer !== null && typeof window !== "undefined") {
         window.clearTimeout(timer);
       }
-      warmAgentsPromise = null;
+      if (warmAgentsController === controller) {
+        warmAgentsController = null;
+        warmAgentsPromise = null;
+      }
     });
-  return warmAgentsPromise;
+  warmAgentsPromise = run;
+  return run;
 }
 
 export function fetchGlobalAgentSnapshot(
@@ -219,11 +293,13 @@ export function fetchGlobalAgentSnapshot(
   signal: AbortSignal,
   bypassEtag = false,
 ): Promise<AgentResult<TuiSnapshot>> {
+  const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), signal);
   return fetchAgentSnapshotWithFetch(browserFetch, apiHeaders(), address, {
     signal,
     etagCache: snapshotEtagCache,
     bypassEtag,
     onUnauthorized,
+    isCurrent,
   });
 }
 
@@ -236,6 +312,7 @@ export function fetchGlobalAgentEvents(
     signal: AbortSignal;
   },
 ): Promise<AgentResult<FusedEventsReport>> {
+  const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), options.signal);
   if (validateTerminalAddress(address)) {
     try {
       const targetUrl = agentEventsUrl(address, {
@@ -255,6 +332,7 @@ export function fetchGlobalAgentEvents(
     signal: options.signal,
     etagCache: eventsEtagCache,
     onUnauthorized,
+    isCurrent,
   });
 }
 
@@ -263,6 +341,7 @@ export function postGlobalAgentAction(
   action: TuiAction,
   signal?: AbortSignal,
 ): Promise<AgentResult<TuiActionOutcome>> {
+  const { onUnauthorized } = epochGuards(getAuthEpoch(), signal);
   return postAgentActionWithFetch(browserFetch, apiHeaders(), address, action, {
     signal,
     onUnauthorized,
@@ -278,6 +357,7 @@ export function fetchGlobalAgentQueue(
     signal?: AbortSignal;
   } = {},
 ): Promise<AgentResult<AgentQueueList>> {
+  const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), options.signal);
   if (validateTerminalAddress(address)) {
     try {
       const targetUrl = agentQueueListUrl(address, {
@@ -297,15 +377,17 @@ export function fetchGlobalAgentQueue(
     signal: options.signal,
     etagCache: queueListEtagCache,
     onUnauthorized,
+    isCurrent,
   });
 }
 
 async function invalidateQueueOnSuccess<T>(
   address: string,
+  requestEpoch: number,
   promise: Promise<AgentResult<T>>,
 ): Promise<AgentResult<T>> {
   const result = await promise;
-  if (result.ok) {
+  if (result.ok && getAuthEpoch() === requestEpoch) {
     invalidateGlobalAgentQueueCache(address);
   }
   return result;
@@ -316,8 +398,11 @@ export function postGlobalAgentQueueDispatch(
   request: AgentQueueDispatchRequest,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     postAgentQueueDispatchWithFetch(browserFetch, apiHeaders(), address, request, {
       signal,
       onUnauthorized,
@@ -331,8 +416,11 @@ export function patchGlobalAgentQueueItem(
   text: string,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     patchAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, text, {
       signal,
       onUnauthorized,
@@ -345,8 +433,11 @@ export function deleteGlobalAgentQueueItem(
   id: number,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     deleteAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, {
       signal,
       onUnauthorized,
@@ -360,8 +451,11 @@ export function postGlobalAgentQueueReorder(
   beforeId: number | null,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueReorderResult>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     postAgentQueueReorderWithFetch(browserFetch, apiHeaders(), address, id, beforeId, {
       signal,
       onUnauthorized,
@@ -375,8 +469,11 @@ export function postGlobalAgentQueuePromote(
   request: AgentQueuePromoteRequest = {},
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     postAgentQueuePromoteWithFetch(browserFetch, apiHeaders(), address, id, request, {
       signal,
       onUnauthorized,
@@ -389,8 +486,11 @@ export function postGlobalAgentQueueRequeue(
   id: number,
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     postAgentQueueRequeueWithFetch(browserFetch, apiHeaders(), address, id, {
       signal,
       onUnauthorized,
@@ -403,8 +503,11 @@ export function postGlobalAgentQueueDrain(
   request: AgentQueueDrainRequest = {},
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDrainOutcome>> {
+  const requestEpoch = getAuthEpoch();
+  const { onUnauthorized } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
+    requestEpoch,
     postAgentQueueDrainWithFetch(browserFetch, apiHeaders(), address, request, {
       signal,
       onUnauthorized,
@@ -414,11 +517,6 @@ export function postGlobalAgentQueueDrain(
 
 /**
  * Mint a one-shot observe WebSocket ticket for Issue #452 PR 2B (Track 2B).
- * The attach state machine needs the precise HTTP status for its
- * classification table (401 -> global auth gate + no retry; 403 -> forbidden;
- * 404 -> manual retry; 429/5xx -> bounded auto-reconnect), so unlike the
- * structured `AgentResult` wrappers this throws `AttachTicketHttpError` on
- * every non-OK response instead of returning a result envelope.
  */
 export async function postGlobalAgentAttachTicket(
   address: string,
@@ -427,12 +525,20 @@ export async function postGlobalAgentAttachTicket(
   if (!validateTerminalAddress(address)) {
     throw new AttachTicketHttpError(400, `invalid terminal address: ${address}`);
   }
+  const requestEpoch = getAuthEpoch();
+  const { isCurrent, onUnauthorized } = epochGuards(requestEpoch, signal);
+  if (!isCurrent()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
   const url = attachTicketPath(address);
   const res = await browserFetch(url, {
     method: "POST",
     headers: apiHeaders(),
     signal,
   });
+  if (!isCurrent()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
   if (res.status === 401) {
     onUnauthorized();
   }
@@ -445,6 +551,9 @@ export async function postGlobalAgentAttachTicket(
     } catch {
       // Non-JSON error body: the status code alone drives classification.
     }
+    if (!isCurrent()) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     throw new AttachTicketHttpError(
       res.status,
       detail
@@ -453,10 +562,9 @@ export async function postGlobalAgentAttachTicket(
     );
   }
   const body: unknown = await res.json();
-  // P2-1: one shared strict parser for the wire contract (discriminator
-  // protocol/mode, exact subprotocol, non-empty token grammar, positive
-  // TTL). A 200 with a drifted body is a 502-class protocol failure rather
-  // than a socket opened on an unverified ticket shape.
+  if (!isCurrent()) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
   const parsed = parseAttachTicketResponse(body);
   if (parsed === null) {
     throw new AttachTicketHttpError(502, "attach-ticket response failed strict validation");

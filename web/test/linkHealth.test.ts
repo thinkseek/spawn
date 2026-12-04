@@ -11,6 +11,7 @@ import {
   recordReadStart,
   recordReadSuccess,
   resetLinkHealthForTests,
+  sanitizeLinkError,
   setBrowserOnline,
   subscribeLinkHealth,
   updateSseLinkState,
@@ -119,4 +120,22 @@ test("browser online/offline and subscribers update cleanly", () => {
   unsub();
   updateSseLinkState("connected");
   assert.equal(notifications, 3);
+});
+
+test("sanitizeLinkError strips raw bodies, paths, and tokens into closed telemetry labels", () => {
+  assert.equal(sanitizeLinkError(null), null);
+  assert.equal(sanitizeLinkError("   "), null);
+  assert.equal(sanitizeLinkError("HTTP 502: secret upstream token=abc /internal/path"), "HTTP 502");
+  assert.equal(sanitizeLinkError("401 unauthorized bearer xyz"), "HTTP 401");
+  assert.equal(sanitizeLinkError("403 forbidden origin"), "HTTP 403");
+  assert.equal(sanitizeLinkError("Request timed out after 10000ms"), "timeout");
+  assert.equal(sanitizeLinkError("TypeError: Failed to fetch https://secret.invalid"), "network");
+  assert.equal(sanitizeLinkError("arbitrary server stack trace /etc/passwd"), "transport error");
+
+  resetLinkHealthForTests(true);
+  updateSseLinkState("reconnecting", "SSE failed with /internal/secret?token=abc");
+  recordReadFailure("HTTP 503: pg password leaked");
+  const h = getLinkHealth();
+  assert.equal(h.sseError, "transport error");
+  assert.equal(h.lastError, "HTTP 503");
 });

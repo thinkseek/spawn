@@ -23,6 +23,7 @@ import {
   ATTACH_MAX_ATTEMPTS,
   diagnoseAttachFailure,
   effectiveAttachState,
+  sanitizeAttachDetail,
   terminalMachine,
   type AttachConnectionState,
   type AttachReason,
@@ -592,21 +593,24 @@ export function AgentScreenPanel({
                 the guarded snapshot, NO stale Live/Retry UI is rendered;
                 every hook reads effectiveAttach (scope-folded), never the
                 raw attachState. */}
-            {attachGateOpen && (
-              <span
-                className="agent-observe-badge"
-                data-attach-state={effectiveAttach.kind}
-                data-attach-reason={effectiveAttach.reason}
-                title={effectiveAttach.detail ?? undefined}
-              >
+            {attachGateOpen && (() => {
+              const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
+              return (
                 <span
-                  className="agent-observe-dot"
-                  data-attach-dot={effectiveAttach.kind}
-                  aria-hidden="true"
-                />
-                {attachBadgeLabel(effectiveAttach, locale)}
-              </span>
-            )}
+                  className="agent-observe-badge"
+                  data-attach-state={effectiveAttach.kind}
+                  data-attach-reason={effectiveAttach.reason}
+                  title={safeDetail ?? undefined}
+                >
+                  <span
+                    className="agent-observe-dot"
+                    data-attach-dot={effectiveAttach.kind}
+                    aria-hidden="true"
+                  />
+                  {attachBadgeLabel(effectiveAttach, locale)}
+                </span>
+              );
+            })()}
             {attachGateOpen && (
               <button
                 type="button"
@@ -732,6 +736,7 @@ export function AgentScreenPanel({
             effectiveAttach.kind === "fallback"
               ? diagnoseAttachFailure(effectiveAttach, selectedAddress, locale)
               : null;
+          const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
           return (
             <div
               className="agent-observe-notice"
@@ -763,9 +768,9 @@ export function AgentScreenPanel({
                         )
                       : attachFallbackTitle(effectiveAttach.reason, locale)}
                 </span>
-                {effectiveAttach.detail ? (
-                  <span className="agent-observe-notice-detail" title={effectiveAttach.detail}>
-                    {effectiveAttach.detail}
+                {safeDetail ? (
+                  <span className="agent-observe-notice-detail" title={safeDetail}>
+                    {safeDetail}
                   </span>
                 ) : null}
                 {diagnostic && (

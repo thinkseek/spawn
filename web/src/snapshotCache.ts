@@ -165,6 +165,20 @@ export function saveSnapshot(
   }
 }
 
+/** Remove one allowlisted snapshot for `(scope, url)` (e.g. malformed payload eviction). */
+export function removeSnapshot(
+  storage: SnapshotStorageLike | null | undefined,
+  scope: string,
+  url: string,
+): void {
+  if (!storage || !isSnapshotAllowed(url)) return;
+  try {
+    storage.removeItem(storageKey(scope, url));
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
 /** Remove all cached Spawn snapshots from `storage` (e.g. on sign-out or 401). */
 export function clearSnapshots(storage: SnapshotStorageLike | null | undefined): void {
   if (!storage) return;
