@@ -54,9 +54,12 @@ select coalesce((select jsonb_build_object(
 /// `[{id, halt, paused, main_red}]`, each of the three null when absent.
 /// `halt` is the `mission.halted` record the fold keeps (`{reason, event,
 /// at_ms}`), `paused` the owner's `mission.paused` (`{reason, event,
-/// at_ms}`), and `main_red` the source's red main (`{scenario, main,
-/// since_ms, red_ms, probed_ms, failures}`), which stops the integrator
-/// starting a gate. A blocker names a fact, not a judgement: the feature
+/// at_ms}`), and `main_red` the mission-baseline-matched NEWEST red episode
+/// (`{scenario, main, since_ms, red_ms, probed_ms, failures}` — the same
+/// pick rule as GATED's `red`, so the feature map and the integrator name
+/// the same scenario), which stops the integrator starting a gate. A stale
+/// episode on an older main is filtered out by the commit-mapped baseline
+/// match. A blocker names a fact, not a judgement: the feature
 /// map decides which capabilities it holds back.
 pub(crate) const MISSION_BLOCKERS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
@@ -67,16 +70,30 @@ select coalesce(jsonb_agg(jsonb_build_object(
                      'reason', m.pause_reason, 'event', m.pause_event,
                      'at_ms', m.pause_at_ms) end,
          'main_red', (select jsonb_build_object(
-                             'scenario', r.scenario, 'main', r.main,
-                             'since_ms', r.since_ms, 'red_ms', r.red_ms,
-                             'probed_ms', p.probed_ms, 'failures', r.failures)
-                        from mission_source_reds r
-                        left join mission_source_red_probes p on p.source = r.source
-                       where r.source = m.sources ->> 0
-                       order by r.since_ms asc, r.scenario asc
-                       limit 1))
+                             'scenario', pick.scenario,
+                             'main', coalesce(rm.now, pick.main),
+                             'since_ms', pick.since_ms,
+                             'red_ms', pick.red_ms,
+                             'probed_ms', p.probed_ms,
+                             'failures', pick.failures)
+                        from lateral (
+                          select r.*,
+                                 row_number() over (order by r.red_ms desc,
+                                                           r.since_ms desc,
+                                                           r.scenario asc) as pick_rn
+                            from mission_source_reds r
+                            cross join lateral spawn_commit_now_rows(r.main) rmap
+                           where r.source = m.sources ->> 0
+                             and (m.baseline is null
+                                  or coalesce(rmap.now, r.main)
+                                     = coalesce(mb.now, m.baseline))
+                        ) pick
+                        cross join lateral spawn_commit_now_rows(pick.main) rm
+                        left join mission_source_red_probes p on p.source = pick.source
+                       where pick.pick_rn = 1))
          order by m.id), '[]'::jsonb)
   from mission_missions m
+  cross join lateral spawn_commit_now_rows(m.baseline) mb
  where m.state in ('open', 'active')";
 
 impl PostgresStore {

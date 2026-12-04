@@ -643,3 +643,322 @@ fn a_green_for_one_scenario_deletes_only_that_row_and_reaps_probes_last() {
         "the refusal names the missing identity: {error}"
     );
 }
+
+/// R2 P1-2: the GATED scalar's `latest_ms` must be the commit-mapped
+/// `max(red_ms)` over the SAME episode set the server's `source.main_probe`
+/// due guard uses, and the representative episode must be the NEWEST one.
+/// The executed divergence this pins: `check-tests.sh` red 70 minutes ago
+/// and `check-web.sh` red 30 minutes ago on one commit; the old GATED read
+/// picked the oldest (`since_ms asc`) and projected that row's `red_ms`
+/// (4,200,027 ms), so the client's `red_holds` saw the 60-minute probe
+/// interval as due while the server guard anchored on the max (30 minutes)
+/// and rejected every probe with `no probe … is due` for thirty minutes.
+#[allow(clippy::too_many_lines)] // reproduces the 70/30-minute divergence beat and the refusal/admission sequence
+#[test]
+fn gated_red_anchors_latest_ms_on_the_newest_episode_and_max_red_ms() {
+    let (store, schema) = store("alert_reds_gated_anchor");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-gated-anchor";
+    let (mission, task) = add_red_mission(&store, source);
+    admin
+        .execute(
+            "update mission_missions set gate = 'check-tests.sh' where id = $1",
+            &[&mission],
+        )
+        .expect("the GATED filter requires a configured gate");
+
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-tests.sh",
+        &failure_array(3),
+        task,
+        mission,
+    );
+    record_main_red(
+        &store,
+        source,
+        MAIN_A,
+        "check-web.sh",
+        &json!([{"test": "check_web::render", "message": "m", "class": "Class::Work"}]),
+        task,
+        mission,
+    );
+
+    // Age the two episodes to the coord's executed window: check-tests 70 min
+    // old (the old oldest-pick anchor), check-web 30 min old (the max anchor).
+    admin
+        .execute(
+            "update mission_source_reds \
+                set since_ms = spawn_now_ms() - 4_200_000, \
+                    red_ms = spawn_now_ms() - 4_200_000 \
+              where source = $1 and scenario = 'check-tests.sh'",
+            &[&source],
+        )
+        .expect("age the check-tests episode");
+    admin
+        .execute(
+            "update mission_source_reds \
+                set since_ms = spawn_now_ms() - 1_800_000, \
+                    red_ms = spawn_now_ms() - 1_800_000 \
+              where source = $1 and scenario = 'check-web.sh'",
+            &[&source],
+        )
+        .expect("age the check-web episode");
+    let times: std::collections::BTreeMap<String, (i64, i64)> = admin
+        .query(
+            "select scenario, since_ms, red_ms from mission_source_reds where source = $1",
+            &[&source],
+        )
+        .expect("read the aged anchors")
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<_, String>(0),
+                (row.get::<_, i64>(1), row.get::<_, i64>(2)),
+            )
+        })
+        .collect();
+    let (tests_since, tests_red) = times["check-tests.sh"];
+    let (web_since, web_red) = times["check-web.sh"];
+    assert!(
+        tests_red < web_red,
+        "the window is ordered 70 min vs 30 min"
+    );
+
+    let gated = store.gated_missions().expect("GATED reads");
+    let gated_mission = gated
+        .as_array()
+        .expect("gated is a list")
+        .iter()
+        .find(|row| row["id"] == mission)
+        .expect("the mission is GATED");
+    let red = &gated_mission["red"];
+    assert_eq!(
+        red["scenario"], "check-web.sh",
+        "the newest episode is the representative, not the oldest"
+    );
+    assert_eq!(red["main"], MAIN_A);
+    assert_eq!(
+        red["since_ms"], web_since,
+        "the pick's since_ms is the newest episode's"
+    );
+    assert_ne!(
+        red["since_ms"], tests_since,
+        "the representative must not be the oldest episode's since_ms"
+    );
+    assert_eq!(
+        red["latest_ms"], web_red,
+        "latest_ms is max(red_ms) over the set = the 30-minute anchor, \
+         never the oldest row's 70-minute red_ms (tests_red={tests_red})"
+    );
+    assert_ne!(red["latest_ms"], tests_red);
+
+    // The exact R2 divergence beat: a interval-only probe (no fresh
+    // candidate) with probe_ms = 60 min is NOT due against the max anchor
+    // (30 min), so the server guard refuses it. With the old GATED
+    // projection the client believed the 70-minute anchor made it due and
+    // sent this record every pass; the refusal is what the coord observed.
+    let not_due = store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "task": task, "mission": mission, "probe_ms": 3_600_000,
+        }))
+        .expect_err("the 30-minute max anchor is inside the 60-minute interval");
+    assert!(
+        not_due.to_string().contains("no probe"),
+        "the server due guard must refuse exactly as the client's corrected \
+         math predicts: {not_due}"
+    );
+    let probe_rows: i64 = admin
+        .query_one(
+            "select count(*) from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("no probe row lands on a refused record")
+        .get(0);
+    assert_eq!(
+        probe_rows, 0,
+        "the refused probe rolls its ledger write back"
+    );
+
+    // Once the max anchor itself is older than the interval (both episodes
+    // aged past 60 min), the same interval-only probe is admitted and the
+    // source ledger advances — the alignment fixes the storm without
+    // blocking the legitimate probe.
+    admin
+        .execute(
+            "update mission_source_reds \
+                set since_ms = spawn_now_ms() - 4_000_000, \
+                    red_ms = spawn_now_ms() - 4_000_000 \
+              where source = $1 and scenario = 'check-web.sh'",
+            &[&source],
+        )
+        .expect("age the newest anchor past the interval");
+    store
+        .integrator_record(&json!({
+            "type": "source.main_probe", "source": source, "main": MAIN_A,
+            "task": task, "mission": mission, "probe_ms": 3_600_000,
+        }))
+        .expect("the interval-elapsed probe is due and folds");
+    let landed = admin
+        .query_one(
+            "select probed_ms, probed_candidates from mission_source_red_probes where source = $1",
+            &[&source],
+        )
+        .expect("the landed probe ledger");
+    let probed_ms: Option<i64> = landed.get(0);
+    let candidates: Value = landed.get(1);
+    assert!(probed_ms.is_some(), "the interval probe advances probed_ms");
+    assert_eq!(
+        candidates,
+        json!([]),
+        "a candidate-less probe leaves the list empty"
+    );
+}
+
+/// R2 P1-3: an older permanently-stuck episode on one main (mission M1,
+/// baseline A) must not shadow the current red on the mission that judges
+/// main B (M2). GATED and MISSION_BLOCKERS filter the episode set by the
+/// mission's commit-mapped baseline and pick the newest matching episode;
+/// the alert enumeration still lists BOTH episodes (the stale one is a real
+/// open episode until its own scenario goes green — that lifecycle gap is
+/// tracked as its own issue, not hidden by the read model).
+#[allow(clippy::too_many_lines)] // two missions, two mains, GATED + BLOCKERS + alert enumeration assertions
+#[test]
+fn a_stale_other_main_episode_does_not_shadow_the_current_main_in_gated_or_blockers() {
+    let (store, schema) = store("alert_reds_shadow_main");
+    let mut admin = common::admin(&schema);
+    let source = "/data01/spawn-alert-reds-shadow";
+
+    // M2: the mission currently judging on main B (the live main).
+    let (m2, _task) = add_red_mission(&store, source);
+    admin
+        .execute(
+            "update mission_missions set gate = 'check-tests.sh', baseline = $2 where id = $1",
+            &[&m2, &MAIN_B],
+        )
+        .expect("configure M2 gate and baseline B");
+    // M1: another mission on the same source still pinned to the old main A,
+    // with a permanently stuck check-tests episode.
+    let m1 = store
+        .mission_add("stale main mission", &json!([source]), "human")
+        .expect("add M1");
+    admin
+        .execute(
+            "update mission_missions set gate = 'check-tests.sh', baseline = $2 where id = $1",
+            &[&m1, &MAIN_A],
+        )
+        .expect("configure M1 gate and baseline A");
+
+    // The stale M1/A episode (2 h old) and the current M2/B episode (30 min).
+    admin
+        .execute(
+            "insert into mission_source_reds \
+                (source, scenario, event, main, failures, since_ms, red_ms, tasks) \
+             values ($1, 'check-tests.sh', 910001, $2, \
+                     jsonb_build_array(jsonb_build_object('test', 'stale_m1::case', \
+                                                         'message', 'stuck', 'class', 'Class::Work')), \
+                     spawn_now_ms() - 7_200_000, spawn_now_ms() - 7_200_000, '[]'::jsonb)",
+            &[&source, &MAIN_A],
+        )
+        .expect("insert the stale M1/A episode");
+    admin
+        .execute(
+            "insert into mission_source_reds \
+                (source, scenario, event, main, failures, since_ms, red_ms, tasks) \
+             values ($1, 'check-web.sh', 910002, $2, \
+                     jsonb_build_array(jsonb_build_object('test', 'current_m2::case', \
+                                                         'message', 'fresh', 'class', 'Class::Work')), \
+                     spawn_now_ms() - 1_800_000, spawn_now_ms() - 1_800_000, '[]'::jsonb)",
+            &[&source, &MAIN_B],
+        )
+        .expect("insert the current M2/B episode");
+
+    let anchors: std::collections::BTreeMap<String, (String, i64, i64)> = admin
+        .query(
+            "select scenario, main, since_ms, red_ms from mission_source_reds where source = $1",
+            &[&source],
+        )
+        .expect("read the episode anchors")
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<_, String>(0),
+                (
+                    row.get::<_, String>(1),
+                    row.get::<_, i64>(2),
+                    row.get::<_, i64>(3),
+                ),
+            )
+        })
+        .collect();
+    let (stale_main, stale_since, stale_red) = anchors["check-tests.sh"].clone();
+    let (cur_main, cur_since, cur_red) = anchors["check-web.sh"].clone();
+    assert_eq!(stale_main, MAIN_A);
+    assert_eq!(cur_main, MAIN_B);
+
+    // GATED per mission: each mission sees only its own baseline main's
+    // episodes, newest-picked. The old query (source-wide oldest pick) gave
+    // M2 the stale A/check-tests row, so red_holds' `red.main == main`
+    // failed and the gate ran with the wrong BASE_CHECK.
+    let gated = store.gated_missions().expect("GATED reads");
+    let gated_by_id: std::collections::BTreeMap<i64, Value> = gated
+        .as_array()
+        .expect("gated is a list")
+        .iter()
+        .map(|row| (row["id"].as_i64().unwrap(), row.clone()))
+        .collect();
+    let m2_red = &gated_by_id[&m2]["red"];
+    assert_eq!(
+        m2_red["scenario"], "check-web.sh",
+        "M2 gets its current B episode"
+    );
+    assert_eq!(m2_red["main"], MAIN_B);
+    assert_eq!(m2_red["since_ms"], cur_since);
+    assert_eq!(m2_red["latest_ms"], cur_red);
+    let m1_red = &gated_by_id[&m1]["red"];
+    assert_eq!(
+        m1_red["scenario"], "check-tests.sh",
+        "M1 keeps its own A episode"
+    );
+    assert_eq!(m1_red["main"], MAIN_A);
+    assert_eq!(m1_red["since_ms"], stale_since);
+    assert_eq!(m1_red["latest_ms"], stale_red);
+
+    // MISSION_BLOCKERS applies the identical rule for the feature map.
+    let blockers = store.mission_blockers().expect("blockers read");
+    let blockers_by_id: std::collections::BTreeMap<i64, Value> = blockers
+        .as_array()
+        .expect("blockers is a list")
+        .iter()
+        .map(|row| (row["id"].as_i64().unwrap(), row.clone()))
+        .collect();
+    let m2_block = &blockers_by_id[&m2]["main_red"];
+    assert_eq!(m2_block["scenario"], "check-web.sh");
+    assert_eq!(m2_block["main"], MAIN_B);
+    assert_eq!(m2_block["red_ms"], cur_red);
+    let m1_block = &blockers_by_id[&m1]["main_red"];
+    assert_eq!(m1_block["scenario"], "check-tests.sh");
+    assert_eq!(m1_block["main"], MAIN_A);
+    assert_eq!(m1_block["red_ms"], stale_red);
+
+    // The source-wide alert enumeration is unaffected by the per-mission
+    // pick: both episodes remain visible and alertable.
+    let reds = store.alert_source_reds().expect("SOURCE_REDS reads")["reds"]
+        .as_array()
+        .expect("reds list")
+        .clone();
+    let by_scenario: std::collections::BTreeMap<String, Value> = reds
+        .into_iter()
+        .map(|row| (row["scenario"].as_str().unwrap().to_string(), row))
+        .collect();
+    assert_eq!(
+        by_scenario.len(),
+        2,
+        "both episodes stay in the alert stream"
+    );
+    assert_eq!(by_scenario["check-tests.sh"]["main"], MAIN_A);
+    assert_eq!(by_scenario["check-web.sh"]["main"], MAIN_B);
+}

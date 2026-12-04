@@ -2902,6 +2902,131 @@ create table if not exists mission_source_red_probes (
     probed_candidates  jsonb  not null default '[]'::jsonb
 );
 
+-- One-time, catalog-guarded in-place migration for the composite identity
+-- (PR #521 R2). The episode table is NOT new: it shipped in f57186e75
+-- (2026-11-09) with `PRIMARY KEY (source)` and the fused `probed_ms`
+-- column, and d577a35ce (#456) appended `probed_candidates`; the live
+-- control plane runs be5549499, which has that legacy shape. The canonical
+-- `create table if not exists` above is a no-op on such a database, so
+-- without this block the composite `on conflict (source, scenario)` fold
+-- fails ("no unique or exclusion constraint matching the ON CONFLICT
+-- specification") and the upgrade oracle
+-- (rsi/scenarios/check-schema-upgrade.sh) sees the old column order and the
+-- fused probe columns. The block is idempotent: a table whose primary key is
+-- already `(source, scenario)` (a fresh install, or a database this block
+-- already migrated) takes the early return, so every later start applies the
+-- whole file and changes nothing. On a legacy table it (1) backfills the
+-- source-keyed probe ledger from the fused columns, guarding each column's
+-- existence because the f57186e75 birth shape has no `probed_candidates`,
+-- then (2) rebuilds the episode table in the canonical column order with
+-- the canonical constraint/index name, dropping the fused columns (their
+-- accounting now lives in `mission_source_red_probes`). No view, foreign
+-- key or trigger depends on the table (checked at the migration's writing);
+-- the later GRANT/REVOKE statements in this file apply to the rebuilt
+-- table. The whole schema file runs in one transaction
+-- (`PostgresStore::migrate_once`), so a failure rolls the rebuild back.
+do $migrate_mission_source_reds_r2$
+declare
+    v_legacy_pk boolean := false;
+    v_has_probed_ms boolean := false;
+    v_has_probed_candidates boolean := false;
+begin
+    if to_regclass('mission_source_reds') is null then
+        return;
+    end if;
+
+    -- Legacy identity: the primary key is exactly the single `source`
+    -- column (every shape from f57186e75 through 92a768369). The canonical
+    -- key is `(source, scenario)`; any other key shape is left untouched.
+    select exists (
+        select 1
+          from pg_constraint c
+          join pg_attribute a
+            on a.attrelid = c.conrelid and a.attnum = c.conkey[1]
+         where c.conrelid = 'mission_source_reds'::regclass
+           and c.contype = 'p'
+           and array_length(c.conkey, 1) = 1
+           and a.attname = 'source'
+    ) into v_legacy_pk;
+    if not v_legacy_pk then
+        return;
+    end if;
+
+    select exists (
+        select 1 from information_schema.columns
+         where table_schema = current_schema()
+           and table_name = 'mission_source_reds'
+           and column_name = 'probed_ms'
+    ) into v_has_probed_ms;
+    select exists (
+        select 1 from information_schema.columns
+         where table_schema = current_schema()
+           and table_name = 'mission_source_reds'
+           and column_name = 'probed_candidates'
+    ) into v_has_probed_candidates;
+
+    -- 1) Backfill the source-level probe ledger from the fused columns. The
+    -- probe table is created by the statement above and is empty on a legacy
+    -- database; the legacy source-only key guarantees one row per source.
+    -- The DML is STATIC PL/pgSQL on purpose: the lock-order guard
+    -- (tests/lock_order_guard.rs) audits every DML statement in a DO block
+    -- and forbids DML hidden inside dynamic EXECUTE strings. Each branch
+    -- references only fused columns that exist for its shape; PL/pgSQL
+    -- prepares a static statement on first execution, so the birth shape
+    -- (f57186e75: probed_ms, no probed_candidates) never prepares the
+    -- candidates branch and the absent column never resolves.
+    if v_has_probed_ms and v_has_probed_candidates then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, probed_ms, probed_candidates
+          from mission_source_reds;
+    elsif v_has_probed_ms then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, probed_ms, '[]'::jsonb
+          from mission_source_reds;
+    elsif v_has_probed_candidates then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, null::bigint, probed_candidates
+          from mission_source_reds;
+    else
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, null::bigint, '[]'::jsonb
+          from mission_source_reds;
+    end if;
+
+    -- 2) Rebuild the episode table in the canonical shape and physical
+    -- order (the upgrade harness compares raw ordinal positions and the
+    -- oracle renumbers but still compares names/order, so an in-place
+    -- drop of the fused columns would leave the old column order and fail
+    -- both). The new table's inline key is named
+    -- `mission_source_reds_new_pkey`; dropping the old table drops the old
+    -- `mission_source_reds_pkey` index/constraint, and renaming the new
+    -- backing index renames its primary-key constraint to the canonical
+    -- `mission_source_reds_pkey` as well.
+    execute $reds_r2_new_ddl$
+        create table mission_source_reds_new (
+            source    text   not null,
+            scenario  text   not null,
+            event     bigint not null,
+            main      text   not null,
+            failures  jsonb  not null,
+            since_ms  bigint not null,
+            red_ms    bigint not null,
+            tasks     jsonb  not null default '[]'::jsonb,
+            primary key (source, scenario)
+        )
+    $reds_r2_new_ddl$;
+    -- Static copy (same lock-order-audit reason as the backfill above): all
+    -- eight columns exist in every legacy shape from f57186e75 onward.
+    insert into mission_source_reds_new
+        (source, scenario, event, main, failures, since_ms, red_ms, tasks)
+    select source, scenario, event, main, failures, since_ms, red_ms, tasks
+      from mission_source_reds;
+    execute 'drop table mission_source_reds';
+    execute 'alter table mission_source_reds_new rename to mission_source_reds';
+    execute 'alter index mission_source_reds_new_pkey rename to mission_source_reds_pkey';
+end
+$migrate_mission_source_reds_r2$;
+
 -- What went wrong, in the record (docs/fleet-architecture.md, "Alerts";
 -- docs/storage.md, "Alerts"). One row per occurrence, keyed by the key its
 -- `alert.fired` and `alert.cleared` records share: an alert fires once and
