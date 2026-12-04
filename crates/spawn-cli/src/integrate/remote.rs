@@ -5315,6 +5315,40 @@ pub(super) mod tests {
         }
     }
 
+    /// The retry safety conjunction: only the exact pair `400` plus JSON
+    /// `error == "short_body"` is the gateway's idempotent,
+    /// content-addressed short-body verdict (nothing is stored for it).
+    /// Every other status/code pair must read as not-short — a `400` with
+    /// another code is a permanent fault the loop must not retry, and the
+    /// same code on another status is a different answer. This table kills
+    /// a mutant whose guard is reduced to `self.status == 400`.
+    #[test]
+    fn is_short_body_pins_the_exact_status_and_error_pair() {
+        let cases: &[(u16, &[u8], bool)] = &[
+            (400, br#"{"error":"short_body"}"#, true),
+            (400, br#"{"error":"digest_mismatch"}"#, false),
+            (400, br#"{"error":"content_length"}"#, false),
+            (400, br#"{"error":"transfer_encoding"}"#, false),
+            (400, b"", false),
+            (400, b"{not json", false),
+            (401, br#"{"error":"short_body"}"#, false),
+            (200, br#"{"error":"short_body"}"#, false),
+        ];
+        for &(status, body, expected) in cases {
+            let answer = AdminAnswer {
+                status,
+                headers: Vec::new(),
+                body: body.to_vec(),
+            };
+            assert_eq!(
+                answer.is_short_body(),
+                expected,
+                "status={status} body={:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
     pub(in crate::integrate) fn job_inputs() -> Value {
         json!({"base": BASE, "candidate": CANDIDATE, "controller": CONTROLLER,
                "scenarios_sha256": SCENARIOS, "scenario": null})

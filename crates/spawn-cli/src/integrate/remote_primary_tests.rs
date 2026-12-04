@@ -3943,6 +3943,9 @@ fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails
 struct Scripted {
     url: String,
     seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Each answered connection's request line (`METHOD target HTTP/1.1`),
+    /// in acceptance order.
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
     serving: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3959,6 +3962,8 @@ impl Scripted {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&seen);
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept_lines = Arc::clone(&lines);
         let serving = std::thread::spawn(move || {
             for answer in answers {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -3972,6 +3977,12 @@ impl Scripted {
                 while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
                     head.push(byte[0]);
                 }
+                let request_line = head
+                    .split(|b| *b == b'\r')
+                    .next()
+                    .map(|line| String::from_utf8_lossy(line).into_owned())
+                    .unwrap_or_default();
+                kept_lines.lock().unwrap().push(request_line);
                 let _ = stream.write_all(answer.as_bytes());
                 stream.set_read_timeout(Some(linger)).unwrap();
                 let mut rest = Vec::new();
@@ -3982,6 +3993,7 @@ impl Scripted {
         Self {
             url,
             seen,
+            lines,
             serving: Some(serving),
         }
     }
@@ -3992,6 +4004,17 @@ impl Scripted {
             serving.join().unwrap();
         }
         std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+
+    /// Like [`Self::finish`], additionally returning each connection's
+    /// request line (`METHOD target HTTP/1.1`) in acceptance order.
+    fn finish_trace(mut self) -> (Vec<Vec<u8>>, Vec<String>) {
+        if let Some(serving) = self.serving.take() {
+            serving.join().unwrap();
+        }
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+        let lines = std::mem::take(&mut *self.lines.lock().unwrap());
+        (seen, lines)
     }
 }
 
@@ -4184,6 +4207,58 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
         }
         script.finish();
     }
+}
+
+/// The discrimination the retry safety argument rests on: a `400` carrying
+/// any error code other than `short_body` is a permanent verdict of a
+/// different fault (here `digest_mismatch`). The publish loop must return
+/// the bridge's exact diagnostic on the first PUT, wait no backoff, and
+/// issue exactly one HEAD-miss plus one PUT — never a second HEAD+PUT
+/// retry pair. A mutant that retried on every `400` would instead sleep
+/// the 500 ms/1 s/2 s backoffs and drive extra connections.
+#[test]
+fn a_non_short_body_400_is_not_retried_and_keeps_its_diagnostic() {
+    let dir = Scratch::new("admin-400-digest-no-retry");
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, vec![1_u8; 4 * 1024 * 1024]).unwrap();
+    let digest = spawn_cas::Digest::parse(&format!(
+        "sha256:{}",
+        core_sha256(&std::fs::read(&staged).unwrap())
+    ))
+    .unwrap();
+    let published = remote::Published {
+        digest,
+        size: 4 * 1024 * 1024,
+    };
+    let target = format!("/internal/v1/artifacts/{}", published.digest);
+
+    // HEAD misses; the PUT is refused as soon as its head is in with a
+    // permanent, non-short `400 digest_mismatch`.
+    let script = Scripted::start(vec![
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        scripted_answer(400, r#"{"error":"digest_mismatch"}"#),
+    ]);
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let refused = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("a 400 digest_mismatch is permanent, not retried");
+    assert!(refused.contains("400 digest_mismatch"), "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "a non-short 400 must not enter the retry/backoff loop"
+    );
+    let (seen, lines) = script.finish_trace();
+    assert_eq!(seen.len(), 2, "exactly one HEAD and one PUT connection");
+    assert!(seen[1].is_empty(), "no body byte after the early refusal");
+    assert_eq!(
+        lines,
+        vec![
+            format!("HEAD {target} HTTP/1.1"),
+            format!("PUT {target} HTTP/1.1"),
+        ],
+        "the script saw the HEAD-miss + one PUT once, not a retry pair"
+    );
 }
 
 /// Through the bridge, a node's verdict is judged and settled on the ledger
