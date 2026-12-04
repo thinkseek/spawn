@@ -3917,6 +3917,12 @@ impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
             .collect()
     }
 
+    fn list_projects(&self) -> Result<Vec<String>, spawn_host::D6StoreError> {
+        self.0
+            .list_d6_projects()
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
+    }
+
     fn retire_project_refs(
         &self,
         _project: &str,

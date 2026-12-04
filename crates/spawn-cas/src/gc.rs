@@ -180,7 +180,11 @@ impl Store {
                         continue;
                     }
                     let object = self.object_path(&record.digest);
-                    if let Err(error) = remove_missing_ok(&object) {
+                    let removal = self.lock_object_repair().and_then(|_repair_lock| {
+                        remove_missing_ok(&object)?;
+                        Ok(())
+                    });
+                    if let Err(error) = removal {
                         report
                             .errors
                             .push(format!("remove {}: {error}", object.display()));

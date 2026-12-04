@@ -2,7 +2,7 @@
 //! package (its `cas_test.go`, case for case), verification, pins, and LRU GC.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use spawn_cas::{
-    Algo, CAS_MARKER, CasError, Digest, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_DATA, OnDamage,
-    Quotas, Store, TMP_MAX_AGE, default_quotas, is_valid_name, sha256_of,
+    Algo, CAS_MARKER, CHUNK_MAX, CasError, Digest, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_DATA,
+    OnDamage, Quotas, Store, TMP_MAX_AGE, default_quotas, is_valid_name, sha256_of,
 };
 
 /// A fresh directory under the temporary directory, removed on drop.
@@ -614,41 +614,98 @@ fn linux_dev_major_minor(dev: u64) -> (u64, u64) {
 /// This is the deterministic rendezvous proving a reader thread is blocked
 /// inside `Store::lock_object_repair()`'s `flock` before the test performs
 /// the racing repair rename.
-fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
+fn repair_lock_waiter_count(dev: u64, ino: u64) -> usize {
     let (major, minor) = linux_dev_major_minor(dev);
+    let Ok(text) = fs::read_to_string("/proc/locks") else {
+        return 0;
+    };
+    text.lines()
+        .filter(|line| line.contains("->"))
+        .filter(|line| {
+            line.split_whitespace().any(|token| {
+                let parts: Vec<&str> = token.split(':').collect();
+                if parts.len() != 3 {
+                    return false;
+                }
+                let Ok(token_ino) = parts[2].parse::<u64>() else {
+                    return false;
+                };
+                let Ok(token_major) = u64::from_str_radix(parts[0], 16) else {
+                    return false;
+                };
+                let Ok(token_minor) = u64::from_str_radix(parts[1], 16) else {
+                    return false;
+                };
+                token_ino == ino && token_major == major && token_minor == minor
+            })
+        })
+        .count()
+}
+
+fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Ok(text) = fs::read_to_string("/proc/locks") {
-            for line in text.lines() {
-                if !line.contains("->") {
-                    continue;
-                }
-                let matched = line.split_whitespace().any(|token| {
-                    let parts: Vec<&str> = token.split(':').collect();
-                    if parts.len() != 3 {
-                        return false;
-                    }
-                    let Ok(token_ino) = parts[2].parse::<u64>() else {
-                        return false;
-                    };
-                    let Ok(token_major) = u64::from_str_radix(parts[0], 16) else {
-                        return false;
-                    };
-                    let Ok(token_minor) = u64::from_str_radix(parts[1], 16) else {
-                        return false;
-                    };
-                    token_ino == ino && token_major == major && token_minor == minor
-                });
-                if matched {
-                    return;
-                }
-            }
+        if repair_lock_waiter_count(dev, ino) >= 1 {
+            return;
         }
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for a /proc/locks repair-lock waiter \
-             (dev={dev} major={major} minor={minor} ino={ino}); /proc/locks:\n{}",
+             (dev={dev} ino={ino}); observed={}; /proc/locks:\n{}",
+            repair_lock_waiter_count(dev, ino),
             fs::read_to_string("/proc/locks").unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// `/proc/locks` prints only one waiter for several threads in this process
+/// parked on the same flock. Count blocked `flock` syscalls through each
+/// task's procfs entry instead, so the race test can rendezvous both the
+/// stale reader and the hard-link publisher before releasing the lock.
+fn repair_lock_syscall_waiter_count(lock_path: &Path) -> usize {
+    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    let flock_number = libc::SYS_flock.to_string();
+    tasks
+        .flatten()
+        .filter(|entry| {
+            let task = entry.path();
+            let Ok(syscall) = fs::read_to_string(task.join("syscall")) else {
+                return false;
+            };
+            let mut fields = syscall.split_whitespace();
+            if fields.next() != Some(flock_number.as_str()) {
+                return false;
+            }
+            let Some(fd) = fields
+                .next()
+                .and_then(|value| u64::from_str_radix(value.strip_prefix("0x")?, 16).ok())
+            else {
+                return false;
+            };
+            let Ok(target) = fs::read_link(task.join("fd").join(fd.to_string())) else {
+                return false;
+            };
+            target == lock_path
+        })
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_repair_lock_syscall_waiters(lock_path: &Path, timeout: Duration, minimum: usize) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let observed = repair_lock_syscall_waiter_count(lock_path);
+        if observed >= minimum {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {minimum} blocked flock syscall(s) on {}; observed={observed}",
+            lock_path.display()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -967,5 +1024,235 @@ fn read_with_bounded_fd_liveness_and_rename_race() {
     assert_eq!(
         final_identity, new_identity,
         "guard must not unlink the replacement inode"
+    );
+}
+
+#[test]
+fn stream_blob_repairs_sparse_256_mib_oversized_whole_object() {
+    let scratch = Scratch::new("r8-sparse-whole");
+    let store = Store::open(scratch.join("cas")).expect("open cas");
+    let payload = b"r8 sparse whole-object prefix".to_vec();
+    let digest = sha256_of(&payload);
+    store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("initial install");
+    let path = store.object_path(&digest);
+
+    let mut permissions = fs::metadata(&path).expect("object metadata").permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&path, permissions).expect("make object writable");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open sparse whole object");
+    file.set_len(256 * 1024 * 1024)
+        .expect("extend whole object to 256 MiB");
+    drop(file);
+    assert_eq!(
+        fs::metadata(&path).expect("sparse metadata").len(),
+        256 * 1024 * 1024
+    );
+
+    let error = store
+        .stream_blob(&digest, &mut io::sink())
+        .expect_err("sparse zero-extended object cannot match its digest");
+    assert!(
+        matches!(error, CasError::Mismatch { .. }),
+        "constant-memory verification must reach the hash mismatch, got {error:?}"
+    );
+    assert!(
+        !path.exists(),
+        "the mismatching oversized object must be removed by inode identity"
+    );
+
+    let (_, stored) = store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("repair after streaming mismatch");
+    assert!(stored, "repair must install the original small object");
+    assert_eq!(store.read(&digest).expect("repaired object"), payload);
+    assert_eq!(
+        fs::metadata(&path).expect("repaired size").len(),
+        payload.len() as u64
+    );
+}
+
+#[test]
+fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
+    let scratch = Scratch::new("r8-stream-inode-race");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let original = vec![0x6d; CHUNK_MAX + 4097];
+    let digest = sha256_of(&original);
+    store
+        .put_or_repair_bytes(NS_DATA, &original)
+        .expect("initial install");
+    let object_path = store.object_path(&digest);
+
+    let mut permissions = fs::metadata(&object_path)
+        .expect("object metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&object_path, permissions).expect("make object writable");
+    let mut damaged = original.clone();
+    damaged[0] ^= 0xff;
+    fs::write(&object_path, &damaged).expect("corrupt oversized object in place");
+    let old_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("old inode meta");
+        (meta.dev(), meta.ino())
+    };
+
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("test holds exclusive repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
+
+    let reader_store = Arc::clone(&store);
+    let reader_digest = digest.clone();
+    let reader =
+        std::thread::spawn(move || reader_store.stream_blob(&reader_digest, &mut io::sink()));
+    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+
+    let replacement = original.clone();
+    let (mut staged_file, staged_path) = store
+        .temp_file("r8-stream-race-repair")
+        .expect("stage replacement");
+    staged_file
+        .write_all(&replacement)
+        .and_then(|()| staged_file.flush())
+        .and_then(|()| staged_file.sync_all())
+        .and_then(|()| staged_file.set_permissions(fs::Permissions::from_mode(0o444)))
+        .expect("write staged replacement");
+    drop(staged_file);
+    fs::rename(&staged_path, &object_path).expect("racing repair rename");
+    if let Some(parent) = object_path.parent() {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .expect("fsync object shard");
+    }
+    let new_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("new inode meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(old_identity, new_identity);
+
+    drop(test_lock);
+    let result = reader.join().expect("reader thread joined");
+    assert!(
+        matches!(result, Err(CasError::Mismatch { .. })),
+        "stale stream must report its original mismatch, got {result:?}"
+    );
+    let copied = store
+        .stream_blob(&digest, &mut io::sink())
+        .expect("valid oversized replacement streams");
+    assert_eq!(copied, replacement.len() as u64);
+    let final_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("final inode meta");
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(final_identity, new_identity, "replacement must survive");
+}
+
+#[cfg(target_os = "linux")]
+fn stage_verified_publish(
+    store: &Store,
+    payload: &[u8],
+) -> (PathBuf, fs::File, spawn_cas::Verified) {
+    let (mut file, path) = store.temp_file("r9-publish").expect("stage publish file");
+    file.write_all(payload).expect("write publish payload");
+    file.flush().expect("flush publish payload");
+    drop(file);
+    let mut verify = fs::File::open(&path).expect("open staged publish for verification");
+    let verified = spawn_cas::verify_reader(&mut verify, &sha256_of(payload))
+        .expect("verify staged publish payload");
+    (path, verify, verified)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_serializes_with_stale_remove() {
+    let scratch = Scratch::new("r10-publish");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
+    let payload = "r10 publish hardlink replacement".as_bytes().to_vec();
+    let digest = sha256_of(&payload);
+    store
+        .put_or_repair_bytes(NS_DATA, &payload)
+        .expect("install original object");
+    let object_path = store.object_path(&digest);
+    let mut permissions = fs::metadata(&object_path)
+        .expect("object metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&object_path, permissions).expect("make object writable");
+    let mut damaged = payload.clone();
+    damaged[0] ^= 0xff;
+    fs::write(&object_path, &damaged).expect("corrupt old object in place");
+    let old_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("old inode");
+        (meta.dev(), meta.ino())
+    };
+
+    let lock_path = store.object_repair_lock_path();
+    let test_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open test repair lock");
+    test_lock.lock().expect("hold test repair lock");
+    let lock_meta = fs::metadata(&lock_path).expect("lock metadata");
+
+    let reader_store = Arc::clone(&store);
+    let reader_digest = digest.clone();
+    let max_len = u64::try_from(payload.len()).expect("payload length");
+    let reader = std::thread::spawn(move || {
+        reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len)
+    });
+    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+
+    // Simulate the old GC/publish window: the stale reader still pins the old
+    // inode, while its pathname is removed before the replacement hard-link.
+    fs::remove_file(&object_path).expect("remove old pathname under test lock");
+    let publisher_store = Arc::clone(&store);
+    let (staged_path, staged_file, verified) = stage_verified_publish(&store, &payload);
+    let publisher = std::thread::spawn(move || -> Result<(), CasError> {
+        publisher_store.publish(&staged_path, &staged_file, &verified)?;
+        Ok(())
+    });
+    wait_for_repair_lock_syscall_waiters(&lock_path, Duration::from_secs(15), 2);
+    assert!(
+        !object_path.exists(),
+        "publish must not hard-link while blocked on the repair lock"
+    );
+
+    drop(test_lock);
+    publisher
+        .join()
+        .expect("publisher thread joined")
+        .unwrap_or_else(|error| panic!("publish failed: {error}"));
+    let reader_result = reader.join().expect("reader thread joined");
+    assert!(
+        matches!(reader_result, Err(CasError::Mismatch { .. })),
+        "stale reader must report its original mismatch, got {reader_result:?}"
+    );
+    assert_eq!(
+        store
+            .read(&digest)
+            .expect("new hard-linked object survives"),
+        payload
+    );
+    let final_identity = {
+        let meta = fs::symlink_metadata(&object_path).expect("final object");
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(
+        final_identity, old_identity,
+        "publish must preserve the newly hard-linked inode"
     );
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -356,6 +356,29 @@ impl Store {
         verify_reader(&mut self.open_object(digest)?, digest).map(drop)
     }
 
+    /// Verify an opened object with constant memory, rewind it on success,
+    /// and remove a mismatching old inode when `on_damage` says to.
+    pub(crate) fn verify_and_open_with(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+    ) -> Result<fs::File, CasError> {
+        let path = self.object_path(digest);
+        let mut file = self.open_object(digest)?;
+        let opened = opened_identity(&file)?;
+        let result = verify_reader(&mut file, digest);
+        if let Err(error) = result {
+            if error.is_mismatch() && on_damage == OnDamage::Remove {
+                let _repair_lock = self.lock_object_repair()?;
+                remove_damaged_if_same_inode(&path, opened)?;
+            }
+            drop(file);
+            return Err(error);
+        }
+        file.seek(io::SeekFrom::Start(0))?;
+        Ok(file)
+    }
+
     /// The object's bytes, verified. Damaged bytes are refused
     /// ([`CasError::Mismatch`]) and the object removed: the next use is a
     /// miss and fetches it again.
@@ -613,6 +636,19 @@ impl Store {
     ) -> Result<(Digest, bool), CasError> {
         check_name("namespace", namespace)?;
         let digest = crate::sha256_of(bytes);
+        let (_, stored) = self.put_or_repair_hashed_bytes(namespace, bytes, &digest)?;
+        Ok((digest, stored))
+    }
+
+    /// Pre-hashed variant used by blob/chunk import, where the caller has
+    /// already computed the content digest while streaming the source.
+    pub(crate) fn put_or_repair_hashed_bytes(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+        digest: &Digest,
+    ) -> Result<(PathBuf, bool), CasError> {
+        check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
         let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
         // The repair lock serializes this probe-and-rename critical section
@@ -620,35 +656,42 @@ impl Store {
         // (PR#399 R5 P1-2). The probe itself uses `OnDamage::Keep`, so it
         // never re-enters the lock.
         let _repair_lock = self.lock_object_repair()?;
-        let target = self.object_path(&digest);
+        let target = self.object_path(digest);
         // P1-1: bound the probe read to the incoming length. A corrupt
         // on-disk file far larger than `bytes` (e.g. a sparse/truncated
         // giant) must not drive an unbounded `read_to_end` allocation here;
         // `TooLarge`/mismatch both fall through to the repair install.
         let probe = self.read_with_bounded(
-            &digest,
+            digest,
             OnDamage::Keep,
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         );
-        if probe.is_ok() && self.has(&digest) {
+        if probe.is_ok() && self.has(digest) {
             if persistent {
                 self.refresh_file_mtime(&target)?;
             }
-            self.touch(namespace, &digest)?;
-            return Ok((digest, false));
+            self.touch(namespace, digest)?;
+            return Ok((target, false));
         }
         let (mut file, staged) = self.temp_file("repair")?;
+        let now = self.now();
         let write_result = file
             .write_all(bytes)
             .and_then(|()| file.flush())
             .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if persistent {
+                    file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))?;
+                }
+                Ok(())
+            })
             .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o444)));
         drop(file);
         if let Err(error) = write_result {
             remove_missing_ok(&staged)?;
             return Err(error.into());
         }
-        self.object_dir(&digest)?;
+        self.object_dir(digest)?;
         // Atomic install under the repair lock: any stale Remove reader is
         // either still hashing its old inode (and will identity-guard its
         // unlink) or is blocked on this lock until the rename lands.
@@ -660,8 +703,8 @@ impl Store {
         if persistent {
             self.refresh_file_mtime(&target)?;
         }
-        self.touch(namespace, &digest)?;
-        Ok((digest, true))
+        self.touch(namespace, digest)?;
+        Ok((target, true))
     }
 
     /// Name the object `verified` from `staged`, the file `file` is open
@@ -685,6 +728,7 @@ impl Store {
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
         let digest = verified.digest();
         let _gc_guard = self.lock_gc_shared()?;
+        let _repair_lock = self.lock_object_repair()?;
         self.object_dir(digest)?;
         match fs::hard_link(staged, self.object_path(digest)) {
             Ok(()) => Ok(Publish::Created),
@@ -705,58 +749,6 @@ impl Store {
         let algo = self.root.join("chunk-index").join(digest.algo().name());
         plain_dir(&algo)?;
         plain_dir(&algo.join(digest.shard()))
-    }
-
-    /// Store pre-hashed in-memory `bytes` (`<= 4 MiB` by callers of D6 objects)
-    /// into `objects/`, recording `namespace` use.
-    pub(crate) fn put_hashed_bytes(
-        &self,
-        namespace: &str,
-        bytes: &[u8],
-        digest: &Digest,
-    ) -> Result<PathBuf, CasError> {
-        check_name("namespace", namespace)?;
-        let persistent = crate::gc::is_persistent_namespace(namespace);
-        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
-        if self.has(digest) {
-            if persistent {
-                self.refresh_file_mtime(&self.object_path(digest))?;
-            }
-            self.touch(namespace, digest)?;
-            return Ok(self.object_path(digest));
-        }
-        let (mut file, staged) = self.temp_file("obj")?;
-        let now = self.now();
-        let write_result = file
-            .write_all(bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| {
-                if persistent {
-                    file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))?;
-                }
-                Ok(())
-            })
-            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o444)));
-        drop(file);
-        if let Err(error) = write_result {
-            remove_missing_ok(&staged)?;
-            return Err(error.into());
-        }
-        let target = self.object_path(digest);
-        self.object_dir(digest)?;
-        let link_result = fs::hard_link(&staged, &target);
-        let _ = remove_missing_ok(&staged);
-        match link_result {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if persistent {
-                    self.refresh_file_mtime(&target)?;
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        self.touch(namespace, digest)?;
-        Ok(target)
     }
 
     /// Refresh an immutable regular file's access/modification timestamps to
