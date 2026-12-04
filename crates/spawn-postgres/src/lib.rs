@@ -284,7 +284,9 @@ pub use control_mask::stored_text as control_stored_text;
 pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
 pub use coord_drift::{DriftTarget, PendingDrift};
-pub use coord_read::{BundleSource, BundleTotals, ContextRecord, HeldContract, TaskMerge};
+pub use coord_read::{
+    AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskMerge,
+};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
     SessionMessage,
@@ -322,9 +324,9 @@ pub use remote_jobs::{
     MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeDisk, NodeDiskRole,
     NodeEnroll, NodeFailoverPolicy, NodeRelease, NodeReturn, NodeStatus, NodeUpgrade,
     NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
-    RemoteAgentRevision, RemoteCheckpointRow, RemoteJob, RemoteJobKind, RemoteJobProgress,
-    RemoteJobResult, RemoteJobSpec, RemoteJobState, Reservation, ResultPreflight, ReturnState,
-    ReturnWriter, SweepOutcome,
+    RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
+    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, Reservation,
+    ResultPreflight, ReturnState, ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

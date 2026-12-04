@@ -7,8 +7,8 @@ use crate::keys::{PublicKey, SigningKey, decode_signature};
 use crate::{Error, Limit};
 
 pub use spawn_core::node_proto::grant::{
-    ArtifactRole, ArtifactUrl, GRANT_PREFIX, GateInputs, Grant, GrantInputs, JobKind,
-    NODE_OWNED_ENV, grant_signing_input,
+    AgentInputs, AgentWorkspace, ArtifactRole, ArtifactUrl, CONTEXT_PACK_MAX_BYTES, GRANT_PREFIX,
+    GateInputs, Grant, GrantInputs, JobKind, NODE_OWNED_ENV, grant_signing_input,
 };
 
 /// A grant as an answer carries it: the base64url of its exact JSON bytes
@@ -195,6 +195,62 @@ mod tests {
         https.artifact_urls.as_mut().unwrap()[0].url = "https://bucket.example/x".into();
         https.validate().unwrap();
         assert!(!https.artifact_urls.unwrap()[0].is_gateway_path());
+    }
+
+    /// An agent grant carrying a context pack (Track 2B): opened signed
+    /// when its pack is the one its inputs name, refused at its node
+    /// otherwise, signature and all.
+    #[test]
+    fn a_signed_agent_grant_opens_only_with_the_context_pack_it_names() {
+        let key = primary();
+        let pack = format!("sha256:{}", "c".repeat(64));
+        let agent = |named: Option<&str>, carried: &str| Grant {
+            v: 1,
+            job_id: "agent-0123456789ab-k3x9q2ma".into(),
+            lease_epoch: 1,
+            node_id: NODE.into(),
+            kind: JobKind::Agent,
+            expires_ms: 1_000,
+            attempt: Some(1),
+            cost: None,
+            timeout_s: Some(600),
+            inputs: Some(GrantInputs::Agent(AgentInputs {
+                engine: "claude".into(),
+                terminal: None,
+                workspace: Some(AgentWorkspace {
+                    repo: "spawn".into(),
+                    base: "a".repeat(40),
+                }),
+                working_dir: None,
+                prompt_mode: None,
+                initial_prompt: Some("Do the task.".into()),
+                resume_native_session_id: None,
+                model: None,
+                turn_timeout_s: None,
+                herdr_session: None,
+                context_digest: named.map(str::to_string),
+            })),
+            env: None,
+            requires: None,
+            artifact_urls: Some(vec![ArtifactUrl {
+                role: ArtifactRole::ContextPack,
+                digest: carried.to_string(),
+                size: 2048,
+                url: format!("/node/v1/artifacts/{carried}"),
+            }]),
+        };
+        let good = agent(Some(pack.as_str()), &pack);
+        let signed = SignedGrant::sign(&key, &good.to_bytes());
+        let (_, opened) = signed.open(&key.public_key(), NODE, 0).unwrap();
+        assert_eq!(opened, good);
+        let other = format!("sha256:{}", "d".repeat(64));
+        for bad in [agent(Some(pack.as_str()), &other), agent(None, &pack)] {
+            let signed = SignedGrant::sign(&key, &bad.to_bytes());
+            assert_eq!(
+                signed.open(&key.public_key(), NODE, 0).unwrap_err(),
+                Error::Grant("context_pack")
+            );
+        }
     }
 
     #[test]

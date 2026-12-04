@@ -1070,12 +1070,56 @@ impl Store {
     pub fn pin(&self, owner: &str, name: &str, digests: &[Digest]) -> Result<(), CasError> {
         check_name("pin owner", owner)?;
         check_name("pin name", name)?;
+        let _lock = self.lock_gc()?;
+        self.write_pin(owner, name, digests)
+    }
+
+    /// Add `digests` to `pins/<owner>/<name>`, beside what it already
+    /// names. The pin is read, unioned and replaced under one hold of the
+    /// pin/GC lock, so two writers at once never drop each other's
+    /// addition and no GC pass sees the pin half-written. A pin that is
+    /// not there yet names only `digests`; a line of it that is no digest
+    /// pins nothing, as [`Store::pinned`] reads it.
+    pub fn pin_add(&self, owner: &str, name: &str, digests: &[Digest]) -> Result<(), CasError> {
+        check_name("pin owner", owner)?;
+        check_name("pin name", name)?;
+        let _lock = self.lock_gc()?;
+        let path = self.root.join("pins").join(owner).join(name);
+        let mut all: BTreeSet<Digest> = BTreeSet::new();
+        let mut text = String::new();
+        match open_nofollow(&path).and_then(|mut file| {
+            if file.metadata()?.is_file() {
+                file.read_to_string(&mut text)?;
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+        }) {
+            Ok(()) => all.extend(text.lines().filter_map(|line| Digest::parse(line).ok())),
+            // Never pinned, or unpinned meanwhile: the addition is the pin.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CasError::NotPlain(path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                return Err(CasError::NotPlain(path));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        all.extend(digests.iter().cloned());
+        let all: Vec<Digest> = all.into_iter().collect();
+        self.write_pin(owner, name, &all)
+    }
+
+    /// `pins/<owner>/<name>` written whole, under a hold of the pin/GC
+    /// lock its caller took: staged beside it and renamed over it, so a
+    /// reader sees one list or the other, never half of one.
+    fn write_pin(&self, owner: &str, name: &str, digests: &[Digest]) -> Result<(), CasError> {
         let text = digests.iter().fold(String::new(), |mut text, digest| {
             text.push_str(&digest.to_string());
             text.push('\n');
             text
         });
-        let _lock = self.lock_gc()?;
         let directory = self.root.join("pins").join(owner);
         plain_dir(&directory)?;
         let (mut file, staged) = loop {
@@ -1096,10 +1140,17 @@ impl Store {
         Ok(())
     }
 
-    /// Remove `pins/<owner>/<name>`; a missing pin is no error.
+    /// Remove `pins/<owner>/<name>`; a missing pin is no error. Taken
+    /// under the pin/GC lock, as [`Store::pin`] and [`Store::pin_add`]
+    /// are: an unpin that landed between `pin_add`'s read of a pin and
+    /// its replacement would be undone by that replacement, and no GC
+    /// pass sees a pin half-removed. Never called while that lock is
+    /// already held (`spawn-cli`'s IPC pin writer holds it and writes the
+    /// pin file itself for the same reason).
     pub fn unpin(&self, owner: &str, name: &str) -> Result<(), CasError> {
         check_name("pin owner", owner)?;
         check_name("pin name", name)?;
+        let _lock = self.lock_gc()?;
         remove_missing_ok(&self.root.join("pins").join(owner).join(name))?;
         Ok(())
     }

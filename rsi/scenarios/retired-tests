@@ -1395,3 +1395,13 @@ verdict_out_is_an_existing_directory_exits_3
 version_flag_exits_zero
 watched_symlink_manifest_is_rejected_but_unwatched_symlink_is_not
 xid_tests::rust_xid_boundaries_match_the_rust_lexer
+#
+# Phase 2A (#495): a contracted task now goes to a node with its context pack
+# and its handoff is sealed from the returned commit, so neither refusal these
+# asserted holds any more. A contracted task missing its records is still
+# refused with nothing published or queued, by
+# a_contracted_task_missing_its_records_is_refused_with_nothing_published_or_queued;
+# a task sent back from a node takes a contract, by
+# a_task_sent_back_from_a_remote_node_takes_a_contract.
+agent_jobs::tests::a_contracted_task_is_refused_with_nothing_published_or_queued
+a_task_sent_back_from_a_remote_node_takes_no_contract

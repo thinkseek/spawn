@@ -61,6 +61,19 @@ impl HeldContract {
     }
 }
 
+/// An agent's sealed handoffs, newest first, and where the newest of them
+/// stands in the control log (0 when it has sealed none): what a resident's
+/// portable memory folds, and the generation a remote delivery carrying it
+/// is fenced on (Phase 2A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHandoffs {
+    /// The `session_seq` of the newest `task.reported` of its tasks that
+    /// holds a handoff, as `spawn_agent_handoff_gen` reads it.
+    pub latest_seq: i64,
+    /// Each handoff with its digest, newest first.
+    pub records: Vec<(Sha256, HandoffPacket)>,
+}
+
 /// A coordination record the log holds, found by its digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextRecord {
@@ -122,6 +135,24 @@ select e.kind -> 'detail' -> 'record' -> 'handoff'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
    and e.kind -> 'detail' -> 'record' ->> 'handoff_digest' = $1
  order by e.session_seq limit 1";
+
+/// The latest `$2` sealed handoffs of agent `$1`'s tasks, newest first, with
+/// the digest each `task.reported` names and where it stands in the control
+/// log: what a resident's portable memory folds, and the generation a
+/// remote delivery of it is fenced on (Phase 2A, `spawn_agent_handoff_gen`
+/// over the very same rows).
+const AGENT_HANDOFFS: &str = r"
+select e.kind -> 'detail' -> 'record' ->> 'handoff_digest',
+       e.kind -> 'detail' -> 'record' -> 'handoff',
+       e.session_seq
+  from mission_tasks k
+  join spawn_events e
+    on e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+   and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+   and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'handoff') = 'object'
+ where k.agent_id = $1
+ order by e.session_seq desc limit $2";
 
 /// Mission `$1`'s first source; null when it names none.
 const MISSION_SOURCE: &str = "select m.sources ->> 0 from mission_missions m where m.id = $1";
@@ -307,6 +338,49 @@ impl PostgresStore {
             )));
         }
         Ok(Some(record))
+    }
+
+    /// The latest `limit` handoffs sealed for agent `agent`'s tasks, newest
+    /// first, each with its digest, and where the newest of them stands in
+    /// the control log: what a resident's portable memory folds, and the
+    /// generation a remote delivery carrying that memory is fenced on
+    /// (Phase 2A). Both come from the one read, so the fence names the log
+    /// the memory was folded from. A handoff whose bytes do not rebuild to
+    /// the digest its record names is refused, so the memory holds the
+    /// packets sealed.
+    pub fn agent_sealed_handoffs(
+        &self,
+        agent: &str,
+        limit: usize,
+    ) -> Result<AgentHandoffs, StoreError> {
+        let limit = i64::try_from(limit)
+            .map_err(|error| StoreError::Backend(format!("a handoff limit: {error}")))?;
+        let rows = self.query(AGENT_HANDOFFS, &[&agent, &limit])?;
+        // Newest first: the first row's own place in the log, 0 when the
+        // agent has sealed none.
+        let latest_seq = rows.first().map_or(0, |row| row.get(2));
+        let records = rows
+            .iter()
+            .map(|row| {
+                let recorded: Option<String> = row.get(0);
+                let packet: HandoffPacket = parse("handoff", row.get(1))?;
+                let rebuilt = packet
+                    .digest()
+                    .map_err(|error| StoreError::Backend(format!("a recorded handoff: {error}")))?;
+                if recorded.as_deref() != Some(rebuilt.to_string().as_str()) {
+                    return Err(StoreError::Backend(format!(
+                        "task {}'s handoff recorded as {} rebuilds as {rebuilt}",
+                        packet.task,
+                        recorded.unwrap_or_default()
+                    )));
+                }
+                Ok((rebuilt, packet))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(AgentHandoffs {
+            latest_seq,
+            records,
+        })
     }
 
     /// Mission `mission`'s first source, none when it names none: what a

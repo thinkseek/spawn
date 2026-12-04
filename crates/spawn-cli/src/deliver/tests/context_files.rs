@@ -9,10 +9,11 @@
 //! `start_hook.rs`). The records of a closed task are unpinned once their
 //! pin has aged.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use spawn_core::command::CommandAction;
-use spawn_core::coord::{Canonical, Invariant, Sha256};
+use spawn_core::coord::{Canonical, ContextBundle, Invariant, Sha256};
 use spawn_core::mission::TaskState;
 use spawn_postgres::HeldContract;
 
@@ -48,12 +49,26 @@ pub(super) fn store(scratch: &Scratch) -> ContextCas {
     ContextCas::new(spawn_cas::Store::open(scratch.0.join("cas")).expect("a store"))
 }
 
+/// A bundle of the mission `mission` naming nothing (`tag`, its goal, makes
+/// each its own).
+pub(super) fn bundle(mission: i64, tag: &str) -> ContextBundle {
+    ContextBundle {
+        mission,
+        through_event: 0,
+        goal: Sha256::of(tag.as_bytes()),
+        invariants: BTreeSet::new(),
+        facts: BTreeSet::new(),
+        decisions: BTreeSet::new(),
+        siblings: BTreeSet::new(),
+    }
+}
+
 /// The golden contract for `task`, its bundle and protected list (`tag`
 /// makes each task's its own) put in `cas`.
 pub(super) fn stored(cas: &ContextCas, task: i64, tag: &str) -> HeldContract {
     let mut held = held(task, None);
     held.contract.context.bundle = cas
-        .put_bytes(format!("spawn-context-v1\n{{\"bundle\":\"{tag}\"}}").as_bytes())
+        .put(&bundle(held.contract.mission, tag))
         .expect("put the bundle");
     let list = cas
         .put_bytes(format!("# {tag}\nweb/public/\n").as_bytes())
@@ -83,7 +98,7 @@ fn the_contract_and_every_record_it_names_are_written_into_the_workspace() {
     let row = contracted(612, TaskState::Delivered, held.clone());
     let workspace = scratch.0.join("agent_worker_612");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    materialize(&workspace, &row, &cas).expect("written");
+    materialize(&workspace, &row, &cas, None).expect("written");
     let contract = std::fs::read(workspace.join(CONTRACT_FILE)).expect("contract.json");
     assert_eq!(
         Sha256::of(&contract),
@@ -106,14 +121,14 @@ fn the_contract_and_every_record_it_names_are_written_into_the_workspace() {
     };
     let before = modified();
     std::thread::sleep(Duration::from_millis(20));
-    materialize(&workspace, &row, &cas).expect("again");
+    materialize(&workspace, &row, &cas, None).expect("again");
     assert_eq!(before, modified());
     // A symlink the worker put in place is replaced, never followed.
     let outside = scratch.0.join("outside");
     std::fs::write(&outside, b"keep").expect("outside");
     std::fs::remove_file(workspace.join(CONTRACT_FILE)).expect("removed");
     std::os::unix::fs::symlink(&outside, workspace.join(CONTRACT_FILE)).expect("symlink");
-    materialize(&workspace, &row, &cas).expect("replaced");
+    materialize(&workspace, &row, &cas, None).expect("replaced");
     assert_eq!(std::fs::read(&outside).expect("outside"), b"keep");
     assert_eq!(
         std::fs::read(workspace.join(CONTRACT_FILE)).expect("contract"),
@@ -133,7 +148,8 @@ fn a_forged_contract_or_a_record_the_store_lacks_writes_nothing() {
         materialize(
             &workspace,
             &contracted(612, TaskState::Delivered, forged),
-            &cas
+            &cas,
+            None
         )
         .is_err()
     );
@@ -142,7 +158,8 @@ fn a_forged_contract_or_a_record_the_store_lacks_writes_nothing() {
         materialize(
             &workspace,
             &contracted(613, TaskState::Delivered, other),
-            &cas
+            &cas,
+            None
         )
         .is_err()
     );
@@ -151,6 +168,7 @@ fn a_forged_contract_or_a_record_the_store_lacks_writes_nothing() {
         &workspace,
         &contracted(612, TaskState::Delivered, held(612, None)),
         &cas,
+        None,
     );
     assert!(
         matches!(&missing, Err(why) if why.contains("does not hold")),
@@ -181,7 +199,7 @@ fn a_queued_task_never_writes_over_the_context_of_the_task_its_resident_holds() 
     let workspace = scratch.0.join(&delivered.agent_id);
     std::fs::create_dir_all(&workspace).expect("a workspace");
     let both = work(vec![delivered.clone(), queued.clone()]);
-    assert!(write_held(&both, &bare(&scratch.0), Ok(&cas)).is_empty());
+    assert!(write_held(None, &both, &bare(&scratch.0), Ok(&cas)).is_empty());
     assert_eq!(
         contract_in(&workspace),
         held_a.digest,
@@ -200,6 +218,7 @@ fn a_queued_task_never_writes_over_the_context_of_the_task_its_resident_holds() 
         task: Some(2),
     };
     let line = prepare(
+        None,
         &both,
         order.task,
         &mut order.action,
@@ -222,6 +241,7 @@ fn a_queued_task_never_writes_over_the_context_of_the_task_its_resident_holds() 
     let mut second = delivered;
     second.id = 3;
     let lines = write_held(
+        None,
         &work(vec![second, contracted(1, TaskState::Revise, held_a)]),
         &bare(&scratch.0),
         Ok(&cas),
@@ -254,6 +274,7 @@ fn a_context_that_cannot_be_written_holds_the_delivery() {
         task: Some(7),
     };
     let held_back = prepare(
+        None,
         &work(vec![row]),
         order.task,
         &mut order.action,
@@ -267,6 +288,7 @@ fn a_context_that_cannot_be_written_holds_the_delivery() {
         "the order is left as it was: it is not sent this pass"
     );
     let no_store = prepare(
+        None,
         &work(vec![contracted(
             7,
             TaskState::Assigned,
@@ -336,9 +358,15 @@ fn a_start_into_a_workspace_not_yet_mounted_waits_for_a_record_the_store_lacks()
     // The golden contract names a bundle and a list this store lacks.
     let lacking = work(vec![contracted(7, TaskState::Assigned, held(7, None))]);
     let mut action = start("brief");
-    let held_back = prepare(&lacking, Some(7), &mut action, 0, &Mount::Absent, || {
-        Ok(store(&scratch))
-    });
+    let held_back = prepare(
+        None,
+        &lacking,
+        Some(7),
+        &mut action,
+        0,
+        &Mount::Absent,
+        || Ok(store(&scratch)),
+    );
     assert!(
         matches!(&held_back, Err(why) if why.contains("does not hold")),
         "{held_back:?}"
@@ -348,6 +376,7 @@ fn a_start_into_a_workspace_not_yet_mounted_waits_for_a_record_the_store_lacks()
     // Every record held: it goes; its start hook writes them once mounted.
     let whole = stored(&cas, 7, "seven");
     let line = prepare(
+        None,
         &work(vec![contracted(7, TaskState::Assigned, whole.clone())]),
         Some(7),
         &mut action,
