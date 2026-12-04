@@ -65,6 +65,61 @@
 //!   gating of the mission that does not name it (an accepted gate judged
 //!   every scenario on the base; a rejection may come before the base, so
 //!   it clears nothing).
+//! - `source_main_red`, the source path, key
+//!   `source_main_red:<source>:<the ledger episode's since_ms>`: at a
+//!   reading (every `SPAWN_ALERT_CHECK_SECS`), the `mission_source_reds`
+//!   ledger lists a source whose main is red on a gate scenario (the
+//!   integrator's believed `MainRed`: the gate failed on `Class::Work`, no
+//!   connection/database fault, no crash, and the probe found no green
+//!   main). This is the blind spot closed after main stayed red on
+//!   `check-tests.sh` for 69.5 h while every candidate verdict was recorded
+//!   `host_fault` and no alert named the red main: the ledger row already
+//!   existed, only its surface was missing. The text names the scenario,
+//!   how long the episode has lasted (`since_ms`, preserved by the fold
+//!   across later red probes that move the commit/scenario/failures), the
+//!   exact failing-test count and the first three test names (the store
+//!   bounds the names to five; failure messages are never dumped). Fires at
+//!   the first reading after the row appears — within one check pass — with
+//!   no threshold and no env knob; a moved commit/scenario/failure set
+//!   updates the same alert in place; clears at the reading whose ledger no
+//!   longer lists the exact episode key: the row is gone
+//!   (`source.main_green` deletes the matching source+scenario row, or the
+//!   row is otherwise gone), or a same-source new episode with a new
+//!   `since_ms` replaces the stale open key in the same pass — the path
+//!   that matters after a restart or failed read tick missed the green
+//!   pass. Reconciliation is by the full `kind:source:since_ms` key, not by
+//!   source alone, so the old critical alert clears instead of stacking
+//!   beside the new one. A key the owner judged is not re-fired for the
+//!   same episode; a later green-and-red is a new `since_ms` key.
+//! - `host_fault_streak`, `mission #<id>`, key
+//!   `host_fault_streak:<mission>:<the run's first task.gated event id>`:
+//!   at a reading, a mission's current trailing run of consecutive
+//!   `task.gated` `host_fault` verdicts (any other verdict breaks the run)
+//!   has reached `Settings.host_fault_streak` (fixed default 5, injected at
+//!   the configuration boundary; deliberately no `SPAWN_ALERT_*` env
+//!   reader, ADR-013). The red-main path records each verdict as
+//!   `host_fault` with evidence `main_red` and increments no mission
+//!   counter: `HALT_AFTER = 3` in `integrate.rs` applies only to
+//!   consecutive `gate_rejections`/`gate_aborts` (the `mission_halted`
+//!   path), plain `gate_host_faults` "counts toward no halt"
+//!   (`sql/schema.sql`) and only drives doubling backoff plus one
+//!   supervisor escalation at `HOST_FAULT_ESCALATE_AT = 2`, and a
+//!   self-disagreeing base alerts once at `BASE_DISAGREES_ALERT_AT = 3`;
+//!   the `main_red` path advances neither counter and escalates not at
+//!   all, so the 19-verdict, 69.5 h incident produced no `mission_halted`
+//!   and no streak alert. The fixed threshold 5 sits above transient 1-4
+//!   verdict blips and both existing escalation points. Mission level gives
+//!   exactly one backstop alert per run (task level would storm when one
+//!   red main spins many tasks; the shared root cause is already named once
+//!   per source by `source_main_red`); the text carries the count, the
+//!   `main_reds`/`other_host_faults` split, the run's start and span and
+//!   the distinct task ids in evidence, and cross-references
+//!   `source_main_red` only when `main_reds > 0` — a pure other-fault run
+//!   points at the gate logs and host-fault records instead. Count growth
+//!   updates the same key in place; a breaking verdict, the mission
+//!   closing, or the run leaving the reading clears it. A run the owner
+//!   judged under its stable key is not re-fired; the next run has a new
+//!   first-event key.
 //! - `validator_defect`: a validator (a regression) that fails on the base
 //!   too, run again in the gate (scripts/rsi/gate.sh, "Three classes of a
 //!   failing regression"), in either of two records, each its own alert
@@ -447,6 +502,7 @@ mod databases;
 mod defects;
 mod guardrails;
 mod host;
+mod host_fault_streaks;
 mod integrator;
 mod messages;
 mod missions;
@@ -459,6 +515,7 @@ mod record;
 mod scrub;
 mod server_errors;
 mod settings;
+mod source_reds;
 mod sources;
 mod start;
 mod state;

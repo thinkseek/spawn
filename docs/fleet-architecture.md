@@ -1870,6 +1870,104 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   (below, "Messages"). Each fires once per
   occurrence and clears with the record or reading that cleared it; a
   threshold of `0` disables its check.
+- **Red-main blind-spot closure (2026-12-04).** Two reading-borne kinds
+  close the stall class where the factory keeps running but no candidate
+  can receive a verdict and the alert stream stays silent. Both are always
+  on Home (`CRITICAL_ALERT_KINDS`) with EN/ZH titles.
+  - `source_main_red` (subject the source path, key
+    `source_main_red:<source>:<mission_source_reds.since_ms>`): at every
+    `SPAWN_ALERT_CHECK_SECS` reading the store's `SOURCE_REDS` read returns
+    the `mission_source_reds` ledger — one row per source whose main is red
+    on a gate scenario, written by the integrator's believed `MainRed`
+    path (a `Class::Work` failure set, no connection/database fault, no
+    crash, and the probe finding no green main) and deleted by
+    `source.main_green`. The fold keeps the first record's `since_ms` and
+    `event` for the whole episode while later red probes move `main`,
+    `scenario`, `failures` and `red_ms`, so the key is stable across
+    restarts and updates. The text names the scenario, the episode's
+    duration (`idle_words(since_ms .. now)`), the exact
+    `failure_count` and the first three test names (the SQL bounds
+    `failure_names` to five; failure messages are never surfaced); evidence
+    carries the full bounded names, distinct classes, the task list and the
+    missions whose `sources` array names the source. It fires at the first
+    reading after the row appears (within one 30 s pass) with no threshold
+    and no environment knob; a moved episode records one `alert.updated`
+    in place. Reconciliation is by the full episode key
+    `source_main_red:<source>:<since_ms>` (not the source path alone): the
+    reading whose ledger no longer lists that exact key clears the open
+    row — the row is gone on `source.main_green` (matching source and
+    scenario) or otherwise deleted, or a same-source new episode with a
+    fresh `since_ms` replaces the stale open key in the same pass. The
+    latter is the restart / failed-read-tick path that misses the green
+    reading: key-based clearing removes the old critical alert while the
+    new episode fires, instead of stacking two alerts for one source. A key
+    the owner judged is not re-fired for the same episode; a later
+    green-and-red is a new `since_ms` key. This is the alert the 69.5 h
+    `check-tests.sh` red-main incident lacked: the ledger row with 21
+    failures existed the whole time and only its surface was missing.
+  - `host_fault_streak` (subject `mission #<id>`, key
+    `host_fault_streak:<mission>:<the run's first task.gated event id>`):
+    the store's `HOST_FAULT_STREAKS` read reconstructs, per mission, the
+    maximal trailing run of consecutive `task.gated` `host_fault`
+    verdicts from `spawn_events` (a running segment counter breaks the run
+    on any other verdict; only `open`/`active` missions are returned) with
+    exact `count`, `first_event`/`last_event`, `first_ms`/`last_ms`, the
+    `main_reds` vs `other_host_faults` split and the distinct task ids. The
+    step fires once per run when `count >= Settings.host_fault_streak`, a
+    fixed injected default of **5** (`DEFAULT_HOST_FAULT_STREAK` in
+    `alerts/settings.rs`; deliberately no `SPAWN_ALERT_*` env reader, per
+    ADR-013 and the cut-config direction — tests inject other values
+    through the `Settings` literal). Mission level is the chosen granularity
+    rather than task level: the red source is one shared root cause already
+    named once per source by `source_main_red`, and one red main can spin
+    many tasks across missions, so task-level alerts would storm. The
+    threshold of **5** sits above transient 1-4 host-fault blips and above
+    the two existing host-fault escalation points — the one-time supervisor
+    escalation at `HOST_FAULT_ESCALATE_AT = 2` and the `base_disagrees`
+    alert at `BASE_DISAGREES_ALERT_AT = 3` — but well below the incident's
+    19-verdict main-red run. The halt rule is a different stream:
+    `HALT_AFTER = 3` in `crates/spawn-cli/src/integrate.rs` applies only to
+    consecutive `gate_rejections`/`gate_aborts`, which raise
+    `mission_halted`; plain `gate_host_faults` "counts toward no halt"
+    (`crates/spawn-postgres/sql/schema.sql`) and only drives doubling
+    backoff plus the escalation above. The incident's
+    `evidence: "main_red"` verdicts are recorded as `host_fault` with
+    `backoff_ms: 0` and `escalate: false` and increment no counter and
+    escalate not at all; at the measured ~3.7 h cadence the fifth verdict
+    lands around 15 h instead of the nineteenth at ~69.5 h. The alert text
+    cross-references `source_main_red` only when the run's `main_reds`
+    split is positive; a pure other-fault run (for example five
+    `cannot_judge` or database-crash verdicts) instead points at the gate
+    logs and the host-fault verdict records, because no red-main alert
+    exists for that run. The SQL read applies the `open`/`active` mission
+    filter inside the `gated` CTE (before windowing) and orders the bounded
+    failure names and the distinct classes with `WITH ORDINALITY`, so the
+    first-five name slice and the class list are deterministic across
+    reads. Count growth updates the same key in place; a breaking verdict,
+    mission close or run leaving the reading clears it; a judged run key is
+    not re-fired and the next run has a new first-event key. The web causal
+    trace classifies `source_main_red` as `main_red` and
+    `host_fault_streak` as `holding` (the `/host/` regex fallback would
+    otherwise read the streak as a transient flake).
+  - Investigation of `SPAWN_ALERT_CONTROLLER_BEHIND_SECS` /
+    `SPAWN_ALERT_MISSION_IDLE_SECS` after the ~20-minute controller-behind
+    episode in the same window: both variables are real, read once in
+    `Settings::from_env` (defaults 1800 s and 900 s) and drive fully wired
+    kinds (`controller_behind` in `alerts/integrator.rs`,
+    `mission_idle` in `alerts/missions.rs`); there is no config-only reader
+    gap. The episode produced no `controller_behind` because 20 min is
+    below the 30 min bound and the watch additionally requires continuous
+    readings with a fold `reported` task on an open/active, non-halted
+    gated mission plus genuine descendant-commit lag tracked by
+    `behind_since` first-reading persistence (a loop restart restarts the
+    bound). `mission_idle` cannot arm during a red-main loop: every
+    main-red `host_fault` is a no-state-change record, so the task stays
+    `reported` and counts as in work (the idle watch requires a backlog
+    mission with no task in work since its last task ended); the three
+    `mission_halted` episodes in the stream were separate halt/resume
+    cycles. No small code fix was warranted; the actual blind spot — no
+    alert keyed on `mission_source_reds` or on the literal host-fault run —
+    is closed by the two kinds above.
 - **Only later evidence clears (objective 050).** An alert clears only on
   evidence that comes after what fired it, at the loop's first start and
   after any restart: a record-borne clear on a control record (or, for

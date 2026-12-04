@@ -1111,9 +1111,14 @@ fn the_alert_placement_lists_are_consistent() {
             "{critical} cannot be both always-action and noisy"
         );
     }
-    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 38);
-    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 15);
+    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 40);
+    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 17);
     assert_eq!(super::actions::NOISY_ALERT_KINDS.len(), 7);
+    // The red-main blind-spot closure (2026-12-04) places both new kinds
+    // always-on Home: a red source main and its host-fault streak are
+    // owner-actionable factory stalls, not log-only noise.
+    assert!(super::actions::CRITICAL_ALERT_KINDS.contains(&"source_main_red"));
+    assert!(super::actions::CRITICAL_ALERT_KINDS.contains(&"host_fault_streak"));
 }
 
 // ---------------------------------------------------------------------------

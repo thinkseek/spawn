@@ -53,6 +53,7 @@ fn settings() -> Settings {
         reported_stall_ms: 7_800_000,
         server_error_quiet_ms: 1_800_000,
         server_error_log: None,
+        host_fault_streak: super::settings::DEFAULT_HOST_FAULT_STREAK,
     }
 }
 
@@ -4117,6 +4118,10 @@ mod archive_failed;
 mod restarts;
 
 mod server_errors;
+
+mod host_fault_streaks;
+
+mod source_reds;
 
 mod stalls;
 
