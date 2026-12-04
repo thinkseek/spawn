@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use spawn_cas::{
@@ -693,65 +693,59 @@ fn put_or_repair_bytes_repairs_oversized_corrupt_file_via_bounded_probe() {
     assert!(!stored_dedup);
 }
 
-/// Decode the Linux `st_dev` encoding (`new_encode_dev`, as returned by
-/// `MetadataExt::dev()`) into `(major, minor)` the way `/proc/locks` prints
-/// the kernel-internal device as hex `major:minor`: major in bits 8..19,
-/// minor low byte in bits 0..7 and minor high bits at bits 8..19 of
-/// `(dev >> 12)` (kernel `new_decode_dev`).
-fn linux_dev_major_minor(dev: u64) -> (u64, u64) {
-    let major = (dev >> 8) & 0x0fff;
-    let minor = (dev & 0x00ff) | ((dev >> 12) & 0xfff00);
-    (major, minor)
+/// Deterministic rendezvous proving a contender thread has reached
+/// `Store::lock_object_repair()`'s blocking `flock` on `<cas>/.repair.lock`.
+///
+/// The previous instrument polled the GLOBAL `/proc/locks` for a `->` waiter
+/// line matched by raw `(st_dev, ino)`. That view is not a reliable test
+/// oracle under the gate's bubblewrap shape (`--unshare-pid --proc /proc`):
+/// the fresh procfs/PID namespace can filter the lock list until it reads
+/// empty even while a lock is genuinely held, and the device token is
+/// filesystem-dependent (btrfs/tmpfs anonymous devices report `major 0`,
+/// e.g. raw `st_dev=37` decodes to `0:37`). The rendezvous below is
+/// process-local and path-exact: it inspects this process's own task syscall
+/// entries (the same mechanism the two-waiter `publish` race already uses),
+/// so it is independent of the global `/proc/locks` view and of the backing
+/// filesystem's device encoding.
+#[cfg(target_os = "linux")]
+fn wait_for_repair_lock_rendezvous(lock_path: &Path, timeout: Duration) {
+    wait_for_repair_lock_syscall_waiters(lock_path, timeout, 1);
 }
 
-/// Poll `/proc/locks` (5 ms interval, up to `timeout`) for a blocked FLOCK
-/// waiter (`->` line) parked on the lock file identified by `(dev, ino)`.
-/// This is the deterministic rendezvous proving a reader thread is blocked
-/// inside `Store::lock_object_repair()`'s `flock` before the test performs
-/// the racing repair rename.
-fn repair_lock_waiter_count(dev: u64, ino: u64) -> usize {
-    let (major, minor) = linux_dev_major_minor(dev);
-    let Ok(text) = fs::read_to_string("/proc/locks") else {
-        return 0;
-    };
-    text.lines()
-        .filter(|line| line.contains("->"))
-        .filter(|line| {
-            line.split_whitespace().any(|token| {
-                let parts: Vec<&str> = token.split(':').collect();
-                if parts.len() != 3 {
-                    return false;
-                }
-                let Ok(token_ino) = parts[2].parse::<u64>() else {
-                    return false;
-                };
-                let Ok(token_major) = u64::from_str_radix(parts[0], 16) else {
-                    return false;
-                };
-                let Ok(token_minor) = u64::from_str_radix(parts[1], 16) else {
-                    return false;
-                };
-                token_ino == ino && token_major == major && token_minor == minor
-            })
-        })
-        .count()
+/// Non-Linux fallback for the rendezvous. The gate and CI run Linux; on other
+/// Unix hosts the channel block/release assertions at every call site still
+/// pin the serialization property, and this only gives the contender a bounded
+/// settle window before those observations.
+#[cfg(not(target_os = "linux"))]
+fn wait_for_repair_lock_rendezvous(lock_path: &Path, timeout: Duration) {
+    let _ = (lock_path, timeout);
+    std::thread::sleep(Duration::from_millis(250));
 }
 
-fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if repair_lock_waiter_count(dev, ino) >= 1 {
-            return;
+/// After the rendezvous confirms the contender is parked in the repair
+/// flock, its completion channel must stay silent for `grace`: a thread
+/// blocked on the lock cannot finish while the test thread still holds it.
+/// A contender that never blocked (genuinely broken product locking) either
+/// fails the rendezvous first or trips this assertion.
+fn assert_repair_contender_still_blocked(done: &mpsc::Receiver<()>, grace: Duration) {
+    match done.recv_timeout(grace) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Ok(()) => {
+            panic!("repair-lock contender completed while the test still held the repair lock")
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for a /proc/locks repair-lock waiter \
-             (dev={dev} ino={ino}); observed={}; /proc/locks:\n{}",
-            repair_lock_waiter_count(dev, ino),
-            fs::read_to_string("/proc/locks").unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(5));
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+            "repair-lock contender's completion channel disconnected before release \
+             (the contender thread panicked?)"
+        ),
     }
+}
+
+/// After the test releases the holder lock, the parked contender must finish
+/// promptly; the bound turns a product deadlock into a bounded test failure
+/// instead of hanging the whole test binary.
+fn assert_repair_contender_completed(done: &mpsc::Receiver<()>, bound: Duration) {
+    done.recv_timeout(bound)
+        .expect("repair-lock contender completed within the bound after the lock was released");
 }
 
 #[cfg(target_os = "linux")]
@@ -809,13 +803,13 @@ fn wait_for_repair_lock_syscall_waiters(lock_path: &Path, timeout: Duration, min
 /// PR#399 R5 P1-2: the damage-removal path must unlink only the exact inode
 /// it read. Deterministic race: the test holds `<cas>/.repair.lock` and parks
 /// a `read_with(D, OnDamage::Remove)` reader inside the repair-lock acquire
-/// (rendezvous observed via the `/proc/locks` `->` waiter line). While the
-/// reader is parked — after it opened and hashed the OLD corrupt inode and
-/// captured its `(dev, ino)` — the test atomically renames a verified
-/// replacement over the object path (the repair-winner install). Releasing
-/// the test lock lets the reader run its identity guard: the replacement
-/// inode differs, so the reader must NOT unlink it; the original Mismatch
-/// error is returned and the replacement reads back exactly.
+/// (rendezvous observed through the process-local `/proc/self/task` flock
+/// syscall oracle). While the reader is parked — after it opened and hashed
+/// the OLD corrupt inode and captured its `(dev, ino)` — the test atomically
+/// renames a verified replacement over the object path (the repair-winner
+/// install). Releasing the test lock lets the reader run its identity guard:
+/// the replacement inode differs, so the reader must NOT unlink it; the
+/// original Mismatch error is returned and the replacement reads back exactly.
 #[test]
 fn read_with_remove_identity_guard_keeps_racing_repair_replacement() {
     let scratch = Scratch::new("r5-inode-guard-race");
@@ -855,18 +849,20 @@ fn read_with_remove_identity_guard_keeps_racing_repair_replacement() {
         .open(&lock_path)
         .expect("open test repair lock");
     test_lock.lock().expect("test holds exclusive repair lock");
-    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
-    let lock_dev = lock_meta.dev();
-    let lock_ino = lock_meta.ino();
 
     // Spawn the stale Remove reader. It opens/hashes the corrupt old inode,
     // then blocks in `lock_object_repair`'s flock behind the test lock.
     let reader_store = Arc::clone(&store);
     let reader_digest = digest.clone();
-    let reader =
-        std::thread::spawn(move || reader_store.read_with(&reader_digest, OnDamage::Remove));
+    let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let outcome = reader_store.read_with(&reader_digest, OnDamage::Remove);
+        let _ = reader_done_tx.send(());
+        outcome
+    });
 
-    wait_for_repair_lock_waiter(lock_dev, lock_ino, Duration::from_secs(15));
+    wait_for_repair_lock_rendezvous(&lock_path, Duration::from_secs(15));
+    assert_repair_contender_still_blocked(&reader_done_rx, Duration::from_millis(250));
 
     // The reader is parked after capturing the OLD object identity. Perform
     // the repair-winner atomic install: stage the verified payload and
@@ -901,6 +897,7 @@ fn read_with_remove_identity_guard_keeps_racing_repair_replacement() {
     // Release the test lock: the parked reader acquires it and runs the
     // identity-guarded removal. It must return the original Mismatch.
     drop(test_lock);
+    assert_repair_contender_completed(&reader_done_rx, Duration::from_secs(20));
     let reader_result = reader.join().expect("reader thread joined");
     assert!(
         matches!(reader_result, Err(CasError::Mismatch { .. })),
@@ -928,8 +925,9 @@ fn read_with_remove_identity_guard_keeps_racing_repair_replacement() {
 /// `put_or_repair_bytes`'s repair install. Deterministic race: the test
 /// thread holds the exclusive repair lock; a `commit` thread verifies its
 /// staged bytes and then parks in the repair flock (rendezvous observed via
-/// the `/proc/locks` waiter line); releasing the test lock lets the commit
-/// rename the staged object into place and read it back verified.
+/// the process-local `/proc/self/task` flock-syscall oracle); releasing the
+/// test lock lets the commit rename the staged object into place and read it
+/// back verified.
 #[test]
 fn commit_serializes_behind_repair_lock() {
     let scratch = Scratch::new("r6-1-commit-repair-lock");
@@ -958,17 +956,19 @@ fn commit_serializes_behind_repair_lock() {
         .open(&lock_path)
         .expect("open test repair lock");
     test_lock.lock().expect("test holds exclusive repair lock");
-    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
-    let lock_dev = lock_meta.dev();
-    let lock_ino = lock_meta.ino();
 
     let commit_store = Arc::clone(&store);
     let commit_path = staged_path.clone();
     let commit_digest = digest.clone();
-    let committer =
-        std::thread::spawn(move || commit_store.commit(NS_DATA, &commit_path, &commit_digest));
+    let (commit_done_tx, commit_done_rx) = mpsc::channel::<()>();
+    let committer = std::thread::spawn(move || {
+        let outcome = commit_store.commit(NS_DATA, &commit_path, &commit_digest);
+        let _ = commit_done_tx.send(());
+        outcome
+    });
 
-    wait_for_repair_lock_waiter(lock_dev, lock_ino, Duration::from_secs(15));
+    wait_for_repair_lock_rendezvous(&lock_path, Duration::from_secs(15));
+    assert_repair_contender_still_blocked(&commit_done_rx, Duration::from_millis(250));
 
     // The committer verified the staged bytes and is parked before the
     // rename; the staged file is still present in `tmp/`.
@@ -978,6 +978,7 @@ fn commit_serializes_behind_repair_lock() {
     );
 
     drop(test_lock);
+    assert_repair_contender_completed(&commit_done_rx, Duration::from_secs(20));
     let commit_outcome = committer.join().expect("committer thread joined");
     let target = commit_outcome.expect("commit installs after the repair lock is released");
     assert_eq!(target, store.object_path(&digest));
@@ -1042,17 +1043,18 @@ fn read_with_bounded_fd_liveness_and_rename_race() {
         .open(&lock_path)
         .expect("open test repair lock");
     test_lock.lock().expect("test holds exclusive repair lock");
-    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
-    let lock_dev = lock_meta.dev();
-    let lock_ino = lock_meta.ino();
 
     let reader_store = Arc::clone(&store);
     let reader_digest = digest.clone();
+    let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
     let reader = std::thread::spawn(move || {
-        reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len)
+        let outcome = reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len);
+        let _ = reader_done_tx.send(());
+        outcome
     });
 
-    wait_for_repair_lock_waiter(lock_dev, lock_ino, Duration::from_secs(15));
+    wait_for_repair_lock_rendezvous(&lock_path, Duration::from_secs(15));
+    assert_repair_contender_still_blocked(&reader_done_rx, Duration::from_millis(250));
 
     // FD-liveness assertion: the parked reader must still have an open fd
     // whose underlying inode is the corrupt old object inode. `/proc/self/fd`
@@ -1103,6 +1105,7 @@ fn read_with_bounded_fd_liveness_and_rename_race() {
     // the identity guard against the NEW inode, so it must not unlink the
     // replacement and must return the original Mismatch.
     drop(test_lock);
+    assert_repair_contender_completed(&reader_done_rx, Duration::from_secs(20));
     let reader_result = reader.join().expect("reader thread joined");
     assert!(
         matches!(reader_result, Err(CasError::Mismatch { .. })),
@@ -1205,13 +1208,17 @@ fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
         .open(&lock_path)
         .expect("open test repair lock");
     test_lock.lock().expect("test holds exclusive repair lock");
-    let lock_meta = fs::metadata(&lock_path).expect("lock meta");
 
     let reader_store = Arc::clone(&store);
     let reader_digest = digest.clone();
-    let reader =
-        std::thread::spawn(move || reader_store.stream_blob(&reader_digest, &mut io::sink()));
-    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+    let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let outcome = reader_store.stream_blob(&reader_digest, &mut io::sink());
+        let _ = reader_done_tx.send(());
+        outcome
+    });
+    wait_for_repair_lock_rendezvous(&lock_path, Duration::from_secs(15));
+    assert_repair_contender_still_blocked(&reader_done_rx, Duration::from_millis(250));
 
     let replacement = original.clone();
     let (mut staged_file, staged_path) = store
@@ -1237,6 +1244,7 @@ fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
     assert_ne!(old_identity, new_identity);
 
     drop(test_lock);
+    assert_repair_contender_completed(&reader_done_rx, Duration::from_secs(20));
     let result = reader.join().expect("reader thread joined");
     assert!(
         matches!(result, Err(CasError::Mismatch { .. })),
@@ -1301,32 +1309,46 @@ fn publish_serializes_with_stale_remove() {
         .open(&lock_path)
         .expect("open test repair lock");
     test_lock.lock().expect("hold test repair lock");
-    let lock_meta = fs::metadata(&lock_path).expect("lock metadata");
+
+    // One completion signal per contender on a shared channel; the channel
+    // assertions prove neither finishes while the holder lock is held and
+    // both finish promptly after release.
+    let (contender_done_tx, contender_done_rx) = mpsc::channel::<()>();
 
     let reader_store = Arc::clone(&store);
     let reader_digest = digest.clone();
     let max_len = u64::try_from(payload.len()).expect("payload length");
+    let reader_done = contender_done_tx.clone();
     let reader = std::thread::spawn(move || {
-        reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len)
+        let outcome = reader_store.read_with_bounded(&reader_digest, OnDamage::Remove, max_len);
+        let _ = reader_done.send(());
+        outcome
     });
-    wait_for_repair_lock_waiter(lock_meta.dev(), lock_meta.ino(), Duration::from_secs(15));
+    // Rendezvous the stale reader BEFORE the pathname removal below: it has
+    // opened/hashed the old inode and is parked in the repair flock.
+    wait_for_repair_lock_rendezvous(&lock_path, Duration::from_secs(15));
 
     // Simulate the old GC/publish window: the stale reader still pins the old
     // inode, while its pathname is removed before the replacement hard-link.
     fs::remove_file(&object_path).expect("remove old pathname under test lock");
     let publisher_store = Arc::clone(&store);
     let (staged_path, staged_file, verified) = stage_verified_publish(&store, &payload);
+    let publisher_done = contender_done_tx.clone();
     let publisher = std::thread::spawn(move || -> Result<(), CasError> {
-        publisher_store.publish(&staged_path, &staged_file, &verified)?;
-        Ok(())
+        let outcome = publisher_store.publish(&staged_path, &staged_file, &verified);
+        let _ = publisher_done.send(());
+        outcome.map(|_| ())
     });
     wait_for_repair_lock_syscall_waiters(&lock_path, Duration::from_secs(15), 2);
+    assert_repair_contender_still_blocked(&contender_done_rx, Duration::from_millis(250));
     assert!(
         !object_path.exists(),
         "publish must not hard-link while blocked on the repair lock"
     );
 
     drop(test_lock);
+    assert_repair_contender_completed(&contender_done_rx, Duration::from_secs(20));
+    assert_repair_contender_completed(&contender_done_rx, Duration::from_secs(20));
     publisher
         .join()
         .expect("publisher thread joined")
