@@ -29,7 +29,11 @@ import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
-import { isDeviceTokenFormat, sessionRoleForVerifiedSession } from "./deviceAuth";
+import {
+  isDeviceTokenFormat,
+  sessionRoleForVerifiedSession,
+  shouldClearBearerAfterAutoBind,
+} from "./deviceAuth";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   authStateFromProbe,
@@ -529,6 +533,13 @@ function DashboardShell({
   const openMaster = useCallback(() => setMasterOpen(true), []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
+  const shellMountedRef = useRef(true);
+  useEffect(() => {
+    shellMountedRef.current = true;
+    return () => {
+      shellMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const bump = () => {
@@ -565,23 +576,24 @@ function DashboardShell({
         autoBindAttemptedForTokenRef.current !== currentBearer
       ) {
         autoBindAttemptedForTokenRef.current = currentBearer;
+        const epochBeforeBind = getAuthEpoch();
         const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(
           () => null,
         );
+        // Only once the browser has sent the cookie back, and only if the
+        // bound bearer is still active with no concurrent auth-epoch swap
+        // (`bindCurrentDeviceCookie` advances the auth epoch by 1 on `bound`).
         if (
-          cancelled ||
-          controller.signal.aborted ||
-          getAuthEpoch() !== requestEpoch ||
-          !bind
+          shellMountedRef.current &&
+          shouldClearBearerAfterAutoBind(
+            bind,
+            currentBearer,
+            getServeToken(),
+            epochBeforeBind,
+            getAuthEpoch(),
+          )
         ) {
-          return;
-        }
-        // Only once the browser has sent the cookie back: a browser that
-        // keeps none goes on with its saved device token.
-        if (bind.kind === "bound") {
           setServeToken(null, { keepLive: true });
-          setAuthSessionState(null);
-          setSessionRefreshSeq((n) => n + 1);
         }
       }
     };

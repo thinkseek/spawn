@@ -15,10 +15,18 @@ import {
   revokeDeviceWithFetch,
   sessionRoleForVerifiedSession,
   sessionRoleFromAuthSession,
+  shouldClearBearerAfterAutoBind,
   suggestDefaultDeviceLabel,
   type AuthSessionInfo,
 } from "../src/deviceAuth.ts";
-import { takeUrlToken } from "../src/token.ts";
+import {
+  apiHeaders,
+  bindCurrentDeviceCookie,
+  getAuthEpoch,
+  getServeToken,
+  setServeToken,
+} from "../src/api.ts";
+import { TOKEN_KEY, takeUrlToken } from "../src/token.ts";
 
 test("isDeviceTokenFormat accepts valid sd1 tokens and rejects malformed ones", () => {
   assert.equal(isDeviceTokenFormat("sd1.dev_abc123.secretXYZ"), true);
@@ -446,4 +454,154 @@ test("sessionRoleForVerifiedSession fails closed when session is null unless tok
     kind: "viewer",
     expiresAtMs: 1_700_003_600_000,
   });
+});
+
+test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only bind advanced the epoch", async () => {
+  const device = {
+    id: "dev_1",
+    label: "Mac",
+    role: "operator" as const,
+    user_agent: "Mozilla/5.0",
+    created_at_ms: 1000,
+    last_seen_at_ms: 2000,
+    revoked_at_ms: null,
+    is_current: true,
+  };
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
+      { kind: "bound", device },
+      "sd1.dev_1.secret",
+      "sd1.dev_1.secret",
+      4,
+      5,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(null, "sd1.dev_1.secret", "sd1.dev_1.secret", 4, 4),
+    false,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
+      { kind: "cookie_not_kept", device, left_active: null },
+      "sd1.dev_1.secret",
+      "sd1.dev_1.secret",
+      4,
+      5,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
+      { kind: "refused", status: 401, message: "denied" },
+      "sd1.dev_1.secret",
+      "sd1.dev_1.secret",
+      4,
+      5,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
+      { kind: "bound", device },
+      "sd1.dev_1.secret",
+      "sd1.other.secret",
+      4,
+      5,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
+      { kind: "bound", device },
+      "sd1.dev_1.secret",
+      "sd1.dev_1.secret",
+      4,
+      6,
+    ),
+    false,
+  );
+
+  const prevFetch = globalThis.fetch;
+  const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const store = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => [...store.keys()][i] ?? null,
+    removeItem: (k: string) => void store.delete(k),
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: mockLocalStorage,
+    });
+    const sentAuth: Array<string | undefined> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      sentAuth.push(headers.Authorization);
+      if (url === "/api/auth/device/bind") {
+        return new Response(
+          JSON.stringify({ device, reused: true, cookie_bound: true }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/auth/session") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            principal: "device_operator",
+            role: "operator",
+            can_mutate: true,
+            persistent: true,
+            expires_at_ms: null,
+            cookie_bound: true,
+            device: { id: "dev_1", label: "Mac", role: "operator" },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const bearer = "sd1.dev_1.secret";
+    setServeToken(bearer);
+    assert.equal(store.get(TOKEN_KEY), bearer);
+
+    const epochBeforeBind = getAuthEpoch();
+    const bind = await bindCurrentDeviceCookie({ mint_new: false });
+    assert.equal(bind.kind, "bound");
+    assert.equal(getAuthEpoch(), epochBeforeBind + 1);
+    assert.equal(
+      shouldClearBearerAfterAutoBind(
+        bind,
+        bearer,
+        getServeToken(),
+        epochBeforeBind,
+        getAuthEpoch(),
+      ),
+      true,
+    );
+
+    setServeToken(null, { keepLive: true });
+    assert.equal(getServeToken(), null);
+    assert.equal(store.get(TOKEN_KEY), undefined);
+    assert.equal(apiHeaders().Authorization, undefined);
+    assert.equal(sentAuth[sentAuth.length - 1], undefined, "cookie-only verify omits bearer");
+  } finally {
+    setServeToken(null);
+    globalThis.fetch = prevFetch;
+    if (prevStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
 });
