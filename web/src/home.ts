@@ -114,6 +114,8 @@ const ALERT_TITLES: Record<string, string> = {
   guardrail_out_of_range: "A guardrail is out of its range",
   drill_failed: "A restore drill failed",
   server_error: "A server error was recorded",
+  source_main_red: "A source main is red on a gate scenario",
+  host_fault_streak: "A mission keeps getting host-fault verdicts",
 };
 
 const ALERT_TITLES_ZH: Record<string, string> = {
@@ -139,6 +141,8 @@ const ALERT_TITLES_ZH: Record<string, string> = {
   guardrail_out_of_range: "护栏指标超出阈值",
   drill_failed: "恢复演练失败",
   server_error: "已记录服务器错误",
+  source_main_red: "源码 main 在门禁场景上为红",
+  host_fault_streak: "任务线连续收到宿主故障裁决",
 };
 
 /** A message not taken whose evidence says Spawn has read no line of the
