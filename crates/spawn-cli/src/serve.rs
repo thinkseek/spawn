@@ -376,6 +376,9 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         );
     }
     let port = server.address().port();
+    let gateway_bridge = crate::config::gateway_admin_bridge_config()?
+        .map(attach::GatewayBridgeClient::from_config)
+        .transpose()?;
     let settings = Shared {
         web,
         token,
@@ -387,6 +390,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         local_open: crate::config::serve_local_open(),
         herdr_discovery: crate::config::herdr_discovery_env(),
         device_cache: Arc::new(device_auth::DeviceAuthCache::new()),
+        gateway_bridge,
         #[cfg(test)]
         test_devices: None,
         peers: server.peers(),
@@ -685,6 +689,8 @@ struct Shared {
     herdr_discovery: spawn_host::HerdrDiscoveryEnv,
     /// Short-lived positive verification cache for persistent `sd1.` device tokens.
     device_cache: Arc<device_auth::DeviceAuthCache>,
+    /// Optional loopback admin bridge into `spawn-node-gateway` for remote node terminals.
+    gateway_bridge: Option<attach::GatewayBridgeClient>,
     /// In-memory device store double used by HTTP unit/integration tests in `serve.rs`.
     #[cfg(test)]
     test_devices: Option<Arc<device_auth::TestDeviceStore>>,
@@ -3697,7 +3703,9 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
             with_shared_reader(
                 shared,
                 || {
-                    let read = reader(path, query, freshness).expect("checked");
+                    let read =
+                        reader_with_bridge(path, query, freshness, shared.gateway_bridge.as_ref())
+                            .expect("checked");
                     answers::answer(path, read(), BAD_REQUEST)
                 },
                 |a| a.status == 500,
@@ -3970,11 +3978,53 @@ fn agent_list_answer(
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<answers::Answer, (u16, String)> {
+    agent_list_answer_with_bridge(query, access, agent_socket, discovery_env, None)
+}
+
+fn agent_list_answer_with_bridge(
+    query: &str,
+    access: &AuthPrincipal,
+    agent_socket: Option<&Path>,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<answers::Answer, (u16, String)> {
     let include_exited = parse_agents_all_query(query).map_err(|err| (400, err))?;
     let visibility = agent_visibility(access);
-    let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
-    let terminals = HerdrGlobalClient::discover_in_scope(&scope, include_exited, visibility)
-        .map_err(agent_error_tuple)?;
+    let local_res = SocketScope::resolve(agent_socket, discovery_env)
+        .map_err(agent_error_tuple)
+        .and_then(|scope| {
+            HerdrGlobalClient::discover_in_scope(&scope, include_exited, visibility)
+                .map_err(agent_error_tuple)
+        });
+    let Some(bridge) = gateway_bridge else {
+        let terminals = local_res?;
+        return Ok(answers::answer(
+            "/api/agents",
+            Ok(json!({ "agents": terminals, "count": terminals.len() })),
+            BAD_REQUEST,
+        ));
+    };
+    let remote_res = bridge.list_terminals(include_exited, visibility);
+    let terminals = match (local_res, remote_res) {
+        (Ok(mut local), Ok(remote)) => {
+            if !remote.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    local.iter().map(|t| t.address.clone()).collect();
+                for terminal in remote {
+                    if seen.insert(terminal.address.clone()) {
+                        local.push(terminal);
+                    }
+                }
+            }
+            local
+        }
+        (Ok(local), Err(err)) => {
+            eprintln!("serve: remote agent list failed ({}): {}", err.0, err.1);
+            local
+        }
+        (Err(_), Ok(remote)) => remote,
+        (Err(local_err), Err(_)) => return Err(local_err),
+    };
     Ok(answers::answer(
         "/api/agents",
         Ok(json!({ "agents": terminals, "count": terminals.len() })),
@@ -3988,20 +4038,56 @@ fn agent_snapshot_answer(
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<answers::Answer, (u16, String)> {
+    agent_snapshot_answer_with_bridge(address, access, agent_socket, discovery_env, None)
+}
+
+fn agent_snapshot_answer_with_bridge(
+    address: &TerminalAddress,
+    access: &AuthPrincipal,
+    agent_socket: Option<&Path>,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<answers::Answer, (u16, String)> {
     let visibility = agent_visibility(access);
-    let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, address.as_str())
-        .map_err(agent_error_tuple)?;
-    let snap = client
-        .snapshot_scoped(address.as_str(), visibility)
-        .map_err(agent_error_tuple)?;
-    let value = serde_json::to_value(&snap)
-        .map_err(|err| (500, format!("serialize agent snapshot: {err}")))?;
-    Ok(answers::answer(
-        "/api/agents/*/snapshot",
-        Ok(value),
-        BAD_REQUEST,
-    ))
+    let local_err = match SocketScope::resolve(agent_socket, discovery_env)
+        .map_err(agent_error_tuple)
+        .and_then(|scope| {
+            HerdrGlobalClient::client_for_address(&scope, address.as_str())
+                .map_err(agent_error_tuple)
+        })
+        .and_then(|client| {
+            client
+                .snapshot_scoped(address.as_str(), visibility)
+                .map_err(agent_error_tuple)
+        }) {
+        Ok(snap) => {
+            let value = serde_json::to_value(&snap)
+                .map_err(|err| (500, format!("serialize agent snapshot: {err}")))?;
+            return Ok(answers::answer(
+                "/api/agents/*/snapshot",
+                Ok(value),
+                BAD_REQUEST,
+            ));
+        }
+        Err(err) => err,
+    };
+    if matches!(local_err.0, 400 | 403) {
+        return Err(local_err);
+    }
+    if let Some(bridge) = gateway_bridge
+        && let Some((node, local)) =
+            attach::GatewayBridgeClient::split_remote_address(address.as_str())
+    {
+        let snap = bridge.snapshot(node, local, visibility)?;
+        let value = serde_json::to_value(&snap)
+            .map_err(|err| (500, format!("serialize agent snapshot: {err}")))?;
+        return Ok(answers::answer(
+            "/api/agents/*/snapshot",
+            Ok(value),
+            BAD_REQUEST,
+        ));
+    }
+    Err(local_err)
 }
 
 fn parse_agent_after_key_query(query: &str) -> Result<Option<String>, String> {
@@ -4051,6 +4137,16 @@ pub(super) fn agent_action_checked_bytes(
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<(u16, Value), (u16, String)> {
+    agent_action_checked_bytes_with_bridge(raw_body, address, agent_socket, discovery_env, None)
+}
+
+fn agent_action_checked_bytes_with_bridge(
+    raw_body: &[u8],
+    address: &TerminalAddress,
+    agent_socket: Option<&Path>,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<(u16, Value), (u16, String)> {
     let action: TuiAction = serde_json::from_slice(raw_body).map_err(|error| {
         (
             400,
@@ -4059,11 +4155,46 @@ pub(super) fn agent_action_checked_bytes(
     })?;
     validate_agent_action(&action)?;
     let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
-    let client = HerdrGlobalClient::client_for_address(&scope, address.as_str())
-        .map_err(agent_error_tuple)?;
-    let outcome = client
-        .execute(address.as_str(), &action)
-        .map_err(agent_error_tuple)?;
+    let remote_target = gateway_bridge.and_then(|bridge| {
+        attach::GatewayBridgeClient::split_remote_address(address.as_str())
+            .map(|(node, local)| (bridge, node, local))
+    });
+    let outcome = if let Some((bridge, node, local)) = remote_target {
+        let local_client = match &scope {
+            SocketScope::Discovered(_) => {
+                match HerdrGlobalClient::client_for_address(&scope, address.as_str()) {
+                    Ok(client) => Some(client),
+                    Err(err) if err.kind == spawn_host::herdr_global::GlobalErrorKind::NotFound => {
+                        None
+                    }
+                    Err(err) => return Err(agent_error_tuple(err)),
+                }
+            }
+            SocketScope::Explicit(sock) => {
+                let client = HerdrGlobalClient::at_socket(sock);
+                if client
+                    .probe_address(address.as_str())
+                    .map_err(agent_error_tuple)?
+                {
+                    Some(client)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(client) = local_client {
+            client
+                .execute(address.as_str(), &action)
+                .map_err(agent_error_tuple)?
+        } else {
+            bridge.execute(node, local, &action)?
+        }
+    } else {
+        HerdrGlobalClient::client_for_address(&scope, address.as_str())
+            .map_err(agent_error_tuple)?
+            .execute(address.as_str(), &action)
+            .map_err(agent_error_tuple)?
+    };
     let body = serde_json::to_value(&outcome)
         .map_err(|error| (500, format!("serialize TuiActionOutcome: {error}")))?;
     Ok((200, body))
@@ -4167,11 +4298,12 @@ fn respond_agent_route(
             }
             respond_agent_answer(
                 request,
-                agent_list_answer(
+                agent_list_answer_with_bridge(
                     query,
                     access,
                     shared.agent_socket.as_deref(),
                     &shared.herdr_discovery,
+                    shared.gateway_bridge.as_ref(),
                 ),
             )
         }
@@ -4183,11 +4315,12 @@ fn respond_agent_route(
             }
             respond_agent_answer(
                 request,
-                agent_snapshot_answer(
+                agent_snapshot_answer_with_bridge(
                     &address,
                     access,
                     shared.agent_socket.as_deref(),
                     &shared.herdr_discovery,
+                    shared.gateway_bridge.as_ref(),
                 ),
             )
         }
@@ -4250,11 +4383,12 @@ fn respond_agent_action(
     }
     let res =
         write_body(&mut request, access, shared, "an agent action").and_then(|(raw_body, _)| {
-            agent_action_checked_bytes(
+            agent_action_checked_bytes_with_bridge(
                 &raw_body,
                 address,
                 shared.agent_socket.as_deref(),
                 &shared.herdr_discovery,
+                shared.gateway_bridge.as_ref(),
             )
         });
     respond_result_json(request, res)
@@ -4437,6 +4571,15 @@ pub(in crate::serve) fn reader<'a>(
     query: &'a str,
     freshness: Freshness,
 ) -> Option<Read<'a>> {
+    reader_with_bridge(path, query, freshness, None)
+}
+
+fn reader_with_bridge<'a>(
+    path: &'a str,
+    query: &'a str,
+    freshness: Freshness,
+    gateway_bridge: Option<&'a attach::GatewayBridgeClient>,
+) -> Option<Read<'a>> {
     let (method, pattern, values) = route(path)?;
     if method != "GET" {
         return None;
@@ -4445,7 +4588,7 @@ pub(in crate::serve) fn reader<'a>(
     Some(match pattern {
         "/api/overview" => Box::new(overview),
         "/api/objectives" => Box::new(rsi_overview),
-        "/api/objectives/pane" => Box::new(move || rsi_pane(query)),
+        "/api/objectives/pane" => Box::new(move || rsi_pane_with_bridge(query, gateway_bridge)),
         "/api/objectives/<m>/<n>" => {
             let rest = path.strip_prefix("/api/objectives/").unwrap_or_default();
             Box::new(move || rsi_objective(rest))
@@ -4476,7 +4619,7 @@ pub(in crate::serve) fn reader<'a>(
         "/api/sessions/<id>" => Box::new(move || session(id, query)),
         "/api/sessions/<id>/commands" => Box::new(move || session_list(id, "commands", query)),
         "/api/sessions/<id>/judgements" => Box::new(move || session_list(id, "judgements", query)),
-        "/api/sessions/<id>/pane" => Box::new(move || pane(id, None)),
+        "/api/sessions/<id>/pane" => Box::new(move || pane_with_bridge(id, None, gateway_bridge)),
         "/api/tasks/<n>" => Box::new(move || mission_task(id)),
         "/api/tasks/<n>/gate" => Box::new(move || rsi_task(id)),
         _ => return None,
@@ -7927,7 +8070,10 @@ fn objective_prompt(missions: &Value, mission: i64, objective: u32) -> Result<Va
 }
 
 /// The live pane of an objective mission's resident.
-fn rsi_pane(query: &str) -> Result<Value, String> {
+fn rsi_pane_with_bridge(
+    query: &str,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<Value, String> {
     let wanted = parameter(query, "mission")
         .map(|text| {
             text.parse::<i64>()
@@ -7949,7 +8095,7 @@ fn rsi_pane(query: &str) -> Result<Value, String> {
                           "captured_at_ms": now_ms(), "text": "" }));
     };
     let session = resident["session_id"].as_str().unwrap_or_default();
-    let mut body = pane(session, resident["agent_id"].as_str())?;
+    let mut body = pane_with_bridge(session, resident["agent_id"].as_str(), gateway_bridge)?;
     body["session_id"] = json!(session);
     Ok(body)
 }
@@ -8086,7 +8232,11 @@ fn session_list(id: &str, what: &str, query: &str) -> Result<Value, String> {
 /// `spawn_core::driver::excerpt_for`).
 /// `owner` names the session's agent when the session has no state yet (a
 /// resident before its first event).
-fn pane(id: &str, owner: Option<&str>) -> Result<Value, String> {
+fn pane_with_bridge(
+    id: &str,
+    owner: Option<&str>,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<Value, String> {
     let store = open_store()?;
     let session = session_id(id)?;
     let latest = store.executions(&session).map_err(err)?.into_iter().next();
@@ -8104,6 +8254,7 @@ fn pane(id: &str, owner: Option<&str>) -> Result<Value, String> {
         return Err(format!("{id} has no owner"));
     };
     let live = execution.ended_at.is_none();
+    let engine = store.latest_engine(&session).ok().flatten();
     let terminal = TerminalName::for_execution(&execution.execution_id);
     let root = env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
     let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}")).map_err(err)?;
@@ -8112,7 +8263,6 @@ fn pane(id: &str, owner: Option<&str>) -> Result<Value, String> {
         let raw = host
             .capture_tail(&terminal, &workspace, PANE_LINES)
             .unwrap_or_default();
-        let engine = store.latest_engine(&session).ok().flatten();
         spawn_core::driver::excerpt_for(engine.as_deref(), &raw)
     } else {
         String::new()
@@ -8120,6 +8270,44 @@ fn pane(id: &str, owner: Option<&str>) -> Result<Value, String> {
     let mut lines: Vec<&str> = text.lines().collect();
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
+    }
+    if live
+        && lines.is_empty()
+        && let Some(bridge) = gateway_bridge
+    {
+        give_back_reader();
+        if let Ok(terminals) = bridge.list_terminals(
+            false,
+            spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
+        ) && let Some(found) = terminals.into_iter().find(|t| {
+            matches!(
+                &t.origin,
+                spawn_core::tui::TerminalOrigin::SpawnManaged { owner_session, .. }
+                if owner_session == id
+            )
+        }) && let Some((node, local)) =
+            attach::GatewayBridgeClient::split_remote_address(&found.address)
+            && let Ok(snap) = bridge.snapshot(
+                node,
+                local,
+                spawn_host::herdr_global::DiscoveryScope::SpawnManagedOnly,
+            )
+        {
+            let excerpt = spawn_core::driver::excerpt_for(engine.as_deref(), &snap.plain_text());
+            let mut remote_lines: Vec<&str> = excerpt.lines().collect();
+            while remote_lines
+                .last()
+                .is_some_and(|line| line.trim().is_empty())
+            {
+                remote_lines.pop();
+            }
+            return Ok(json!({
+                "live": !remote_lines.is_empty(),
+                "terminal": found.address,
+                "captured_at_ms": now_ms(),
+                "text": remote_lines.join("\n"),
+            }));
+        }
     }
     Ok(json!({
         "live": live && !lines.is_empty(),
@@ -11543,6 +11731,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         };
         let worker = std::thread::spawn(move || {
@@ -11627,6 +11816,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         let slots = Slots::new(limit);
@@ -11842,6 +12032,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         }
     }
@@ -12720,6 +12911,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         std::thread::spawn(move || serve_requests(&server, &shared, &slots, &streams));
@@ -12980,6 +13172,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         let slots = Arc::new(Slots::new(4));
@@ -13519,6 +13712,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         let peers = Arc::clone(&shared.peers);
@@ -13736,6 +13930,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         let peers = Arc::clone(&shared.peers);
@@ -15099,6 +15294,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
 
@@ -17860,6 +18056,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         };
         let url_for_worker = reader_url.to_string();
@@ -18205,6 +18402,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                gateway_bridge: None,
                 peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
@@ -18340,6 +18538,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                gateway_bridge: None,
                 peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
@@ -18745,6 +18944,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         });
         let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
@@ -20200,6 +20400,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            gateway_bridge: None,
             peers: server.peers(),
         };
         let raw_req = raw.replace("PORT", &port.to_string());
@@ -21097,6 +21298,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: devices,
+                gateway_bridge: None,
                 peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
@@ -21631,5 +21833,400 @@ mod tests {
                     && !record.summary.contains("r6-capture-499-marker")),
             "4xx summaries must not reach the spool: {records:?}"
         );
+    }
+
+    fn send_mock_bridge_json(s: &mut std::net::TcpStream, status: u16, v: &serde_json::Value) {
+        use std::io::Write as _;
+        let b = serde_json::to_vec(v).unwrap();
+        let resp = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            b.len()
+        );
+        s.write_all(resp.as_bytes()).unwrap();
+        s.write_all(&b).unwrap();
+    }
+
+    fn handle_mock_serve_bridge_step(
+        idx: usize,
+        head: &str,
+        body: &[u8],
+        sock: &mut std::net::TcpStream,
+    ) {
+        use std::collections::BTreeMap;
+
+        use spawn_core::port::AgentStatus;
+        use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
+        use spawn_node_proto::terminal_bridge::{
+            AdminRpcBody, BridgeRpcCommand, BridgeRpcResult, BridgeScope, NodeTerminalSummary,
+            RemoteRawSnapshot,
+        };
+
+        let target = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        match idx {
+            0 => {
+                assert_eq!(target, "/internal/v1/terminals?scope=all");
+                let mut labels = BTreeMap::new();
+                labels.insert("spawn_owner".to_string(), "supervisor".to_string());
+                labels.insert("spawn_terminal".to_string(), "t1".to_string());
+                let summary = NodeTerminalSummary {
+                    local: "t1".to_string(),
+                    name: Some("t1".to_string()),
+                    origin: TerminalOrigin::SpawnManaged {
+                        owner_session: "supervisor".to_string(),
+                        terminal_name: "t1".to_string(),
+                        workspace: None,
+                    },
+                    state: TerminalLiveState::Live { pid: Some(99) },
+                    cwd: "/ws".to_string(),
+                    title: "Supervisor".to_string(),
+                    argv: vec!["claude".to_string()],
+                    labels,
+                    cols: 80,
+                    rows: 24,
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Idle,
+                    session: None,
+                    telemetry: None,
+                    turn: 1,
+                    keep: true,
+                }
+                .to_discovered("orb");
+                send_mock_bridge_json(sock, 200, &json!({ "terminals": [summary] }));
+            }
+            1 => {
+                assert_eq!(target, "/internal/v1/terminals/orb/t1/snapshot?scope=all");
+                let snap = RemoteRawSnapshot {
+                    local: "t1".to_string(),
+                    origin: TerminalOrigin::SpawnManaged {
+                        owner_session: "supervisor".to_string(),
+                        terminal_name: "t1".to_string(),
+                        workspace: None,
+                    },
+                    state: TerminalLiveState::Live { pid: Some(99) },
+                    cols: 80,
+                    rows: 24,
+                    title: Some("Supervisor".to_string()),
+                    raw_vt: Some("remote ok\x1b[?9001l".to_string()),
+                    raw_text: None,
+                    how: None,
+                    complete: true,
+                    why: None,
+                    osc_status: None,
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Idle,
+                    turn: 1,
+                };
+                send_mock_bridge_json(sock, 200, &serde_json::to_value(&snap).unwrap());
+            }
+            2 => {
+                assert_eq!(
+                    target,
+                    "/internal/v1/terminals/orb/ext1/snapshot?scope=spawn_managed_only"
+                );
+                send_mock_bridge_json(
+                    sock,
+                    403,
+                    &json!({ "error": "forbidden: external terminal", "kind": "forbidden_external" }),
+                );
+            }
+            3 => {
+                assert_eq!(target, "/internal/v1/terminals/orb/t1/rpc");
+                let req: AdminRpcBody = serde_json::from_slice(body).unwrap();
+                assert_eq!(req.scope, BridgeScope::All);
+                assert!(matches!(req.command, BridgeRpcCommand::Interrupt { .. }));
+                send_mock_bridge_json(
+                    sock,
+                    200,
+                    &serde_json::to_value(&BridgeRpcResult::Interrupt {
+                        outcome: "stopped".to_string(),
+                        key: Some("ctrl+c".to_string()),
+                    })
+                    .unwrap(),
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn spawn_mock_serve_bridge_admin(
+        listener: std::net::TcpListener,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::Read as _;
+
+        std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let sep = loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                };
+                let head = std::str::from_utf8(&raw[..sep]).unwrap();
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = raw[sep + 4..].to_vec();
+                while body.len() < cl {
+                    let n = sock.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                handle_mock_serve_bridge_step(idx, head, &body, &mut sock);
+            }
+        })
+    }
+
+    #[test]
+    fn serve_agent_answers_fall_back_to_gateway_bridge_without_local_herdr() {
+        use std::net::TcpListener;
+
+        use serde_json::Value;
+        use spawn_core::tui::TerminalAddress;
+
+        use crate::serve::attach::GatewayBridgeClient;
+        use crate::serve::{
+            AuthPrincipal, agent_action_checked_bytes_with_bridge, agent_list_answer_with_bridge,
+            agent_snapshot_answer_with_bridge,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "serve-remote-bridge-test-token-0123456";
+        let mock = spawn_mock_serve_bridge_admin(listener);
+
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new(token),
+        })
+        .unwrap();
+        let nonexistent = PathBuf::from("/nonexistent-spawn-hc-socket.sock");
+        let disc = spawn_host::HerdrDiscoveryEnv::default();
+
+        let listed = agent_list_answer_with_bridge(
+            "",
+            &AuthPrincipal::LocalOwner,
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap();
+        assert_eq!(listed.status, 200);
+        let listed_json: Value = serde_json::from_str(&listed.body).unwrap();
+        assert_eq!(listed_json["count"], 1);
+        assert_eq!(listed_json["agents"][0]["address"], "orb/t1");
+
+        let addr_t1 = TerminalAddress::parse("orb/t1").unwrap();
+        let snap = agent_snapshot_answer_with_bridge(
+            &addr_t1,
+            &AuthPrincipal::LocalOwner,
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap();
+        assert_eq!(snap.status, 200);
+
+        let addr_ext = TerminalAddress::parse("orb/ext1").unwrap();
+        let denied = agent_snapshot_answer_with_bridge(
+            &addr_ext,
+            &AuthPrincipal::ReadOnlyViewer {
+                expires_at_ms: i64::MAX,
+            },
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(denied.0, 403);
+
+        let (act_status, act_body) = agent_action_checked_bytes_with_bridge(
+            br#"{"action":"interrupt"}"#,
+            &addr_t1,
+            Some(&nonexistent),
+            &disc,
+            Some(&bridge),
+        )
+        .unwrap();
+        assert_eq!(act_status, 200);
+        assert_eq!(act_body["outcome_kind"], "interrupted");
+
+        mock.join().unwrap();
+    }
+
+    fn spawn_drop_on_send_uds(
+        sock_path: &std::path::Path,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::Ordering;
+
+        let uds = UnixListener::bind(sock_path).unwrap();
+        uds.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut sends = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let mut stream = match uds.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["method"].as_str().unwrap_or_default() {
+                    "terminal.get" => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "address": "orb/t1",
+                                "status": { "state": "idle" },
+                                "labels": {},
+                                "turn": 1
+                            }
+                        });
+                        let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    }
+                    "terminal.send" => {
+                        sends += 1;
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        drop(stream);
+                        if sends >= 2 {
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected rpc method: {other}"),
+                }
+            }
+        })
+    }
+
+    fn spawn_counting_bridge(
+        listener: std::net::TcpListener,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::sync::atomic::Ordering;
+
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        drop(sock);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn serve_agent_action_does_not_fall_back_after_local_herdr_write_error() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use spawn_core::tui::{SendPolicy, TerminalAddress, TuiAction};
+
+        use crate::serve::agent_action_checked_bytes_with_bridge;
+        use crate::serve::attach::GatewayBridgeClient;
+
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sndw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let herdr_dir = dir.join("herdr-core");
+        std::fs::create_dir_all(&herdr_dir).unwrap();
+        let mock_sock = herdr_dir.join("default.sock");
+        let stop_uds = Arc::new(AtomicBool::new(false));
+        let uds_thread = spawn_drop_on_send_uds(&mock_sock, Arc::clone(&stop_uds));
+
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        bridge_listener.set_nonblocking(true).unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let bridge_hits = Arc::new(AtomicUsize::new(0));
+        let stop_bridge = Arc::new(AtomicBool::new(false));
+        let bridge_thread = spawn_counting_bridge(
+            bridge_listener,
+            Arc::clone(&bridge_hits),
+            Arc::clone(&stop_bridge),
+        );
+
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{bridge_addr}"),
+            token: crate::config::SecretString::new("serve-no-double-write-token-012345"),
+        })
+        .unwrap();
+        let raw_action = serde_json::to_vec(&TuiAction::SendText {
+            text: "double-check".to_string(),
+            policy: SendPolicy::ForceEvenIfBlocked,
+            wait_timeout_ms: None,
+        })
+        .unwrap();
+        let addr = TerminalAddress::parse("orb/t1").unwrap();
+
+        let (status_explicit, _) = agent_action_checked_bytes_with_bridge(
+            &raw_action,
+            &addr,
+            Some(&mock_sock),
+            &spawn_host::HerdrDiscoveryEnv::default(),
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(status_explicit, 503);
+
+        let disc_dir = spawn_host::HerdrDiscoveryEnv {
+            hc_socket: None,
+            xdg_runtime_dir: Some(dir.clone()),
+        };
+        let (status_disc, _) = agent_action_checked_bytes_with_bridge(
+            &raw_action,
+            &addr,
+            None,
+            &disc_dir,
+            Some(&bridge),
+        )
+        .unwrap_err();
+        assert_eq!(status_disc, 503);
+        assert_eq!(bridge_hits.load(Ordering::SeqCst), 0);
+
+        stop_bridge.store(true, Ordering::Relaxed);
+        stop_uds.store(true, Ordering::Relaxed);
+        bridge_thread.join().unwrap();
+        uds_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -196,7 +196,7 @@ impl RpcFailure {
                 // mock or compromised daemon cannot inject newlines/ESC into
                 // logs or browser lines) and truncate on char boundaries.
                 let mapped = match kind.as_str() {
-                    "not_found" => GlobalErrorKind::NotFound,
+                    "not_found" | "machine_unknown" => GlobalErrorKind::NotFound,
                     "invalid_params" => GlobalErrorKind::InvalidParams,
                     "blocked" | "status_mismatch" | "finished" | "busy" => {
                         GlobalErrorKind::StateConflict
@@ -218,12 +218,15 @@ impl RpcFailure {
     fn is_transient_missing(&self) -> bool {
         matches!(
             self,
-            Self::Refused { kind, .. } if matches!(kind.as_str(), "not_found" | "finished")
+            Self::Refused { kind, .. } if matches!(kind.as_str(), "not_found" | "machine_unknown" | "finished")
         )
     }
 
     fn is_not_found(&self) -> bool {
-        matches!(self, Self::Refused { kind, .. } if kind == "not_found")
+        matches!(
+            self,
+            Self::Refused { kind, .. } if matches!(kind.as_str(), "not_found" | "machine_unknown")
+        )
     }
 }
 
@@ -428,6 +431,22 @@ impl HerdrGlobalClient {
                     )),
                 }
             }
+        }
+    }
+
+    /// Read-only probe checking whether `address` is owned by this Herdr socket
+    /// before dispatching a non-idempotent mutation. Returns `Ok(true)` if
+    /// `terminal.get` succeeds, `Ok(false)` if the socket is unreachable
+    /// (`NotFound`/`ConnectionRefused`) or refuses with `not_found`, and `Err`
+    /// on protocol/timeout/other errors.
+    pub fn probe_address(&self, address: &str) -> Result<bool, GlobalHerdrError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
+        match self.call_rpc_raw("terminal.get", &json!({ "terminal": address }), CALL_LIMIT) {
+            Ok(_) => Ok(true),
+            Err(RpcFailure::ConnectUnreachable(_)) => Ok(false),
+            Err(err) if err.is_not_found() => Ok(false),
+            Err(err) => Err(err.into_error("terminal.get")),
         }
     }
 
@@ -2448,6 +2467,35 @@ fn resolve_reading_in(
         return osc_fallback_reading(osc);
     }
     reading
+}
+
+/// Derives a [`SnapshotObservation`] for a remote node terminal snapshot
+/// without reading local `/proc`, reusing the exact screen/OSC rules as local
+/// terminals and falling back to node-reported metadata when screen text alone
+/// is inconclusive.
+pub fn resolve_remote_snapshot_observation(
+    plain_text: &str,
+    osc_status: Option<&serde_json::Value>,
+    fallback_agent: Option<&str>,
+    fallback_status: AgentStatus,
+) -> SnapshotObservation {
+    let procs = ProcSnapshot::default();
+    let osc = osc_status.and_then(OscStatus::from_json);
+    let reading = resolve_reading_in(&procs, None, plain_text, osc.as_ref());
+    let agent = reading
+        .agent
+        .or_else(|| fallback_agent.filter(|s| !s.is_empty()).map(str::to_string));
+    let agent_status = if reading.status == AgentStatus::Unknown {
+        fallback_status
+    } else {
+        reading.status
+    };
+    SnapshotObservation {
+        agent,
+        agent_status,
+        rule: reading.rule,
+        blocker_visible: reading.blocker_visible,
+    }
 }
 
 fn split_machine(address: &str) -> Option<String> {
@@ -5245,5 +5293,85 @@ time.sleep(30)
             .set_nonblocking(true)
             .expect("returned stream must be a live UnixStream");
         drop(stream);
+    }
+
+    #[test]
+    fn probe_address_distinguishes_found_missing_and_transport_error() {
+        let dir = temp_dir("shg-probe-addr");
+        let missing_sock = dir.0.join("missing.sock");
+        assert!(
+            !HerdrGlobalClient::at_socket(&missing_sock)
+                .probe_address("orb/t1")
+                .expect("missing socket should probe false")
+        );
+
+        let sock = dir.0.join("herdr.sock");
+        let listener = UnixListener::bind(&sock).expect("bind probe mock socket");
+        let server = std::thread::spawn(move || {
+            for (step, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).expect("valid rpc");
+                let terminal = req["params"]["terminal"].as_str().unwrap_or_default();
+                match terminal {
+                    "orb/found" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": { "address": "orb/found", "status": { "state": "idle" }, "labels": {}, "turn": 1 }
+                        });
+                        let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    }
+                    "orb/absent" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": { "code": -32_000, "message": "not found", "data": { "kind": "not_found" } }
+                        });
+                        let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    }
+                    "orb/unknown_machine" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": { "code": -32_000, "message": "unknown machine", "data": { "kind": "machine_unknown" } }
+                        });
+                        let _ = stream.write_all(format!("{resp}\n").as_bytes());
+                    }
+                    "orb/broken" => {
+                        // Drop stream immediately without reply -> transport error.
+                        drop(stream);
+                        break;
+                    }
+                    _ => {}
+                }
+                if step >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let client = HerdrGlobalClient::at_socket(&sock);
+        assert!(client.probe_address("orb/found").expect("found"));
+        assert!(!client.probe_address("orb/absent").expect("not_found"));
+        assert!(
+            !client
+                .probe_address("orb/unknown_machine")
+                .expect("machine_unknown")
+        );
+        let err = client
+            .probe_address("orb/broken")
+            .expect_err("EOF without reply must error rather than probe false");
+        assert_eq!(err.kind, GlobalErrorKind::Unavailable);
+        server.join().unwrap();
     }
 }

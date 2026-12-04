@@ -2156,6 +2156,7 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: None,
             device_cache: Arc::new(DeviceAuthCache::new()),
             test_devices: Some(Arc::clone(devices)),
             peers: Arc::new(PeerTable::new()),

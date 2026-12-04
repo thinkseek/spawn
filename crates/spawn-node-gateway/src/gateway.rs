@@ -21,8 +21,8 @@
 use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -49,10 +49,11 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
 use crate::cas_sync::{JobGrants, StagingBudget};
-use crate::http::{self, Request, Response};
+use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
 use crate::span;
+use crate::terminal_bridge::{TerminalBridge, UpgradeAdmission, ws_accept_key};
 
 /// The gateway's clock: Unix milliseconds.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -92,6 +93,8 @@ pub struct Settings {
     pub connector: Connector,
 }
 
+const NODE_AUTH_LOCK_STRIPES: usize = 256;
+
 /// The gateway, shared by its workers.
 pub struct Gateway {
     primary: SigningKey,
@@ -105,13 +108,21 @@ pub struct Gateway {
     pub(crate) cas_grants: Arc<JobGrants>,
     clock: Clock,
     connector: Connector,
-    pub(crate) keys: KeyCache,
+    pub(crate) keys: Arc<KeyCache>,
+    auth_epoch_lock: RwLock<()>,
+    node_auth_locks: Box<[Mutex<()>]>,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
     in_flight: Arc<InFlight>,
+    terminal_bridge: Arc<TerminalBridge>,
     spool: results::Spool,
     db_calls: AtomicU64,
+}
+
+pub(crate) struct NodeAuthGuard<'a> {
+    _node_guard: std::sync::MutexGuard<'a, ()>,
+    _epoch_guard: std::sync::RwLockReadGuard<'a, ()>,
 }
 
 /// The `(node_id, boot_id, seq)` a response binds: the request's headers,
@@ -271,6 +282,8 @@ impl Gateway {
             std::fs::create_dir_all(&dir).ok()?;
             spawn_cas::Store::open(dir).ok().map(Arc::new)
         });
+        let keys = Arc::new(KeyCache::default());
+        let terminal_bridge = Arc::new(TerminalBridge::with_key_cache(Arc::clone(&keys)));
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -282,12 +295,79 @@ impl Gateway {
             cas_grants: Arc::new(JobGrants::new()),
             clock: settings.clock,
             connector: settings.connector,
-            keys: KeyCache::default(),
+            keys,
+            auth_epoch_lock: RwLock::new(()),
+            node_auth_locks: (0..NODE_AUTH_LOCK_STRIPES)
+                .map(|_| Mutex::new(()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
+            terminal_bridge,
             spool,
             db_calls: AtomicU64::new(0),
         })
+    }
+
+    /// Serializes ledger auth decisions with `KeyCache` publication/eviction per
+    /// `node_id` so delayed older-boot or pre-revocation workers cannot overwrite
+    /// newer boots or clear revocations.
+    pub(crate) fn lock_node_auth(&self, node_id: &str) -> NodeAuthGuard<'_> {
+        let epoch_guard = self
+            .auth_epoch_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &byte in node_id.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
+        }
+        let idx = usize::try_from(hash % (self.node_auth_locks.len() as u64)).unwrap_or(0);
+        let node_guard = self.node_auth_locks[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        NodeAuthGuard {
+            _node_guard: node_guard,
+            _epoch_guard: epoch_guard,
+        }
+    }
+
+    /// Acquires exclusive authorization epoch serialization across all nodes during
+    /// enrollment/re-enrollment so a concurrent superseded `node_id` heartbeat cannot
+    /// re-populate an evicted key or session for the same canonical node name.
+    fn lock_enroll_auth(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.auth_epoch_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn evict_enrolled_node(&self, node_id: &str, node_name: Option<&str>) {
+        let evicted_ids = self.keys.evict_by_id_or_name(node_id, node_name);
+        for old_id in evicted_ids {
+            self.terminal_bridge.evict_node(&old_id);
+        }
+        self.terminal_bridge.evict_node(node_id);
+        if let Some(name) = node_name {
+            self.terminal_bridge.evict_node_name(name);
+        }
+    }
+
+    fn publish_verified_key(
+        &self,
+        node_id: &str,
+        key: PublicKey,
+        boot_id: &str,
+        node_name: Option<&str>,
+    ) {
+        let evicted_ids =
+            self.keys
+                .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned));
+        for old_id in evicted_ids {
+            self.terminal_bridge.evict_node(&old_id);
+        }
+        if let Some(name) = node_name {
+            self.terminal_bridge.evict_node_name_if_other(name, node_id);
+        }
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -316,6 +396,11 @@ impl Gateway {
     /// ([`crate::admin::Admin`]) to respect.
     pub fn in_flight(&self) -> Arc<InFlight> {
         Arc::clone(&self.in_flight)
+    }
+
+    /// Persistent node WebSocket terminal bridge shared with [`crate::admin::Admin`].
+    pub fn terminal_bridge(&self) -> Arc<TerminalBridge> {
+        Arc::clone(&self.terminal_bridge)
     }
 
     /// The key cache.
@@ -354,22 +439,41 @@ impl Gateway {
 
     /// The answer to one request; `store` is the worker's connection.
     pub fn handle(&self, store: &mut Option<PostgresStore>, request: &mut Request<'_>) -> Response {
-        let now = (self.clock)();
-        let rid = Rid::of(request);
-        match self.route(store, request, now, &rid) {
-            Ok(response) => response,
-            Err(Answer::Refuse(refusal)) => self.refusal(refusal, &rid, now),
-            Err(Answer::NotFound) => self.not_found(&rid, now),
+        match self.handle_or_upgrade(store, request) {
+            HandleOutcome::Response(response) => response,
+            HandleOutcome::Upgrade(_) => {
+                let now = (self.clock)();
+                let rid = Rid::of(request);
+                self.refusal(Refusal::BadRequest, &rid, now)
+            }
         }
     }
 
-    fn route(
+    /// Handles one request, upgrading `GET /node/v1/terminal-bridge` when
+    /// authenticated and well-formed.
+    pub fn handle_or_upgrade(
+        &self,
+        store: &mut Option<PostgresStore>,
+        request: &mut Request<'_>,
+    ) -> HandleOutcome {
+        let now = (self.clock)();
+        let rid = Rid::of(request);
+        match self.route_outcome(store, request, now, &rid) {
+            Ok(outcome) => outcome,
+            Err(Answer::Refuse(refusal)) => {
+                HandleOutcome::Response(self.refusal(refusal, &rid, now))
+            }
+            Err(Answer::NotFound) => HandleOutcome::Response(self.not_found(&rid, now)),
+        }
+    }
+
+    fn route_outcome(
         &self,
         store: &mut Option<PostgresStore>,
         request: &mut Request<'_>,
         now: u64,
         rid: &Rid,
-    ) -> Flow {
+    ) -> Result<HandleOutcome, Answer> {
         // 1. Structure, before any body byte. The admin bridge's routes
         // live on its own loopback listener only ([`crate::admin`]): here
         // they do not exist, under the public prefix (stripped first, so a
@@ -433,10 +537,21 @@ impl Gateway {
             .map_err(|error| Answer::Refuse(error.refusal()))?;
 
         match &verb {
-            Verb::Enroll => self.enroll(store, &checked, now, rid),
-            Verb::Heartbeat => self.beat(store, &checked, now, rid),
-            Verb::Spec => self.spec(store, &checked, now, rid),
-            Verb::AgentEvents => self.agent_events(store, &checked, now, rid),
+            Verb::Enroll => self
+                .enroll(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Heartbeat => self
+                .beat(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Spec => self
+                .spec(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::AgentEvents => self
+                .agent_events(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::TerminalBridge => self
+                .terminal_bridge_upgrade(request, &checked, now, rid)
+                .map(HandleOutcome::Upgrade),
             Verb::Result { job_id } => {
                 let call = Call {
                     checked: &checked,
@@ -444,20 +559,106 @@ impl Gateway {
                     rid,
                 };
                 self.result(store, request, &call, len, job_id)
+                    .map(HandleOutcome::Response)
             }
-            Verb::Artifact(_) => self.artifact(request, &checked),
-            Verb::RegistryManifest => self.manifest(&checked, now, rid),
-            Verb::CasHave => self.handle_cas_have(store, &checked, now, rid),
-            Verb::CasObjectGet { digest, query } => {
-                self.handle_cas_object_get(store, &checked, digest, query, now)
-            }
-            Verb::CasObjectPut { digest, query } => {
-                self.handle_cas_object_put(store, &checked, digest, query, now, rid)
-            }
-            Verb::Checkpoint { job_id } => {
-                self.handle_checkpoint(store, &checked, job_id, now, rid)
-            }
+            Verb::Artifact(_) => self
+                .artifact(request, &checked)
+                .map(HandleOutcome::Response),
+            Verb::RegistryManifest => self
+                .manifest(&checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasHave => self
+                .handle_cas_have(store, &checked, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::CasObjectGet { digest, query } => self
+                .handle_cas_object_get(store, &checked, digest, query, now)
+                .map(HandleOutcome::Response),
+            Verb::CasObjectPut { digest, query } => self
+                .handle_cas_object_put(store, &checked, digest, query, now, rid)
+                .map(HandleOutcome::Response),
+            Verb::Checkpoint { job_id } => self
+                .handle_checkpoint(store, &checked, job_id, now, rid)
+                .map(HandleOutcome::Response),
         }
+    }
+
+    fn terminal_bridge_upgrade(
+        &self,
+        request: &Request<'_>,
+        checked: &Checked<'_>,
+        now: u64,
+        rid: &Rid,
+    ) -> Result<UpgradeResponse, Answer> {
+        let Some(cached) = self.keys.get(&checked.envelope.node_id) else {
+            return Err(Refusal::BeatFirst.into());
+        };
+        if cached.boot_id != checked.envelope.boot_id {
+            return Err(Refusal::BeatFirst.into());
+        }
+        checked
+            .verify(&cached.key)
+            .map_err(|_| Refusal::BadSignature)?;
+        let Some(node_name) = cached.node_name else {
+            return Err(Refusal::BeatFirst.into());
+        };
+        let has_token = |name: &str, token: &str| {
+            request.header_values(name).any(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        };
+        if !has_token("Connection", "upgrade") || !has_token("Upgrade", "websocket") {
+            return Err(BAD);
+        }
+        if request.header("Sec-WebSocket-Version").map(str::trim) != Some("13") {
+            return Err(BAD);
+        }
+        if !has_token(
+            "Sec-WebSocket-Protocol",
+            spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+        ) {
+            return Err(BAD);
+        }
+        let Some(accept) = request.header("Sec-WebSocket-Key").and_then(ws_accept_key) else {
+            return Err(BAD);
+        };
+        let bridge = self.terminal_bridge();
+        let admission = match bridge.admit_upgrade_seq(
+            &checked.envelope.node_id,
+            &checked.envelope.boot_id,
+            checked.envelope.seq,
+        ) {
+            UpgradeAdmission::Admitted(admission) => admission,
+            UpgradeAdmission::BeatFirst => return Err(Refusal::BeatFirst.into()),
+            UpgradeAdmission::Replay => return Err(Refusal::Replay.into()),
+            UpgradeAdmission::Busy => return Err(Refusal::Unavailable.into()),
+        };
+        let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
+        let node_id = checked.envelope.node_id.clone();
+        let boot_id = checked.envelope.boot_id.clone();
+        Ok(UpgradeResponse {
+            headers: vec![
+                ("Upgrade".to_string(), "websocket".to_string()),
+                ("Connection".to_string(), "Upgrade".to_string()),
+                ("Sec-WebSocket-Accept".to_string(), accept),
+                (
+                    "Sec-WebSocket-Protocol".to_string(),
+                    spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL.to_string(),
+                ),
+                (
+                    spawn_node_proto::terminal_bridge::HEADER_SERVER_TIME_MS.to_string(),
+                    now.to_string(),
+                ),
+                (HEADER_PRIMARY_KEY.to_string(), sig.primary_key),
+                (HEADER_PRIMARY_SIG.to_string(), sig.sig),
+            ],
+            on_upgrade: Box::new(move |socket, leftover| {
+                bridge.attach_admitted_node(
+                    &node_id, &boot_id, &node_name, admission, socket, leftover,
+                );
+            }),
+        })
     }
 
     /// Step 5: a cache hit verifies now; a miss is verified against the
@@ -534,10 +735,12 @@ impl Gateway {
         let refusal = match answer["error"].as_str().unwrap_or_default() {
             "unknown_node" => {
                 self.keys.evict(node_id);
+                self.terminal_bridge.evict_node(node_id);
                 Refusal::UnknownNode
             }
             "revoked" => {
                 self.keys.evict(node_id);
+                self.terminal_bridge.evict_node(node_id);
                 if verified {
                     Refusal::Revoked
                 } else {
@@ -595,21 +798,24 @@ impl Gateway {
             spec_sha256: &spec_sha,
             spec: &spec,
         };
-        let enrolled = self.ledger(store, |ledger| {
-            ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
-        })?;
-        if !enrolled.committed {
-            return Err(
-                match enrolled.answer["error"].as_str().unwrap_or_default() {
-                    "bad_request" => BAD,
-                    // Not (or no longer) a node this token may enroll.
-                    "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
-                    _ => Refusal::Unavailable.into(),
-                },
-            );
+        {
+            let _auth = self.lock_enroll_auth();
+            let enrolled = self.ledger(store, |ledger| {
+                ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
+            })?;
+            if !enrolled.committed {
+                return Err(
+                    match enrolled.answer["error"].as_str().unwrap_or_default() {
+                        "bad_request" => BAD,
+                        // Not (or no longer) a node this token may enroll.
+                        "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
+                        _ => Refusal::Unavailable.into(),
+                    },
+                );
+            }
+            let node_name = enrolled.answer.get("name").and_then(Value::as_str);
+            self.evict_enrolled_node(&envelope.node_id, node_name);
         }
-        self.keys
-            .insert(&envelope.node_id, pubkey, &envelope.boot_id);
         let answer = EnrollAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -634,41 +840,47 @@ impl Gateway {
         let value: Value = serde_json::from_slice(checked.signed_body).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
-        let mut verified = None;
-        let mut built = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_beat(
-                &envelope.node_id,
-                &envelope.boot_id,
-                seq,
-                &value,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    if answer["ok"] != true {
-                        return false;
-                    }
-                    match self.ack(answer, &envelope.node_id, now) {
-                        Ok(body) => {
-                            built = Some(body);
-                            true
+        let body = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let mut built = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_beat(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    seq,
+                    &value,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        if answer["ok"] != true {
+                            return false;
                         }
-                        Err(error) => {
-                            eprintln!("spawn-node-gateway: beat answer: {error}");
-                            false
+                        match self.ack(answer, &envelope.node_id, now) {
+                            Ok(body) => {
+                                built = Some(body);
+                                true
+                            }
+                            Err(error) => {
+                                eprintln!("spawn-node-gateway: beat answer: {error}");
+                                false
+                            }
                         }
-                    }
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), Some(body), true) = (verified, built, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), Some(body), true) = (verified, built, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            let node_name = called.answer.get("name").and_then(Value::as_str);
+            self.publish_verified_key(&envelope.node_id, key, &envelope.boot_id, node_name);
+            body
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
         Ok(self.signed(200, rid, now, body))
     }
 
@@ -745,28 +957,34 @@ impl Gateway {
         let value: Value = serde_json::from_slice(body).map_err(|_| BAD)?;
         let sha = spec_sha256(body);
         let envelope = &checked.envelope;
-        let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_spec(
-                &envelope.node_id,
-                &envelope.boot_id,
-                &sha,
-                &value,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+        let called = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_spec(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    &sha,
+                    &value,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), true) = (verified, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            self.keys
+                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
+            called
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
         let answer = SpecAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -793,28 +1011,34 @@ impl Gateway {
         let payload =
             ledger_payload(&push.events).map_err(|error| Answer::Refuse(error.refusal()))?;
         let envelope = &checked.envelope;
-        let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_agent_events(
-                &envelope.node_id,
-                &envelope.boot_id,
-                &push.terminal,
-                &payload,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
-                },
-            )
-        })?;
-        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+        let called = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let mut verified = None;
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_agent_events(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    &push.terminal,
+                    &payload,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+            let (Some(key), true) = (verified, called.committed) else {
+                return Err(Refusal::Unavailable.into());
+            };
+            self.keys
+                .refresh_if_present(&envelope.node_id, key, &envelope.boot_id);
+            called
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
         // The node's answer stays as it was; the usage only goes to the log.
         if called.answer["usage_inserted"].as_u64().unwrap_or(0) > 0
             || called.answer["usage_dropped"].as_u64().unwrap_or(0) > 0
@@ -1180,6 +1404,10 @@ impl http::Handler for Worker {
         self.gateway.handle(&mut self.store, request)
     }
 
+    fn handle_or_upgrade(&mut self, request: &mut Request<'_>) -> HandleOutcome {
+        self.gateway.handle_or_upgrade(&mut self.store, request)
+    }
+
     fn malformed(&mut self, _peer: IpAddr) -> Response {
         let now = (self.gateway.clock)();
         self.gateway
@@ -1433,5 +1661,521 @@ mod tests {
 
         let not_object = json!({"release": "nope"});
         assert!(release_from_answer(&not_object).is_err());
+    }
+
+    #[test]
+    fn node_auth_gate_serializes_boot_publication_and_revocation_order() {
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sngw-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let artifacts = dir.join("artifacts");
+        let results = dir.join("results");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::create_dir_all(&results).unwrap();
+
+        let gw = Arc::new(
+            Gateway::new(Settings {
+                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
+                cells: vec!["c1".to_string()],
+                public_prefix: String::new(),
+                artifacts,
+                results,
+                cas_dir: None,
+                staging_limits: crate::cas_sync::StagingLimits::default(),
+                clock: system_clock(),
+                connector: Arc::new(|| Err("unused mock connector".to_string())),
+            })
+            .unwrap(),
+        );
+
+        let node_id = "a".repeat(64);
+        let old_boot = "b".repeat(32);
+        let new_boot = "c".repeat(32);
+        let key = SigningKey::from_seed(&[7u8; 32]).unwrap().public_key();
+
+        // Case (a): delayed older-boot worker pauses before cache publication; newer-boot
+        // worker waits on node_auth_locks and publishes last, so old boot cannot win.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let gw1 = Arc::clone(&gw);
+        let nid1 = node_id.clone();
+        let ob1 = old_boot.clone();
+        let t1 = std::thread::spawn(move || {
+            let _auth = gw1.lock_node_auth(&nid1);
+            entered_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            gw1.keys
+                .insert_with_name(&nid1, key, &ob1, Some("orb".to_string()));
+        });
+        entered_rx.recv().unwrap();
+        let gw2 = Arc::clone(&gw);
+        let nid2 = node_id.clone();
+        let nb2 = new_boot.clone();
+        let t2 = std::thread::spawn(move || {
+            let _auth = gw2.lock_node_auth(&nid2);
+            gw2.keys
+                .insert_with_name(&nid2, key, &nb2, Some("orb".to_string()));
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(gw.keys.get(&node_id).unwrap().boot_id, new_boot);
+
+        // Case (b): pre-revocation worker pauses before publication while revocation runs;
+        // revocation waits on node_auth_locks and evicts after, never before.
+        let (rev_tx, rev_rx) = std::sync::mpsc::channel();
+        let gw3 = Arc::clone(&gw);
+        let nid3 = node_id.clone();
+        let nb3 = new_boot.clone();
+        let t3 = std::thread::spawn(move || {
+            let _auth = gw3.lock_node_auth(&nid3);
+            rev_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            gw3.keys
+                .insert_with_name(&nid3, key, &nb3, Some("orb".to_string()));
+        });
+        rev_rx.recv().unwrap();
+        let gw4 = Arc::clone(&gw);
+        let nid4 = node_id.clone();
+        let t4 = std::thread::spawn(move || {
+            let _auth = gw4.lock_node_auth(&nid4);
+            let err = gw4
+                .refused(&json!({"ok": false, "error": "revoked"}), true, &nid4)
+                .unwrap_err();
+            assert_eq!(err, Answer::Refuse(Refusal::Revoked));
+        });
+        t3.join().unwrap();
+        t4.join().unwrap();
+        assert!(gw.keys.get(&node_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reenroll_test_gateway(case: &str) -> (PathBuf, Arc<Gateway>) {
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sngw-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let artifacts = dir.join("artifacts");
+        let results = dir.join("results");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::create_dir_all(&results).unwrap();
+        let gw = Arc::new(
+            Gateway::new(Settings {
+                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
+                cells: vec!["c1".to_string()],
+                public_prefix: String::new(),
+                artifacts,
+                results,
+                cas_dir: None,
+                staging_limits: crate::cas_sync::StagingLimits::default(),
+                clock: system_clock(),
+                connector: Arc::new(|| Err("unused mock connector".to_string())),
+            })
+            .unwrap(),
+        );
+        (dir, gw)
+    }
+
+    fn send_signed_gateway_request(
+        addr: std::net::SocketAddr,
+        signer: &spawn_node_proto::NodeSigner,
+        target: &str,
+        seq: u64,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, String, Vec<u8>) {
+        use std::fmt::Write as _;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let now = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let envelope = signer.sign(Method::Get, target, seq, now, b"").unwrap();
+        let mut req = format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\n");
+        for &(k, v) in extra_headers {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        for (k, v) in envelope.to_headers() {
+            let _ = write!(req, "{k}: {v}\r\n");
+        }
+        req.push_str("\r\n");
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        sock.write_all(req.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let sep = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading gateway response");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = std::str::from_utf8(&buf[..sep]).unwrap().to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Content-Length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[sep + 4..].to_vec();
+        while body.len() < content_len {
+            let n = sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF reading response body");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        (status, head, body)
+    }
+
+    fn push_test_inventory_frame(
+        gw: &Gateway,
+        node_sock: &mut std::os::unix::net::UnixStream,
+        local: &str,
+    ) {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let inv = spawn_node_proto::terminal_bridge::BridgeFrame::Inventory(
+            spawn_node_proto::terminal_bridge::TerminalInventoryPush {
+                seq: 1,
+                terminals: vec![spawn_node_proto::terminal_bridge::NodeTerminalSummary {
+                    local: local.to_string(),
+                    name: None,
+                    origin: spawn_core::tui::TerminalOrigin::External,
+                    state: spawn_core::tui::TerminalLiveState::Live { pid: Some(1) },
+                    cwd: String::new(),
+                    title: String::new(),
+                    argv: vec![],
+                    labels: std::collections::BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                    agent: None,
+                    agent_status: spawn_core::port::AgentStatus::Unknown,
+                    session: None,
+                    telemetry: None,
+                    turn: 0,
+                    keep: false,
+                }],
+            },
+        );
+        let payload = spawn_node_proto::terminal_bridge::encode_bridge_frame(&inv).unwrap();
+        let mut framed = Vec::with_capacity(payload.len() + 14);
+        framed.push(0x81);
+        if payload.len() <= 125 {
+            framed.push(0x80 | u8::try_from(payload.len()).unwrap());
+        } else {
+            framed.push(0x80 | 0x7e);
+            framed.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        framed.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            framed.push(b ^ mask[i % 4]);
+        }
+        node_sock.write_all(&framed).unwrap();
+        for _ in 0..50 {
+            if !gw
+                .terminal_bridge
+                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn reenrollment_evicts_old_key_and_prevents_old_key_displacing_replacement() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway("reenroll");
+        let old_id = "1".repeat(64);
+        let new_id = "2".repeat(64);
+        let old_boot = "a".repeat(32);
+        let new_boot = "b".repeat(32);
+        let old_key = SigningKey::from_seed(&[1u8; 32]).unwrap().public_key();
+        let new_key = SigningKey::from_seed(&[2u8; 32]).unwrap().public_key();
+
+        gw.publish_verified_key(&old_id, old_key, &old_boot, Some("orb"));
+        let UpgradeAdmission::Admitted(adm_old) =
+            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 1)
+        else {
+            panic!("old admission must succeed");
+        };
+        let (gw_old, mut node_old) = UnixStream::pair().unwrap();
+        node_old
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_admitted_node(
+            &old_id,
+            &old_boot,
+            "orb",
+            adm_old,
+            Box::new(gw_old),
+            Vec::new(),
+        );
+
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_enrolled_node(&new_id, Some("orb"));
+        }
+
+        assert!(gw.keys.get(&old_id).is_none());
+        assert!(gw.keys.get(&new_id).is_none());
+
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(node_old.read(&mut eof_buf).unwrap_or(0), 0);
+        assert_eq!(
+            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 99),
+            UpgradeAdmission::BeatFirst
+        );
+        assert_eq!(
+            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1),
+            UpgradeAdmission::BeatFirst
+        );
+
+        gw.publish_verified_key(&new_id, new_key, &new_boot, Some("orb"));
+        assert_eq!(gw.keys.get(&new_id).unwrap().boot_id, new_boot);
+
+        let UpgradeAdmission::Admitted(adm_new) =
+            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1)
+        else {
+            panic!("new admission must succeed after beat");
+        };
+        let (gw_new, mut node_new) = UnixStream::pair().unwrap();
+        node_new
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_new
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_admitted_node(
+            &new_id,
+            &new_boot,
+            "orb",
+            adm_new,
+            Box::new(gw_new),
+            Vec::new(),
+        );
+
+        let (gw_rogue, mut node_rogue) = UnixStream::pair().unwrap();
+        node_rogue
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge
+            .attach_node(&old_id, &old_boot, "orb", Box::new(gw_rogue), Vec::new());
+        assert_eq!(node_rogue.read(&mut eof_buf).unwrap_or(0), 0);
+
+        push_test_inventory_frame(&gw, &mut node_new, "t_alive");
+        assert_eq!(
+            gw.terminal_bridge
+                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
+                .len(),
+            1
+        );
+
+        gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reenrollment_enforces_beat_first_over_http_for_upgrade_and_cached_verbs() {
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway("reenroll-http");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+        let addr = server.addr();
+
+        let old_key = SigningKey::from_seed(&[3u8; 32]).unwrap().public_key();
+        let new_signing = SigningKey::from_seed(&[4u8; 32]).unwrap();
+        let new_signer = spawn_node_proto::NodeSigner::new(new_signing, &"c".repeat(32)).unwrap();
+        let new_pub = new_signer.key.public_key();
+
+        gw.publish_verified_key(&"1".repeat(64), old_key, &"a".repeat(32), Some("orb"));
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_enrolled_node(&new_signer.node_id, Some("orb"));
+        }
+        assert!(gw.keys.get(&new_signer.node_id).is_none());
+
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let ws_headers = [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", ws_key.as_str()),
+            (
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            ),
+        ];
+
+        assert_http_beat_first(addr, &new_signer, &ws_headers, 1);
+
+        gw.publish_verified_key(
+            &new_signer.node_id,
+            new_pub,
+            &new_signer.boot_id,
+            Some("orb"),
+        );
+        let (ok_status, ok_head, _) = send_signed_gateway_request(
+            addr,
+            &new_signer,
+            "/node/v1/terminal-bridge",
+            3,
+            &ws_headers,
+        );
+        assert_eq!(ok_status, 101, "{ok_head}");
+
+        server.drain(Duration::from_secs(2));
+        gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_http_beat_first(
+        addr: std::net::SocketAddr,
+        signer: &spawn_node_proto::NodeSigner,
+        ws_headers: &[(&str, &str)],
+        seq_start: u64,
+    ) {
+        let (upgrade_status, _, upgrade_body) = send_signed_gateway_request(
+            addr,
+            signer,
+            "/node/v1/terminal-bridge",
+            seq_start,
+            ws_headers,
+        );
+        assert_eq!(upgrade_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&upgrade_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+
+        let (manifest_status, _, manifest_body) = send_signed_gateway_request(
+            addr,
+            signer,
+            "/node/v1/registry-manifest",
+            seq_start + 1,
+            &[("Connection", "close")],
+        );
+        assert_eq!(manifest_status, 409);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&manifest_body).unwrap()["error"].as_str(),
+            Some("beat_first")
+        );
+    }
+
+    #[test]
+    fn same_key_reenrollment_evicts_own_cache_and_session_until_next_beat() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway("same-key-reenroll");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = crate::spawn_with(listener, &gw, 1, http::Timeouts::default()).unwrap();
+        let addr = server.addr();
+
+        let same_boot_signer = spawn_node_proto::NodeSigner::new(
+            SigningKey::from_seed(&[5u8; 32]).unwrap(),
+            &"a".repeat(32),
+        )
+        .unwrap();
+        let next_boot_signer = spawn_node_proto::NodeSigner::new(
+            SigningKey::from_seed(&[5u8; 32]).unwrap(),
+            &"b".repeat(32),
+        )
+        .unwrap();
+        let shared_pub = same_boot_signer.key.public_key();
+
+        gw.publish_verified_key(
+            &same_boot_signer.node_id,
+            shared_pub,
+            &same_boot_signer.boot_id,
+            Some("orb"),
+        );
+        let (gw_live, mut node_live) = UnixStream::pair().unwrap();
+        node_live
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_node(
+            &same_boot_signer.node_id,
+            &same_boot_signer.boot_id,
+            "orb",
+            Box::new(gw_live),
+            Vec::new(),
+        );
+
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.evict_enrolled_node(&same_boot_signer.node_id, Some("orb"));
+        }
+        assert!(gw.keys.get(&same_boot_signer.node_id).is_none());
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(node_live.read(&mut eof_buf).unwrap_or(0), 0);
+
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef");
+        let ws_headers = [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", ws_key.as_str()),
+            (
+                "Sec-WebSocket-Protocol",
+                spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL,
+            ),
+        ];
+        assert_http_beat_first(addr, &same_boot_signer, &ws_headers, 1);
+        assert_http_beat_first(addr, &next_boot_signer, &ws_headers, 1);
+
+        gw.publish_verified_key(
+            &next_boot_signer.node_id,
+            shared_pub,
+            &next_boot_signer.boot_id,
+            Some("orb"),
+        );
+        let (ok_status, ok_head, _) = send_signed_gateway_request(
+            addr,
+            &next_boot_signer,
+            "/node/v1/terminal-bridge",
+            3,
+            &ws_headers,
+        );
+        assert_eq!(ok_status, 101, "{ok_head}");
+
+        server.drain(Duration::from_secs(2));
+        gw.terminal_bridge.drain(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,8 @@ pub mod reload;
 pub mod results;
 /// Bounded span/size parsing helpers.
 pub mod span;
+/// Persistent node WebSocket bridge and loopback admin terminal relay.
+pub mod terminal_bridge;
 
 pub use config::Config;
 pub use gateway::{

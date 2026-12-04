@@ -1044,3 +1044,225 @@ fn thousand_concurrent_gateway_requests_stay_bounded_under_1c1g_pg() {
         "total pg_stat_activity {peak_total} must be in 1..=22"
     );
 }
+
+fn ws_upgrade_headers() -> Vec<(String, String)> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use spawn_node_proto::terminal_bridge::BRIDGE_WS_SUBPROTOCOL;
+
+    vec![
+        ("Connection".to_string(), "Upgrade".to_string()),
+        ("Upgrade".to_string(), "websocket".to_string()),
+        ("Sec-WebSocket-Version".to_string(), "13".to_string()),
+        (
+            "Sec-WebSocket-Key".to_string(),
+            BASE64.encode(b"0123456789abcdef"),
+        ),
+        (
+            "Sec-WebSocket-Protocol".to_string(),
+            BRIDGE_WS_SUBPROTOCOL.to_string(),
+        ),
+    ]
+}
+
+fn write_valid_manifest(artifacts: &std::path::Path) {
+    std::fs::write(
+        artifacts.join("registry-manifest.json"),
+        format!(
+            r#"{{"registry":"{}","pack":{{"digest":"sha256:{}","size":1234}}}}"#,
+            "e".repeat(64),
+            "a".repeat(64),
+        ),
+    )
+    .unwrap();
+}
+
+fn open_terminal_bridge_ws(
+    addr: std::net::SocketAddr,
+    signer: &NodeSigner,
+    seq: u64,
+) -> std::net::TcpStream {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    let envelope = signer
+        .sign(Method::Get, "/node/v1/terminal-bridge", seq, now_ms(), b"")
+        .unwrap();
+    let mut raw_req = format!("GET /node/v1/terminal-bridge HTTP/1.1\r\nHost: {addr}\r\n");
+    for (k, v) in ws_upgrade_headers() {
+        let _ = write!(raw_req, "{k}: {v}\r\n");
+    }
+    for (k, v) in envelope.to_headers() {
+        let _ = write!(raw_req, "{k}: {v}\r\n");
+    }
+    raw_req.push_str("\r\n");
+
+    let mut ws_tcp = TcpStream::connect(addr).unwrap();
+    ws_tcp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    ws_tcp
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    ws_tcp.write_all(raw_req.as_bytes()).unwrap();
+    ws_tcp.flush().unwrap();
+
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 2048];
+    while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = ws_tcp.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for 101");
+        resp.extend_from_slice(&buf[..n]);
+    }
+    let head = std::str::from_utf8(&resp).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{head}"
+    );
+    ws_tcp
+}
+
+fn sync_bridge_ws_ping(stream: &mut std::net::TcpStream, ts_ms: u64) {
+    use spawn_node_proto::terminal_bridge::{BridgeFrame, encode_bridge_frame, parse_bridge_frame};
+    use std::io::Read as _;
+
+    let payload = encode_bridge_frame(&BridgeFrame::Ping { ts_ms }).unwrap();
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81);
+    if payload.len() <= 125 {
+        frame.push(0x80 | u8::try_from(payload.len()).unwrap());
+    } else {
+        frame.push(0x80 | 0x7e);
+        frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+    }
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).unwrap();
+    stream.flush().unwrap();
+
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).unwrap();
+    assert_eq!(hdr[0], 0x81);
+    let len = match hdr[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        }
+        n => usize::from(n),
+    };
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).unwrap();
+    assert!(matches!(
+        parse_bridge_frame(&body).unwrap(),
+        BridgeFrame::Pong { ts_ms: got } if got == ts_ms
+    ));
+}
+
+#[test]
+fn enroll_requires_beat_before_terminal_bridge_upgrade() {
+    let (_schema, owner, harness) = setup("gw_enroll_beat_first");
+    write_valid_manifest(&harness.artifacts);
+    let node = signer();
+
+    let enrolled = enroll(&owner, &harness);
+    assert_eq!(enrolled.status, 200, "{}", enrolled.json());
+    assert!(harness.gateway.keys().get(&node_id()).is_none());
+
+    // A valid POST /node/v1/spec before the first heartbeat succeeds but must NOT populate KeyCache.
+    let spec_reply = harness.post(&node, "/node/v1/spec", 1, &read("spec.json"));
+    assert_eq!(spec_reply.status, 200, "{}", spec_reply.json());
+    spec_reply.verify(&node_id(), &boot_id(), 1);
+    assert!(harness.gateway.keys().get(&node_id()).is_none());
+
+    let headers = ws_upgrade_headers();
+    harness
+        .get(&node, "/node/v1/terminal-bridge", 2, &headers)
+        .assert_refused(Refusal::BeatFirst, 2);
+    harness
+        .get(&node, "/node/v1/registry-manifest", 3, &[])
+        .assert_refused(Refusal::BeatFirst, 3);
+
+    let beaten = beat(&harness, &node, 4);
+    assert_eq!(beaten.status, 200, "{}", beaten.json());
+
+    let manifest = harness.get(&node, "/node/v1/registry-manifest", 5, &[]);
+    assert_eq!(manifest.status, 200, "{}", manifest.json());
+    let ws_tcp = open_terminal_bridge_ws(harness.addr, &node, 6);
+    drop(ws_tcp);
+    harness
+        .gateway
+        .terminal_bridge()
+        .drain(Duration::from_secs(2));
+}
+
+#[test]
+fn same_key_reenrollment_evicts_live_bridge_and_requires_beat_first() {
+    use std::io::Read as _;
+
+    let (_schema, owner, harness) = setup("gw_same_key_reenroll");
+    write_valid_manifest(&harness.artifacts);
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+
+    let mut live_ws = open_terminal_bridge_ws(harness.addr, &node, 2);
+    sync_bridge_ws_ping(&mut live_ws, 42);
+
+    let tok2 = EnrollToken::new([0x5au8; 32], &primary_key().public_key());
+    let tok2_sha: [u8; 32] = spawn_node_proto::codec::sha256(tok2.as_str().as_bytes());
+    owner
+        .node_enroll_token("n252", None, &tok2_sha, 600_000)
+        .expect("fresh token");
+    let mut re_body = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{}\",\"spec\":",
+        tok2.as_str(),
+        v("node_pubkey_b64u")
+    )
+    .into_bytes();
+    re_body.extend_from_slice(&read("spec.json"));
+    re_body.push(b'}');
+    let re_enrolled = harness.post(&node, "/node/v1/enroll", 0, &re_body);
+    assert_eq!(re_enrolled.status, 200, "{}", re_enrolled.json());
+
+    assert!(harness.gateway.keys().get(&node_id()).is_none());
+    let mut eof_buf = [0u8; 32];
+    assert_eq!(live_ws.read(&mut eof_buf).unwrap_or(0), 0);
+
+    let headers = ws_upgrade_headers();
+    harness
+        .get(&node, "/node/v1/terminal-bridge", 3, &headers)
+        .assert_refused(Refusal::BeatFirst, 3);
+    harness
+        .get(&node, "/node/v1/registry-manifest", 4, &[])
+        .assert_refused(Refusal::BeatFirst, 4);
+
+    let other_boot = NodeSigner::new(common::node_key(), &"f".repeat(32)).unwrap();
+    let other_up = harness.get(&other_boot, "/node/v1/terminal-bridge", 1, &headers);
+    assert_eq!(other_up.status, 409);
+    assert_eq!(other_up.json()["error"].as_str(), Some("beat_first"));
+    other_up.verify(&node_id(), &other_boot.boot_id, 1);
+
+    let other_man = harness.get(&other_boot, "/node/v1/registry-manifest", 2, &[]);
+    assert_eq!(other_man.status, 409);
+    assert_eq!(other_man.json()["error"].as_str(), Some("beat_first"));
+    other_man.verify(&node_id(), &other_boot.boot_id, 2);
+
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    assert_eq!(
+        harness
+            .get(&node, "/node/v1/registry-manifest", 2, &[])
+            .status,
+        200
+    );
+    let next_ws = open_terminal_bridge_ws(harness.addr, &node, 3);
+    drop(next_ws);
+    harness
+        .gateway
+        .terminal_bridge()
+        .drain(Duration::from_secs(2));
+}
