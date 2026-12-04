@@ -488,6 +488,8 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
          and e.kind -> 'detail' -> 'record' ->> 'type' in
              ('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
               'backup.dumped', 'backup.bundled', 'backup.verified',
+              'backup.drilled.controllers', 'backup.drilled.missions',
+              'backup.drilled.transcripts', 'backup.drilled.sync',
               'execution.interrupted', 'execution.cleared', 'host.judge')
        order by e.commit_xid, e.id
        limit $2) x"

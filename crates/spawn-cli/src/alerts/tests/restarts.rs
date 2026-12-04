@@ -709,6 +709,85 @@ fn a_start_replays_no_other_record_as_a_deploy() {
     });
 }
 
+/// A restart replays `backup.drilled.controllers` history into the shared
+/// `drill_failed` alert (PR #523): the 2026-12-03 controllers-drill reds
+/// sat inside the 7-day history but the HISTORY type filter and the feed
+/// match both omitted `backup.drilled.*`, so a restarted loop never saw
+/// them. A failed per-controller record fires its occurrence key with the
+/// controller subject and category evidence; a later green record clears
+/// it on the next start's replay.
+#[test]
+fn a_restart_replays_failed_drilled_controllers_into_drill_failed() {
+    in_schema("alerts_drilled_controllers_replay", |store, client| {
+        let failed = record(
+            client,
+            2,
+            r#"{"type":"backup.drilled.controllers","ok":false,
+                "reason":"spawn: current bca3fafc00000000000000000000000000000000: source_missing_commit: fatal: not a tree object",
+                "bundle":"b1","bundle_event_id":15556,"mismatches":0,"duration_ms":108388,
+                "run":1796336592879,"controller":"spawn","missions":[3077],
+                "source":"/data01/spawn/missions/spawn.git",
+                "failure_category":"source_missing_commit",
+                "current":{"commit":"bca3fafc00000000000000000000000000000000",
+                           "category":"source_missing_commit","error":"fatal: not a tree object",
+                           "live":{"ok":false,"files":0,"differing":[]},
+                           "held":null,"held_error":"fatal: bad object"},
+                "prev":null,"left_out":[".controller"]}"#,
+        );
+        let mut monitor = Monitor::with(settings());
+        let mut lines = Vec::new();
+        monitor.start(store, &mut lines).expect("the step starts");
+        let key = format!("drill_failed:{failed}");
+        assert_eq!(
+            alert(client, &key),
+            ("open".to_string(), None),
+            "the replayed controllers failure must fire: {lines:?}"
+        );
+        let row: (String, Value) = client
+            .query_one(
+                "select subject, evidence from spawn_alerts where key = $1",
+                &[&key],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .expect("the alert row");
+        assert_eq!(
+            row.0, "spawn",
+            "the alert is subject-scoped to the controller"
+        );
+        assert_eq!(row.1["failure_category"], "source_missing_commit");
+        assert_eq!(row.1["controller"], "spawn");
+        assert_eq!(row.1["drill"], "backup.drilled.controllers");
+
+        // A later green record (the next daily run after remediation) is
+        // replayed by a fresh start and clears the occurrence.
+        let passed = record(
+            client,
+            0,
+            r#"{"type":"backup.drilled.controllers","ok":true,"reason":"",
+                "bundle":"b2","bundle_event_id":16000,"mismatches":0,"duration_ms":42000,
+                "run":1796422192879,"controller":"spawn","missions":[3077],
+                "source":"/data01/spawn/missions/spawn.git",
+                "current":{"commit":"cccccccccccccccccccccccccccccccccccccccc",
+                           "category":null,"error":null,
+                           "live":{"ok":true,"files":10,"differing":[]},
+                           "held":{"commit":"cccccccccccccccccccccccccccccccccccccccc",
+                                   "lag_commits":0,"lag_hours":0,"ok":true,
+                                   "files":10,"differing":[]},"held_error":null},
+                "prev":null,"left_out":[".controller"]}"#,
+        );
+        drop(monitor);
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the second start replays the green record");
+        assert_eq!(
+            alert(client, &key),
+            ("cleared".to_string(), Some(passed)),
+            "the green controllers record clears the open occurrence"
+        );
+    });
+}
+
 /// A rejection and an abort the store's missions and tasks already
 /// hold fold once (objective 106): the step goes on from the
 /// watermark its mirror read in the same statement, so its first

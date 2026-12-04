@@ -503,6 +503,213 @@ fn a_controllers_drill_record_takes_its_own_fields_each_of_its_kind() {
     assert_eq!(control_records(&mut client, "backup.drilled.missions"), 0);
 }
 
+/// Set a (possibly nested) JSON path on a record, creating object parents.
+fn set_json_path(record: &mut Value, path: &[&str], value: Value) {
+    let mut at = record;
+    for key in &path[..path.len() - 1] {
+        at = at
+            .as_object_mut()
+            .expect("the path stays inside objects")
+            .entry(*key)
+            .or_insert_with(|| json!({}));
+    }
+    let last = path[path.len() - 1];
+    at.as_object_mut()
+        .expect("the parent is an object")
+        .insert(last.to_string(), value);
+}
+
+/// PR #523: the controllers drill classifies an archive failure
+/// (`current.category` + persisted `current.error` + `current.held_error`)
+/// and reports the four diff facets as `live.counts` / `held.counts`, with
+/// a record-level `failure_category` (including the controller-less
+/// run-level `backup_restore_unavailable`). The wire contract takes these
+/// additive fields with their kinds and keeps refusing unknown keys and
+/// malformed counts.
+#[test]
+#[allow(clippy::too_many_lines)] // four accepted shapes plus fifteen contract mutations, case by case
+fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
+    let (store, schema) = store("backup_drilled_category");
+    let mut client = admin(&schema);
+    let missing = "b".repeat(40);
+    let classified = json!({
+        "type": "backup.drilled.controllers", "ok": false,
+        "reason": "spawn: current bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb: \
+                   [source_missing_commit] git archive: fatal: not a tree object",
+        "bundle": "bundle-20261203T220000Z", "bundle_event_id": 15556,
+        "mismatches": 0, "duration_ms": 108_388,
+        "run": 1_796_336_592_879i64, "controller": "spawn", "missions": [3077],
+        "source": "/data01/spawn/missions/spawn.git",
+        "failure_category": "source_missing_commit",
+        "current": {
+            "commit": missing,
+            "category": "source_missing_commit",
+            "error": "git archive bbbb from /data01/spawn/missions/spawn.git: \
+                     fatal: not a tree object: bbbb",
+            "live": {"ok": false, "files": 0, "differing": [],
+                     "counts": {"live_only": 0, "archive_only": 0,
+                                "changed_bytes": 0, "mode_or_symlink": 0}},
+            "held": null,
+            "held_error": "git rev-list --topo-order (the live source): fatal: bad object bbbb"
+        },
+        "prev": null,
+        "left_out": [".controller", ".deps", "web/node_modules", "bin/spawn-gate"],
+    });
+    store
+        .backup_record(&classified)
+        .expect("a classified archive-failure record with the new tree fields is taken");
+
+    let commit = "8adefdef".repeat(5);
+    let mismatched = json!({
+        "type": "backup.drilled.controllers", "ok": false,
+        "reason": "spawn: current 8adefdef: [tree_mismatch] 4 path(s) differ",
+        "bundle": "bundle-20261204T220000Z", "bundle_event_id": 16000,
+        "mismatches": 4, "duration_ms": 42000,
+        "run": 1_796_422_192_879i64, "controller": "seed-cc", "missions": [3077],
+        "source": "/data01/spawn/missions/seed.git",
+        "failure_category": "tree_mismatch",
+        "current": {
+            "commit": commit,
+            "category": "tree_mismatch",
+            "error": null,
+            "live": {"ok": false, "files": 4,
+                     "differing": ["README.md: other bytes", "tool.sh: the executable bit differs",
+                                   "gone.txt: not in the live tree", "extra.txt: not in the commit"],
+                     "counts": {"live_only": 1, "archive_only": 1,
+                                "changed_bytes": 1, "mode_or_symlink": 1}},
+            "held": {"commit": commit, "lag_commits": 0, "lag_hours": 0, "ok": true,
+                     "files": 4, "differing": [],
+                     "counts": {"live_only": 0, "archive_only": 0,
+                                "changed_bytes": 0, "mode_or_symlink": 0}},
+            "held_error": null
+        },
+        "prev": null,
+        "left_out": [".controller"],
+    });
+    store
+        .backup_record(&mismatched)
+        .expect("a tree-mismatch record with four facet counts is taken");
+
+    let unrestorable = json!({
+        "type": "backup.drilled.controllers", "ok": false,
+        "reason": "the backup cannot be restored: no bundle of the chain holds it",
+        "bundle": "bundle-x", "bundle_event_id": 15556, "mismatches": 0, "duration_ms": 12000,
+        "failure_category": "backup_restore_unavailable",
+    });
+    store
+        .backup_record(&unrestorable)
+        .expect("the controller-less run record may carry its derived category");
+
+    // The exact shape the Rust writer (`Tree::json` + `record`) emits for a
+    // fully green controller: every new key present, the optional scalars
+    // explicit null, both count objects with the four zero facets.
+    let green_commit = "e".repeat(40);
+    let green = json!({
+        "type": "backup.drilled.controllers", "ok": true, "reason": "",
+        "bundle": "bundle-20261204T220000Z", "bundle_event_id": 16001,
+        "mismatches": 0, "duration_ms": 31000,
+        "run": 1_796_422_192_879i64, "controller": "spawn", "missions": [3077],
+        "source": "/data01/spawn/missions/spawn.git",
+        "failure_category": Value::Null,
+        "current": {
+            "commit": green_commit,
+            "category": Value::Null,
+            "error": Value::Null,
+            "held_error": Value::Null,
+            "live": {"ok": true, "files": 12, "differing": [],
+                     "counts": {"live_only": 0, "archive_only": 0,
+                                "changed_bytes": 0, "mode_or_symlink": 0}},
+            "held": {"commit": green_commit, "lag_commits": 0, "lag_hours": 0,
+                     "ok": true, "files": 12, "differing": [],
+                     "counts": {"live_only": 0, "archive_only": 0,
+                                "changed_bytes": 0, "mode_or_symlink": 0}},
+        },
+        "prev": Value::Null,
+        "left_out": [".controller", ".deps", "web/node_modules", "bin/spawn-gate"],
+    });
+    store
+        .backup_record(&green)
+        .expect("a green record in the writer's exact new shape (null category/errors, zero counts) is taken");
+
+    assert_eq!(
+        control_records(&mut client, "backup.drilled.controllers"),
+        4,
+        "all four new-shape records are in the control stream"
+    );
+
+    let mut reject_cases: Vec<(&str, Value)> = Vec::new();
+    // Each case starts from an accepted record and mutates one path.
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["failure_category"], json!(1));
+    reject_cases.push(("failure_category as a number", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["failure_kind"], json!("source_missing_commit"));
+    reject_cases.push(("an unknown top-level key", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "bogus"], json!(1));
+    reject_cases.push(("an unknown tree key", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "category"], json!(1));
+    reject_cases.push(("tree category as a number", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "error"], json!(true));
+    reject_cases.push(("tree error as a boolean", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "held_error"], json!(1));
+    reject_cases.push(("held_error as a number", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "live", "counts"], json!([1, 2]));
+    reject_cases.push(("live counts as an array", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "live", "counts", "extra"], json!(1));
+    reject_cases.push(("an unknown count facet", case));
+    let mut case = classified.clone();
+    set_json_path(
+        &mut case,
+        &["current", "live", "counts", "live_only"],
+        json!(-1),
+    );
+    reject_cases.push(("a negative count", case));
+    let mut case = classified.clone();
+    set_json_path(
+        &mut case,
+        &["current", "live", "counts", "changed_bytes"],
+        json!(1.5),
+    );
+    reject_cases.push(("a fractional count", case));
+    let mut case = classified.clone();
+    set_json_path(
+        &mut case,
+        &["current", "live", "counts", "mode_or_symlink"],
+        json!("1"),
+    );
+    reject_cases.push(("a count as text", case));
+    let mut case = mismatched.clone();
+    set_json_path(&mut case, &["current", "held", "counts", "nope"], json!(1));
+    reject_cases.push(("an unknown held count facet", case));
+    let mut case = mismatched.clone();
+    set_json_path(&mut case, &["current", "held", "counts", "lag"], json!(1));
+    reject_cases.push(("a held count key that is not a facet", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["failure_category"], json!("y".repeat(65)));
+    reject_cases.push(("an overlong top-level failure_category", case));
+    let mut case = classified.clone();
+    set_json_path(&mut case, &["current", "error"], json!("x".repeat(1001)));
+    reject_cases.push(("an overlong tree error", case));
+
+    for (what, record) in reject_cases {
+        assert!(
+            store.backup_record(&record).is_err(),
+            "the contract must refuse {what}: {record}"
+        );
+    }
+    assert_eq!(
+        control_records(&mut client, "backup.drilled.controllers"),
+        4,
+        "none of the refused mutations was recorded"
+    );
+}
+
 /// Every drill record shape the store takes through spawn_backup_record
 /// (a pass, a failure, a compared controller with a previous tree and with
 /// none, a controllers run that could not restore the backup) reads back

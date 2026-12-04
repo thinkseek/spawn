@@ -4115,6 +4115,8 @@ fn an_owner_request_with_no_outcome_for_its_bound_fires_once_and_its_outcome_cle
 /// (alerts/archives.rs).
 mod archive_failed;
 
+mod drilled;
+
 mod restarts;
 
 mod server_errors;
