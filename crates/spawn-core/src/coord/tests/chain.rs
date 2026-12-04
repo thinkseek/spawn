@@ -9,9 +9,9 @@ use super::samples::{lease, path, sha, text};
 use crate::coord::fission::MAX_CHILDREN_PER_SPLIT;
 use crate::coord::{
     Acceptance, Artifact, BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink,
-    ChainViolation, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath,
-    NonEmpty, Outcome, ProductionSource, RepoPath, SplitEdge, TaskContract, compute_proof_digest,
-    find_test_env_in_production, verify_chain,
+    ChainReceipt, ChainViolation, ContextRef, FileLockLease, HandoffPacket, Invariant, LeaseMode,
+    LeasePath, NonEmpty, Outcome, PrincipalRole, ProductionSource, RepoPath, SplitEdge,
+    TaskContract, compute_proof_digest, find_test_env_in_production, verify_chain,
 };
 use crate::id::CommitId;
 
@@ -99,13 +99,22 @@ fn seal_link(
         touched,
         open: Vec::new(),
     };
-    let proof = compute_proof_digest(&contract.base, &contract_digest, &result, &attestation)
-        .expect("proof digest");
+    let handoff_digest = handoff.digest().expect("handoff digest");
+    let producer = text(producer);
+    let proof = compute_proof_digest(
+        &contract_digest,
+        &handoff_digest,
+        &result,
+        &producer,
+        &attestation,
+        &touched_production_sources,
+    )
+    .expect("proof digest");
     ChainLink {
         contract,
         handoff,
         result,
-        producer: text(producer),
+        producer,
         attestation,
         proof,
         touched_production_sources,
@@ -603,22 +612,29 @@ fn adversarial_3_child_drops_parent_invariant_refused() {
     }));
 }
 
+fn reseal_link_with(mut link: ChainLink, attestation: ChainAttestation) -> ChainLink {
+    let contract_digest = link.contract.digest().expect("contract digest");
+    let handoff_digest = link.handoff.digest().expect("handoff digest");
+    link.attestation = attestation;
+    link.proof = compute_proof_digest(
+        &contract_digest,
+        &handoff_digest,
+        &link.result,
+        &link.producer,
+        &link.attestation,
+        &link.touched_production_sources,
+    )
+    .expect("proof");
+    link
+}
+
 #[test]
 fn adversarial_4_self_verification_unverified_and_ungated_machine_acceptance_refused() {
     let base = single_leaf_bundle();
     let link0 = &base.links[0];
-    let contract_digest = link0.contract.digest().expect("contract digest");
 
     // (a) Unverified attestation.
-    let mut unverified_link = link0.clone();
-    unverified_link.attestation = ChainAttestation::Unverified;
-    unverified_link.proof = compute_proof_digest(
-        &unverified_link.contract.base,
-        &contract_digest,
-        &unverified_link.result,
-        &unverified_link.attestation,
-    )
-    .expect("proof");
+    let unverified_link = reseal_link_with(link0.clone(), ChainAttestation::Unverified);
     let unverified_bundle = ChainBundle {
         links: NonEmpty::new(vec![unverified_link]).expect("non-empty"),
         ..base.clone()
@@ -627,18 +643,13 @@ fn adversarial_4_self_verification_unverified_and_ungated_machine_acceptance_ref
     assert!(unv_errs.contains(&ChainViolation::MissingIndependentVerification { index: 0 }));
 
     // (b) Self-review (reviewer == producer).
-    let mut self_link = link0.clone();
-    self_link.attestation = ChainAttestation::Review {
-        reviewer: self_link.producer.clone(),
-        evidence_digest: sha("self-approved"),
-    };
-    self_link.proof = compute_proof_digest(
-        &self_link.contract.base,
-        &contract_digest,
-        &self_link.result,
-        &self_link.attestation,
-    )
-    .expect("proof");
+    let self_link = reseal_link_with(
+        link0.clone(),
+        ChainAttestation::Review {
+            reviewer: link0.producer.clone(),
+            evidence_digest: sha("self-approved"),
+        },
+    );
     let self_bundle = ChainBundle {
         links: NonEmpty::new(vec![self_link]).expect("non-empty"),
         ..base.clone()
@@ -652,18 +663,13 @@ fn adversarial_4_self_verification_unverified_and_ungated_machine_acceptance_ref
     assert!(self_errs.contains(&ChainViolation::MachineAcceptanceNotGated { index: 0 }));
 
     // (c) Distinct reviewer, but contract requires machine Acceptance::Test.
-    let mut review_for_test_link = link0.clone();
-    review_for_test_link.attestation = ChainAttestation::Review {
-        reviewer: text("independent-human"),
-        evidence_digest: sha("lgtm"),
-    };
-    review_for_test_link.proof = compute_proof_digest(
-        &review_for_test_link.contract.base,
-        &contract_digest,
-        &review_for_test_link.result,
-        &review_for_test_link.attestation,
-    )
-    .expect("proof");
+    let review_for_test_link = reseal_link_with(
+        link0.clone(),
+        ChainAttestation::Review {
+            reviewer: text("independent-human"),
+            evidence_digest: sha("lgtm"),
+        },
+    );
     let ungated_bundle = ChainBundle {
         links: NonEmpty::new(vec![review_for_test_link]).expect("non-empty"),
         ..base
@@ -675,21 +681,25 @@ fn adversarial_4_self_verification_unverified_and_ungated_machine_acceptance_ref
 #[test]
 fn adversarial_5_mutated_spec_reusing_old_proof_refused() {
     let original = single_leaf_bundle();
-    let old_contract_digest = original.links[0].contract.digest().expect("old digest");
-    let old_proof = original.links[0].proof;
+    let orig = &original.links[0];
+    let old_contract_digest = orig.contract.digest().expect("old digest");
+    let handoff_digest = orig.handoff.digest().expect("handoff digest");
+    let old_proof = orig.proof;
 
-    let mut mutated_contract = original.links[0].contract.clone();
+    let mut mutated_contract = orig.contract.clone();
     mutated_contract.goal = text("Silently widened goal reusing old proof");
     let new_contract_digest = mutated_contract.digest().expect("new digest");
     let expected_new_proof = compute_proof_digest(
-        &mutated_contract.base,
         &new_contract_digest,
-        &original.links[0].result,
-        &original.links[0].attestation,
+        &handoff_digest,
+        &orig.result,
+        &orig.producer,
+        &orig.attestation,
+        &orig.touched_production_sources,
     )
     .expect("new proof");
 
-    let mut mutated_link = original.links[0].clone();
+    let mut mutated_link = orig.clone();
     mutated_link.contract = mutated_contract;
     let tampered = ChainBundle {
         links: NonEmpty::new(vec![mutated_link]).expect("non-empty"),
@@ -795,4 +805,578 @@ mod tests {\n\
         protected_paths: Vec::new(),
     };
     assert!(verify_chain(&clean_bundle).is_ok());
+}
+
+fn scoped_contract(task: i64, base: BaseRef, lease_path: LeasePath) -> TaskContract {
+    make_contract(
+        task,
+        base,
+        &format!("Scoped task {task}"),
+        BTreeSet::from([lease(lease_path, LeaseMode::Exclusive)]),
+        full_invariants(),
+        vec![Acceptance::Check {
+            name: text("tests"),
+        }],
+    )
+}
+
+#[test]
+fn split_graph_integrity_refuses_cycles_multi_parent_dup_edges_and_depth_lies() {
+    assert_split_cycle_and_self_loop_refused();
+    assert_shared_child_and_duplicate_parent_refused();
+    assert_depth_lie_refused_while_two_level_tree_passes();
+}
+
+fn assert_split_cycle_and_self_loop_refused() {
+    let mut bundle = single_leaf_bundle();
+    let p = scoped_contract(
+        701,
+        bundle.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src")),
+    );
+    let c = scoped_contract(
+        702,
+        bundle.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src")),
+    );
+    let p_d = p.digest().expect("p");
+    let c_d = c.digest().expect("c");
+
+    bundle.parent_contracts = vec![p, c];
+    bundle.splits = vec![
+        SplitEdge {
+            parent_contract: p_d,
+            parent_depth: 0,
+            children: vec![c_d],
+        },
+        SplitEdge {
+            parent_contract: c_d,
+            parent_depth: 1,
+            children: vec![p_d],
+        },
+    ];
+    let cycle_errs = verify_chain(&bundle).expect_err("2-node split cycle must fail");
+    assert!(
+        cycle_errs
+            .iter()
+            .any(|err| matches!(err, ChainViolation::SplitCycle { .. })),
+        "{cycle_errs:?}"
+    );
+
+    bundle.splits = vec![SplitEdge {
+        parent_contract: p_d,
+        parent_depth: 0,
+        children: vec![p_d],
+    }];
+    let self_loop_errs = verify_chain(&bundle).expect_err("self-loop split must fail");
+    assert!(self_loop_errs.contains(&ChainViolation::SplitCycle { contract: p_d }));
+}
+
+fn assert_shared_child_and_duplicate_parent_refused() {
+    let base_leaf = single_leaf_bundle();
+    let p1 = scoped_contract(
+        710,
+        base_leaf.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src")),
+    );
+    let p2 = scoped_contract(
+        711,
+        base_leaf.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src/coord")),
+    );
+    let c = base_leaf.links[0].contract.clone();
+    let p1_d = p1.digest().expect("p1");
+    let p2_d = p2.digest().expect("p2");
+    let c_d = c.digest().expect("c");
+
+    let shared_child = ChainBundle {
+        parent_contracts: vec![p1.clone(), p2],
+        splits: vec![
+            SplitEdge {
+                parent_contract: p1_d,
+                parent_depth: 0,
+                children: vec![c_d],
+            },
+            SplitEdge {
+                parent_contract: p2_d,
+                parent_depth: 0,
+                children: vec![c_d],
+            },
+        ],
+        ..base_leaf.clone()
+    };
+    let shared_errs = verify_chain(&shared_child).expect_err("shared child must fail");
+    assert!(
+        shared_errs.contains(&ChainViolation::SplitChildMultipleParents {
+            child: c_d,
+            first_parent: p1_d,
+            second_parent: p2_d,
+        })
+    );
+
+    let mut children = Vec::new();
+    let mut digests = Vec::new();
+    for idx in 0..6 {
+        let child = scoped_contract(
+            720 + i64::try_from(idx).expect("small index"),
+            base_leaf.anchor.clone(),
+            LeasePath::File(path(&format!("crates/spawn-core/src/part_{idx}.rs"))),
+        );
+        digests.push(child.digest().expect("child"));
+        children.push(child);
+    }
+    let mut parents = vec![p1];
+    parents.extend(children);
+    let dup_parent = ChainBundle {
+        parent_contracts: parents,
+        splits: vec![
+            SplitEdge {
+                parent_contract: p1_d,
+                parent_depth: 0,
+                children: digests[..3].to_vec(),
+            },
+            SplitEdge {
+                parent_contract: p1_d,
+                parent_depth: 0,
+                children: digests[3..].to_vec(),
+            },
+        ],
+        ..base_leaf
+    };
+    let dup_errs = verify_chain(&dup_parent).expect_err("duplicate parent edge must fail");
+    assert!(dup_errs.contains(&ChainViolation::DuplicateSplitParent { parent: p1_d }));
+}
+
+fn assert_depth_lie_refused_while_two_level_tree_passes() {
+    let base_leaf = single_leaf_bundle();
+    let anchor = base_leaf.anchor.clone();
+    let p0 = scoped_contract(
+        730,
+        anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core")),
+    );
+    let c1 = scoped_contract(
+        731,
+        anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src")),
+    );
+    let c2 = scoped_contract(
+        732,
+        anchor,
+        LeasePath::Dir(path("crates/spawn-core/src/coord")),
+    );
+    let c3 = base_leaf.links[0].contract.clone();
+    let p0_d = p0.digest().expect("p0");
+    let c1_d = c1.digest().expect("c1");
+    let c2_d = c2.digest().expect("c2");
+    let c3_d = c3.digest().expect("c3");
+
+    let dishonest = ChainBundle {
+        parent_contracts: vec![p0.clone(), c1.clone(), c2.clone()],
+        splits: vec![
+            SplitEdge {
+                parent_contract: p0_d,
+                parent_depth: 0,
+                children: vec![c1_d],
+            },
+            SplitEdge {
+                parent_contract: c1_d,
+                parent_depth: 0,
+                children: vec![c2_d],
+            },
+            SplitEdge {
+                parent_contract: c2_d,
+                parent_depth: 0,
+                children: vec![c3_d],
+            },
+        ],
+        ..base_leaf.clone()
+    };
+    let errs = verify_chain(&dishonest).expect_err("dishonest depth chain must fail");
+    assert!(errs.contains(&ChainViolation::SplitDepthMismatch {
+        parent: c1_d,
+        declared_depth: 0,
+        derived_depth: 1,
+    }));
+    assert!(errs.contains(&ChainViolation::SplitDepthMismatch {
+        parent: c2_d,
+        declared_depth: 0,
+        derived_depth: 2,
+    }));
+    assert!(errs.contains(&ChainViolation::DepthLimitExceeded {
+        parent: c2_d,
+        parent_depth: 2,
+        max_depth: 2,
+    }));
+
+    // Honest 2-level tree (root depth 0 -> c1 depth 1 -> c3) passes.
+    let honest = ChainBundle {
+        parent_contracts: vec![p0, c1],
+        splits: vec![
+            SplitEdge {
+                parent_contract: p0_d,
+                parent_depth: 0,
+                children: vec![c1_d],
+            },
+            SplitEdge {
+                parent_contract: c1_d,
+                parent_depth: 1,
+                children: vec![c3_d],
+            },
+        ],
+        ..base_leaf
+    };
+    assert!(verify_chain(&honest).is_ok());
+}
+
+#[test]
+fn handoff_source_and_bundle_mutations_bind_proof_and_chain_digest() {
+    assert_handoff_and_source_tampering_refused();
+    assert_resealed_mutations_change_chain_digest();
+}
+
+fn assert_handoff_and_source_tampering_refused() {
+    let base = single_leaf_bundle();
+    let orig = &base.links[0];
+
+    let mut summary_tamper = orig.clone();
+    summary_tamper.handoff.summary = text("TAMPERED summary reusing old proof");
+    summary_tamper.handoff.artifacts[0].blob = sha("tampered-blob");
+    let summary_errs = verify_chain(&ChainBundle {
+        links: NonEmpty::new(vec![summary_tamper]).expect("non-empty"),
+        ..base.clone()
+    })
+    .expect_err("tampered handoff summary/artifact reusing old proof must fail");
+    assert!(
+        summary_errs
+            .iter()
+            .any(|err| matches!(err, ChainViolation::ProofDigestMismatch { index: 0, .. }))
+    );
+
+    let mut task_tamper = orig.clone();
+    task_tamper.handoff.task = 999;
+    let task_errs = verify_chain(&ChainBundle {
+        links: NonEmpty::new(vec![task_tamper]).expect("non-empty"),
+        ..base.clone()
+    })
+    .expect_err("mismatched handoff task must fail");
+    assert!(task_errs.contains(&ChainViolation::HandoffTaskMismatch {
+        index: 0,
+        contract_task: orig.contract.task,
+        handoff_task: 999,
+    }));
+    assert!(
+        task_errs
+            .iter()
+            .any(|err| matches!(err, ChainViolation::ProofDigestMismatch { index: 0, .. }))
+    );
+
+    let mut source_tamper = orig.clone();
+    source_tamper.touched_production_sources.clear();
+    let src_errs = verify_chain(&ChainBundle {
+        links: NonEmpty::new(vec![source_tamper]).expect("non-empty"),
+        ..base.clone()
+    })
+    .expect_err("dropped touched source reusing old proof must fail");
+    assert!(
+        src_errs
+            .iter()
+            .any(|err| matches!(err, ChainViolation::ProofDigestMismatch { index: 0, .. }))
+    );
+
+    let mut producer_tamper = orig.clone();
+    producer_tamper.producer = text("spoofed-producer");
+    let prod_errs = verify_chain(&ChainBundle {
+        links: NonEmpty::new(vec![producer_tamper]).expect("non-empty"),
+        ..base
+    })
+    .expect_err("changed producer reusing old proof must fail");
+    assert!(
+        prod_errs
+            .iter()
+            .any(|err| matches!(err, ChainViolation::ProofDigestMismatch { index: 0, .. }))
+    );
+}
+
+fn assert_resealed_mutations_change_chain_digest() {
+    let base = single_leaf_bundle();
+    let base_receipt = verify_chain(&base).expect("baseline valid");
+
+    let mut link_mod = base.links[0].clone();
+    link_mod.handoff.summary = text("Changed summary resealed");
+    link_mod.handoff.artifacts[0].blob = sha("new-blob");
+    let contract_digest = link_mod.contract.digest().expect("c");
+    let handoff_digest = link_mod.handoff.digest().expect("h");
+    link_mod.proof = compute_proof_digest(
+        &contract_digest,
+        &handoff_digest,
+        &link_mod.result,
+        &link_mod.producer,
+        &link_mod.attestation,
+        &link_mod.touched_production_sources,
+    )
+    .expect("proof");
+    let resealed_receipt = verify_chain(&ChainBundle {
+        links: NonEmpty::new(vec![link_mod]).expect("non-empty"),
+        ..base.clone()
+    })
+    .expect("resealed handoff mutation verifies");
+    assert_ne!(resealed_receipt.chain_digest, base_receipt.chain_digest);
+
+    let mut protected_mod = base.clone();
+    protected_mod.protected_paths.push(path("deploy/prod.sh"));
+    let protected_receipt = verify_chain(&protected_mod).expect("updated protected paths verify");
+    assert_ne!(protected_receipt.chain_digest, base_receipt.chain_digest);
+
+    let parent = scoped_contract(
+        750,
+        base.anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core/src/coord")),
+    );
+    let parent_digest = parent.digest().expect("parent");
+    let split_mod = ChainBundle {
+        parent_contracts: vec![parent],
+        splits: vec![SplitEdge {
+            parent_contract: parent_digest,
+            parent_depth: 0,
+            children: vec![base.links[0].contract.digest().expect("leaf")],
+        }],
+        ..base
+    };
+    let split_receipt = verify_chain(&split_mod).expect("added split verifies");
+    assert_ne!(split_receipt.chain_digest, base_receipt.chain_digest);
+}
+
+fn verify_review_identity(
+    producer: &str,
+    reviewer: &str,
+) -> Result<ChainReceipt, Vec<ChainViolation>> {
+    let anchor = base_ref("0000000000000000000000000000000000000040", "id-0");
+    let res = base_ref("0000000000000000000000000000000000000041", "id-1");
+    let doc = "docs/spec.md";
+    let contract = make_contract(
+        800,
+        anchor.clone(),
+        "Verify principal identity checks",
+        BTreeSet::from([lease(LeasePath::File(path(doc)), LeaseMode::Exclusive)]),
+        full_invariants(),
+        vec![Acceptance::Review],
+    );
+    let link = seal_link(
+        contract,
+        res,
+        BTreeSet::from([path(doc)]),
+        producer,
+        ChainAttestation::Review {
+            reviewer: text(reviewer),
+            evidence_digest: sha("review-evidence"),
+        },
+        Vec::new(),
+    );
+    verify_chain(&ChainBundle {
+        anchor,
+        links: NonEmpty::new(vec![link]).expect("non-empty"),
+        parent_contracts: Vec::new(),
+        splits: Vec::new(),
+        protected_paths: Vec::new(),
+    })
+}
+
+#[test]
+fn principal_identity_rejects_invisible_control_case_and_homoglyph_spoofs() {
+    assert!(verify_review_identity("worker-cli", "independent-reviewer").is_ok());
+
+    let zwsp_errs = verify_review_identity("worker-cli", "worker-cli\u{200b}")
+        .expect_err("zero-width space reviewer spoof must fail");
+    assert!(
+        zwsp_errs.contains(&ChainViolation::InvalidPrincipalIdentity {
+            index: 0,
+            role: PrincipalRole::Reviewer,
+            identity: text("worker-cli\u{200b}"),
+        })
+    );
+    assert!(zwsp_errs.contains(&ChainViolation::SelfVerification {
+        index: 0,
+        producer: text("worker-cli"),
+    }));
+
+    let newline_errs =
+        verify_review_identity("worker-cli", "worker-cli\n").expect_err("newline spoof must fail");
+    assert!(
+        newline_errs.contains(&ChainViolation::InvalidPrincipalIdentity {
+            index: 0,
+            role: PrincipalRole::Reviewer,
+            identity: text("worker-cli\n"),
+        })
+    );
+    assert!(newline_errs.contains(&ChainViolation::SelfVerification {
+        index: 0,
+        producer: text("worker-cli"),
+    }));
+
+    let case_errs =
+        verify_review_identity("worker-cli", "WORKER-CLI").expect_err("case spoof must fail");
+    assert!(case_errs.contains(&ChainViolation::SelfVerification {
+        index: 0,
+        producer: text("worker-cli"),
+    }));
+
+    let homoglyph_errs = verify_review_identity("worker-cli", "w\u{043e}rker-cli")
+        .expect_err("Cyrillic homoglyph must fail");
+    assert!(
+        homoglyph_errs.contains(&ChainViolation::InvalidPrincipalIdentity {
+            index: 0,
+            role: PrincipalRole::Reviewer,
+            identity: text("w\u{043e}rker-cli"),
+        })
+    );
+
+    let bad_prod = verify_review_identity("worker-cli\u{200b}", "independent-reviewer")
+        .expect_err("invalid producer identity must fail");
+    assert!(
+        bad_prod.contains(&ChainViolation::InvalidPrincipalIdentity {
+            index: 0,
+            role: PrincipalRole::Producer,
+            identity: text("worker-cli\u{200b}"),
+        })
+    );
+}
+
+#[test]
+fn adr013_scanner_blocks_lexical_evasions_and_preserves_legitimate_code() {
+    assert_rust_lexical_evasions_and_safe_constructs();
+    assert_shell_ts_go_py_lexical_evasions();
+}
+
+fn assert_rust_lexical_evasions_and_safe_constructs() {
+    let rs = path("crates/spawn-core/src/lib.rs");
+
+    // B01: char literal `'{'` inside #[cfg(test)] must not desync braces.
+    let b01 = "#[cfg(test)]\nmod tests { fn x() { let c = '{'; } }\npub fn run() { let _ = std::env::var(\"SPAWN_GATE_TEST_PG_FAIL\"); }\n";
+    assert_eq!(
+        find_test_env_in_production(&rs, b01).as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+
+    // Raw string brace inside #[cfg(test)], fake #[cfg(test)] string, unclosed #[cfg(test)], bottom #![cfg(test)].
+    assert_eq!(
+        find_test_env_in_production(
+            &rs,
+            "#[cfg(test)]\nmod t { fn f() { let _ = r#\"{\"#; } }\npub fn p() { let _ = \"SPAWN_GATE_TEST_PG_FAIL\"; }\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &rs,
+            "pub fn p() { let _ = \"#[cfg(test)]\"; let _ = \"SPAWN_GATE_TEST_PG_FAIL\"; }\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(&rs, "#[cfg(test)] fn x() { SPAWN_GATE_TEST_PG_FAIL\n")
+            .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &rs,
+            "pub fn run() { let _ = \"SPAWN_GATE_TEST_PG_FAIL\"; }\n#![cfg(test)]\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(&rs, "pub fn f() {} /* SPAWN_GATE_TEST_PG_FAIL").as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+
+    // S05 / S06: lifetimes + line comments + block comments + non-mod #[cfg(test)] fn remain allowed.
+    assert_eq!(
+        find_test_env_in_production(&rs, "pub fn f<'a>() {}\n// SPAWN_GATE_TEST_PG_FAIL\n"),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(&rs, "pub fn f() {} /* SPAWN_GATE_TEST_PG_FAIL */\n"),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &rs,
+            "#[cfg(test)]\nfn test_only() { let _ = \"SPAWN_GATE_TEST_PG_FAIL\"; }\npub fn ok() {}\n"
+        ),
+        None
+    );
+}
+
+fn assert_shell_ts_go_py_lexical_evasions() {
+    let sh = path("scripts/deploy.sh");
+    // B02 + S09: `${x:-#}` and mid-word `a#` must not hide tokens, while real `#` comments do.
+    assert_eq!(
+        find_test_env_in_production(&sh, "echo ${x:-#} $SPAWN_GATE_TEST_PG_FAIL\n").as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(&sh, "echo a#SPAWN_GATE_TEST_PG_FAIL\n").as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(&sh, "# SPAWN_GATE_TEST_PG_FAIL\necho ok\n"),
+        None
+    );
+
+    let ts = path("web/src/app.ts");
+    // B03: template literal URL `//` must not truncate the line; unclosed `/*` fails closed.
+    assert_eq!(
+        find_test_env_in_production(
+            &ts,
+            "const u = `https://example.com//x`; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(&ts, "/* SPAWN_GATE_TEST_PG_FAIL */ export const x = 1;\n"),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(&ts, "export const x = 1; /* SPAWN_GATE_TEST_PG_FAIL")
+            .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+
+    let go = path("cmd/agent/main.go");
+    // S14: Go backtick raw strings ignore backslash escapes and URL `//`.
+    assert_eq!(
+        find_test_env_in_production(
+            &go,
+            "u := `https://example.com//x`; _ = os.Getenv(\"SPAWN_GATE_TEST_PG_FAIL\")\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &go,
+            "p := `C:\\`; _ = os.Getenv(\"SPAWN_GATE_TEST_PG_FAIL\")\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+
+    let py = path("scripts/check.py");
+    assert_eq!(
+        find_test_env_in_production(&py, "s = \"\"\"\n#\n\"\"\"\n# SPAWN_GATE_TEST_PG_FAIL\n"),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &py,
+            "s = \"\"\"#\"\"\"; x = os.environ[\"SPAWN_GATE_TEST_PG_FAIL\"]\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
 }

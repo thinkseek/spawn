@@ -69,8 +69,6 @@ fn build_valid_bundle() -> (ChainBundle, TaskContract, ChainLink) {
         verifier_digest: Sha256::of(b"gate-bin"),
         evidence_digest: Sha256::of(b"gate-log"),
     };
-    let proof =
-        compute_proof_digest(&base, &contract_digest, &result, &attestation).expect("proof digest");
     let handoff = HandoffPacket {
         task: 700,
         contract: contract_digest,
@@ -82,11 +80,22 @@ fn build_valid_bundle() -> (ChainBundle, TaskContract, ChainLink) {
         touched: BTreeSet::from([target]),
         open: Vec::new(),
     };
+    let handoff_digest = handoff.digest().expect("handoff digest");
+    let producer = Text::new("worker-cli").expect("producer");
+    let proof = compute_proof_digest(
+        &contract_digest,
+        &handoff_digest,
+        &result,
+        &producer,
+        &attestation,
+        &[],
+    )
+    .expect("proof digest");
     let link = ChainLink {
         contract: contract.clone(),
         handoff,
         result,
-        producer: Text::new("worker-cli").expect("producer"),
+        producer,
         attestation,
         proof,
         touched_production_sources: Vec::new(),
@@ -183,6 +192,34 @@ fn cli_verify_chain_refuses_tampered_and_malformed_bundles() {
         .collect();
     assert!(types.contains(&"contract_digest_mismatch"), "{types:?}");
     assert!(types.contains(&"proof_digest_mismatch"), "{types:?}");
+
+    let (base_bundle, _, base_link) = build_valid_bundle();
+    let mut tampered_handoff = base_link.handoff.clone();
+    tampered_handoff.summary = Text::new("TAMPERED summary reusing old proof").expect("summary");
+    let handoff_tampered = ChainBundle {
+        links: NonEmpty::new(vec![ChainLink {
+            handoff: tampered_handoff,
+            ..base_link
+        }])
+        .expect("links"),
+        ..base_bundle
+    };
+    let handoff_tampered_json =
+        serde_json::to_vec(&handoff_tampered).expect("serialize tampered handoff");
+    let handoff_out = run_verify_stdin(&handoff_tampered_json);
+    assert_eq!(handoff_out.status.code(), Some(1));
+    let handoff_body: serde_json::Value =
+        serde_json::from_slice(&handoff_out.stdout).expect("handoff stdout JSON");
+    let handoff_types: Vec<&str> = handoff_body["violations"]
+        .as_array()
+        .expect("violations array")
+        .iter()
+        .filter_map(|item| item.get("type").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(
+        handoff_types.contains(&"proof_digest_mismatch"),
+        "{handoff_types:?}"
+    );
 
     let malformed = run_verify_stdin(b"{not json");
     assert!(!malformed.status.success());

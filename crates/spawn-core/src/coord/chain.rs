@@ -7,19 +7,23 @@
 //!
 //! - link-to-link causal continuity (`links[0].contract.base == anchor` and
 //!   `links[k + 1].contract.base == links[k].result`);
-//! - handoff binding (`Outcome::Done`, `handoff.commit == result.commit`, and
-//!   `handoff.contract == contract.digest()`);
+//! - handoff binding (`Outcome::Done`, `handoff.task == contract.task`,
+//!   `handoff.commit == result.commit`, and `handoff.contract == contract.digest()`);
 //! - scope and protected-path containment (`contract.leases` non-empty, every
 //!   `handoff.touched` path covered by a lease, zero `protected_paths`
 //!   touched);
-//! - independent verification (`Unverified` refused, self-review
-//!   `reviewer == producer` refused, machine `Acceptance` requires `Gate`);
-//! - canonical proof digest integrity (`compute_proof_digest`);
-//! - monotonic split edges (`1..=MAX_CHILDREN_PER_SPLIT` children,
-//!   `parent_depth + 1 <= MAX_FISSION_DEPTH`, lease containment, zero sibling
-//!   lease conflict, and `child.invariants ⊇ parent.invariants`);
-//! - `ADR-013` static hygiene (`SPAWN_*_TEST*` env tokens forbidden in
-//!   non-test production sources).
+//! - independent verification (`Unverified` refused, strict ASCII printable
+//!   principal identities, canonical self-review refused, machine `Acceptance`
+//!   requires `Gate`);
+//! - canonical proof and bundle digest integrity (`compute_proof_digest` binds
+//!   contract, handoff, result, producer, attestation, and sources;
+//!   `chain_digest` binds anchor, proofs, parents, splits, and protected paths);
+//! - global split graph integrity and monotonicity (`1..=MAX_CHILDREN_PER_SPLIT`
+//!   children, unique parent edges, single-parent tree with zero cycles,
+//!   graph-derived `parent_depth + 1 <= MAX_FISSION_DEPTH`, lease containment,
+//!   zero sibling lease conflict, and `child.invariants ⊇ parent.invariants`);
+//! - fail-closed `ADR-013` static hygiene (`SPAWN_*_TEST*` env tokens forbidden
+//!   in non-test production sources).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +40,16 @@ use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
 use crate::id::CommitId;
 
+/// Role of a principal identity attached to a [`ChainLink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalRole {
+    /// Worker/agent identity that produced the candidate link.
+    Producer,
+    /// Independent reviewer identity on a `Review` attestation.
+    Reviewer,
+}
+
 /// Independent verification evidence attached to a [`ChainLink`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -51,7 +65,7 @@ pub enum ChainAttestation {
     },
     /// Verified by an independent reviewer (`Review`-only acceptance).
     Review {
-        /// Reviewer identity; must differ from the link's `producer`.
+        /// Reviewer identity; must be valid printable ASCII and differ canonically from `producer`.
         reviewer: Text<200>,
         /// Digest of the sealed review record/notes.
         evidence_digest: Sha256,
@@ -112,7 +126,7 @@ pub struct ChainBundle {
     /// Non-leaf parent contracts referenced by [`SplitEdge`]s.
     #[serde(default)]
     pub parent_contracts: Vec<TaskContract>,
-    /// Split edges to verify for fan-out, depth, lease, and invariant laws.
+    /// Split edges to verify for fan-out, depth, lease, graph, and invariant laws.
     #[serde(default)]
     pub splits: Vec<SplitEdge>,
     /// Protected repository paths that no link may touch.
@@ -130,7 +144,7 @@ pub struct ChainReceipt {
     pub head: BaseRef,
     /// Total number of links verified.
     pub link_count: usize,
-    /// Deterministic digest over the anchor and every link proof.
+    /// Deterministic canonical digest binding anchor, link proofs, parents, splits, and protected paths.
     pub chain_digest: Sha256,
 }
 
@@ -160,6 +174,29 @@ pub enum ChainViolation {
         index: usize,
         /// Canonical encoding error description.
         reason: String,
+    },
+    /// Handoff at `index` cannot encode canonically.
+    HandoffEncoding {
+        /// Zero-based link index.
+        index: usize,
+        /// Canonical encoding error description.
+        reason: String,
+    },
+    /// Parent contract at `index` in `parent_contracts` cannot encode canonically.
+    ParentContractEncoding {
+        /// Zero-based index inside `ChainBundle::parent_contracts`.
+        index: usize,
+        /// Canonical encoding error description.
+        reason: String,
+    },
+    /// Handoff reports a different task ID than its contract.
+    HandoffTaskMismatch {
+        /// Zero-based link index.
+        index: usize,
+        /// Task ID recorded on `links[index].contract.task`.
+        contract_task: i64,
+        /// Task ID recorded on `links[index].handoff.task`.
+        handoff_task: i64,
     },
     /// Handoff names a different contract digest than `links[index].contract`.
     ContractDigestMismatch {
@@ -208,11 +245,20 @@ pub enum ChainViolation {
         /// Zero-based link index.
         index: usize,
     },
-    /// Reviewer identity matches producer identity.
+    /// Producer or reviewer identity contains non-printable, invisible, or untrimmed characters.
+    InvalidPrincipalIdentity {
+        /// Zero-based link index.
+        index: usize,
+        /// Role carrying the invalid identity.
+        role: PrincipalRole,
+        /// Offending identity value.
+        identity: Text<200>,
+    },
+    /// Reviewer identity canonically matches producer identity.
     SelfVerification {
         /// Zero-based link index.
         index: usize,
-        /// Shared producer/reviewer identity.
+        /// Producer identity that matched the reviewer.
         producer: Text<200>,
     },
     /// Contract requires machine acceptance (`Scenario`/`Check`/`Test`) but has only `Review`.
@@ -220,7 +266,7 @@ pub enum ChainViolation {
         /// Zero-based link index.
         index: usize,
     },
-    /// Proof preimage failed canonical encoding.
+    /// Proof or bundle digest preimage failed canonical encoding.
     ProofEncoding {
         /// Zero-based link index.
         index: usize,
@@ -235,6 +281,34 @@ pub enum ChainViolation {
         expected: Sha256,
         /// Stored digest in `links[index].proof`.
         actual: Sha256,
+    },
+    /// Same parent contract digest appears in multiple [`SplitEdge`] entries.
+    DuplicateSplitParent {
+        /// Duplicated parent contract digest.
+        parent: Sha256,
+    },
+    /// Same child contract digest appears under two distinct parent splits.
+    SplitChildMultipleParents {
+        /// Shared child contract digest.
+        child: Sha256,
+        /// First parent contract digest claiming `child`.
+        first_parent: Sha256,
+        /// Second parent contract digest claiming `child`.
+        second_parent: Sha256,
+    },
+    /// Split edges contain a cycle involving `contract`.
+    SplitCycle {
+        /// Contract digest reached on an active cycle edge.
+        contract: Sha256,
+    },
+    /// Split edge declares a `parent_depth` inconsistent with its graph ancestry.
+    SplitDepthMismatch {
+        /// Parent contract digest with dishonest depth.
+        parent: Sha256,
+        /// Depth declared on the [`SplitEdge`].
+        declared_depth: u8,
+        /// Depth derived by walking [`SplitEdge`] ancestors.
+        derived_depth: u8,
     },
     /// Parent contract named by a [`SplitEdge`] is absent from the bundle.
     SplitParentMissing {
@@ -270,7 +344,7 @@ pub enum ChainViolation {
     DepthLimitExceeded {
         /// Parent contract digest.
         parent: Sha256,
-        /// Depth of the parent.
+        /// Effective depth of the parent.
         parent_depth: u8,
         /// Maximum allowed child depth.
         max_depth: u8,
@@ -322,28 +396,61 @@ pub enum ChainViolation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SourceDigest {
+    path: RepoPath,
+    sha256: Sha256,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProofPreimage {
-    base: BaseRef,
     contract: Sha256,
+    handoff: Sha256,
     result: BaseRef,
+    producer: Text<200>,
     attestation: ChainAttestation,
+    sources: Vec<SourceDigest>,
 }
 
 impl Canonical for ProofPreimage {}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainDigestPreimage {
+    anchor: BaseRef,
+    link_proofs: Vec<Sha256>,
+    parent_contracts: Vec<Sha256>,
+    splits: Vec<SplitEdge>,
+    protected_paths: Vec<RepoPath>,
+}
+
+impl Canonical for ChainDigestPreimage {}
+
 /// Compute the deterministic `spawn-context-v1` proof digest binding a link's
-/// `base`, `contract_digest`, `result`, and `attestation`.
+/// `contract_digest`, `handoff_digest`, `result`, `producer`, `attestation`,
+/// and `touched_production_sources`.
 pub fn compute_proof_digest(
-    base: &BaseRef,
     contract_digest: &Sha256,
+    handoff_digest: &Sha256,
     result: &BaseRef,
+    producer: &Text<200>,
     attestation: &ChainAttestation,
+    touched_production_sources: &[ProductionSource],
 ) -> Result<Sha256, CoordError> {
+    let sources = touched_production_sources
+        .iter()
+        .map(|source| SourceDigest {
+            path: source.path.clone(),
+            sha256: Sha256::of(source.content.as_bytes()),
+        })
+        .collect();
     ProofPreimage {
-        base: base.clone(),
         contract: *contract_digest,
+        handoff: *handoff_digest,
         result: result.clone(),
+        producer: producer.clone(),
         attestation: attestation.clone(),
+        sources,
     }
     .digest()
 }
@@ -352,9 +459,17 @@ pub fn compute_proof_digest(
 pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViolation>> {
     let mut violations = Vec::new();
     let mut contracts = BTreeMap::new();
-    for parent in &bundle.parent_contracts {
-        if let Ok(digest) = parent.digest() {
-            contracts.insert(digest, parent);
+    let mut parent_digests = Vec::with_capacity(bundle.parent_contracts.len());
+    for (index, parent) in bundle.parent_contracts.iter().enumerate() {
+        match parent.digest() {
+            Ok(digest) => {
+                parent_digests.push(digest);
+                contracts.insert(digest, parent);
+            }
+            Err(error) => violations.push(ChainViolation::ParentContractEncoding {
+                index,
+                reason: error.to_string(),
+            }),
         }
     }
     for link in bundle.links.iter() {
@@ -375,28 +490,39 @@ pub fn verify_chain(bundle: &ChainBundle) -> Result<ChainReceipt, Vec<ChainViola
         );
     }
 
+    let effective_depths = verify_split_graph(&bundle.splits, &mut violations);
     for edge in &bundle.splits {
-        verify_split(edge, &contracts, &mut violations);
+        let effective_depth = effective_depths
+            .get(&edge.parent_contract)
+            .copied()
+            .unwrap_or(edge.parent_depth);
+        verify_split(edge, effective_depth, &contracts, &mut violations);
     }
 
     if !violations.is_empty() {
         return Err(violations);
     }
 
-    let mut chain_bytes = Vec::new();
-    chain_bytes.extend_from_slice(b"spawn-chain-v1\n");
-    chain_bytes.extend_from_slice(bundle.anchor.commit.as_str().as_bytes());
-    chain_bytes.push(b'\n');
-    chain_bytes.extend_from_slice(bundle.anchor.snapshot.as_bytes());
-    for link in bundle.links.iter() {
-        chain_bytes.extend_from_slice(link.proof.as_bytes());
+    let chain_digest = ChainDigestPreimage {
+        anchor: bundle.anchor.clone(),
+        link_proofs: bundle.links.iter().map(|link| link.proof).collect(),
+        parent_contracts: parent_digests,
+        splits: bundle.splits.clone(),
+        protected_paths: bundle.protected_paths.clone(),
     }
+    .digest()
+    .map_err(|error| {
+        vec![ChainViolation::ProofEncoding {
+            index: 0,
+            reason: error.to_string(),
+        }]
+    })?;
     let last = &bundle.links[bundle.links.len() - 1];
     Ok(ChainReceipt {
         anchor: bundle.anchor.clone(),
         head: last.result.clone(),
         link_count: bundle.links.len(),
-        chain_digest: Sha256::of(&chain_bytes),
+        chain_digest,
     })
 }
 
@@ -428,6 +554,13 @@ fn verify_link(
         }
     }
 
+    if link.handoff.task != link.contract.task {
+        violations.push(ChainViolation::HandoffTaskMismatch {
+            index,
+            contract_task: link.contract.task,
+            handoff_task: link.handoff.task,
+        });
+    }
     if link.handoff.outcome != Outcome::Done {
         violations.push(ChainViolation::LinkNotDone { index });
     }
@@ -466,41 +599,7 @@ fn verify_link(
     }
 
     verify_attestation(index, link, violations);
-
-    match link.contract.digest() {
-        Ok(contract_digest) => {
-            if link.handoff.contract != contract_digest {
-                violations.push(ChainViolation::ContractDigestMismatch {
-                    index,
-                    expected: contract_digest,
-                    actual: link.handoff.contract,
-                });
-            }
-            match compute_proof_digest(
-                &link.contract.base,
-                &contract_digest,
-                &link.result,
-                &link.attestation,
-            ) {
-                Ok(expected) if expected != link.proof => {
-                    violations.push(ChainViolation::ProofDigestMismatch {
-                        index,
-                        expected,
-                        actual: link.proof,
-                    });
-                }
-                Ok(_) => {}
-                Err(error) => violations.push(ChainViolation::ProofEncoding {
-                    index,
-                    reason: error.to_string(),
-                }),
-            }
-        }
-        Err(error) => violations.push(ChainViolation::ContractEncoding {
-            index,
-            reason: error.to_string(),
-        }),
-    }
+    verify_link_digests(index, link, violations);
 
     for source in &link.touched_production_sources {
         if let Some(variable) = find_test_env_in_production(&source.path, &source.content) {
@@ -513,13 +612,122 @@ fn verify_link(
     }
 }
 
+fn verify_link_digests(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+    let contract_digest = match link.contract.digest() {
+        Ok(digest) => Some(digest),
+        Err(error) => {
+            violations.push(ChainViolation::ContractEncoding {
+                index,
+                reason: error.to_string(),
+            });
+            None
+        }
+    };
+    let handoff_digest = match link.handoff.digest() {
+        Ok(digest) => Some(digest),
+        Err(error) => {
+            violations.push(ChainViolation::HandoffEncoding {
+                index,
+                reason: error.to_string(),
+            });
+            None
+        }
+    };
+    if let Some(contract_digest) = contract_digest
+        && link.handoff.contract != contract_digest
+    {
+        violations.push(ChainViolation::ContractDigestMismatch {
+            index,
+            expected: contract_digest,
+            actual: link.handoff.contract,
+        });
+    }
+    if let (Some(contract_digest), Some(handoff_digest)) = (contract_digest, handoff_digest) {
+        match compute_proof_digest(
+            &contract_digest,
+            &handoff_digest,
+            &link.result,
+            &link.producer,
+            &link.attestation,
+            &link.touched_production_sources,
+        ) {
+            Ok(expected) if expected != link.proof => {
+                violations.push(ChainViolation::ProofDigestMismatch {
+                    index,
+                    expected,
+                    actual: link.proof,
+                });
+            }
+            Ok(_) => {}
+            Err(error) => violations.push(ChainViolation::ProofEncoding {
+                index,
+                reason: error.to_string(),
+            }),
+        }
+    }
+}
+
+fn is_valid_principal_identity(raw: &str) -> bool {
+    !raw.is_empty() && raw == raw.trim() && raw.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
+fn is_ignorable_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFF}'
+            | '\u{E0000}'..='\u{E01EF}'
+    )
+}
+
+fn canonical_principal(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|&ch| !ch.is_control() && !is_ignorable_format_char(ch))
+        .collect();
+    stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 fn verify_attestation(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+    if !is_valid_principal_identity(link.producer.as_str()) {
+        violations.push(ChainViolation::InvalidPrincipalIdentity {
+            index,
+            role: PrincipalRole::Producer,
+            identity: link.producer.clone(),
+        });
+    }
     match &link.attestation {
         ChainAttestation::Unverified => {
             violations.push(ChainViolation::MissingIndependentVerification { index });
         }
         ChainAttestation::Review { reviewer, .. } => {
-            if reviewer.as_str() == link.producer.as_str() {
+            if !is_valid_principal_identity(reviewer.as_str()) {
+                violations.push(ChainViolation::InvalidPrincipalIdentity {
+                    index,
+                    role: PrincipalRole::Reviewer,
+                    identity: reviewer.clone(),
+                });
+            }
+            if canonical_principal(reviewer.as_str()) == canonical_principal(link.producer.as_str())
+            {
                 violations.push(ChainViolation::SelfVerification {
                     index,
                     producer: link.producer.clone(),
@@ -538,8 +746,131 @@ fn verify_attestation(index: usize, link: &ChainLink, violations: &mut Vec<Chain
     }
 }
 
+fn verify_split_graph(
+    splits: &[SplitEdge],
+    violations: &mut Vec<ChainViolation>,
+) -> BTreeMap<Sha256, u8> {
+    let mut declared_depth = BTreeMap::new();
+    let mut adjacency: BTreeMap<Sha256, Vec<Sha256>> = BTreeMap::new();
+    let mut parent_of: BTreeMap<Sha256, Sha256> = BTreeMap::new();
+
+    for edge in splits {
+        if declared_depth.contains_key(&edge.parent_contract) {
+            violations.push(ChainViolation::DuplicateSplitParent {
+                parent: edge.parent_contract,
+            });
+            continue;
+        }
+        declared_depth.insert(edge.parent_contract, edge.parent_depth);
+        let mut unique_children = Vec::with_capacity(edge.children.len());
+        let mut edge_seen = BTreeSet::new();
+        for &child in &edge.children {
+            if !edge_seen.insert(child) {
+                continue;
+            }
+            unique_children.push(child);
+            match parent_of.get(&child) {
+                Some(&first_parent) if first_parent != edge.parent_contract => {
+                    violations.push(ChainViolation::SplitChildMultipleParents {
+                        child,
+                        first_parent,
+                        second_parent: edge.parent_contract,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    parent_of.insert(child, edge.parent_contract);
+                }
+            }
+        }
+        adjacency.insert(edge.parent_contract, unique_children);
+    }
+
+    detect_split_cycles(&adjacency, violations);
+
+    let mut effective_depths = BTreeMap::new();
+    for (&parent, &declared) in &declared_depth {
+        if let Some((derived, hops)) = compute_ancestor_depth(parent, &parent_of, &declared_depth) {
+            if hops > 0 && declared != derived {
+                violations.push(ChainViolation::SplitDepthMismatch {
+                    parent,
+                    declared_depth: declared,
+                    derived_depth: derived,
+                });
+            }
+            effective_depths.insert(parent, derived.max(declared));
+        } else {
+            effective_depths.insert(parent, declared);
+        }
+    }
+    effective_depths
+}
+
+fn detect_split_cycles(
+    adjacency: &BTreeMap<Sha256, Vec<Sha256>>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    let mut state: BTreeMap<Sha256, u8> = BTreeMap::new();
+    let mut reported = BTreeSet::new();
+    let mut stack: Vec<(Sha256, usize)> = Vec::new();
+    for &start in adjacency.keys() {
+        if state.contains_key(&start) {
+            continue;
+        }
+        state.insert(start, 1);
+        stack.push((start, 0));
+        while let Some((node, next_idx)) = stack.last_mut() {
+            let cur = *node;
+            let idx = *next_idx;
+            let Some(children) = adjacency.get(&cur) else {
+                state.insert(cur, 2);
+                stack.pop();
+                continue;
+            };
+            if idx >= children.len() {
+                state.insert(cur, 2);
+                stack.pop();
+                continue;
+            }
+            *next_idx += 1;
+            let child = children[idx];
+            match state.get(&child).copied() {
+                Some(1) if reported.insert(child) => {
+                    violations.push(ChainViolation::SplitCycle { contract: child });
+                }
+                None => {
+                    state.insert(child, 1);
+                    stack.push((child, 0));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn compute_ancestor_depth(
+    start: Sha256,
+    parent_of: &BTreeMap<Sha256, Sha256>,
+    declared_depth: &BTreeMap<Sha256, u8>,
+) -> Option<(u8, usize)> {
+    let mut current = start;
+    let mut hops: usize = 0;
+    let mut visited = BTreeSet::from([start]);
+    while let Some(&parent) = parent_of.get(&current) {
+        if !visited.insert(parent) {
+            return None;
+        }
+        hops += 1;
+        current = parent;
+    }
+    let root_depth = declared_depth.get(&current).copied().unwrap_or(0);
+    let derived = root_depth.saturating_add(u8::try_from(hops).unwrap_or(u8::MAX));
+    Some((derived, hops))
+}
+
 fn verify_split(
     edge: &SplitEdge,
+    effective_depth: u8,
     contracts: &BTreeMap<Sha256, &TaskContract>,
     violations: &mut Vec<ChainViolation>,
 ) {
@@ -558,14 +889,13 @@ fn verify_split(
             max: MAX_CHILDREN_PER_SPLIT,
         });
     }
-    if edge
-        .parent_depth
+    if effective_depth
         .checked_add(1)
         .is_none_or(|next| next > MAX_FISSION_DEPTH)
     {
         violations.push(ChainViolation::DepthLimitExceeded {
             parent: edge.parent_contract,
-            parent_depth: edge.parent_depth,
+            parent_depth: effective_depth,
             max_depth: MAX_FISSION_DEPTH,
         });
     }
@@ -590,10 +920,19 @@ fn verify_split(
         }
     }
 
-    for &(child_digest, child) in &resolved {
+    verify_split_children(edge.parent_contract, parent, &resolved, violations);
+}
+
+fn verify_split_children(
+    parent_digest: Sha256,
+    parent: &TaskContract,
+    resolved: &[(Sha256, &TaskContract)],
+    violations: &mut Vec<ChainViolation>,
+) {
+    for &(child_digest, child) in resolved {
         if child.leases.is_empty() {
             violations.push(ChainViolation::EmptyChildScope {
-                parent: edge.parent_contract,
+                parent: parent_digest,
                 child: child_digest,
             });
         }
@@ -604,7 +943,7 @@ fn verify_split(
                 .any(|parent_lease| lease_subset_of(lease, parent_lease))
             {
                 violations.push(ChainViolation::LeaseNotContainedByParent {
-                    parent: edge.parent_contract,
+                    parent: parent_digest,
                     child: child_digest,
                     lease: lease.clone(),
                 });
@@ -613,7 +952,7 @@ fn verify_split(
         for invariant in &parent.invariants {
             if !child.invariants.contains(invariant) {
                 violations.push(ChainViolation::InvariantWeakened {
-                    parent: edge.parent_contract,
+                    parent: parent_digest,
                     child: child_digest,
                     missing: *invariant,
                 });
@@ -627,7 +966,7 @@ fn verify_split(
             let (right_digest, right_contract) = resolved[right_idx];
             if leases_overlap_conflict(left_contract, right_contract) {
                 violations.push(ChainViolation::SiblingLeaseConflict {
-                    parent: edge.parent_contract,
+                    parent: parent_digest,
                     left_child: left_digest,
                     right_child: right_digest,
                 });
@@ -650,7 +989,8 @@ fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
 ///
 /// Test-only files (`tests/`, `testdata/`, `*_test.rs`, `*_tests.rs`,
 /// `*.test.ts*`, `test-*`, `rsi/scenarios/`, `#![cfg(test)]`), `#[cfg(test)]`
-/// items in Rust sources, and line comments (`//` or `#`) are ignored.
+/// items in Rust sources, and lexically valid comments per file extension
+/// are ignored; unclosed comments or attributes fail closed.
 pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<String> {
     if is_test_only_path(path) {
         return None;
@@ -659,26 +999,22 @@ pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<Str
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .map(str::to_ascii_lowercase);
-    if ext.as_deref() == Some("rs") {
-        let prod = extract_rust_production_lines(content)?;
-        return first_test_env_token(&prod);
+    match ext.as_deref() {
+        Some("rs") => find_test_env_in_rust(content),
+        Some("sh" | "bash") => {
+            let prod = strip_shell_comments(content);
+            first_test_env_token(&prod)
+        }
+        Some("ts" | "tsx" | "js" | "mjs" | "go") => {
+            let prod = strip_c_style_comments(content, ext.as_deref() != Some("go"));
+            first_test_env_token(&prod)
+        }
+        Some("py") => {
+            let prod = strip_python_comments(content);
+            first_test_env_token(&prod)
+        }
+        _ => first_test_env_token(content),
     }
-    let comment_prefix = match ext.as_deref() {
-        Some("sh" | "py") => "#",
-        Some("ts" | "tsx" | "js" | "mjs" | "go") => "//",
-        _ => "",
-    };
-    let mut stripped = String::with_capacity(content.len());
-    for line in content.lines() {
-        let kept = if comment_prefix.is_empty() {
-            line
-        } else {
-            strip_line_comment(line, comment_prefix)
-        };
-        stripped.push_str(kept);
-        stripped.push('\n');
-    }
-    first_test_env_token(&stripped)
 }
 
 fn is_test_only_path(path: &RepoPath) -> bool {
@@ -704,103 +1040,679 @@ fn is_test_only_path(path: &RepoPath) -> bool {
         || file.starts_with("test_")
 }
 
-fn strip_line_comment<'a>(line: &'a str, marker: &str) -> &'a str {
-    let bytes = line.as_bytes();
-    let marker_bytes = marker.as_bytes();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RsDelim {
+    Brace,
+    Paren,
+    Bracket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RsTokenKind {
+    Ident,
+    RawIdent,
+    StringLit,
+    Pound,
+    Bang,
+    Comma,
+    Semi,
+    Open(RsDelim),
+    Close(RsDelim),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RsToken {
+    kind: RsTokenKind,
+    start: usize,
+    end: usize,
+}
+
+impl RsToken {
+    fn ident_name(self, src: &str) -> Option<&str> {
+        match self.kind {
+            RsTokenKind::Ident => Some(&src[self.start..self.end]),
+            RsTokenKind::RawIdent => Some(&src[self.start + 2..self.end]),
+            _ => None,
+        }
+    }
+
+    fn is_kw(self, src: &str, expected: &str) -> bool {
+        self.kind == RsTokenKind::Ident && &src[self.start..self.end] == expected
+    }
+}
+
+fn find_test_env_in_rust(src: &str) -> Option<String> {
+    let tokens = tokenize_rust(src);
+    let prod = strip_rs_cfg_test_tokens(src, &tokens);
+    for tok in prod {
+        if let Some(found) = first_test_env_token(&src[tok.start..tok.end]) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn skip_rs_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn try_lex_rs_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let idx = if bytes[start..].starts_with(b"br") || bytes[start..].starts_with(b"cr") {
+        start + 2
+    } else if bytes[start] == b'r' {
+        start + 1
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while bytes.get(idx + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if bytes.get(idx + hashes) != Some(&b'"') {
+        return None;
+    }
+    let mut i = idx + hashes + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"'
+            && i + 1 + hashes <= bytes.len()
+            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn try_lex_rs_quoted_string(src: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let idx = if bytes[start] == b'"' {
+        start + 1
+    } else if matches!(bytes.get(start), Some(b'b' | b'c')) && bytes.get(start + 1) == Some(&b'"') {
+        start + 2
+    } else {
+        return None;
+    };
+    let mut i = idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i = src
+                    .get(i + 1..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(bytes.len(), |ch| i + 1 + ch.len_utf8());
+            }
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    Some(bytes.len())
+}
+
+fn try_lex_rs_char_or_lifetime(
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(RsTokenKind, usize)> {
+    let (is_byte, q) = if bytes[start] == b'b' && bytes.get(start + 1) == Some(&b'\'') {
+        (true, start + 1)
+    } else if bytes[start] == b'\'' {
+        (false, start)
+    } else {
+        return None;
+    };
+    let after = q + 1;
+    if after >= bytes.len() {
+        return None;
+    }
+    if bytes[after] == b'\\' {
+        if after + 1 >= bytes.len() {
+            return None;
+        }
+        let mut i = after + 2;
+        while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return (bytes.get(i) == Some(&b'\'')).then_some((RsTokenKind::StringLit, i + 1));
+    }
+    if let Some(ch) = src[after..].chars().next()
+        && ch != '\''
+        && ch != '\n'
+    {
+        let next = after + ch.len_utf8();
+        if bytes.get(next) == Some(&b'\'') {
+            return Some((RsTokenKind::StringLit, next + 1));
+        }
+    }
+    if !is_byte {
+        let ch = src[after..].chars().next()?;
+        if ch.is_alphabetic() || ch == '_' {
+            let mut end = after + ch.len_utf8();
+            for c in src[end..].chars() {
+                if c.is_alphanumeric() || c == '_' {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return Some((RsTokenKind::Other, end));
+        }
+    }
+    None
+}
+
+fn try_lex_rs_ident(src: &str, bytes: &[u8], start: usize) -> Option<(RsTokenKind, usize)> {
+    let (is_raw, ident_start) = if bytes[start..].starts_with(b"r#") {
+        (true, start + 2)
+    } else {
+        (false, start)
+    };
+    let first = src.get(ident_start..)?.chars().next()?;
+    if !first.is_alphabetic() && first != '_' {
+        return None;
+    }
+    let mut end = ident_start + first.len_utf8();
+    for ch in src[end..].chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let kind = if is_raw {
+        RsTokenKind::RawIdent
+    } else {
+        RsTokenKind::Ident
+    };
+    Some((kind, end))
+}
+
+fn lex_rs_punct(b: u8, start: usize) -> (RsTokenKind, usize) {
+    let kind = match b {
+        b'#' => RsTokenKind::Pound,
+        b'!' => RsTokenKind::Bang,
+        b',' => RsTokenKind::Comma,
+        b';' => RsTokenKind::Semi,
+        b'{' => RsTokenKind::Open(RsDelim::Brace),
+        b'}' => RsTokenKind::Close(RsDelim::Brace),
+        b'(' => RsTokenKind::Open(RsDelim::Paren),
+        b')' => RsTokenKind::Close(RsDelim::Paren),
+        b'[' => RsTokenKind::Open(RsDelim::Bracket),
+        b']' => RsTokenKind::Close(RsDelim::Bracket),
+        _ => RsTokenKind::Other,
+    };
+    (kind, start + 1)
+}
+
+fn tokenize_rust(src: &str) -> Vec<RsToken> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i..].starts_with(b"/*") {
+            if let Some(end) = skip_rs_block_comment(bytes, i + 2) {
+                i = end;
+            } else {
+                out.push(RsToken {
+                    kind: RsTokenKind::StringLit,
+                    start: i,
+                    end: bytes.len(),
+                });
+                i = bytes.len();
+            }
+        } else if let Some(end) =
+            try_lex_rs_raw_string(bytes, i).or_else(|| try_lex_rs_quoted_string(src, bytes, i))
+        {
+            out.push(RsToken {
+                kind: RsTokenKind::StringLit,
+                start: i,
+                end,
+            });
+            i = end;
+        } else if let Some((kind, end)) =
+            try_lex_rs_char_or_lifetime(src, bytes, i).or_else(|| try_lex_rs_ident(src, bytes, i))
+        {
+            out.push(RsToken {
+                kind,
+                start: i,
+                end,
+            });
+            i = end;
+        } else if !b.is_ascii() {
+            let len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push(RsToken {
+                kind: RsTokenKind::Other,
+                start: i,
+                end: i + len,
+            });
+            i += len;
+        } else {
+            let (kind, end) = lex_rs_punct(b, i);
+            out.push(RsToken {
+                kind,
+                start: i,
+                end,
+            });
+            i = end;
+        }
+    }
+    out
+}
+
+fn matching_rs_close(tokens: &[RsToken], open_idx: usize) -> Option<usize> {
+    let RsTokenKind::Open(open) = tokens.get(open_idx)?.kind else {
+        return None;
+    };
+    let mut stack = vec![open];
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx + 1) {
+        match tok.kind {
+            RsTokenKind::Open(d) => stack.push(d),
+            RsTokenKind::Close(d) => {
+                if stack.pop() != Some(d) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_rs_top_level_commas(tokens: &[RsToken]) -> Vec<&[RsToken]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            RsTokenKind::Open(_) => depth += 1,
+            RsTokenKind::Close(_) => depth = depth.saturating_sub(1),
+            RsTokenKind::Comma if depth == 0 => {
+                if start < idx {
+                    parts.push(&tokens[start..idx]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn is_cfg_test_pred(src: &str, tokens: &[RsToken]) -> bool {
+    if tokens.len() == 1 {
+        return tokens[0].ident_name(src) == Some("test");
+    }
+    if tokens.len() >= 3
+        && tokens[1].kind == RsTokenKind::Open(RsDelim::Paren)
+        && matching_rs_close(tokens, 1) == Some(tokens.len() - 1)
+    {
+        let args = split_rs_top_level_commas(&tokens[2..tokens.len() - 1]);
+        if tokens[0].is_kw(src, "all") {
+            return args.iter().any(|arg| is_cfg_test_pred(src, arg));
+        }
+        if tokens[0].is_kw(src, "any") {
+            return !args.is_empty() && args.iter().all(|arg| is_cfg_test_pred(src, arg));
+        }
+    }
+    false
+}
+
+fn is_cfg_test_attr(src: &str, inner: &[RsToken]) -> bool {
+    inner.len() >= 3
+        && inner[0].is_kw(src, "cfg")
+        && inner[1].kind == RsTokenKind::Open(RsDelim::Paren)
+        && matching_rs_close(inner, 1) == Some(inner.len() - 1)
+        && is_cfg_test_pred(src, &inner[2..inner.len() - 1])
+}
+
+fn skip_rs_cfg_test_item(src: &str, tokens: &[RsToken], start: usize) -> Option<usize> {
+    let mut has_cfg_test = false;
+    let mut cursor = start;
+    while tokens
+        .get(cursor)
+        .is_some_and(|t| t.kind == RsTokenKind::Pound)
+        && tokens
+            .get(cursor + 1)
+            .is_some_and(|t| t.kind == RsTokenKind::Open(RsDelim::Bracket))
+    {
+        let end_bracket = matching_rs_close(tokens, cursor + 1)?;
+        if is_cfg_test_attr(src, &tokens[cursor + 2..end_bracket]) {
+            has_cfg_test = true;
+        }
+        cursor = end_bracket + 1;
+    }
+    if !has_cfg_test {
+        return None;
+    }
+    let mut j = cursor;
+    while j < tokens.len() {
+        match tokens[j].kind {
+            RsTokenKind::Open(RsDelim::Paren | RsDelim::Bracket) => {
+                j = matching_rs_close(tokens, j)? + 1;
+            }
+            RsTokenKind::Open(RsDelim::Brace) => {
+                let close = matching_rs_close(tokens, j)?;
+                if tokens
+                    .get(close + 1)
+                    .is_some_and(|t| t.kind == RsTokenKind::Semi)
+                {
+                    return Some(close + 2);
+                }
+                return Some(close + 1);
+            }
+            RsTokenKind::Semi => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn has_closing_brace(tokens: &[RsToken], start: usize, start_depth: usize) -> bool {
+    let mut depth = start_depth;
+    for tok in &tokens[start..] {
+        match tok.kind {
+            RsTokenKind::Open(RsDelim::Brace) => depth += 1,
+            RsTokenKind::Close(RsDelim::Brace) => {
+                if depth <= start_depth {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strip_rs_cfg_test_tokens(src: &str, tokens: &[RsToken]) -> Vec<RsToken> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut inner_skip_target: Option<usize> = None;
+
+    while i < tokens.len() {
+        if let Some(target_depth) = inner_skip_target {
+            match tokens[i].kind {
+                RsTokenKind::Open(RsDelim::Brace) => brace_depth += 1,
+                RsTokenKind::Close(RsDelim::Brace) => {
+                    if brace_depth <= target_depth {
+                        inner_skip_target = None;
+                        continue;
+                    }
+                    brace_depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        if tokens[i].kind == RsTokenKind::Pound
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == RsTokenKind::Bang)
+            && tokens
+                .get(i + 2)
+                .is_some_and(|t| t.kind == RsTokenKind::Open(RsDelim::Bracket))
+            && let Some(end_bracket) = matching_rs_close(tokens, i + 2)
+            && is_cfg_test_attr(src, &tokens[i + 3..end_bracket])
+        {
+            if brace_depth == 0 {
+                break;
+            }
+            if has_closing_brace(tokens, end_bracket + 1, brace_depth) {
+                inner_skip_target = Some(brace_depth);
+                i = end_bracket + 1;
+                continue;
+            }
+        }
+
+        if tokens[i].kind == RsTokenKind::Pound
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == RsTokenKind::Open(RsDelim::Bracket))
+            && let Some(item_end) = skip_rs_cfg_test_item(src, tokens, i)
+        {
+            i = item_end;
+            continue;
+        }
+
+        match tokens[i].kind {
+            RsTokenKind::Open(RsDelim::Brace) => brace_depth += 1,
+            RsTokenKind::Close(RsDelim::Brace) => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(tokens[i]);
+        i += 1;
+    }
+    out
+}
+
+fn shell_comment_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || matches!(
+            bytes[idx - 1],
+            b'\n' | b' ' | b'\t' | b';' | b'&' | b'|' | b'('
+        )
+}
+
+fn strip_shell_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut in_single = false;
+    let mut ansi_c_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut param_brace_depth: usize = 0;
+    let mut escaped = false;
+    let mut last_kept = 0usize;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if in_single {
+            if ansi_c_single && b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_single = false;
+                ansi_c_single = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'$' if bytes.get(idx + 1) == Some(&b'\'') => {
+                in_single = true;
+                ansi_c_single = true;
+                idx += 2;
+                continue;
+            }
+            b'$' if bytes.get(idx + 1) == Some(&b'{') => {
+                param_brace_depth += 1;
+                idx += 2;
+                continue;
+            }
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
+            b'}' => param_brace_depth = param_brace_depth.saturating_sub(1),
+            b'#' if param_brace_depth == 0 && shell_comment_boundary(bytes, idx) => {
+                out.push_str(&content[last_kept..idx]);
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                last_kept = idx;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    out.push_str(&content[last_kept..]);
+    out
+}
+
+fn strip_c_style_comments(content: &str, backtick_escapes: bool) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
     let mut quote: Option<u8> = None;
     let mut escaped = false;
-    let mut idx = 0;
+    let mut last_kept = 0usize;
+    let mut idx = 0usize;
+
     while idx < bytes.len() {
-        let ch = bytes[idx];
+        let b = bytes[idx];
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == b'\\' {
+            } else if b == b'\\' && (q != b'`' || backtick_escapes) {
                 escaped = true;
-            } else if ch == q {
+            } else if b == q {
                 quote = None;
             }
             idx += 1;
             continue;
         }
-        if bytes[idx..].starts_with(marker_bytes) {
-            return &line[..idx];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            quote = Some(b);
+            idx += 1;
+            continue;
         }
-        if ch == b'"' || ch == b'\'' {
-            quote = Some(ch);
+        if bytes[idx..].starts_with(b"//") {
+            out.push_str(&content[last_kept..idx]);
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            last_kept = idx;
+            continue;
+        }
+        if bytes[idx..].starts_with(b"/*")
+            && let Some(rel_end) = content[idx + 2..].find("*/")
+        {
+            out.push_str(&content[last_kept..idx]);
+            out.push(' ');
+            idx = idx + 2 + rel_end + 2;
+            last_kept = idx;
+            continue;
         }
         idx += 1;
     }
-    line
+    out.push_str(&content[last_kept..]);
+    out
 }
 
-fn extract_rust_production_lines(content: &str) -> Option<String> {
+fn strip_python_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
-    let mut pending_cfg_test = false;
-    let mut brace_depth: usize = 0;
-
-    for raw_line in content.lines() {
-        let line = strip_line_comment(raw_line, "//");
-        if line.trim() == "#![cfg(test)]" {
-            return None;
-        }
-        if brace_depth > 0 {
-            advance_cfg_test_skip(line, &mut pending_cfg_test, &mut brace_depth);
-            continue;
-        }
-        if pending_cfg_test {
-            advance_cfg_test_skip(line, &mut pending_cfg_test, &mut brace_depth);
-            continue;
-        }
-        if let Some(pos) = line.find("#[cfg(test)]") {
-            out.push_str(&line[..pos]);
-            out.push('\n');
-            pending_cfg_test = true;
-            advance_cfg_test_skip(
-                &line[pos + "#[cfg(test)]".len()..],
-                &mut pending_cfg_test,
-                &mut brace_depth,
-            );
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    Some(out)
-}
-
-fn advance_cfg_test_skip(fragment: &str, pending_cfg_test: &mut bool, brace_depth: &mut usize) {
-    let mut in_string = false;
+    let mut triple: Option<&[u8; 3]> = None;
+    let mut quote: Option<u8> = None;
     let mut escaped = false;
-    for ch in fragment.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
+    let mut last_kept = 0usize;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if let Some(delim) = triple {
+            if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+                idx += 1;
+            } else if bytes[idx..].starts_with(delim) {
+                triple = None;
+                idx += 3;
+            } else {
+                idx += 1;
             }
             continue;
         }
-        match ch {
-            '"' => in_string = true,
-            '{' => {
-                *brace_depth += 1;
-                *pending_cfg_test = false;
+        if let Some(q) = quote {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == q || b == b'\n' {
+                quote = None;
             }
-            '}' => {
-                *brace_depth = brace_depth.saturating_sub(1);
-                if *brace_depth == 0 {
-                    *pending_cfg_test = false;
-                }
+            idx += 1;
+            continue;
+        }
+        if bytes[idx..].starts_with(b"\"\"\"") {
+            triple = Some(b"\"\"\"");
+            idx += 3;
+        } else if bytes[idx..].starts_with(b"'''") {
+            triple = Some(b"'''");
+            idx += 3;
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            idx += 1;
+        } else if b == b'#' {
+            out.push_str(&content[last_kept..idx]);
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
             }
-            ';' if *brace_depth == 0 => {
-                *pending_cfg_test = false;
-            }
-            _ => {}
+            last_kept = idx;
+        } else {
+            idx += 1;
         }
     }
+    out.push_str(&content[last_kept..]);
+    out
 }
 
 fn first_test_env_token(text: &str) -> Option<String> {

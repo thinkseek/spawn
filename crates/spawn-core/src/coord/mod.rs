@@ -46,8 +46,8 @@ mod tests;
 
 pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
-    ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ProductionSource,
-    SplitEdge, compute_proof_digest, find_test_env_in_production, verify_chain,
+    ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, PrincipalRole,
+    ProductionSource, SplitEdge, compute_proof_digest, find_test_env_in_production, verify_chain,
 };
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};
