@@ -1312,11 +1312,18 @@ from (
          (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
          (select jsonb_build_object('main', coalesce(rm.now, r.main), 'scenario', r.scenario,
                                     'since_ms', r.since_ms, 'latest_ms', r.red_ms,
-                                    'probed_ms', r.probed_ms,
-                                    'probed_candidates', coalesce(r.probed_candidates, '[]'::jsonb))
+                                    'probed_ms', p.probed_ms,
+                                    'probed_candidates', coalesce(p.probed_candidates, '[]'::jsonb))
             from mission_source_reds r
-           cross join lateral spawn_commit_now_rows(r.main) rm
-           where r.source = m.sources ->> 0) as red,
+            cross join lateral spawn_commit_now_rows(r.main) rm
+            left join mission_source_red_probes p on p.source = r.source
+           where r.source = m.sources ->> 0
+             -- The integrator models one red episode per mission (the gate's
+             -- BASE_CHECK is one scenario); with several scenarios red on the
+             -- source, pick the oldest episode deterministically. Every
+             -- scenario stays visible through SOURCE_REDS / the alerts.
+           order by r.since_ms asc, r.scenario asc
+           limit 1) as red,
          (select max(e.recorded_at_ms) from spawn_events e
            where e.session_id = 'session_control' and e.event_name = 'control.recorded'
              and e.kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'

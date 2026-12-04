@@ -69,9 +69,12 @@ select coalesce(jsonb_agg(jsonb_build_object(
          'main_red', (select jsonb_build_object(
                              'scenario', r.scenario, 'main', r.main,
                              'since_ms', r.since_ms, 'red_ms', r.red_ms,
-                             'probed_ms', r.probed_ms, 'failures', r.failures)
+                             'probed_ms', p.probed_ms, 'failures', r.failures)
                         from mission_source_reds r
-                       where r.source = m.sources ->> 0))
+                        left join mission_source_red_probes p on p.source = r.source
+                       where r.source = m.sources ->> 0
+                       order by r.since_ms asc, r.scenario asc
+                       limit 1))
          order by m.id), '[]'::jsonb)
   from mission_missions m
  where m.state in ('open', 'active')";

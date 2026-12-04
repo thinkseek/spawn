@@ -66,31 +66,39 @@
 //!   every scenario on the base; a rejection may come before the base, so
 //!   it clears nothing).
 //! - `source_main_red`, the source path, key
-//!   `source_main_red:<source>:<the ledger episode's since_ms>`: at a
-//!   reading (every `SPAWN_ALERT_CHECK_SECS`), the `mission_source_reds`
-//!   ledger lists a source whose main is red on a gate scenario (the
-//!   integrator's believed `MainRed`: the gate failed on `Class::Work`, no
-//!   connection/database fault, no crash, and the probe found no green
-//!   main). This is the blind spot closed after main stayed red on
+//!   `source_main_red:<source>:<scenario>:<the ledger episode's since_ms>`:
+//!   at a reading (every `SPAWN_ALERT_CHECK_SECS`), the `mission_source_reds`
+//!   ledger lists a red EPISODE — the real identity is `(source, scenario)`,
+//!   "this scenario is red on this source's main" — for a source whose main
+//!   is red on a gate scenario (the integrator's believed `MainRed`: the
+//!   gate failed on `Class::Work`, no connection/database fault, no crash,
+//!   and the probe found no green main). A source red on two checks at once
+//!   is two episodes, two rows and two keys, each with its own evidence.
+//!   This is the blind spot closed after main stayed red on
 //!   `check-tests.sh` for 69.5 h while every candidate verdict was recorded
 //!   `host_fault` and no alert named the red main: the ledger row already
 //!   existed, only its surface was missing. The text names the scenario,
 //!   how long the episode has lasted (`since_ms`, preserved by the fold
-//!   across later red probes that move the commit/scenario/failures), the
-//!   exact failing-test count and the first three test names (the store
-//!   bounds the names to five; failure messages are never dumped). Fires at
-//!   the first reading after the row appears — within one check pass — with
-//!   no threshold and no env knob; a moved commit/scenario/failure set
-//!   updates the same alert in place; clears at the reading whose ledger no
-//!   longer lists the exact episode key: the row is gone
-//!   (`source.main_green` deletes the matching source+scenario row, or the
-//!   row is otherwise gone), or a same-source new episode with a new
-//!   `since_ms` replaces the stale open key in the same pass — the path
-//!   that matters after a restart or failed read tick missed the green
-//!   pass. Reconciliation is by the full `kind:source:since_ms` key, not by
-//!   source alone, so the old critical alert clears instead of stacking
-//!   beside the new one. A key the owner judged is not re-fired for the
-//!   same episode; a later green-and-red is a new `since_ms` key.
+//!   across later red records that move the commit/failures), the exact
+//!   failing-test count and the first three test names (the store bounds
+//!   the names to five; failure messages are never dumped). Fires at the
+//!   first reading after the row appears — within one check pass — with no
+//!   threshold and no env knob; a moved commit/failure set updates the same
+//!   alert in place; clears at the reading whose ledger no longer lists the
+//!   exact episode key: the row is gone (`source.main_green` is
+//!   scenario-scoped and deletes the matching `(source, scenario)` row), or
+//!   a same-source new episode with a new `since_ms` replaces the stale
+//!   open key in the same pass — the path that matters after a restart or
+//!   failed read tick missed the green pass. Reconciliation is by the full
+//!   `kind:source:scenario:since_ms` key, not by source alone, so one
+//!   scenario's green clears only its own alert and the old critical alert
+//!   clears instead of stacking beside the new one. A key the owner judged
+//!   is not re-fired for the same episode; a later green-and-red is a new
+//!   `since_ms` key. The source-level probe accounting (has this candidate
+//!   SHA already been probed on this red main?) is a separate concept in
+//!   `mission_source_red_probes`, keyed by source alone, joined onto every
+//!   scenario row; it is not part of the alert identity and is reaped only
+//!   when the source's last red episode ends.
 //! - `host_fault_streak`, `mission #<id>`, key
 //!   `host_fault_streak:<mission>:<the run's first task.gated event id>`:
 //!   at a reading, a mission's current trailing run of consecutive
