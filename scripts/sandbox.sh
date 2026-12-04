@@ -143,9 +143,12 @@ sandbox_run() {
         --setenv npm_config_cache /tmp/npm-cache
     [ -n "${LANG-}" ] && set -- "$@" --setenv LANG "$LANG"
     [ -n "${RUSTUP_HOME-}" ] && set -- "$@" --setenv RUSTUP_HOME "$RUSTUP_HOME"
-    # R2 P1#7: forward a caller-supplied build SHA to spawn-core's build.rs
-    # (deploy.sh computes it from the deployed HEAD; direct sandbox builds
-    # may export it themselves). The sandbox otherwise clears the environment.
+    # R2 P1#7: forward a caller-supplied build SHA to the compile-time
+    # `option_env!("SPAWN_BUILD_SHA")` reads in spawn-core
+    # (`server_error::build_sha`) and spawn-cli (the node hardware card),
+    # and to the runtime override of `build_sha`; deploy.sh computes it
+    # from the deployed HEAD; direct sandbox builds may export it
+    # themselves. The sandbox otherwise clears the environment.
     [ -n "${SPAWN_BUILD_SHA-}" ] && set -- "$@" --setenv SPAWN_BUILD_SHA "$SPAWN_BUILD_SHA"
     for sandbox_pair in $sandbox_env_pairs; do
         set -- "$@" --setenv "${sandbox_pair%%=*}" "${sandbox_pair#*=}"
