@@ -527,7 +527,7 @@ fn set_json_path(record: &mut Value, path: &[&str], value: Value) {
 /// additive fields with their kinds and keeps refusing unknown keys and
 /// malformed counts.
 #[test]
-#[allow(clippy::too_many_lines)] // four accepted shapes plus fifteen contract mutations, case by case
+#[allow(clippy::too_many_lines)] // five accepted shapes plus nineteen contract mutations, case by case
 fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
     let (store, schema) = store("backup_drilled_category");
     let mut client = admin(&schema);
@@ -600,6 +600,21 @@ fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
         .backup_record(&unrestorable)
         .expect("the controller-less run record may carry its derived category");
 
+    // R3 (PR #525): the controller-less unrestorable record gained the run
+    // start so the alert fold orders overlapping runs across restarts. A
+    // non-negative whole-number `run` is accepted on the run-only shape;
+    // the legacy run-less record above stays accepted too.
+    let unrestorable_with_run = json!({
+        "type": "backup.drilled.controllers", "ok": false,
+        "reason": "the backup cannot be restored: decryption failed",
+        "bundle": "bundle-x-run", "bundle_event_id": 15557, "mismatches": 0,
+        "duration_ms": 12000, "run": 2_000,
+        "failure_category": "backup_restore_unavailable",
+    });
+    store
+        .backup_record(&unrestorable_with_run)
+        .expect("the controller-less run record with an explicit whole-number run is taken");
+
     // The exact shape the Rust writer (`Tree::json` + `record`) emits for a
     // fully green controller: every new key present, the optional scalars
     // explicit null, both count objects with the four zero facets.
@@ -633,8 +648,8 @@ fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
 
     assert_eq!(
         control_records(&mut client, "backup.drilled.controllers"),
-        4,
-        "all four new-shape records are in the control stream"
+        5,
+        "all five new-shape records are in the control stream"
     );
 
     let mut reject_cases: Vec<(&str, Value)> = Vec::new();
@@ -696,6 +711,21 @@ fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
     let mut case = classified.clone();
     set_json_path(&mut case, &["current", "error"], json!("x".repeat(1001)));
     reject_cases.push(("an overlong tree error", case));
+    // R3: the optional `run` on the controller-less record must be a
+    // non-negative whole number: wrong jsonb type (text/boolean), negative
+    // and fractional values are refused.
+    let mut case = unrestorable_with_run.clone();
+    set_json_path(&mut case, &["run"], json!("2000"));
+    reject_cases.push(("a run as text", case));
+    let mut case = unrestorable_with_run.clone();
+    set_json_path(&mut case, &["run"], json!(-1));
+    reject_cases.push(("a negative run", case));
+    let mut case = unrestorable_with_run.clone();
+    set_json_path(&mut case, &["run"], json!(1.5));
+    reject_cases.push(("a fractional run", case));
+    let mut case = unrestorable_with_run.clone();
+    set_json_path(&mut case, &["run"], json!(true));
+    reject_cases.push(("a boolean run", case));
 
     for (what, record) in reject_cases {
         assert!(
@@ -705,7 +735,7 @@ fn a_controllers_drill_record_carries_failure_category_and_diff_counts() {
     }
     assert_eq!(
         control_records(&mut client, "backup.drilled.controllers"),
-        4,
+        5,
         "none of the refused mutations was recorded"
     );
 }

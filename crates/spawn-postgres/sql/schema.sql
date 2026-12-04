@@ -14148,13 +14148,30 @@ begin
            or length(p_record ->> 'failure_category') > 64 then
             raise exception 'a controllers drill record''s failure_category, when present, is a short (at most 64 characters) string';
         end if;
+        -- R3 (PR #525): `run` is the drill run's start clock ms and orders
+        -- overlapping runs in the alert fold. Every per-controller record
+        -- carries it; the controller-less unrestorable record gained it in
+        -- R3 and legacy run-less records stay accepted. When present it must
+        -- be a non-negative whole number (a JSON null is taken as absent).
+        if coalesce(jsonb_typeof(p_record -> 'run'), 'absent')
+               not in ('number', 'null', 'absent')
+           or (jsonb_typeof(p_record -> 'run') = 'number'
+               and ((p_record ->> 'run')::numeric < 0
+                    or (p_record ->> 'run')::numeric
+                       <> trunc((p_record ->> 'run')::numeric))) then
+            raise exception 'a controllers drill record''s run, when present, is a non-negative whole number (the run start in milliseconds)';
+        end if;
     end if;
     if p_record ->> 'type' = 'backup.drilled.controllers'
        and (jsonb_typeof(p_record -> 'ok') is distinct from 'boolean'
             or (p_record ->> 'ok')::boolean
             or exists (select 1 from jsonb_object_keys(p_record) k
-                        where k in ('run', 'controller', 'missions', 'source', 'current',
+                        where k in ('controller', 'missions', 'source', 'current',
                                     'prev', 'left_out'))) then
+        -- `run` is deliberately NOT in the key-presence trigger above: a
+        -- controller-less unrestorable record may carry only `run` (R3),
+        -- and the first block validates its shape. Inside this branch a
+        -- compared controller record still requires `run` as a number.
         if jsonb_typeof(p_record -> 'run') is distinct from 'number'
            or (p_record ->> 'run')::numeric < 0
            or (p_record ->> 'run')::numeric <> trunc((p_record ->> 'run')::numeric)

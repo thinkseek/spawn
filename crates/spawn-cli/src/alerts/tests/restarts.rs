@@ -1,7 +1,7 @@
 #![cfg(test)]
 use super::super::Monitor;
 use super::settings;
-use serde_json::Value;
+use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
 const HOUR: i64 = 3_600_000;
@@ -787,6 +787,254 @@ fn a_restart_replays_failed_drilled_controllers_into_drill_failed() {
             alert(client, &key),
             ("cleared".to_string(), Some(passed)),
             "the green controllers record clears the open occurrence"
+        );
+    });
+}
+
+/// R3 (PR #525) overlap tests: a `backup.drilled.controllers` verdict as
+/// the raw wire JSON the history replay reads. The restart harness inserts
+/// the event envelope directly, so no SQL writer validation runs here.
+fn overlap_controller_record(controller: Option<&str>, ok: bool, run: i64, bundle: &str) -> Value {
+    let mut record = json!({
+        "type": "backup.drilled.controllers",
+        "ok": ok,
+        "reason": if ok { "" } else { "alpha: one compared path differs under the overlap" },
+        "bundle": bundle,
+        "bundle_event_id": 2,
+        "mismatches": 1,
+        "duration_ms": 100,
+        "run": run,
+        "failure_category": if ok { Value::Null } else { json!("tree_mismatch") },
+        "current": {
+            "commit": "2222222222222222222222222222222222222222",
+            "live": {"ok": ok, "files": 2, "differing": []}
+        },
+        "prev": Value::Null,
+        "left_out": []
+    });
+    if ok {
+        record["mismatches"] = json!(0);
+    }
+    if let Some(name) = controller {
+        record["controller"] = json!(name);
+        record["missions"] = json!([1]);
+        record["source"] = json!("/data01/tmp/drill-alert-r3/alpha.git");
+    }
+    record
+}
+
+/// R3 Fix 2, restart half of the controller overlap ordering: the newer
+/// run's failure (`run` 2000) fires and is persisted with its run; the
+/// older run's buffered pass (`run` 1000) is appended LATER with the higher
+/// control event id and, on a fresh restart, its clear is rejected by the
+/// `after` run guard reading the fire row's stored `evidence.run`; the
+/// newest pass (`run` 3000) then clears the occurrence, naming its own
+/// event id.
+#[test]
+fn a_restart_replays_overlapping_controller_runs_with_run_ordering() {
+    // Short case label (schema identifier cap 63 bytes); `drill_r3_order`
+    // is 14 chars.
+    in_schema("drill_r3_order", |store, client| {
+        // Phase 1: the newer run's failure is the only history so far.
+        let failed = record(
+            client,
+            2,
+            &overlap_controller_record(Some("alpha"), false, 2_000, "b-r3-newer-fail").to_string(),
+        );
+        let key = format!("drill_failed:{failed}");
+        let mut lines = Vec::new();
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the first start replays the newer failure");
+        assert_eq!(
+            alert(client, &key),
+            ("open".to_string(), None),
+            "the run-2000 alpha failure fires: {lines:?}"
+        );
+        let row: (String, Value) = client
+            .query_one(
+                "select subject, evidence from spawn_alerts where key = $1",
+                &[&key],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .expect("the alert row");
+        assert_eq!(row.0, "alpha");
+        assert_eq!(
+            row.1["run"], 2_000,
+            "the fire evidence persists the run the restart guard compares"
+        );
+
+        // Phase 2: the OLDER run's buffered pass lands later in the event
+        // log (higher id) but names run 1000. A fresh restart replays both;
+        // the run guard must refuse its clear against the run-2000 row.
+        let older_pass = record(
+            client,
+            0,
+            &overlap_controller_record(Some("alpha"), true, 1_000, "b-r3-older-pass").to_string(),
+        );
+        assert!(
+            older_pass > failed,
+            "insertion order gives the buffered older pass the higher event id"
+        );
+        drop(monitor);
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the second start replays the stale older pass");
+        assert_eq!(
+            alert(client, &key),
+            ("open".to_string(), None),
+            "the older-run clear with the higher event id is rejected by the run guard"
+        );
+
+        // Phase 3: the newest run's pass (run 3000) clears the occurrence.
+        let newest_pass = record(
+            client,
+            0,
+            &overlap_controller_record(Some("alpha"), true, 3_000, "b-r3-newest-pass").to_string(),
+        );
+        drop(monitor);
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the third start replays the newest pass");
+        assert_eq!(
+            alert(client, &key),
+            ("cleared".to_string(), Some(newest_pass)),
+            "the run-3000 pass clears the run-2000 failure"
+        );
+    });
+}
+
+/// R3 Fix 2 for the cross-scope clear, across a restart: the
+/// controller-less unrestorable run record carries `run` 2000 and fires
+/// the subject-`controllers` run-level alert; an older named-controller
+/// pass (`run` 1000, higher event id) emits the unconditional
+/// ControllersRun clear but the persisted run guard rejects it; a newer
+/// alpha pass (`run` 3000) closes the run-level alert.
+#[test]
+fn a_restart_run_guard_orders_the_controllerless_unrestorable_run() {
+    in_schema("drill_r3_runlvl", |store, client| {
+        let run_failure = json!({
+            "type": "backup.drilled.controllers",
+            "ok": false,
+            "reason": "the backup cannot be restored: no bundle of the chain holds it",
+            "bundle": "b-r3-run",
+            "bundle_event_id": 1,
+            "mismatches": 0,
+            "duration_ms": 100,
+            "run": 2_000,
+            "failure_category": "backup_restore_unavailable",
+        });
+        let failed = record(client, 2, &run_failure.to_string());
+        let key = format!("drill_failed:{failed}");
+        let mut lines = Vec::new();
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the first start replays the controller-less run failure");
+        assert_eq!(
+            alert(client, &key),
+            ("open".to_string(), None),
+            "the run-level unrestorable failure fires: {lines:?}"
+        );
+        let row: (String, Value) = client
+            .query_one(
+                "select subject, evidence from spawn_alerts where key = $1",
+                &[&key],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .expect("the alert row");
+        assert_eq!(row.0, "controllers");
+        assert_eq!(row.1["drill"], "backup.drilled.controllers");
+        assert!(
+            row.1["controller"].is_null(),
+            "the run row has no controller name"
+        );
+        assert_eq!(row.1["run"], 2_000);
+
+        let older_alpha = record(
+            client,
+            0,
+            &overlap_controller_record(Some("alpha"), true, 1_000, "b-r3-run-older").to_string(),
+        );
+        drop(monitor);
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the second start replays the older alpha pass");
+        assert_eq!(
+            alert(client, &key),
+            ("open".to_string(), None),
+            "the older controller pass's run-level clear is run-guarded away"
+        );
+
+        let newer_alpha = record(
+            client,
+            0,
+            &overlap_controller_record(Some("alpha"), true, 3_000, "b-r3-run-newer").to_string(),
+        );
+        assert!(
+            older_alpha < newer_alpha,
+            "the newest pass has the highest event id"
+        );
+        drop(monitor);
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the third start replays the newer alpha pass");
+        assert_eq!(
+            alert(client, &key),
+            ("cleared".to_string(), Some(newer_alpha)),
+            "the newer alpha pass closes the controller-less run alert"
+        );
+        // The rejected older clear never wrote a cleared evidence naming it.
+        let cleared_event: Option<i64> = client
+            .query_one(
+                "select (cleared_evidence ->> 'event_id')::bigint \
+                 from spawn_alerts where key = $1",
+                &[&key],
+            )
+            .map(|row| row.get(0))
+            .expect("the cleared row");
+        assert_eq!(cleared_event, Some(newer_alpha));
+    });
+}
+
+/// R3 Fix 2 reverse overlap on restart replay: the newer run's pass
+/// (`run` 2000) is the lower event id and replays first; the older run's
+/// buffered failure (`run` 1000, higher event id) replays second and the
+/// fold's pass watermark suppresses its Fire, so no alert row is ever
+/// written.
+#[test]
+fn a_restart_replay_suppresses_a_stale_older_failure_after_a_newer_pass() {
+    in_schema("drill_r3_rev", |store, client| {
+        let newer_pass = record(
+            client,
+            2,
+            &overlap_controller_record(Some("alpha"), true, 2_000, "b-r3-rev-pass").to_string(),
+        );
+        let older_failure = record(
+            client,
+            0,
+            &overlap_controller_record(Some("alpha"), false, 1_000, "b-r3-rev-fail").to_string(),
+        );
+        assert!(older_failure > newer_pass);
+        let mut lines = Vec::new();
+        let mut monitor = Monitor::with(settings());
+        monitor
+            .start(store, &mut lines)
+            .expect("the restart replays pass then stale failure");
+        assert_eq!(
+            alert(client, &format!("drill_failed:{older_failure}")),
+            ("none".to_string(), None),
+            "the stale older failure never fires after the newer pass: {lines:?}"
+        );
+        assert_eq!(
+            count(client),
+            0,
+            "no drill/mission/stale alert row may exist: {lines:?}"
         );
     });
 }
