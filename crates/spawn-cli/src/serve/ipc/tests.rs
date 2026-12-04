@@ -82,6 +82,106 @@ fn assert_leftover_socket_refused(refused: &str) {
     assert!(refused.contains(expected), "{refused}");
 }
 
+/// Bounded drain for the inherited-OFD `flock` ghost that parallel
+/// `routes::truth_tests` git-subprocess forks can leave on a scratch lock.
+///
+/// `flock` is bound to the open file description, not the fd: a sibling
+/// thread's forked git child inherits this process's `O_CLOEXEC` lock fd,
+/// and the lock survives the holder thread's own `close()` until the
+/// child's successful `exec` closes the fd (the toolchain bin first on
+/// `PATH` has no `git`, so the first exec fails `ENOENT` and does not close
+/// `O_CLOEXEC`). The measured window (lockghost-probe, 2000 cycles under
+/// live host load) is max 706 µs native and ~5.1 ms under strace; the
+/// 250 ms deadline here is ≈354× / ≈49× those maxima. The probe derives the
+/// lock path exactly like `own_socket_path` (canonicalized parent plus
+/// `<name>.lock`), so `./`, `..` and symlink alias spellings converge on
+/// one lock. On deadline it panics: a persistent lock means a real holder
+/// or a broken environment, never a false "free".
+fn wait_ipc_lock_ghost(sock_path: &Path) {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+
+    const INITIAL_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+    const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
+    let name = sock_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the IPC socket path has a file name");
+    let parent = sock_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolved_parent = std::fs::canonicalize(parent).unwrap_or_else(|error| {
+        panic!("resolve the IPC lock parent {}: {error}", parent.display())
+    });
+    let lock_path = resolved_parent.join(format!("{name}.lock"));
+
+    let started = std::time::Instant::now();
+    let mut pause = INITIAL_PAUSE;
+    loop {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap_or_else(|error| panic!("open the IPC lock {}: {error}", lock_path.display()));
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let _ = flock(&lock, FlockOperation::Unlock);
+                return;
+            }
+            Err(Errno::WOULDBLOCK) => {}
+            Err(error) => panic!("probe the IPC lock {}: {error}", lock_path.display()),
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "the inherited-OFD lock ghost on {} did not drain within {:?}",
+            lock_path.display(),
+            DEADLINE
+        );
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(MAX_PAUSE);
+    }
+}
+
+/// Bounded drain for the listening-socket facet of the same inherited-OFD
+/// ghost. The test's own `UnixListener` (the simulated socket unit) is closed
+/// in the test thread at a choreography transition, but a sibling
+/// `routes::truth_tests` git-fork child may have inherited its `O_CLOEXEC`
+/// listening fd and keeps the socket in `LISTEN` state until the child's
+/// successful git exec closes it; the next `bind_uds` then takes the
+/// `"a socket listens on"` refusal instead of the stale-file refusal the
+/// phase asserts. The predicate is the product's own `listened_on` verdict
+/// (`/proc/net/unix` accept-flag scan with the same alias matching), so the
+/// wait returns exactly when the next product check would no longer see a
+/// live listener. Same 250 ms loud deadline and measurement justification as
+/// [`wait_ipc_lock_ghost`]: the fork → failed-ENOENT-exec → git-2.52-exec
+/// window is identical for every inherited `O_CLOEXEC` fd, and the concurrent
+/// lockghost probe measured a 1202 µs maximum across 24 000 samples under
+/// 192-thread fan-out (a 5399 µs outlier in the clean re-run, still ≈46×
+/// below the deadline). On deadline it panics with the path.
+fn wait_ipc_listener_ghost(sock_path: &Path) {
+    const INITIAL_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+    const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+    const DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
+    let started = std::time::Instant::now();
+    let mut pause = INITIAL_PAUSE;
+    while super::listened_on(sock_path) {
+        assert!(
+            started.elapsed() < DEADLINE,
+            "the inherited-OFD listener ghost on {} did not drain within {:?}",
+            sock_path.display(),
+            DEADLINE
+        );
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(MAX_PAUSE);
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -1374,12 +1474,16 @@ fn one_core_owns_a_socket_path_whether_it_bound_it_or_systemd_passed_it() {
     );
     drop(inherited);
     drop(systemd);
+    wait_ipc_lock_ghost(&sock_path);
+    wait_ipc_listener_ghost(&sock_path);
     // The socket file left behind is never removed by a core: it stays until
     // the owner removes it.
     let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("a socket file left behind");
     assert_leftover_socket_refused(&refused);
     assert!(sock_path.exists(), "the file left behind stays");
     std::fs::remove_file(&sock_path).unwrap();
+    wait_ipc_lock_ghost(&sock_path);
+    wait_ipc_listener_ghost(&sock_path);
     let (_bound, _held, _, ()) =
         bind_uds(&sock_path, |_| Ok(())).expect("free once the first core is gone");
     let refused = own_socket_path(&sock_path).expect_err("held by the core that bound it");
@@ -1418,11 +1522,15 @@ fn a_socket_listening_on_the_path_without_its_lock_is_never_bound_over() {
         "nothing bound beside it: {files:?}"
     );
     drop(systemd);
+    wait_ipc_lock_ghost(&sock_path);
+    wait_ipc_listener_ghost(&sock_path);
     let refused =
         bind_uds(&sock_path, |_| Ok(())).expect_err("the file left behind is not removed");
     assert_leftover_socket_refused(&refused);
     assert!(sock_path.exists(), "the file left behind stays");
     std::fs::remove_file(&sock_path).unwrap();
+    wait_ipc_lock_ghost(&sock_path);
+    wait_ipc_listener_ghost(&sock_path);
     let (_bound, _held, _, ()) =
         bind_uds(&sock_path, |_| Ok(())).expect("bound once the owner removed it");
 }
@@ -1447,6 +1555,9 @@ fn a_listening_socket_is_found_under_another_spelling_of_its_path() {
         dir.0.join("run").join("..").join("run").join("core.sock"),
         link.join("core.sock"),
     ] {
+        // Every spelling resolves to the same `<run>/core.sock.lock`; drain
+        // an inherited-OFD ghost from a sibling git fork before re-probing.
+        wait_ipc_lock_ghost(&alias);
         let refused = bind_uds(&alias, |_| Ok(())).expect_err("the same path, spelled otherwise");
         assert!(
             refused.contains("a socket listens on"),
@@ -1670,6 +1781,7 @@ fn a_socket_file_left_at_the_path_is_never_removed_by_a_start() {
     let dir = Scratch::new("left-behind");
     let sock_path = dir.0.join("core.sock");
     drop(UnixListener::bind(&sock_path).unwrap());
+    wait_ipc_listener_ghost(&sock_path);
     let before = id(&sock_path);
     let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("a socket file left behind");
     assert_leftover_socket_refused(&refused);
@@ -1683,6 +1795,8 @@ fn a_socket_file_left_at_the_path_is_never_removed_by_a_start() {
     .expect_err("a socket file put there during the start");
     assert!(refused.contains("during this start"), "{refused}");
     let after = id(&during);
+    wait_ipc_lock_ghost(&during);
+    wait_ipc_listener_ghost(&during);
     let refused = bind_uds(&during, |_| Ok(())).expect_err("still left alone");
     assert_leftover_socket_refused(&refused);
     assert_eq!(id(&during), after, "the same file stays");
@@ -1714,6 +1828,7 @@ fn a_start_whose_setup_fails_leaves_no_socket_behind() {
             .any(|file| file.to_string_lossy().contains(".tmp.")),
         "the temporary socket is gone: {files:?}"
     );
+    wait_ipc_lock_ghost(&sock_path);
     let (_bound, _held, _, ()) = bind_uds(&sock_path, |_| Ok(())).expect("the next start binds");
 }
 
@@ -1747,6 +1862,7 @@ fn a_path_its_socket_unit_owns_is_never_bound_or_emptied() {
     );
     std::fs::remove_file(&marker).unwrap();
 
+    wait_ipc_lock_ghost(&sock_path);
     let (listener, held, published, ()) = bind_uds(&sock_path, |_| Ok(())).expect("no marker");
     std::fs::write(&marker, "").unwrap();
     remove_published(&sock_path, published);
@@ -1795,6 +1911,8 @@ fn the_socket_units_lock_is_refused_until_a_core_has_removed_its_socket() {
         "held until the core exits"
     );
     drop((listener, held));
+    wait_ipc_lock_ghost(&sock_path);
+    wait_ipc_listener_ghost(&sock_path);
     try_lock().expect("free once the core is gone");
     flock(&unit, FlockOperation::Unlock).unwrap();
     let (_bound, _held, _, ()) = bind_uds(&sock_path, |_| Ok(())).expect("a new core binds");
