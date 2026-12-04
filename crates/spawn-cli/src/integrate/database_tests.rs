@@ -1619,6 +1619,7 @@ fn verdicts(db: &Db, task: i64) -> Vec<String> {
 /// abort, so the three-aborts halt bounds a bug; one that returns an
 /// error records nothing (objective 008: an environment error is shown,
 /// not judged); one that recorded something gets no abort on top of it.
+#[allow(clippy::too_many_lines)] // one ordered panic/error/recorded scenario
 #[test]
 fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let (base, source, scenarios, integrator) = world("judging-fails", "exit 1\n");
@@ -1626,17 +1627,46 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let main = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
     let task = db.reported_task(mission, "w");
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
 
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        Err("fetch the pushed branch: no such repository".to_string())
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err("fetch the pushed branch: no such repository".to_string()),
+    );
     assert!(verdicts(&db, task).is_empty(), "an error is no verdict");
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        panic!("a bug in the judging")
-    });
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        panic!("another bug, {}", "formatted")
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || panic!("a bug in the judging"),
+    );
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || panic!("another bug, {}", "formatted"),
+    );
     assert_eq!(verdicts(&db, task), vec!["aborted", "aborted"]);
     let reasons: Vec<String> = db
         .admin()
@@ -1656,13 +1686,24 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
 
     // One that recorded its verdict, then failed: no abort on top.
     let judged = ready_task(&db, task);
-    super::judged_or_aborted(&db.store, &judged, &main, mission, || {
-        db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+    super::judged_or_aborted(
+        &db.store,
+        &judged,
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || {
+            db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                           "verdict": "stale", "reason": "behind"}));
-        db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+            db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                           "verdict": "rejected", "base": main, "note": "no"}));
-        Err("then the landing failed".to_string())
-    });
+            Err("then the landing failed".to_string())
+        },
+    );
     assert_eq!(
         verdicts(&db, task),
         vec!["aborted", "aborted", "stale", "rejected"]
@@ -1672,9 +1713,18 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     // halt the mission.
     let other = db.reported_task(mission, "x");
     for _ in 0..3 {
-        super::judged_or_aborted(&db.store, &ready_task(&db, other), &main, mission, || {
-            panic!("again")
-        });
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, other),
+            &main,
+            mission,
+            &silent,
+            backoff,
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
+            || panic!("again"),
+        );
     }
     assert_eq!(verdicts(&db, other), vec!["aborted"; 3]);
     integrator.pass_on(&db.store).expect("a pass");
@@ -2833,6 +2883,670 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
     );
     assert!(started(&marks).is_empty(), "no fourth gate started");
     assert_eq!(control_records(&db, "task.gated").len(), 3);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 3, pin for the ordinary scheduler path (measured
+/// loop 3: task 19 carried `backoff_ms 3600000` with `host_faults` rising
+/// to 279 while records arrived 60-90 s apart). With a recorded one-hour
+/// backoff and the large folded fault count, the ready loop's `backs_off`
+/// guard must skip the task on every pass: no gate starts, no judging slot
+/// is taken and no new verdict is recorded before `due_ms`. The wait is
+/// computed from the database clock and the folded `due_ms`, independent
+/// of the fault count, so this pins the count-independent arithmetic.
+#[test]
+fn a_large_host_fault_backoff_is_pinned_until_its_due_time() {
+    let marks = fresh_marks("spawn-host-due-pin");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("host-due-pin", &gate);
+    let db = Db::new("host_due_pin");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    // The observed production state: a host-fault record carrying the
+    // capped one-hour backoff (the store injects `due_ms` as its append
+    // time plus `backoff_ms`), then the folded run advanced to 279 faults.
+    db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                      "verdict": "host_fault", "evidence": "cannot_judge",
+                      "scenario": "integrator-silent-repeat",
+                      "reason": "the same non-verdict failure was bounded",
+                      "host_faults": 279, "backoff_ms": 3_600_000,
+                      "escalate": true, "base": source_main(&source)}));
+    db.admin()
+        .execute(
+            "update mission_missions set gate_host_faults = 279 where id = $1",
+            &[&mission],
+        )
+        .expect("seed the large fault count");
+    let gated = gated(&db, mission);
+    assert_eq!(
+        (gated.gate_host_faults, gated.gate_host_task),
+        (279, Some(task)),
+        "the fold carries the large run"
+    );
+    let now = gated
+        .now_ms
+        .expect("the gated projection carries the db clock");
+    let wait = super::host_wait(&gated, task, now)
+        .expect("the one-hour backoff is live from the folded due time");
+    assert!(
+        wait.as_secs() >= 3_599,
+        "about an hour must remain, got {wait:?}"
+    );
+    for _ in 0..3 {
+        integrator.pass_on(&db.store).expect("a held pass");
+        integrator.settle();
+    }
+    assert!(started(&marks).is_empty(), "no gate starts before due_ms");
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "the backed-off task takes no judging slot"
+    );
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "only the seeded host-fault record exists"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 3, the restart/adoption bypass: a leftover judging
+/// an earlier integrator left is adopted without any due check on the base,
+/// so a restarted integrator re-attaches its gate for a task whose recorded
+/// host fault is still inside its one-hour backoff. That is the path behind
+/// task 19's 60-90 s records despite `backoff_ms 3600000`. The adopter must
+/// run the same `backs_off` guard as the ready loop, abandon the leftover
+/// gate, and leave the task to the durable fold-backed wait.
+#[test]
+fn a_left_gate_is_not_adopted_while_its_host_fault_backoff_is_due() {
+    let marks = fresh_marks("spawn-adopt-due-pin");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("adopt-due-pin", &gate);
+    let db = Db::new("adopt_due_pin");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    let pushed = push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                      "verdict": "host_fault", "evidence": "cannot_judge",
+                      "scenario": "integrator-silent-repeat",
+                      "reason": "the same non-verdict failure was bounded",
+                      "host_faults": 279, "backoff_ms": 3_600_000,
+                      "escalate": true, "base": source_main(&source)}));
+    db.admin()
+        .execute(
+            "update mission_missions set gate_host_faults = 279 where id = $1",
+            &[&mission],
+        )
+        .expect("seed the large fault count");
+    let left = left_judging(
+        &base.join("host"),
+        &db,
+        mission,
+        task,
+        &source,
+        &pushed,
+        true,
+    );
+    integrator
+        .pass_on(&db.store)
+        .expect("the pass that would adopt the leftover gate");
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "the due backoff refuses adoption and keeps the slot free"
+    );
+    assert!(!left.exists(), "the leftover judging is abandoned");
+    assert!(started(&marks).is_empty(), "the leftover gate never runs");
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "adoption records no new verdict while held"
+    );
+    // A second pass finds nothing left to adopt and still starts no gate.
+    integrator.pass_on(&db.store).expect("a second held pass");
+    integrator.settle();
+    assert!(started(&marks).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 1: the measured loop 1 printed the same
+/// `workspace unavailable: commit … missing from D6 RefLedger` error 2,748
+/// times with no record and no alert. Three identical non-verdict failures
+/// through `judged_or_aborted` must be bounded by ONE existing-path
+/// `task.gated host_fault` record (evidence `cannot_judge`, scenario
+/// `integrator-silent-repeat`) carrying the next fault count and its
+/// backoff; the fold then holds the task's slot until due, and further
+/// passes start no gate and write no more records while held.
+#[test]
+#[allow(clippy::too_many_lines)] // one ordered repeat/bound scenario: two shown failures, the bound record, fold/backoff, slot release
+fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
+    let marks = fresh_marks("spawn-silent-bound");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("silent-bound", &gate);
+    let db = Db::new("silent_bound");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let error = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger";
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err(error.to_string()),
+    );
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err(error.to_string()),
+    );
+    assert!(
+        control_records(&db, "task.gated").is_empty(),
+        "the first two identical failures stay the shown-only no-verdict path"
+    );
+    assert!(verdicts(&db, task).is_empty());
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err(error.to_string()),
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        1,
+        "the third identical failure records one bound verdict"
+    );
+    let record = &records[0];
+    assert_eq!(record["type"], "task.gated");
+    assert_eq!(record["id"], task);
+    assert_eq!(record["revision"], 0);
+    assert_eq!(record["base"], main);
+    assert_eq!(record["verdict"], "host_fault");
+    assert_eq!(record["evidence"], "cannot_judge");
+    assert_eq!(record["scenario"], "integrator-silent-repeat");
+    assert_eq!(
+        record["host_faults"], 1,
+        "the mission's first fault in the run"
+    );
+    assert_eq!(
+        record["backoff_ms"], 300_000,
+        "one base backoff (300 s) for fault 1"
+    );
+    assert_eq!(record["escalate"], false);
+    let reason = record["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("11a2ee73c369"),
+        "the exact repeated error is quoted: {reason}"
+    );
+    assert!(
+        reason.contains("repeated 3 times"),
+        "the bound count is named: {reason}"
+    );
+
+    // The existing fold/backoff machinery now owns the release: the
+    // projection carries the run and a live ~5 min wait for this task.
+    let gated = gated(&db, mission);
+    assert_eq!(
+        (gated.gate_host_faults, gated.gate_host_task),
+        (1, Some(task))
+    );
+    let now = gated
+        .now_ms
+        .expect("the gated projection carries the db clock");
+    let wait = super::host_wait(&gated, task, now)
+        .expect("the bound record's backoff is live from the folded due time");
+    assert!(
+        wait.as_secs() >= 299,
+        "about 300 s must remain, got {wait:?}"
+    );
+
+    // The task stops occupying the source's judging slot: passes run the
+    // ready/adoption guards, start no gate, and record nothing new.
+    for _ in 0..2 {
+        integrator
+            .pass_on(&db.store)
+            .expect("a pass after the bound");
+        integrator.settle();
+    }
+    assert!(
+        started(&marks).is_empty(),
+        "the bounded task is held by its backoff"
+    );
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "no judging slot is taken"
+    );
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "the held task writes no further verdict before due"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// The tracker's streak/ledger semantics: identical normalized
+/// `(revision, shape)` counts up to the bound; a changed shape or revision
+/// starts a fresh episode (streak AND bound ledger); tasks are independent;
+/// `mark_bound` resets the streak but grows the bound ledger; `reset`
+/// clears; `prune` drops tasks outside the live set.
+#[test]
+fn silent_repeat_tracker_counts_identical_streak_and_ledger() {
+    let tracker = super::SilentRepeatTracker::new();
+    assert_eq!(tracker.note(7, 0, "same error").streak, 1);
+    assert_eq!(tracker.note(7, 0, "same error").streak, 2);
+    let third = tracker.note(7, 0, "same error");
+    assert_eq!(third.streak, 3);
+    assert_eq!(third.bounds, 0, "no bound taken yet");
+
+    // A bound record was taken: the streak restarts but the ledger grows.
+    tracker.mark_bound(7);
+    let next = tracker.note(7, 0, "same error");
+    assert_eq!(next.streak, 1);
+    assert_eq!(next.bounds, 1, "the episode remembers its bound count");
+    assert_eq!(tracker.note(7, 0, "same error").streak, 2);
+    let at_cap = tracker.note(7, 0, "same error");
+    assert_eq!(at_cap.streak, 3);
+    assert_eq!(at_cap.bounds, 1);
+    tracker.mark_bound(7);
+    assert_eq!(tracker.note(7, 0, "same error").bounds, 2);
+
+    // A different normalized shape (here a different exact reason) restarts
+    // the whole episode, including the bound ledger.
+    let changed = tracker.note(7, 0, "a different error");
+    assert_eq!(changed.streak, 1);
+    assert_eq!(changed.bounds, 0, "a new shape is a new episode");
+    assert_eq!(tracker.note(7, 0, "a different error").streak, 2);
+    assert_eq!(
+        tracker.note(7, 1, "a different error").streak,
+        1,
+        "a new revision restarts"
+    );
+    assert_eq!(
+        tracker.note(8, 0, "same error").streak,
+        1,
+        "another task has its own episode"
+    );
+
+    // Prune keeps only the live task set.
+    let live = std::collections::HashSet::from([8]);
+    tracker.prune(&live);
+    assert_eq!(
+        tracker.note(7, 0, "a different error").streak,
+        1,
+        "prune dropped task 7's episode"
+    );
+    assert_eq!(
+        tracker.note(8, 0, "same error").streak,
+        2,
+        "task 8 survived prune"
+    );
+
+    tracker.reset(8);
+    assert_eq!(
+        tracker.note(8, 0, "same error").streak,
+        1,
+        "reset clears the episode"
+    );
+}
+
+/// Finding 2's normalization-key proof for the measured loop-2 text: two
+/// `refusing criss-cross merge between sha256:<hashA>… and sha256:<hashB>…`
+/// errors whose four digests all differ between passes must hash to the
+/// SAME streak key (and the key must not retain any digest). Run with
+/// `--nocapture` to see the two normalized keys. Other variable shapes
+/// (short commit ids, ISO timestamps, durations) normalize the same way.
+#[test]
+fn silent_repeat_key_collapses_loop2_criss_cross_hash_pairs() {
+    let pair_a = "refusing criss-cross merge between sha256:\
+                   0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+                   … and sha256:\
+                   fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let pair_b = "refusing criss-cross merge between sha256:\
+                   aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                   … and sha256:\
+                   bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let key_a = super::silent_repeat_key(pair_a);
+    let key_b = super::silent_repeat_key(pair_b);
+    println!("CRISS_CROSS_KEY_A={key_a}");
+    println!("CRISS_CROSS_KEY_B={key_b}");
+    assert_eq!(
+        key_a, key_b,
+        "the varying hash pairs must share one streak key"
+    );
+    assert!(key_a.contains("<hex>"), "digests become tokens: {key_a}");
+    assert_eq!(
+        key_a.matches("<hex>").count(),
+        2,
+        "both hash slots normalized: {key_a}"
+    );
+    assert!(
+        !key_a.contains("0123456789abcdef"),
+        "no digest survives the key"
+    );
+    assert!(
+        !key_a.contains("aaaaaaaaaaaaaaaa"),
+        "no digest survives the key"
+    );
+
+    let shape_a = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger \
+                   at 2026-12-04T06:34:20Z after 12.7 s";
+    let shape_b = "workspace unavailable: commit 99b88c1d4e20 missing from D6 RefLedger \
+                   at 2026-12-04T07:01:03Z after 25.0 s";
+    let key_c = super::silent_repeat_key(shape_a);
+    let key_d = super::silent_repeat_key(shape_b);
+    println!("REFLEDGER_KEY_A={key_c}");
+    println!("REFLEDGER_KEY_B={key_d}");
+    assert_eq!(
+        key_c, key_d,
+        "commit/timestamp/duration variation collapses too"
+    );
+    assert!(key_c.contains("<hex>") && key_c.contains("<ts>") && key_c.contains("<dur>"));
+
+    // Absolute paths collapse as well.
+    let path_a = "cannot open /data01/factory/repo-a/.git/objects/ab/c123456789abcdef";
+    let path_b = "cannot open /home/tiger/factory/repo-b/.git/objects/de/ad9876543210fedc";
+    assert_eq!(
+        super::silent_repeat_key(path_a),
+        super::silent_repeat_key(path_b),
+        "absolute paths and their hex segments normalize"
+    );
+
+    // An all-decimal 64-hex digest (rare, but a valid sha256) must stay one
+    // atomic <hex> token and share the key with mixed-letter hash pairs.
+    let all_digit = criss_cross_error("1111111111111111", "2222222222222222");
+    let key_all_digit = super::silent_repeat_key(&all_digit);
+    println!("CRISS_CROSS_KEY_ALL_DIGIT={key_all_digit}");
+    assert_eq!(
+        key_all_digit, key_a,
+        "digit-only digest pairs normalize to the same shape as mixed pairs"
+    );
+    assert_eq!(key_all_digit.matches("<hex>").count(), 2);
+
+    // A 13-digit epoch millis is its own token but still collapses across
+    // passes with different clock values.
+    let ms_a = "stalled since 1733318000000 with no gate verdict";
+    let ms_b = "stalled since 1733318005999 with no gate verdict";
+    let key_ms_a = super::silent_repeat_key(ms_a);
+    let key_ms_b = super::silent_repeat_key(ms_b);
+    println!("MILLIS_KEY_A={key_ms_a}");
+    println!("MILLIS_KEY_B={key_ms_b}");
+    assert_eq!(key_ms_a, key_ms_b);
+    assert!(
+        key_ms_a.contains("<ms>"),
+        "13-digit millis tokenizes: {key_ms_a}"
+    );
+}
+
+/// Build the measured loop-2 text with two 64-hex digest slots from
+/// 16-hex patterns (repeated four times), so every pass can carry wholly
+/// different hashes while keeping the exact production sentence shape.
+fn criss_cross_error(pattern_a: &str, pattern_b: &str) -> String {
+    let hash_a = pattern_a.repeat(4);
+    let hash_b = pattern_b.repeat(4);
+    format!("refusing criss-cross merge between sha256:{hash_a}… and sha256:{hash_b}")
+}
+
+/// Finding 2's end-to-end tooth: three non-verdict failures whose criss-cross
+/// text changes BOTH hash pairs on every pass (the measured loop-2 shape,
+/// where the raw-text streak key stayed at 1 forever) must still accumulate
+/// one normalized streak and bound on the third attempt. The bound record
+/// quotes the FULL third error — including its varying digests — proving the
+/// key normalizes only for episode identity while the recorded reason keeps
+/// the exact last text.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn varying_hash_reasons_still_bound_on_the_third_attempt() {
+    let marks = fresh_marks("spawn-silent-varying");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, _integrator) = world("silent-varying", &gate);
+    let db = Db::new("silent_varying");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
+
+    let e1 = criss_cross_error("0123456789abcdef", "fedcba9876543210");
+    let e2 = criss_cross_error("1111222233334444", "aaaabbbbccccdddd");
+    let e3 = criss_cross_error("5555666677778888", "9999aaaabbbbcccc");
+    let hash_e3_a = "5555666677778888".repeat(4);
+    let hash_e3_b = "9999aaaabbbbcccc".repeat(4);
+    let hash_e1_a = "0123456789abcdef".repeat(4);
+
+    for error in [&e1, &e2] {
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, task),
+            &main,
+            mission,
+            &silent,
+            backoff,
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
+            || Err(error.clone()),
+        );
+    }
+    assert!(
+        control_records(&db, "task.gated").is_empty(),
+        "the first two varying-hash failures stay shown-only"
+    );
+    assert!(verdicts(&db, task).is_empty());
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || Err(e3.clone()),
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        1,
+        "the third same-shape failure with new hashes records one bound"
+    );
+    let record = &records[0];
+    assert_eq!(record["type"], "task.gated");
+    assert_eq!(record["id"], task);
+    assert_eq!(record["verdict"], "host_fault");
+    assert_eq!(record["evidence"], "cannot_judge");
+    assert_eq!(record["scenario"], "integrator-silent-repeat");
+    let reason = record["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains(&hash_e3_a) && reason.contains(&hash_e3_b),
+        "the full third error with its new hash pairs is quoted: {reason}"
+    );
+    assert!(
+        !reason.contains(&hash_e1_a),
+        "only the last error is quoted, not an earlier pass's digests: {reason}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Finding 3's terminal tooth: a permanently failing silent loop must not
+/// emit uncounted `cannot_judge` host faults forever with the backoff pinned
+/// at 1 h. The per-episode ledger counts the bound records itself (those
+/// faults are excluded from `TASK_HOST_FAULTS` and the `Judge::gated` cap),
+/// and once `host_cap` bounds are on the ledger the next streak converts the
+/// episode to the existing terminal `aborted` verdict built by
+/// `verdicts::capped_host_fault`. With `host_cap = 1` the cadence is six
+/// calls: failures 1-2 shown, call 3 takes bound #1 (`host_fault`),
+/// failures 4-5 rebuild the streak, call 6 is the cap-exceeding `aborted`.
+/// One frozen `Task` snapshot is used for every call: production likewise
+/// captures the selected task snapshot, and the terminal record ends the
+/// episode.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_permanently_failing_silent_loop_reaches_terminal_aborted_at_the_ledger_cap() {
+    let marks = fresh_marks("spawn-silent-terminal");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, _integrator) = world("silent-terminal", &gate);
+    let db = Db::new("silent_terminal");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
+    let cap = 1_u32;
+    let judged = ready_task(&db, task);
+
+    // Six passes, each with wholly different criss-cross digests but the
+    // same normalized shape (the real endless loop).
+    let errors = [
+        criss_cross_error("0123456789abcdef", "fedcba9876543210"),
+        criss_cross_error("1111222233334444", "aaaabbbbccccdddd"),
+        criss_cross_error("5555666677778888", "9999aaaabbbbcccc"),
+        criss_cross_error("1234abcd5678ef01", "deadbeefdeadbeef"),
+        criss_cross_error("cafebabe00001111", "0f0f0f0f0f0f0f0f"),
+        criss_cross_error("6b6b6b6b6b6b6b6b", "7c7c7c7c7c7c7c7c"),
+    ];
+    let last_hash_a = "6b6b6b6b6b6b6b6b".repeat(4);
+
+    for error in &errors {
+        super::judged_or_aborted(
+            &db.store,
+            &judged,
+            &main,
+            mission,
+            &silent,
+            backoff,
+            cap,
+            0,
+            &[],
+            || Err(error.clone()),
+        );
+    }
+
+    assert_eq!(
+        verdicts(&db, task),
+        vec!["host_fault", "aborted"],
+        "one non-terminal bound then the cap terminal abort"
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        2,
+        "exactly the bound and the terminal record"
+    );
+    let bound = &records[0];
+    assert_eq!(bound["verdict"], "host_fault");
+    assert_eq!(bound["scenario"], "integrator-silent-repeat");
+    assert_eq!(bound["evidence"], "cannot_judge");
+
+    let terminal = &records[1];
+    assert_eq!(terminal["type"], "task.gated");
+    assert_eq!(terminal["id"], task);
+    assert_eq!(terminal["revision"], 0);
+    assert_eq!(terminal["base"], main);
+    assert_eq!(terminal["verdict"], "aborted");
+    // The cap taxonomy nests the capped fault exactly as Judge::gated does.
+    let nested = &terminal["host_fault"];
+    assert_eq!(
+        nested["verdict"], "host_fault",
+        "the capped bound fault is preserved under host_fault"
+    );
+    assert_eq!(nested["evidence"], "cannot_judge");
+    assert_eq!(nested["scenario"], "integrator-silent-repeat");
+    assert_eq!(nested["revision"], 0);
+    let terminal_reason = terminal["reason"].as_str().expect("a terminal reason");
+    assert!(
+        terminal_reason.contains("has had 1"),
+        "the cap message names the ledger ordinal: {terminal_reason}"
+    );
+    assert!(
+        terminal_reason.contains("allows is 1"),
+        "the cap message names the configured cap: {terminal_reason}"
+    );
+    assert!(
+        terminal_reason.contains(&last_hash_a),
+        "the terminal abort's quoted prefix keeps the last error text: {terminal_reason}"
+    );
+    assert!(
+        nested["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&last_hash_a),
+        "the nested bound fault keeps the full last error reason"
+    );
+
+    // The terminal record folds as exactly one real gate abort; the
+    // mission's host-fault run ends with it (the record trigger resets
+    // `gate_host_faults`/`gate_host_task` on an `aborted` verdict), so the
+    // episode cannot keep re-bounding against a stale run.
+    let folded = gated(&db, mission);
+    assert_eq!(
+        folded.gate_aborts, 1,
+        "the terminal aborted record folds as exactly one gate abort (got {})",
+        folded.gate_aborts
+    );
+    assert_eq!(
+        folded.gate_host_faults, 0,
+        "the terminal abort resets the mission's host-fault run"
+    );
+    assert!(
+        folded.gate_host_task.is_none(),
+        "no task waits on the ended host-fault run"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&marks);
 }
@@ -7272,10 +7986,20 @@ fn a_judging_that_panics_after_main_moved_is_stale() {
     let task = db.reported_task(mission, "w");
     let m1 = main_moves(&base, &source, "main.txt");
     db.store.source_moved(&source, &m0, &m1).expect("moved");
+    let silent = super::SilentRepeatTracker::new();
     for _ in 0..3 {
-        super::judged_or_aborted(&db.store, &ready_task(&db, task), &m0, mission, || {
-            panic!("a bug in the judging")
-        });
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, task),
+            &m0,
+            mission,
+            &silent,
+            std::time::Duration::from_mins(5),
+            super::HOST_FAULT_CAP,
+            0,
+            &[],
+            || panic!("a bug in the judging"),
+        );
     }
     assert_eq!(verdicts(&db, task), vec!["stale"; 3]);
     let (record, _, _) = last_verdict(&db);
@@ -7336,9 +8060,18 @@ fn a_verdict_whose_main_cannot_be_read_is_recorded_as_found_with_main_read() {
     // A judging that panics while the source is away: aborted, as
     // before, and it says main was not read.
     let other = db.reported_task(mission, "x");
-    super::judged_or_aborted(&db.store, &ready_task(&db, other), &m0, mission, || {
-        panic!("a bug in the judging")
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, other),
+        &m0,
+        mission,
+        &super::SilentRepeatTracker::new(),
+        std::time::Duration::from_mins(5),
+        super::HOST_FAULT_CAP,
+        0,
+        &[],
+        || panic!("a bug in the judging"),
+    );
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "aborted", "{record}");
     assert!(record["main_read"].is_string(), "{record}");

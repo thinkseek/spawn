@@ -213,6 +213,10 @@ const HOLDING_ALERT_KINDS = new Set([
   "owner_request_waiting",
   "gate_base_disagrees",
   "task_parked",
+  // watchdog-1204: a live task pinned in revision or waiting on its gate is
+  // an owner-actionable hold, not a transient infrastructure blip.
+  "task_revise_stalled",
+  "task_gate_wait_stalled",
 ]);
 const TRANSIENT_ALERT_KINDS = new Set([
   "disk_low",

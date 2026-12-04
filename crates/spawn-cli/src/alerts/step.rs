@@ -291,6 +291,10 @@ impl Monitor {
                 notice: false,
             });
         }
+        // Watchdog-1204 item 2: revise/reported stalls with no record
+        // movement; their dues are planned in `plan` so the loop wakes at
+        // the threshold.
+        self.task_stall_bounds(now, out);
         for (matched, pending) in &self.admitted {
             let due = pending.at_ms.saturating_add(self.settings.admission_ms);
             let key = format!("admission_wait:{}", pending.event_id);
@@ -370,11 +374,16 @@ impl Monitor {
     /// The earliest bound that has not fired yet, for the next due time.
     pub(super) fn plan(&mut self, _now: i64) {
         let mut next = i64::MAX;
+        // One walk over the tasks serves the assigned-undelivered bound and
+        // the two watchdog stall bounds; the stall scheduling mirrors
+        // [`super::tasks::Monitor::task_stall_bounds`]'s guards exactly so
+        // `next_bound_ms` can never be pinned to a past due of a watch that
+        // `bounds` would suppress (a paused/closed mission, or a gate-wait
+        // watch on a gate-less mission).
         for (id, task) in &self.tasks {
-            if task.state.as_deref() != Some("assigned") || !task.agent_free {
-                continue;
-            }
-            if let Some(assigned) = task.assigned_event
+            if task.state.as_deref() == Some("assigned")
+                && task.agent_free
+                && let Some(assigned) = task.assigned_event
                 && !self
                     .known
                     .contains_key(&format!("task_undelivered:{id}:{assigned}"))
@@ -384,6 +393,7 @@ impl Monitor {
                         .saturating_add(self.settings.undelivered_ms),
                 );
             }
+            self.plan_stall_bounds(*id, task, self.missions.get(&task.mission), &mut next);
         }
         for pending in self.admitted.values() {
             if !self
@@ -448,5 +458,43 @@ impl Monitor {
             next = next.min(due);
         }
         self.next_bound_ms = (next != i64::MAX).then_some(next);
+    }
+
+    /// Schedule the two watchdog stall wakes for one task, mirroring the
+    /// guards in [`super::tasks::Monitor::task_stall_bounds`] so the planner
+    /// never proposes a due the bounds pass would suppress: a paused/closed
+    /// mission, or a gate-wait watch on a gate-less mission.
+    fn plan_stall_bounds(
+        &self,
+        id: i64,
+        task: &super::state::Task,
+        mission: Option<&super::state::Mission>,
+        next: &mut i64,
+    ) {
+        if mission.is_some_and(|mission| mission.paused || mission.closed()) {
+            return;
+        }
+        if let Some(since) = task.revise_since_ms
+            && self.settings.revise_stall_ms > 0
+            && task.state.as_deref() == Some("revise")
+            && !self
+                .known
+                .contains_key(&format!("task_revise_stalled:{id}:{since}"))
+        {
+            *next = (*next).min(since.saturating_add(self.settings.revise_stall_ms));
+        }
+        // A missing mission row keeps the watch active (pure folds); a known
+        // mission without a gate has no gate verdict to wait for.
+        let gate_watch_active = mission.is_none_or(|mission| mission.has_gate);
+        if gate_watch_active
+            && let Some(since) = task.reported_since_ms
+            && self.settings.reported_stall_ms > 0
+            && task.state.as_deref() == Some("reported")
+            && !self
+                .known
+                .contains_key(&format!("task_gate_wait_stalled:{id}:{since}"))
+        {
+            *next = (*next).min(since.saturating_add(self.settings.reported_stall_ms));
+        }
     }
 }

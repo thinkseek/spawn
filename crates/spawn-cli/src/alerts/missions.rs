@@ -67,6 +67,10 @@ fn apply_mission(mission: &mut Mission, record: &Value) {
         }
         "mission.configured" => {
             mission.accept = record["accept"].as_str().map(str::to_string);
+            // `gate` is a JSON string for a configured gate directory and
+            // JSON null when the mission is review-only (or the gate was
+            // taken away); an empty string counts as no gate.
+            mission.has_gate = record["gate"].as_str().is_some_and(|gate| !gate.is_empty());
             mission.backlog = record["objectives"].is_object();
         }
         "task.assigned" if mission.state == "open" => {
@@ -145,6 +149,10 @@ impl Monitor {
                 aborts: 0,
                 escalated: false,
                 accept: None,
+                // `mission_add` leaves `gate` NULL; the table's accept
+                // default is `review`, and a `mission.configured` record is
+                // what establishes a gate.
+                has_gate: false,
                 closed_event: None,
                 backlog: false,
                 idle: None,
