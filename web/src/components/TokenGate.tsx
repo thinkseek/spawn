@@ -6,6 +6,7 @@ import {
   bindDeviceCookieWithToken,
   getAuthEpoch,
   getAuthSyncEpoch,
+  getServeToken,
   setServeToken,
   verifyAndApplyToken,
 } from "../api";
@@ -105,7 +106,7 @@ export function TokenGate({
         switch (bind.kind) {
           case "stale":
             return;
-          case "bound":
+          case "bound": {
             // Recheck both auth counters immediately before clearing the bearer
             // and entering the dashboard (`bindDeviceCookieWithToken` advances
             // authEpoch by 1 on `bound`).
@@ -122,10 +123,20 @@ export function TokenGate({
             }
             // The browser sent the HttpOnly cookie back: it holds the
             // credential now, so any secret saved in localStorage goes.
-            setServeToken(null);
+            const epochBeforeClear = getAuthEpoch();
+            const syncBeforeClear = getAuthSyncEpoch();
+            setServeToken(null, { keepLive: true });
+            if (
+              getServeToken() !== null ||
+              getAuthEpoch() !== epochBeforeClear + 1 ||
+              getAuthSyncEpoch() !== syncBeforeClear
+            ) {
+              return;
+            }
             setToken("");
             onAuthenticated();
             return;
+          }
           case "cookie_not_kept":
             if (
               getAuthEpoch() !== epochBeforeBind ||

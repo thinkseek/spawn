@@ -276,6 +276,112 @@ export function shouldClearAfterLogout(
   );
 }
 
+export interface SignOutCoordinatorDeps {
+  isAppMounted: () => boolean;
+  getToken: () => string | null;
+  getEpoch: () => number;
+  getSync: () => number;
+  stopLive: () => void;
+  invalidatePendingOps: () => void;
+  logout: (body: LogoutDeviceRequest) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
+  clearTokenForSignOut: () => boolean;
+  onSignedOut: () => void;
+}
+
+/** App-lifetime single-flight sign-out coordinator shared across sidebar sign-out,
+ * modal sign-out, and current-device revocation so closing the drawer never cancels
+ * local sign-out completion and concurrent actions never issue duplicate logouts. */
+export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
+  runSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
+} {
+  let inFlight: {
+    promise: Promise<void>;
+    token: string | null;
+    epoch: number;
+    sync: number;
+  } | null = null;
+
+  return {
+    runSignOut(options) {
+      const tokenBeforeLogout = deps.getToken();
+      const epochBeforeLogout = deps.getEpoch();
+      const syncBeforeLogout = deps.getSync();
+      if (
+        inFlight !== null &&
+        inFlight.token === tokenBeforeLogout &&
+        inFlight.epoch === epochBeforeLogout &&
+        inFlight.sync === syncBeforeLogout
+      ) {
+        return inFlight.promise;
+      }
+
+      let resolvePromise!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolvePromise = resolve;
+      });
+      const entry = {
+        promise,
+        token: tokenBeforeLogout,
+        epoch: epochBeforeLogout,
+        sync: syncBeforeLogout,
+      };
+      inFlight = entry;
+
+      const finish = () => {
+        if (inFlight === entry) inFlight = null;
+        resolvePromise();
+      };
+
+      let logoutPromise: Promise<DeviceAuthResult<LogoutDeviceResponse> | null>;
+      try {
+        deps.invalidatePendingOps();
+        deps.stopLive();
+        if (
+          !deps.isAppMounted() ||
+          deps.getToken() !== tokenBeforeLogout ||
+          deps.getEpoch() !== epochBeforeLogout ||
+          deps.getSync() !== syncBeforeLogout
+        ) {
+          finish();
+          return promise;
+        }
+        logoutPromise = Promise.resolve(
+          deps.logout({ revoke_current: Boolean(options?.revokeCurrent) }),
+        ).catch(() => null);
+      } catch {
+        finish();
+        return promise;
+      }
+
+      void logoutPromise
+        .then((logoutRes) => {
+          if (
+            !deps.isAppMounted() ||
+            !shouldClearAfterLogout(
+              logoutRes,
+              tokenBeforeLogout,
+              deps.getToken(),
+              epochBeforeLogout,
+              deps.getEpoch(),
+              syncBeforeLogout,
+              deps.getSync(),
+            )
+          ) {
+            return;
+          }
+          if (!deps.clearTokenForSignOut() || !deps.isAppMounted()) {
+            return;
+          }
+          deps.invalidatePendingOps();
+          deps.onSignedOut();
+        })
+        .finally(finish);
+
+      return promise;
+    },
+  };
+}
+
 export function normalizeDeviceRecord(raw: unknown): DeviceTokenRecord | null {
   if (!isRecord(raw)) return null;
   const id = asString(raw.id);

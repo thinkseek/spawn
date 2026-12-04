@@ -21,7 +21,6 @@ import {
   getAuthEpoch,
   getAuthSyncEpoch,
   getServeToken,
-  logoutCurrentDevice,
   mintPairingDevice,
   renameBoundDevice,
   revokeBoundDevice,
@@ -33,7 +32,6 @@ import {
 } from "../api";
 import {
   buildDevicePairingUrl,
-  shouldClearAfterLogout,
   shouldClearBearerAfterAutoBind,
   suggestDefaultDeviceLabel,
 } from "../deviceAuth";
@@ -45,7 +43,7 @@ export interface DeviceAuthModalProps {
   hasStoredToken: boolean;
   onClose: () => void;
   onSessionChanged: () => void;
-  onSignedOut: () => void;
+  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
 }
 
 /**
@@ -74,7 +72,7 @@ export function DeviceAuthModal({
   hasStoredToken,
   onClose,
   onSessionChanged,
-  onSignedOut,
+  onSignOut,
 }: DeviceAuthModalProps) {
   const { locale } = useLocale();
   const canMutate = Boolean(session?.can_mutate);
@@ -278,43 +276,19 @@ export function DeviceAuthModal({
     }
   };
 
-  const finishCurrentSignOut = async (revokeCurrent: boolean) => {
-    const tokenBeforeLogout = getServeToken();
-    const epochBeforeLogout = getAuthEpoch();
-    const syncBeforeLogout = getAuthSyncEpoch();
-    const logoutRes = await logoutCurrentDevice({ revoke_current: revokeCurrent }).catch(
-      () => null,
-    );
-    if (
-      !mountedRef.current ||
-      !shouldClearAfterLogout(
-        logoutRes,
-        tokenBeforeLogout,
-        getServeToken(),
-        epochBeforeLogout,
-        getAuthEpoch(),
-        syncBeforeLogout,
-        getAuthSyncEpoch(),
-      )
-    ) {
-      return;
-    }
-    setServeToken(null);
-    onSignedOut();
-  };
-
   const handleRevoke = async (device: DeviceTokenRecord) => {
-    if (revokingId) return;
+    if (revokingId || signingOut) return;
     setRevokingId(device.id);
     setActionError(null);
     const tokenBeforeRevoke = getServeToken();
     const epochBeforeRevoke = getAuthEpoch();
     const syncBeforeRevoke = getAuthSyncEpoch();
+    const isCurrentDevice = Boolean(device.is_current || session?.device?.id === device.id);
     try {
       const res = await revokeBoundDevice(device.id);
-      if (!mountedRef.current) return;
       if (!res.ok) {
         if (
+          mountedRef.current &&
           getAuthEpoch() === epochBeforeRevoke &&
           getAuthSyncEpoch() === syncBeforeRevoke
         ) {
@@ -322,7 +296,7 @@ export function DeviceAuthModal({
         }
         return;
       }
-      if (device.is_current || session?.device?.id === device.id) {
+      if (isCurrentDevice) {
         if (
           getServeToken() !== tokenBeforeRevoke ||
           getAuthEpoch() !== epochBeforeRevoke ||
@@ -330,9 +304,10 @@ export function DeviceAuthModal({
         ) {
           return;
         }
-        await finishCurrentSignOut(false);
+        await onSignOut({ revokeCurrent: false });
         return;
       }
+      if (!mountedRef.current) return;
       await loadDevices();
     } finally {
       if (mountedRef.current) {
@@ -343,11 +318,11 @@ export function DeviceAuthModal({
   };
 
   const handleSignOutCurrent = async (revokeCurrent: boolean) => {
-    if (signingOut) return;
+    if (signingOut || revokingId !== null) return;
     setSigningOut(true);
     setActionError(null);
     try {
-      await finishCurrentSignOut(revokeCurrent);
+      await onSignOut({ revokeCurrent });
     } finally {
       if (mountedRef.current) setSigningOut(false);
     }
@@ -422,7 +397,7 @@ export function DeviceAuthModal({
                 {session?.device && (
                   <button
                     type="button"
-                    disabled={signingOut}
+                    disabled={signingOut || revokingId !== null}
                     onClick={() => void handleSignOutCurrent(true)}
                     className={cx(
                       "inline-flex h-8 items-center gap-1.5 rounded-control bg-fail-tint px-2.5 text-caption font-medium text-destructive transition-opacity hover:opacity-90 disabled:opacity-50",
@@ -435,7 +410,7 @@ export function DeviceAuthModal({
                 )}
                 <button
                   type="button"
-                  disabled={signingOut}
+                  disabled={signingOut || revokingId !== null}
                   onClick={() => void handleSignOutCurrent(false)}
                   className={cx(
                     "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground disabled:opacity-50",
@@ -778,7 +753,7 @@ export function DeviceAuthModal({
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
-                                  disabled={revokingId === device.id}
+                                  disabled={revokingId !== null || signingOut}
                                   onClick={() => void handleRevoke(device)}
                                   className="inline-flex h-8 items-center gap-1 rounded-control bg-fail-tint px-2.5 text-caption font-semibold text-destructive hover:opacity-90 disabled:opacity-50"
                                 >
@@ -799,9 +774,10 @@ export function DeviceAuthModal({
                             ) : (
                               <button
                                 type="button"
+                                disabled={signingOut || revokingId !== null}
                                 onClick={() => setConfirmRevokeId(device.id)}
                                 className={cx(
-                                  "inline-flex h-8 items-center gap-1 rounded-control bg-surface px-2 text-caption font-medium text-destructive shadow-hairline hover:bg-fail-tint",
+                                  "inline-flex h-8 items-center gap-1 rounded-control bg-surface px-2 text-caption font-medium text-destructive shadow-hairline hover:bg-fail-tint disabled:opacity-50",
                                   FOCUS_RING,
                                 )}
                               >

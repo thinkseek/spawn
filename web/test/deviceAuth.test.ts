@@ -6,6 +6,7 @@ import {
   cookieBindWarning,
   bindDeviceWithFetch,
   buildDevicePairingUrl,
+  createSignOutCoordinator,
   fetchAuthSessionWithFetch,
   isDeviceTokenFormat,
   listDevicesWithFetch,
@@ -26,6 +27,7 @@ import {
   apiHeaders,
   bindCurrentDeviceCookie,
   bindDeviceCookieWithToken,
+  clearServeTokenForSignOut,
   fetchAuthSession,
   getAuthEpoch,
   getAuthSyncEpoch,
@@ -1170,6 +1172,231 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     assert.equal(probeLiveAc.signal.aborted, false);
   } finally {
     setServeToken(null);
+    globalThis.fetch = prevFetch;
+    if (prevStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+});
+
+test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth protect replacement sessions", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const store = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => [...store.keys()][i] ?? null,
+    removeItem: (k: string) => void store.delete(k),
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: mockLocalStorage,
+    });
+
+    // 1. Replacement session + cache seeded during clearServeTokenForSignOut's live.stop() must survive.
+    setServeToken("sd1.orig_signout.secret");
+    reads.clear();
+    let injectedTokenDuringStop = false;
+    const unsubStopToken = live.subscribe((signal) => {
+      if (!injectedTokenDuringStop && signal.kind === "status" && signal.status.state === "idle") {
+        injectedTokenDuringStop = true;
+        setServeToken("spw_replacement_after_stop");
+        reads.seed("/api/overview", 'W/"kept-after-stop"', { sessions: [] });
+      }
+    });
+    try {
+      const completed = clearServeTokenForSignOut();
+      assert.equal(injectedTokenDuringStop, true);
+      assert.equal(completed, false);
+      assert.equal(getServeToken(), "spw_replacement_after_stop");
+      assert.equal(reads.etagOf("/api/overview"), 'W/"kept-after-stop"');
+    } finally {
+      unsubStopToken();
+      reads.clear();
+    }
+
+    // 2. Cookie-only bind inside clearServeTokenForSignOut's live.stop() keeps newly seeded cache too.
+    setServeToken("sd1.cookie_race.secret");
+    reads.clear();
+    let injectedCookieDuringStop = false;
+    const unsubStopCookie = live.subscribe((signal) => {
+      if (!injectedCookieDuringStop && signal.kind === "status" && signal.status.state === "idle") {
+        injectedCookieDuringStop = true;
+        setServeToken(null, { keepLive: true });
+        reads.seed("/api/overview", 'W/"cookie-after-stop"', { sessions: [] });
+      }
+    });
+    try {
+      const completed = clearServeTokenForSignOut();
+      assert.equal(injectedCookieDuringStop, true);
+      assert.equal(completed, false);
+      assert.equal(getServeToken(), null);
+      assert.equal(reads.etagOf("/api/overview"), 'W/"cookie-after-stop"');
+    } finally {
+      unsubStopCookie();
+      reads.clear();
+    }
+
+    // 3. Replacement installed during signed_out epoch listener makes clearServeTokenForSignOut return false.
+    setServeToken("sd1.epoch_race.secret");
+    let injectedDuringEpoch = false;
+    const unsubEpochRace = subscribeAuthEpoch((_epoch, reason) => {
+      if (!injectedDuringEpoch && reason === "signed_out") {
+        injectedDuringEpoch = true;
+        setServeToken("spw_replacement_in_epoch");
+      }
+    });
+    try {
+      const completed = clearServeTokenForSignOut();
+      assert.equal(injectedDuringEpoch, true);
+      assert.equal(completed, false);
+      assert.equal(getServeToken(), "spw_replacement_in_epoch");
+    } finally {
+      unsubEpochRace();
+    }
+    assert.equal(clearServeTokenForSignOut(), true);
+
+    // 4. App-lifetime sign-out coordinator deduplicates concurrent actions and ignores drawer unmount.
+    let appMounted = true;
+    let drawerMounted = true;
+    let token: string | null = "sd1.dev_curr.secret";
+    let epoch = 10;
+    let sync = 4;
+    let signedOutCount = 0;
+    let invalidateCount = 0;
+    let stopCount = 0;
+    let resolveLogout!: (value: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void;
+    let logoutCalls = 0;
+
+    const coord = createSignOutCoordinator({
+      isAppMounted: () => appMounted,
+      getToken: () => token,
+      getEpoch: () => epoch,
+      getSync: () => sync,
+      stopLive: () => {
+        stopCount += 1;
+      },
+      invalidatePendingOps: () => {
+        invalidateCount += 1;
+      },
+      logout: () => {
+        logoutCalls += 1;
+        return new Promise((resolve) => {
+          resolveLogout = resolve;
+        });
+      },
+      clearTokenForSignOut: () => {
+        token = null;
+        epoch += 1;
+        return true;
+      },
+      onSignedOut: () => {
+        // Simulates App completion independent of drawerMounted.
+        signedOutCount += 1;
+      },
+    });
+
+    const pDirect = coord.runSignOut({ revokeCurrent: false });
+    // Even if user closes drawer and triggers revoke completion for current device while logout is pending,
+    // no duplicate logout request is sent and closing drawer does not abort completion.
+    drawerMounted = false;
+    assert.equal(drawerMounted, false);
+    const pRevokeSignOut = coord.runSignOut({ revokeCurrent: false });
+    assert.equal(logoutCalls, 1);
+    assert.equal(stopCount, 1);
+    assert.equal(invalidateCount, 1);
+
+    epoch += 1; // Server 200 inside logoutCurrentDevice advances epoch once.
+    resolveLogout({ ok: true, data: { signed_out: true, revoked: false } });
+    await Promise.all([pDirect, pRevokeSignOut]);
+    assert.equal(token, null);
+    assert.equal(signedOutCount, 1);
+
+    // 5. Coordinator skips onSignedOut if final clear returns false (replacement installed during stop),
+    // and allows signing out the replacement session without stale in-flight interference.
+    token = "sd1.first.secret";
+    let resolveFirst!: (v: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void;
+    let resolveSecond!: (v: { ok: true; data: { signed_out: boolean; revoked: boolean } }) => void;
+    let callIdx = 0;
+    let secondSignedOut = 0;
+    const coordSwap = createSignOutCoordinator({
+      isAppMounted: () => true,
+      getToken: () => token,
+      getEpoch: () => epoch,
+      getSync: () => sync,
+      stopLive: () => {},
+      invalidatePendingOps: () => {},
+      logout: () => {
+        callIdx += 1;
+        return new Promise((resolve) => {
+          if (callIdx === 1) resolveFirst = resolve;
+          else resolveSecond = resolve;
+        });
+      },
+      clearTokenForSignOut: () => false,
+      onSignedOut: () => {
+        secondSignedOut += 1;
+      },
+    });
+    const pOld = coordSwap.runSignOut({ revokeCurrent: false });
+    // Replacement session logs in while pOld is still in flight.
+    token = "spw_newer_session";
+    epoch += 1;
+    const pNew = coordSwap.runSignOut({ revokeCurrent: false });
+    assert.equal(callIdx, 2, "newer session is not blocked by stale logout");
+
+    resolveFirst({ ok: true, data: { signed_out: true, revoked: false } });
+    await pOld;
+    assert.equal(secondSignedOut, 0);
+
+    epoch += 1;
+    resolveSecond({ ok: true, data: { signed_out: true, revoked: false } });
+    await pNew;
+    assert.equal(secondSignedOut, 0, "clearTokenForSignOut returning false skips onSignedOut");
+
+    // 6. Late 401 response from an aborted earlier probe must not clear newer probe's cached overview.
+    setServeToken(null);
+    reads.clear();
+    let resolveLate401!: (res: Response) => void;
+    let fetchAttempt = 0;
+    globalThis.fetch = (async () => {
+      fetchAttempt += 1;
+      if (fetchAttempt === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveLate401 = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ sessions: [] }), {
+        status: 200,
+        headers: { ETag: 'W/"retry-fresh"' },
+      });
+    }) as typeof fetch;
+
+    const olderAc = new AbortController();
+    const newerAc = new AbortController();
+    const olderProbe = probeAuth(olderAc.signal);
+    olderAc.abort();
+    const newerProbe = await probeAuth(newerAc.signal);
+    assert.equal(newerProbe.kind, "authenticated");
+    assert.equal(reads.etagOf("/api/overview"), 'W/"retry-fresh"');
+
+    // Late 401 resolves even though fetch ignored AbortSignal: aborted signal blocks reads.clear().
+    resolveLate401(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }));
+    await olderProbe;
+    assert.equal(reads.etagOf("/api/overview"), 'W/"retry-fresh"');
+  } finally {
+    setServeToken(null);
+    reads.clear();
     globalThis.fetch = prevFetch;
     if (prevStorageDesc) {
       Object.defineProperty(globalThis, "localStorage", prevStorageDesc);

@@ -524,8 +524,7 @@ export function getInitialTokenProblem(): string | null {
   return initialTokenProblem;
 }
 
-/** Update or clear the active serve token, persist/clear localStorage, and flush cached ETags. */
-export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
+function applyServeToken(next: string | null, options?: { keepLive?: boolean }): boolean {
   const normalized = next === null ? null : serveCredential(next);
   serveToken = normalized;
   initialTokenProblem = null;
@@ -553,11 +552,42 @@ export function setServeToken(next: string | null, options?: { keepLive?: boolea
     // Reversing this order let the paused/idle status kick a fresh Home read
     // (cookie-authenticated after a cross-tab sign-out) before React released
     // Home, repopulating the wiped cache.
+    const epochBeforeStop = authEpoch;
+    const syncBeforeStop = authSyncEpoch;
     live.stop();
+    if (
+      serveToken !== null ||
+      authEpoch !== epochBeforeStop ||
+      authSyncEpoch !== syncBeforeStop
+    ) {
+      return false;
+    }
     advanceAuthEpoch("signed_out");
-  } else {
-    advanceAuthEpoch("updated");
+    return (
+      serveToken === null &&
+      authEpoch === epochBeforeStop + 1 &&
+      authSyncEpoch === syncBeforeStop
+    );
   }
+  const epochBeforeUpdate = authEpoch;
+  const syncBeforeUpdate = authSyncEpoch;
+  advanceAuthEpoch("updated");
+  return (
+    serveToken === normalized &&
+    authEpoch === epochBeforeUpdate + 1 &&
+    authSyncEpoch === syncBeforeUpdate
+  );
+}
+
+/** Update or clear the active serve token, persist/clear localStorage, and flush cached ETags. */
+export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
+  applyServeToken(next, options);
+}
+
+/** Clear the active serve token for sign-out, returning `true` only if no
+ * replacement credential or auth transition landed during SSE stop or epoch advance. */
+export function clearServeTokenForSignOut(): boolean {
+  return applyServeToken(null);
 }
 
 export type {
@@ -579,6 +609,7 @@ export type {
 /** Probe whether the current session (stored token or loopback no-token host) is accepted. */
 export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> {
   const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
   const headers: Record<string, string> = {
     ...apiHeaders(),
     "Cache-Control": SHARED_FOR,
@@ -590,14 +621,18 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
     headers,
     signal,
     (payload, etag) => {
-      if (getAuthEpoch() !== requestEpoch) return;
+      if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+        return;
+      }
       reads.seed("/api/overview", etag, payload, 1_500);
       if (etag) {
         saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
       }
     },
   );
-  if (getAuthEpoch() !== requestEpoch) return result;
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return result;
+  }
   if (result.kind === "needs_token") {
     reads.clear();
   } else if (result.kind === "authenticated" && cachedTag && reads.etagOf("/api/overview") === cachedTag) {
@@ -682,8 +717,24 @@ if (typeof window !== "undefined") {
       // revalidation timer is armed for a Home consumer whose React cleanup
       // has not run yet (the device cookie may still authenticate the read
       // and repopulate Home after sign-out).
+      const epochBeforeStop = authEpoch;
+      const syncBeforeStop = authSyncEpoch;
       live.stop();
+      if (
+        serveToken !== null ||
+        authEpoch !== epochBeforeStop ||
+        authSyncEpoch !== syncBeforeStop
+      ) {
+        return;
+      }
       advanceAuthEpoch("signed_out");
+      if (
+        serveToken !== null ||
+        authEpoch !== epochBeforeStop + 1 ||
+        authSyncEpoch !== syncBeforeStop
+      ) {
+        return;
+      }
       emitAuthSync(change);
       return;
     }

@@ -3,6 +3,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import {
   bindCurrentDeviceCookie,
+  clearServeTokenForSignOut,
   fetchAttention,
   fetchAuthSession,
   fetchOverview,
@@ -31,6 +32,7 @@ import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBounda
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
 import {
+  createSignOutCoordinator,
   isDeviceTokenFormat,
   sessionRoleForVerifiedSession,
   shouldClearAfterLogout,
@@ -161,72 +163,94 @@ export default function App() {
   const [auth, setAuth] = useState<AuthGateState>({ kind: "checking" });
   const [probeSeq, setProbeSeq] = useState(0);
   const mounted = useRef(true);
+  const probeGenRef = useRef(0);
+  const activeProbeControllerRef = useRef<AbortController | null>(null);
+
+  const invalidateAuthOps = useCallback(() => {
+    probeGenRef.current += 1;
+    activeProbeControllerRef.current?.abort();
+    activeProbeControllerRef.current = null;
+  }, []);
+
+  const beginAuthOp = useCallback(() => {
+    invalidateAuthOps();
+    const controller = new AbortController();
+    activeProbeControllerRef.current = controller;
+    return { controller, gen: probeGenRef.current };
+  }, [invalidateAuthOps]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      invalidateAuthOps();
     };
-  }, []);
+  }, [invalidateAuthOps]);
 
   const dropToGate = useCallback(() => {
+    invalidateAuthOps();
+    const tokenBeforeStop = getServeToken();
+    const epochBeforeStop = getAuthEpoch();
+    const syncBeforeStop = getAuthSyncEpoch();
     live.stop();
+    if (
+      !mounted.current ||
+      getServeToken() !== tokenBeforeStop ||
+      getAuthEpoch() !== epochBeforeStop ||
+      getAuthSyncEpoch() !== syncBeforeStop
+    ) {
+      return;
+    }
     setAuth(authStateOnUnauthorized(getServeToken() !== null, getInitialTokenProblem()));
-  }, []);
+  }, [invalidateAuthOps]);
 
   const handleAuthenticated = useCallback(() => {
+    invalidateAuthOps();
     setAuth({ kind: "authenticated", hasStoredToken: getServeToken() !== null });
-  }, []);
+  }, [invalidateAuthOps]);
 
-  const completeSignedOut = useCallback(() => {
-    live.stop();
-    setAuth({
-      kind: "needs_token",
-      reason: "missing_token",
-      problem: null,
-      hasStoredToken: false,
-    });
-  }, []);
-
-  const handleSignOut = useCallback(() => {
-    live.stop();
-    const tokenBeforeLogout = getServeToken();
-    const epochBeforeLogout = getAuthEpoch();
-    const syncBeforeLogout = getAuthSyncEpoch();
-    void logoutCurrentDevice({ revoke_current: false })
-      .catch(() => null)
-      .then((logoutRes) => {
-        if (
-          !mounted.current ||
-          !shouldClearAfterLogout(
-            logoutRes,
-            tokenBeforeLogout,
-            getServeToken(),
-            epochBeforeLogout,
-            getAuthEpoch(),
-            syncBeforeLogout,
-            getAuthSyncEpoch(),
-          )
-        ) {
-          return;
-        }
-        setServeToken(null);
+  const invalidateAuthOpsRef = useRef(invalidateAuthOps);
+  invalidateAuthOpsRef.current = invalidateAuthOps;
+  const signOutCoordinatorRef = useRef<ReturnType<typeof createSignOutCoordinator> | null>(null);
+  if (signOutCoordinatorRef.current === null) {
+    signOutCoordinatorRef.current = createSignOutCoordinator({
+      isAppMounted: () => mounted.current,
+      getToken: getServeToken,
+      getEpoch: getAuthEpoch,
+      getSync: getAuthSyncEpoch,
+      stopLive: () => live.stop(),
+      invalidatePendingOps: () => invalidateAuthOpsRef.current(),
+      logout: (body) => logoutCurrentDevice(body),
+      clearTokenForSignOut: clearServeTokenForSignOut,
+      onSignedOut: () =>
         setAuth({
           kind: "needs_token",
           reason: "missing_token",
           problem: null,
           hasStoredToken: false,
-        });
-      });
-  }, []);
+        }),
+    });
+  }
+
+  const handleSignOut = useCallback(
+    (options?: { revokeCurrent?: boolean }) =>
+      signOutCoordinatorRef.current!.runSignOut(options),
+    [],
+  );
 
   const handleClearStoredAndRetry = useCallback(async (): Promise<boolean> => {
+    const op = beginAuthOp();
     const tokenBeforeLogout = getServeToken();
     const epochBeforeLogout = getAuthEpoch();
     const syncBeforeLogout = getAuthSyncEpoch();
-    const logoutRes = await logoutCurrentDevice({ revoke_current: false }).catch(() => null);
+    const logoutRes = await logoutCurrentDevice(
+      { revoke_current: false },
+      op.controller.signal,
+    ).catch(() => null);
     if (
+      op.controller.signal.aborted ||
       !mounted.current ||
+      probeGenRef.current !== op.gen ||
       !shouldClearAfterLogout(
         logoutRes,
         tokenBeforeLogout,
@@ -239,15 +263,27 @@ export default function App() {
     ) {
       return false;
     }
-    setServeToken(null);
+    if (
+      !clearServeTokenForSignOut() ||
+      op.controller.signal.aborted ||
+      !mounted.current ||
+      probeGenRef.current !== op.gen
+    ) {
+      return false;
+    }
     const epochBeforeProbe = getAuthEpoch();
     const syncBeforeProbe = getAuthSyncEpoch();
     let result: AuthProbeResult;
     try {
-      result = await probeAuth();
+      result = await probeAuth(op.controller.signal);
     } catch (cause) {
+      if (activeProbeControllerRef.current === op.controller) {
+        activeProbeControllerRef.current = null;
+      }
       if (
+        op.controller.signal.aborted ||
         !mounted.current ||
+        probeGenRef.current !== op.gen ||
         getAuthEpoch() !== epochBeforeProbe ||
         getAuthSyncEpoch() !== syncBeforeProbe
       ) {
@@ -263,8 +299,13 @@ export default function App() {
       });
       return false;
     }
+    if (activeProbeControllerRef.current === op.controller) {
+      activeProbeControllerRef.current = null;
+    }
     if (
+      op.controller.signal.aborted ||
       !mounted.current ||
+      probeGenRef.current !== op.gen ||
       getAuthEpoch() !== epochBeforeProbe ||
       getAuthSyncEpoch() !== syncBeforeProbe
     ) {
@@ -272,22 +313,27 @@ export default function App() {
     }
     setAuth(authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem()));
     return result.kind === "needs_token";
-  }, []);
+  }, [beginAuthOp]);
 
   const retryProbe = useCallback(() => {
+    invalidateAuthOps();
     setAuth({ kind: "checking" });
     setProbeSeq((seq) => seq + 1);
-  }, []);
+  }, [invalidateAuthOps]);
 
   useEffect(() => {
-    const controller = new AbortController();
+    const op = beginAuthOp();
     const requestEpoch = getAuthEpoch();
     const requestSync = getAuthSyncEpoch();
-    void probeAuth(controller.signal)
+    void probeAuth(op.controller.signal)
       .then((result) => {
+        if (activeProbeControllerRef.current === op.controller) {
+          activeProbeControllerRef.current = null;
+        }
         if (
-          controller.signal.aborted ||
+          op.controller.signal.aborted ||
           !mounted.current ||
+          probeGenRef.current !== op.gen ||
           getAuthEpoch() !== requestEpoch ||
           getAuthSyncEpoch() !== requestSync
         ) {
@@ -296,9 +342,13 @@ export default function App() {
         setAuth(authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem()));
       })
       .catch((cause: unknown) => {
+        if (activeProbeControllerRef.current === op.controller) {
+          activeProbeControllerRef.current = null;
+        }
         if (
-          controller.signal.aborted ||
+          op.controller.signal.aborted ||
           !mounted.current ||
+          probeGenRef.current !== op.gen ||
           getAuthEpoch() !== requestEpoch ||
           getAuthSyncEpoch() !== requestSync
         ) {
@@ -310,20 +360,35 @@ export default function App() {
           hasStoredToken: getServeToken() !== null,
         });
       });
-    return () => controller.abort();
-  }, [probeSeq]);
+    return () => {
+      op.controller.abort();
+      if (activeProbeControllerRef.current === op.controller) {
+        activeProbeControllerRef.current = null;
+      }
+    };
+  }, [probeSeq, beginAuthOp]);
 
   useEffect(() => {
-    let activeController: AbortController | null = null;
     const unsubscribe = subscribeAuthSync((event) => {
-      activeController?.abort();
-      activeController = null;
       if (event.kind === "unauthorized") {
         dropToGate();
         return;
       }
       if (event.kind === "signed_out") {
+        invalidateAuthOps();
+        const tokenBeforeStop = getServeToken();
+        const epochBeforeStop = getAuthEpoch();
+        const syncBeforeStop = getAuthSyncEpoch();
         live.stop();
+        if (
+          !mounted.current ||
+          tokenBeforeStop !== null ||
+          getServeToken() !== null ||
+          getAuthEpoch() !== epochBeforeStop ||
+          getAuthSyncEpoch() !== syncBeforeStop
+        ) {
+          return;
+        }
         setAuth({
           kind: "needs_token",
           reason: "missing_token",
@@ -332,15 +397,18 @@ export default function App() {
         });
         return;
       }
-      const controller = new AbortController();
-      activeController = controller;
+      const op = beginAuthOp();
       const requestEpoch = getAuthEpoch();
       const requestSync = getAuthSyncEpoch();
-      void probeAuth(controller.signal)
+      void probeAuth(op.controller.signal)
         .then((result) => {
+          if (activeProbeControllerRef.current === op.controller) {
+            activeProbeControllerRef.current = null;
+          }
           if (
-            controller.signal.aborted ||
+            op.controller.signal.aborted ||
             !mounted.current ||
+            probeGenRef.current !== op.gen ||
             getAuthEpoch() !== requestEpoch ||
             getAuthSyncEpoch() !== requestSync
           ) {
@@ -352,9 +420,13 @@ export default function App() {
           );
         })
         .catch((cause: unknown) => {
+          if (activeProbeControllerRef.current === op.controller) {
+            activeProbeControllerRef.current = null;
+          }
           if (
-            controller.signal.aborted ||
+            op.controller.signal.aborted ||
             !mounted.current ||
+            probeGenRef.current !== op.gen ||
             getAuthEpoch() !== requestEpoch ||
             getAuthSyncEpoch() !== requestSync
           ) {
@@ -368,11 +440,10 @@ export default function App() {
         });
     });
     return () => {
-      activeController?.abort();
-      activeController = null;
       unsubscribe();
+      invalidateAuthOps();
     };
-  }, [dropToGate]);
+  }, [dropToGate, beginAuthOp, invalidateAuthOps]);
 
   if (auth.kind === "checking") {
     return (
@@ -522,7 +593,6 @@ export default function App() {
       hasStoredToken={auth.hasStoredToken}
       onUnauthorized={dropToGate}
       onSignOut={handleSignOut}
-      onSignedOut={completeSignedOut}
     />
   );
 }
@@ -531,12 +601,10 @@ function DashboardShell({
   hasStoredToken,
   onUnauthorized,
   onSignOut,
-  onSignedOut,
 }: {
   hasStoredToken: boolean;
   onUnauthorized: () => void;
-  onSignOut: () => void;
-  onSignedOut: () => void;
+  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<void>;
 }) {
   const { locale } = useLocale();
   // The live log (stream.ts, shared among tabs): every poll that names a
@@ -891,6 +959,10 @@ function DashboardShell({
     );
   }
 
+  const handleSidebarSignOut = useCallback(() => {
+    void onSignOut({ revokeCurrent: false });
+  }, [onSignOut]);
+
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
       <MobileNav
@@ -901,7 +973,7 @@ function DashboardShell({
         onOpenMaster={openMaster}
         onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
-        onSignOut={canSignOut ? onSignOut : undefined}
+        onSignOut={canSignOut ? handleSidebarSignOut : undefined}
       />
       <Sidebar
         view={view}
@@ -911,7 +983,7 @@ function DashboardShell({
         onOpenMaster={openMaster}
         onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
-        onSignOut={canSignOut ? onSignOut : undefined}
+        onSignOut={canSignOut ? handleSidebarSignOut : undefined}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1016,7 +1088,7 @@ function DashboardShell({
                 setAuthSessionState(null);
                 setSessionRefreshSeq((n) => n + 1);
               }}
-              onSignedOut={onSignedOut}
+              onSignOut={onSignOut}
             />
           </Suspense>
         </RouteErrorBoundary>
