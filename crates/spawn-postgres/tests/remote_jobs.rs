@@ -8540,7 +8540,10 @@ fn checkpoint_row(client: &mut Client, job: &str) {
 }
 
 /// One `remote_job.recovery_enqueued` record, as `spawn_remote_job_recover`
-/// writes it, with `fields` beside the two job ids.
+/// writes it, with `fields` beside the two job ids. Its key names both
+/// ids where the writer's names the successor alone: one key records one
+/// thing only, and a synthetic chain no writer could have left — two hops
+/// into one job — needs both recorded.
 fn recovery_record(client: &mut Client, old: &str, new: &str, fields: &Value) {
     client
         .query_one(
@@ -8548,7 +8551,8 @@ fn recovery_record(client: &mut Client, old: &str, new: &str, fields: &Value) {
                                      jsonb_build_object('old_job_id', $1::text,
                                                         'new_job_id', $2::text)
                                      || $3::jsonb,
-                                     'remote_job:' || $2::text || ':recovery')",
+                                     'remote_job:' || $1::text || '>' || $2::text
+                                     || ':recovery')",
             &[&old, &new, fields],
         )
         .expect("a recovery record");
@@ -8745,10 +8749,16 @@ fn a_recovery_chain_the_reader_cannot_trust_names_no_job() {
         None,
         "two successors to choose between"
     );
+    // Back on itself past the job the delivery named, since the ledger
+    // has the last word on a job it still holds: a record naming the
+    // live delivery root, which recovered nothing, is passed over, so
+    // only a cycle among the hops beyond it is one.
     let cyc_job = "agent-rjc-cyc-0001";
+    let (one, two) = ("agent-rjc-cyc-one01", "agent-rjc-cyc-two02");
     let cycled = delivered_task(&owner, "w_cyc", cyc_job);
-    recovery_record(&mut client, cyc_job, "agent-rjc-cyc-back1", &json!({}));
-    recovery_record(&mut client, "agent-rjc-cyc-back1", cyc_job, &json!({}));
+    recovery_record(&mut client, cyc_job, one, &json!({}));
+    recovery_record(&mut client, one, two, &json!({}));
+    recovery_record(&mut client, two, one, &json!({}));
     assert_eq!(
         task_remote_job(&mut client, cycled),
         None,
@@ -8877,6 +8887,84 @@ fn a_chain_forked_between_a_live_row_and_a_record_names_no_job() {
     );
 }
 
+/// Phase 2A (SQL half): nothing is queued on a chain the reader trusts
+/// none of. A chain written before any of this holds both a hop swept to
+/// the log and a live one, which the reader walking forward reads as two
+/// successors to choose between and so as no job at all. Walking
+/// backward, the live hop sees one predecessor at every step and nothing
+/// of the fork ahead of it: recovered, it would be fenced and its
+/// successor queued, and the collection would then read that successor's
+/// return as nobody's while the task waits on forever. So the recovery
+/// asks the reader itself whether this job is the one the delivery is
+/// now, and refuses with nothing fenced, nothing queued and nothing
+/// recorded when it is not.
+#[test]
+fn a_recovery_on_a_chain_the_reader_trusts_none_of_queues_nothing() {
+    let (owner, schema) = store("rj_chain_forked_recover");
+    let mut client = admin(&schema);
+    let (root, swept, live, next) = (
+        "agent-rjk-root-0001",
+        "agent-rjk-swept-001",
+        "agent-rjk-live-0001",
+        "agent-rjk-next-0001",
+    );
+    let task = delivered_task(&owner, "w_forked", root);
+    // The fork: one hop only the log holds, one only the ledger does.
+    recovery_record(&mut client, root, swept, &json!({"task_id": task}));
+    successor_row(&mut client, root, live, Some(root));
+    checkpoint_row(&mut client, live);
+    assert_eq!(
+        task_remote_job(&mut client, task),
+        None,
+        "two successors to choose between"
+    );
+    let refused = owner
+        .remote_job_recover(live, next, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"], "bad_request", "{refused}");
+    assert_eq!(refused["problem"], "recovery_ambiguous", "{refused}");
+    let kept = state(&owner, live);
+    assert_eq!(kept.state(), RemoteJobState::Queued);
+    assert_eq!(kept.lease_epoch, 0);
+    assert!(owner.remote_job(next).expect("the ledger").is_none());
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_events
+              where kind -> 'detail' -> 'record' ->> 'new_job_id' = $1",
+            &[&next]
+        ),
+        0,
+        "nor is anything recorded of it"
+    );
+    // Not vacuous: the very same recovery of the very same shape of job,
+    // on a chain with no fork in it, commits its successor.
+    let (whole, hop, after) = (
+        "agent-rjk-whole-001",
+        "agent-rjk-hop-00001",
+        "agent-rjk-after-001",
+    );
+    let unforked = delivered_task(&owner, "w_whole", whole);
+    successor_row(&mut client, whole, hop, Some(whole));
+    checkpoint_row(&mut client, hop);
+    assert_eq!(
+        task_remote_job(&mut client, unforked).as_deref(),
+        Some(hop),
+        "one hop on, and the reader knows which"
+    );
+    let made = owner
+        .remote_job_recover(hop, after, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    assert_eq!(
+        task_remote_job(&mut client, unforked).as_deref(),
+        Some(after),
+        "two hops on"
+    );
+}
+
 /// Phase 2A (SQL half): the ledger has the last word on a job it still
 /// holds. A recorded hop whose job the ledger holds for this task, as an
 /// agent's, but with another predecessor — or with none — is not what the
@@ -8924,7 +9012,7 @@ fn a_delivery_to_a_node_takes_no_local_report_though_its_chain_reads_as_nothing(
     let (owner, schema) = store("rj_chain_local");
     let mut client = admin(&schema);
     let hop = |tag: &str, n: i32| format!("agent-rjl-{tag}-{n:04}");
-    let (forked, back) = ([(0, 1), (0, 2)], [(0, 1), (1, 0)]);
+    let (forked, back) = ([(0, 1), (0, 2)], [(0, 1), (1, 2), (2, 1)]);
     let deep: Vec<(i32, i32)> = (1..=65).map(|n| (n - 1, n)).collect();
     for (tag, agent, chain) in [
         ("amb", "w_amb", &forked[..]),

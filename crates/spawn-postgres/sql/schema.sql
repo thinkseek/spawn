@@ -13308,6 +13308,23 @@ begin
         return jsonb_build_object('ok', false, 'error', 'bad_request');
     end if;
 
+    -- R12 (PR#495 R8 P1): this job is the one the delivery is now. The
+    -- walk above reads the chain backward, one predecessor a hop, and a
+    -- fork ahead of this job is invisible to it: a chain written before
+    -- any of this could hold both a hop swept to the log and a live one,
+    -- which the reader walking forward sees as two successors to choose
+    -- between and so trusts none of. Recovering on such a chain would
+    -- fence this job and queue work the collection then reads as nobody's
+    -- (`spawn_task_remote_job` is null, so the return is unclaimed) while
+    -- the task waits on forever. Asked of the reader itself, so the two
+    -- can never disagree about which job a return belongs to, and asked
+    -- before the checkpoint is read and before anything is fenced.
+    if v_delivery_event_id is not null
+       and spawn_task_remote_job(v_old.task_id) is distinct from p_job_id then
+        return jsonb_build_object('ok', false, 'error', 'bad_request',
+                                  'problem', 'recovery_ambiguous');
+    end if;
+
     select c.* into v_ckpt
       from spawn_remote_checkpoints c
      where c.job_id = p_job_id
