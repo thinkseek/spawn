@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   bindCurrentDeviceCookie,
   fetchBoundDevices,
+  getAuthCredentialSyncEpoch,
   getAuthEpoch,
   getAuthSyncEpoch,
   getServeToken,
@@ -287,6 +288,7 @@ export function DeviceAuthModal({
     const tokenBeforeRevoke = getServeToken();
     const epochBeforeRevoke = getAuthEpoch();
     const syncBeforeRevoke = getAuthSyncEpoch();
+    const credentialSyncBeforeRevoke = getAuthCredentialSyncEpoch();
     const isCurrentDevice = Boolean(device.is_current || session?.device?.id === device.id);
     try {
       const res = await revokeBoundDevice(device.id);
@@ -304,7 +306,7 @@ export function DeviceAuthModal({
         if (
           getServeToken() !== tokenBeforeRevoke ||
           getAuthEpoch() !== epochBeforeRevoke ||
-          getAuthSyncEpoch() !== syncBeforeRevoke
+          getAuthCredentialSyncEpoch() !== credentialSyncBeforeRevoke
         ) {
           return;
         }

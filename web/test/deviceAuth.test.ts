@@ -29,6 +29,7 @@ import {
   bindDeviceCookieWithToken,
   clearServeTokenForSignOut,
   fetchAuthSession,
+  getAuthCredentialSyncEpoch,
   getAuthEpoch,
   getAuthSyncEpoch,
   getServeToken,
@@ -1461,69 +1462,171 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
     assert.equal(upToken, null);
     assert.deepEqual(upSignedOutDetails, [{ problem: null }]);
 
-    // 8. Real logoutCurrentDevice + mocked cookie clearing on response headers:
-    // if plain logout already cleared the cookie before abort and upgrade sees revoked:false,
-    // coordinator reports revoke_failed(signedOut:true) with an explicit warning.
+    // 8. Real logoutCurrentDevice + mocked response.text() delay + concurrent poll 401:
+    // if plain logout headers cleared cookie before abort and a concurrent 401 drops to gate
+    // before upgrade text() resolves revoked:false, coordinator preserves the warning over problem:null.
     setServeToken(null);
     let cookieActive = true;
+    let plainTextStarted = false;
+    let upgradeTextStarted = false;
+    let gateProblem: string | null | undefined = undefined;
     const realLogoutBodies: Array<boolean | undefined> = [];
     let resolvePlainBody!: () => void;
     const plainBodyGate = new Promise<void>((resolve) => {
       resolvePlainBody = resolve;
     });
+    let resolveUpgradeBody!: () => void;
+    const upgradeBodyGate = new Promise<void>((resolve) => {
+      resolveUpgradeBody = resolve;
+    });
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const parsed = JSON.parse(String(init?.body ?? "{}")) as { revoke_current?: boolean };
       realLogoutBodies.push(parsed.revoke_current);
       if (!parsed.revoke_current) {
-        // Headers arrive and clear the browser cookie immediately while body read stays pending.
+        // Headers arrive and clear the browser cookie immediately while text() read stays pending.
         cookieActive = false;
         return {
           ok: true,
           status: 200,
           headers: new Headers({ "Content-Type": "application/json" }),
-          async json() {
+          async text() {
+            plainTextStarted = true;
             await plainBodyGate;
-            return { signed_out: true, revoked: false };
+            return JSON.stringify({ signed_out: true, revoked: false });
           },
         } as unknown as Response;
       }
       const hadCookie = cookieActive;
       cookieActive = false;
-      return new Response(
-        JSON.stringify({ signed_out: true, revoked: hadCookie }),
-        { status: 200 },
-      );
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "application/json" }),
+        async text() {
+          upgradeTextStarted = true;
+          await upgradeBodyGate;
+          return JSON.stringify({ signed_out: true, revoked: hadCookie });
+        },
+      } as unknown as Response;
     }) as typeof fetch;
 
     const pendingTransitions: boolean[] = [];
     const realSignedOutDetails: Array<{ problem: string | null }> = [];
-    const realCoord = createSignOutCoordinator({
-      isAppMounted: () => true,
-      getToken: getServeToken,
-      getEpoch: getAuthEpoch,
-      getSync: getAuthSyncEpoch,
-      stopLive: () => live.stop(),
-      invalidatePendingOps: () => {},
-      logout: (body, signal) => logoutCurrentDevice(body, signal),
-      clearTokenForSignOut: clearServeTokenForSignOut,
-      onSignedOut: (detail) => realSignedOutDetails.push(detail),
-      onPendingChange: (pending) => pendingTransitions.push(pending),
+    const unsubGate401 = subscribeAuthSync((ev) => {
+      if (ev.kind === "unauthorized") {
+        gateProblem = null;
+      }
     });
+    try {
+      const realCoord = createSignOutCoordinator({
+        isAppMounted: () => true,
+        getToken: getServeToken,
+        getEpoch: getAuthEpoch,
+        getSync: getAuthCredentialSyncEpoch,
+        getAuthSync: getAuthSyncEpoch,
+        stopLive: () => live.stop(),
+        invalidatePendingOps: () => {},
+        logout: (body, signal) => logoutCurrentDevice(body, signal),
+        clearTokenForSignOut: clearServeTokenForSignOut,
+        onSignedOut: (detail) => {
+          gateProblem = detail.problem;
+          realSignedOutDetails.push(detail);
+        },
+        onPendingChange: (pending) => pendingTransitions.push(pending),
+      });
 
-    const pCookiePlain = realCoord.runSignOut({ revokeCurrent: false });
-    await Promise.resolve();
-    const pCookieRevoke = realCoord.runSignOut({ revokeCurrent: true });
-    resolvePlainBody();
-    const [plainOutcome, revokeOutcome] = await Promise.all([pCookiePlain, pCookieRevoke]);
-    assert.deepEqual(realLogoutBodies, [false, true]);
-    assert.equal(plainOutcome.kind, "revoke_failed");
-    assert.equal(revokeOutcome.kind, "revoke_failed");
-    if (revokeOutcome.kind === "revoke_failed") {
-      assert.equal(revokeOutcome.signedOut, true);
-      assert.ok(revokeOutcome.message.length > 0);
-      assert.deepEqual(realSignedOutDetails, [{ problem: revokeOutcome.message }]);
+      const pCookiePlain = realCoord.runSignOut({ revokeCurrent: false });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(plainTextStarted, true, "plain logout must actually block inside response.text()");
+
+      const pCookieRevoke = realCoord.runSignOut({ revokeCurrent: true });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(upgradeTextStarted, true, "upgrade logout must actually block inside response.text()");
+
+      // Concurrent dashboard poll 401 opens TokenGate with problem: null while text() is pending.
+      reportUnauthorizedStatus(401);
+      assert.equal(gateProblem, null);
+
+      resolvePlainBody();
+      resolveUpgradeBody();
+      const [plainOutcome, revokeOutcome] = await Promise.all([pCookiePlain, pCookieRevoke]);
+      assert.deepEqual(realLogoutBodies, [false, true]);
+      assert.equal(plainOutcome.kind, "revoke_failed");
+      assert.equal(revokeOutcome.kind, "revoke_failed");
+      if (revokeOutcome.kind === "revoke_failed") {
+        assert.equal(revokeOutcome.signedOut, true);
+        assert.ok(revokeOutcome.message.length > 0);
+        assert.equal(gateProblem, revokeOutcome.message);
+        assert.deepEqual(realSignedOutDetails, [{ problem: revokeOutcome.message }]);
+      }
+      assert.deepEqual(pendingTransitions, [true, false]);
+
+      // 8b. Direct revokeCurrent: true with concurrent poll 401 before text() returns revoked:false.
+      let directTextStarted = false;
+      let resolveDirectBody!: () => void;
+      const directBodyGate = new Promise<void>((resolve) => {
+        resolveDirectBody = resolve;
+      });
+      globalThis.fetch = (async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          async text() {
+            directTextStarted = true;
+            await directBodyGate;
+            return JSON.stringify({ signed_out: true, revoked: false });
+          },
+        }) as unknown as Response) as typeof fetch;
+
+      gateProblem = undefined;
+      realSignedOutDetails.length = 0;
+      const pDirect401 = realCoord.runSignOut({ revokeCurrent: true });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(directTextStarted, true);
+      reportUnauthorizedStatus(401);
+      assert.equal(gateProblem, null);
+      resolveDirectBody();
+      const direct401Outcome = await pDirect401;
+      assert.equal(direct401Outcome.kind, "revoke_failed");
+      if (direct401Outcome.kind === "revoke_failed") {
+        assert.equal(direct401Outcome.signedOut, true);
+        assert.equal(gateProblem, direct401Outcome.message);
+        assert.deepEqual(realSignedOutDetails, [{ problem: direct401Outcome.message }]);
+      }
+
+      // 8c. Concurrent 401 followed by a replacement credential before text() resolves must yield stale
+      // and never overwrite the replacement session.
+      let replacedTextStarted = false;
+      let resolveReplacedBody!: () => void;
+      const replacedBodyGate = new Promise<void>((resolve) => {
+        resolveReplacedBody = resolve;
+      });
+      globalThis.fetch = (async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          async text() {
+            replacedTextStarted = true;
+            await replacedBodyGate;
+            return JSON.stringify({ signed_out: true, revoked: false });
+          },
+        }) as unknown as Response) as typeof fetch;
+
+      realSignedOutDetails.length = 0;
+      const pReplacedRace = realCoord.runSignOut({ revokeCurrent: true });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(replacedTextStarted, true);
+      reportUnauthorizedStatus(401);
+      setServeToken("spw_replaced_after_401");
+      resolveReplacedBody();
+      assert.deepEqual(await pReplacedRace, { kind: "stale" });
+      assert.equal(getServeToken(), "spw_replaced_after_401");
+      assert.deepEqual(realSignedOutDetails, []);
+    } finally {
+      unsubGate401();
     }
-    assert.deepEqual(pendingTransitions, [true, false]);
 
     // 9. Direct revokeCurrent: true failure (HTTP 500) keeps session, SSE, and bearer intact.
     setServeToken("sd1.keep_on_500.secret");
@@ -1535,7 +1638,8 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
       isAppMounted: () => true,
       getToken: getServeToken,
       getEpoch: getAuthEpoch,
-      getSync: getAuthSyncEpoch,
+      getSync: getAuthCredentialSyncEpoch,
+      getAuthSync: getAuthSyncEpoch,
       stopLive: () => {
         stopLiveOn500 += 1;
       },

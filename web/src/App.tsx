@@ -8,6 +8,7 @@ import {
   fetchAuthSession,
   fetchOverview,
   fetchSessionTail,
+  getAuthCredentialSyncEpoch,
   getAuthEpoch,
   getAuthSyncEpoch,
   getInitialTokenProblem,
@@ -219,7 +220,8 @@ export default function App() {
       isAppMounted: () => mounted.current,
       getToken: getServeToken,
       getEpoch: getAuthEpoch,
-      getSync: getAuthSyncEpoch,
+      getSync: getAuthCredentialSyncEpoch,
+      getAuthSync: getAuthSyncEpoch,
       stopLive: () => live.stop(),
       invalidatePendingOps: () => invalidateAuthOpsRef.current(),
       logout: (body, signal) => logoutCurrentDevice(body, signal),
@@ -247,7 +249,7 @@ export default function App() {
     const op = beginAuthOp();
     const tokenBeforeLogout = getServeToken();
     const epochBeforeLogout = getAuthEpoch();
-    const syncBeforeLogout = getAuthSyncEpoch();
+    const credentialSyncBeforeLogout = getAuthCredentialSyncEpoch();
     const logoutRes = await logoutCurrentDevice(
       { revoke_current: false },
       op.controller.signal,
@@ -262,8 +264,8 @@ export default function App() {
         getServeToken(),
         epochBeforeLogout,
         getAuthEpoch(),
-        syncBeforeLogout,
-        getAuthSyncEpoch(),
+        credentialSyncBeforeLogout,
+        getAuthCredentialSyncEpoch(),
       )
     ) {
       return false;

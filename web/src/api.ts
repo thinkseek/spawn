@@ -504,17 +504,35 @@ export function subscribeAuthSync(listener: AuthSyncListener): () => void {
 }
 
 let authSyncEpoch = 0;
+let authCredentialSyncEpoch = 0;
 
 /** Monotonic counter incremented on every emitted auth-sync event (`unauthorized`, `signed_out`, `token_updated`). */
 export function getAuthSyncEpoch(): number {
   return authSyncEpoch;
 }
 
+/** Monotonic counter incremented only on credential-changing auth-sync events
+ * (`signed_out`, `token_updated`), excluding same-session `unauthorized` (401)
+ * signals so in-flight logout responses can still complete and surface warnings. */
+export function getAuthCredentialSyncEpoch(): number {
+  return authCredentialSyncEpoch;
+}
+
 function emitAuthSync(event: AuthSyncEvent): void {
   const startEpoch = authEpoch;
   const nextSyncEpoch = ++authSyncEpoch;
+  if (event.kind !== "unauthorized") {
+    authCredentialSyncEpoch += 1;
+  }
+  const nextCredentialSyncEpoch = authCredentialSyncEpoch;
   for (const listener of [...authSyncListeners]) {
-    if (authSyncEpoch !== nextSyncEpoch || authEpoch !== startEpoch) return;
+    if (
+      authSyncEpoch !== nextSyncEpoch ||
+      authCredentialSyncEpoch !== nextCredentialSyncEpoch ||
+      authEpoch !== startEpoch
+    ) {
+      return;
+    }
     if (!authSyncListeners.has(listener)) continue;
     listener(event);
   }
@@ -562,12 +580,12 @@ function applyServeToken(next: string | null, options?: { keepLive?: boolean }):
     // (cookie-authenticated after a cross-tab sign-out) before React released
     // Home, repopulating the wiped cache.
     const epochBeforeStop = authEpoch;
-    const syncBeforeStop = authSyncEpoch;
+    const credentialSyncBeforeStop = authCredentialSyncEpoch;
     live.stop();
     if (
       serveToken !== null ||
       authEpoch !== epochBeforeStop ||
-      authSyncEpoch !== syncBeforeStop
+      authCredentialSyncEpoch !== credentialSyncBeforeStop
     ) {
       return false;
     }
@@ -575,7 +593,7 @@ function applyServeToken(next: string | null, options?: { keepLive?: boolean }):
     return (
       serveToken === null &&
       authEpoch === epochBeforeStop + 1 &&
-      authSyncEpoch === syncBeforeStop
+      authCredentialSyncEpoch === credentialSyncBeforeStop
     );
   }
   const epochBeforeUpdate = authEpoch;
@@ -1277,7 +1295,7 @@ export async function logoutCurrentDevice(
     return { ok: false, status: 0, message: "", code: "stale" };
   }
   const requestEpoch = getAuthEpoch();
-  const requestSync = authSyncEpoch;
+  const requestCredentialSync = authCredentialSyncEpoch;
   let res: DeviceAuthResult<LogoutDeviceResponse>;
   try {
     res = await logoutDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
@@ -1286,13 +1304,17 @@ export async function logoutCurrentDevice(
       isAbortError(cause) ||
       signal?.aborted ||
       getAuthEpoch() !== requestEpoch ||
-      authSyncEpoch !== requestSync
+      authCredentialSyncEpoch !== requestCredentialSync
     ) {
       return { ok: false, status: 0, message: "", code: "stale" };
     }
     throw cause;
   }
-  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+  if (
+    signal?.aborted ||
+    getAuthEpoch() !== requestEpoch ||
+    authCredentialSyncEpoch !== requestCredentialSync
+  ) {
     return { ok: false, status: 0, message: "", code: "stale" };
   }
   if (res.ok) {
@@ -1307,7 +1329,7 @@ export async function logoutCurrentDevice(
       signal?.aborted ||
       serveToken !== bearerBeforeStop ||
       getAuthEpoch() !== requestEpoch ||
-      authSyncEpoch !== requestSync
+      authCredentialSyncEpoch !== requestCredentialSync
     ) {
       return { ok: false, status: 0, message: "", code: "stale" };
     }
@@ -1316,7 +1338,7 @@ export async function logoutCurrentDevice(
       signal?.aborted ||
       serveToken !== bearerBeforeStop ||
       getAuthEpoch() !== requestEpoch + 1 ||
-      authSyncEpoch !== requestSync
+      authCredentialSyncEpoch !== requestCredentialSync
     ) {
       return { ok: false, status: 0, message: "", code: "stale" };
     }

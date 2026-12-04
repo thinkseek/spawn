@@ -287,6 +287,7 @@ export interface SignOutCoordinatorDeps {
   getToken: () => string | null;
   getEpoch: () => number;
   getSync: () => number;
+  getAuthSync?: () => number;
   stopLive: () => void;
   invalidatePendingOps: () => void;
   logout: (
@@ -332,6 +333,7 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
       const tokenBeforeLogout = deps.getToken();
       const epochBeforeLogout = deps.getEpoch();
       const syncBeforeLogout = deps.getSync();
+      const authSyncBeforeLogout = deps.getAuthSync?.() ?? 0;
       const existing = inFlight;
       if (
         existing !== null &&
@@ -437,7 +439,11 @@ export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
           }
 
           if (revokeCurrent && !(logoutRes?.ok && logoutRes.data.revoked)) {
-            const cookieMayHaveCleared = Boolean(logoutRes?.ok) || wasUpgrade;
+            const droppedToGateDuringLogout =
+              deps.getAuthSync !== undefined &&
+              deps.getAuthSync() !== authSyncBeforeLogout;
+            const cookieMayHaveCleared =
+              Boolean(logoutRes?.ok) || wasUpgrade || droppedToGateDuringLogout;
             if (!cookieMayHaveCleared) {
               const message =
                 logoutRes && !logoutRes.ok && logoutRes.message
