@@ -1453,8 +1453,8 @@ impl MissionWorkspaces {
             });
         match spawned {
             Ok(handle) => {
-                // In tests the handle is registered so a scratch cleanup can
-                // join this actor before deleting the root it recreates. In
+                // In tests the handle is registered so a scratch guard can
+                // join this actor before removing the root it recreates. In
                 // production the handle is dropped and the retry stays
                 // detached exactly as before.
                 #[cfg(test)]
@@ -4816,13 +4816,13 @@ mod tests {
             )
             .expect("connect and migrate"),
         );
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-locked-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        crate::sources::test_scratch::remove(&base)
-            .expect("remove the locked-mirror test scratch after quiescing retry actors");
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-sources-locked-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+        let _ = std::fs::remove_dir_all(&base);
         let repo = backend_repo(&base);
         let source = repo.to_string_lossy().to_string();
         let mission = store
@@ -4920,8 +4920,7 @@ mod tests {
             "the D6 worker ref is the truth, not the mirror copy"
         );
         workspaces.unmount(&workspace).expect("unmount");
-        crate::sources::test_scratch::remove(&base)
-            .expect("remove the locked-mirror test scratch after quiescing retry actors");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The Git backend through [`MissionWorkspaces`], for an agent no mission
@@ -6286,13 +6285,13 @@ mod tests {
     /// nothing from it to the source.
     #[test]
     fn a_linked_mirror_is_never_read_at_a_fork_or_pushed_from_at_an_unmount() {
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-linked-mirror-reads-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        crate::sources::test_scratch::remove(&base)
-            .expect("remove the linked-mirror-reads scratch after quiescing retry actors");
+        let base =
+            crate::sources::test_scratch::ScratchBase::wrap(std::env::temp_dir().join(format!(
+                "spawn-sources-linked-mirror-reads-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+        let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("base");
         let mission = mission_on_source(&base, "mw_linked_mirror_reads");
         let agent = mission.agent.as_str();
@@ -6359,8 +6358,7 @@ mod tests {
             "nothing pushed from the linked repository"
         );
         assert_eq!(super::ref_commit(&elsewhere, &worker_ref), Some(theirs));
-        crate::sources::test_scratch::remove(&base)
-            .expect("remove the linked-mirror-reads scratch after quiescing retry actors");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A mission on a [`seeded_source`] under `base`, and the agent whose
@@ -8140,16 +8138,19 @@ mod tests {
     }
 }
 
-/// Test-only registry for detached `spawn-export-retry` actors.
+/// Test-only registry and RAII guards for detached `spawn-export-retry`
+/// actors.
 ///
 /// `MissionWorkspaces::retry_export_in_background` spawns detached retry
 /// threads whose first action after their backoff re-enters mirror setup and
 /// can recreate a scratch root *after* the owning test removed its base
-/// directory; the thread's `JoinHandle` is otherwise dropped and the thread
-/// is never drained. Tests remove their scratch through `test_scratch::remove`,
-/// which first joins every registered actor whose root is a component-wise
-/// descendant of the base, then removes the tree through
-/// `spawn_host::scratch::remove_tree` so a real removal errno surfaces.
+/// directory; the thread's `JoinHandle` is otherwise dropped and the actor is
+/// never drained. Tests wrap their base in [`ScratchBase`] (or, for the
+/// shared `world()`/`world_git_push()` fixtures, receive the wrapped base as
+/// the first tuple element); when the owning scope ends the guard joins every
+/// registered actor whose root is a component-wise descendant of the base and
+/// then removes the tree through `spawn_host::scratch::remove_tree`, so a
+/// real removal errno surfaces instead of being discarded.
 #[cfg(test)]
 pub(crate) mod test_scratch {
     use std::path::{Path, PathBuf};
@@ -8203,9 +8204,56 @@ pub(crate) mod test_scratch {
 
     /// Quiesce retry actors rooted under `base`, then remove the tree. A
     /// path already gone is `Ok`; any other removal error is returned so the
-    /// calling test panics with the actual errno instead of discarding it.
+    /// caller can surface the actual errno.
     pub(crate) fn remove(base: &Path) -> std::io::Result<()> {
         join_retry_under(base);
         spawn_host::scratch::remove_tree(base)
+    }
+
+    /// A test scratch base whose scope-end cleanup drains detached retry
+    /// actors and removes the tree. It derefs to [`Path`]/[`PathBuf`] usage,
+    /// so existing `base.join(..)`, `&base` and `remove_dir_all(&base)` call
+    /// sites keep compiling unchanged; the guard itself is the cleanup.
+    pub(crate) struct ScratchBase(PathBuf);
+
+    impl ScratchBase {
+        pub(crate) fn wrap(base: PathBuf) -> Self {
+            ScratchBase(base)
+        }
+    }
+
+    impl std::ops::Deref for ScratchBase {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for ScratchBase {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchBase {
+        fn drop(&mut self) {
+            if let Err(error) = remove(&self.0) {
+                // Never panic out of a Drop while another panic is unwinding
+                // (that would abort the test binary); report the errno and let
+                // the gate's maxdepth-1 TMPDIR scan fail the run with names.
+                if std::thread::panicking() {
+                    eprintln!(
+                        "test_scratch: removal of {} failed during unwinding: {error}",
+                        self.0.display()
+                    );
+                } else {
+                    panic!(
+                        "test_scratch: failed to remove scratch {}: {error}",
+                        self.0.display()
+                    );
+                }
+            }
+        }
     }
 }
