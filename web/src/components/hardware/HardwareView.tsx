@@ -5,7 +5,7 @@ import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
 import { peekApi, readApi } from "../../api";
 import { peekHome } from "../../homeApi";
 import type { HomeNodeSummary } from "../../homeModel";
-import { deriveLinkTone } from "../../linkHealth";
+import { deriveLinkTone, sanitizeLinkError } from "../../linkHealth";
 import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
@@ -469,21 +469,22 @@ function HardwareBootstrap({
 }) {
   const linkHealth = useLinkHealth();
   const linkTone = deriveLinkTone(linkHealth);
+  const safeError = sanitizeLinkError(error);
   return (
     <Loading
       label={tr(locale, "正在加载硬件遥测…", "Loading hardware telemetry…")}
       className="flex min-w-0 flex-col gap-4"
     >
-      {error && (
+      {safeError && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-destructive/30 bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
         >
-          <span>{tr(locale, `无法获取硬件遥测明细：${error}`, `Could not read hardware telemetry: ${error}`)}</span>
+          <span>{tr(locale, `无法获取硬件遥测明细：${safeError}`, `Could not read hardware telemetry: ${safeError}`)}</span>
           <LinkHealthBadge compact />
         </div>
       )}
-      {!error && linkTone !== "live" && (
+      {!safeError && linkTone !== "live" && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/30 bg-wait-tint px-3.5 py-2 text-caption text-warning"
@@ -665,7 +666,7 @@ export function HardwareView({
         />
         <LinkHealthBadge compact />
         <LiveStatus
-          error={poll.error}
+          error={sanitizeLinkError(poll.error)}
           label={
             data
               ? tr(locale, `${data.summary.live_nodes}/${data.summary.total_nodes} 在线`, `${data.summary.live_nodes}/${data.summary.total_nodes} live`)
@@ -743,7 +744,7 @@ export function HardwareView({
           <HardwareBootstrap
             nodes={homeBootstrapNodes}
             selectedNode={selectedNode}
-            error={poll.error}
+            error={sanitizeLinkError(poll.error)}
             now={now}
             locale={locale}
             onPick={(name) => pick(name)}

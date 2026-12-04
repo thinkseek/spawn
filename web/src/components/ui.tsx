@@ -148,13 +148,14 @@ export function LiveStatus({
 }) {
   const { locale } = useLocale();
   if (error) {
+    const safeError = sanitizeLinkError(error) ?? "transport error";
     return (
       <span
-        title={error}
+        title={safeError}
         className="inline-flex h-6 items-center gap-1.5 rounded-md bg-fail-tint px-2 text-caption font-medium text-destructive ring-1 ring-destructive/25 ring-inset"
       >
         <WifiOff size={12} />
-        {error.startsWith("HTTP 401")
+        {safeError.startsWith("HTTP 401")
           ? tr(locale, "需要令牌", "Token needed")
           : tr(locale, "连接断开", "Disconnected")}
       </span>

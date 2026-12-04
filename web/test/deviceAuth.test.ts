@@ -13,6 +13,7 @@ import {
   normalizeAuthSession,
   renameDeviceWithFetch,
   revokeDeviceWithFetch,
+  sessionRoleForVerifiedSession,
   sessionRoleFromAuthSession,
   suggestDefaultDeviceLabel,
   type AuthSessionInfo,
@@ -402,4 +403,47 @@ test("a refused bind is reported as it was, with nothing checked or revoked", as
     message: "unauthorized",
   });
   assert.equal(calls, 1);
+});
+
+test("sessionRoleForVerifiedSession fails closed when session is null unless token itself is sv1 viewer", () => {
+  const nowMs = 1_700_000_000_000;
+  const opSession: AuthSessionInfo = {
+    authenticated: true,
+    principal: "device_operator",
+    role: "operator",
+    can_mutate: true,
+    persistent: true,
+    expires_at_ms: null,
+    cookie_bound: true,
+    device: { id: "dev_op", label: "Mac", role: "operator" },
+  };
+  const viewerSession: AuthSessionInfo = {
+    authenticated: true,
+    principal: "device_viewer",
+    role: "viewer",
+    can_mutate: false,
+    persistent: true,
+    expires_at_ms: null,
+    cookie_bound: true,
+    device: { id: "dev_vw", label: "Phone", role: "viewer" },
+  };
+
+  assert.deepEqual(sessionRoleForVerifiedSession(opSession, null, nowMs), { kind: "operator" });
+  assert.equal(sessionRoleForVerifiedSession(viewerSession, null, nowMs).kind, "viewer");
+
+  // Pending / failed session check must fail closed to viewer even for master/sd1/cookie-only sessions.
+  for (const rawToken of [null, "master-tok", "sd1.dev_abc.secret123"]) {
+    const fallback = sessionRoleForVerifiedSession(null, rawToken, nowMs);
+    assert.equal(fallback.kind, "viewer");
+    if (fallback.kind === "viewer") {
+      assert.ok(fallback.expiresAtMs > nowMs);
+    }
+  }
+
+  // Stateless sv1 viewer tokens retain their own expiry timestamp.
+  const sv1Token = `sv1.1700003600.${"a".repeat(43)}`;
+  assert.deepEqual(sessionRoleForVerifiedSession(null, sv1Token, nowMs), {
+    kind: "viewer",
+    expiresAtMs: 1_700_003_600_000,
+  });
 });

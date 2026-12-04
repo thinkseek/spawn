@@ -181,6 +181,9 @@ export function StandaloneTerminalView({
   activeRef.current = activeAddress;
   const roleRef = useRef<SessionRole>(role);
   roleRef.current = role;
+  const observeLiveRef = useRef<boolean>(observeLive);
+  observeLiveRef.current = observeLive;
+  const liveAttachKindRef = useRef<AttachConnectionState["kind"]>(attachState.kind);
   const selectionEpochRef = useRef(0);
   const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
   const snapshotFetchSeqRef = useRef(0);
@@ -191,6 +194,7 @@ export function StandaloneTerminalView({
       selectionEpochRef.current += 1;
       latestSnapshotRef.current = null;
       answeredSeqRef.current.clear();
+      liveAttachKindRef.current = "connecting";
       setServerReadOnlyRefused(false);
       setDraftsByAddress({});
       setActionFeedback(null);
@@ -215,6 +219,7 @@ export function StandaloneTerminalView({
   if (prevAddressRef.current !== activeAddress) {
     prevAddressRef.current = activeAddress;
     selectionEpochRef.current += 1;
+    liveAttachKindRef.current = "connecting";
     setAttachState(INITIAL_CONNECTING_STATE);
     setAttachmentId((id) => id + 1);
     setSnapshotState((curr) =>
@@ -439,7 +444,21 @@ export function StandaloneTerminalView({
       ? fitScreenFontSize(containerWidthPx, snapshot.cols, MONO_CHAR_ADVANCE_RATIO)
       : 12;
 
+  const handleAttachStateChange = useCallback((next: AttachConnectionState) => {
+    liveAttachKindRef.current = next.kind;
+    setAttachState(next);
+  }, []);
+
+  const switchToSnapshotMode = useCallback(() => {
+    observeLiveRef.current = false;
+    liveAttachKindRef.current = "connecting";
+    setObserveLive(false);
+    setAttachState(INITIAL_CONNECTING_STATE);
+  }, []);
+
   const handleRetryAttach = useCallback(() => {
+    observeLiveRef.current = true;
+    liveAttachKindRef.current = "connecting";
     setObserveLive(true);
     setAttachState(INITIAL_CONNECTING_STATE);
     setAttachmentId((id) => id + 1);
@@ -476,9 +495,11 @@ export function StandaloneTerminalView({
     let builtAction: TuiAction | null = null;
     let submittedText: string | null = null;
 
+    const liveCovering =
+      effectiveLive || (observeLiveRef.current && liveAttachKindRef.current === "live");
     if (
       (request.action === "send_text" || request.action === "send_keys") &&
-      effectiveLive
+      liveCovering
     ) {
       setActionFeedback({
         address: targetAddress,
@@ -713,8 +734,12 @@ export function StandaloneTerminalView({
             <button
               type="button"
               onClick={() => {
-                setObserveLive(true);
-                if (attachState.kind === "fallback") handleRetryAttach();
+                if (!observeLive || attachState.kind === "fallback") {
+                  handleRetryAttach();
+                } else {
+                  observeLiveRef.current = true;
+                  setObserveLive(true);
+                }
               }}
               aria-pressed={observeLive}
               className={cx(
@@ -727,7 +752,7 @@ export function StandaloneTerminalView({
             </button>
             <button
               type="button"
-              onClick={() => setObserveLive(false)}
+              onClick={switchToSnapshotMode}
               aria-pressed={!observeLive}
               className={cx(
                 "rounded px-2 py-0.5 transition-colors",
@@ -886,7 +911,7 @@ export function StandaloneTerminalView({
                 {diagnostic.suggestSnapshot && (
                   <button
                     type="button"
-                    onClick={() => setObserveLive(false)}
+                    onClick={switchToSnapshotMode}
                     className={cx(
                       "rounded border border-white/15 px-2.5 py-1 text-micro text-foreground hover:bg-white/10",
                       FOCUS_RING,
@@ -977,7 +1002,7 @@ export function StandaloneTerminalView({
                     key={`${activeAddress}:${attachmentId}`}
                     address={activeAddress}
                     widthMode={widthMode}
-                    onStateChange={setAttachState}
+                    onStateChange={handleAttachStateChange}
                     onTerminalExited={() => setRefreshSeq((s) => s + 1)}
                   />
                 </div>
@@ -989,7 +1014,6 @@ export function StandaloneTerminalView({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (
-                  !effectiveLive &&
                   commandText.trim() &&
                   capabilities.canMutate &&
                   !capabilities.terminalExited
@@ -1023,7 +1047,7 @@ export function StandaloneTerminalView({
               {effectiveLive && (
                 <button
                   type="button"
-                  onClick={() => setObserveLive(false)}
+                  onClick={switchToSnapshotMode}
                   className={cx(
                     "inline-flex h-8 items-center rounded border border-info/40 bg-info-tint px-2.5 text-micro font-medium text-info hover:opacity-90",
                     FOCUS_RING,

@@ -123,6 +123,7 @@ export function FleetView({
   const { locale } = useLocale();
   const now = useNow(15_000);
   const data = home.data;
+  const safeHomeError = sanitizeLinkError(home.error);
   const agents = fleet.data?.agents;
   const selected = agents?.find((agent) => agent.session_id === selectedId) ?? null;
   const names = useMemo(() => agentNames(agents ?? [], context), [agents, context]);
@@ -161,11 +162,11 @@ export function FleetView({
         }
       >
         <LinkHealthBadge compact />
-        <LiveStatus error={home.error} freshness={freshness?.level ?? "fresh"} label={freshnessLabel} />
+        <LiveStatus error={safeHomeError} freshness={freshness?.level ?? "fresh"} label={freshnessLabel} />
       </PageHeader>
 
       {!data ? (
-        <HomeSkeleton error={home.error} locale={locale} />
+        <HomeSkeleton error={safeHomeError} locale={locale} />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
@@ -184,7 +185,7 @@ export function FleetView({
 
             <HomeView
               home={data}
-              error={home.error}
+              error={safeHomeError}
               onOpenAgent={openAgent}
               onOpenMaster={onOpenMaster}
               onShowMissions={onShowMissions}

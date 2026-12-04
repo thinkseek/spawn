@@ -147,6 +147,12 @@ function clearAgentRuntimeCaches(): void {
   eventsEtagCache.clear();
   queueListEtagCache.clear();
   queueItemEtagCache.clear();
+  const storage = browserSessionStorage();
+  const currentScope = tokenScope(getServeToken());
+  removeSnapshot(storage, currentScope, "/api/agents");
+  if (hydratedAgentsScope && hydratedAgentsScope !== currentScope) {
+    removeSnapshot(storage, hydratedAgentsScope, "/api/agents");
+  }
   latestGlobalAgents = null;
   hydratedAgentsScope = null;
   warmAgentsController?.abort();
@@ -162,22 +168,26 @@ const browserFetch: AgentFetch = (url, init) =>
 
 function epochGuards(requestEpoch: number, signal?: AbortSignal) {
   const requestGeneration = cacheGeneration;
-  let selfTriggeredUnauthorized = false;
+  let selfUnauthorizedGeneration: number | null = null;
   const isCurrent = () =>
     !signal?.aborted &&
     getAuthEpoch() === requestEpoch &&
     cacheGeneration === requestGeneration;
   const onUnauthorized = () => {
     if (isCurrent()) {
-      selfTriggeredUnauthorized = true;
       reportUnauthorizedStatus(401);
+      selfUnauthorizedGeneration = cacheGeneration;
     }
   };
   return {
     isCurrent,
     onUnauthorized,
     requestGeneration,
-    didSelfTriggerUnauthorized: () => selfTriggeredUnauthorized,
+    isSelfUnauthorized: () =>
+      !signal?.aborted &&
+      selfUnauthorizedGeneration !== null &&
+      getAuthEpoch() === requestEpoch &&
+      cacheGeneration === selfUnauthorizedGeneration,
   };
 }
 
@@ -229,7 +239,7 @@ export async function fetchGlobalAgents(
 ): Promise<AgentResult<AgentsListResponse>> {
   const requestEpoch = getAuthEpoch();
   const requestScope = tokenScope(getServeToken());
-  const { isCurrent, onUnauthorized, didSelfTriggerUnauthorized } = epochGuards(
+  const { isCurrent, onUnauthorized, isSelfUnauthorized } = epochGuards(
     requestEpoch,
     signal,
   );
@@ -238,6 +248,22 @@ export async function fetchGlobalAgents(
   }
   const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   recordReadStart();
+  let settled = false;
+  const settleCancel = () => {
+    if (settled) return;
+    settled = true;
+    recordReadCancel();
+  };
+  const settleSuccess = (elapsedMs: number) => {
+    if (settled) return;
+    settled = true;
+    recordReadSuccess(elapsedMs);
+  };
+  const settleFailure = (err: string) => {
+    if (settled) return;
+    settled = true;
+    recordReadFailure(err);
+  };
   try {
     const result = await fetchAgentsWithFetch(browserFetch, apiHeaders(), includeAll, {
       signal,
@@ -247,12 +273,12 @@ export async function fetchGlobalAgents(
     });
     const elapsed =
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
-    if (!isCurrent() && !(didSelfTriggerUnauthorized() && !result.ok)) {
-      recordReadCancel();
+    if (!isCurrent() && !(isSelfUnauthorized() && !result.ok)) {
+      settleCancel();
       throw new DOMException("The operation was aborted.", "AbortError");
     }
     if (result.ok) {
-      recordReadSuccess(elapsed);
+      settleSuccess(elapsed);
       if (!includeAll) {
         latestGlobalAgents = result.data;
         hydratedAgentsScope = requestScope;
@@ -266,14 +292,14 @@ export async function fetchGlobalAgents(
         );
       }
     } else {
-      recordReadFailure(result.error.kind);
+      settleFailure(result.error.kind);
     }
     return result;
   } catch (cause) {
-    if (isAbortError(cause) || (!isCurrent() && !didSelfTriggerUnauthorized())) {
-      recordReadCancel();
+    if (isAbortError(cause) || (!isCurrent() && !isSelfUnauthorized())) {
+      settleCancel();
     } else {
-      recordReadFailure(cause instanceof Error ? cause.message : String(cause));
+      settleFailure(cause instanceof Error ? cause.message : String(cause));
     }
     throw cause;
   }
@@ -569,9 +595,6 @@ export async function postGlobalAgentAttachTicket(
   if (!isCurrent()) {
     throw new DOMException("The operation was aborted.", "AbortError");
   }
-  if (res.status === 401) {
-    onUnauthorized();
-  }
   if (!res.ok) {
     let detail = "";
     try {
@@ -583,6 +606,9 @@ export async function postGlobalAgentAttachTicket(
     }
     if (!isCurrent()) {
       throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    if (res.status === 401) {
+      onUnauthorized();
     }
     throw new AttachTicketHttpError(
       res.status,

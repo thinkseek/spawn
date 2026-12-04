@@ -7,6 +7,7 @@ import {
   fetchAuthSession,
   fetchOverview,
   fetchSessionTail,
+  getAuthEpoch,
   getInitialTokenProblem,
   getServeToken,
   live,
@@ -15,6 +16,7 @@ import {
   peekAttention,
   peekOverview,
   probeAuth,
+  reportUnauthorizedStatus,
   setServeToken,
   subscribeAuthEpoch,
   subscribeAuthSync,
@@ -27,7 +29,7 @@ import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
-import { isDeviceTokenFormat, sessionRoleFromAuthSession } from "./deviceAuth";
+import { isDeviceTokenFormat, sessionRoleForVerifiedSession } from "./deviceAuth";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   authStateFromProbe,
@@ -430,6 +432,7 @@ function DashboardShell({
         const { state: sseState, error: sseError } = signal.status;
         if (sseState === "unauthorized") {
           updateSseLinkState("offline", sseError ?? "HTTP 401");
+          reportUnauthorizedStatus(401);
           onUnauthorized();
           return;
         }
@@ -516,7 +519,10 @@ function DashboardShell({
   // it while Sessions shows (`#/sessions/<id>`).
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
-  const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
+  const [authSessionState, setAuthSessionState] = useState<{
+    epoch: number;
+    info: AuthSessionInfo;
+  } | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const [masterOpen, setMasterOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
@@ -525,7 +531,10 @@ function DashboardShell({
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const bump = () => setSessionRefreshSeq((n) => n + 1);
+    const bump = () => {
+      setAuthSessionState(null);
+      setSessionRefreshSeq((n) => n + 1);
+    };
     const unsubEpoch = subscribeAuthEpoch(bump);
     const unsubSync = subscribeAuthSync(bump);
     return () => {
@@ -537,10 +546,15 @@ function DashboardShell({
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    const requestEpoch = getAuthEpoch();
     const loadSession = async () => {
       const res = await fetchAuthSession(controller.signal).catch(() => null);
-      if (cancelled || controller.signal.aborted || !res || !res.ok) return;
-      setAuthSession(res.data);
+      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch) return;
+      if (!res || !res.ok) {
+        setAuthSessionState(null);
+        return;
+      }
+      setAuthSessionState({ epoch: requestEpoch, info: res.data });
 
       const currentBearer = getServeToken();
       if (
@@ -554,11 +568,19 @@ function DashboardShell({
         const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(
           () => null,
         );
-        if (cancelled || controller.signal.aborted || !bind) return;
+        if (
+          cancelled ||
+          controller.signal.aborted ||
+          getAuthEpoch() !== requestEpoch ||
+          !bind
+        ) {
+          return;
+        }
         // Only once the browser has sent the cookie back: a browser that
         // keeps none goes on with its saved device token.
         if (bind.kind === "bound") {
           setServeToken(null, { keepLive: true });
+          setAuthSessionState(null);
           setSessionRefreshSeq((n) => n + 1);
         }
       }
@@ -571,9 +593,14 @@ function DashboardShell({
     };
   }, [hasStoredToken, sessionRefreshSeq]);
 
+  const currentAuthEpoch = getAuthEpoch();
+  const authSession =
+    authSessionState !== null && authSessionState.epoch === currentAuthEpoch
+      ? authSessionState.info
+      : null;
   const tokenRole = useMemo<SessionRole>(
-    () => sessionRoleFromAuthSession(authSession, getServeToken()),
-    [authSession, hasStoredToken, sessionRefreshSeq],
+    () => sessionRoleForVerifiedSession(authSession, getServeToken()),
+    [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
   );
   const canSignOut = hasStoredToken || Boolean(authSession?.cookie_bound);
   // Only a session that may list devices reads the list ahead of a click.
@@ -845,7 +872,10 @@ function DashboardShell({
               session={authSession}
               hasStoredToken={hasStoredToken}
               onClose={() => setDevicesOpen(false)}
-              onSessionChanged={() => setSessionRefreshSeq((n) => n + 1)}
+              onSessionChanged={() => {
+                setAuthSessionState(null);
+                setSessionRefreshSeq((n) => n + 1);
+              }}
               onSignedOut={onSignOut}
             />
           </Suspense>

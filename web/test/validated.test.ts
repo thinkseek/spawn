@@ -375,3 +375,67 @@ test("malformed seeded snapshot fails closed in peek and evicts stale ETag on re
   assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"good"');
   assert.equal(val, 42);
 });
+
+test("late 304 for an evicted corrupt entry never deletes a newer valid replacement", async () => {
+  const evicted: string[] = [];
+  const seenIfNoneMatch: Array<string | undefined> = [];
+  let releaseSlow304!: (res: Response) => void;
+  let callIndex = 0;
+
+  const reads = new Validated(
+    async (_url, init) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      seenIfNoneMatch.push(headers["If-None-Match"]);
+      callIndex += 1;
+      if (callIndex === 1) {
+        return await new Promise<Response>((resolve) => {
+          releaseSlow304 = resolve;
+        });
+      }
+      if (callIndex === 2) {
+        return new Response(JSON.stringify({ n: 99 }), {
+          status: 200,
+          headers: { ETag: 'W/"good"' },
+        });
+      }
+      if (callIndex === 3) {
+        return new Response(JSON.stringify({ error: "transient error" }), { status: 500 });
+      }
+      return new Response(null, { status: 304, headers: { ETag: 'W/"good"' } });
+    },
+    {
+      onEvict: (url) => {
+        evicted.push(url);
+      },
+    },
+  );
+
+  const strictNormalize = (raw: unknown): number => {
+    if (!raw || typeof raw !== "object" || typeof (raw as { n?: unknown }).n !== "number") {
+      throw new Error("bad shape");
+    }
+    return (raw as { n: number }).n;
+  };
+
+  reads.seed("/api/hardware?window=24h", 'W/"corrupt"', { corrupt: true }, 0);
+  const readA = reads.read("/api/hardware?window=24h", strictNormalize, options());
+  await new Promise((r) => setImmediate(r));
+
+  // Concurrent Read B fetches 200 and installs valid entry W/"good".
+  const readB = await reads.read("/api/hardware?window=24h", strictNormalize, options());
+  assert.equal(readB, 99);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"good"');
+
+  // Now Read A receives 304 for its old corrupt entry, then fails its retry with 500.
+  releaseSlow304(new Response(null, { status: 304, headers: { ETag: 'W/"corrupt"' } }));
+  await assert.rejects(readA, /500 transient error/);
+
+  assert.deepEqual(evicted, [], "late 304 must never evict the newer valid replacement");
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"good"');
+  assert.equal(reads.peek("/api/hardware?window=24h", strictNormalize), 99);
+
+  // Subsequent Read C sends W/"good" and gets 99 on 304.
+  const readC = await reads.read("/api/hardware?window=24h", strictNormalize, options());
+  assert.equal(readC, 99);
+  assert.equal(seenIfNoneMatch[3], 'W/"good"');
+});

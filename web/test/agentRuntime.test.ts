@@ -138,12 +138,21 @@ import {
   type TuiSnapshot,
 } from "../src/agentRuntime.ts";
 import {
+  AttachTicketHttpError,
+} from "../src/agentAttach.ts";
+import {
   fetchGlobalAgents,
   peekGlobalAgents,
+  postGlobalAgentAttachTicket,
   sanitizeAgentsListForCache,
 } from "../src/agentRuntimeApi.ts";
-import { reportUnauthorizedStatus, setServeToken } from "../src/api.ts";
-import { resetLinkHealthForTests, getLinkHealth } from "../src/linkHealth.ts";
+import { reportUnauthorizedStatus, setServeToken, subscribeAuthSync } from "../src/api.ts";
+import {
+  getLinkHealth,
+  recordReadCancel,
+  recordReadStart,
+  resetLinkHealthForTests,
+} from "../src/linkHealth.ts";
 import { SNAPSHOT_PREFIX, tokenScope } from "../src/snapshotCache.ts";
 import { classifyTokenRole, type SessionRole } from "../src/token.ts";
 
@@ -5767,6 +5776,103 @@ test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secre
         "late 200 after 401 never writes sessionStorage",
       );
       assert.equal(getLinkHealth().inFlight, 0);
+
+      // 5. 401 clears persisted /api/agents from sessionStorage so peekGlobalAgents() is immediately null.
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ agents: [], count: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: 'W/"populated"' },
+        })) as typeof fetch;
+      const populated = await fetchGlobalAgents(false, new AbortController().signal);
+      assert.equal(populated.ok, true);
+      assert.notEqual(peekGlobalAgents(), null);
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        true,
+      );
+      reportUnauthorizedStatus(401);
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "401 removes /api/agents from sessionStorage",
+      );
+      assert.equal(peekGlobalAgents(), null, "peekGlobalAgents returns null immediately after 401");
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 6. Reset landing between getAgentJson returning and fetchGlobalAgents resuming decrements inFlight once.
+      resetLinkHealthForTests(true);
+      recordReadStart();
+      assert.equal(getLinkHealth().inFlight, 1);
+      globalThis.fetch = (async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: 'W/"race-200"' }),
+          async json() {
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                reportUnauthorizedStatus(401);
+              });
+            });
+            return { agents: [], count: 0 };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        }) as unknown as Response) as typeof fetch;
+
+      await assert.rejects(
+        fetchGlobalAgents(false, new AbortController().signal),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(
+        getLinkHealth().inFlight,
+        1,
+        "reset race during fetchGlobalAgents settlement must decrement inFlight only once",
+      );
+      recordReadCancel();
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 7. postGlobalAgentAttachTicket own 401 surfaces AttachTicketHttpError(401) and notifies unauthorized;
+      // stale 401 after token swap aborts without notifying unauthorized.
+      const unauthEvents: string[] = [];
+      const unsub = subscribeAuthSync((ev) => unauthEvents.push(ev.kind));
+      try {
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ error: "token expired" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          })) as typeof fetch;
+        await assert.rejects(
+          postGlobalAgentAttachTicket("t1"),
+          (err: unknown) =>
+            err instanceof AttachTicketHttpError && err.status === 401,
+        );
+        assert.deepEqual(unauthEvents, ["unauthorized"]);
+
+        unauthEvents.length = 0;
+        let releaseStaleAttach: (() => void) | null = null;
+        globalThis.fetch = (async () => {
+          await new Promise<void>((r) => {
+            releaseStaleAttach = r;
+          });
+          return new Response(JSON.stringify({ error: "stale 401" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }) as typeof fetch;
+        const staleAttach = postGlobalAgentAttachTicket("t1");
+        await new Promise((r) => setImmediate(r));
+        setServeToken("token-gamma");
+        releaseStaleAttach?.();
+        await assert.rejects(
+          staleAttach,
+          (err: unknown) => err instanceof Error && err.name === "AbortError",
+        );
+        assert.deepEqual(unauthEvents, [], "stale attach-ticket 401 must not emit unauthorized");
+      } finally {
+        unsub();
+      }
     } finally {
       setServeToken(null);
       resetLinkHealthForTests(true);

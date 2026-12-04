@@ -174,8 +174,10 @@ export class Validated {
         }
         return value;
       } catch {
-        this.kept.delete(url);
-        this.hooks?.onEvict?.(url);
+        if (this.kept.get(url) === kept) {
+          this.kept.delete(url);
+          this.hooks?.onEvict?.(url);
+        }
         kept = undefined;
       }
     }
@@ -198,22 +200,25 @@ export class Validated {
       // aborted, and its developer tools list every 304 as a failure.
       await response.arrayBuffer().catch(() => undefined);
       if (!stillCurrent()) throw staleReadAbort();
+      const isStillKept = () => this.kept.get(url) === kept;
       kept.freshUntilMs = 0;
       // Read again by another caller with another reading of the same
       // answer: normalize it its own way.
       if (kept.normalize === normalize) {
-        this.touch(url, kept);
+        if (isStillKept()) this.touch(url, kept);
         return kept.normalized as T;
       }
       try {
         const normalized = normalize(kept.raw);
         kept.normalized = normalized;
         kept.normalize = normalize;
-        this.touch(url, kept);
+        if (isStillKept()) this.touch(url, kept);
         return normalized;
       } catch {
-        this.kept.delete(url);
-        this.hooks?.onEvict?.(url);
+        if (isStillKept()) {
+          this.kept.delete(url);
+          this.hooks?.onEvict?.(url);
+        }
         const retryHeaders: Record<string, string> = {
           ...options.headers,
           "Cache-Control": cacheControlFor(options.signal),

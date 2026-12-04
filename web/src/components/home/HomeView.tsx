@@ -1,4 +1,5 @@
 import type { Home } from "../../homeModel";
+import { sanitizeLinkError } from "../../linkHealth";
 import { ActionRequired } from "./ActionRequired";
 import {
   AgentsNowCard,
@@ -34,6 +35,7 @@ export function HomeView({
   onShowAgents,
   onShowHardware,
 }: HomeData) {
+  const safeError = sanitizeLinkError(error);
   const openHardware =
     onShowHardware ??
     ((nodeName?: string) => {
@@ -51,7 +53,7 @@ export function HomeView({
         agents={home.agents}
         missions={home.missions}
         freshness={home.freshness}
-        error={error}
+        error={safeError}
         onShowMissions={onShowMissions}
         onShowAgents={onShowAgents}
       />
@@ -61,7 +63,7 @@ export function HomeView({
           <ActionRequired
             items={home.action_required.items}
             actCount={home.action_required.act_count}
-            error={error}
+            error={safeError}
             onOpenAgent={onOpenAgent}
           />
           <MissionCompletionCard model={home.missions} onShowMissions={onShowMissions} />

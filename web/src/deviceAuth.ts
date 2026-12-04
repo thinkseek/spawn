@@ -172,6 +172,27 @@ export function sessionRoleFromAuthSession(
   return classifyTokenRole(fallbackToken);
 }
 
+/** Fail-closed variant for live dashboard shells: only a verified `operator`
+ * session grants operator controls, preventing stale operator capabilities
+ * across token swaps or when `/api/auth/session` is pending or failing. */
+export function sessionRoleForVerifiedSession(
+  session: AuthSessionInfo | null,
+  fallbackToken: string | null,
+  nowMs = Date.now(),
+): SessionRole {
+  if (session) {
+    return sessionRoleFromAuthSession(session, fallbackToken, nowMs);
+  }
+  const tokenRole = classifyTokenRole(fallbackToken);
+  if (tokenRole.kind === "viewer") {
+    return tokenRole;
+  }
+  return {
+    kind: "viewer",
+    expiresAtMs: nowMs + TEN_YEARS_MS,
+  };
+}
+
 export function normalizeDeviceRecord(raw: unknown): DeviceTokenRecord | null {
   if (!isRecord(raw)) return null;
   const id = asString(raw.id);
