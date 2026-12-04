@@ -76,20 +76,38 @@ impl KeyCache {
         }
     }
 
+    /// Checks under the cache lock that `node_id` holds an unexpired entry
+    /// matching `boot_id`, and executes `op` while holding the lock.
+    pub fn while_authorized(&self, node_id: &str, boot_id: &str, op: impl FnOnce()) -> bool {
+        let mut entries = self.lock();
+        match entries.get(node_id) {
+            Some(entry) if entry.at.elapsed() < self.ttl && entry.cached.boot_id == boot_id => {
+                op();
+                true
+            }
+            Some(entry) if entry.at.elapsed() >= self.ttl => {
+                entries.remove(node_id);
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Remember a key verified now; when full, expired entries go first,
     /// then the oldest.
     pub fn insert(&self, node_id: &str, key: PublicKey, boot_id: &str) {
-        self.insert_with_name(node_id, key, boot_id, None);
+        let _ = self.insert_with_name(node_id, key, boot_id, None);
     }
 
-    /// Remember a key verified now together with its canonical ledger `name`.
+    /// Remember a key verified now together with its canonical ledger `name`,
+    /// evicting any previous `node_id` cached for the same canonical `name`.
     pub fn insert_with_name(
         &self,
         node_id: &str,
         key: PublicKey,
         boot_id: &str,
         node_name: Option<String>,
-    ) {
+    ) -> Vec<String> {
         let mut entries = self.lock();
         let preserved_name = node_name.or_else(|| {
             entries
@@ -97,6 +115,19 @@ impl KeyCache {
                 .filter(|entry| entry.cached.boot_id == boot_id)
                 .and_then(|entry| entry.cached.node_name.clone())
         });
+        let mut evicted_ids = Vec::new();
+        if let Some(ref canonical_name) = preserved_name {
+            entries.retain(|other_id, entry| {
+                if other_id != node_id
+                    && entry.cached.node_name.as_deref() == Some(canonical_name.as_str())
+                {
+                    evicted_ids.push(other_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if !entries.contains_key(node_id) && entries.len() >= self.cap {
             let ttl = self.ttl;
             entries.retain(|_, entry| entry.at.elapsed() < ttl);
@@ -121,6 +152,7 @@ impl KeyCache {
                 at: Instant::now(),
             },
         );
+        evicted_ids
     }
 
     /// Removes any cached public key for `node_id`.
@@ -163,5 +195,49 @@ mod tests {
         short.insert("a", key(1), "b1");
         assert!(short.get("a").is_none(), "expired");
         assert!(short.is_empty());
+    }
+
+    #[test]
+    fn insert_with_name_evicts_previous_node_id_for_same_name() {
+        let cache = KeyCache::new(Duration::from_mins(2), 16);
+        assert!(
+            cache
+                .insert_with_name("old_node", key(1), "b1", Some("orb".to_string()))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert_with_name("other_node", key(2), "b2", Some("mac24".to_string()))
+                .is_empty()
+        );
+
+        let evicted = cache.insert_with_name("new_node", key(3), "b3", Some("orb".to_string()));
+        assert_eq!(evicted, vec!["old_node".to_string()]);
+        assert!(cache.get("old_node").is_none());
+        assert_eq!(cache.get("new_node").unwrap().boot_id, "b3");
+        assert_eq!(
+            cache.get("other_node").unwrap().node_name.as_deref(),
+            Some("mac24")
+        );
+    }
+
+    #[test]
+    fn while_authorized_checks_boot_and_expiry_under_lock() {
+        let cache = KeyCache::new(Duration::from_mins(1), 8);
+        cache.insert("n1", key(1), "b1");
+        let mut ran = false;
+        assert!(cache.while_authorized("n1", "b1", || ran = true));
+        assert!(ran);
+
+        let mut wrong_boot = false;
+        assert!(!cache.while_authorized("n1", "b2", || wrong_boot = true));
+        assert!(!wrong_boot);
+
+        let expired = KeyCache::new(Duration::ZERO, 8);
+        expired.insert("n2", key(2), "b1");
+        let mut ran_expired = false;
+        assert!(!expired.while_authorized("n2", "b1", || ran_expired = true));
+        assert!(!ran_expired);
+        assert!(expired.is_empty());
     }
 }
