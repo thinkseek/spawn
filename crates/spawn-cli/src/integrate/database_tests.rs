@@ -1626,17 +1626,37 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     let main = source_main(&source);
     let mission = db.gated_mission(&source, &scenarios);
     let task = db.reported_task(mission, "w");
+    let silent = super::SilentRepeatTracker::new();
+    let backoff = std::time::Duration::from_mins(5);
 
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        Err("fetch the pushed branch: no such repository".to_string())
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        || Err("fetch the pushed branch: no such repository".to_string()),
+    );
     assert!(verdicts(&db, task).is_empty(), "an error is no verdict");
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        panic!("a bug in the judging")
-    });
-    super::judged_or_aborted(&db.store, &ready_task(&db, task), &main, mission, || {
-        panic!("another bug, {}", "formatted")
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        || panic!("a bug in the judging"),
+    );
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        backoff,
+        || panic!("another bug, {}", "formatted"),
+    );
     assert_eq!(verdicts(&db, task), vec!["aborted", "aborted"]);
     let reasons: Vec<String> = db
         .admin()
@@ -1656,7 +1676,7 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
 
     // One that recorded its verdict, then failed: no abort on top.
     let judged = ready_task(&db, task);
-    super::judged_or_aborted(&db.store, &judged, &main, mission, || {
+    super::judged_or_aborted(&db.store, &judged, &main, mission, &silent, backoff, || {
         db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
                           "verdict": "stale", "reason": "behind"}));
         db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
@@ -1672,9 +1692,15 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     // halt the mission.
     let other = db.reported_task(mission, "x");
     for _ in 0..3 {
-        super::judged_or_aborted(&db.store, &ready_task(&db, other), &main, mission, || {
-            panic!("again")
-        });
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, other),
+            &main,
+            mission,
+            &silent,
+            backoff,
+            || panic!("again"),
+        );
     }
     assert_eq!(verdicts(&db, other), vec!["aborted"; 3]);
     integrator.pass_on(&db.store).expect("a pass");
@@ -2835,6 +2861,308 @@ fn a_reaped_gate_without_an_original_outcome_records_an_abort() {
     assert_eq!(control_records(&db, "task.gated").len(), 3);
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 3, pin for the ordinary scheduler path (measured
+/// loop 3: task 19 carried `backoff_ms 3600000` with `host_faults` rising
+/// to 279 while records arrived 60-90 s apart). With a recorded one-hour
+/// backoff and the large folded fault count, the ready loop's `backs_off`
+/// guard must skip the task on every pass: no gate starts, no judging slot
+/// is taken and no new verdict is recorded before `due_ms`. The wait is
+/// computed from the database clock and the folded `due_ms`, independent
+/// of the fault count, so this pins the count-independent arithmetic.
+#[test]
+fn a_large_host_fault_backoff_is_pinned_until_its_due_time() {
+    let marks = fresh_marks("spawn-host-due-pin");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("host-due-pin", &gate);
+    let db = Db::new("host_due_pin");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    // The observed production state: a host-fault record carrying the
+    // capped one-hour backoff (the store injects `due_ms` as its append
+    // time plus `backoff_ms`), then the folded run advanced to 279 faults.
+    db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                      "verdict": "host_fault", "evidence": "cannot_judge",
+                      "scenario": "integrator-silent-repeat",
+                      "reason": "the same non-verdict failure was bounded",
+                      "host_faults": 279, "backoff_ms": 3_600_000,
+                      "escalate": true, "base": source_main(&source)}));
+    db.admin()
+        .execute(
+            "update mission_missions set gate_host_faults = 279 where id = $1",
+            &[&mission],
+        )
+        .expect("seed the large fault count");
+    let gated = gated(&db, mission);
+    assert_eq!(
+        (gated.gate_host_faults, gated.gate_host_task),
+        (279, Some(task)),
+        "the fold carries the large run"
+    );
+    let now = gated
+        .now_ms
+        .expect("the gated projection carries the db clock");
+    let wait = super::host_wait(&gated, task, now)
+        .expect("the one-hour backoff is live from the folded due time");
+    assert!(
+        wait.as_secs() >= 3_599,
+        "about an hour must remain, got {wait:?}"
+    );
+    for _ in 0..3 {
+        integrator.pass_on(&db.store).expect("a held pass");
+        integrator.settle();
+    }
+    assert!(started(&marks).is_empty(), "no gate starts before due_ms");
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "the backed-off task takes no judging slot"
+    );
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "only the seeded host-fault record exists"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 3, the restart/adoption bypass: a leftover judging
+/// an earlier integrator left is adopted without any due check on the base,
+/// so a restarted integrator re-attaches its gate for a task whose recorded
+/// host fault is still inside its one-hour backoff. That is the path behind
+/// task 19's 60-90 s records despite `backoff_ms 3600000`. The adopter must
+/// run the same `backs_off` guard as the ready loop, abandon the leftover
+/// gate, and leave the task to the durable fold-backed wait.
+#[test]
+fn a_left_gate_is_not_adopted_while_its_host_fault_backoff_is_due() {
+    let marks = fresh_marks("spawn-adopt-due-pin");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("adopt-due-pin", &gate);
+    let db = Db::new("adopt_due_pin");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    let pushed = push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                      "verdict": "host_fault", "evidence": "cannot_judge",
+                      "scenario": "integrator-silent-repeat",
+                      "reason": "the same non-verdict failure was bounded",
+                      "host_faults": 279, "backoff_ms": 3_600_000,
+                      "escalate": true, "base": source_main(&source)}));
+    db.admin()
+        .execute(
+            "update mission_missions set gate_host_faults = 279 where id = $1",
+            &[&mission],
+        )
+        .expect("seed the large fault count");
+    let left = left_judging(
+        &base.join("host"),
+        &db,
+        mission,
+        task,
+        &source,
+        &pushed,
+        true,
+    );
+    integrator
+        .pass_on(&db.store)
+        .expect("the pass that would adopt the leftover gate");
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "the due backoff refuses adoption and keeps the slot free"
+    );
+    assert!(!left.exists(), "the leftover judging is abandoned");
+    assert!(started(&marks).is_empty(), "the leftover gate never runs");
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "adoption records no new verdict while held"
+    );
+    // A second pass finds nothing left to adopt and still starts no gate.
+    integrator.pass_on(&db.store).expect("a second held pass");
+    integrator.settle();
+    assert!(started(&marks).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// Watchdog-1204 item 1: the measured loop 1 printed the same
+/// `workspace unavailable: commit … missing from D6 RefLedger` error 2,748
+/// times with no record and no alert. Three identical non-verdict failures
+/// through `judged_or_aborted` must be bounded by ONE existing-path
+/// `task.gated host_fault` record (evidence `cannot_judge`, scenario
+/// `integrator-silent-repeat`) carrying the next fault count and its
+/// backoff; the fold then holds the task's slot until due, and further
+/// passes start no gate and write no more records while held.
+#[test]
+#[allow(clippy::too_many_lines)] // one ordered repeat/bound scenario: two shown failures, the bound record, fold/backoff, slot release
+fn three_identical_silent_judging_failures_are_bounded_with_one_host_fault() {
+    let marks = fresh_marks("spawn-silent-bound");
+    let gate = format!(
+        "echo started >>'{}/started'\n\
+         printf '{{\"verdict\":\"accepted\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.to_string_lossy()
+    );
+    let (base, source, scenarios, integrator) = world("silent-bound", &gate);
+    let db = Db::new("silent_bound");
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    push_work(&base, &source, &agent_of(&db, mission, task), "work.txt");
+    let main = source_main(&source);
+    let silent = super::SilentRepeatTracker::new();
+    let error = "workspace unavailable: commit 11a2ee73c369 missing from D6 RefLedger";
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        || Err(error.to_string()),
+    );
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        || Err(error.to_string()),
+    );
+    assert!(
+        control_records(&db, "task.gated").is_empty(),
+        "the first two identical failures stay the shown-only no-verdict path"
+    );
+    assert!(verdicts(&db, task).is_empty());
+
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, task),
+        &main,
+        mission,
+        &silent,
+        std::time::Duration::from_mins(5),
+        || Err(error.to_string()),
+    );
+    let records = control_records(&db, "task.gated");
+    assert_eq!(
+        records.len(),
+        1,
+        "the third identical failure records one bound verdict"
+    );
+    let record = &records[0];
+    assert_eq!(record["type"], "task.gated");
+    assert_eq!(record["id"], task);
+    assert_eq!(record["revision"], 0);
+    assert_eq!(record["base"], main);
+    assert_eq!(record["verdict"], "host_fault");
+    assert_eq!(record["evidence"], "cannot_judge");
+    assert_eq!(record["scenario"], "integrator-silent-repeat");
+    assert_eq!(
+        record["host_faults"], 1,
+        "the mission's first fault in the run"
+    );
+    assert_eq!(
+        record["backoff_ms"], 300_000,
+        "one base backoff (300 s) for fault 1"
+    );
+    assert_eq!(record["escalate"], false);
+    let reason = record["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("11a2ee73c369"),
+        "the exact repeated error is quoted: {reason}"
+    );
+    assert!(
+        reason.contains("repeated 3 times"),
+        "the bound count is named: {reason}"
+    );
+
+    // The existing fold/backoff machinery now owns the release: the
+    // projection carries the run and a live ~5 min wait for this task.
+    let gated = gated(&db, mission);
+    assert_eq!(
+        (gated.gate_host_faults, gated.gate_host_task),
+        (1, Some(task))
+    );
+    let now = gated
+        .now_ms
+        .expect("the gated projection carries the db clock");
+    let wait = super::host_wait(&gated, task, now)
+        .expect("the bound record's backoff is live from the folded due time");
+    assert!(
+        wait.as_secs() >= 299,
+        "about 300 s must remain, got {wait:?}"
+    );
+
+    // The task stops occupying the source's judging slot: passes run the
+    // ready/adoption guards, start no gate, and record nothing new.
+    for _ in 0..2 {
+        integrator
+            .pass_on(&db.store)
+            .expect("a pass after the bound");
+        integrator.settle();
+    }
+    assert!(
+        started(&marks).is_empty(),
+        "the bounded task is held by its backoff"
+    );
+    assert_eq!(
+        integrator.running.borrow().len(),
+        0,
+        "no judging slot is taken"
+    );
+    assert_eq!(
+        control_records(&db, "task.gated").len(),
+        1,
+        "the held task writes no further verdict before due"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&marks);
+}
+
+/// The tracker's streak semantics: identical `(revision, reason)` counts
+/// up to the bound; a changed reason or revision starts a fresh episode;
+/// tasks are independent; `reset` (after success or a taken bound) clears.
+#[test]
+fn silent_repeat_tracker_counts_identical_streak_and_resets() {
+    let tracker = super::SilentRepeatTracker::new();
+    assert_eq!(tracker.note(7, 0, "same error"), 1);
+    assert_eq!(tracker.note(7, 0, "same error"), 2);
+    assert_eq!(tracker.note(7, 0, "same error"), 3);
+    assert_eq!(
+        tracker.note(7, 0, "a different error"),
+        1,
+        "a new reason restarts"
+    );
+    assert_eq!(tracker.note(7, 0, "a different error"), 2);
+    assert_eq!(
+        tracker.note(7, 1, "a different error"),
+        1,
+        "a new revision restarts"
+    );
+    assert_eq!(
+        tracker.note(8, 0, "same error"),
+        1,
+        "another task has its own episode"
+    );
+    tracker.reset(7);
+    assert_eq!(
+        tracker.note(7, 1, "a different error"),
+        1,
+        "reset clears the episode"
+    );
 }
 
 /// A judging an earlier integrator left, made by hand as it leaves one:
@@ -7272,10 +7600,17 @@ fn a_judging_that_panics_after_main_moved_is_stale() {
     let task = db.reported_task(mission, "w");
     let m1 = main_moves(&base, &source, "main.txt");
     db.store.source_moved(&source, &m0, &m1).expect("moved");
+    let silent = super::SilentRepeatTracker::new();
     for _ in 0..3 {
-        super::judged_or_aborted(&db.store, &ready_task(&db, task), &m0, mission, || {
-            panic!("a bug in the judging")
-        });
+        super::judged_or_aborted(
+            &db.store,
+            &ready_task(&db, task),
+            &m0,
+            mission,
+            &silent,
+            std::time::Duration::from_mins(5),
+            || panic!("a bug in the judging"),
+        );
     }
     assert_eq!(verdicts(&db, task), vec!["stale"; 3]);
     let (record, _, _) = last_verdict(&db);
@@ -7336,9 +7671,15 @@ fn a_verdict_whose_main_cannot_be_read_is_recorded_as_found_with_main_read() {
     // A judging that panics while the source is away: aborted, as
     // before, and it says main was not read.
     let other = db.reported_task(mission, "x");
-    super::judged_or_aborted(&db.store, &ready_task(&db, other), &m0, mission, || {
-        panic!("a bug in the judging")
-    });
+    super::judged_or_aborted(
+        &db.store,
+        &ready_task(&db, other),
+        &m0,
+        mission,
+        &super::SilentRepeatTracker::new(),
+        std::time::Duration::from_mins(5),
+        || panic!("a bug in the judging"),
+    );
     let (record, _, _) = last_verdict(&db);
     assert_eq!(record["verdict"], "aborted", "{record}");
     assert!(record["main_read"].is_string(), "{record}");
