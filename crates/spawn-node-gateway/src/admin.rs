@@ -663,7 +663,17 @@ impl Admin {
                 cols,
                 rows,
             } => self.handle_terminal_attach(
-                bridge, request, method, len, node, local, scope, cols, rows,
+                bridge,
+                request,
+                method,
+                len,
+                &TerminalAttachParams {
+                    node,
+                    local,
+                    scope,
+                    cols,
+                    rows,
+                },
             ),
         }
     }
@@ -724,19 +734,21 @@ impl Admin {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_terminal_attach(
         &self,
         bridge: &Arc<TerminalBridge>,
         request: &Request<'_>,
         method: &str,
         len: Option<u64>,
-        node: &str,
-        local: &str,
-        scope: BridgeScope,
-        cols: u16,
-        rows: u16,
+        attach: &TerminalAttachParams<'_>,
     ) -> HandleOutcome {
+        let TerminalAttachParams {
+            node,
+            local,
+            scope,
+            cols,
+            rows,
+        } = *attach;
         if method != "GET" {
             return HandleOutcome::Response(error(405, "method_not_allowed"));
         }
@@ -1245,6 +1257,15 @@ enum TerminalAdminRoute<'a> {
         cols: u16,
         rows: u16,
     },
+}
+
+#[derive(Clone, Copy)]
+struct TerminalAttachParams<'a> {
+    node: &'a str,
+    local: &'a str,
+    scope: BridgeScope,
+    cols: u16,
+    rows: u16,
 }
 
 fn parse_scope_query(query: &str) -> Result<BridgeScope, ()> {

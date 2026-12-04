@@ -1172,6 +1172,19 @@ impl GatewayBridgeClient {
                 "remote snapshot failed structural validation".to_string(),
             ));
         }
+        if scope == DiscoveryScope::SpawnManagedOnly
+            && !matches!(
+                raw.origin,
+                spawn_core::tui::TerminalOrigin::SpawnManaged { .. }
+            )
+        {
+            return Err((
+                403,
+                format!(
+                    "forbidden: read-only viewer cannot access external terminal {node}/{local}"
+                ),
+            ));
+        }
         let canonical = format!("{node}/{}", raw.local);
         let osc_json = raw
             .osc_status
@@ -9519,6 +9532,59 @@ mod tests {
         );
         drop(upstream);
         ws_client_thread.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gateway_bridge_client_snapshot_rejects_external_under_spawn_managed_only() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "bridge-client-scope-token-0123456789";
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut raw = [0u8; 4096];
+                let _ = sock.read(&mut raw);
+                let snap = spawn_node_proto::terminal_bridge::RemoteRawSnapshot {
+                    local: "ext1".to_string(),
+                    origin: spawn_core::tui::TerminalOrigin::External,
+                    state: spawn_core::tui::TerminalLiveState::Live { pid: Some(77) },
+                    cols: 80,
+                    rows: 24,
+                    title: None,
+                    raw_vt: Some("external-secret\x1b[?9001l".to_string()),
+                    raw_text: None,
+                    how: None,
+                    complete: true,
+                    why: None,
+                    osc_status: None,
+                    agent: None,
+                    agent_status: spawn_core::port::AgentStatus::Unknown,
+                    turn: 1,
+                };
+                write_mock_admin_json(&mut sock, &serde_json::to_vec(&snap).unwrap());
+            }
+        });
+
+        let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new(token),
+        })
+        .unwrap();
+
+        let (status, _) = client
+            .snapshot("orb", "ext1", DiscoveryScope::SpawnManagedOnly)
+            .unwrap_err();
+        assert_eq!(status, 403);
+
+        let full = client.snapshot("orb", "ext1", DiscoveryScope::All).unwrap();
+        assert_eq!(full.address(), "orb/ext1");
+
         server.join().unwrap();
     }
 }

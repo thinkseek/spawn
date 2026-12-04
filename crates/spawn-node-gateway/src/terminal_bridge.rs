@@ -19,12 +19,12 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha1::{Digest as _, Sha1};
 use spawn_core::tui::{DiscoveredTerminal, TerminalOrigin};
 use spawn_node_proto::terminal_bridge::{
-    BINARY_FRAME_VERSION, BridgeAttachClose, BridgeAttachCredit, BridgeAttachOpen,
-    BridgeAttachReady, BridgeFrame, BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest,
-    BridgeRpcResult, BridgeScope, BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_BRIDGE_WS_PAYLOAD,
-    NodeTerminalSummary, RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE,
-    decode_binary_frame, encode_bridge_frame, is_safe_local_terminal, is_safe_node_name,
-    is_safe_stream_id, parse_bridge_frame,
+    BridgeAttachClose, BridgeAttachCredit, BridgeAttachOpen, BridgeAttachReady, BridgeFrame,
+    BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest, BridgeRpcResult, BridgeScope,
+    BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_BRIDGE_WS_PAYLOAD, NodeTerminalSummary,
+    RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE, decode_binary_frame,
+    encode_bridge_frame, is_safe_local_terminal, is_safe_node_name, is_safe_stream_id,
+    parse_bridge_frame,
 };
 
 use crate::http::BridgeSocket;
@@ -324,6 +324,7 @@ struct NodeSession {
     node_name: String,
     cmd_tx: mpsc::Sender<SessionCmd>,
     wake_tx: Mutex<UnixStream>,
+    write_mu: Mutex<()>,
     stop: AtomicBool,
 }
 
@@ -336,6 +337,13 @@ impl NodeSession {
             let _ = tx.write(&[1]);
         }
         true
+    }
+
+    fn terminate(&self, cmd: SessionCmd) {
+        self.stop.store(true, Ordering::Release);
+        let guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        self.send_cmd(cmd);
     }
 }
 
@@ -354,6 +362,12 @@ struct BridgeRegistry {
 
 type UpgradeReplayMap = HashMap<(String, String), (u64, u64, Instant)>;
 
+enum BridgeAuth {
+    None,
+    KeyCache(Arc<crate::cache::KeyCache>),
+    Callback(SessionAuthorizer),
+}
+
 struct BridgeInner {
     next_id: AtomicU64,
     draining: AtomicBool,
@@ -362,7 +376,7 @@ struct BridgeInner {
     max_replay_entries: usize,
     waiters: Mutex<HashMap<(u64, String), mpsc::Sender<WaiterAnswer>>>,
     threads: Mutex<Vec<(u64, JoinHandle<()>)>>,
-    authorizer: Option<SessionAuthorizer>,
+    auth: BridgeAuth,
 }
 
 impl BridgeInner {
@@ -372,9 +386,13 @@ impl BridgeInner {
     }
 
     fn is_session_authorized(&self, node_id: &str, boot_id: &str) -> bool {
-        self.authorizer
-            .as_ref()
-            .is_none_or(|check| check(node_id, boot_id))
+        match &self.auth {
+            BridgeAuth::None => true,
+            BridgeAuth::KeyCache(keys) => keys
+                .get(node_id)
+                .is_some_and(|cached| cached.boot_id == boot_id),
+            BridgeAuth::Callback(check) => check(node_id, boot_id),
+        }
     }
 
     fn current_session(&self, node_name: &str) -> Option<Arc<NodeSession>> {
@@ -386,8 +404,7 @@ impl BridgeInner {
             .get(node_name)
             .cloned()?;
         if !self.is_session_authorized(&sess.node_id, &sess.boot_id) {
-            sess.stop.store(true, Ordering::Relaxed);
-            sess.send_cmd(SessionCmd::Revoke);
+            sess.terminate(SessionCmd::Revoke);
             return None;
         }
         Some(sess)
@@ -488,13 +505,20 @@ impl Default for TerminalBridge {
 impl TerminalBridge {
     /// Creates an empty terminal bridge manager without external key-cache authorization.
     pub fn new() -> Self {
-        Self::build(None, MAX_UPGRADE_REPLAY_ENTRIES)
+        Self::build(BridgeAuth::None, MAX_UPGRADE_REPLAY_ENTRIES)
     }
 
     /// Creates a terminal bridge manager whose live sessions and upgrade
     /// admissions enforce continuous authorization via `authorizer`.
     pub fn with_authorizer(authorizer: SessionAuthorizer) -> Self {
-        Self::build(Some(authorizer), MAX_UPGRADE_REPLAY_ENTRIES)
+        Self::build(BridgeAuth::Callback(authorizer), MAX_UPGRADE_REPLAY_ENTRIES)
+    }
+
+    /// Creates a terminal bridge manager backed directly by the gateway's
+    /// [`crate::cache::KeyCache`] so authorization checks and socket writes
+    /// serialize cleanly with key eviction and re-enrollment.
+    pub fn with_key_cache(keys: Arc<crate::cache::KeyCache>) -> Self {
+        Self::build(BridgeAuth::KeyCache(keys), MAX_UPGRADE_REPLAY_ENTRIES)
     }
 
     #[cfg(test)]
@@ -502,10 +526,11 @@ impl TerminalBridge {
         authorizer: Option<SessionAuthorizer>,
         max_replay_entries: usize,
     ) -> Self {
-        Self::build(authorizer, max_replay_entries.max(1))
+        let auth = authorizer.map_or(BridgeAuth::None, BridgeAuth::Callback);
+        Self::build(auth, max_replay_entries.max(1))
     }
 
-    fn build(authorizer: Option<SessionAuthorizer>, max_replay_entries: usize) -> Self {
+    fn build(auth: BridgeAuth, max_replay_entries: usize) -> Self {
         Self {
             inner: Arc::new(BridgeInner {
                 next_id: AtomicU64::new(1),
@@ -515,7 +540,7 @@ impl TerminalBridge {
                 max_replay_entries: max_replay_entries.max(1),
                 waiters: Mutex::new(HashMap::new()),
                 threads: Mutex::new(Vec::new()),
-                authorizer,
+                auth,
             }),
         }
     }
@@ -600,9 +625,6 @@ impl TerminalBridge {
             .last_upgrade_seq
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self.inner.is_session_authorized(node_id, boot_id) {
-            return None;
-        }
         if let Some(adm) = admission {
             let key = (node_id.to_string(), boot_id.to_string());
             let is_latest = upgrade_guard
@@ -614,45 +636,66 @@ impl TerminalBridge {
                 return None;
             }
         }
-        let mut reg = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.inner.draining.load(Ordering::Acquire) {
-            return None;
-        }
-        let old_name = reg
-            .name_by_node_id
-            .insert(node_id.to_string(), node_name.to_string());
-        let mut prev = Vec::new();
-        let displace = |reg: &mut BridgeRegistry, old: Arc<NodeSession>, expected_name: &str| {
-            if old.node_id != node_id
-                && reg
-                    .name_by_node_id
-                    .get(&old.node_id)
-                    .is_some_and(|n| n == expected_name)
+        let install_into_registry = || -> Option<Vec<Arc<NodeSession>>> {
+            let mut reg = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.inner.draining.load(Ordering::Acquire) {
+                return None;
+            }
+            let old_name = reg
+                .name_by_node_id
+                .insert(node_id.to_string(), node_name.to_string());
+            let mut prev = Vec::new();
+            let displace =
+                |reg: &mut BridgeRegistry, old: Arc<NodeSession>, expected_name: &str| {
+                    if old.node_id != node_id
+                        && reg
+                            .name_by_node_id
+                            .get(&old.node_id)
+                            .is_some_and(|n| n == expected_name)
+                    {
+                        reg.name_by_node_id.remove(&old.node_id);
+                    }
+                    old
+                };
+            if let Some(old) = reg
+                .sessions_by_name
+                .insert(node_name.to_string(), Arc::clone(session))
             {
-                reg.name_by_node_id.remove(&old.node_id);
+                prev.push(displace(&mut reg, old, node_name));
             }
-            old
+            reg.inventories.remove(node_name);
+            if let Some(prev_name) = old_name
+                && prev_name != node_name
+            {
+                reg.inventories.remove(&prev_name);
+                if let Some(old) = reg.sessions_by_name.remove(&prev_name) {
+                    prev.push(displace(&mut reg, old, &prev_name));
+                }
+            }
+            Some(prev)
         };
-        if let Some(old) = reg
-            .sessions_by_name
-            .insert(node_name.to_string(), Arc::clone(session))
-        {
-            prev.push(displace(&mut reg, old, node_name));
-        }
-        reg.inventories.remove(node_name);
-        if let Some(prev_name) = old_name
-            && prev_name != node_name
-        {
-            reg.inventories.remove(&prev_name);
-            if let Some(old) = reg.sessions_by_name.remove(&prev_name) {
-                prev.push(displace(&mut reg, old, &prev_name));
+        let installed = match &self.inner.auth {
+            BridgeAuth::KeyCache(keys) => {
+                let mut res = None;
+                let authorized = keys.while_authorized(node_id, boot_id, || {
+                    res = install_into_registry();
+                });
+                if authorized { res } else { None }
             }
-        }
-        Some(prev)
+            BridgeAuth::Callback(check) => {
+                if !check(node_id, boot_id) {
+                    return None;
+                }
+                install_into_registry()
+            }
+            BridgeAuth::None => install_into_registry(),
+        };
+        drop(upgrade_guard);
+        installed
     }
 
     fn attach_node_inner(
@@ -688,6 +731,7 @@ impl TerminalBridge {
             node_name: node_name.to_string(),
             cmd_tx,
             wake_tx: Mutex::new(wake_tx),
+            write_mu: Mutex::new(()),
             stop: AtomicBool::new(false),
         });
 
@@ -698,8 +742,7 @@ impl TerminalBridge {
             return;
         };
         for old in displaced {
-            old.stop.store(true, Ordering::Relaxed);
-            old.send_cmd(SessionCmd::Shutdown);
+            old.terminate(SessionCmd::Shutdown);
         }
 
         let inner = Arc::clone(&self.inner);
@@ -752,8 +795,39 @@ impl TerminalBridge {
             }
         };
         if let Some(session) = evicted {
-            session.stop.store(true, Ordering::Relaxed);
-            session.send_cmd(SessionCmd::Revoke);
+            session.terminate(SessionCmd::Revoke);
+        }
+    }
+
+    /// Evicts any active bridge session currently registered under `node_name`
+    /// if its `node_id` differs from `keep_node_id`.
+    pub fn evict_node_name_if_other(&self, node_name: &str, keep_node_id: &str) {
+        let evicted = {
+            let mut reg = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(cur) = reg.sessions_by_name.get(node_name) else {
+                return;
+            };
+            if cur.node_id == keep_node_id {
+                return;
+            }
+            reg.inventories.remove(node_name);
+            let removed = reg.sessions_by_name.remove(node_name);
+            if let Some(ref s) = removed
+                && reg
+                    .name_by_node_id
+                    .get(&s.node_id)
+                    .is_some_and(|n| n == node_name)
+            {
+                reg.name_by_node_id.remove(&s.node_id);
+            }
+            removed
+        };
+        if let Some(session) = evicted {
+            session.terminate(SessionCmd::Revoke);
         }
     }
 
@@ -777,8 +851,7 @@ impl TerminalBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         for session in sessions {
-            session.stop.store(true, Ordering::Relaxed);
-            session.send_cmd(SessionCmd::Shutdown);
+            session.terminate(SessionCmd::Shutdown);
         }
         let dropped_waiters: Vec<mpsc::Sender<WaiterAnswer>> = self
             .inner
@@ -1009,7 +1082,21 @@ impl TerminalBridge {
             scope,
         });
         match self.dispatch_request(node_name, &id, frame, timeout)? {
-            WaiterAnswer::Snapshot(res) => res.map(|boxed| *boxed),
+            WaiterAnswer::Snapshot(res) => {
+                let snap = res.map(|boxed| *boxed)?;
+                if scope == BridgeScope::SpawnManagedOnly
+                    && !matches!(snap.origin, TerminalOrigin::SpawnManaged { .. })
+                {
+                    return Err(BridgeRpcError {
+                        status: 403,
+                        kind: "forbidden_external".to_string(),
+                        message: format!(
+                            "forbidden: read-only viewer cannot access external terminal {node_name}/{local}"
+                        ),
+                    });
+                }
+                Ok(snap)
+            }
             WaiterAnswer::Rpc(Err(err)) | WaiterAnswer::Attach(Err(err)) => Err(err),
             _ => Err(BridgeRpcError {
                 status: 502,
@@ -1199,6 +1286,15 @@ impl RelayStream {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum WsWriteOutcome {
+    Wrote(usize),
+    WouldBlock,
+    Displaced,
+    Unauthorized,
+    IoError,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WsReadStatus {
     Open,
     Eof,
@@ -1237,23 +1333,125 @@ impl NodeLoopState {
         }
     }
 
+    fn write_raw_socket(ws_sock: &mut dyn BridgeSocket, slice: &[u8]) -> WsWriteOutcome {
+        match ws_sock.write(slice) {
+            Ok(0) => WsWriteOutcome::IoError,
+            Ok(n) => WsWriteOutcome::Wrote(n),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => WsWriteOutcome::WouldBlock,
+            Err(_) => WsWriteOutcome::IoError,
+        }
+    }
+
+    fn write_ws_slice_authorized(
+        inner: &Arc<BridgeInner>,
+        session: &Arc<NodeSession>,
+        ws_sock: &mut dyn BridgeSocket,
+        abort_tx: bool,
+        slice: &[u8],
+        require_current: bool,
+    ) -> WsWriteOutcome {
+        let _write_guard = session
+            .write_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if abort_tx {
+            return WsWriteOutcome::Unauthorized;
+        }
+        let mut check_current_and_write = || {
+            if require_current {
+                let is_stopped = session.stop.load(Ordering::Acquire);
+                let is_current = !is_stopped
+                    && inner
+                        .registry
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .sessions_by_name
+                        .get(&session.node_name)
+                        .is_some_and(|cur| cur.session_id == session.session_id);
+                if !is_current {
+                    return WsWriteOutcome::Displaced;
+                }
+            }
+            Self::write_raw_socket(ws_sock, slice)
+        };
+        match &inner.auth {
+            BridgeAuth::KeyCache(keys) => {
+                let mut outcome = WsWriteOutcome::Unauthorized;
+                let ok = keys.while_authorized(&session.node_id, &session.boot_id, || {
+                    outcome = check_current_and_write();
+                });
+                if ok {
+                    outcome
+                } else {
+                    WsWriteOutcome::Unauthorized
+                }
+            }
+            BridgeAuth::None => check_current_and_write(),
+            BridgeAuth::Callback(check) => {
+                if !check(&session.node_id, &session.boot_id) {
+                    return WsWriteOutcome::Unauthorized;
+                }
+                check_current_and_write()
+            }
+        }
+    }
+
     fn flush_ws(&mut self) -> bool {
         while !self.ws_tx.is_empty() {
-            if self.abort_tx || !self.check_authorized() {
-                self.ws_tx.clear();
-                return false;
-            }
-            let (slice, _) = self.ws_tx.as_slices();
-            match self.ws_sock.write(slice) {
-                Ok(0) => return false,
-                Ok(n) => {
+            let outcome = {
+                let (slice, _) = self.ws_tx.as_slices();
+                Self::write_ws_slice_authorized(
+                    &self.inner,
+                    &self.session,
+                    &mut *self.ws_sock,
+                    self.abort_tx,
+                    slice,
+                    true,
+                )
+            };
+            match outcome {
+                WsWriteOutcome::Wrote(n) => {
                     self.ws_tx.drain(..n);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return false,
+                WsWriteOutcome::WouldBlock => break,
+                WsWriteOutcome::Unauthorized => {
+                    self.abort_tx = true;
+                    self.ws_tx.clear();
+                    return false;
+                }
+                WsWriteOutcome::Displaced => {
+                    self.ws_tx.clear();
+                    return false;
+                }
+                WsWriteOutcome::IoError => return false,
             }
         }
         true
+    }
+
+    fn write_close_frame_only(&mut self, code: u16) {
+        let frame = encode_ws_frame(OPCODE_CLOSE, &code.to_be_bytes());
+        let mut written = 0usize;
+        while written < frame.len() {
+            match Self::write_ws_slice_authorized(
+                &self.inner,
+                &self.session,
+                &mut *self.ws_sock,
+                self.abort_tx,
+                &frame[written..],
+                false,
+            ) {
+                WsWriteOutcome::Wrote(n) => written += n,
+                WsWriteOutcome::Unauthorized => {
+                    self.abort_tx = true;
+                    self.ws_tx.clear();
+                    return;
+                }
+                WsWriteOutcome::WouldBlock
+                | WsWriteOutcome::Displaced
+                | WsWriteOutcome::IoError => return,
+            }
+        }
     }
 
     fn read_ws(&mut self) -> WsReadStatus {
@@ -1283,15 +1481,13 @@ impl NodeLoopState {
                     self.last_rx = Instant::now();
                 }
                 Ok(Some(WsClientMessage::Close)) => {
-                    if !self
-                        .inner
-                        .is_session_authorized(&self.session.node_id, &self.session.boot_id)
-                    {
-                        self.abort_tx = true;
-                    } else if !self.close_sent {
+                    self.ws_tx.clear();
+                    if !self.check_authorized() || self.abort_tx {
+                        return false;
+                    }
+                    if !self.close_sent {
                         self.close_sent = true;
-                        self.enqueue_ws_frame(OPCODE_CLOSE, &1000u16.to_be_bytes());
-                        let _ = self.flush_ws();
+                        self.write_close_frame_only(1000);
                     }
                     return false;
                 }
@@ -1409,8 +1605,8 @@ impl NodeLoopState {
                     if !stream.queue_herdr_frame(WIRE_CLOSE, close.reason.as_bytes()) {
                         self.streams.remove(&close.stream_id);
                     }
-                } else if let Some(pending) = self.pending_streams.get_mut(&close.stream_id) {
-                    pending.push((WIRE_CLOSE, close.reason.into_bytes()));
+                } else {
+                    self.queue_pending_frame(&close.stream_id, WIRE_CLOSE, close.reason.as_bytes());
                 }
             }
             BridgeFrame::Ping { ts_ms } => {
@@ -1423,6 +1619,25 @@ impl NodeLoopState {
             | BridgeFrame::AttachCredit(_) => return false,
         }
         true
+    }
+
+    fn queue_pending_frame(&mut self, stream_id: &str, wire_type: u8, payload: &[u8]) {
+        let Some(pending) = self.pending_streams.get_mut(stream_id) else {
+            return;
+        };
+        let encoded_len = payload.len().checked_add(9);
+        let queued_bytes = pending.iter().fold(0usize, |acc, (_, p)| {
+            acc.saturating_add(p.len().saturating_add(9))
+        });
+        if encoded_len.is_some_and(|n| queued_bytes.saturating_add(n) <= STREAM_OUTBOUND_CAP) {
+            pending.push((wire_type, payload.to_vec()));
+        } else {
+            self.pending_streams.remove(stream_id);
+            self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
+                stream_id: stream_id.to_string(),
+                reason: "pending relay buffer exceeded".to_string(),
+            }));
+        }
     }
 
     fn handle_binary_frame(&mut self, bytes: &[u8]) {
@@ -1441,17 +1656,8 @@ impl NodeLoopState {
                     reason: "relay backpressure exceeded".to_string(),
                 }));
             }
-        } else if let Some(pending) = self.pending_streams.get_mut(&stream_id) {
-            let queued_bytes: usize = pending.iter().map(|(_, p)| p.len() + 9).sum();
-            if queued_bytes.saturating_add(decoded.payload.len() + 9) <= STREAM_OUTBOUND_CAP {
-                pending.push((decoded.wire_type, decoded.payload.to_vec()));
-            } else {
-                self.pending_streams.remove(&stream_id);
-                self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
-                    stream_id,
-                    reason: "pending relay buffer exceeded".to_string(),
-                }));
-            }
+        } else {
+            self.queue_pending_frame(&stream_id, decoded.wire_type, decoded.payload);
         }
     }
 
@@ -1461,7 +1667,10 @@ impl NodeLoopState {
         sock: Box<dyn BridgeSocket>,
         leftover: Vec<u8>,
     ) {
-        let buffered = self.pending_streams.remove(&stream_id).unwrap_or_default();
+        let Some(buffered) = self.pending_streams.remove(&stream_id) else {
+            let _ = sock.shutdown_both();
+            return;
+        };
         if self.streams.len() >= MAX_STREAMS_PER_NODE {
             let _ = sock.shutdown_both();
             self.enqueue_bridge_json(&BridgeFrame::AttachClose(BridgeAttachClose {
@@ -1850,8 +2059,8 @@ impl NodeLoopState {
     }
 
     fn finish_session(&mut self) {
+        self.ws_tx.clear();
         if !self.check_authorized() || self.abort_tx {
-            self.ws_tx.clear();
             let _ = self.ws_sock.shutdown_both();
             for (_, stream) in self.streams.drain() {
                 let _ = stream.sock.shutdown_both();
@@ -1859,8 +2068,8 @@ impl NodeLoopState {
             return;
         }
         if !self.close_sent {
-            self.enqueue_ws_frame(OPCODE_CLOSE, &1001u16.to_be_bytes());
-            let _ = self.flush_ws();
+            self.close_sent = true;
+            self.write_close_frame_only(1001);
         }
         let _ = self.ws_sock.shutdown_both();
         self.drain_relay_outputs(RELAY_EOF_DRAIN_TIMEOUT);
@@ -1897,12 +2106,6 @@ fn run_node_session(
     }
     state.finish_session();
     inner.cleanup_session(&session.node_id, &session.node_name, session.session_id);
-}
-
-/// Ensures our wire encoder binary frame version constant stays referenced cleanly.
-#[allow(dead_code)]
-const fn _binary_version_guard() -> u8 {
-    BINARY_FRAME_VERSION
 }
 
 #[cfg(test)]
@@ -2556,7 +2759,61 @@ mod tests {
         inner: UnixStream,
         block_write_once_or_flag: Arc<AtomicBool>,
         clear_after_one_block: bool,
+        eof_unblocks_write: bool,
+        eof_seen: Arc<AtomicBool>,
+        allow_close_writes: bool,
+        close_seen: AtomicBool,
         write_blocked: Arc<AtomicBool>,
+    }
+
+    impl ControlledBridgeSocket {
+        fn blocking(
+            inner: UnixStream,
+            block_write_once_or_flag: Arc<AtomicBool>,
+            clear_after_one_block: bool,
+            write_blocked: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                inner,
+                block_write_once_or_flag,
+                clear_after_one_block,
+                eof_unblocks_write: false,
+                eof_seen: Arc::new(AtomicBool::new(false)),
+                allow_close_writes: false,
+                close_seen: AtomicBool::new(false),
+                write_blocked,
+            }
+        }
+
+        fn blocking_non_close(
+            inner: UnixStream,
+            block_write_once_or_flag: Arc<AtomicBool>,
+            write_blocked: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                inner,
+                block_write_once_or_flag,
+                clear_after_one_block: false,
+                eof_unblocks_write: false,
+                eof_seen: Arc::new(AtomicBool::new(false)),
+                allow_close_writes: true,
+                close_seen: AtomicBool::new(false),
+                write_blocked,
+            }
+        }
+
+        fn until_eof(inner: UnixStream, write_blocked: Arc<AtomicBool>) -> Self {
+            Self {
+                inner,
+                block_write_once_or_flag: Arc::new(AtomicBool::new(true)),
+                clear_after_one_block: false,
+                eof_unblocks_write: true,
+                eof_seen: Arc::new(AtomicBool::new(false)),
+                allow_close_writes: false,
+                close_seen: AtomicBool::new(false),
+                write_blocked,
+            }
+        }
     }
 
     impl std::os::fd::AsFd for ControlledBridgeSocket {
@@ -2567,17 +2824,31 @@ mod tests {
 
     impl Read for ControlledBridgeSocket {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.inner.read(buf)
+            let res = self.inner.read(buf);
+            if matches!(res, Ok(0)) {
+                self.eof_seen.store(true, Ordering::Release);
+            }
+            res
         }
     }
 
     impl Write for ControlledBridgeSocket {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let blocked = if self.clear_after_one_block {
-                self.block_write_once_or_flag.swap(false, Ordering::AcqRel)
-            } else {
-                self.block_write_once_or_flag.load(Ordering::Acquire)
-            };
+            let bypass_for_close = self.allow_close_writes
+                && (buf.first().copied() == Some(0x80 | OPCODE_CLOSE)
+                    || self.close_seen.load(Ordering::Acquire));
+            if bypass_for_close {
+                self.close_seen.store(true, Ordering::Release);
+            }
+            let blocked_by_eof =
+                !(self.eof_unblocks_write && self.eof_seen.load(Ordering::Acquire));
+            let blocked = !bypass_for_close
+                && blocked_by_eof
+                && if self.clear_after_one_block {
+                    self.block_write_once_or_flag.swap(false, Ordering::AcqRel)
+                } else {
+                    self.block_write_once_or_flag.load(Ordering::Acquire)
+                };
             if blocked {
                 self.write_blocked.store(true, Ordering::Release);
                 if !self.clear_after_one_block {
@@ -2809,12 +3080,12 @@ mod tests {
             &node_id,
             &boot_id,
             "orb",
-            Box::new(ControlledBridgeSocket {
-                inner: gw_sock,
-                block_write_once_or_flag: Arc::clone(&block_write),
-                clear_after_one_block: false,
-                write_blocked: Arc::clone(&write_blocked),
-            }),
+            Box::new(ControlledBridgeSocket::blocking(
+                gw_sock,
+                Arc::clone(&block_write),
+                false,
+                Arc::clone(&write_blocked),
+            )),
             Vec::new(),
         );
         wait_for_marker(&bridge, "orb/t1");
@@ -3025,12 +3296,12 @@ mod tests {
         let first_blocked = Arc::new(AtomicBool::new(false));
         bridge.activate_attach(
             pending,
-            Box::new(ControlledBridgeSocket {
-                inner: gw_admin,
-                block_write_once_or_flag: block_once,
-                clear_after_one_block: true,
-                write_blocked: Arc::clone(&first_blocked),
-            }),
+            Box::new(ControlledBridgeSocket::blocking(
+                gw_admin,
+                block_once,
+                true,
+                Arc::clone(&first_blocked),
+            )),
             Vec::new(),
         );
         caller_admin
@@ -3051,6 +3322,464 @@ mod tests {
         expected.extend_from_slice(&expected_data);
         expected.extend_from_slice(&expected_close);
         assert_eq!(received, expected);
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn same_boot_replacement_discards_queued_rpcs_and_emits_close_only() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let block_write = Arc::new(AtomicBool::new(true));
+        let write_blocked = Arc::new(AtomicBool::new(false));
+        let (gw_1, mut node_1) = UnixStream::pair().unwrap();
+        node_1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_1
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let node_id = "a".repeat(64);
+        let boot_id = "b".repeat(32);
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![sample_node_terminal("t1", true)],
+        });
+        node_1
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
+            .unwrap();
+        bridge.attach_node(
+            &node_id,
+            &boot_id,
+            "orb",
+            Box::new(ControlledBridgeSocket::blocking_non_close(
+                gw_1,
+                Arc::clone(&block_write),
+                Arc::clone(&write_blocked),
+            )),
+            Vec::new(),
+        );
+        wait_for_marker(&bridge, "orb/t1");
+
+        let rpc_bridge = Arc::clone(&bridge);
+        let rpc_handle = thread::spawn(move || {
+            rpc_bridge.rpc(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                BridgeRpcCommand::Keys {
+                    keys: vec!["QUEUED_ON_DISPLACED".to_string()],
+                },
+                Duration::from_secs(2),
+            )
+        });
+        for _ in 0..100 {
+            if write_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(write_blocked.load(Ordering::Acquire));
+
+        let (gw_2, _node_2) = UnixStream::pair().unwrap();
+        bridge.attach_node(&node_id, &boot_id, "orb", Box::new(gw_2), Vec::new());
+        block_write.store(false, Ordering::Release);
+
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+        let (op, close_pl) = read_server_ws_frame(&mut node_1);
+        assert_eq!(op, OPCODE_CLOSE);
+        assert_eq!(close_pl, 1001u16.to_be_bytes());
+        let mut rest = Vec::new();
+        let _ = node_1.read_to_end(&mut rest);
+        assert!(
+            rest.is_empty(),
+            "same-boot replacement must discard queued RPCs and emit only Close(1001), got {rest:?}"
+        );
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn orderly_peer_eof_discards_queued_rpcs_and_emits_close_only() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let write_blocked = Arc::new(AtomicBool::new(false));
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![sample_node_terminal("t1", true)],
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
+            .unwrap();
+        bridge.attach_node(
+            &"c".repeat(64),
+            &"d".repeat(32),
+            "orb",
+            Box::new(ControlledBridgeSocket::until_eof(
+                gw_sock,
+                Arc::clone(&write_blocked),
+            )),
+            Vec::new(),
+        );
+        wait_for_marker(&bridge, "orb/t1");
+
+        let rpc_bridge = Arc::clone(&bridge);
+        let rpc_handle = thread::spawn(move || {
+            rpc_bridge.rpc(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                BridgeRpcCommand::Keys {
+                    keys: vec!["QUEUED_BEFORE_EOF".to_string()],
+                },
+                Duration::from_secs(2),
+            )
+        });
+        for _ in 0..100 {
+            if write_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(write_blocked.load(Ordering::Acquire));
+
+        node_sock.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+
+        let (op, close_pl) = read_server_ws_frame(&mut node_sock);
+        assert_eq!(op, OPCODE_CLOSE);
+        assert_eq!(close_pl, 1001u16.to_be_bytes());
+        let mut rest = Vec::new();
+        let _ = node_sock.read_to_end(&mut rest);
+        assert!(
+            rest.is_empty(),
+            "unexpected trailing bytes after EOF Close: {rest:?}"
+        );
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn key_cache_revocation_serializes_with_ws_writes() {
+        let keys = Arc::new(crate::cache::KeyCache::default());
+        let bridge = Arc::new(TerminalBridge::with_key_cache(Arc::clone(&keys)));
+        let node_id = "e".repeat(64);
+        let boot_id = "f".repeat(32);
+        let key = spawn_node_proto::SigningKey::from_seed(&[3u8; 32])
+            .unwrap()
+            .public_key();
+        keys.insert_with_name(&node_id, key, &boot_id, Some("orb".to_string()));
+
+        let block_write = Arc::new(AtomicBool::new(true));
+        let write_blocked = Arc::new(AtomicBool::new(false));
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![sample_node_terminal("t1", true)],
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
+            .unwrap();
+
+        bridge.attach_node(
+            &node_id,
+            &boot_id,
+            "orb",
+            Box::new(ControlledBridgeSocket::blocking(
+                gw_sock,
+                Arc::clone(&block_write),
+                false,
+                Arc::clone(&write_blocked),
+            )),
+            Vec::new(),
+        );
+        wait_for_marker(&bridge, "orb/t1");
+
+        let rpc_bridge = Arc::clone(&bridge);
+        let rpc_handle = thread::spawn(move || {
+            rpc_bridge.rpc(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                BridgeRpcCommand::Send {
+                    text: "QUEUED_BEFORE_KEY_EVICT".to_string(),
+                    force: true,
+                    only_if: None,
+                    wait_timeout_ms: None,
+                },
+                Duration::from_secs(2),
+            )
+        });
+        for _ in 0..100 {
+            if write_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(write_blocked.load(Ordering::Acquire));
+
+        // Evict directly in KeyCache without calling bridge.evict_node, then clear backpressure.
+        keys.evict(&node_id);
+        block_write.store(false, Ordering::Release);
+
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+        let mut received = Vec::new();
+        let _ = node_sock.read_to_end(&mut received);
+        assert!(
+            received.is_empty(),
+            "KeyCache revocation must prevent both queued RPCs and Close frames: got {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn spawn_managed_only_rejects_external_snapshot_even_without_inventory() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
+
+        let responder = thread::spawn(move || {
+            use spawn_node_proto::terminal_bridge::BridgeSnapshotResponse;
+            for _ in 0..2 {
+                let (op, bytes) = read_server_ws_frame(&mut node_sock);
+                assert_eq!(op, OPCODE_TEXT);
+                let BridgeFrame::SnapshotReq(req) = parse_bridge_frame(&bytes).unwrap() else {
+                    panic!("expected SnapshotReq");
+                };
+                let mut ext_snap = sample_raw_snapshot("ext1", "secret-external", 1);
+                ext_snap.origin = TerminalOrigin::External;
+                let resp = BridgeFrame::SnapshotResp(Box::new(BridgeSnapshotResponse {
+                    id: req.id,
+                    snapshot: Some(ext_snap),
+                    error: None,
+                }));
+                node_sock
+                    .write_all(&mask_client_frame(
+                        OPCODE_TEXT,
+                        &encode_bridge_frame(&resp).unwrap(),
+                    ))
+                    .unwrap();
+            }
+        });
+
+        // No inventory exists yet: precheck passes, response origin enforcement must reject.
+        let err = bridge
+            .snapshot(
+                "orb",
+                "ext1",
+                BridgeScope::SpawnManagedOnly,
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.kind, "forbidden_external");
+
+        let ok = bridge
+            .snapshot("orb", "ext1", BridgeScope::All, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(ok.local, "ext1");
+
+        responder.join().unwrap();
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    fn sync_ping_stream(sock: &mut UnixStream, ts: u64) {
+        let ping = BridgeFrame::Ping { ts_ms: ts };
+        sock.write_all(&mask_client_frame(
+            OPCODE_TEXT,
+            &encode_bridge_frame(&ping).unwrap(),
+        ))
+        .unwrap();
+        let (op, bytes) = read_server_ws_frame(sock);
+        assert_eq!(op, OPCODE_TEXT);
+        assert!(matches!(
+            parse_bridge_frame(&bytes).unwrap(),
+            BridgeFrame::Pong { ts_ms } if ts_ms == ts
+        ));
+    }
+
+    fn overflow_pending_stream_via_text_close(node_sock: &mut UnixStream) {
+        let (first_op, first_open_bytes) = read_server_ws_frame(node_sock);
+        assert_eq!(first_op, OPCODE_TEXT);
+        let BridgeFrame::AttachOpen(first_open) = parse_bridge_frame(&first_open_bytes).unwrap()
+        else {
+            panic!("expected AttachOpen A");
+        };
+        let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+            stream_id: first_open.stream_id.clone(),
+            resize_notifications: false,
+            error: None,
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&ready).unwrap(),
+            ))
+            .unwrap();
+
+        let chunk = vec![b'X'; 240 * 1024];
+        let bin = encode_binary_frame(&first_open.stream_id, WIRE_DATA, &chunk).unwrap();
+        let bin_ws = mask_client_frame(OPCODE_BINARY, &bin);
+        for idx in 0..4u64 {
+            node_sock.write_all(&bin_ws).unwrap();
+            sync_ping_stream(node_sock, idx + 1);
+        }
+
+        let close = BridgeFrame::AttachClose(BridgeAttachClose {
+            stream_id: first_open.stream_id.clone(),
+            reason: "r".repeat(256),
+        });
+        let close_ws = mask_client_frame(OPCODE_TEXT, &encode_bridge_frame(&close).unwrap());
+        let mut batch = Vec::with_capacity(close_ws.len() * 260);
+        for _ in 0..260 {
+            batch.extend_from_slice(&close_ws);
+        }
+        node_sock.write_all(&batch).unwrap();
+
+        let (overflow_op, overflow_bytes) = read_server_ws_frame(node_sock);
+        assert_eq!(overflow_op, OPCODE_TEXT);
+        match parse_bridge_frame(&overflow_bytes).unwrap() {
+            BridgeFrame::AttachClose(c) => {
+                assert_eq!(c.stream_id, first_open.stream_id);
+                assert_eq!(c.reason, "pending relay buffer exceeded");
+            }
+            other => panic!("expected text overflow AttachClose, got {other:?}"),
+        }
+    }
+
+    fn overflow_pending_stream_via_binary(node_sock: &mut UnixStream) {
+        let (second_op, second_open_bytes) = read_server_ws_frame(node_sock);
+        assert_eq!(second_op, OPCODE_TEXT);
+        let BridgeFrame::AttachOpen(second_open) = parse_bridge_frame(&second_open_bytes).unwrap()
+        else {
+            panic!("expected AttachOpen B");
+        };
+        let ready = BridgeFrame::AttachReady(BridgeAttachReady {
+            stream_id: second_open.stream_id.clone(),
+            resize_notifications: false,
+            error: None,
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&ready).unwrap(),
+            ))
+            .unwrap();
+
+        let chunk = vec![b'Y'; 220 * 1024];
+        let bin = encode_binary_frame(&second_open.stream_id, WIRE_DATA, &chunk).unwrap();
+        let bin_ws = mask_client_frame(OPCODE_BINARY, &bin);
+        for idx in 0..5u64 {
+            node_sock.write_all(&bin_ws).unwrap();
+            if idx < 4 {
+                sync_ping_stream(node_sock, 10 + idx);
+            }
+        }
+        let (overflow_op, overflow_bytes) = read_server_ws_frame(node_sock);
+        assert_eq!(overflow_op, OPCODE_TEXT);
+        match parse_bridge_frame(&overflow_bytes).unwrap() {
+            BridgeFrame::AttachClose(c) => {
+                assert_eq!(c.stream_id, second_open.stream_id);
+                assert_eq!(c.reason, "pending relay buffer exceeded");
+            }
+            other => panic!("expected binary overflow AttachClose, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_attach_bounds_text_close_and_rejects_activation_after_overflow() {
+        let bridge = Arc::new(TerminalBridge::new());
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
+
+        let (stream_a_done_tx, stream_a_done_rx) = mpsc::channel::<()>();
+        let node_thread = thread::spawn(move || {
+            overflow_pending_stream_via_text_close(&mut node_sock);
+            stream_a_done_tx.send(()).unwrap();
+            overflow_pending_stream_via_binary(&mut node_sock);
+        });
+
+        let pending_a = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        stream_a_done_rx.recv().unwrap();
+        let pending_b = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        node_thread.join().unwrap();
+
+        for pending in [pending_a, pending_b] {
+            let (gw_admin, mut caller_admin) = UnixStream::pair().unwrap();
+            caller_admin
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            bridge.activate_attach(pending, Box::new(gw_admin), Vec::new());
+            let mut buf = [0u8; 32];
+            assert_eq!(
+                caller_admin.read(&mut buf).unwrap_or(0),
+                0,
+                "overflowed pending stream activation must fail closed without an empty relay"
+            );
+        }
         bridge.drain(Duration::from_secs(2));
     }
 }

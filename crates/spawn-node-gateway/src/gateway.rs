@@ -22,7 +22,7 @@ use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,7 @@ pub struct Gateway {
     clock: Clock,
     connector: Connector,
     pub(crate) keys: Arc<KeyCache>,
+    auth_epoch_lock: RwLock<()>,
     node_auth_locks: Box<[Mutex<()>]>,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
@@ -117,6 +118,11 @@ pub struct Gateway {
     terminal_bridge: Arc<TerminalBridge>,
     spool: results::Spool,
     db_calls: AtomicU64,
+}
+
+pub(crate) struct NodeAuthGuard<'a> {
+    _node_guard: std::sync::MutexGuard<'a, ()>,
+    _epoch_guard: std::sync::RwLockReadGuard<'a, ()>,
 }
 
 /// The `(node_id, boot_id, seq)` a response binds: the request's headers,
@@ -277,14 +283,7 @@ impl Gateway {
             spawn_cas::Store::open(dir).ok().map(Arc::new)
         });
         let keys = Arc::new(KeyCache::default());
-        let auth_keys = Arc::clone(&keys);
-        let terminal_bridge = Arc::new(TerminalBridge::with_authorizer(Arc::new(
-            move |node_id, boot_id| {
-                auth_keys
-                    .get(node_id)
-                    .is_some_and(|cached| cached.boot_id == boot_id)
-            },
-        )));
+        let terminal_bridge = Arc::new(TerminalBridge::with_key_cache(Arc::clone(&keys)));
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -297,6 +296,7 @@ impl Gateway {
             clock: settings.clock,
             connector: settings.connector,
             keys,
+            auth_epoch_lock: RwLock::new(()),
             node_auth_locks: (0..NODE_AUTH_LOCK_STRIPES)
                 .map(|_| Mutex::new(()))
                 .collect::<Vec<_>>()
@@ -312,16 +312,51 @@ impl Gateway {
     /// Serializes ledger auth decisions with `KeyCache` publication/eviction per
     /// `node_id` so delayed older-boot or pre-revocation workers cannot overwrite
     /// newer boots or clear revocations.
-    pub(crate) fn lock_node_auth(&self, node_id: &str) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn lock_node_auth(&self, node_id: &str) -> NodeAuthGuard<'_> {
+        let epoch_guard = self
+            .auth_epoch_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for &byte in node_id.as_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
         }
         let idx = usize::try_from(hash % (self.node_auth_locks.len() as u64)).unwrap_or(0);
-        self.node_auth_locks[idx]
+        let node_guard = self.node_auth_locks[idx]
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        NodeAuthGuard {
+            _node_guard: node_guard,
+            _epoch_guard: epoch_guard,
+        }
+    }
+
+    /// Acquires exclusive authorization epoch serialization across all nodes during
+    /// enrollment/re-enrollment so a concurrent superseded `node_id` heartbeat cannot
+    /// re-populate an evicted key or session for the same canonical node name.
+    fn lock_enroll_auth(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.auth_epoch_lock
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publish_verified_key(
+        &self,
+        node_id: &str,
+        key: PublicKey,
+        boot_id: &str,
+        node_name: Option<&str>,
+    ) {
+        let evicted_ids =
+            self.keys
+                .insert_with_name(node_id, key, boot_id, node_name.map(str::to_owned));
+        for old_id in evicted_ids {
+            self.terminal_bridge.evict_node(&old_id);
+        }
+        if let Some(name) = node_name {
+            self.terminal_bridge.evict_node_name_if_other(name, node_id);
+        }
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -753,7 +788,7 @@ impl Gateway {
             spec: &spec,
         };
         {
-            let _auth = self.lock_node_auth(&envelope.node_id);
+            let _auth = self.lock_enroll_auth();
             let enrolled = self.ledger(store, |ledger| {
                 ledger.node_gw_enroll(&call, |answer| answer["ok"] == true)
             })?;
@@ -767,8 +802,8 @@ impl Gateway {
                     },
                 );
             }
-            self.keys
-                .insert(&envelope.node_id, pubkey, &envelope.boot_id);
+            let node_name = enrolled.answer.get("name").and_then(Value::as_str);
+            self.publish_verified_key(&envelope.node_id, pubkey, &envelope.boot_id, node_name);
         }
         let answer = EnrollAnswer {
             v: VERSION,
@@ -831,13 +866,8 @@ impl Gateway {
             let (Some(key), Some(body), true) = (verified, built, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
-            let node_name = called
-                .answer
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            self.keys
-                .insert_with_name(&envelope.node_id, key, &envelope.boot_id, node_name);
+            let node_name = called.answer.get("name").and_then(Value::as_str);
+            self.publish_verified_key(&envelope.node_id, key, &envelope.boot_id, node_name);
             body
         };
         Ok(self.signed(200, rid, now, body))
@@ -1707,6 +1737,182 @@ mod tests {
         t4.join().unwrap();
         assert!(gw.keys.get(&node_id).is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reenroll_test_gateway() -> (PathBuf, Arc<Gateway>) {
+        let base_tmp = if std::env::temp_dir().as_os_str().len() > 64 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("sngw-reenroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let artifacts = dir.join("artifacts");
+        let results = dir.join("results");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::create_dir_all(&results).unwrap();
+        let gw = Arc::new(
+            Gateway::new(Settings {
+                primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),
+                cells: vec!["c1".to_string()],
+                public_prefix: String::new(),
+                artifacts,
+                results,
+                cas_dir: None,
+                staging_limits: crate::cas_sync::StagingLimits::default(),
+                clock: system_clock(),
+                connector: Arc::new(|| Err("unused mock connector".to_string())),
+            })
+            .unwrap(),
+        );
+        (dir, gw)
+    }
+
+    fn push_test_inventory_frame(
+        gw: &Gateway,
+        node_sock: &mut std::os::unix::net::UnixStream,
+        local: &str,
+    ) {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let inv = spawn_node_proto::terminal_bridge::BridgeFrame::Inventory(
+            spawn_node_proto::terminal_bridge::TerminalInventoryPush {
+                seq: 1,
+                terminals: vec![spawn_node_proto::terminal_bridge::NodeTerminalSummary {
+                    local: local.to_string(),
+                    name: None,
+                    origin: spawn_core::tui::TerminalOrigin::External,
+                    state: spawn_core::tui::TerminalLiveState::Live { pid: Some(1) },
+                    cwd: String::new(),
+                    title: String::new(),
+                    argv: vec![],
+                    labels: std::collections::BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                    agent: None,
+                    agent_status: spawn_core::port::AgentStatus::Unknown,
+                    session: None,
+                    telemetry: None,
+                    turn: 0,
+                    keep: false,
+                }],
+            },
+        );
+        let payload = spawn_node_proto::terminal_bridge::encode_bridge_frame(&inv).unwrap();
+        let mut framed = Vec::with_capacity(payload.len() + 14);
+        framed.push(0x81);
+        if payload.len() <= 125 {
+            framed.push(0x80 | u8::try_from(payload.len()).unwrap());
+        } else {
+            framed.push(0x80 | 0x7e);
+            framed.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        framed.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            framed.push(b ^ mask[i % 4]);
+        }
+        node_sock.write_all(&framed).unwrap();
+        for _ in 0..50 {
+            if !gw
+                .terminal_bridge
+                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn reenrollment_evicts_old_key_and_prevents_old_key_displacing_replacement() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (dir, gw) = reenroll_test_gateway();
+        let old_id = "1".repeat(64);
+        let new_id = "2".repeat(64);
+        let old_boot = "a".repeat(32);
+        let new_boot = "b".repeat(32);
+        let old_key = SigningKey::from_seed(&[1u8; 32]).unwrap().public_key();
+        let new_key = SigningKey::from_seed(&[2u8; 32]).unwrap().public_key();
+
+        gw.publish_verified_key(&old_id, old_key, &old_boot, Some("orb"));
+        let UpgradeAdmission::Admitted(adm_old) =
+            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 1)
+        else {
+            panic!("old admission must succeed");
+        };
+        let (gw_old, mut node_old) = UnixStream::pair().unwrap();
+        node_old
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_admitted_node(
+            &old_id,
+            &old_boot,
+            "orb",
+            adm_old,
+            Box::new(gw_old),
+            Vec::new(),
+        );
+
+        {
+            let _enroll = gw.lock_enroll_auth();
+            gw.publish_verified_key(&new_id, new_key, &new_boot, Some("orb"));
+        }
+
+        assert!(gw.keys.get(&old_id).is_none());
+        assert_eq!(gw.keys.get(&new_id).unwrap().boot_id, new_boot);
+
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(node_old.read(&mut eof_buf).unwrap_or(0), 0);
+        assert_eq!(
+            gw.terminal_bridge.admit_upgrade_seq(&old_id, &old_boot, 99),
+            UpgradeAdmission::BeatFirst
+        );
+
+        let UpgradeAdmission::Admitted(adm_new) =
+            gw.terminal_bridge.admit_upgrade_seq(&new_id, &new_boot, 1)
+        else {
+            panic!("new admission must succeed");
+        };
+        let (gw_new, mut node_new) = UnixStream::pair().unwrap();
+        node_new
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_new
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge.attach_admitted_node(
+            &new_id,
+            &new_boot,
+            "orb",
+            adm_new,
+            Box::new(gw_new),
+            Vec::new(),
+        );
+
+        let (gw_rogue, mut node_rogue) = UnixStream::pair().unwrap();
+        node_rogue
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        gw.terminal_bridge
+            .attach_node(&old_id, &old_boot, "orb", Box::new(gw_rogue), Vec::new());
+        assert_eq!(node_rogue.read(&mut eof_buf).unwrap_or(0), 0);
+
+        push_test_inventory_frame(&gw, &mut node_new, "t_alive");
+        assert_eq!(
+            gw.terminal_bridge
+                .list_terminals(spawn_node_proto::terminal_bridge::BridgeScope::All)
+                .len(),
+            1
+        );
+
+        gw.terminal_bridge.drain(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
