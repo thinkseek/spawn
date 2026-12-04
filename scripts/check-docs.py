@@ -66,6 +66,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -811,14 +812,68 @@ def _is_within_root(root: Path, candidate: Path) -> bool:
         return False
 
 
-def _walk_in_scope_files(root: Path, patterns: list[str]) -> set[str]:
-    """Every non-excluded regular file below ``root`` as repo-relative
-    POSIX paths. Symlinked directories are never crawled; a symlinked
-    file counts only when its target is a regular file inside ``root``,
-    matching the Rust inventory walker."""
+def _git_tracked_files(root: Path, report: Report) -> set[str]:
+    """Return git-tracked POSIX relative paths under ``root``.
+
+    Used solely to match ``feature_inventory.rs`` handling of dangling
+    symlinks: a broken symlink counts only when tracked by git. Non-git
+    scratch fixtures (without ``.git``) have no tracked dangling links; inside a
+    git checkout or worktree, a failing ``git ls-files`` fails closed.
+    """
+    if not (root / ".git").exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as err:
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild-file-walk: failed to query tracked files via git ls-files: {err}",
+        )
+        return set()
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild-file-walk: git ls-files failed: {detail}",
+        )
+        return set()
+    return {
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in proc.stdout.split(b"\x00")
+        if entry
+    }
+
+
+def _walk_in_scope_files(
+    root: Path,
+    patterns: list[str],
+    tracked: set[str],
+    walk_errors: list[str],
+) -> set[str]:
+    """Every non-excluded file below ``root`` as repo-relative POSIX paths.
+
+    Symlinked directories are never crawled; a symlink counts when its target is
+    a regular file inside ``root`` or when it is a broken symlink tracked by git,
+    matching the Rust inventory walker in ``feature_inventory.rs``. Directory
+    read errors are collected in ``walk_errors`` so callers fail closed.
+    """
     resolved_root = root.resolve()
     in_scope: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def on_walk_error(err: OSError) -> None:
+        location = err.filename or str(root)
+        detail = err.strerror or str(err)
+        walk_errors.append(f"wild-file-walk: cannot read {location}: {detail}")
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=on_walk_error
+    ):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         if rel_dir == ".":
             rel_dir = ""
@@ -836,9 +891,15 @@ def _walk_in_scope_files(root: Path, patterns: list[str]) -> set[str]:
             full = os.path.join(dirpath, name)
             rel = f"{rel_dir}/{name}" if rel_dir else name
             if os.path.islink(full):
-                if not os.path.isfile(full) or not _is_within_root(
-                    resolved_root, Path(full)
-                ):
+                if os.path.isfile(full):
+                    if not _is_within_root(resolved_root, Path(full)):
+                        continue
+                elif os.path.exists(full):
+                    # Symlink to directory or special file: never inventoried.
+                    continue
+                elif rel not in tracked:
+                    # Broken symlink: mirror feature_inventory.rs:404 — record
+                    # only when git-tracked.
                     continue
             if _file_is_excluded(patterns, rel):
                 continue
@@ -860,7 +921,12 @@ def check_wild_files(root: Path, data: dict, report: Report) -> None:
                 registered.update(
                     entry for entry in files if isinstance(entry, str)
                 )
-    for rel in sorted(_walk_in_scope_files(root, patterns) - registered):
+    tracked = _git_tracked_files(root, report)
+    walk_errors: list[str] = []
+    in_scope = _walk_in_scope_files(root, patterns, tracked, walk_errors)
+    for err in walk_errors:
+        report.fail("docs/feature-map/registry.json", 1, err)
+    for rel in sorted(in_scope - registered):
         report.wild_files += 1
         report.fail(
             "docs/feature-map/registry.json",
