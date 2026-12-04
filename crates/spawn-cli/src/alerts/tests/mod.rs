@@ -50,7 +50,7 @@ fn settings() -> Settings {
         stuck_quiet_dwell_ms: 180_000,
         task_stalled_ms: 1_200_000,
         revise_stall_ms: 3_600_000,
-        reported_stall_ms: 900_000,
+        reported_stall_ms: 7_800_000,
         server_error_quiet_ms: 1_800_000,
         server_error_log: None,
     }

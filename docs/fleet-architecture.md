@@ -1631,13 +1631,18 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   every mission), `task_undelivered` (assigned longer than
   `SPAWN_ALERT_UNDELIVERED_SECS`, default 300, while its agent holds no
   delivered or reported task), `task_revise_stalled` (a task in `revise`
-  with no new `task.delivered` for `SPAWN_GATE_REVISE_STALL_SECS`, default
+  with no new `task.delivered` for `SPAWN_ALERT_TASK_REVISE_STALL_SECS`, default
   3600; key `task_revise_stalled:<id>:<revise-entry-ms>`, one fire per
   episode, cleared by the next delivery, a pause or a close, and re-keyed on
   a later re-entry; a restart reconstructs the entry time with
   `TASK_STALL_SINCE` from the control stream's state runs),
-  `task_gate_wait_stalled` (a task in `reported` with no gate verdict for
-  `SPAWN_GATE_REPORTED_STALL_SECS`, default 900; repeated `host_fault`
+  `task_gate_wait_stalled` (a task in `reported` on a mission configured
+  with a gate directory — `mission_missions.gate` not null via
+  `mission_configure`; a plain `mission_add` leaves gate NULL with accept
+  `review` and never raises this kind — with no gate verdict moving it out
+  for `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS`, default 7800 s = 130 min,
+  above the 120-min `SPAWN_GATE_WALL_CLOCK_MINUTES` gate wall clock so a
+  gate still inside its budget is not alerted; repeated `host_fault`
   records map to no state change and leave the episode timestamp untouched;
   either threshold `0` disables its watch), `mission_halted` (cleared at its
   `mission.resumed`), `node_lost` (`node <name>`, key

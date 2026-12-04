@@ -537,6 +537,10 @@ with ev as (
     join mission_missions m on m.id = k.mission_id
    where e.session_id = 'session_control'
      and e.event_name = 'control.recorded'
+     -- Only tasks currently sitting in one of the two watched states are
+     -- reconstructed; every mapped record of such a task still feeds the
+     -- run numbering below.
+     and k.state in ('revise', 'reported')
 ),
 tr as (
   select task_id, state, at_ms, event_id,
@@ -563,10 +567,16 @@ current_run as (
 select coalesce(jsonb_agg(jsonb_build_object(
          'task_id', c.task_id,
          'state', c.current_state,
-         'since_ms', (select min(r.at_ms) from runs r
+         -- The run's first record in event order is the state-entry record
+         -- the live fold timed with `note_stall_entry` (it feeds the
+         -- record's `at_ms`); `min(at_ms)` could pick a later event whose
+         -- recorded clock lagged, disagreeing with the in-memory fold.
+         'since_ms', (select r.at_ms from runs r
                        where r.task_id = c.task_id::text
                          and r.run_no = c.run_no
-                         and r.state = c.current_state))
+                         and r.state = c.current_state
+                       order by r.event_id asc
+                       limit 1))
        order by c.task_id), '[]'::jsonb) as payload
   from current_run c";
 

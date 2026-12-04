@@ -1111,8 +1111,8 @@ fn the_alert_placement_lists_are_consistent() {
             "{critical} cannot be both always-action and noisy"
         );
     }
-    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 36);
-    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 13);
+    assert_eq!(super::actions::ALL_ALERT_KINDS.len(), 38);
+    assert_eq!(super::actions::CRITICAL_ALERT_KINDS.len(), 15);
     assert_eq!(super::actions::NOISY_ALERT_KINDS.len(), 7);
 }
 
