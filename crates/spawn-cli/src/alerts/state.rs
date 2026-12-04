@@ -97,7 +97,9 @@ pub(super) struct Task {
     pub(super) reported_since_ms: Option<i64>,
 }
 
-/// A mission's five watched fields, as the fold would have them.
+/// A mission's watched fold fields; the four booleans are independent
+/// lifecycle/placement flags mirrored one-to-one from records.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Mission {
     pub(super) state: String,
@@ -110,6 +112,12 @@ pub(super) struct Mission {
     pub(super) aborts: i64,
     pub(super) escalated: bool,
     pub(super) accept: Option<String>,
+    /// Whether the mission was configured with a gate directory
+    /// (`mission_missions.gate is not null`, mirrored as `gated` and set by
+    /// `mission.configured` with a non-empty `gate`). The
+    /// `task_gate_wait_stalled` watch exists only for such missions: a
+    /// review-accept mission has no gate verdict to wait for.
+    pub(super) has_gate: bool,
     /// Its latest `mission.closed` record's event.
     pub(super) closed_event: Option<i64>,
     /// It takes its work from an objective backlog (`objectives` on its

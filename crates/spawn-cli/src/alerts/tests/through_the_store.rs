@@ -1919,19 +1919,80 @@ fn a_restarted_loop_reads_its_message_alert_back_and_clears_it_once() {
     });
 }
 
+/// The two watchdog-1204 stall alert rows currently in the store.
+fn watchdog_stall_rows(store: &PostgresStore) -> Vec<Value> {
+    store.alert_rows().expect("the alert rows")["rows"]
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["kind"].as_str(),
+                Some("task_revise_stalled" | "task_gate_wait_stalled")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The stored key of one watchdog stall row for `task`.
+fn watchdog_stall_key(rows: &[Value], kind: &str, task: i64) -> String {
+    rows.iter()
+        .find(|row| {
+            row["kind"].as_str() == Some(kind) && row["evidence"]["task"].as_i64() == Some(task)
+        })
+        .map_or_else(
+            || panic!("a {kind} row for task {task}"),
+            |row| row["key"].as_str().unwrap_or_default().to_string(),
+        )
+}
+
+/// 1 ms thresholds so any DB-clock advance past the state-entry time is due.
+fn tight_stall_settings() -> Settings {
+    Settings {
+        revise_stall_ms: 1,
+        reported_stall_ms: 1,
+        ..super::settings()
+    }
+}
+
+/// Read the `TASK_STALL_SINCE` entry time for one task.
+fn stall_since_of(store: &PostgresStore, task: i64) -> i64 {
+    let rows = store.alert_task_stall_since().expect("stall since rows");
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["task_id"].as_i64() == Some(task))
+        .and_then(|row| row["since_ms"].as_i64())
+        .unwrap_or_else(|| panic!("a reconstructed since for task {task}"))
+}
+
 /// Watchdog-1204 item 2, end to end through the store and a real
-/// `Monitor::check` start: a task left `reported` with no gate verdict and a
-/// task left `revise` by a rejection both raise their stall alerts on the
-/// first pass with 1 ms thresholds. A restarted loop reconstructs the
-/// episode entry times from the control stream (`TASK_STALL_SINCE`), reads
-/// the two open rows back under the same keys, and fires neither again nor
-/// clears them. Without the reconstruction seed the fresh monitor's
-/// `since` fields stay `None` and the bounds produce no fire, so the first
-/// assertion is the mutation tooth for the restart path.
+/// `Monitor::check` step. The mission is gate-configured
+/// (`mission_configure(..., Some(gate), "gate", ...)`, exactly as the owner
+/// CLI writes it): a task left `reported` with no gate verdict and a task
+/// left `revise` by a rejection both raise their stall alerts on the first
+/// live pass with 1 ms thresholds.
+///
+/// Finding 7's restart-test self-comparison hazard is avoided by priming a
+/// monitor on the EMPTY schema before any setup: that monitor's first real
+/// check folds the scenario records live through `note_stall_entry`, and the
+/// test asserts the in-memory fold's `reported_since_ms`/`revise_since_ms`
+/// equal the `TASK_STALL_SINCE` SQL values (the SQL now times the run's
+/// first record by `event_id`). Only the restarted monitor exercises the SQL
+/// reconstruction path; it reads the two open rows back under the same keys
+/// and fires neither again nor clears them.
 #[test]
 #[allow(clippy::too_many_lines)] // one ordered setup/fire/restart scenario; splitting would obscure the phase ordering
 fn revise_and_reported_tasks_raise_stall_alerts_through_the_step_and_survive_restart() {
     in_schema("alerts_stalls_w1204", |store| {
+        // Prime on the empty schema so the later live check is this monitor's
+        // first folding pass over the scenario records (its start seeded
+        // nothing and set the control frontier to zero).
+        let mut live = Monitor::with(tight_stall_settings());
+        live.check(store)
+            .expect("priming check on the empty schema");
+
         let mission = store
             .mission_add(
                 "watchdog stall reconstruction",
@@ -1939,6 +2000,18 @@ fn revise_and_reported_tasks_raise_stall_alerts_through_the_step_and_survive_res
                 "human",
             )
             .expect("mission added");
+        // Finding 4: the gate-wait watch requires a gate. `mission_add`
+        // leaves `mission_missions.gate` NULL; configure it exactly as
+        // `spawn mission configure --gate <dir> --accept gate` does.
+        store
+            .mission_configure(
+                mission,
+                Some("/data00/watchdog-1204/gate"),
+                "gate",
+                None,
+                None,
+            )
+            .expect("mission configured with a gate");
 
         // Task A: assigned -> delivered -> reported, then no gate at all
         // (the loop-1/loop-2 shape: the judging slot burns while the task
@@ -1976,88 +2049,69 @@ fn revise_and_reported_tasks_raise_stall_alerts_through_the_step_and_survive_res
             }))
             .expect("the rejection is recorded");
 
-        // The reconstruction read pins the episode times the monitor must
-        // adopt; the DB clock must advance past the 1 ms thresholds.
-        let since_rows = store.alert_task_stall_since().expect("stall since rows");
-        let since_of = |task: i64| -> i64 {
-            since_rows
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|row| row["task_id"].as_i64() == Some(task))
-                .and_then(|row| row["since_ms"].as_i64())
-                .unwrap_or_else(|| panic!("a reconstructed since for task {task}"))
-        };
-        let reported_since = since_of(reported);
-        let revise_since = since_of(revise);
+        // The reconstruction read pins the episode times the restart path
+        // adopts; the DB clock must advance past the 1 ms thresholds.
+        let reported_since = stall_since_of(store, reported);
+        let revise_since = stall_since_of(store, revise);
         assert!(reported_since > 0 && revise_since > 0);
 
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let tight = || Settings {
-            revise_stall_ms: 1,
-            reported_stall_ms: 1,
-            ..super::settings()
-        };
-        let stall_rows = |store: &PostgresStore| -> Vec<Value> {
-            store.alert_rows().expect("the alert rows")["rows"]
-                .as_array()
-                .expect("rows array")
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row["kind"].as_str(),
-                        Some("task_revise_stalled" | "task_gate_wait_stalled")
-                    )
-                })
-                .cloned()
-                .collect()
-        };
-        let key_of = |rows: &[Value], kind: &str, task: i64| -> String {
-            rows.iter()
-                .find(|row| {
-                    row["kind"].as_str() == Some(kind)
-                        && row["evidence"]["task"].as_i64() == Some(task)
-                })
-                .map_or_else(
-                    || panic!("a {kind} row for task {task}"),
-                    |row| row["key"].as_str().unwrap_or_default().to_string(),
-                )
-        };
+        // The primed monitor's first real pass folds every setup record
+        // live and records both stalls.
+        live.check(store)
+            .expect("the live check folds the stalls and records them");
+        assert_eq!(
+            live.tasks[&reported].reported_since_ms,
+            Some(reported_since),
+            "the live fold's reported entry time equals TASK_STALL_SINCE"
+        );
+        assert_eq!(
+            live.tasks[&revise].revise_since_ms,
+            Some(revise_since),
+            "the live fold's revise entry time equals TASK_STALL_SINCE"
+        );
 
-        let mut monitor = Monitor::with(tight());
-        monitor
-            .check(store)
-            .expect("the first check records the stalls");
-
-        let rows = stall_rows(store);
+        let rows = watchdog_stall_rows(store);
         assert_eq!(rows.len(), 2, "exactly the two stall alerts: {rows:?}");
         for row in &rows {
             assert_eq!(row["state"], "open", "stall alerts start open: {row}");
         }
-        let revise_key = key_of(&rows, "task_revise_stalled", revise);
-        let reported_key = key_of(&rows, "task_gate_wait_stalled", reported);
+        let revise_key = watchdog_stall_key(&rows, "task_revise_stalled", revise);
+        let reported_key = watchdog_stall_key(&rows, "task_gate_wait_stalled", reported);
         assert_eq!(
             revise_key,
             format!("task_revise_stalled:{revise}:{revise_since}"),
-            "the key uses the reconstructed revise entry time"
+            "the key uses the folded/reconstructed revise entry time"
         );
         assert_eq!(
             reported_key,
             format!("task_gate_wait_stalled:{reported}:{reported_since}"),
-            "the key uses the reconstructed reported entry time"
+            "the key uses the folded/reconstructed reported entry time"
         );
+        // Both stall alerts carry the restart command evidence that places
+        // them in the owner Act queue.
+        for row in &rows {
+            let task = row["evidence"]["task"].as_i64().expect("task evidence");
+            let command = format!("spawn task restart --id {task}");
+            assert_eq!(
+                row["evidence"]["command"].as_str(),
+                Some(command.as_str()),
+                "the stall alert carries the restart command: {row}"
+            );
+        }
 
         // A second pass on the same loop records nothing new.
-        monitor.next_reading_ms = 0;
-        monitor.check(store).expect("the second check");
-        assert_eq!(stall_rows(store).len(), 2, "once per episode");
+        live.next_reading_ms = 0;
+        live.check(store).expect("the second live check");
+        assert_eq!(watchdog_stall_rows(store).len(), 2, "once per episode");
 
         // A restarted loop reads the two open rows back and reconstructs
-        // the same keys: no duplicate fire, no erroneous clear.
-        let mut restarted = Monitor::with(tight());
+        // the same keys via the SQL path: no duplicate fire, no erroneous
+        // clear.
+        let mut restarted = Monitor::with(tight_stall_settings());
         restarted.check(store).expect("the restarted check");
-        let after_restart = stall_rows(store);
+        let after_restart = watchdog_stall_rows(store);
         assert_eq!(
             after_restart.len(),
             2,
@@ -2075,5 +2129,93 @@ fn revise_and_reported_tasks_raise_stall_alerts_through_the_step_and_survive_res
             .collect();
         assert!(keys.contains(&revise_key.as_str()), "{keys:?}");
         assert!(keys.contains(&reported_key.as_str()), "{keys:?}");
+    });
+}
+
+/// Finding 4's store-backed tooth: a review-accept mission with no gate
+/// (`mission_add` only; `mission_missions.gate` stays NULL and the accept
+/// column defaults to `review`) raises only `task_revise_stalled` for the
+/// rejection-driven task; the reported task's gate-wait watch is suppressed
+/// end to end, including after a restarted monitor reconstructs state.
+#[test]
+#[allow(clippy::too_many_lines)] // ordered setup/fire/restart scenario
+fn review_mission_reported_task_raises_only_revise_stall() {
+    in_schema("alerts_stalls_review_w1204", |store| {
+        let mut live = Monitor::with(tight_stall_settings());
+        live.check(store)
+            .expect("priming check on the empty schema");
+
+        // No mission_configure: gate NULL, accept the table default 'review'.
+        let mission = store
+            .mission_add(
+                "review-only watchdog mission",
+                &json!(["/data00/watchdog-1204/repo-review"]),
+                "human",
+            )
+            .expect("mission added");
+
+        let reported = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "agent_w1204_review_rep",
+                "brief",
+                "default",
+            )
+            .expect("assign reported task");
+        store.task_delivered(reported, 1).expect("delivered");
+        assert!(store.task_reported(reported, "done").expect("reported"));
+
+        let revise = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "agent_w1204_review_rev",
+                "brief",
+                "default",
+            )
+            .expect("assign revise task");
+        store.task_delivered(revise, 1).expect("delivered");
+        assert!(store.task_reported(revise, "done").expect("reported"));
+        store
+            .integrator_record(&json!({
+                "type": "task.gated", "id": revise, "revision": 0,
+                "verdict": "rejected", "reason": "red on the base",
+                "base": "abc1234",
+            }))
+            .expect("the rejection is recorded");
+
+        let revise_since = stall_since_of(store, revise);
+        assert!(revise_since > 0);
+        // The reported task still has a reconstructed episode time: the
+        // suppression is the gate predicate, not missing timing.
+        assert!(stall_since_of(store, reported) > 0);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        live.check(store).expect("the live check");
+        let rows = watchdog_stall_rows(store);
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the revise stall on a review mission: {rows:?}"
+        );
+        assert_eq!(rows[0]["kind"], "task_revise_stalled");
+        assert_eq!(rows[0]["evidence"]["task"], revise);
+        assert_eq!(
+            rows[0]["key"],
+            format!("task_revise_stalled:{revise}:{revise_since}")
+        );
+
+        let mut restarted = Monitor::with(tight_stall_settings());
+        restarted.check(store).expect("the restarted check");
+        let after = watchdog_stall_rows(store);
+        assert_eq!(
+            after.len(),
+            1,
+            "restart keeps exactly the revise row: {after:?}"
+        );
+        assert_eq!(after[0]["kind"], "task_revise_stalled");
+        assert_eq!(after[0]["evidence"]["task"], revise);
     });
 }

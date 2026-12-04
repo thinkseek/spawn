@@ -39,7 +39,17 @@ pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
 /// Alert kinds worth the owner's action on Home even when the alert names
 /// no command: outages, stuck or undelivered work, a halted mission, an
 /// owner verdict wait, a failed restore drill and a recorded server error.
-pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 13] = [
+///
+/// `task_revise_stalled` and `task_gate_wait_stalled` (watchdog-1204) join
+/// this family: they are owner-actionable factory stalls of a live task in
+/// the same class as `task_stalled` — the worker is stuck in revision or a
+/// reported task has no gate verdict past the wall-clock budget — and both
+/// carry the `spawn task restart --id` command evidence. They are not noisy
+/// log-only signals: the measurement on the 2026-12-04 factory run showed
+/// real tasks pinned for hours (revise median 23,692 s; gate-wait
+/// 108,108 s total), so hiding them would repeat the blind spot the
+/// watchdog was built to close.
+pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 15] = [
     "owner_request_waiting",
     "deploy_failed",
     "integrator_down",
@@ -48,6 +58,8 @@ pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 13] = [
     "node_lost",
     "agent_stuck",
     "task_stalled",
+    "task_revise_stalled",
+    "task_gate_wait_stalled",
     "task_undelivered",
     "controller_behind",
     "task_parked",
@@ -75,7 +87,7 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
 /// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
 /// the alert step must be placed here (always-action, noisy, or
 /// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
-pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 36] = [
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 38] = [
     "admission_wait",
     "agent_stuck",
     "archive_failed",
@@ -105,7 +117,9 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 36] = [
     "scenario_red",
     "server_error",
     "source_away",
+    "task_gate_wait_stalled",
     "task_parked",
+    "task_revise_stalled",
     "task_stalled",
     "task_state",
     "task_undelivered",

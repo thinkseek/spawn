@@ -297,6 +297,10 @@ impl Monitor {
                     aborts: mission["gate_aborts"].as_i64().unwrap_or_default(),
                     escalated: mission["gate_room_escalated"].as_bool().unwrap_or(false),
                     accept: mission["accept"].as_str().map(str::to_string),
+                    // MIRROR emits `gated` as `m.gate is not null`; the
+                    // live `mission.configured` fold maintains the same
+                    // field for records folded after start.
+                    has_gate: mission["gated"].as_bool().unwrap_or(false),
                     closed_event: mission["closed_event"].as_i64(),
                     backlog: mission["backlog"].as_bool().unwrap_or(false),
                     idle: mission["idle"]["at_ms"]

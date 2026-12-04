@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
 use super::missions::apply_cancel;
-use super::state::{Event, Monitor, Task};
+use super::state::{Event, Mission, Monitor, Task};
 
 /// A worker's task states in which its part is done: what it waits on is
 /// the gate, a reviewer, the landing or the owner's hold (objective 057). A
@@ -40,13 +40,19 @@ pub(super) fn restart_command(task: i64) -> String {
 
 /// One factory-stall watch ([`Monitor::task_stall_bounds`]): the alert kind,
 /// the task state it watches, the state-entry timestamp field, its threshold
-/// in milliseconds (0 disables) and the wording naming what is missing.
+/// in milliseconds (0 disables), the wording naming the established fact
+/// that is missing, and whether the watch only applies to a mission
+/// configured with a gate directory.
 struct StallWatch {
     kind: &'static str,
     state: &'static str,
     since: fn(&Task) -> Option<i64>,
     threshold: i64,
     stalled_what: &'static str,
+    /// The gate-wait watch is meaningless for a review-accept mission whose
+    /// `gate` is NULL: such a `reported` task waits for a human review, not
+    /// for a gate verdict. The revise watch applies to every mission.
+    requires_gate: bool,
 }
 
 /// The task state a record leaves, or `None` when it leaves it as it was.
@@ -398,13 +404,16 @@ impl Monitor {
 
     /// Watchdog-1204 item 2: the two silent factory stalls the measurement
     /// named. A task in `revise` with no new `task.delivered` (the worker's
-    /// rework) past `SPAWN_GATE_REVISE_STALL_SECS` (default 3600), and a
-    /// task in `reported` still waiting for its gate past
-    /// `SPAWN_GATE_REPORTED_STALL_SECS` (default 900). The fold's state and
-    /// the state-entry time are the whole signal: a gate start itself writes
-    /// no control record, and the task leaves `reported` on its verdict.
-    /// Each episode is keyed by its entry timestamp, so a re-entry starts a
-    /// new episode and the old open one clears; `plan` wakes the step at the
+    /// rework) past `SPAWN_ALERT_TASK_REVISE_STALL_SECS` (default 3600), and
+    /// a task in `reported` of a gate-configured mission with no gate verdict
+    /// moving it out past `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS` (default
+    /// 7800 = 130 min, above the 120-min gate wall clock). The fold's state
+    /// and the state-entry time are the whole signal: a gate start itself
+    /// writes no control record, and the task leaves `reported` on its
+    /// verdict. A paused or closed mission suppresses both watches; the
+    /// gate-wait watch additionally requires `mission.gate` non-null. Each
+    /// episode is keyed by its entry timestamp, so a re-entry starts a new
+    /// episode and the old open one clears; `plan` wakes the step at the
     /// bound even when no record moves.
     pub(super) fn task_stall_bounds(&self, now: i64, out: &mut Vec<Event>) {
         let watches = [
@@ -414,22 +423,21 @@ impl Monitor {
                 since: |task: &Task| task.revise_since_ms,
                 threshold: self.settings.revise_stall_ms,
                 stalled_what: "the worker has not delivered its rework",
+                requires_gate: false,
             },
             StallWatch {
                 kind: "task_gate_wait_stalled",
                 state: "reported",
                 since: |task: &Task| task.reported_since_ms,
                 threshold: self.settings.reported_stall_ms,
-                stalled_what: "the gate has not started",
+                stalled_what: "no gate verdict has moved the task out of reported",
+                requires_gate: true,
             },
         ];
         for (id, task) in &self.tasks {
-            let mission_held = self
-                .missions
-                .get(&task.mission)
-                .is_some_and(|mission| mission.paused || mission.closed());
+            let mission = self.missions.get(&task.mission);
             for watch in &watches {
-                self.evaluate_task_stall(*id, task, mission_held, now, watch, out);
+                self.evaluate_task_stall(*id, task, mission, now, watch, out);
             }
         }
     }
@@ -438,7 +446,7 @@ impl Monitor {
         &self,
         id: i64,
         task: &Task,
-        mission_held: bool,
+        mission: Option<&Mission>,
         now: i64,
         watch: &StallWatch,
         out: &mut Vec<Event>,
@@ -446,11 +454,22 @@ impl Monitor {
         let kind = watch.kind;
         let state = watch.state;
         let threshold = watch.threshold;
-        let since = (watch.since)(task);
-        let subject = format!("task #{id}");
-        let open = self.open_keys(kind, &subject);
-        let inactive = mission_held || task.state.as_deref() != Some(state) || threshold <= 0;
+        // Every suppression guard is decided before the subject/key work:
+        // a zero threshold disables the watch; the task must still be in
+        // the watched state; a paused or closed mission intentionally stops
+        // the factory; and the gate-wait watch needs a mission that actually
+        // has a gate (a review-accept mission's `reported` waits on a human
+        // review). A missing mission row (synthetic pure folds) leaves the
+        // watch active, matching the store-backed fold where the row exists.
+        let mission_held = mission.is_some_and(|mission| mission.paused || mission.closed());
+        let gate_missing = watch.requires_gate && mission.is_some_and(|mission| !mission.has_gate);
+        let inactive =
+            threshold <= 0 || task.state.as_deref() != Some(state) || mission_held || gate_missing;
         if inactive {
+            // Only the clear path needs the open-key scan; a task that is
+            // suppressed has its episode's open alerts closed.
+            let subject = format!("task #{id}");
+            let open = self.open_keys(kind, &subject);
             for key in open {
                 out.push(Event::Clear {
                     key,
@@ -470,9 +489,11 @@ impl Monitor {
         // unknown (no mapped entry record), do not clear an alert the store
         // already holds open and do not fire: the next transition establishes
         // the episode and its key.
-        let Some(since) = since else {
+        let Some(since) = (watch.since)(task) else {
             return;
         };
+        let subject = format!("task #{id}");
+        let open = self.open_keys(kind, &subject);
         let key = format!("{kind}:{id}:{since}");
         let due = since.saturating_add(threshold);
         // An earlier visit to the state (a new entry timestamp) leaves its
@@ -493,6 +514,7 @@ impl Monitor {
             return;
         }
         let waited_ms = now.saturating_sub(since);
+        let command = restart_command(id);
         out.push(Event::Fire {
             key,
             kind,
@@ -505,11 +527,16 @@ impl Monitor {
                 "since_ms": since,
                 "waited_ms": waited_ms,
                 "threshold_ms": threshold,
+                "command": command,
                 "reading_ms": now,
             }),
+            // Only established fold facts: the state, the measured wait,
+            // the threshold and what the fold observed missing. No claim
+            // about the cause (e.g. a judging-slot loop) is made here; the
+            // integrator's own bounded-repeat records carry that diagnosis.
             text: format!(
                 "task #{id} has been in `{state}` for {} s (threshold {} s): {}; \
-                 the factory's judging slot may be burned by a silent retry loop",
+                 `{command}` gives it a fresh execution",
                 waited_ms / 1000,
                 threshold / 1000,
                 watch.stalled_what,
