@@ -11,8 +11,13 @@
 //!   [`UNATTENDED_TMPFS_MB`] of the node's L0. It is queued with the task's
 //!   `task.delivered` in one transaction (`spawn_task_delivered_remote`),
 //!   which a delivery to the task's session on this host excludes, either
-//!   way round. A task with a contract is never delivered so: its report is
-//!   a handoff sealed under the contract.
+//!   way round. Its context (Phase 2A: a contracted task's contract and the
+//!   records it names, its resident's portable memory, the feature-map
+//!   slice its leases fall in) goes as one deterministic archive
+//!   ([`crate::deliver::ContextPack`]) published beside the base: the
+//!   grant's `context_pack`, whose digest the agent's inputs name as
+//!   `context_digest`; never in the prompt, which only says where it is
+//!   ([`Footer`]).
 //! - **Collection** ([`collect`], every integrator pass while a remote
 //!   spool is configured, shared directories or the gateway's admin
 //!   bridge): each completed agent job's stored result is read. Its bundle
@@ -22,7 +27,10 @@
 //!   checkpoint (`artifact.committed`, reason `node_returned`, under the
 //!   job's execution `exec_<job>`) and the report as the task's
 //!   (`task.reported` naming the head, only while the task is still
-//!   delivered as this job); then the run is judged valid. Anything else is
+//!   delivered as this job): a contracted task's is the `.spawn/handoff.json`
+//!   the agent committed, sealed from the head in the mirror
+//!   ([`crate::deliver::remote_report`]), or a person is told why none
+//!   seals; then the run is judged valid. Anything else is
 //!   the node's fault, judged on the ledger alone ([`Failure`],
 //!   `spawn_remote_job_fault`): never on the task, its halts or its
 //!   back-offs.
@@ -47,7 +55,7 @@ use serde_json::{Value, json};
 use spawn_core::event::ArtifactRef;
 use spawn_core::id::{BranchName, CommitId};
 use spawn_core::node_proto::grant::{
-    AgentInputs, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
+    AgentInputs, ArtifactRole, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
 };
 use spawn_core::node_proto::result::{
     AGENT_DRAINED, AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED,
@@ -55,11 +63,12 @@ use spawn_core::node_proto::result::{
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    DeliveryFence, FaultNext, NodeReturn, PostgresStore, Publication, RemoteAgentCompleted,
-    RemoteJobKind, RemoteJobSpec, Reservation, ReturnState, ReturnWriter,
+    DeliveryFence, FaultNext, HeldContract, NodeReturn, PostgresStore, Publication,
+    RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec, Reservation, ReturnState, ReturnWriter,
 };
 
 use crate::Flags;
+use crate::deliver::{ContextPack, RemoteReport};
 use crate::integrate::{AgentResultUnread, AgentResults};
 use crate::push::{Pushed, TimedOut};
 
@@ -83,6 +92,57 @@ pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
 pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this workspace (every \
      change you want kept, on the current branch) and write your report to `.spawn/report.md`: \
      what you changed, how you checked it, and what is left open.";
+
+/// What a contracted remote agent's prompt ends with (Phase 2A): where its
+/// context pack is unpacked, and how its handoff comes back.
+pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context/contract.json` \
+     (its sha256 is in `.spawn/context/manifest.json`): its goal, non-goals, leases (the only paths \
+     you may change), invariants and acceptance are the task. The records it names are in \
+     `.spawn/context/records/`, your earlier sealed handoffs in `.spawn/context/memory.json` when \
+     present. When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
+     once: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
+     blocked/failed), \"summary\", \"facts\" (claims with evidence: a file, a test or a check), \
+     \"artifacts\" (paths), \"open\"}, and commit it too (`git add -f .spawn/handoff.json`): Spawn \
+     seals it from that commit before any gate. Never commit `.spawn/context/`.";
+
+/// What a remote agent's prompt adds when its context carries its
+/// resident's memory and no contract.
+pub(crate) const MEMORY_NOTE: &str = "Your earlier sealed handoffs are in \
+     `.spawn/context/memory.json`, their records in `.spawn/context/records/`; never commit \
+     `.spawn/context/`.";
+
+/// How a remote agent's prompt ends, by the context its job carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Footer {
+    /// No context: commit the work, write `.spawn/report.md`
+    /// ([`PROMPT_FOOTER`]).
+    Report,
+    /// Its resident's memory and no contract: the same, and where the
+    /// memory is ([`MEMORY_NOTE`]).
+    Memory,
+    /// A contract: commit the work and the handoff ([`HANDOFF_FOOTER`]).
+    Handoff,
+}
+
+impl Footer {
+    /// The footer of a job carrying `context`.
+    pub(crate) fn of(context: Option<&ContextPack>) -> Self {
+        match context {
+            None => Self::Report,
+            Some(pack) if pack.contracted_pack() => Self::Handoff,
+            Some(_) => Self::Memory,
+        }
+    }
+
+    /// Its text.
+    fn text(self) -> String {
+        match self {
+            Self::Report => PROMPT_FOOTER.to_string(),
+            Self::Memory => format!("{PROMPT_FOOTER} {MEMORY_NOTE}"),
+            Self::Handoff => HANDOFF_FOOTER.to_string(),
+        }
+    }
+}
 
 /// The flags `spawn task remote` takes; any other is refused.
 const FLAGS: [&str; 6] = ["id", "engine", "model", "attended-on", "timeout-s", "root"];
@@ -214,8 +274,15 @@ pub(crate) fn resolve_model(
 
 /// The session's prompt for `brief`: the brief and [`PROMPT_FOOTER`],
 /// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
+#[cfg(test)]
 pub(crate) fn prompt(brief: &str) -> Result<String, String> {
-    let prompt = format!("{}\n\n{PROMPT_FOOTER}", brief.trim_end());
+    prompt_with(brief, Footer::Report)
+}
+
+/// The session's prompt for `brief`: the brief and `footer`'s text,
+/// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
+pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String> {
+    let prompt = format!("{}\n\n{}", brief.trim_end(), footer.text());
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!(
             "the task's brief makes a prompt of {} bytes: a remote agent's prompt is inline, at \
@@ -243,7 +310,8 @@ pub(crate) struct Job<'a> {
 /// unattended the L0 it takes (`oneshot`); attended, the operator's own
 /// disk (`interactive`). Its `env` ties the session to the task, the
 /// mission and the job's execution (`exec_<job id>`, the execution its
-/// events and its return are recorded under).
+/// events and its return are recorded under). A `context_pack` among its
+/// artifacts is named as the inputs' `context_digest` (Phase 2A).
 pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
     let remote = job.remote;
     let mut cost = BTreeMap::from([(format!("agent_{}", remote.engine), 1)]);
@@ -262,6 +330,13 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
     });
     if let Some(model) = &remote.model {
         inputs["model"] = json!(model);
+    }
+    if let Some(pack) = job
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::ContextPack)
+    {
+        inputs["context_digest"] = json!(pack.digest);
     }
     RemoteJobSpec {
         job_id: job.id.to_string(),
@@ -324,7 +399,7 @@ struct TaskFacts {
     #[serde(default)]
     remote_job: Option<String>,
     /// Whether it has a contract: its report is then a handoff sealed
-    /// under it, which a remote agent does not seal.
+    /// under it, from the commit its remote agent returns (Phase 2A).
     #[serde(default)]
     contracted: bool,
 }
@@ -370,13 +445,26 @@ const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget
 /// [`MAX_PROMPT_BYTES`] for any file count and note length. With `None`
 /// (and with [`MainSync::UpToDate`]) the bytes are exactly the historical
 /// prompt.
+#[cfg(test)]
 fn task_prompt(
     task: i64,
     facts: &TaskFacts,
     sync: Option<&crate::remote_main_sync::MainSync>,
 ) -> Result<String, String> {
+    task_prompt_with(task, facts, sync, Footer::Report)
+}
+
+/// `task_prompt` ending with `footer`'s text ([`prompt_with`]): the same
+/// bound, the same arithmetic, the footer's length counted in the
+/// skeleton.
+fn task_prompt_with(
+    task: i64,
+    facts: &TaskFacts,
+    sync: Option<&crate::remote_main_sync::MainSync>,
+    footer: Footer,
+) -> Result<String, String> {
     if facts.state != "revise" {
-        return prompt(&facts.brief);
+        return prompt_with(&facts.brief, footer);
     }
     let note = facts
         .review_note
@@ -401,7 +489,7 @@ fn task_prompt(
     // length is the fixed cost every revise prompt pays; `prompt` rejects a
     // brief that already overflows the cap exactly as the pre-publish
     // validation did.
-    let skeleton_base = prompt(&compose("", ""))?;
+    let skeleton_base = prompt_with(&compose("", ""), footer)?;
     let slack = MAX_PROMPT_BYTES.saturating_sub(skeleton_base.len());
     // Size the sync block against the slack after the "\n\n" separator that
     // precedes it, never above its historical 1400-byte ceiling. The
@@ -415,9 +503,9 @@ fn task_prompt(
     // The skeleton now includes the bounded sync block; the review note is
     // cut to exactly the room left under the cap, so the final prompt can
     // never exceed MAX_PROMPT_BYTES for any note or file count.
-    let skeleton = prompt(&compose("", &sync_block))?;
+    let skeleton = prompt_with(&compose("", &sync_block), footer)?;
     let room = MAX_PROMPT_BYTES.saturating_sub(skeleton.len());
-    prompt(&compose(&bounded_note(note, room), &sync_block))
+    prompt_with(&compose(&bounded_note(note, room), &sync_block), footer)
 }
 
 /// `note` within `room` bytes: whole when it fits; otherwise about the
@@ -455,11 +543,53 @@ pub(crate) enum DispatchMode {
     Auto,
 }
 
+/// The revision an automatic re-dispatch read its task at
+/// ([`PostgresStore::remote_agent_revisions_waiting`]): its mission and
+/// its revision round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Revision {
+    pub(crate) mission: i64,
+    pub(crate) revisions: i32,
+}
+
+impl Revision {
+    /// Refused unless task `task`, now `state` in `mission` at round
+    /// `revisions`, is still the sent-back task this revision was read as.
+    pub(crate) fn check(
+        self,
+        task: i64,
+        state: &str,
+        mission: i64,
+        revisions: i32,
+    ) -> Result<(), String> {
+        if state != "revise" {
+            Err(format!(
+                "task {task} is {state}: only a sent-back task may be automatically re-dispatched"
+            ))
+        } else if revisions != self.revisions {
+            Err(format!(
+                "task {task} moved from revision {} to {revisions}; refusing stale queued \
+                 re-dispatch",
+                self.revisions
+            ))
+        } else if mission != self.mission {
+            Err(format!(
+                "task {task} mission {mission} changed from submitted mission {}",
+                self.mission
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// `spawn task remote`: deliver `remote.task` to an agent on a node, with
 /// the integrator's mirrors under `root` and the gateway's files where
-/// `lookup` says. Nothing is published before the task and its prompt are
-/// checked, and nothing is queued unless the task is recorded delivered in
-/// the same transaction.
+/// `lookup` says. Nothing is published before the task, its context and its
+/// prompt are checked, and nothing is queued unless the task is recorded
+/// delivered in the same transaction. A contracted task, and a resident
+/// with sealed handoffs, carry their context pack (Phase 2A,
+/// [`crate::deliver::remote_context`]).
 pub(crate) fn dispatch(
     store: &PostgresStore,
     root: &Path,
@@ -467,8 +597,42 @@ pub(crate) fn dispatch(
     lookup: &impl Fn(&str) -> Option<String>,
     mode: DispatchMode,
 ) -> Result<Value, String> {
-    let task = remote.task;
+    deliver_remote(store, root, remote, lookup, mode, None)
+}
+
+/// The automatic re-dispatch of a sent-back task read as `revision`: the
+/// one delivery [`dispatch`] makes ([`DispatchMode::Auto`]), its context
+/// pack and contract fence among it, refused before anything is read
+/// further or published unless the task is still that revision.
+pub(crate) fn dispatch_revision(
+    store: &PostgresStore,
+    root: &Path,
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+    revision: Revision,
+) -> Result<Value, String> {
+    deliver_remote(
+        store,
+        root,
+        remote,
+        lookup,
+        DispatchMode::Auto,
+        Some(revision),
+    )
+}
+
+/// Task `task` as a delivery reads it: its facts, whether it was sent
+/// back, and its contract (as the facts read it). Refused unless it is
+/// assigned or sent back, and, for `revision`, still that revision.
+fn read_task(
+    store: &PostgresStore,
+    task: i64,
+    revision: Option<Revision>,
+) -> Result<(TaskFacts, bool, Option<HeldContract>), String> {
     let facts = TaskFacts::read(store, task)?;
+    if let Some(revision) = revision {
+        revision.check(task, &facts.state, facts.mission_id, facts.revisions)?;
+    }
     let revise = match facts.state.as_str() {
         "assigned" => false,
         "revise" => true,
@@ -478,28 +642,54 @@ pub(crate) fn dispatch(
             ));
         }
     };
-    if facts.contracted {
+    let held = store
+        .task_contract_held(task)
+        .map_err(|error| format!("task {task}: {error}"))?;
+    if held.is_some() != facts.contracted {
         return Err(format!(
-            "task {task} has a contract: its report is a handoff sealed under it, which a remote \
-             agent does not seal; deliver it to a session on this host"
+            "task {task}'s contract changed while it was read: deliver it again"
         ));
     }
+    Ok((facts, revise, held))
+}
+
+/// [`dispatch`], fenced on `revision` when an automatic re-dispatch read
+/// one ([`dispatch_revision`]).
+fn deliver_remote(
+    store: &PostgresStore,
+    root: &Path,
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+    mode: DispatchMode,
+    revision: Option<Revision>,
+) -> Result<Value, String> {
+    let task = remote.task;
+    let (facts, revise, held) = read_task(store, task, revision)?;
     let source = facts.source.as_deref().ok_or_else(|| {
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
     bound_to(store, task, &facts.agent_id, source)?;
-    // Validate the prompt without the main-sync block first: a brief (or
-    // review) that cannot fit the inline cap is refused before any mirror
-    // merge or baseline publication runs. The final prompt, with the
-    // published base's sync block, is built after the base exists.
-    task_prompt(task, &facts, None)?;
     // Read before the base is published: a return of the agent's recorded
     // after it makes the base stale, and the delivery is refused; the base
-    // must hold the one recorded now.
+    // must hold the one recorded now. Sampled before the resident's memory
+    // too: a return sealed between the two is then fenced out by the
+    // generation (the delivery answers false), never quietly missing from
+    // the memory the job carries.
     let returned = store
         .agent_remote_return_head(&facts.agent_id)
         .map_err(|error| format!("task {task}: {error}"))?;
     let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
+    // The task's context (its contract's records, its resident's memory),
+    // read before anything is published: a record the context store does
+    // not hold refuses the delivery with nothing published or queued.
+    let context =
+        crate::deliver::remote_context(store, root, &facts.agent_id, task, held.as_ref())?;
+    let footer = Footer::of(context.pack.as_ref());
+    // Validate the prompt without the main-sync block first: a brief (or
+    // review) that cannot fit the inline cap is refused before any mirror
+    // merge or baseline publication runs. The final prompt, with the
+    // published base's sync block, is built after the base exists.
+    task_prompt_with(task, &facts, None, footer)?;
     let base = crate::integrate::publish_agent_base(
         root,
         source,
@@ -508,7 +698,19 @@ pub(crate) fn dispatch(
         returned.as_ref().map(|(_, commit)| commit.as_str()),
         lookup,
     )?;
-    let prompt = task_prompt(task, &facts, Some(&base.main_sync))?;
+    let prompt = task_prompt_with(task, &facts, Some(&base.main_sync), footer)?;
+    let mut artifacts = vec![base.baseline.clone()];
+    if let Some(packed_context) = context.pack {
+        let pack = publish_context(
+            root,
+            source,
+            &base.base,
+            held.as_ref(),
+            packed_context,
+            lookup,
+        )?;
+        artifacts.push(pack);
+    }
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
         id: &job_id,
@@ -518,7 +720,7 @@ pub(crate) fn dispatch(
         base: &base.base,
         prompt: &prompt,
         remote,
-        artifacts: std::slice::from_ref(&base.baseline),
+        artifacts: &artifacts,
     });
     check_inputs(&spec)?;
     // Auto re-dispatch only: re-check the mission is still live immediately
@@ -539,17 +741,21 @@ pub(crate) fn dispatch(
             facts.mission_id
         ));
     }
+    // What this delivery was built from: the contract its pack came from
+    // (or none), the agent's returned work, and the log its resident
+    // memory was folded from. Any of it moved meanwhile leaves the job
+    // unqueued, for a later pass to build afresh.
+    let packed = held.map(|held| held.digest.to_string()).unwrap_or_default();
+    let built = spawn_postgres::RemoteDeliveryFence {
+        returned_gen: Some(expected_gen),
+        contract_digest: Some(packed.as_str()),
+        handoff_seq: Some(context.memory_seq),
+    };
     let delivered = store
-        .task_delivered_remote_fenced(task, &facts.fence(), &spec, Some(expected_gen))
+        .task_delivered_remote_as_built(task, &facts.fence(), &spec, &built)
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
-        return Err(format!(
-            "task {task} was not delivered: it is no longer assigned or sent back as it was read \
-             (a review or a reassign came meanwhile), or a delivery to its session on this host is \
-             under way, or a command of that session here is still outstanding, or another task \
-             of that session is delivered, or work of its agent returned from a node is being \
-             published or was recorded after its base was read"
-        ));
+        return Err(undelivered(task));
     }
     Ok(json!({
         "task": task,
@@ -561,7 +767,51 @@ pub(crate) fn dispatch(
         "model": remote.model,
         "attended_on": remote.attended_on,
         "prompt_mode": spec.spec["inputs"]["prompt_mode"],
+        "context_digest": spec.spec["inputs"]["context_digest"],
     }))
+}
+
+/// Why task `task`'s fenced remote delivery queued nothing.
+fn undelivered(task: i64) -> String {
+    format!(
+        "task {task} was not delivered: it is no longer assigned or sent back as it was read \
+         (a review, a reassign or a contract came meanwhile), or a delivery to its session on \
+         this host is under way, or a command of that session here is still outstanding, or \
+         another task of that session is delivered, or work of its agent returned from a node \
+         is being published or was recorded after its base was read"
+    )
+}
+
+/// Publish `context` as a job's `context_pack` artifact, with the
+/// feature-map slice of `held`'s leases in the registry of `base` (the
+/// published base), read from `source`'s mirror under `root` (none when it
+/// cannot be read: the slice is a hint).
+fn publish_context(
+    root: &Path,
+    source: &str,
+    base: &str,
+    held: Option<&HeldContract>,
+    context: ContextPack,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<ArtifactUrl, String> {
+    let slice = held.and_then(|held| {
+        let mirror = crate::sources::mirror_path(root, Some(source)).ok()?;
+        crate::deliver::feature_slice_at(&mirror, base, &held.contract.leases, probe_deadline())
+    });
+    // The slice is a hint, and the baseline this pack was built against
+    // is published by now: a pack that would cross the cap with it goes
+    // without it rather than leave a published baseline nothing was
+    // delivered for.
+    let cap = crate::deliver::pack_cap();
+    let (context, took) = context.with_feature_slice_if_fits(slice, cap);
+    if !took {
+        eprintln!(
+            "integrate: the feature-map slice of the base's registry is left out of the \
+             context pack: with it the pack would be over the {cap} bytes a node is sent"
+        );
+    }
+    let archive = context.archive()?;
+    crate::integrate::publish_context_pack(root, &archive, lookup)
 }
 
 /// Refuse to deliver task `task` to a node unless its agent's workspace is
@@ -1048,7 +1298,18 @@ fn settle_reserved(
         Ok(true) => {
             let lost = "(the remote agent's report was lost with its result; its work is on the \
                         agent's branch)";
-            match record(store, &mirror, job, &facts, &held.head, lost) {
+            // The base its job was delivered on: a contracted task's
+            // handoff is told from that base's; unread, a later pass.
+            let base = match store.remote_job(&job.job_id) {
+                Ok(row) => row.and_then(|row| row.base_commit),
+                Err(error) => return Some(Collected::Later(error.to_string())),
+            };
+            let at = Collecting {
+                store,
+                root,
+                mirror: &mirror,
+            };
+            match record(at, job, &facts, base.as_deref(), &held.head, lost) {
                 Ok(Some(reported)) => Some(report(store, results, job, task, held.head, reported)),
                 Ok(None) => None,
                 Err(stop) => Some(stopped(stop)),
@@ -1311,15 +1572,12 @@ fn deliver_work(
         // reservation and the recorded commit both name the safe tip.
         effective.head = safe_head;
     }
-    let published = publish(
+    let at = Collecting {
         store,
-        &mirror,
-        source,
-        job,
-        facts,
-        &effective,
-        scratch.as_deref(),
-    )?;
+        root,
+        mirror: &mirror,
+    };
+    let published = publish(at, source, job, facts, &effective, scratch.as_deref())?;
     if published.is_some()
         && let Some(scratch) = &scratch
     {
@@ -1355,6 +1613,16 @@ fn delete_scratch_ref(mirror: &Path, scratch: &str) {
     }
 }
 
+/// Where a node's return is collected: the ledger, the integrator's root
+/// (its context store, which a contracted task's handoff is sealed under)
+/// and the source's mirror.
+#[derive(Clone, Copy)]
+struct Collecting<'a> {
+    store: &'a PostgresStore,
+    root: &'a Path,
+    mirror: &'a Path,
+}
+
 /// `returned.head` published for the task (`facts`) in three steps, no git
 /// run while a transaction or a lock is held: its publication reserved for
 /// this collector ([`PostgresStore::remote_return_reserve`] as
@@ -1380,14 +1648,14 @@ fn delete_scratch_ref(mirror: &Path, scratch: &str) {
 /// the receiving side); unread, it is kept. A kept reservation is settled
 /// by this collector's next pass, or by another past its hold.
 fn publish(
-    store: &PostgresStore,
-    mirror: &Path,
+    at: Collecting<'_>,
     source: &str,
     job: &RemoteAgentCompleted,
     facts: &TaskFacts,
     returned: &AgentReturn,
     scratch: Option<&str>,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
+    let Collecting { store, mirror, .. } = at;
     let agent = facts.agent_id.as_str();
     let (task, job_id, epoch) = (facts.id, job.job_id.as_str(), job.lease_epoch);
     let writer = return_writer();
@@ -1410,7 +1678,14 @@ fn publish(
     }
     let (why, dead) = match push_head(mirror, source, job_id, agent, &returned.head, scratch) {
         Pushing::Landed => {
-            return record(store, mirror, job, facts, &returned.head, &returned.report);
+            return record(
+                at,
+                job,
+                facts,
+                Some(returned.base.as_str()),
+                &returned.head,
+                &returned.report,
+            );
         }
         Pushing::Diverged(failure) if !had_prior_push => {
             store
@@ -1429,7 +1704,14 @@ fn publish(
     };
     let holds = branch_holds(mirror, source, agent, job_id, &returned.head);
     match afterwards(!had_prior_push && dead, &holds) {
-        Afterwards::Record => record(store, mirror, job, facts, &returned.head, &returned.report),
+        Afterwards::Record => record(
+            at,
+            job,
+            facts,
+            Some(returned.base.as_str()),
+            &returned.head,
+            &returned.report,
+        ),
         Afterwards::Release => {
             store
                 .remote_return_settled(task, job_id, epoch, writer)
@@ -1515,15 +1797,35 @@ fn return_writer() -> &'static ReturnWriter {
 /// checkpoint with `report` and the task reported, the reservation
 /// released ([`PostgresStore::remote_return_commit`]): what the report
 /// came to, `None` when the return is no longer current, or a later pass
-/// when another collector took the publication over.
+/// when another collector took the publication over. A contracted task is
+/// reported by the handoff its agent committed, sealed from `head` in
+/// `mirror` ([`crate::deliver::remote_report`], the context store under
+/// `root`); one none seals from is refused for good, why said, so a person
+/// is told (its prose is never taken), its work on the agent's branch.
+/// Its handoff is one written for this delivery, on `base` (its job's base
+/// commit; unknown, a contracted task's seal waits). The seal not read
+/// (the ledger, the mirror) is a later pass.
 fn record(
-    store: &PostgresStore,
-    mirror: &Path,
+    at: Collecting<'_>,
     job: &RemoteAgentCompleted,
     facts: &TaskFacts,
+    base: Option<&str>,
     head: &str,
     report: &str,
 ) -> Result<Option<Result<bool, StoreError>>, Stop> {
+    let Collecting {
+        store,
+        root,
+        mirror,
+    } = at;
+    let reported_as =
+        crate::deliver::remote_report(store, root, mirror, facts.id, base, head, probe_deadline())
+            .map_err(|error| Stop::Later(format!("seal task {}'s handoff: {error}", facts.id)))?;
+    let (handoff, unsealed) = match &reported_as {
+        RemoteReport::Prose => (None, None),
+        RemoteReport::Sealed(packet) => (Some(packet), None),
+        RemoteReport::Refused(why) => (None, Some(why.as_str())),
+    };
     let agent = facts.agent_id.as_str();
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(mirror),
@@ -1544,13 +1846,20 @@ fn record(
             lease_epoch: job.lease_epoch,
             artifact,
             report: text,
+            handoff,
             writer: return_writer(),
         })
         .map_err(|error| ledger("record", job, &error))?;
     match committed {
         Publication::Stale => Ok(None),
         Publication::Busy => Err(busy(facts.id)),
-        Publication::Recorded(reported) => Ok(Some(reported)),
+        Publication::Recorded(reported) => Ok(Some(match (reported, unsealed) {
+            // Prose for a contracted task, refused: why no handoff sealed.
+            (Err(error), Some(why)) if refused_for_good(&error) => Err(StoreError::Rejected(
+                format!("its handoff was not sealed: {why}"),
+            )),
+            (reported, _) => reported,
+        })),
     }
 }
 

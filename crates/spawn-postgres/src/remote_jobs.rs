@@ -168,6 +168,27 @@ pub struct DeliveryFence<'a> {
     pub session_id: &'a str,
 }
 
+/// What a remote delivery of a task was built from, which the ledger
+/// checks is still so before it queues the job. Each `None` asks nothing
+/// of that one, so a caller fences only what it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteDeliveryFence<'a> {
+    /// The agent's returned-work generation, read before the job's base
+    /// was published ([`PostgresStore::agent_remote_return_gen`]): a
+    /// return recorded since leaves the base behind that work (AR-5C).
+    pub returned_gen: Option<i64>,
+    /// The digest of the task's latest contract when its context pack was
+    /// built (`Some("")` when it read none): a contract revised or
+    /// attached since would leave the pack stale. A contracted task
+    /// delivered without one named at all is refused (22023), so it is
+    /// never delivered unfenced (Phase 2A).
+    pub contract_digest: Option<&'a str>,
+    /// The agent's sealed-handoff generation when its resident memory was
+    /// folded (`spawn_agent_handoff_gen`): a handoff a local sibling
+    /// sealed since would leave that memory stale (Phase 2A).
+    pub handoff_seq: Option<i64>,
+}
+
 /// A node's return of an agent job, as
 /// [`PostgresStore::remote_return_commit`] records it.
 #[derive(Debug)]
@@ -184,8 +205,11 @@ pub struct NodeReturn<'a> {
     pub lease_epoch: i64,
     /// The returned head on the agent's branch.
     pub artifact: spawn_core::event::ArtifactRef,
-    /// The agent's report.
+    /// The agent's report: prose, for a task without a contract.
     pub report: &'a str,
+    /// The handoff sealed from the returned commit, for a contracted task
+    /// (Phase 2A): the report is then its summary, never `report`.
+    pub handoff: Option<&'a spawn_core::coord::HandoffPacket>,
     /// The collector that reserved the publication.
     pub writer: &'a ReturnWriter,
 }
@@ -2152,7 +2176,10 @@ impl PostgresStore {
     /// checks of a delivery, then `job` (an `agent` job of this task)
     /// queued and `task.delivered` recorded naming it. False, with nothing
     /// queued, when the task is not `assigned` or `revise`, or is no longer
-    /// the task `fence` read (its revision, its worker).
+    /// the task `fence` read (its revision, its worker). A contracted task
+    /// is refused (22023): it goes only through
+    /// [`Self::task_delivered_remote_as_built`], which names the contract
+    /// its context pack was built from.
     pub fn task_delivered_remote(
         &self,
         task: i64,
@@ -2165,28 +2192,53 @@ impl PostgresStore {
     /// [`Self::task_delivered_remote`], fenced on the agent's work returned
     /// from a node too (AR-5C): false, with nothing queued, while a
     /// publication of such work of the agent's is reserved, or when
-    /// `expected_remote_gen` (its [`Self::agent_remote_return_gen`] read
-    /// before the job's base was published) is no longer current, since the
-    /// base would be behind that work. `None` asks only the first.
+    /// `returned_gen` (its [`Self::agent_remote_return_gen`] read before
+    /// the job's base was published) is no longer current, since the base
+    /// would be behind that work. `None` asks only the first. A contracted
+    /// task is refused here too (22023).
     pub fn task_delivered_remote_fenced(
         &self,
         task: i64,
         fence: &DeliveryFence<'_>,
         job: &RemoteJobSpec,
-        expected_remote_gen: Option<i64>,
+        returned_gen: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        self.task_delivered_remote_as_built(
+            task,
+            fence,
+            job,
+            &RemoteDeliveryFence {
+                returned_gen,
+                ..RemoteDeliveryFence::default()
+            },
+        )
+    }
+
+    /// [`Self::task_delivered_remote`] fenced on everything the delivery
+    /// was built from ([`RemoteDeliveryFence`]): false, with nothing
+    /// queued, when any of it has moved since, so a job never goes with a
+    /// stale pack or a stale memory.
+    pub fn task_delivered_remote_as_built(
+        &self,
+        task: i64,
+        fence: &DeliveryFence<'_>,
+        job: &RemoteJobSpec,
+        built: &RemoteDeliveryFence<'_>,
     ) -> Result<bool, StoreError> {
         let job =
             serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(self
             .query_one(
-                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6)",
+                "select spawn_task_delivered_remote($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &task,
                     &fence.revisions,
                     &fence.agent_id,
                     &fence.session_id,
                     &job,
-                    &expected_remote_gen,
+                    &built.returned_gen,
+                    &built.contract_digest,
+                    &built.handoff_seq,
                 ],
             )?
             .get(0))
@@ -2236,9 +2288,10 @@ impl PostgresStore {
     ///
     /// The predicates are the work order's exact set, over existing tables
     /// only (no schema change): the task is `revise` in an open, active,
-    /// non-paused, non-halted mission; it has no `coord_contracts` row (a
-    /// contracted task is delivered to a host session, never re-dispatched
-    /// remotely); its latest delivery's job (`spawn_task_remote_job`) is an
+    /// non-paused, non-halted mission, contracted or not (Phase 2A: a
+    /// contracted task goes back to a node with its context pack, its
+    /// handoff sealed from the returned commit); its latest delivery's job
+    /// (`spawn_task_remote_job`) is an
     /// `agent` job that `completed` and was unattended (`attended_on is
     /// null`); no return publication lock is open for it (a collection is
     /// still publishing its last return); and no sibling task of the same
@@ -2259,7 +2312,6 @@ impl PostgresStore {
                     and m.state in ('open', 'active')
                     and m.pause_event is null
                     and m.halted is null
-                    and not exists (select 1 from coord_contracts c where c.task = k.id)
                     and j.kind = 'agent'
                     and j.state = 'completed'
                     and j.attended_on is null
@@ -2314,8 +2366,8 @@ impl PostgresStore {
     /// remote_job, contracted}` (`source` the
     /// mission's first, or null; `remote_job` the job its latest
     /// `task.delivered` names, or null; `contracted` whether it has a
-    /// contract, whose handoff a remote agent does not seal), or `None` when
-    /// there is no such task.
+    /// contract, whose handoff the collection seals from the returned
+    /// commit), or `None` when there is no such task.
     pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
         Ok(self
             .query_one(
@@ -2559,7 +2611,9 @@ impl PostgresStore {
     /// the writer still holds this publication's reservation and the return
     /// is current ([`Self::remote_return_reserve`]), the return is recorded as the
     /// agent's checkpoint ([`Self::node_return_record`]'s event), the report
-    /// (`spawn_task_reported_remote`) in a savepoint of its own, and the
+    /// (`spawn_task_reported_remote`: prose, or the sealed handoff of a
+    /// contracted task, whose summary is the report) in a savepoint of its
+    /// own, and the
     /// reservation released whatever its state (its head is recorded), all
     /// committed together, the job's ledger row held meanwhile so no
     /// judging moves its epoch: a report refused
@@ -2573,9 +2627,18 @@ impl PostgresStore {
             job_id,
             lease_epoch,
             report,
+            handoff,
             writer,
             ..
         } = returned;
+        // A handoff the store refuses (credential-shaped text) is the
+        // report's refusal, never the publication's: the checkpoint and the
+        // release are recorded whatever the report comes to.
+        let sealed = handoff.map(crate::coord::handoff_args).transpose();
+        let text = match handoff {
+            Some(packet) => packet.summary.as_str().to_string(),
+            None => crate::missions::masked(report),
+        };
         let fence = writer.fence.as_str();
         let head = returned.artifact.commit.as_str().to_string();
         let mut event = node_return_event(
@@ -2615,19 +2678,25 @@ impl PostgresStore {
             ],
         )
         .map_err(|error| backend(&error))?;
-        let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
-        let reported = savepoint.query_one(
-            "select spawn_task_reported_remote($1, $2, $3, $4)",
-            &[&task, &job_id, &crate::missions::masked(report), &head],
-        );
-        let reported = match reported {
-            Ok(row) => {
-                savepoint.commit().map_err(|error| backend(&error))?;
-                Ok(row.get(0))
-            }
-            Err(error) => {
-                savepoint.rollback().map_err(|error| backend(&error))?;
-                Err(backend(&error))
+        let reported = match sealed {
+            Err(refused) => Err(refused),
+            Ok(sealed) => {
+                let (packet, digest) = sealed.unzip();
+                let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
+                let reported = savepoint.query_one(
+                    "select spawn_task_reported_remote($1, $2, $3, $4, $5, $6)",
+                    &[&task, &job_id, &text, &head, &packet, &digest],
+                );
+                match reported {
+                    Ok(row) => {
+                        savepoint.commit().map_err(|error| backend(&error))?;
+                        Ok(row.get(0))
+                    }
+                    Err(error) => {
+                        savepoint.rollback().map_err(|error| backend(&error))?;
+                        Err(backend(&error))
+                    }
+                }
             }
         };
         tx.execute(

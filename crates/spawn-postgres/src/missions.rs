@@ -128,30 +128,19 @@ from (
              order by e.session_seq desc limit 1)
          end as restart,
          -- A task's agent job when its latest `task.delivered` went to a
-         -- node (AR-5C; `spawn_task_remote_job`, inlined for a reader
-         -- without its grant), whatever its state since: its session here
-         -- does none of its work, so no report is collected, and nothing is
-         -- stopped or retired here for it.
-         case when k.delivered_at_ms is not null then
-           (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
-              from spawn_events e
-             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-               and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-             order by e.id desc limit 1)
-         end as remote_job,
+         -- node (AR-5C; `spawn_task_remote_job`, which the reader may
+         -- execute), whatever its state since: its session here does none
+         -- of its work, so no report is collected, and nothing is stopped
+         -- or retired here for it. A recovered delivery's job is its
+         -- successor, the one the node runs now.
+         case when k.delivered_at_ms is not null then spawn_task_remote_job(k.id) end
+             as remote_job,
          -- A reassigned task's predecessor's agent job, when that task's
-         -- latest delivery went to a node (AR-5C, inlined as `remote_job`):
-         -- no session here ran it, so nothing here is waited for before the
+         -- latest delivery went to a node (AR-5C, as `remote_job`): no
+         -- session here ran it, so nothing here is waited for before the
          -- replacement goes.
-         case when k.reassign_of is not null then
-           (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
-              from spawn_events e
-             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-               and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-               and e.kind -> 'detail' -> 'record' ->> 'id' = k.reassign_of::text
-             order by e.id desc limit 1)
-         end as reassign_from_job,
+         case when k.reassign_of is not null then spawn_task_remote_job(k.reassign_of) end
+             as reassign_from_job,
          case when k.reissue_of is not null then
            (select e.kind -> 'detail' -> 'record' -> 'attempts' from spawn_events e
              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
@@ -491,13 +480,11 @@ from (
      -- Its latest delivery went to a node (AR-5C): the resident's session
      -- here ran none of it, so nothing is stopped, set aside or told. Read
      -- after `latest` chose the resident's latest delivery, so an older
-     -- cancelled task is never found instead.
-     and (select e.kind -> 'detail' -> 'record' ->> 'remote_job'
-            from spawn_events e
-           where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-             and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-             and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-           order by e.id desc limit 1) is null
+     -- cancelled task is never found instead. Asked of the delivery, not
+     -- of the job its recovery chain ends at: a chain the reader cannot
+     -- trust reads as no job, and this would then set aside work a node
+     -- may still be doing.
+     and not spawn_task_is_remote_delivery(k.id)
 ) t";
 
 /// What the dispatcher measures stalls from (`dispatch/stall.rs`,
@@ -550,12 +537,20 @@ select jsonb_build_object(
     left join lateral (
       select jsonb_build_object('id', e.id, 'type', x.r ->> 'type', 'at_ms', e.recorded_at_ms,
                                 'age_ms', (select ms from now) - e.recorded_at_ms,
-                                -- A delivery to a node (AR-5C): its job and where it is.
-                                'remote_job', x.r ->> 'remote_job',
+                                -- A delivery to a node (AR-5C): the job
+                                -- it waits on now and where that is. A
+                                -- recovery moves the delivery onto a
+                                -- successor (`spawn_task_remote_job`), so
+                                -- a recovered task waits on the job the
+                                -- node runs and never on the cancelled
+                                -- one its record named.
+                                'remote_job', rj.job,
                                 'remote_state', (select j.state from spawn_remote_jobs j
-                                                  where j.job_id = x.r ->> 'remote_job')) as record
+                                                  where j.job_id = rj.job)) as record
         from spawn_events e
        cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
+       cross join lateral (select case when x.r ->> 'remote_job' is not null
+                                       then spawn_task_remote_job(o.id) end as job) rj
        where e.session_id = 'session_control' and e.event_name = 'control.recorded'
          and e.kind -> 'detail' -> 'record' ->> 'id' = o.id::text
          and case o.state

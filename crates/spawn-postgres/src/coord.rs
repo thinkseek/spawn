@@ -49,10 +49,7 @@ impl PostgresStore {
     /// the handoff and its digest. False when the task is not delivered (as
     /// [`Self::task_reported_with`]).
     pub fn task_reported_handoff(&self, handoff: &HandoffPacket) -> Result<bool, StoreError> {
-        let packet = unmasked("handoff", handoff)?;
-        let digest = handoff
-            .digest()
-            .map_err(|error| refused("handoff", &error))?;
+        let (packet, digest) = handoff_args(handoff)?;
         let row = self.query_one(
             "select spawn_task_reported($1, $2, $3, $4, $5)",
             &[
@@ -60,11 +57,24 @@ impl PostgresStore {
                 &handoff.summary.as_str(),
                 &handoff.commit.as_str(),
                 &packet,
-                &digest.to_string(),
+                &digest,
             ],
         )?;
         Ok(row.get(0))
     }
+}
+
+/// A sealed handoff as a report's SQL takes it: its JSON, refused when it
+/// holds credential-shaped text ([`credential_free`]: masked, it would be
+/// another record), and the digest of its canonical bytes.
+pub(crate) fn handoff_args(
+    handoff: &HandoffPacket,
+) -> Result<(serde_json::Value, String), StoreError> {
+    let packet = unmasked("handoff", handoff)?;
+    let digest = handoff
+        .digest()
+        .map_err(|error| refused("handoff", &error))?;
+    Ok((packet, digest.to_string()))
 }
 
 /// Refused when `record` holds credential-shaped text, the check every

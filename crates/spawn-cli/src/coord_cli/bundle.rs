@@ -30,10 +30,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use spawn_core::coord::{
-    Canonical, ContextBundle, Fact, HandoffPacket, Invariant, RECORD_CAP, Sha256, fact_digests,
+    Canonical, ContextBundle, DecisionRecord, Fact, HandoffPacket, Invariant, RECORD_CAP, Sha256,
+    fact_digests,
 };
 use spawn_core::port::StoreError;
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ContextRecord, PostgresStore};
 
 use super::cas::ContextCas;
 
@@ -73,10 +74,14 @@ impl Omitted {
     }
 }
 
-/// A bundle, the facts it names by digest, and what it leaves out.
+/// A bundle, the facts and the decisions it names by digest, and what it
+/// leaves out.
 pub(crate) struct Folded {
     pub(crate) bundle: ContextBundle,
     pub(crate) facts: BTreeMap<Sha256, Fact>,
+    /// The decisions in force the bundle names, read from the log: [`keep`]
+    /// puts them beside it, so a worker reads what its bundle names.
+    pub(crate) decisions: BTreeMap<Sha256, DecisionRecord>,
     pub(crate) omitted: Omitted,
 }
 
@@ -90,7 +95,7 @@ pub(crate) fn fold(
     task: i64,
     invariants: BTreeSet<Invariant>,
 ) -> Result<Folded, String> {
-    store.fold_bundle(mission, task, |source| {
+    let mut folded = store.fold_bundle(mission, task, |source| {
         let mut bundle = ContextBundle {
             mission,
             through_event: source.through_event,
@@ -128,9 +133,35 @@ pub(crate) fn fold(
         Ok(Folded {
             bundle,
             facts,
+            decisions: BTreeMap::new(),
             omitted,
         })
-    })
+    })?;
+    // The records of the decisions it names, read after the fold's own
+    // snapshot is closed (the fold holds the one connection).
+    folded.decisions = decisions_of(store, &folded.bundle.decisions)?;
+    Ok(folded)
+}
+
+/// The decision records `digests` name, from the control log: what [`keep`]
+/// puts in the context store beside the bundle naming them. A digest the
+/// log holds as no decision is an error.
+fn decisions_of(
+    store: &PostgresStore,
+    digests: &BTreeSet<Sha256>,
+) -> Result<BTreeMap<Sha256, DecisionRecord>, String> {
+    let mut decisions = BTreeMap::new();
+    for digest in digests {
+        let record = store
+            .context_record(digest)
+            .map_err(|error| format!("read the decision {digest}: {error}"))?
+            .ok_or_else(|| format!("the log holds no decision {digest}"))?;
+        let ContextRecord::Decision(decision) = record else {
+            return Err(format!("{digest} is no decision"));
+        };
+        decisions.insert(*digest, decision);
+    }
+    Ok(decisions)
 }
 
 /// Whether a list went into a bundle whole, or was cut where its next item
@@ -238,14 +269,23 @@ fn ranked(
     })
 }
 
-/// Keep `folded`'s bundle and every fact it names in `cas`; their digests,
-/// the bundle's first.
+/// Keep `folded`'s bundle, every fact and every decision it names in
+/// `cas`; their digests, the bundle's first. Each record is checked
+/// against the digest its bundle names: a worker reads what it names, and
+/// its task's pin holds them all.
 pub(crate) fn keep(cas: &ContextCas, folded: &Folded) -> Result<Vec<Sha256>, String> {
     let mut kept = vec![cas.put(&folded.bundle)?];
     for (digest, fact) in &folded.facts {
         let put = cas.put(fact)?;
         if put != *digest || fact.digest().ok() != Some(put) {
             return Err(format!("the fact {digest} was kept as {put}"));
+        }
+        kept.push(put);
+    }
+    for (digest, decision) in &folded.decisions {
+        let put = cas.put(decision)?;
+        if put != *digest {
+            return Err(format!("the decision {digest} was kept as {put}"));
         }
         kept.push(put);
     }

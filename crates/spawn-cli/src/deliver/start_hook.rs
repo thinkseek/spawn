@@ -131,7 +131,7 @@ impl ContextStartHook {
     fn write(&self, workspace: &Path, task: i64, held: &HeldContract) -> Result<(), String> {
         let cas = ContextCas::open(&self.cas_dir)
             .map_err(|error| format!("task #{task}'s context store: {error}"))?;
-        materialize_held(workspace, task, held, &cas)
+        materialize_held(workspace, task, held, &cas, Some(self.store.as_ref()))
             .map_err(|error| format!("task #{task}'s context is not written: {error}"))
     }
 }

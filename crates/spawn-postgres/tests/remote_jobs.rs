@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
     Committed, DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction,
-    NodeEnroll, NodeReturn, NodeStatus, PostgresStore, Publication, RemoteJobKind,
-    RemoteJobProgress, RemoteJobSpec, RemoteJobState, Reservation, ReturnState, ReturnWriter,
+    NodeEnroll, NodeReturn, NodeStatus, PostgresStore, Publication, RemoteDeliveryFence,
+    RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState, Reservation, ReturnState,
+    ReturnWriter,
 };
 
 /// The schema's own text, and its S1 block's markers.
@@ -2435,13 +2436,26 @@ fn result_pending_grace_renews_while_live_up_to_bounded_cap() {
 // AR-5C: agent jobs, hardware-aware placement, spill.
 
 /// The spec of a node whose agent probes passed (spawn-hc, agent runtime
-/// 2, the jail) and that its operator labelled namespace-sandboxed.
+/// 2, the context pack, the jail) and that its operator labelled
+/// namespace-sandboxed.
 fn agent_spec(name: &str) -> Value {
     json!({"v": 1, "name": name, "cell_id": "c0", "labels": ["sandbox:namespace"],
            "resources_total": {"cores": 192, "mem_mb": 2_062_000, "disk_mb": 3_600_000},
            "capacities_total": {"gate_sandbox": 12, "agent_claude": 8},
            "tmpfs_budget_mb": 1_048_576, "holds": {},
-           "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2", "agent-jail": "bwrap 0.9.0"}})
+           "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2", "agent-jail": "bwrap 0.9.0",
+                        "context-pack": "1"}})
+}
+
+/// [`agent_spec`] of a node older than Phase 2A: everything an agent job
+/// needs but the context pack.
+fn agent_spec_without_pack(name: &str) -> Value {
+    let mut spec = agent_spec(name);
+    spec["versions"]
+        .as_object_mut()
+        .expect("its versions")
+        .remove("context-pack");
+    spec
 }
 
 /// Mac24's spec: spawn-hc and agent runtime 2, no jail, no gates.
@@ -3449,6 +3463,7 @@ fn a_commit_appends_nothing_unless_its_writer_holds_a_current_return() {
                     commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
                 },
                 report: "done",
+                handoff: None,
                 writer: by,
             })
             .expect("committed or not")
@@ -3871,6 +3886,7 @@ fn publish_return(store: &PostgresStore, task: i64, job: &str) {
                 commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
             },
             report: "done",
+            handoff: None,
             writer: &ours,
         })
         .expect("committed");
@@ -5843,6 +5859,457 @@ fn an_agent_job_naming_a_gates_inputs_is_never_queued() {
     store
         .remote_job_enqueue(&full)
         .expect("an agent's members only");
+}
+
+/// An agent job's context (Phase 2A, Track 2B wire): a `context_digest`
+/// (a lowercase `sha256:` digest) and one `context_pack` artifact of that
+/// digest come together, as `Grant::validate` reads them; either alone, a
+/// pack of another digest or two packs are refused at admission.
+#[test]
+fn an_agent_jobs_context_pack_and_digest_come_together_once() {
+    let (store, _schema) = store("rj_agent_context_pack");
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let other = format!("sha256:{}", "f".repeat(64));
+    let url = |digest: &str| {
+        json!({"role": "context_pack", "digest": digest, "size": 2048,
+               "url": format!("/node/v1/artifacts/{digest}")})
+    };
+    let with = |n: usize, digest: Option<&str>, artifacts: Value| {
+        let mut job = agent_job(&format!("agent-context-{n:04}"), None);
+        if let Some(digest) = digest {
+            job.spec["inputs"]["context_digest"] = json!(digest);
+        }
+        job.spec["artifact_urls"] = artifacts;
+        job
+    };
+    let refused = [
+        with(1, Some(pack.as_str()), json!([])),
+        with(2, None, json!([url(&pack)])),
+        with(3, Some(pack.as_str()), json!([url(&other)])),
+        with(4, Some(pack.as_str()), json!([url(&pack), url(&pack)])),
+        with(5, Some(pack.to_uppercase().as_str()), json!([url(&pack)])),
+        with(6, Some("sha256:"), json!([])),
+    ];
+    for job in &refused {
+        assert!(
+            store.remote_job_enqueue(job).is_err(),
+            "{}: {}",
+            job.job_id,
+            job.spec
+        );
+    }
+    let mut not_text = with(7, None, json!([]));
+    not_text.spec["inputs"]["context_digest"] = json!(7);
+    assert!(store.remote_job_enqueue(&not_text).is_err());
+    // Not vacuous: both, once, beside a baseline; and neither, as before.
+    let baseline = format!("sha256:{}", "b".repeat(64));
+    let both = with(
+        8,
+        Some(pack.as_str()),
+        json!([{"role": "baseline_bundle", "digest": baseline, "size": 10,
+                "url": format!("/node/v1/artifacts/{baseline}")}, url(&pack)]),
+    );
+    store
+        .remote_job_enqueue(&both)
+        .expect("a pack and its digest");
+    store
+        .remote_job_enqueue(&with(9, None, json!([])))
+        .expect("no context at all");
+}
+
+/// A task under a contract delivered to a node as agent job `job`: refused
+/// without its context pack named, and refused with the pack but without
+/// its contract digest named (22023 each, nothing queued), then delivered
+/// with both. The task and its worker.
+fn deliver_contracted(store: &PostgresStore, job: &str) -> (i64, (i32, String, String)) {
+    use common::coord::{contract, lease};
+    use spawn_core::coord::LeaseMode::Exclusive;
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("contracted remote", &json!([source]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            "seal it remotely",
+            "default",
+        )
+        .expect("a task");
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            1,
+            &[lease("src/r/", Exclusive)],
+        ))
+        .expect("contracted");
+    let worker = worker_of(store, task);
+    let mut agent = agent_job(job, None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    let refused = store
+        .task_delivered_remote(task, &worker_fence(&worker), &agent)
+        .expect_err("no context pack");
+    assert!(refused.to_string().contains("context pack"), "{refused}");
+    assert!(store.remote_job(job).expect("the ledger").is_none());
+    let pack = format!("sha256:{}", "e".repeat(64));
+    agent.spec["inputs"]["context_digest"] = json!(pack);
+    agent.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                          "url": format!("/node/v1/artifacts/{pack}")}]);
+    // The pack alone is not enough: an unfenced delivery of a contracted
+    // task is refused, so no caller may deliver one without naming the
+    // contract its pack was built from.
+    let unfenced = store
+        .task_delivered_remote(task, &worker_fence(&worker), &agent)
+        .expect_err("no contract digest named");
+    assert!(unfenced.to_string().contains("22023"), "{unfenced}");
+    assert!(
+        unfenced.to_string().contains("contract digest"),
+        "{unfenced}"
+    );
+    assert!(store.remote_job(job).expect("the ledger").is_none());
+    let digest = store
+        .task_contract_held(task)
+        .expect("its contract")
+        .expect("held")
+        .digest
+        .to_string();
+    assert!(
+        store
+            .task_delivered_remote_as_built(
+                task,
+                &worker_fence(&worker),
+                &agent,
+                &RemoteDeliveryFence {
+                    contract_digest: Some(digest.as_str()),
+                    ..RemoteDeliveryFence::default()
+                },
+            )
+            .expect("delivered with its context")
+    );
+    (task, worker)
+}
+
+/// Phase 2A: a remote delivery carries its resident's memory, folded from
+/// the handoffs its agent had sealed when the job was built
+/// (`spawn_agent_handoff_gen` over the very rows the fold read). A handoff
+/// a local sibling seals in between leaves that memory stale, so the
+/// delivery answers false and queues nothing, and the task stays as it
+/// was; named as the log stands then, the same job goes.
+#[test]
+fn a_handoff_sealed_since_the_memory_was_read_leaves_the_delivery_unqueued() {
+    use common::coord::{contract, sealed};
+    let (store, schema) = store("rj_memory_fence");
+    let mut client = admin(&schema);
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("memory fence", &json!([source]), "human")
+        .expect("a mission");
+    store.resident_propose("core", "Owns it").expect("propose");
+    store.resident_approve("core").expect("approve");
+    let sibling = store
+        .task_assign(mission, "resident", "core", "the turn before", "default")
+        .expect("the sibling task");
+    let next = store
+        .task_assign(mission, "resident", "core", "fix it on a node", "default")
+        .expect("the task to deliver");
+    let worker = worker_of(&store, next);
+    let agent = worker.1.clone();
+    let mut handoff_gen = || -> i64 {
+        sql_scalar(
+            &mut client,
+            "the agent's handoff generation",
+            "select spawn_agent_handoff_gen($1)",
+            &[&agent],
+        )
+    };
+    let before = handoff_gen();
+    assert_eq!(before, 0, "its agent has sealed none yet");
+    // The sibling's own turn is sealed here, as a local delivery of it
+    // reports: the agent's memory moves with it.
+    let held = contract(sibling, mission, source, 1, &[]);
+    store.task_contract(&held).expect("contracted");
+    store.task_delivered(sibling, 1).expect("delivered");
+    assert!(
+        store
+            .task_reported_handoff(&sealed(sibling, &held))
+            .expect("the sibling's handoff is sealed")
+    );
+    let after = handoff_gen();
+    assert!(after > before, "the log moved: {after} > {before}");
+    let job = "agent-memory-00000001";
+    let mut spec = agent_job(job, None);
+    spec.task_id = Some(next);
+    spec.mission_id = Some(mission);
+    let fence = worker_fence(&worker);
+    let deliver = |seq: i64| {
+        store
+            .task_delivered_remote_as_built(
+                next,
+                &fence,
+                &spec,
+                &RemoteDeliveryFence {
+                    handoff_seq: Some(seq),
+                    ..RemoteDeliveryFence::default()
+                },
+            )
+            .expect("answered")
+    };
+    assert!(!deliver(before), "the memory the job packed is stale");
+    assert!(
+        store.remote_job(job).expect("the ledger").is_none(),
+        "nothing queued"
+    );
+    let mut state_of = || -> String {
+        sql_scalar(
+            &mut client,
+            "the task's state",
+            "select state from mission_tasks where id = $1",
+            &[&next],
+        )
+    };
+    assert_eq!(state_of(), "assigned", "nothing moved");
+    assert!(deliver(after), "the memory as the log stands now");
+    assert!(store.remote_job(job).expect("the ledger").is_some());
+    assert_eq!(state_of(), "delivered");
+}
+
+/// Phase 2A: a remote delivery goes only under the contract its context
+/// pack was built from, checked under the mission's lock: a contract
+/// attached since the delivery read none (`""`), or revised since it read
+/// one, leaves the job unqueued and the task as it was (false); the
+/// latest one read, it goes.
+#[test]
+fn a_contract_attached_or_revised_meanwhile_leaves_a_remote_delivery_unqueued() {
+    use common::coord::{contract, lease};
+    use spawn_core::coord::LeaseMode::Exclusive;
+    let (store, _schema) = store("rj_contract_fence");
+    let source = "/tmp/spawn-coord-repo";
+    let mission = store
+        .mission_add("contract fence", &json!([source]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fence it", "default")
+        .expect("a task");
+    let worker = worker_of(&store, task);
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let deliver = |job: &str, packed: &str| {
+        let mut agent = agent_job(job, None);
+        agent.task_id = Some(task);
+        agent.mission_id = Some(mission);
+        agent.spec["inputs"]["context_digest"] = json!(pack);
+        agent.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack,
+                                              "size": 2048,
+                                              "url": format!("/node/v1/artifacts/{pack}")}]);
+        let delivered = store
+            .task_delivered_remote_as_built(
+                task,
+                &worker_fence(&worker),
+                &agent,
+                &RemoteDeliveryFence {
+                    contract_digest: Some(packed),
+                    ..RemoteDeliveryFence::default()
+                },
+            )
+            .expect("answered");
+        let queued = store.remote_job(job).expect("the ledger").is_some();
+        assert_eq!(delivered, queued, "{job}: queued exactly when delivered");
+        delivered
+    };
+    let latest = || {
+        store
+            .task_contract_held(task)
+            .expect("its contract")
+            .expect("held")
+            .digest
+            .to_string()
+    };
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            1,
+            &[lease("src/r/", Exclusive)],
+        ))
+        .expect("contracted");
+    assert!(!deliver("agent-fence-0001", ""), "attached meanwhile");
+    let first = latest();
+    store
+        .task_contract(&contract(
+            task,
+            mission,
+            source,
+            2,
+            &[lease("src/s/", Exclusive)],
+        ))
+        .expect("revised");
+    assert!(!deliver("agent-fence-0002", &first), "revised meanwhile");
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    assert_eq!(facts["state"], json!("assigned"), "nothing moved");
+    assert!(
+        deliver("agent-fence-0003", &latest()),
+        "the latest one read"
+    );
+}
+
+/// Phase 2A: a job carrying a task's context pack is placed only on a
+/// node that unpacks one (`versions["context-pack"]`). A node older than
+/// Phase 2A at agent runtime 2 is admitted, placed and granted every job
+/// that carries none, and refused every job that carries a pack: by
+/// `spawn_node_admits`, by `spawn_node_place`, and so by its beat.
+#[test]
+fn a_node_that_unpacks_no_context_pack_is_granted_no_pack_bearing_job() {
+    let (store, schema) = store("rj_context_pack_place");
+    let mut client = admin(&schema);
+    let older = agent_spec_without_pack("n199");
+    let packing = agent_spec("n252");
+    let (plain, packed) = ("agent-plain-00000001", "agent-packed-0000001");
+    let pack = format!("sha256:{}", "e".repeat(64));
+    store
+        .remote_job_enqueue(&agent_job(plain, None))
+        .expect("a job with no pack");
+    let mut bearing = agent_job(packed, None);
+    bearing.spec["inputs"]["context_digest"] = json!(pack);
+    bearing.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                            "url": format!("/node/v1/artifacts/{pack}")}]);
+    store
+        .remote_job_enqueue(&bearing)
+        .expect("a job carrying a pack");
+    let avail = json!({"agent_claude": 8, "gate_sandbox": 12,
+                       "tmpfs_mb": 1_048_576, "scratch_mb": 0});
+    // What the ledger says of one (node, job): admitted at all, and placed
+    // with a cost.
+    let mut takes = |spec: &Value, job: &str| -> (bool, bool) {
+        let name = spec["name"].as_str().expect("its name").to_string();
+        let row = client
+            .query_one(
+                "select spawn_node_admits($1, $2, j), p.o_cost is not null
+                   from spawn_remote_jobs j
+                  cross join lateral spawn_node_place($1, $2, $3, '{}'::text[], 0, j) p
+                  where j.job_id = $4",
+                &[&name, spec, &avail, &job],
+            )
+            .expect("spawn_node_admits");
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(takes(&older, plain), (true, true), "no pack asked of it");
+    assert_eq!(
+        takes(&older, packed),
+        (false, false),
+        "a pack it unpacks not"
+    );
+    assert_eq!(
+        takes(&packing, plain),
+        (true, true),
+        "a packing node, plain"
+    );
+    assert_eq!(takes(&packing, packed), (true, true), "and with its pack");
+    // Its beat says the same: the older node leases the plain job only,
+    // and the node that unpacks a pack takes the one left.
+    let older_id = enroll_with(&store, "n199", 61, &older);
+    let packing_id = enroll_with(&store, "n252", 62, &packing);
+    assert_eq!(
+        grants(&idle_beat(&store, &older_id, 1)),
+        vec![(plain.to_string(), 1)],
+        "the older node leases what carries no pack"
+    );
+    assert_eq!(
+        grants(&idle_beat(&store, &packing_id, 1)),
+        vec![(packed.to_string(), 1)],
+        "and the pack-bearing job waits for a node that unpacks it"
+    );
+}
+
+/// Phase 2A: a contracted task goes to a node only with its context pack
+/// named (22023 otherwise), and the publication of its return reports it
+/// by the handoff sealed from the returned commit only: prose for it is
+/// refused (22023) and moves nothing, the checkpoint and the release
+/// recorded all the same; the sealed packet is taken, its summary the
+/// report.
+#[test]
+fn a_contracted_remote_return_is_reported_by_its_sealed_handoff_only() {
+    use spawn_core::coord::Canonical as _;
+    let (store, schema) = store("rj_contracted_handoff");
+    let job = "agent-contracted-0001";
+    let (task, worker) = deliver_contracted(&store, job);
+    completed_at(&schema, job, 1);
+    let contracted = store
+        .task_contract_held(task)
+        .expect("its contract")
+        .expect("held");
+    let packet = common::coord::sealed(task, &contracted.contract);
+    let head = packet.commit.as_str().to_string();
+    let ours = writer("collector-sealed");
+    let publish = |handoff: Option<&spawn_core::coord::HandoffPacket>| {
+        assert_eq!(
+            store
+                .remote_return_reserve(task, job, 1, &head, &ours)
+                .expect("reserved"),
+            Reservation::Reserved(ReturnState::Publishing)
+        );
+        store
+            .remote_return_commit(NodeReturn {
+                task,
+                agent: &worker.1,
+                session: &worker.2,
+                job_id: job,
+                lease_epoch: 1,
+                artifact: spawn_core::event::ArtifactRef {
+                    project: "missions".to_string(),
+                    branch: spawn_core::id::BranchName::new(worker.1.as_str()).expect("a branch"),
+                    commit: spawn_core::id::CommitId::new(head.as_str()).expect("a commit"),
+                },
+                report: "prose the contract does not take",
+                handoff,
+                writer: &ours,
+            })
+            .expect("committed")
+    };
+    let state = || {
+        store
+            .task_remote_facts(task)
+            .expect("the facts")
+            .expect("the task")["state"]
+            .clone()
+    };
+    match publish(None) {
+        Publication::Recorded(Err(error)) => {
+            assert!(error.to_string().contains("22023"), "{error}");
+        }
+        other => panic!("prose is refused: {other:?}"),
+    }
+    assert_eq!(state(), json!("delivered"), "nothing moved");
+    let taken = publish(Some(&packet));
+    assert!(
+        matches!(taken, Publication::Recorded(Ok(true))),
+        "{taken:?}"
+    );
+    let facts = store
+        .task_remote_facts(task)
+        .expect("the facts")
+        .expect("the task");
+    assert_eq!(facts["state"], json!("reported"));
+    let recorded: Value = admin(&schema)
+        .query_one(
+            "select kind #> '{detail,record}' from spawn_events
+              where kind #>> '{detail,record,type}' = 'task.reported' order by id desc limit 1",
+            &[],
+        )
+        .expect("the report")
+        .get(0);
+    assert_eq!(recorded["report"], json!(packet.summary.as_str()));
+    assert_eq!(recorded["commit"], json!(head));
+    assert_eq!(
+        recorded["handoff_digest"],
+        json!(packet.digest().expect("a digest").to_string())
+    );
 }
 
 // ── CAS auth + checkpoint gateway cluster (PR#399 D6) ─────────────────────
@@ -7834,6 +8301,767 @@ fn r3_recover_validates_merged_spec_and_pins_before_fence() {
     assert_eq!(recovery_events, 0);
 }
 
+/// Phase 2A (SQL half): a successor carries its predecessor's context
+/// pack. A recovery spec that strips `inputs.context_digest` (with the
+/// pack among its artifacts, so the runtime-2 predicate itself is happy),
+/// or names another pack, is refused `bad_request`/`context_digest`
+/// before anything is fenced and with zero mutation: a recovered turn
+/// without its task's contract would start blind. The same recovery
+/// keeping the pack commits its successor, carrying that very digest.
+#[test]
+fn a_recovery_that_drops_its_predecessors_context_pack_is_refused() {
+    let (owner, schema) = store("rj_pack_recover");
+    let mut client = admin(&schema);
+    let sha = "7".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "rjp_a", 110, "c0", &sha);
+    let job = "agent-rjp-packed-001";
+    let pack = format!("sha256:{}", "e".repeat(64));
+    let other = format!("sha256:{}", "d".repeat(64));
+    let artifacts = |digest: &str| {
+        json!([{"role": "context_pack", "digest": digest, "size": 2048,
+                "url": format!("/node/v1/artifacts/{digest}")}])
+    };
+    let mut bearing = agent_job(job, None);
+    bearing.spec["inputs"]["context_digest"] = json!(pack);
+    bearing.spec["artifact_urls"] = artifacts(&pack);
+    owner
+        .remote_job_enqueue(&bearing)
+        .expect("a job carrying a pack");
+    assert_r2_grant(&owner, &node_a, &sha, 2, job, 1);
+    r2_checkpoint(&owner, &node_a, job, 1, 1, "rjp-packed");
+    // A complete runtime-2 inputs object for the successor, with or
+    // without a pack of its own.
+    let inputs = |terminal: &str, digest: Option<&str>| {
+        let mut inputs = json!({"engine": "claude", "terminal": terminal,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "oneshot"});
+        if let Some(digest) = digest {
+            inputs["context_digest"] = json!(digest);
+        }
+        inputs
+    };
+    for (label, successor, payload) in [
+        (
+            "no pack at all",
+            "agent-rjp-nopack-001",
+            json!({"inputs": inputs("agent-rjp-nopack-001", None), "artifact_urls": []}),
+        ),
+        (
+            "another pack",
+            "agent-rjp-other-0001",
+            json!({"inputs": inputs("agent-rjp-other-0001", Some(other.as_str())),
+                   "artifact_urls": artifacts(&other)}),
+        ),
+    ] {
+        let answer = owner
+            .remote_job_recover(job, successor, None, &payload)
+            .expect("the recovery answers");
+        assert_eq!(answer["ok"], false, "{label}: {answer}");
+        assert_eq!(answer["error"], "bad_request", "{label}: {answer}");
+        assert_eq!(answer["problem"], "context_digest", "{label}: {answer}");
+    }
+    // Zero mutation: the predecessor is still leased at epoch 1 on A, it
+    // is the only job row, and no recovery was recorded.
+    let unfenced = state(&owner, job);
+    assert_eq!(unfenced.state(), RemoteJobState::Leased);
+    assert_eq!(unfenced.lease_epoch, 1);
+    assert_eq!(unfenced.progress.node_id(), Some(node_a.as_str()));
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_remote_jobs",
+            &[]
+        ),
+        1,
+        "both refusals wrote no successor"
+    );
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_events \
+                  where source_event_id like 'remote_job:%:recovery'",
+            &[]
+        ),
+        0
+    );
+    // Not vacuous: keeping the pack, the very same recovery commits.
+    let kept = "agent-rjp-kept-00001";
+    let answer = owner
+        .remote_job_recover(job, kept, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let successor = state(&owner, kept);
+    assert_eq!(successor.spec["inputs"]["context_digest"], json!(pack));
+    assert_eq!(successor.spec["artifact_urls"], artifacts(&pack));
+}
+
+/// The remote job task `task` is delivered as now: the end of that
+/// delivery's recovery chain (`spawn_task_remote_job`).
+fn task_remote_job(client: &mut Client, task: i64) -> Option<String> {
+    sql_scalar(
+        client,
+        "the task's remote job",
+        "select spawn_task_remote_job($1)",
+        &[&task],
+    )
+}
+
+/// Whether job `job`'s return stored at `epoch` may still be published for
+/// task `task` (`spawn_task_remote_return_current`).
+fn return_current(client: &mut Client, task: i64, job: &str, epoch: i64) -> bool {
+    sql_scalar(
+        client,
+        "whether the return may still be published",
+        "select spawn_task_remote_return_current($1, $2, $3)",
+        &[&task, &job, &epoch],
+    )
+}
+
+/// Phase 2A (SQL half): a recovery is the same delivery, so the task's
+/// remote job is the END of its recovery chain. `spawn_remote_job_recover`
+/// cancels the job the delivery named and enqueues its successor, and
+/// records nothing of the task: read from the delivery record alone a
+/// recovered task would wait forever on a cancelled J0, and the return of
+/// the job actually running would be dropped. The chain is walked over the
+/// live successors — and over the append-only record a recovery wrote, for
+/// a hop swept since — so J0's and J1's returns are past and only J2's is
+/// the delivery's, however each hop's ledger row ends.
+#[test]
+fn a_recovered_delivery_is_current_at_the_end_of_its_chain() {
+    let (owner, schema) = store("rj_recover_chain");
+    let mut client = admin(&schema);
+    let sha = "5".repeat(64);
+    let node_a = enroll_agent_sandbox_node_cell(&owner, "rjc_a", 120, "c0", &sha);
+    let node_b = enroll_agent_sandbox_node_cell(&owner, "rjc_b", 121, "c0", &sha);
+    let mission = owner
+        .mission_add("a recovered delivery", &json!([]), "human")
+        .expect("a mission");
+    let task = owner
+        .task_assign(
+            mission,
+            "ephemeral",
+            "worker",
+            "the recovered brief",
+            "default",
+        )
+        .expect("a task");
+    let (j0, j1, j2) = (
+        "agent-rjc-j0-0001",
+        "agent-rjc-j1-0001",
+        "agent-rjc-j2-0001",
+    );
+    let mut delivered = agent_job(j0, None);
+    deliver_agent_job(&owner, task, mission, &mut delivered);
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(j0),
+        "the delivery's own"
+    );
+
+    // Two hops, each granted, checkpointed and recovered. An unpinned
+    // recovery excludes its origin, so the second lands on the cell's
+    // other node.
+    assert_r2_grant(&owner, &node_a, &sha, 2, j0, 1);
+    r2_checkpoint(&owner, &node_a, j0, 1, 1, "rjc-j0");
+    let first = owner
+        .remote_job_recover(j0, j1, None, &json!({}))
+        .expect("the first recovery answers");
+    assert_eq!(first["ok"], true, "{first}");
+    let one_on = task_remote_job(&mut client, task);
+    assert_eq!(one_on.as_deref(), Some(j1), "one hop on");
+    assert_r2_grant(&owner, &node_b, &sha, 2, j1, 1);
+    r2_checkpoint(&owner, &node_b, j1, 1, 2, "rjc-j1");
+    let second = owner
+        .remote_job_recover(j1, j2, None, &json!({}))
+        .expect("the second recovery answers");
+    assert_eq!(second["ok"], true, "{second}");
+    let two_on = task_remote_job(&mut client, task);
+    assert_eq!(two_on.as_deref(), Some(j2), "two hops on");
+
+    // Every hop's ledger row says completed at the epoch it ended on, so
+    // the only thing that can refuse a predecessor's return is the chain.
+    completed_at(&schema, j0, 2);
+    completed_at(&schema, j1, 2);
+    completed_at(&schema, j2, 1);
+    assert!(
+        !return_current(&mut client, task, j0, 2),
+        "the first hop's return is past"
+    );
+    assert!(
+        !return_current(&mut client, task, j1, 2),
+        "the middle hop's return is past"
+    );
+    assert!(
+        return_current(&mut client, task, j2, 1),
+        "the last hop's return is this delivery's"
+    );
+
+    // And the report of the delivery is taken from that hop only.
+    let head = "c".repeat(40);
+    assert!(
+        !owner
+            .task_reported_remote(task, j0, "half the parser", &head)
+            .expect("the first hop's report answers"),
+        "a predecessor never reports the delivery"
+    );
+    assert!(
+        owner
+            .task_reported_remote(task, j2, "done", &head)
+            .expect("the last hop's report answers"),
+        "the job the delivery is now reports it"
+    );
+
+    // A middle hop swept since (`spawn_gc_sweep` keeps no cancelled job
+    // forever) is read from the record its recovery wrote, so the chain
+    // still ends where it ends.
+    client
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&j1])
+        .expect("the swept hop, its checkpoints with it");
+    let swept = task_remote_job(&mut client, task);
+    assert_eq!(swept.as_deref(), Some(j2), "over the swept hop");
+}
+
+/// A durable checkpoint of `job` written straight into the ledger: what a
+/// synthetic chain needs to be recoverable at all, with no node to hold a
+/// lease of it.
+fn checkpoint_row(client: &mut Client, job: &str) {
+    client
+        .execute(
+            "insert into spawn_remote_checkpoints
+                 (job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
+                  source_event_id, idempotency_key, recorded_at_ms)
+             values ($1, 1, 1, 'node-chain', 'sha256:' || repeat('a', 64),
+                     'sha256:' || repeat('b', 64), 'evt-' || $1, 'idem-' || $1, spawn_now_ms())",
+            &[&job],
+        )
+        .expect("a checkpoint");
+}
+
+/// One `remote_job.recovery_enqueued` record, as `spawn_remote_job_recover`
+/// writes it, with `fields` beside the two job ids. Its key names both
+/// ids where the writer's names the successor alone: one key records one
+/// thing only, and a synthetic chain no writer could have left — two hops
+/// into one job — needs both recorded.
+fn recovery_record(client: &mut Client, old: &str, new: &str, fields: &Value) {
+    client
+        .query_one(
+            "select spawn_node_event('control', 'remote_job.recovery_enqueued',
+                                     jsonb_build_object('old_job_id', $1::text,
+                                                        'new_job_id', $2::text)
+                                     || $3::jsonb,
+                                     'remote_job:' || $1::text || '>' || $2::text
+                                     || ':recovery')",
+            &[&old, &new, fields],
+        )
+        .expect("a recovery record");
+}
+
+/// A live agent-job row `new` of `old`'s task, copied from `old`'s own
+/// row, naming `from` as the job it recovered (none: naming none): the
+/// ledger's half of a hop, with no recovery to write it.
+fn successor_row(client: &mut Client, old: &str, new: &str, from: Option<&str>) {
+    let rows = client
+        .execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, cell_id, priority, mission_id, task_id, spec, requires, cost,
+                  base_commit, excluded_nodes, max_attempts, enqueued_at_ms, queue_deadline_ms,
+                  state)
+             select $2::text, 'agent', j.cell_id, j.priority, j.mission_id, j.task_id,
+                    case when $3::text is null then j.spec
+                         else j.spec || jsonb_build_object('recovered_from_job_id', $3::text)
+                    end,
+                    j.requires, j.cost, j.base_commit, '{}', j.max_attempts,
+                    j.enqueued_at_ms, j.queue_deadline_ms, 'queued'
+               from spawn_remote_jobs j
+              where j.job_id = $1::text",
+            &[&old, &new, &from],
+        )
+        .expect("a successor row");
+    assert_eq!(rows, 1);
+}
+
+/// The state task `task` is in now.
+fn task_state(client: &mut Client, task: i64) -> String {
+    sql_scalar(
+        client,
+        "the task's state",
+        "select state from mission_tasks where id = $1",
+        &[&task],
+    )
+}
+
+/// A task of a mission of its own, delivered to the agent job `job`: the
+/// task, with `task.delivered` naming that job.
+fn delivered_task(store: &PostgresStore, agent: &str, job: &str) -> i64 {
+    let mission = store
+        .mission_add(&format!("a chain of {job}"), &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            agent,
+            &format!("the brief of {job}"),
+            "default",
+        )
+        .expect("a task");
+    let mut queued = agent_job(job, None);
+    deliver_agent_job(store, task, mission, &mut queued);
+    task
+}
+
+/// Phase 2A (SQL half): a recovery chain is bounded at the 64 hops its
+/// reader walks. A job 63 recoveries deep is recovered once more — the
+/// 64th hop, which the reader still reaches — and the job that makes is
+/// refused another: the 65th would be past the walk, so the reader would
+/// read the whole chain as no job at all and the task would wait
+/// forever. Refused before anything is fenced, with the 64th hop exactly
+/// as it was and nothing queued.
+#[test]
+fn a_recovery_past_the_64_hops_the_reader_walks_is_refused_unfenced() {
+    let (owner, schema) = store("rj_chain_depth");
+    let mut client = admin(&schema);
+    let root = "agent-rjd-root-0001";
+    owner
+        .remote_job_enqueue(&agent_job(root, None))
+        .expect("the root job");
+    // 63 hops behind it, each the recovery of the one before, as the
+    // ledger holds them.
+    let hops = client
+        .execute(
+            "insert into spawn_remote_jobs
+                 (job_id, kind, cell_id, priority, mission_id, task_id, spec, requires, cost,
+                  base_commit, excluded_nodes, max_attempts, enqueued_at_ms, queue_deadline_ms,
+                  state)
+             select format('agent-rjd-hop-%s', lpad(n::text, 4, '0')), 'agent', j.cell_id,
+                    j.priority, j.mission_id, j.task_id,
+                    j.spec || jsonb_build_object('recovered_from_job_id',
+                        case when n = 1 then $1
+                             else format('agent-rjd-hop-%s', lpad((n - 1)::text, 4, '0'))
+                        end),
+                    j.requires, j.cost, j.base_commit, '{}', j.max_attempts,
+                    j.enqueued_at_ms, j.queue_deadline_ms, 'queued'
+               from generate_series(1, 63) n, spawn_remote_jobs j
+              where j.job_id = $1",
+            &[&root],
+        )
+        .expect("the chain");
+    assert_eq!(hops, 63);
+    let hop = |n: i32| format!("agent-rjd-hop-{n:04}");
+    checkpoint_row(&mut client, &hop(63));
+    let within = owner
+        .remote_job_recover(&hop(63), &hop(64), None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(within["ok"], true, "the 64th hop: {within}");
+    checkpoint_row(&mut client, &hop(64));
+    let past = owner
+        .remote_job_recover(&hop(64), &hop(65), None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(past["error"], "bad_request", "{past}");
+    assert_eq!(past["problem"], "recovery_depth", "{past}");
+    // Nothing fenced, nothing queued.
+    let kept = state(&owner, &hop(64));
+    assert_eq!(kept.state(), RemoteJobState::Queued);
+    assert_eq!(kept.lease_epoch, 0);
+    assert!(owner.remote_job(&hop(65)).expect("the ledger").is_none());
+}
+
+/// Phase 2A (SQL half): a successor's id was never used before. A
+/// recovery naming the job it recovers, one naming a job the ledger still
+/// holds, and one naming a job some recovery already enqueued — even
+/// after the sweep took that job's row, since the record of it stays — is
+/// each refused before anything is fenced: a reused id joins two chains,
+/// and the reader walking one delivery would walk into another's job.
+#[test]
+fn a_recovery_naming_a_job_id_already_used_is_refused_unfenced() {
+    let (owner, schema) = store("rj_chain_reuse");
+    let mut client = admin(&schema);
+    let (first, second) = ("agent-rjr-first-001", "agent-rjr-second-01");
+    let other = "agent-rjr-other-001";
+    for job in [first, other] {
+        owner
+            .remote_job_enqueue(&agent_job(job, None))
+            .expect("a job");
+        checkpoint_row(&mut client, job);
+    }
+    let made = owner
+        .remote_job_recover(first, second, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    // The sweep takes the successor's row; its recovery's record stays,
+    // as every record does.
+    client
+        .execute(
+            "delete from spawn_remote_jobs where job_id = $1",
+            &[&second],
+        )
+        .expect("the swept hop");
+    let rows = count_sql(
+        &mut client,
+        "count query",
+        "select count(*) from spawn_remote_jobs",
+        &[],
+    );
+    for (label, old, new, problem) in [
+        ("itself", first, first, "recovery_cycle"),
+        ("a job the ledger holds", first, other, "job_id_reused"),
+        ("a swept hop", first, second, "job_id_reused"),
+        ("a hop of another chain", other, second, "job_id_reused"),
+    ] {
+        let refused = owner
+            .remote_job_recover(old, new, None, &json!({}))
+            .expect("the recovery answers");
+        assert_eq!(refused["ok"], false, "{label}: {refused}");
+        assert_eq!(refused["error"], "bad_request", "{label}: {refused}");
+        assert_eq!(refused["problem"], problem, "{label}: {refused}");
+    }
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_remote_jobs",
+            &[]
+        ),
+        rows,
+        "every refusal wrote no job"
+    );
+}
+
+/// Phase 2A (SQL half): a recovery chain the reader cannot trust names no
+/// job at all, so its task waits rather than have a fenced job's return
+/// published as this delivery's: a hop with two recorded successors to
+/// choose between, a chain that comes back on itself, and one longer than
+/// the 64 hops it walks. A chain of exactly 64 is walked whole. A record
+/// bound to another task, or to an earlier delivery of this one, is not
+/// this chain's and is passed over.
+#[test]
+fn a_recovery_chain_the_reader_cannot_trust_names_no_job() {
+    let (owner, schema) = store("rj_chain_untrusted");
+    let mut client = admin(&schema);
+    let (amb, amb_job) = ("w_amb", "agent-rjc-amb-0001");
+    let ambiguous = delivered_task(&owner, amb, amb_job);
+    recovery_record(&mut client, amb_job, "agent-rjc-amb-one1", &json!({}));
+    recovery_record(&mut client, amb_job, "agent-rjc-amb-two2", &json!({}));
+    assert_eq!(
+        task_remote_job(&mut client, ambiguous),
+        None,
+        "two successors to choose between"
+    );
+    // Back on itself past the job the delivery named, since the ledger
+    // has the last word on a job it still holds: a record naming the
+    // live delivery root, which recovered nothing, is passed over, so
+    // only a cycle among the hops beyond it is one.
+    let cyc_job = "agent-rjc-cyc-0001";
+    let (one, two) = ("agent-rjc-cyc-one01", "agent-rjc-cyc-two02");
+    let cycled = delivered_task(&owner, "w_cyc", cyc_job);
+    recovery_record(&mut client, cyc_job, one, &json!({}));
+    recovery_record(&mut client, one, two, &json!({}));
+    recovery_record(&mut client, two, one, &json!({}));
+    assert_eq!(
+        task_remote_job(&mut client, cycled),
+        None,
+        "a chain back on itself"
+    );
+    // 64 hops are walked whole; the 65th is one too many for the reader,
+    // which then trusts none of the chain.
+    let hop = |tag: &str, n: i32| format!("agent-rjc-{tag}-{n:04}");
+    for (tag, agent, hops, reaches) in [
+        ("deep", "w_deep", 65, None),
+        ("long", "w_long", 64, Some(64)),
+    ] {
+        let task = delivered_task(&owner, agent, &hop(tag, 0));
+        for n in 1..=hops {
+            recovery_record(&mut client, &hop(tag, n - 1), &hop(tag, n), &json!({}));
+        }
+        assert_eq!(
+            task_remote_job(&mut client, task),
+            reaches.map(|n| hop(tag, n)),
+            "{tag}"
+        );
+    }
+    // Neither of these records is this delivery's: both are passed over,
+    // so the job the delivery named is still its job (and were either
+    // taken, the one left would be read as the chain's end instead).
+    let own_job = "agent-rjc-own-0001";
+    let own = delivered_task(&owner, "w_own", own_job);
+    recovery_record(
+        &mut client,
+        own_job,
+        "agent-rjc-own-other",
+        &json!({"task_id": ambiguous}),
+    );
+    recovery_record(
+        &mut client,
+        own_job,
+        "agent-rjc-own-stale",
+        &json!({"delivery_event_id": 1}),
+    );
+    assert_eq!(
+        task_remote_job(&mut client, own).as_deref(),
+        Some(own_job),
+        "neither record is this delivery's"
+    );
+}
+
+/// Phase 2A (SQL half): a job is recovered once. While the ledger holds
+/// the successor the retry is the idempotent dedup; once the sweep takes
+/// that row only the record of the recovery is left, and a second one
+/// would fork the chain — a fork the reader trusts none of, so the task
+/// would wait forever. Refused before anything is fenced, with the job
+/// exactly as the first recovery left it and nothing queued.
+#[test]
+fn a_job_recovered_once_is_never_recovered_again_though_its_successor_was_swept() {
+    let (owner, schema) = store("rj_chain_once");
+    let mut client = admin(&schema);
+    let (j0, j1, j2) = (
+        "agent-rjo-j0-0001",
+        "agent-rjo-j1-0001",
+        "agent-rjo-j2-0001",
+    );
+    owner
+        .remote_job_enqueue(&agent_job(j0, None))
+        .expect("the job");
+    checkpoint_row(&mut client, j0);
+    let made = owner
+        .remote_job_recover(j0, j1, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    // A retry while the successor is there is the dedup, not a refusal.
+    let retry = owner
+        .remote_job_recover(j0, j2, None, &json!({}))
+        .expect("the retry answers");
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["dedup"], true, "{retry}");
+    assert_eq!(retry["new_job_id"], j1, "{retry}");
+    // The sweep takes the successor's row; the record of its recovery
+    // stays, as every record does.
+    client
+        .execute("delete from spawn_remote_jobs where job_id = $1", &[&j1])
+        .expect("the swept hop");
+    let fenced = r2_job_json(&mut client, j0);
+    let again = owner
+        .remote_job_recover(j0, j2, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(again["ok"], false, "{again}");
+    assert_eq!(again["error"], "bad_request", "{again}");
+    assert_eq!(again["problem"], "already_recovered", "{again}");
+    assert_eq!(
+        r2_job_json(&mut client, j0),
+        fenced,
+        "nothing of the job touched"
+    );
+    assert!(owner.remote_job(j2).expect("the ledger").is_none());
+}
+
+/// Phase 2A (SQL half): a hop's live successor and the hops the log
+/// records of it are read as one set. A chain forked between the two —
+/// the ledger holding one successor, the log recording another — names no
+/// job at all: taking the ledger's would walk one of two chains as though
+/// it were the only one, and a fenced job's return would be published as
+/// this delivery's.
+#[test]
+fn a_chain_forked_between_a_live_row_and_a_record_names_no_job() {
+    let (owner, schema) = store("rj_chain_forked");
+    let mut client = admin(&schema);
+    let j0 = "agent-rjf-j0-0001";
+    let (row, recorded) = ("agent-rjf-row-0002", "agent-rjf-rec-0003");
+    let task = delivered_task(&owner, "w_fork", j0);
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(j0),
+        "the delivery's own"
+    );
+    successor_row(&mut client, j0, row, Some(j0));
+    assert_eq!(
+        task_remote_job(&mut client, task).as_deref(),
+        Some(row),
+        "one hop on, by the row alone"
+    );
+    recovery_record(&mut client, j0, recorded, &json!({"task_id": task}));
+    assert_eq!(
+        task_remote_job(&mut client, task),
+        None,
+        "a row and a record that disagree are a chain nobody can read"
+    );
+}
+
+/// Phase 2A (SQL half): nothing is queued on a chain the reader trusts
+/// none of. A chain written before any of this holds both a hop swept to
+/// the log and a live one, which the reader walking forward reads as two
+/// successors to choose between and so as no job at all. Walking
+/// backward, the live hop sees one predecessor at every step and nothing
+/// of the fork ahead of it: recovered, it would be fenced and its
+/// successor queued, and the collection would then read that successor's
+/// return as nobody's while the task waits on forever. So the recovery
+/// asks the reader itself whether this job is the one the delivery is
+/// now, and refuses with nothing fenced, nothing queued and nothing
+/// recorded when it is not.
+#[test]
+fn a_recovery_on_a_chain_the_reader_trusts_none_of_queues_nothing() {
+    let (owner, schema) = store("rj_chain_forked_recover");
+    let mut client = admin(&schema);
+    let (root, swept, live, next) = (
+        "agent-rjk-root-0001",
+        "agent-rjk-swept-001",
+        "agent-rjk-live-0001",
+        "agent-rjk-next-0001",
+    );
+    let task = delivered_task(&owner, "w_forked", root);
+    // The fork: one hop only the log holds, one only the ledger does.
+    recovery_record(&mut client, root, swept, &json!({"task_id": task}));
+    successor_row(&mut client, root, live, Some(root));
+    checkpoint_row(&mut client, live);
+    assert_eq!(
+        task_remote_job(&mut client, task),
+        None,
+        "two successors to choose between"
+    );
+    let refused = owner
+        .remote_job_recover(live, next, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"], "bad_request", "{refused}");
+    assert_eq!(refused["problem"], "recovery_ambiguous", "{refused}");
+    let kept = state(&owner, live);
+    assert_eq!(kept.state(), RemoteJobState::Queued);
+    assert_eq!(kept.lease_epoch, 0);
+    assert!(owner.remote_job(next).expect("the ledger").is_none());
+    assert_eq!(
+        count_sql(
+            &mut client,
+            "count query",
+            "select count(*) from spawn_events
+              where kind -> 'detail' -> 'record' ->> 'new_job_id' = $1",
+            &[&next]
+        ),
+        0,
+        "nor is anything recorded of it"
+    );
+    // Not vacuous: the very same recovery of the very same shape of job,
+    // on a chain with no fork in it, commits its successor.
+    let (whole, hop, after) = (
+        "agent-rjk-whole-001",
+        "agent-rjk-hop-00001",
+        "agent-rjk-after-001",
+    );
+    let unforked = delivered_task(&owner, "w_whole", whole);
+    successor_row(&mut client, whole, hop, Some(whole));
+    checkpoint_row(&mut client, hop);
+    assert_eq!(
+        task_remote_job(&mut client, unforked).as_deref(),
+        Some(hop),
+        "one hop on, and the reader knows which"
+    );
+    let made = owner
+        .remote_job_recover(hop, after, None, &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(made["ok"], true, "{made}");
+    assert_eq!(
+        task_remote_job(&mut client, unforked).as_deref(),
+        Some(after),
+        "two hops on"
+    );
+}
+
+/// Phase 2A (SQL half): the ledger has the last word on a job it still
+/// holds. A recorded hop whose job the ledger holds for this task, as an
+/// agent's, but with another predecessor — or with none — is not what the
+/// record says it is, and is passed over: the delivery's own job is still
+/// its job. The same record, over a job that does name this hop's
+/// predecessor, is the chain's hop.
+#[test]
+fn a_record_whose_live_job_names_another_predecessor_is_not_this_chains_hop() {
+    let (owner, schema) = store("rj_chain_disagree");
+    let mut client = admin(&schema);
+    for (tag, agent, names) in [
+        ("none", "w_none", None),
+        ("else", "w_else", Some("agent-rjd-else-0009")),
+        ("same", "w_same", Some("agent-rjd-same-0001")),
+    ] {
+        let j0 = format!("agent-rjd-{tag}-0001");
+        let hop = format!("agent-rjd-{tag}-0002");
+        let task = delivered_task(&owner, agent, &j0);
+        successor_row(&mut client, &j0, &hop, names);
+        recovery_record(&mut client, &j0, &hop, &json!({"task_id": task}));
+        // Only where the ledger's job names this very predecessor is the
+        // record the chain's hop; `same` is that case, and not vacuous.
+        let reaches = if names == Some(j0.as_str()) {
+            &hop
+        } else {
+            &j0
+        };
+        assert_eq!(
+            task_remote_job(&mut client, task).as_deref(),
+            Some(reaches.as_str()),
+            "{tag}"
+        );
+    }
+}
+
+/// Phase 2A (SQL half): a task delivered to a node takes no local report,
+/// however its recovery chain reads. The chain reader is fail-closed — a
+/// chain forked, back on itself, or longer than it walks reads as no job
+/// — and a local report names no job either, so read from the chain alone
+/// the two would match and a session here would report work a node may
+/// still be doing. The delivery record itself says a node holds it
+/// (`spawn_task_is_remote_delivery`), and that is what the fence asks.
+#[test]
+fn a_delivery_to_a_node_takes_no_local_report_though_its_chain_reads_as_nothing() {
+    let (owner, schema) = store("rj_chain_local");
+    let mut client = admin(&schema);
+    let hop = |tag: &str, n: i32| format!("agent-rjl-{tag}-{n:04}");
+    let (forked, back) = ([(0, 1), (0, 2)], [(0, 1), (1, 2), (2, 1)]);
+    let deep: Vec<(i32, i32)> = (1..=65).map(|n| (n - 1, n)).collect();
+    for (tag, agent, chain) in [
+        ("amb", "w_amb", &forked[..]),
+        ("cyc", "w_cyc", &back[..]),
+        ("deep", "w_deep", &deep[..]),
+    ] {
+        let task = delivered_task(&owner, agent, &hop(tag, 0));
+        for &(old, new) in chain {
+            recovery_record(
+                &mut client,
+                &hop(tag, old),
+                &hop(tag, new),
+                &json!({"task_id": task}),
+            );
+        }
+        assert_eq!(
+            task_remote_job(&mut client, task),
+            None,
+            "{tag}: no job the reader trusts"
+        );
+        assert!(
+            !owner
+                .task_reported(task, "local prose")
+                .expect("the report answers"),
+            "{tag}: a node holds it, so no session here reports it"
+        );
+        assert_eq!(task_state(&mut client, task), "delivered", "{tag}");
+    }
+    // Not vacuous: the very same report of a task no node holds lands.
+    let mission = owner
+        .mission_add("a local report", &json!([]), "human")
+        .expect("a mission");
+    let local = owner
+        .task_assign(
+            mission,
+            "ephemeral",
+            "w_local",
+            "the local brief",
+            "default",
+        )
+        .expect("a task");
+    owner.task_delivered(local, 1).expect("delivered here");
+    assert!(
+        owner
+            .task_reported(local, "local prose")
+            .expect("the report answers")
+    );
+}
+
 /// R3-3 + R3-2 (SQL half): a 1-strike host fault dead-letters the pinned
 /// job JP with the faulting node F in `excluded_nodes` and one strike on F;
 /// recovering JP onto the excluded F is refused `ineligible_target` with
@@ -9040,10 +10268,10 @@ fn revision_candidate(
 }
 
 /// One predicate of `remote_agent_revisions_waiting` a candidate must fail.
+/// A contract is none (Phase 2A): a contracted task goes back to a node
+/// with its context pack.
 #[derive(Clone, Copy)]
 enum RevisionBlocker {
-    /// A coord contract exists for the task.
-    Contract,
     /// The mission is owner-paused.
     Paused,
     /// The mission is halt-held.
@@ -9072,17 +10300,6 @@ fn block_revision_candidate(
     job: &str,
 ) {
     match blocker {
-        RevisionBlocker::Contract => {
-            client
-                .execute(
-                    "insert into coord_contracts
-                         (task, revision, mission, source, digest, contract, event, at_ms)
-                     values ($1, 1, $2, 'source',
-                             'sha256:' || repeat('0', 64), $3::jsonb, 0, spawn_now_ms())",
-                    &[&task, &mission, &json!({"blocked": "contract"})],
-                )
-                .expect("a coord contract row");
-        }
         RevisionBlocker::Paused => {
             client
                 .execute(
@@ -9185,13 +10402,24 @@ fn remote_agent_revisions_waiting_matrix() {
     assert_eq!(baseline[0].timeout_s, Some(14_400));
     assert_eq!(good_job, "agent-rev-wait-good01");
 
-    let cases: [(&str, RevisionBlocker, bool, bool); 9] = [
-        (
-            "agent-rev-block-contract",
-            RevisionBlocker::Contract,
-            true,
-            true,
-        ),
+    // A contracted candidate waits too (Phase 2A): no longer a blocker.
+    let (contracted_mission, contracted_task, _) =
+        revision_candidate(&store, &schema, "agent-rev-wait-contract", true, true);
+    client
+        .execute(
+            "insert into coord_contracts
+                 (task, revision, mission, source, digest, contract, event, at_ms)
+             values ($1, 1, $2, 'source',
+                     'sha256:' || repeat('0', 64), $3::jsonb, 0, spawn_now_ms())",
+            &[
+                &contracted_task,
+                &contracted_mission,
+                &json!({"contracted": "waits"}),
+            ],
+        )
+        .expect("a coord contract row");
+
+    let cases: [(&str, RevisionBlocker, bool, bool); 8] = [
         (
             "agent-rev-block-paused",
             RevisionBlocker::Paused,
@@ -9252,8 +10480,9 @@ fn remote_agent_revisions_waiting_matrix() {
     let ids: Vec<i64> = waiting.iter().map(|row| row.task_id).collect();
     assert_eq!(
         ids,
-        vec![good_task],
-        "every single-predicate blocker excludes its candidate: {waiting:?}"
+        vec![good_task, contracted_task],
+        "every single-predicate blocker excludes its candidate, and a contract is none: \
+         {waiting:?}"
     );
 }
 

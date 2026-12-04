@@ -88,6 +88,7 @@ fn a_task_typed_into_a_worker_mounted_in_l1_has_its_context_written_there() {
     let tasks = work(vec![contracted(7, TaskState::Assigned, whole.clone())]);
     let mut order = typed(7, "typed");
     let line = prepare(
+        None,
         &tasks,
         order.task,
         &mut order.action,
@@ -120,7 +121,7 @@ fn a_task_typed_into_a_worker_mounted_in_l1_has_its_context_written_there() {
     let held_workspace = held_l1.join("agent_resident_core");
     std::fs::create_dir_all(&held_workspace).expect("an L1 mount");
     let delivered = work(vec![contracted(7, TaskState::Delivered, whole.clone())]);
-    assert!(write_held(&delivered, &held_mounts, Ok(&cas)).is_empty());
+    assert!(write_held(None, &delivered, &held_mounts, Ok(&cas)).is_empty());
     assert_eq!(contract_in(&held_workspace), whole.digest);
 }
 
@@ -137,9 +138,15 @@ fn a_task_typed_into_a_worker_mounted_nowhere_is_held() {
     let mut order = typed(7, "typed");
     let mount = mounts.mount(&order.agent_id);
     assert_eq!(mount, Mount::Absent);
-    let held_back = prepare(&tasks, order.task, &mut order.action, 0, &mount, || {
-        Ok(store(&scratch))
-    });
+    let held_back = prepare(
+        None,
+        &tasks,
+        order.task,
+        &mut order.action,
+        0,
+        &mount,
+        || Ok(store(&scratch)),
+    );
     assert!(
         matches!(&held_back, Err(why) if why.contains("mounted nowhere")),
         "{held_back:?}"

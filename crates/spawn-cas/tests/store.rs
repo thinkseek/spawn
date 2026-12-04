@@ -226,6 +226,101 @@ fn a_foreign_directory_is_never_a_store() {
     assert!(scratch.join("missing/deeper").join(CAS_MARKER).is_file());
 }
 
+/// An unpin waits on the pin lock, as an addition does: while a hold of
+/// that lock is kept here, an unpin on a thread of its own gets no
+/// further, and the pin goes the moment the hold ends. So an unpin never
+/// lands inside `pin_add`'s read-union-replace, where the replacement
+/// would bring the pin back, and no GC pass sees one half-removed.
+#[test]
+fn unpin_waits_for_the_pin_lock() {
+    let scratch = Scratch::new("unpin-lock");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open"));
+    let digest = store.put_bytes(NS_ARTIFACTS, b"pinned").expect("put");
+    store
+        .pin("context", "task-613", std::slice::from_ref(&digest))
+        .expect("pinned");
+    let pin = scratch.join("cas/pins/context/task-613");
+    assert!(pin.is_file(), "the pin is written");
+    let held = store.lock_gc().expect("the pin lock");
+    let (tell, told) = std::sync::mpsc::channel();
+    let unpinning = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            tell.send(()).expect("the unpin begins");
+            store.unpin("context", "task-613").expect("unpinned");
+        })
+    };
+    told.recv().expect("the thread runs");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(pin.is_file(), "the pin stays while the lock is held");
+    drop(held);
+    unpinning.join().expect("the unpin ends");
+    assert!(!pin.exists(), "and goes once the lock is free");
+    assert!(store.pinned().expect("pinned").is_empty());
+}
+
+/// `pin_add` keeps every writer's addition: the pin is read, unioned and
+/// replaced under one hold of the pin lock, so eight threads adding a
+/// digest each to one pin leave all eight named, and a pin that is not
+/// there yet is made by the first of them. A read-then-write of the same
+/// shape (`pin`) is what that replaces.
+#[test]
+fn pin_add_unions_what_every_writer_adds() {
+    let scratch = Scratch::new("pin-add");
+    let store = Arc::new(Store::open(scratch.join("cas")).expect("open"));
+    let digests: Vec<Digest> = (0..8u8)
+        .map(|n| {
+            store
+                .put_bytes(NS_ARTIFACTS, &[n])
+                .expect("put one of them")
+        })
+        .collect();
+    // Added at once to a pin nobody wrote yet.
+    let threads: Vec<_> = digests
+        .iter()
+        .cloned()
+        .map(|digest| {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                store
+                    .pin_add("context", "task-612", std::slice::from_ref(&digest))
+                    .expect("add one digest");
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("a writer");
+    }
+    let pinned = store.pinned().expect("pinned");
+    for digest in &digests {
+        assert!(pinned.contains(digest), "{digest} survived");
+    }
+    assert_eq!(pinned.len(), digests.len(), "and nothing else is pinned");
+    // Added again: the pin keeps what it had, and names each one once.
+    store
+        .pin_add("context", "task-612", std::slice::from_ref(&digests[0]))
+        .expect("add one again");
+    let text = fs::read_to_string(scratch.join("cas/pins/context/task-612")).expect("the pin");
+    assert_eq!(text.lines().count(), digests.len(), "{text}");
+    assert_eq!(store.pinned().expect("pinned").len(), digests.len());
+    // No temporary is left beside it, and the names are checked as
+    // `pin`'s are.
+    let names: Vec<_> = fs::read_dir(scratch.join("cas/pins/context"))
+        .expect("dir")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(matches!(
+        store.pin_add(".hidden", "x", &digests[..1]),
+        Err(CasError::BadName { .. })
+    ));
+    assert!(matches!(
+        store.pin_add("x", "a/b", &digests[..1]),
+        Err(CasError::BadName { .. })
+    ));
+}
+
 #[test]
 fn pins_are_whole_files_of_prefixed_digests_with_checked_names() {
     let scratch = Scratch::new("pins");

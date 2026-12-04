@@ -212,6 +212,7 @@ fn a_merge_or_fork_note_appended_to_a_contracted_order_stays_within_the_bound() 
         tags: Vec::new(),
     });
     let line = prepare(
+        None,
         &tasks,
         input.task,
         &mut input.action,
@@ -246,6 +247,7 @@ fn a_merge_or_fork_note_appended_to_a_contracted_order_stays_within_the_bound() 
         model_label: None,
     });
     prepare(
+        None,
         &tasks,
         start.task,
         &mut start.action,
@@ -272,6 +274,7 @@ fn a_merge_or_fork_note_appended_to_a_contracted_order_stays_within_the_bound() 
         model: None,
     });
     prepare(
+        None,
         &tasks,
         resume.task,
         &mut resume.action,

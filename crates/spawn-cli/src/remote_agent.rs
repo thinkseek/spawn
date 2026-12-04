@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use spawn_core::node_proto::VERSION;
-use spawn_core::node_proto::agent::{Attendance, read_grant};
+use spawn_core::node_proto::agent::{Attendance, read_grant, supports_context_pack};
 use spawn_core::node_proto::codec::is_lower_hex;
 use spawn_core::node_proto::grant::{
     AgentInputs, AgentWorkspace, Grant, GrantInputs, JobKind, PromptMode, TMPFS_MB, is_engine,
@@ -508,6 +508,7 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
             model: parsed.model,
             turn_timeout_s: Some(900),
             herdr_session: None,
+            context_digest: None,
         },
         env: OrderedMap::default(),
         requires: BTreeMap::new(),
@@ -758,6 +759,7 @@ fn resolve_explicit_recovery_target(
     base_commit: Option<&str>,
     excluded_nodes: &[String],
     currently_leased_origin: Option<&str>,
+    needs_context_pack: bool,
 ) -> Result<String, String> {
     let node = nodes
         .iter()
@@ -789,6 +791,17 @@ fn resolve_explicit_recovery_target(
     }
     let mut candidate = node_v1_to_candidate(node, engine)
         .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+    // Phase 2A: an explicit target is held to the same context-pack gate as
+    // a ranked one. A node older than Phase 2A unpacks no pack, so it would
+    // run the recovered turn without the task's contract. Refuse it here,
+    // before any SQL/fence, exactly as `spawn_node_admits` refuses the grant.
+    if needs_context_pack && !supports_context_pack(&candidate.spec) {
+        return Err(format!(
+            "target node {wanted:?} ({node_id}) unpacks no context pack \
+             (versions[context-pack] != 1) and job {old_job_id} carries one; \
+             refusing to recover onto it"
+        ));
+    }
     // R7-1: the old job's own live lease occupies this origin's last engine
     // slot. Credit that one held slot so the closed rank gate (which requires
     // `free_engine_slots > 0` for a NEW placement) admits the lease-holding
@@ -990,9 +1003,18 @@ fn recover_report_with_confirm(
                 .is_none_or(|id| !excluded.iter().any(|excluded_id| excluded_id == id))
         })
         .collect();
+    // Phase 2A: a job whose inputs name a context pack
+    // (`inputs.context_digest`) is granted only to a node that unpacks one
+    // (`versions["context-pack"] == "1"`, the gate `spawn_node_admits`
+    // applies to every grant). A node older than Phase 2A would fetch no
+    // pack and run the recovered turn without the task's contract, so it is
+    // never a recovery candidate for such a job; a job carrying no pack
+    // ranks every node of the cell exactly as before.
+    let needs_context_pack = old_job.spec["inputs"]["context_digest"].is_string();
     let mut candidates: Vec<NodeCandidate> = cell_nodes
         .iter()
         .filter_map(|node| node_v1_to_candidate(node, engine))
+        .filter(|candidate| !needs_context_pack || supports_context_pack(&candidate.spec))
         .collect();
     let ckpt_state = ckpt_row.as_ref().map(checkpoint_row_to_state).transpose()?;
     let origin_id = ckpt_state
@@ -1161,6 +1183,7 @@ fn recover_report_with_confirm(
             old_job.base_commit.as_deref(),
             excluded,
             currently_leased_origin,
+            needs_context_pack,
         )?),
         None => None,
     };
@@ -1557,8 +1580,8 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
 mod tests {
     use serde_json::{Value, json};
     use spawn_core::node_proto::agent::{
-        self, AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, HERDR_VERSION,
-        Ineligible, SANDBOX_LABEL, SANDBOX_POOL,
+        self, AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, Attendance, CONTEXT_PACK,
+        CONTEXT_PACK_VERSION, HERDR_VERSION, Ineligible, SANDBOX_LABEL, SANDBOX_POOL,
     };
     use spawn_core::node_proto::agent_events::{NodeAgentEventsPush, ledger_payload};
     use spawn_core::node_proto::grant::{
@@ -1608,12 +1631,14 @@ mod tests {
     const JOB: &str = "agent-0123456789abcdef";
     const BASE: &str = "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c";
 
-    /// The versions of a node whose agent probes all passed.
-    const PROBED: [(&str, &str); 4] = [
+    /// The versions of a node whose agent probes all passed, the context
+    /// pack last: `PROBED[..4]` is a node older than Phase 2A.
+    const PROBED: [(&str, &str); 5] = [
         ("spawn-node", "ar5c"),
         (HERDR_VERSION, "0.4.1"),
         (AGENT_RUNTIME, AGENT_RUNTIME_VERSION),
         (AGENT_JAIL, "bwrap 0.9.0"),
+        (CONTEXT_PACK, CONTEXT_PACK_VERSION),
     ];
 
     /// A spec as spawn-node posts it after its probes: `versions`, the
@@ -1699,6 +1724,7 @@ mod tests {
                 model: Some("claude-opus-5-5".into()),
                 turn_timeout_s: None,
                 herdr_session: None,
+                context_digest: None,
             })),
             env: Some(OrderedMap(vec![
                 ("SPAWN_EXECUTION_ID".into(), JOB.into()),
@@ -2100,21 +2126,41 @@ mod tests {
         assert_eq!(ledger.observed(&session).len(), 2);
     }
 
-    /// The Rust and the SQL placement agree, row by row: `agent::eligible`
-    /// is `Ok` exactly when `spawn_node_place` gives a cost, for an
-    /// unattended job and for jobs attended on a node, with room to spare.
+    /// [`agent_job`] carrying a task's context pack (Phase 2A): its
+    /// `inputs.context_digest` and the one `context_pack` artifact of that
+    /// digest, as admission wants them together.
+    fn packed_job(job_id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
+        let pack = format!("sha256:{}", "e".repeat(64));
+        let mut job = agent_job(job_id, attended_on);
+        job.spec["inputs"]["context_digest"] = json!(pack);
+        job.spec["artifact_urls"] = json!([{"role": "context_pack", "digest": pack, "size": 2048,
+                                            "url": format!("/node/v1/artifacts/{pack}")}]);
+        job
+    }
+
+    /// The Rust and the SQL placement agree, row by row:
+    /// `agent::eligible_for_context` is `Ok` exactly when
+    /// `spawn_node_place` gives a cost, for an unattended job, for jobs
+    /// attended on a node, and for one carrying a context pack (which a
+    /// node older than Phase 2A is refused), with room to spare.
     #[test]
     fn agent_eligible_and_spawn_node_place_agree() {
         let ledger = Ledger::new("remote_agent_parity");
         let jobs = [
-            ("agent-unattended-0001", None),
-            ("agent-on-mac24-00001", Some("mac24")),
-            ("agent-on-n252-000001", Some("n252")),
+            ("agent-unattended-0001", None, false),
+            ("agent-on-mac24-00001", Some("mac24"), false),
+            ("agent-on-n252-000001", Some("n252"), false),
+            ("agent-with-a-pack-01", None, true),
         ];
-        for (job_id, attended_on) in jobs {
+        for (job_id, attended_on, packed) in jobs {
+            let job = if packed {
+                packed_job(job_id, attended_on)
+            } else {
+                agent_job(job_id, attended_on)
+            };
             ledger
                 .store
-                .remote_job_enqueue(&agent_job(job_id, attended_on))
+                .remote_job_enqueue(&job)
                 .expect("enqueue an agent job");
         }
         let linux = [SANDBOX_LABEL, "os:linux"];
@@ -2147,6 +2193,11 @@ mod tests {
             ),
             ("no engine", spec_of("n252", 12, 0, &linux, &PROBED)),
             ("no versions", spec_of("n252", 12, 8, &linux, &[])),
+            // Phase 2A: everything an agent job needs, and no pack.
+            (
+                "no context pack",
+                spec_of("n252", 12, 8, &linux, &PROBED[..4]),
+            ),
         ];
         let avail = json!({"agent_claude": 8, "gate_sandbox": 12,
                            "tmpfs_mb": 1_048_576, "scratch_mb": 0});
@@ -2154,10 +2205,10 @@ mod tests {
         let mut checked = 0;
         for (row, spec) in &rows {
             let spec_json = serde_json::to_value(spec).unwrap();
-            for (job_id, attended_on) in jobs {
+            for (job_id, attended_on, packed) in jobs {
                 let attendance = attended_on
                     .map_or(Attendance::Unattended, |node| Attendance::Attended { node });
-                let rust = agent::eligible(spec, "claude", attendance);
+                let rust = agent::eligible_for_context(spec, "claude", attendance, packed);
                 // The placement, and the 5A filter the beat's scan applies
                 // before its limit.
                 let answer = admin
@@ -2185,6 +2236,119 @@ mod tests {
         assert_eq!(
             agent::eligible(&rows[1].1, "claude", Attendance::Unattended),
             Err(Ineligible::Unisolated)
+        );
+    }
+
+    /// Phase 2A: a node that unpacks no context pack runs every agent job
+    /// that carries none, and no job that carries one; a node that does
+    /// runs both.
+    #[test]
+    fn a_node_older_than_phase_2a_takes_only_the_jobs_with_no_pack() {
+        let linux = [SANDBOX_LABEL, "os:linux"];
+        let older = spec_of("n252", 12, 8, &linux, &PROBED[..4]);
+        let packing = spec_of("n252", 12, 8, &linux, &PROBED);
+        assert!(!agent::supports_context_pack(&older));
+        assert!(agent::supports_context_pack(&packing));
+        for (spec, packed, want) in [
+            (&older, false, Ok(())),
+            (&older, true, Err(Ineligible::NoContextPack)),
+            (&packing, false, Ok(())),
+            (&packing, true, Ok(())),
+        ] {
+            assert_eq!(
+                agent::eligible_for_context(spec, "claude", Attendance::Unattended, packed),
+                want,
+                "{}, pack {packed}",
+                spec.name
+            );
+        }
+        // The pack is asked of nothing else: an older node is refused for
+        // want of the pack only, never for want of the jail.
+        assert_eq!(
+            agent::eligible(&older, "claude", Attendance::Unattended),
+            Ok(())
+        );
+    }
+
+    /// Phase 2A recovery: a job carrying a context pack is recovered only
+    /// onto a node that unpacks one. The planner's candidates drop a node
+    /// older than Phase 2A (agent runtime 2, jail and sandbox label and all,
+    /// but no `versions["context-pack"]`), and an explicit `--target-node`
+    /// naming it is refused before any SQL; the same job carrying no pack
+    /// recovers onto it exactly as before. `rank_nodes_for_agent` itself is
+    /// pack-blind (it reads `agent::eligible`), which is why the recovery
+    /// seam applies the gate.
+    #[test]
+    fn recovery_takes_a_pack_bearing_job_only_to_a_node_that_unpacks_one() {
+        let linux = [SANDBOX_LABEL, "os:linux"];
+        let packing =
+            serde_json::to_value(spec_of("n252", 12, 8, &linux, &PROBED)).expect("a spec");
+        let older =
+            serde_json::to_value(spec_of("n199", 12, 8, &linux, &PROBED[..4])).expect("a spec");
+        let packing_id = "a".repeat(64);
+        let older_id = "b".repeat(64);
+        let nodes = vec![
+            health_node_fixture(
+                &packing_id,
+                "n252",
+                NodeStatus::Active,
+                false,
+                false,
+                false,
+                Some(packing),
+            ),
+            health_node_fixture(
+                &older_id,
+                "n199",
+                NodeStatus::Active,
+                false,
+                false,
+                false,
+                Some(older),
+            ),
+        ];
+        // What `recover_report` ranks: the cell's candidates, filtered by
+        // whether the old job carries a pack of its own.
+        let ranked = |needs_context_pack: bool| -> Vec<String> {
+            nodes
+                .iter()
+                .filter_map(|node| super::node_v1_to_candidate(node, "claude"))
+                .filter(|candidate| {
+                    !needs_context_pack || agent::supports_context_pack(&candidate.spec)
+                })
+                .map(|candidate| candidate.name.clone())
+                .collect()
+        };
+        assert_eq!(ranked(false), ["n252", "n199"], "no pack ranks both");
+        assert_eq!(
+            ranked(true),
+            ["n252"],
+            "a pack ranks the node that unpacks it"
+        );
+        // The same gate on an explicit `--target-node`, before any SQL.
+        let explicit = |wanted: &str, needs_context_pack: bool| {
+            super::resolve_explicit_recovery_target(
+                &nodes,
+                wanted,
+                "agent-with-a-pack-01",
+                "c0",
+                "claude",
+                Attendance::Unattended,
+                Some(BASE),
+                &[],
+                None,
+                needs_context_pack,
+            )
+        };
+        let refused = explicit("n199", true).expect_err("the older node is refused");
+        assert!(refused.contains("unpacks no context pack"), "{refused}");
+        assert_eq!(
+            explicit("n199", false).expect("a job with no pack, as before"),
+            older_id
+        );
+        assert_eq!(
+            explicit("n252", true).expect("the node that unpacks one"),
+            packing_id
         );
     }
 

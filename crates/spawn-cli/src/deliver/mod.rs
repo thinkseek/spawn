@@ -162,6 +162,15 @@
 //! task's report, or its worker told why not ([`handoffs`]). Its prose
 //! report is never taken in its place.
 //!
+//! **A contracted task delivered to a node** (Phase 2A,
+//! [`crate::agent_jobs`]) takes the same context as one deterministic
+//! archive ([`context_pack`]: one serializer for both deliveries, with its
+//! resident's portable memory), published as its grant's `context_pack`.
+//! Its agent commits its draft in the work it returns; the collection seals
+//! it from that commit in the source's mirror ([`seal_git`], the same
+//! [`seal`] and [`invariants`] over git) and records it as the report, or
+//! raises why not to a person.
+//!
 //! [`orders`](orders()) is pure; [`collect_reports`] is the one step with side effects
 //! (the report file and the task row).
 
@@ -170,6 +179,7 @@ mod before_send;
 mod binding;
 mod cancel;
 mod context_files;
+mod context_pack;
 mod engines;
 mod handoffs;
 mod invariants;
@@ -183,6 +193,7 @@ mod reports;
 mod rows;
 mod seal;
 mod seal_d6;
+mod seal_git;
 mod start_hook;
 mod status;
 mod stub;
@@ -200,6 +211,9 @@ pub(crate) use before_send::{prepare, text_len};
 pub(crate) use binding::{delivered_task, under_held_contract};
 pub(crate) use cancel::{Cancelled, notice_task};
 pub(crate) use context_files::{context_store, materialize_contexts};
+#[cfg(test)]
+pub(crate) use context_pack::unpack;
+pub(crate) use context_pack::{ContextPack, pack_cap, remote_context};
 pub(crate) use engines::{EngineReady, Engines};
 pub(crate) use mounts::{Mount, Mounts};
 pub(crate) use news::news_items;
@@ -208,6 +222,7 @@ pub(crate) use prompts::{one_line, resident_role, task_prompt_with};
 pub(crate) use reports::{collect_reports, mark_delivery, report_status};
 pub(crate) use rows::{Reissue, Resident, TaskRow};
 pub(crate) use seal_d6::D6Tree;
+pub(crate) use seal_git::{RemoteReport, feature_slice_at, remote_report};
 pub(crate) use start_hook::context_start_hook;
 pub(crate) use status::delivery_status;
 pub(crate) use waits::{

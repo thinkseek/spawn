@@ -187,7 +187,19 @@ pub struct AgentInputs {
     /// `spawn-hc` session the terminal joins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub herdr_session: Option<String>,
+    /// The digest (`sha256:<64 lowercase hex>`) of the job's context pack
+    /// (Go `AgentGrantInputs.ContextDigest`, Track 2B): the one
+    /// [`ArtifactRole::ContextPack`] artifact of the grant, a plain ustar
+    /// archive the node unpacks under the workspace's `.spawn/context/`
+    /// before the session starts. Absent when the job carries no context,
+    /// and then the grant carries no pack ([`Grant::validate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_digest: Option<String>,
 }
+
+/// The largest context pack a grant carries (Go `spawn-node`'s bound on a
+/// `context_pack` artifact): 64 MiB.
+pub const CONTEXT_PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The engines that run without an operator. A model is configuration
 /// (a model-relay route on the `claude` engine), never an engine id.
@@ -230,6 +242,14 @@ impl AgentInputs {
                 .is_some_and(|dir| !dir.is_empty())
             {
                 return Err(Error::Grant("agent workspace and working_dir"));
+            }
+        }
+        if let Some(digest) = self.context_digest.as_deref() {
+            check_digest_syntax(digest).map_err(|_| Error::Grant("agent context_digest"))?;
+            // Go `ParseAgentGrantInputs`: the pack is unpacked under the
+            // workspace's `.spawn/context/`; without one there is nowhere.
+            if self.workspace.is_none() {
+                return Err(Error::Grant("agent context_digest without workspace"));
             }
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
@@ -276,6 +296,10 @@ pub enum ArtifactRole {
     BaselineBundle,
     /// Controller pack.
     ControllerPack,
+    /// An agent's context pack (`context_pack`): its contract, bundle,
+    /// sealed records and portable memory, the one artifact whose digest
+    /// the agent's inputs name as `context_digest`.
+    ContextPack,
 }
 
 /// One artifact to fetch: a gateway path (`/node/v1/…`, with the envelope)
@@ -460,7 +484,36 @@ impl Grant {
                 return Err(Error::Grant("artifact url"));
             }
         }
-        Ok(())
+        self.check_context_pack()
+    }
+
+    /// A context pack and the digest an agent's inputs name come together
+    /// (Go `spawn-node` Track 2B): an agent grant whose inputs name a
+    /// `context_digest` carries exactly one [`ArtifactRole::ContextPack`]
+    /// artifact, of that digest and of 1 to [`CONTEXT_PACK_MAX_BYTES`]
+    /// bytes; a grant that carries one is an agent's whose inputs name it,
+    /// and never carries two. A grant with neither is as it always was.
+    fn check_context_pack(&self) -> Result<(), Error> {
+        if self.artifact_urls.iter().flatten().any(|artifact| {
+            artifact.role == ArtifactRole::ContextPack
+                && !(1..=CONTEXT_PACK_MAX_BYTES).contains(&artifact.size)
+        }) {
+            return Err(Error::Grant("context_pack size"));
+        }
+        let named = match (self.kind, &self.inputs) {
+            (JobKind::Agent, Some(GrantInputs::Agent(inputs))) => inputs.context_digest.as_deref(),
+            _ => None,
+        };
+        let mut packs = self
+            .artifact_urls
+            .iter()
+            .flatten()
+            .filter(|artifact| artifact.role == ArtifactRole::ContextPack);
+        match (named, packs.next(), packs.next()) {
+            (None, None, _) => Ok(()),
+            (Some(digest), Some(pack), None) if pack.digest == digest => Ok(()),
+            _ => Err(Error::Grant("context_pack")),
+        }
     }
 
     /// Agent runtime 2 (a grant with a `workspace`) as Go's
@@ -490,5 +543,201 @@ impl Grant {
     /// The exact bytes the gateway signs.
     pub fn to_bytes(&self) -> Vec<u8> {
         json::to_vec(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NODE: &str = "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c";
+
+    fn digest(byte: char) -> String {
+        format!("sha256:{}", byte.to_string().repeat(64))
+    }
+
+    fn artifact(role: ArtifactRole, digest: &str) -> ArtifactUrl {
+        ArtifactUrl {
+            role,
+            digest: digest.to_string(),
+            size: 512,
+            url: format!("/node/v1/artifacts/{digest}"),
+        }
+    }
+
+    /// An agent grant on a workspace (no prompt mode and no charge, so no
+    /// tier rule applies) whose inputs name `context` and whose artifacts
+    /// are `artifacts`.
+    fn agent(context: Option<&str>, artifacts: Vec<ArtifactUrl>) -> Grant {
+        Grant {
+            v: VERSION,
+            job_id: "agent-0123456789ab-k3x9q2ma".into(),
+            lease_epoch: 1,
+            node_id: NODE.into(),
+            kind: JobKind::Agent,
+            expires_ms: 1_000,
+            attempt: Some(1),
+            cost: None,
+            timeout_s: Some(600),
+            inputs: Some(GrantInputs::Agent(AgentInputs {
+                engine: "claude".into(),
+                terminal: None,
+                workspace: Some(AgentWorkspace {
+                    repo: "spawn".into(),
+                    base: "a".repeat(40),
+                }),
+                working_dir: None,
+                prompt_mode: None,
+                initial_prompt: Some("Do the task.".into()),
+                resume_native_session_id: None,
+                model: None,
+                turn_timeout_s: None,
+                herdr_session: None,
+                context_digest: context.map(str::to_string),
+            })),
+            env: None,
+            requires: None,
+            artifact_urls: (!artifacts.is_empty()).then_some(artifacts),
+        }
+    }
+
+    #[test]
+    fn the_context_pack_role_and_digest_are_the_go_wire_names() {
+        assert_eq!(
+            serde_json::to_value(ArtifactRole::ContextPack).unwrap(),
+            serde_json::json!("context_pack")
+        );
+        let pack = digest('c');
+        let grant = agent(
+            Some(pack.as_str()),
+            vec![artifact(ArtifactRole::ContextPack, &pack)],
+        );
+        grant.validate().unwrap();
+        let bytes = grant.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            text.contains(&format!(r#""context_digest":"{pack}""#)),
+            "{text}"
+        );
+        assert!(text.contains(r#""role":"context_pack""#), "{text}");
+        let parsed: Grant = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, grant);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn a_grant_without_context_is_byte_for_byte_what_it_was() {
+        let grant = agent(None, Vec::new());
+        grant.validate().unwrap();
+        let text = String::from_utf8(grant.to_bytes()).unwrap();
+        assert!(!text.contains("context"), "{text}");
+        // An old grant (no member at all) reads as one without context.
+        let parsed: Grant = serde_json::from_str(&text).unwrap();
+        let Some(GrantInputs::Agent(inputs)) = parsed.inputs else {
+            panic!("an agent's inputs");
+        };
+        assert_eq!(inputs.context_digest, None);
+    }
+
+    #[test]
+    fn a_context_digest_is_a_lowercase_sha256() {
+        for bad in [
+            "sha256:".to_string(),
+            format!("sha256:{}", "C".repeat(64)),
+            format!("blake3:{}", "c".repeat(64)),
+            format!("sha256:{}", "c".repeat(63)),
+            "c".repeat(64),
+        ] {
+            let grant = agent(
+                Some(bad.as_str()),
+                vec![artifact(ArtifactRole::ContextPack, &digest('c'))],
+            );
+            assert_eq!(
+                grant.validate(),
+                Err(Error::Grant("agent context_digest")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_pack_and_its_digest_come_together_exactly_once() {
+        let pack = digest('c');
+        let other = digest('d');
+        let baseline = artifact(ArtifactRole::BaselineBundle, &digest('b'));
+        let refused = [
+            // A digest named, no pack carried.
+            agent(Some(pack.as_str()), Vec::new()),
+            agent(Some(pack.as_str()), vec![baseline.clone()]),
+            // A pack of another digest.
+            agent(
+                Some(pack.as_str()),
+                vec![artifact(ArtifactRole::ContextPack, &other)],
+            ),
+            // Two packs, even of the named digest.
+            agent(
+                Some(pack.as_str()),
+                vec![
+                    artifact(ArtifactRole::ContextPack, &pack),
+                    artifact(ArtifactRole::ContextPack, &pack),
+                ],
+            ),
+            // A pack no digest names.
+            agent(None, vec![artifact(ArtifactRole::ContextPack, &pack)]),
+        ];
+        for grant in refused {
+            assert_eq!(
+                grant.validate(),
+                Err(Error::Grant("context_pack")),
+                "{:?}",
+                grant.artifact_urls
+            );
+        }
+        // A pack of no bytes, or past 64 MiB, is refused; 64 MiB is taken.
+        for (size, taken) in [
+            (0, false),
+            (CONTEXT_PACK_MAX_BYTES + 1, false),
+            (CONTEXT_PACK_MAX_BYTES, true),
+            (1, true),
+        ] {
+            let mut sized = artifact(ArtifactRole::ContextPack, &pack);
+            sized.size = size;
+            let result = agent(Some(pack.as_str()), vec![sized]).validate();
+            if taken {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(Error::Grant("context_pack size")), "{size}");
+            }
+        }
+        // Nowhere to unpack it: a context with no workspace is refused.
+        let mut nowhere = agent(
+            Some(pack.as_str()),
+            vec![artifact(ArtifactRole::ContextPack, &pack)],
+        );
+        if let Some(GrantInputs::Agent(inputs)) = nowhere.inputs.as_mut() {
+            inputs.workspace = None;
+        }
+        assert_eq!(
+            nowhere.validate(),
+            Err(Error::Grant("agent context_digest without workspace"))
+        );
+        // A gate never carries one.
+        let mut gate = agent(None, vec![artifact(ArtifactRole::ContextPack, &pack)]);
+        gate.kind = JobKind::Gate;
+        gate.inputs = None;
+        assert_eq!(gate.validate(), Err(Error::Grant("context_pack")));
+        // Beside the other artifacts, in any order: taken.
+        agent(
+            Some(pack.as_str()),
+            vec![artifact(ArtifactRole::ContextPack, &pack), baseline.clone()],
+        )
+        .validate()
+        .unwrap();
+        agent(
+            Some(pack.as_str()),
+            vec![baseline, artifact(ArtifactRole::ContextPack, &pack)],
+        )
+        .validate()
+        .unwrap();
     }
 }
