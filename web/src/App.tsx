@@ -533,6 +533,7 @@ function DashboardShell({
   const openMaster = useCallback(() => setMasterOpen(true), []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
+  const authSyncGenRef = useRef(0);
   const shellMountedRef = useRef(true);
   useEffect(() => {
     shellMountedRef.current = true;
@@ -547,7 +548,10 @@ function DashboardShell({
       setSessionRefreshSeq((n) => n + 1);
     };
     const unsubEpoch = subscribeAuthEpoch(bump);
-    const unsubSync = subscribeAuthSync(bump);
+    const unsubSync = subscribeAuthSync(() => {
+      authSyncGenRef.current += 1;
+      bump();
+    });
     return () => {
       unsubEpoch();
       unsubSync();
@@ -558,9 +562,17 @@ function DashboardShell({
     let cancelled = false;
     const controller = new AbortController();
     const requestEpoch = getAuthEpoch();
+    const requestSyncGen = authSyncGenRef.current;
     const loadSession = async () => {
       const res = await fetchAuthSession(controller.signal).catch(() => null);
-      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch) return;
+      if (
+        cancelled ||
+        controller.signal.aborted ||
+        getAuthEpoch() !== requestEpoch ||
+        authSyncGenRef.current !== requestSyncGen
+      ) {
+        return;
+      }
       if (!res || !res.ok) {
         setAuthSessionState(null);
         return;
@@ -577,6 +589,7 @@ function DashboardShell({
       ) {
         autoBindAttemptedForTokenRef.current = currentBearer;
         const epochBeforeBind = getAuthEpoch();
+        const syncGenBeforeBind = authSyncGenRef.current;
         const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(
           () => null,
         );
@@ -591,6 +604,8 @@ function DashboardShell({
             getServeToken(),
             epochBeforeBind,
             getAuthEpoch(),
+            syncGenBeforeBind,
+            authSyncGenRef.current,
           )
         ) {
           setServeToken(null, { keepLive: true });

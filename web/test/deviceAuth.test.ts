@@ -22,9 +22,12 @@ import {
 import {
   apiHeaders,
   bindCurrentDeviceCookie,
+  fetchAuthSession,
   getAuthEpoch,
   getServeToken,
+  reportUnauthorizedStatus,
   setServeToken,
+  subscribeAuthSync,
 } from "../src/api.ts";
 import { TOKEN_KEY, takeUrlToken } from "../src/token.ts";
 
@@ -595,6 +598,120 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     assert.equal(store.get(TOKEN_KEY), undefined);
     assert.equal(apiHeaders().Authorization, undefined);
     assert.equal(sentAuth[sentAuth.length - 1], undefined, "cookie-only verify omits bearer");
+
+    // syncGen mismatch must block cleanup even if epoch +1 matched.
+    assert.equal(
+      shouldClearBearerAfterAutoBind(
+        { kind: "bound", device },
+        bearer,
+        bearer,
+        10,
+        11,
+        2,
+        3,
+      ),
+      false,
+    );
+
+    // Deferred bind racing reportUnauthorizedStatus(401): epoch never advances and bearer stays intact.
+    setServeToken(bearer);
+    let syncGen = 0;
+    const syncEvents: string[] = [];
+    const unsub = subscribeAuthSync((ev) => {
+      syncGen += 1;
+      syncEvents.push(ev.kind);
+    });
+    try {
+      let releaseBind!: () => void;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/auth/device/bind") {
+          await new Promise<void>((r) => {
+            releaseBind = r;
+          });
+          return new Response(
+            JSON.stringify({ device, reused: true, cookie_bound: true }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            principal: "device_operator",
+            role: "operator",
+            can_mutate: true,
+            persistent: true,
+            expires_at_ms: null,
+            cookie_bound: true,
+            device: { id: "dev_1", label: "Mac", role: "operator" },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const epochBeforeRace = getAuthEpoch();
+      const syncGenBeforeRace = syncGen;
+      const pendingBind = bindCurrentDeviceCookie({ mint_new: false });
+      await new Promise((r) => setImmediate(r));
+      reportUnauthorizedStatus(401);
+      releaseBind();
+      const racedBind = await pendingBind;
+      assert.equal(racedBind.kind, "bound");
+      assert.equal(getAuthEpoch(), epochBeforeRace, "401-raced bind must not advance auth epoch");
+      assert.equal(syncGen, syncGenBeforeRace + 1);
+      assert.equal(
+        shouldClearBearerAfterAutoBind(
+          racedBind,
+          bearer,
+          getServeToken(),
+          epochBeforeRace,
+          getAuthEpoch(),
+          syncGenBeforeRace,
+          syncGen,
+        ),
+        false,
+      );
+      assert.equal(getServeToken(), bearer);
+    } finally {
+      unsub();
+    }
+
+    // Stale fetchAuthSession 401 after token swap or abort must emit zero unauthorized sync events.
+    const staleEvents: string[] = [];
+    const unsubStale = subscribeAuthSync((ev) => staleEvents.push(ev.kind));
+    try {
+      let releaseSession1!: () => void;
+      let releaseSession2!: () => void;
+      let callCount = 0;
+      globalThis.fetch = (async () => {
+        callCount += 1;
+        await new Promise<void>((r) => {
+          if (callCount === 1) releaseSession1 = r;
+          else releaseSession2 = r;
+        });
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }) as typeof fetch;
+
+      setServeToken("token-alpha");
+      const pSwap = fetchAuthSession();
+      await new Promise((r) => setImmediate(r));
+      setServeToken("token-beta");
+      releaseSession1();
+      const resSwap = await pSwap;
+      assert.equal(resSwap.ok, false);
+      assert.equal(staleEvents.length, 0, "stale 401 after token swap emits no unauthorized event");
+
+      const ac = new AbortController();
+      const pAbort = fetchAuthSession(ac.signal);
+      await new Promise((r) => setImmediate(r));
+      ac.abort();
+      releaseSession2();
+      const resAbort = await pAbort;
+      assert.equal(resAbort.ok, false);
+      assert.equal(staleEvents.length, 0, "stale 401 after abort emits no unauthorized event");
+    } finally {
+      unsubStale();
+    }
   } finally {
     setServeToken(null);
     globalThis.fetch = prevFetch;

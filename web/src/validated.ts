@@ -254,8 +254,9 @@ export class Validated {
     if (etag) {
       this.touch(url, { etag, raw, normalized, normalize, freshUntilMs: 0 });
       this.hooks?.onPersist?.(url, etag, raw);
-    } else if (this.kept.get(url) === kept) {
+    } else if (kept !== undefined && this.kept.get(url) === kept) {
       this.kept.delete(url);
+      this.hooks?.onEvict?.(url);
     }
     return normalized;
   }

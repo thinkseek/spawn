@@ -498,7 +498,10 @@ export function subscribeAuthSync(listener: AuthSyncListener): () => void {
   return () => authSyncListeners.delete(listener);
 }
 
+let authSyncEpoch = 0;
+
 function emitAuthSync(event: AuthSyncEvent): void {
+  authSyncEpoch += 1;
   for (const listener of authSyncListeners) listener(event);
 }
 
@@ -868,6 +871,7 @@ async function postJson(
   signal?: AbortSignal,
   extra: Record<string, string> = {},
 ): Promise<{ status: number | null; body: unknown }> {
+  const requestEpoch = getAuthEpoch();
   let response: Response;
   try {
     response = await fetch(url, {
@@ -882,7 +886,9 @@ async function postJson(
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
     return { status: null, body: null };
   }
-  reportUnauthorizedStatus(response.status);
+  if (!signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(response.status);
+  }
   let answer: unknown = null;
   try {
     answer = await response.json();
@@ -1009,8 +1015,11 @@ export function sessionReader(id: string, signal: AbortSignal): PageReader {
 export async function fetchAuthSession(
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<AuthSessionInfo>> {
+  const requestEpoch = getAuthEpoch();
   const res = await fetchAuthSessionWithFetch(sameOriginFetch, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1050,10 +1059,14 @@ export async function bindCurrentDeviceCookie(
   body: DeviceCookieRequest = {},
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
   const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
   warnOfDeviceLeftActive(res);
-  if (res.kind === "refused") reportUnauthorizedStatus(res.status);
-  if (res.kind === "bound") advanceAuthEpoch("updated");
+  if (!signal?.aborted && getAuthEpoch() === requestEpoch && authSyncEpoch === requestSync) {
+    if (res.kind === "refused") reportUnauthorizedStatus(res.status);
+    if (res.kind === "bound") advanceAuthEpoch("updated");
+  }
   return res;
 }
 
@@ -1063,13 +1076,16 @@ export async function mintPairingDevice(
   body: Pick<BindDeviceRequest, "label" | "role">,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<BindDeviceResponse>> {
+  const requestEpoch = getAuthEpoch();
   const res = await bindDeviceWithFetch(
     sameOriginFetch,
     { ...body, set_cookie: false, mint_new: true },
     apiHeaders(),
     signal,
   );
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1096,8 +1112,11 @@ export async function fetchBoundDevices(
   includeRevoked = false,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord[]>> {
+  const requestEpoch = getAuthEpoch();
   const res = await listDevicesWithFetch(sameOriginFetch, includeRevoked, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1107,8 +1126,11 @@ export async function renameBoundDevice(
   label: string,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const requestEpoch = getAuthEpoch();
   const res = await renameDeviceWithFetch(sameOriginFetch, deviceId, label, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1117,7 +1139,10 @@ export async function revokeBoundDevice(
   deviceId: string,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const requestEpoch = getAuthEpoch();
   const res = await revokeDeviceWithFetch(sameOriginFetch, deviceId, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }

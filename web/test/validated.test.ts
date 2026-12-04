@@ -506,3 +506,40 @@ test("late 304 whose retry returns 200 without ETag never deletes a newer valid 
   assert.equal(readC, 99);
   assert.equal(seenIfNoneMatch[3], 'W/"good"');
 });
+
+test("sequential untagged 200 evicts prior persisted snapshot via onEvict without spurious first-read evictions", async () => {
+  const evicted: string[] = [];
+  const { seen, fetcher } = server([
+    { body: { n: 1 } },
+    { body: { n: 10 }, etag: 'W/"old"' },
+    { body: { n: 20 } },
+    { body: { n: 30 } },
+  ]);
+  const strictNormalize = (raw: unknown): number => {
+    if (!raw || typeof raw !== "object" || typeof (raw as { n?: unknown }).n !== "number") {
+      throw new Error("bad shape");
+    }
+    return (raw as { n: number }).n;
+  };
+  const reads = new Validated(fetcher, {
+    onEvict: (url) => {
+      evicted.push(url);
+    },
+  });
+
+  // 1. First-ever untagged 200 does not fire spurious eviction.
+  assert.equal(await reads.read("/api/fresh", strictNormalize, options()), 1);
+  assert.deepEqual(evicted, []);
+
+  // 2. Tagged response followed by sequential untagged 200 evicts prior memory & persisted state.
+  assert.equal(await reads.read("/api/hardware?window=24h", strictNormalize, options()), 10);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"old"');
+
+  assert.equal(await reads.read("/api/hardware?window=24h", strictNormalize, options()), 20);
+  assert.deepEqual(evicted, ["/api/hardware?window=24h"]);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), null);
+  assert.equal(reads.peek("/api/hardware?window=24h", strictNormalize), null);
+
+  assert.equal(await reads.read("/api/hardware?window=24h", strictNormalize, options()), 30);
+  assert.equal(seen[3].headers["If-None-Match"], undefined);
+});

@@ -194,20 +194,23 @@ export function sessionRoleForVerifiedSession(
 }
 
 /** True only when `bindCurrentDeviceCookie` just bound the same bearer token
- * that started the bind and no concurrent auth epoch change intervened
- * (`bindCurrentDeviceCookie` itself advances the auth epoch by 1 on `bound`). */
+ * that started the bind and no concurrent auth epoch or auth-sync change
+ * intervened (`bindCurrentDeviceCookie` advances auth epoch by 1 on `bound`). */
 export function shouldClearBearerAfterAutoBind(
   bind: CookieBindResult | null,
   boundBearer: string,
   currentBearer: string | null,
   epochBeforeBind: number,
   epochAfterBind: number,
+  syncGenBeforeBind = 0,
+  syncGenAfterBind = 0,
 ): boolean {
   return (
     bind !== null &&
     bind.kind === "bound" &&
     currentBearer === boundBearer &&
-    epochAfterBind === epochBeforeBind + 1
+    epochAfterBind === epochBeforeBind + 1 &&
+    syncGenAfterBind === syncGenBeforeBind
   );
 }
 
