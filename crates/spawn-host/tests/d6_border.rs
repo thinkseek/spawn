@@ -9,13 +9,14 @@
 //!   history import (`0644`, `0755`, `120000`, `160000`, `> 100 MiB` `spawn-pointer-v1`,
 //!   `Spawn-Head` trailers, custom commit headers, `git fsck --full --strict`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 use spawn_cas::{
@@ -29,7 +30,7 @@ use spawn_host::cas_merkle::PublishCommitV2Request;
 use spawn_host::{
     BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, GitBorderAdapter,
     InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, SnapshotRecord,
-    TrackedSetPolicy, format_commit_body, test_git_command,
+    TrackedSetPolicy, format_commit_body, run_persistent_gc_for_ledger, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{PostgresStore, RefKind};
@@ -94,6 +95,22 @@ fn from_pg_kind(kind: RefKind) -> D6RefKind {
     }
 }
 
+fn pg_row_to_ledger(r: spawn_postgres::SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+    let parents = r
+        .parents
+        .iter()
+        .map(|p| Digest::parse(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LedgerSnapshot {
+        id: Digest::parse(&r.id)?,
+        git_oid: GitOid::parse_hex(&r.git_oid)?,
+        tree: Digest::parse(&r.tree)?,
+        parents,
+        project: r.project,
+        created_at_ms: r.created_at_ms,
+    })
+}
+
 impl RefLedger for PgRefLedger {
     fn record_snapshot(
         &self,
@@ -150,22 +167,50 @@ impl RefLedger for PgRefLedger {
             .pg
             .get_snapshot_by_oid(&git_oid.to_hex())
             .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        row.map(|r| {
-            let parents = r
-                .parents
-                .iter()
-                .map(|p| Digest::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LedgerSnapshot {
-                id: Digest::parse(&r.id)?,
-                git_oid: GitOid::parse_hex(&r.git_oid)?,
-                tree: Digest::parse(&r.tree)?,
-                parents,
-                project: r.project,
-                created_at_ms: r.created_at_ms,
-            })
-        })
-        .transpose()
+        row.map(pg_row_to_ledger).transpose()
+    }
+
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshots_by_ids(&ids)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshot_reaches(&roots, &target.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshots(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
+            .collect()
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshot_rows(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
     }
 
     fn cas_ref(
@@ -1231,6 +1276,13 @@ struct CountingLedger {
     by_oid: AtomicUsize,
     batched_records: AtomicUsize,
     single_records: AtomicUsize,
+    /// Calls to the four batch/CTE walk methods (the WAN query budget).
+    by_ids: AtomicUsize,
+    reaches: AtomicUsize,
+    ids_closure: AtomicUsize,
+    rows_closure: AtomicUsize,
+    /// Per-node `get_snapshot` calls (the old N+1 walk shape).
+    gets: AtomicUsize,
 }
 
 impl RefLedger for CountingLedger {
@@ -1254,6 +1306,7 @@ impl RefLedger for CountingLedger {
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
         self.inner.get_snapshot(id)
     }
 
@@ -1271,6 +1324,32 @@ impl RefLedger for CountingLedger {
     ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
         self.batched.fetch_add(1, Ordering::Relaxed);
         self.inner.recorded_snapshots(git_oids)
+    }
+
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        self.by_ids.fetch_add(1, Ordering::Relaxed);
+        self.inner.snapshots_by_ids(ids)
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        self.reaches.fetch_add(1, Ordering::Relaxed);
+        self.inner.snapshot_reaches(roots, target)
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        self.ids_closure.fetch_add(1, Ordering::Relaxed);
+        self.inner.reachable_snapshots(roots)
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        self.rows_closure.fetch_add(1, Ordering::Relaxed);
+        self.inner.reachable_snapshot_rows(roots)
     }
 
     fn cas_ref(
@@ -2562,4 +2641,295 @@ fn materialize_snapshot_creates_no_ref_even_transiently() {
         updates += 1;
     }
     assert!(updates > 0, "the hook never ran during the operation");
+}
+
+/// Build a linear 20-commit chain, import it into a fresh CAS and a
+/// [`CountingLedger`], and return the pieces the O(1) walk tests assert on.
+/// The chain is the same shape as the live D6 export stall: a long
+/// first-parent history whose walk used to cost one ledger round trip per
+/// commit.
+fn counted_chain_fixture(
+    tag: &str,
+    project: &str,
+) -> (
+    Scratch,
+    PathBuf,
+    CasMerkleStore,
+    CountingLedger,
+    Digest,
+    GitOid,
+) {
+    let scratch = Scratch::new(tag);
+    let bare = chain_repo(&scratch, 20);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+    let imported = adapter
+        .import_bare_repo(&cas, &ledger, project, &bare, "counted 20-chain import")
+        .expect("import the 20-commit chain");
+    assert_eq!(imported.snapshots_imported, 20);
+    let main = imported
+        .refs
+        .into_iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("the main ref");
+    (scratch, bare, cas, ledger, main.snapshot, main.git_oid)
+}
+
+/// Cold (empty, freshly initialized) mirror over a 20-commit chain. The
+/// level walk issues exactly three `snapshots_by_ids` batches (depths 0–2)
+/// and one recursive closure prefetch; every deeper level is served from the
+/// row cache. This is the query-budget shape that makes a cold 6,000-commit
+/// mirrorless export cost at most four ledger queries instead of one per
+/// commit (the live D6 bundle stall).
+#[test]
+fn cold_mirror_classification_uses_three_level_batches_and_one_closure() {
+    let (scratch, bare, cas, ledger, tip, tip_oid) =
+        counted_chain_fixture("classify_cold_o1", "classify-cold");
+
+    let by_ids_before = ledger.by_ids.load(Ordering::Relaxed);
+    let rows_before = ledger.rows_closure.load(Ordering::Relaxed);
+
+    let cold = scratch.join("cold-mirror.git");
+    let adapter = GitBorderAdapter::new();
+    let report = adapter
+        .export_refs(
+            &cas,
+            Some(&ledger),
+            &cold,
+            &[BorderRefTarget {
+                git_ref: "refs/heads/main".to_string(),
+                snapshot: tip,
+            }],
+        )
+        .expect("export the full chain into a cold mirror");
+
+    assert_eq!(
+        report.snapshots_exported, 20,
+        "every chain commit is new to the cold mirror"
+    );
+    assert_eq!(report.refs["refs/heads/main"], tip_oid);
+    assert_eq!(
+        ledger.by_ids.load(Ordering::Relaxed) - by_ids_before,
+        3,
+        "one snapshots_by_ids batch per level at depths 0, 1 and 2; the closure cache covers deeper levels"
+    );
+    assert_eq!(
+        ledger.rows_closure.load(Ordering::Relaxed) - rows_before,
+        1,
+        "exactly one reachable_snapshot_rows prefetch after depth 2"
+    );
+    assert_eq!(
+        git_bare(&cold, &["rev-list", "--count", "refs/heads/main"]).trim(),
+        "20"
+    );
+    let fsck = test_git_command()
+        .arg("--git-dir")
+        .arg(&cold)
+        .args(["fsck", "--full", "--strict"])
+        .output()
+        .expect("git fsck");
+    assert!(
+        fsck.status.success(),
+        "cold export failed fsck: {}",
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    // The source mirror still names the same tip OID the export projected.
+    assert_eq!(
+        git_bare(&bare, &["rev-parse", "refs/heads/main"]).trim(),
+        tip_oid.to_hex()
+    );
+}
+
+/// A mirror that already holds the whole chain (the source bare clone itself)
+/// classifies the target at depth 0: one batch read, no closure walk, and
+/// the export plan streams zero commits.
+#[test]
+fn populated_mirror_classifies_tip_at_depth_zero_without_closure() {
+    let (_scratch, bare, cas, ledger, tip, tip_oid) =
+        counted_chain_fixture("classify_warm_o1", "classify-warm");
+
+    let by_ids_before = ledger.by_ids.load(Ordering::Relaxed);
+    let rows_before = ledger.rows_closure.load(Ordering::Relaxed);
+
+    let adapter = GitBorderAdapter::new();
+    let report = adapter
+        .export_refs(
+            &cas,
+            Some(&ledger),
+            &bare,
+            &[BorderRefTarget {
+                git_ref: "refs/heads/main".to_string(),
+                snapshot: tip,
+            }],
+        )
+        .expect("re-export onto the populated source mirror");
+
+    assert_eq!(
+        report.snapshots_exported, 0,
+        "the mirror holds every commit"
+    );
+    assert_eq!(report.refs["refs/heads/main"], tip_oid);
+    assert_eq!(
+        ledger.by_ids.load(Ordering::Relaxed) - by_ids_before,
+        1,
+        "the depth-0 target level is the only batch"
+    );
+    assert_eq!(
+        ledger.rows_closure.load(Ordering::Relaxed) - rows_before,
+        0,
+        "a held tip expands no frontier and needs no closure prefetch"
+    );
+}
+
+/// `D6Workspace::project_reaches` over a 20-commit cross-project chain: the
+/// mirror's refs are resolved with ONE batched `recorded_snapshots` call and
+/// ancestry with ONE `snapshot_reaches` recursive walk, never one
+/// `get_snapshot` per ancestor (the N+1 WAN walk site). The workspace project
+/// id is the bare mirror path, exactly as production wires it.
+#[test]
+fn project_reaches_uses_one_batched_oid_lookup_and_one_reachability_walk() {
+    let scratch = Scratch::new("reaches_o1");
+    let bare = chain_repo(&scratch, 20);
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(CountingLedger::default());
+    let adapter = GitBorderAdapter::new();
+    let imported = adapter
+        .import_bare_repo(
+            cas.as_ref(),
+            ledger.as_ref(),
+            "chain-owner",
+            &bare,
+            "import under the owning project label",
+        )
+        .expect("import the 20-commit chain");
+    assert_eq!(imported.snapshots_imported, 20);
+    let main = imported
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("main ref");
+    let tip = main.snapshot.clone();
+
+    // Production binds a D6Workspace to the mirror's own path as its project
+    // id (see `open_d6_workspace_borrowed` in spawn-cli sources.rs) and the
+    // mirror's landed D6 main is recorded under that exact project. Bootstrap
+    // it through `land_main_ref`; a raw `cas_ref(.., D6RefKind::Main, ..)` is
+    // rejected by the ledger's main-ref invariant. The ref makes the
+    // path-project tracked and seeds the reachability walk from the live tip.
+    ledger
+        .land_main_ref(
+            &bare.to_string_lossy(),
+            "main",
+            None,
+            &tip,
+            None,
+            "counting test tracker",
+        )
+        .expect("bootstrap the mirror-path project's main ref");
+
+    let base_hex = git_bare(&bare, &["rev-parse", "main~19"]);
+    let base_oid = GitOid::parse_hex(base_hex.trim()).expect("base OID");
+    let base_row = ledger
+        .get_snapshot_by_oid(&base_oid)
+        .expect("ledger lookup")
+        .expect("the base commit row");
+
+    let ws_root = scratch.join("ws-root");
+    fs::create_dir_all(&ws_root).expect("create workspace root");
+    let workspace = D6Workspace::new(
+        bare.to_string_lossy().to_string(),
+        &ws_root,
+        cas.clone(),
+        ledger.clone(),
+        64 * 1024 * 1024,
+    );
+
+    // Measure only the authorized resolution of the base OID.
+    let by_oid_before = ledger.by_oid.load(Ordering::Relaxed);
+    let batched_before = ledger.batched.load(Ordering::Relaxed);
+    let reaches_before = ledger.reaches.load(Ordering::Relaxed);
+    let gets_before = ledger.gets.load(Ordering::Relaxed);
+    let by_ids_before = ledger.by_ids.load(Ordering::Relaxed);
+
+    let resolved = workspace
+        .try_resolve_authorized_snapshot(&base_oid.to_hex())
+        .expect("authorized resolution must not fail")
+        .expect("the cross-project base is reachable from the mirror chain");
+    assert_eq!(resolved.id, base_row.id);
+
+    assert_eq!(
+        ledger.by_oid.load(Ordering::Relaxed) - by_oid_before,
+        1,
+        "the 40-hex revision preflight is a single OID lookup"
+    );
+    assert_eq!(
+        ledger.batched.load(Ordering::Relaxed) - batched_before,
+        1,
+        "one recorded_snapshots batch for the mirror's ref OIDs, not one per ref/commit"
+    );
+    assert_eq!(
+        ledger.reaches.load(Ordering::Relaxed) - reaches_before,
+        1,
+        "one snapshot_reaches walk answers the ancestry question"
+    );
+    assert_eq!(
+        ledger.gets.load(Ordering::Relaxed) - gets_before,
+        0,
+        "the walk must not fall back to per-node get_snapshot calls"
+    );
+    assert_eq!(
+        ledger.by_ids.load(Ordering::Relaxed) - by_ids_before,
+        0,
+        "project_reaches uses the closure query, not level batches"
+    );
+}
+
+/// Persistent GC over a 20-commit chain replaces the per-node `get_snapshot`
+/// BFS with ONE `reachable_snapshots` closure read; every chain snapshot is
+/// still an explicit GC root and survives the sweep.
+#[test]
+fn persistent_gc_walks_a_20_chain_with_one_closure_query() {
+    let (_scratch, _bare, cas, ledger, tip, _tip_oid) =
+        counted_chain_fixture("gc_closure_o1", "gc-chain");
+
+    let binding = spawn_cas::GcFenceBinding {
+        db_system_id: "d6-walk-count".to_string(),
+        db_oid: 1,
+        schema_name: "d6_walk_count".to_string(),
+    };
+    bind_gc_fence(cas.cas(), &binding).expect("bind the GC fence");
+    let journal_seq = cas.cas().latest_seq().expect("refs journal seq");
+
+    let report = run_persistent_gc_for_ledger(&cas, &ledger, &binding, journal_seq, Duration::ZERO)
+        .expect("persistent GC sweep");
+
+    assert_eq!(
+        ledger.ids_closure.load(Ordering::Relaxed),
+        1,
+        "the whole chain closure is read with one reachable_snapshots call"
+    );
+    assert_eq!(
+        report.roots, 20,
+        "the tip ref plus its 19 ancestors are all roots"
+    );
+    assert!(
+        report.deleted_objects.is_empty(),
+        "every chain object is reachable: {:?}",
+        report.deleted_objects
+    );
+
+    // Survival check through the inner ledger directly (does not touch the
+    // counting counters under test).
+    let closure = ledger
+        .inner
+        .reachable_snapshots(&[tip])
+        .expect("inner closure");
+    assert_eq!(closure.len(), 20);
+    for id in &closure {
+        assert!(cas.cas().has(id), "chain snapshot {id} survived GC");
+        cas.cas()
+            .open_object(id)
+            .expect("the commit envelope opens after GC");
+    }
 }

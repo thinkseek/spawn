@@ -100,6 +100,22 @@ fn from_pg_kind(kind: RefKind) -> D6RefKind {
     }
 }
 
+fn pg_row_to_ledger(r: spawn_postgres::SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+    let parents = r
+        .parents
+        .iter()
+        .map(|p| Digest::parse(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LedgerSnapshot {
+        id: Digest::parse(&r.id)?,
+        git_oid: GitOid::parse_hex(&r.git_oid)?,
+        tree: Digest::parse(&r.tree)?,
+        parents,
+        project: r.project,
+        created_at_ms: r.created_at_ms,
+    })
+}
+
 impl RefLedger for PgRefLedger {
     fn record_snapshot(
         &self,
@@ -130,22 +146,7 @@ impl RefLedger for PgRefLedger {
             .pg
             .get_snapshot(&id.to_string())
             .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        row.map(|r| {
-            let parents = r
-                .parents
-                .iter()
-                .map(|p| Digest::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LedgerSnapshot {
-                id: Digest::parse(&r.id)?,
-                git_oid: GitOid::parse_hex(&r.git_oid)?,
-                tree: Digest::parse(&r.tree)?,
-                parents,
-                project: r.project,
-                created_at_ms: r.created_at_ms,
-            })
-        })
-        .transpose()
+        row.map(pg_row_to_ledger).transpose()
     }
 
     fn get_snapshot_by_oid(
@@ -156,22 +157,53 @@ impl RefLedger for PgRefLedger {
             .pg
             .get_snapshot_by_oid(&git_oid.to_hex())
             .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        row.map(|r| {
-            let parents = r
-                .parents
-                .iter()
-                .map(|p| Digest::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LedgerSnapshot {
-                id: Digest::parse(&r.id)?,
-                git_oid: GitOid::parse_hex(&r.git_oid)?,
-                tree: Digest::parse(&r.tree)?,
-                parents,
-                project: r.project,
-                created_at_ms: r.created_at_ms,
-            })
-        })
-        .transpose()
+        row.map(pg_row_to_ledger).transpose()
+    }
+
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshots_by_ids(&ids)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshot_reaches(&roots, &target.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn reachable_snapshots(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashSet<Digest>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshots(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
+            .collect()
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshot_rows(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
     }
 
     fn cas_ref(
@@ -3872,4 +3904,172 @@ fn pr399_r5_canonical_git_oid_dr_replay_restores_remote_ckpt() {
     let again = reconcile_refs_journal(&cas, &restored, entry.seq, "pr399-r5-dr-rerun")
         .expect("second reconcile at current seq is a no-op suffix");
     assert_eq!(again.entries_considered, 0, "{again:?}");
+}
+
+/// Build a unique synthetic 40-hex Git OID from a repeated two-hex pair.
+fn r2_synthetic_oid(pair: &str) -> GitOid {
+    GitOid::parse_hex(&pair.repeat(20)).expect("synthetic git oid")
+}
+
+/// Register the two ledger rows and the `merge-branch` ref that define the
+/// R2 FIFO-order mixed-store scenario. Only `ancestor` and the merge `desc`
+/// receive rows; `p1`/`p2` exist solely as CAS snapshots (with `p2` corrupt
+/// or a phantom digest in the two variants).
+fn register_r2_fifo_ledger(
+    ledger: &spawn_host::InMemoryRefLedger,
+    ancestor_id: &Digest,
+    desc_id: &Digest,
+    tree_id: &Digest,
+    p1_id: &Digest,
+    p2_id: &Digest,
+) {
+    let project = "proj-r2-fifo-order";
+    ledger
+        .record_snapshot(
+            ancestor_id,
+            &r2_synthetic_oid("11"),
+            tree_id,
+            &[],
+            project,
+            1_700_000_200_000,
+        )
+        .expect("record ancestor row");
+    ledger
+        .record_snapshot(
+            desc_id,
+            &r2_synthetic_oid("22"),
+            tree_id,
+            &[p1_id.clone(), p2_id.clone()],
+            project,
+            1_700_000_201_000,
+        )
+        .expect("record desc row");
+    ledger
+        .cas_ref(
+            project,
+            "merge-branch",
+            D6RefKind::Branch,
+            None,
+            desc_id,
+            "r2 fifo order",
+        )
+        .expect("record merge-branch ref");
+}
+
+/// R2 P1 #3 shared setup for the `is_ancestor` FIFO-order regression:
+/// a mixed-store merge whose FIRST parent (`p1`) is a real CAS commit whose
+/// own parent is `ancestor`, while the SECOND parent (`p2`) is bad in one of
+/// two ways — absent from both CAS and the ledger (`corrupt_later = false`),
+/// or present in CAS but with corrupted bytes (`true`). Only the `ancestor`
+/// and merge `desc` rows are recorded in the ledger, so the recursive CTE
+/// fast path cannot answer and the CAS-first BFS fallback is exercised.
+/// The earlier good sibling must prove ancestry before the later bad sibling's
+/// error is applied in strict FIFO replay order.
+fn r2_fifo_order_case(tag: &str, corrupt_later: bool) {
+    let scratch = Scratch::new(&format!("r2-fifo-{tag}"));
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let ledger = Arc::new(spawn_host::InMemoryRefLedger::new());
+    let project = "proj-r2-fifo-order";
+
+    let (blob_id, blob_len) = cas.put_bytes_blob(b"r2 fifo order\n").expect("put blob");
+    let tree_id = cas
+        .apply_mutations(
+            &cas.cas().put_empty_tree().expect("empty tree"),
+            &[TreeMutation::Upsert {
+                path: vec![b"f.txt".to_vec()],
+                kind: TreeEntryKind::File,
+                id: blob_id.as_bytes(),
+                size: blob_len,
+            }],
+        )
+        .expect("build tree");
+
+    let body = |message: &str| {
+        format_commit_body(
+            "spawn <r2@localhost> 1700000200 +0000",
+            "spawn <r2@localhost> 1700000200 +0000",
+            message,
+        )
+    };
+    let ancestor_id = cas
+        .cas()
+        .put_merkle_snapshot(&Snapshot {
+            tree: tree_id.clone(),
+            parents: vec![],
+            commit_body: body("r2 ancestor\n"),
+        })
+        .expect("put ancestor snapshot");
+    let p1_id = cas
+        .cas()
+        .put_merkle_snapshot(&Snapshot {
+            tree: tree_id.clone(),
+            parents: vec![ancestor_id.clone()],
+            commit_body: body("r2 earlier good sibling\n"),
+        })
+        .expect("put p1 snapshot");
+    let p2_id = if corrupt_later {
+        let id = cas
+            .cas()
+            .put_merkle_snapshot(&Snapshot {
+                tree: tree_id.clone(),
+                parents: vec![],
+                commit_body: body("r2 later corrupt sibling\n"),
+            })
+            .expect("put p2 snapshot");
+        // Overwrite the envelope at its content-addressed path with bytes
+        // that fail the CAS SHA-256 verification / decode: a non-NotFound
+        // damage error (the reader removes the damaged file). CAS loose
+        // objects are stored read-only, so grant owner write first.
+        let object_path = cas.cas().object_path(&id);
+        let mut permissions = fs::metadata(&object_path)
+            .expect("p2 object metadata")
+            .permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&object_path, permissions).expect("chmod p2 object");
+        fs::write(&object_path, b"corrupt-not-a-cas-object").expect("corrupt p2 object");
+        id
+    } else {
+        // A digest with no CAS envelope and no ledger row.
+        Digest::parse(&format!("sha256:{}", "cd".repeat(32))).expect("phantom p2 digest")
+    };
+    let desc_id = cas
+        .cas()
+        .put_merkle_snapshot(&Snapshot {
+            tree: tree_id.clone(),
+            parents: vec![p1_id.clone(), p2_id.clone()],
+            commit_body: body("r2 merge desc\n"),
+        })
+        .expect("put desc snapshot");
+
+    register_r2_fifo_ledger(&ledger, &ancestor_id, &desc_id, &tree_id, &p1_id, &p2_id);
+
+    let ws = D6Workspace::new(
+        project,
+        scratch.join("work"),
+        cas.clone(),
+        ledger.clone(),
+        spawn_host::DEFAULT_MAX_FILE_BYTES,
+    );
+    let reaches = ws
+        .branch_reaches("merge-branch", &ancestor_id.to_string())
+        .unwrap_or_else(|error| panic!("case {tag}: branch_reaches must not error: {error}"));
+    assert!(
+        reaches,
+        "case {tag}: the earlier sibling p1's parent is the ancestor; the later \
+         sibling's missing/corrupt CAS object must not abort the FIFO walk first"
+    );
+}
+
+/// Q(a) R2 P1 #3: the later merge parent is absent from BOTH CAS and the
+/// ledger; the earlier parent's CAS chain still proves `ancestor`.
+#[test]
+fn r2_is_ancestor_fifo_order_missing_later_sibling() {
+    r2_fifo_order_case("missing-both-stores", false);
+}
+
+/// Q(b) R2 P1 #3: the later merge parent exists in CAS but its envelope is
+/// corrupt; the earlier parent's CAS chain still proves `ancestor`.
+#[test]
+fn r2_is_ancestor_fifo_order_corrupt_later_sibling() {
+    r2_fifo_order_case("corrupt-cas", true);
 }

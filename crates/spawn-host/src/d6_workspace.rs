@@ -523,6 +523,30 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
         (**self).recorded_snapshots(git_oids)
     }
 
+    // Forward the batch graph reads so a PostgreSQL override is not shadowed
+    // by the trait's per-id default through this `Arc`.
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        (**self).snapshots_by_ids(ids)
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        (**self).snapshot_reaches(roots, target)
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        (**self).reachable_snapshots(roots)
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        (**self).reachable_snapshot_rows(roots)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
@@ -938,44 +962,20 @@ impl<L: RefLedger> D6Workspace<L> {
         // Keep authorization symmetric with `run_persistent_gc_for_ledger`:
         // an entirely untracked mirror directory is not a source of roots.
         if project_tracked {
-            for oid in self.mirror_ref_oids()? {
-                if let Some(row) = self
-                    .ledger
-                    .get_snapshot_by_oid(&oid)
-                    .map_err(map_store_err)?
-                {
-                    roots.push(row.id);
-                }
-            }
+            // One batched OID lookup for every mirror ref instead of one
+            // `get_snapshot_by_oid` round trip per ref (the WAN N+1 site).
+            let oids: Vec<GitOid> = self.mirror_ref_oids()?.into_iter().collect();
+            let recorded = self
+                .ledger
+                .recorded_snapshots(&oids)
+                .map_err(map_store_err)?;
+            roots.extend(recorded.into_values().map(|row| row.id));
         }
-        self.walk_to(&roots, target)
-    }
-
-    /// Walk ledger parents from `roots`, returning whether `target` is hit.
-    fn walk_to(&self, roots: &[Digest], target: &Digest) -> Result<bool, WorkspaceError> {
-        let mut seen = HashSet::new();
-        let mut queue = VecDeque::new();
-        for id in roots {
-            if id == target {
-                return Ok(true);
-            }
-            if seen.insert(id.clone()) {
-                queue.push_back(id.clone());
-            }
-        }
-        while let Some(id) = queue.pop_front() {
-            if let Some(row) = self.ledger.get_snapshot(&id).map_err(map_store_err)? {
-                for parent in row.parents {
-                    if &parent == target {
-                        return Ok(true);
-                    }
-                    if seen.insert(parent.clone()) {
-                        queue.push_back(parent);
-                    }
-                }
-            }
-        }
-        Ok(false)
+        // One recursive CTE (or the trait's cycle-safe BFS default) replaces
+        // the per-node ledger walk.
+        self.ledger
+            .snapshot_reaches(&roots, target)
+            .map_err(map_store_err)
     }
 
     /// The commits named by the project mirror's refs, enumerated by the
@@ -3947,32 +3947,108 @@ impl<L: RefLedger> D6Workspace<L> {
         if ancestor == desc {
             return Ok(true);
         }
-        let mut seen = HashSet::new();
-        let mut queue = VecDeque::new();
+        // Fast WAN path: one recursive ledger CTE answers the whole recorded
+        // chain (the trait default is the same cycle-safe BFS). This replaces
+        // the per-node `get_snapshot` walk over a thousands-commit history.
+        if self
+            .ledger
+            .snapshot_reaches(std::slice::from_ref(desc), ancestor)
+            .map_err(map_store_err)?
+        {
+            return Ok(true);
+        }
+        // Fallback for chains the ledger closure does not fully record
+        // (native CAS commits or missing rows): walk the LOCAL CAS first
+        // (filesystem reads, no WAN). Every id of a level is probed before
+        // any per-node error is applied, and the collected results are then
+        // replayed in strict FIFO `level` order — the same one-id-at-a-time
+        // order the original sequential BFS used. A later sibling that is
+        // missing from both stores or corrupt in CAS therefore cannot abort
+        // the walk before an earlier sibling's parents prove the ancestor.
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut frontier: Vec<Digest> = vec![desc.clone()];
         seen.insert(desc.clone());
-        queue.push_back(desc.clone());
-        while let Some(id) = queue.pop_front() {
-            if &id == ancestor {
-                return Ok(true);
+        let mut ledger_rows: HashMap<Digest, LedgerSnapshot> = HashMap::new();
+        let mut ledger_prefetched = false;
+        let mut depth = 0u32;
+        while !frontier.is_empty() {
+            let level = std::mem::take(&mut frontier);
+            // Phase 1: batched CAS probes in level order. Per-node errors are
+            // collected alongside the id, never returned early.
+            let mut resolved: Vec<(Digest, Result<Vec<Digest>, spawn_cas::CasError>)> =
+                Vec::with_capacity(level.len());
+            let mut cas_missing: Vec<Digest> = Vec::new();
+            for id in &level {
+                match self.store.cas().get_commit_object(id) {
+                    Ok(commit) => {
+                        resolved.push((id.clone(), Ok(commit.parents().to_vec())));
+                    }
+                    Err(error) if error.is_not_found() => {
+                        cas_missing.push(id.clone());
+                        resolved.push((id.clone(), Err(error)));
+                    }
+                    Err(error) => resolved.push((id.clone(), Err(error))),
+                }
             }
-            let parents = if let Some(row) = self.ledger.get_snapshot(&id).map_err(map_store_err)? {
-                row.parents
-            } else {
-                self.store
-                    .cas()
-                    .get_commit_object(&id)
-                    .map_err(map_cas_err)?
-                    .parents()
-                    .to_vec()
-            };
-            for p in parents {
-                if &p == ancestor {
+            // CAS-missing ids are resolved through batched ledger reads. A
+            // `None` row is not an error yet: Phase 2 applies the failure in
+            // FIFO order, exactly as the per-node walk did.
+            let missing_ids: Vec<Digest> = cas_missing
+                .iter()
+                .filter(|id| !ledger_rows.contains_key(id))
+                .cloned()
+                .collect();
+            if !missing_ids.is_empty() {
+                let fetched = self
+                    .ledger
+                    .snapshots_by_ids(&missing_ids)
+                    .map_err(map_store_err)?;
+                for (id, row) in fetched {
+                    ledger_rows.insert(id, row);
+                }
+            }
+            // A deep stretch of CAS-missing, ledger-recorded commits is one
+            // chain: after the second level prefetch the whole closure once
+            // so the fallback stays O(1) ledger round trips.
+            if depth >= 2 && !ledger_prefetched && !cas_missing.is_empty() {
+                ledger_prefetched = true;
+                let closure = self
+                    .ledger
+                    .reachable_snapshot_rows(&cas_missing)
+                    .map_err(map_store_err)?;
+                for (id, row) in closure {
+                    ledger_rows.entry(id).or_insert(row);
+                }
+            }
+            // Phase 2: replay in strict FIFO order — identity check, error
+            // application and parent expansion happen one id at a time.
+            for (id, cas_result) in resolved {
+                if id == *ancestor {
                     return Ok(true);
                 }
-                if seen.insert(p.clone()) {
-                    queue.push_back(p);
+                let parents = match cas_result {
+                    Ok(parents) => parents,
+                    Err(cas_error) if cas_error.is_not_found() => {
+                        match ledger_rows.get(&id) {
+                            Some(row) => row.parents.clone(),
+                            // Absent from both ledger and CAS: preserve the
+                            // exact CAS error the previous per-node walk
+                            // propagated.
+                            None => return Err(map_cas_err(cas_error)),
+                        }
+                    }
+                    Err(cas_error) => return Err(map_cas_err(cas_error)),
+                };
+                for p in parents {
+                    if p == *ancestor {
+                        return Ok(true);
+                    }
+                    if seen.insert(p.clone()) {
+                        frontier.push(p.clone());
+                    }
                 }
             }
+            depth += 1;
         }
         Ok(false)
     }

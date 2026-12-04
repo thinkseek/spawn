@@ -36,7 +36,7 @@
 //! ([`controller_git`]), whatever the host's git or its configuration
 //! would allow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -461,6 +461,28 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
         pg_recorded_snapshots(self.0, git_oids)
     }
 
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        pg_snapshots_by_ids(self.0, ids)
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        pg_snapshot_reaches(self.0, roots, target)
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        pg_reachable_snapshots(self.0, roots)
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        pg_reachable_snapshot_rows(self.0, roots)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
@@ -697,6 +719,57 @@ fn pg_recorded_snapshots(
         .collect()
 }
 
+/// [`RefLedger::snapshots_by_ids`] over PostgreSQL: one `id = ANY(...)` query.
+fn pg_snapshots_by_ids(
+    pg: &PostgresStore,
+    ids: &[Digest],
+) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+    let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
+    pg.snapshots_by_ids(&ids)
+        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+        .into_iter()
+        .map(|row| Ok((Digest::parse(&row.id)?, snapshot_row_to_ledger(row)?)))
+        .collect()
+}
+
+/// [`RefLedger::snapshot_reaches`] over PostgreSQL: one recursive CTE.
+fn pg_snapshot_reaches(
+    pg: &PostgresStore,
+    roots: &[Digest],
+    target: &Digest,
+) -> Result<bool, D6StoreError> {
+    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+    pg.snapshot_reaches(&roots, &target.to_string())
+        .map_err(|e| D6StoreError::Ledger(e.to_string()))
+}
+
+/// [`RefLedger::reachable_snapshots`] over PostgreSQL: one recursive CTE.
+fn pg_reachable_snapshots(
+    pg: &PostgresStore,
+    roots: &[Digest],
+) -> Result<HashSet<Digest>, D6StoreError> {
+    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+    pg.reachable_snapshots(&roots)
+        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+        .into_iter()
+        .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
+        .collect()
+}
+
+/// [`RefLedger::reachable_snapshot_rows`] over PostgreSQL: one recursive CTE
+/// joined back to the snapshot table.
+fn pg_reachable_snapshot_rows(
+    pg: &PostgresStore,
+    roots: &[Digest],
+) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+    let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+    pg.reachable_snapshot_rows(&roots)
+        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+        .into_iter()
+        .map(|row| Ok((Digest::parse(&row.id)?, snapshot_row_to_ledger(row)?)))
+        .collect()
+}
+
 /// [`RefLedger::record_snapshots`] over PostgreSQL: one statement per 1,000
 /// rows, so an import's whole history costs a few round trips, not one per
 /// commit.
@@ -871,6 +944,28 @@ impl RefLedger for PostgresRefLedger {
         pg_recorded_snapshots(&self.store, git_oids)
     }
 
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        pg_snapshots_by_ids(&self.store, ids)
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        pg_snapshot_reaches(&self.store, roots, target)
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        pg_reachable_snapshots(&self.store, roots)
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        pg_reachable_snapshot_rows(&self.store, roots)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
@@ -991,6 +1086,28 @@ impl RefLedger for LazyPgRefLedger {
         git_oids: &[GitOid],
     ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
         self.with_store(|pg| pg_recorded_snapshots(pg, git_oids))
+    }
+
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        self.with_store(|pg| pg_snapshots_by_ids(pg, ids))
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        self.with_store(|pg| pg_snapshot_reaches(pg, roots, target))
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        self.with_store(|pg| pg_reachable_snapshots(pg, roots))
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        self.with_store(|pg| pg_reachable_snapshot_rows(pg, roots))
     }
 
     fn cas_ref(
