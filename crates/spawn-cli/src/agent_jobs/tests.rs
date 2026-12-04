@@ -885,7 +885,7 @@ impl World {
         contract.mission = mission;
         contract.source = Text::new(self.source.as_str()).expect("a source");
         contract.leases = leases.iter().cloned().collect();
-        contract.invariants = invariants.iter().cloned().collect();
+        contract.invariants = invariants.iter().copied().collect();
         contract.context.bundle = if stored {
             cas.put(&bundle).expect("the bundle")
         } else {
@@ -2081,7 +2081,7 @@ fn a_registry_that_is_no_readable_file_refuses_the_return() {
             &world.source,
             "+refs/heads/registry:refs/heads/registry",
         ]);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         let report = crate::deliver::remote_report(
             &world.store,
             &world.root(),
@@ -2143,7 +2143,7 @@ fn a_context_store_that_cannot_be_opened_leaves_the_return_for_a_later_pass() {
         "+refs/heads/protected:refs/heads/protected",
     ]);
     let report = || {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         crate::deliver::remote_report(
             &world.store,
             &world.root(),

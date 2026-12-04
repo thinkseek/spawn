@@ -9,6 +9,7 @@
 //! of a commit gives the feature-map slice its leases fall in.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -852,7 +853,10 @@ fn shared_lines(scratch: &Scratch) -> SharedLines {
         ]);
         run(&["rev-parse", "HEAD"])
     };
-    let twenty: String = (1..=20).map(|line| format!("line {line}\n")).collect();
+    let twenty = (1..=20).fold(String::new(), |mut text, line| {
+        let _ = writeln!(text, "line {line}");
+        text
+    });
     wrote("src/shared.rs", twenty.as_bytes());
     wrote("src/base.rs", b"the base\n");
     commit("main 0");
