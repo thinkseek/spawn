@@ -668,7 +668,7 @@ impl Found {
 /// read through a store that could not be opened is an error the pass
 /// tries again, never a violation its worker is refused for, and a host
 /// with no store at all holds no such object to begin with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) enum ContextAccess<'a> {
     /// The store, open.
     Open(&'a ContextCas),
@@ -676,6 +676,19 @@ pub(crate) enum ContextAccess<'a> {
     Unopened(&'a str),
     /// No store is there: every read of one is none.
     Absent,
+}
+
+/// Which of the three it is, and why when it is none: the open store
+/// holds a `spawn_cas::Store`, which is no `Debug`, and nothing of its
+/// insides belongs in a message.
+impl std::fmt::Debug for ContextAccess<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(_) => out.write_str("Open(the context store)"),
+            Self::Unopened(why) => write!(out, "Unopened({why:?})"),
+            Self::Absent => out.write_str("Absent"),
+        }
+    }
 }
 
 /// The tree of one commit in a bare mirror, every git run of it bounded by
