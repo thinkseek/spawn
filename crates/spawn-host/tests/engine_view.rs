@@ -9,6 +9,17 @@
 //! with `/run/keep` holds live credentials, decision C3). The Herdr test's
 //! agent is a shell stub named `claude`.
 //!
+//! R4 cold-target rule: the view's PRIVATE mask chain (`Fixture::private`)
+//! is deliberately rooted in a separate explicit-0700 scratch under
+//! `std::env::temp_dir()`, NOT under `CARGO_TARGET_TMPDIR`. A cold cargo
+//! target created under the service `UMask=0002` has `target/tmp` at 0775
+//! (non-sticky group-writable), which the merged #514 ancestor rule refuses;
+//! the private scratch's parent is therefore also pushed into
+//! `ViewConfig::host_directories` so it is tmpfs-masked in the view and the
+//! `ls -A <private>` ENOENT assertion keeps its meaning. Do not move the
+//! private chain back under the target dir and do not chmod cargo's
+//! `target/tmp` from this suite.
+//!
 //! A host with no working `bwrap` skips these tests (and says so), unless
 //! `SPAWN_REQUIRE_HERDR=1`, which makes a missing `bwrap` (or `herdr`, for
 //! the detection test) a failure.
@@ -47,7 +58,12 @@ fn write(path: &Path, text: &str) {
 /// A made-up home with a canary in every masked place, a workspace, a
 /// `TMPDIR` and agy's home below the masked `~/.gemini`.
 struct Fixture {
+    /// Home/workspace/runtime/keep scratch, rooted at `CARGO_TARGET_TMPDIR`.
     scratch: Scratch,
+    /// The view's private mask chain (`private()` below) lives in its own
+    /// explicitly-0700 scratch under the process `TMPDIR`, decoupled from
+    /// `CARGO_TARGET_DIR` (R4 cold-target criterion).
+    private_scratch: Scratch,
 }
 
 impl Fixture {
@@ -55,7 +71,45 @@ impl Fixture {
         let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(&parent).expect("target tmp");
         let scratch = Scratch::new_in(&parent, "spawn-view");
-        let fixture = Self { scratch };
+        // R4: the private directory that backs the shared 0444 mask source
+        // must NOT sit under `CARGO_TARGET_TMPDIR`. A cold cargo target is
+        // created inside the integrator's `umask 0002` run, so cargo/the
+        // fixture create `target/tmp` at 0775: a non-sticky group-writable
+        // Higher ancestor the merged #514 rule correctly refuses (reviewer
+        // repro on ae6a29d81 with a fresh target: 3 passed / 21 failed,
+        // diagnostic naming `target-head/tmp` mode 0775; chmod 0755 that
+        // one dir -> 24/0). Pinning dirs BELOW `target/tmp` cannot fix the
+        // cargo-owned parent, and the suite must not chmod cargo's
+        // `target/tmp` (shared by every test binary). Instead root the
+        // private chain in the process temp dir (the gate gives `TMPDIR`
+        // via `mktemp -d` + chmod 700; a bare host uses sticky `/tmp`) and
+        // pin the scratch root to explicit 0700, umask-independent.
+        let private_scratch = Scratch::new_in(&std::env::temp_dir(), "spawn-view-private");
+        std::fs::set_permissions(
+            private_scratch.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("pin the EV private scratch root to 0700");
+        let fixture = Self {
+            scratch,
+            private_scratch,
+        };
+        // R3 umask matrix: pin the fixture root and the simulated
+        // XDG_RUNTIME_DIR (`run`) to explicit private modes. `Scratch` and
+        // `create_dir_all` inherit the process umask, so under the integrator
+        // service UMask=0002 these are 0775 and the merged strict ancestor
+        // chain refuses the fixture's own `run` Higher ancestor (22 EV tests
+        // failed at plan time at umask 0002 before this pin). Production
+        // creates `$XDG_RUNTIME_DIR/spawn-engine-view-<uid>` with explicit
+        // 0700 and re-checks `mode & 0o077 == 0`; `/run/user/<uid>` is 0700.
+        std::fs::set_permissions(
+            fixture.scratch.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("pin the EV fixture scratch root to 0700");
+        std::fs::create_dir_all(fixture.runtime()).expect("runtime dir");
+        std::fs::set_permissions(fixture.runtime(), std::fs::Permissions::from_mode(0o700))
+            .expect("pin the simulated XDG_RUNTIME_DIR to 0700");
         let home = fixture.home();
         for dir in [
             ".claude",
@@ -134,9 +188,19 @@ impl Fixture {
         self.scratch.join("vartmp")
     }
 
-    /// The view's private directory, inside the masked runtime directory.
+    /// The view's private directory, inside the explicit-0700 TMPDIR
+    /// scratch (R4). Its parent scratch root is itself a masked directory
+    /// target (see `config`), so inside the view this leaf is absent under
+    /// that parent's tmpfs and the `ls -A <private>` assertion fails ENOENT
+    /// even when `TMPDIR` is outside the host's sticky `/tmp`.
     fn private(&self) -> PathBuf {
-        self.runtime().join("spawn-engine-view-test")
+        self.private_scratch.path().join("spawn-engine-view-test")
+    }
+
+    /// The masked parent of [`Fixture::private`], pushed into
+    /// `ViewConfig::host_directories`.
+    fn private_parent(&self) -> &Path {
+        self.private_scratch.path()
     }
 
     fn engine_home(&self) -> PathBuf {
@@ -147,6 +211,14 @@ impl Fixture {
         let mut host_directories: Vec<PathBuf> =
             HOST_DIRECTORIES.iter().map(PathBuf::from).collect();
         host_directories.push(self.keep());
+        // R4: mask the private scratch ROOT (the parent of `private()`) in
+        // the view. `directory_targets` also pushes `private_dir` itself,
+        // but `prune_nested` drops the nested leaf in favour of this parent
+        // tmpfs — the same parent-mask topology that previously covered the
+        // private leaf via `runtime_dir`. Without this entry the relocated
+        // private leaf would be emitted as its own tmpfs and the
+        // `ls -A <private>` ENOENT assertion would see an empty directory.
+        host_directories.push(self.private_parent().to_path_buf());
         ViewConfig {
             home: self.home(),
             xdg_config_home: Some(self.home().join("cfg")),
@@ -232,6 +304,61 @@ fn triples<'a>(words: &'a [String], flag: &str) -> Vec<(&'a str, &'a str)> {
         .filter(|three| three[0] == flag)
         .map(|three| (three[1].as_str(), three[2].as_str()))
         .collect()
+}
+
+/// R4 cold-target regression: the private mask chain must root in the
+/// explicit-0700 TMPDIR scratch and never traverse `CARGO_TARGET_TMPDIR`
+/// (a cold cargo target under UMask=0002 births `target/tmp` at 0775, a
+/// non-sticky Higher ancestor the merged #514 rule refuses). It also records
+/// every ancestor mode as `MODE_AUDIT` for the per-cell cold matrix
+/// (`--nocapture`); the recorded chain must satisfy the #514 tier rule at
+/// every level.
+#[test]
+fn r4_private_chain_lives_in_explicit_private_tmpdir_scratch() {
+    let fixture = Fixture::new();
+    let cargo_target_tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    assert!(
+        !fixture.private().starts_with(&cargo_target_tmp),
+        "the private mask chain {} must not traverse CARGO_TARGET_TMPDIR {}",
+        fixture.private().display(),
+        cargo_target_tmp.display()
+    );
+    let root = fixture.private_parent();
+    let root_mode = std::fs::symlink_metadata(root)
+        .expect("private scratch root")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        root_mode, 0o700,
+        "the relocated private scratch root must be explicit 0700 regardless of umask: {root_mode:04o}"
+    );
+    // Walk the existing chain from the private scratch root to `/`. The
+    // private leaf itself (`spawn-engine-view-test`) is created explicit
+    // 0700 by `BwrapView::private_dir` when a view is built; the main mask
+    // test records the full chain including that leaf and `empty`.
+    let mut cur: &Path = root;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            let mode = meta.permissions().mode() & 0o7777;
+            eprintln!("MODE_AUDIT {mode:04o} {}", cur.display());
+            // Higher-tier rule (the scratch root is the chain's Immediate-ish
+            // fixture root here, but applying the sticky-aware rule to every
+            // ancestor is the conservative invariant the validator enforces).
+            if mode & 0o022 != 0 {
+                assert!(
+                    mode & 0o1000 != 0,
+                    "ancestor {} mode {mode:04o} is group/other-writable without the sticky bit",
+                    cur.display()
+                );
+            }
+        }
+        let Some(parent) = cur.parent() else { break };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+    }
 }
 
 /// Every masked place reads empty, every masked file reads 0 bytes and
@@ -395,6 +522,29 @@ fn inside_the_view_the_masks_are_empty_and_only_the_three_binds_write() {
     let meta = std::fs::symlink_metadata(&empty).expect("empty");
     assert!(meta.is_file() && meta.len() == 0);
     assert_eq!(meta.permissions().mode() & 0o7777, 0o444);
+    // R4 cold-target evidence: record the mode of EVERY ancestor of the real
+    // validated mask-source chain (this binary is run with --nocapture by
+    // task-artifacts/verify-r4-cold/run-cold-matrix.sh and the MODE_AUDIT
+    // lines are tabulated per umask cell). The chain must be safe at every
+    // tier even though the cold CARGO_TARGET_DIR/tmp (a different branch of
+    // the tree) is born 0775 under UMask=0002 and is never touched here.
+    let mut audit_path: &Path = &empty;
+    loop {
+        if let Ok(audit_meta) = std::fs::symlink_metadata(audit_path) {
+            eprintln!(
+                "MODE_AUDIT {:04o} {}",
+                audit_meta.permissions().mode() & 0o7777,
+                audit_path.display()
+            );
+        }
+        let Some(parent) = audit_path.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        audit_path = parent;
+    }
 
     // No host process can be signalled: its own pid namespace.
     let mut sleeper = Command::new("sleep")
