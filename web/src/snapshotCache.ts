@@ -9,6 +9,9 @@ export const SNAPSHOT_PREFIX = "spawn.snap.v1:";
 export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
   "/api/overview",
   "/api/fleet",
+  "/api/hardware?window=24h",
+  "/api/agents",
+  "/api/nodes",
   "/api/missions",
   "/api/missions?summary=1",
   "/api/attention",
@@ -158,6 +161,20 @@ export function saveSnapshot(
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Remove one allowlisted snapshot for `(scope, url)` (e.g. malformed payload eviction). */
+export function removeSnapshot(
+  storage: SnapshotStorageLike | null | undefined,
+  scope: string,
+  url: string,
+): void {
+  if (!storage || !isSnapshotAllowed(url)) return;
+  try {
+    storage.removeItem(storageKey(scope, url));
+  } catch {
+    // Ignore storage removal errors.
   }
 }
 

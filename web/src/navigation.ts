@@ -17,6 +17,7 @@ export type NavView =
   | "scorecard"
   | "grading"
   | "sessions"
+  | "terminal"
   | "show";
 
 export type NavGroupId = "primary" | "secondary" | "diagnostics";
@@ -124,7 +125,7 @@ export interface Route {
 }
 
 /** Views whose route carries no sub-path. */
-const PLAIN_VIEWS = ["missions", "cost", "hardware", "scorecard", "grading", "show"] as const;
+const PLAIN_VIEWS = ["missions", "cost", "scorecard", "grading", "show"] as const;
 
 /** The Feature Map's tabs a route may name (`#/features/<tab>`). */
 export const FEATURE_TABS = ["coverage"] as const;
@@ -132,6 +133,17 @@ export const FEATURE_TABS = ["coverage"] as const;
 function decoded(part: string): string | null {
   try {
     return decodeURIComponent(part);
+  } catch {
+    return null;
+  }
+}
+
+function queryParam(hash: string, key: string): string | null {
+  const qIdx = hash.indexOf("?");
+  if (qIdx < 0) return null;
+  try {
+    const raw = new URLSearchParams(hash.slice(qIdx + 1)).get(key);
+    return raw && raw.trim() ? raw.trim() : null;
   } catch {
     return null;
   }
@@ -149,7 +161,10 @@ export function routeFromHash(hash: string): Route {
     case "fleet":
     case "agents":
     case "sessions":
+    case "terminal":
       return { view: head, detail };
+    case "hardware":
+      return { view: "hardware", detail: queryParam(hash, "node") ?? detail };
     case "features":
       return { view: "features", detail: FEATURE_TABS.find((tab) => tab === detail) ?? null };
     default: {
@@ -166,14 +181,16 @@ export function hashFor(route: Route, current = ""): string {
   switch (route.view) {
     case "show":
       return current.startsWith("#/show") ? current : "#/show";
+    case "hardware":
+      return route.detail === null ? "#/hardware" : `#/hardware?node=${encodeURIComponent(route.detail)}`;
     case "fleet":
     case "agents":
     case "sessions":
+    case "terminal":
     case "features":
       return route.detail === null ? `#/${route.view}` : `#/${route.view}/${encodeURIComponent(route.detail)}`;
     case "missions":
     case "cost":
-    case "hardware":
     case "scorecard":
     case "grading":
       return `#/${route.view}`;

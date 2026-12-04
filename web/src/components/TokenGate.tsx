@@ -1,9 +1,20 @@
 import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
-import { bindDeviceCookieWithToken, setServeToken, verifyAndApplyToken } from "../api";
-import { suggestDefaultDeviceLabel } from "../deviceAuth";
+import {
+  bindDeviceCookieWithToken,
+  getAuthEpoch,
+  getAuthSyncEpoch,
+  getServeToken,
+  setServeToken,
+  verifyAndApplyToken,
+} from "../api";
+import {
+  shouldCompleteGateBind,
+  shouldCompleteGateVerify,
+  suggestDefaultDeviceLabel,
+} from "../deviceAuth";
 import type { AuthPromptReason } from "../token";
 import { LocaleSwitch, ThemeSwitch } from "./Sidebar";
 import { FOCUS_RING, cx, tr, useLocale } from "./ui";
@@ -42,6 +53,13 @@ export function TokenGate({
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [clearedNote, setClearedNote] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const host = typeof window !== "undefined" ? window.location.host : "";
   const defaultDeviceName = useMemo(
     () =>
@@ -74,47 +92,144 @@ export function TokenGate({
     setBusy(true);
     setError(null);
     setClearedNote(null);
+    let stepEpoch = getAuthEpoch();
+    let stepSync = getAuthSyncEpoch();
     try {
       if (rememberDevice) {
+        const epochBeforeBind = stepEpoch;
+        const syncBeforeBind = stepSync;
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
-        if (bind.kind === "bound") {
-          // The browser sent the HttpOnly cookie back: it holds the
-          // credential now, so any secret saved in localStorage goes.
-          setServeToken(null);
-          setToken("");
-          onAuthenticated();
-          return;
-        }
-        if (bind.kind === "refused" && bind.status === 401) {
-          setError(
-            tr(
-              locale,
-              "令牌无效或已过期，请核对后重试。",
-              "Token rejected or expired. Please check and try again.",
-            ),
-          );
-          return;
-        }
-        if (bind.kind === "refused" && bind.status === 400) {
-          setError(bind.message);
-          return;
+        if (!mountedRef.current) return;
+        let fallBackToBearer = false;
+        switch (bind.kind) {
+          case "stale":
+            return;
+          case "bound": {
+            // Recheck both auth counters immediately before clearing the bearer
+            // and entering the dashboard (`bindDeviceCookieWithToken` advances
+            // authEpoch by 1 on `bound`).
+            if (
+              !shouldCompleteGateBind(
+                bind,
+                epochBeforeBind,
+                getAuthEpoch(),
+                syncBeforeBind,
+                getAuthSyncEpoch(),
+              )
+            ) {
+              return;
+            }
+            // The browser sent the HttpOnly cookie back: it holds the
+            // credential now, so any secret saved in localStorage goes.
+            const epochBeforeClear = getAuthEpoch();
+            const syncBeforeClear = getAuthSyncEpoch();
+            setServeToken(null, { keepLive: true });
+            if (
+              getServeToken() !== null ||
+              getAuthEpoch() !== epochBeforeClear + 1 ||
+              getAuthSyncEpoch() !== syncBeforeClear
+            ) {
+              return;
+            }
+            setToken("");
+            onAuthenticated();
+            return;
+          }
+          case "cookie_not_kept":
+            if (
+              getAuthEpoch() !== epochBeforeBind ||
+              getAuthSyncEpoch() !== syncBeforeBind
+            ) {
+              return;
+            }
+            fallBackToBearer = true;
+            break;
+          case "refused":
+            if (
+              getAuthEpoch() !== epochBeforeBind ||
+              getAuthSyncEpoch() !== syncBeforeBind
+            ) {
+              return;
+            }
+            if (bind.status === 401) {
+              setError(
+                tr(
+                  locale,
+                  "令牌无效或已过期，请核对后重试。",
+                  "Token rejected or expired. Please check and try again.",
+                ),
+              );
+              return;
+            }
+            if (bind.status === 400) {
+              setError(bind.message);
+              return;
+            }
+            fallBackToBearer = true;
+            break;
+          default: {
+            const _exhaustive: never = bind;
+            return _exhaustive;
+          }
         }
         // The cookie was not kept, or this token binds none (a read-only
         // viewer token, no device store): the token itself signs in below
         // and stays saved.
+        if (!fallBackToBearer) return;
       }
 
+      const epochBeforeVerify = (stepEpoch = getAuthEpoch());
+      const syncBeforeVerify = (stepSync = getAuthSyncEpoch());
       const verdict = await verifyAndApplyToken(token);
-      if (verdict.ok) {
-        setToken("");
-        onAuthenticated();
-        return;
+      if (!mountedRef.current) return;
+      switch (verdict.kind) {
+        case "stale":
+          return;
+        case "applied":
+          if (
+            !shouldCompleteGateVerify(
+              verdict,
+              epochBeforeVerify,
+              getAuthEpoch(),
+              syncBeforeVerify,
+              getAuthSyncEpoch(),
+            )
+          ) {
+            return;
+          }
+          setToken("");
+          onAuthenticated();
+          return;
+        case "error":
+          if (
+            getAuthEpoch() !== epochBeforeVerify ||
+            getAuthSyncEpoch() !== syncBeforeVerify
+          ) {
+            return;
+          }
+          setError(verdict.message);
+          return;
+        default: {
+          const _exhaustive: never = verdict;
+          return _exhaustive;
+        }
       }
-      setError(verdict.message);
+    } catch (cause) {
+      if (
+        mountedRef.current &&
+        getAuthEpoch() === stepEpoch &&
+        getAuthSyncEpoch() === stepSync
+      ) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : tr(locale, "登录请求失败，请稍后重试。", "Sign-in request failed; try again."),
+        );
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -126,7 +241,7 @@ export function TokenGate({
     try {
       setToken("");
       const stillNeedsToken = await onClearStoredAndRetry();
-      if (stillNeedsToken) {
+      if (mountedRef.current && stillNeedsToken) {
         setClearedNote(
           tr(
             locale,
@@ -136,7 +251,7 @@ export function TokenGate({
         );
       }
     } finally {
-      setClearing(false);
+      if (mountedRef.current) setClearing(false);
     }
   };
 
@@ -283,7 +398,7 @@ export function TokenGate({
 
               {statusNote && (
                 <p
-                  role={error ? "alert" : "status"}
+                  role={error || problem ? "alert" : "status"}
                   className={cx(
                     "rounded-control px-3 py-2 text-caption",
                     error || reason === "rejected_token"

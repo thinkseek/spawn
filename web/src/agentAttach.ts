@@ -25,6 +25,7 @@
 //     -> 1012; policy/protocol failures -> 1008/1002/1007/1009.
 
 import { validateTerminalAddress } from "./agentRuntime.ts";
+import { tr, type Locale } from "./i18n.ts";
 
 export const ATTACH_WS_PROTOCOL = "spawn-terminal.v1";
 export const ATTACH_TICKET_PROTOCOL_PREFIX = "spawn-attach-ticket-";
@@ -1112,4 +1113,202 @@ export function normalizeBinary(data: unknown): ArrayBuffer | null {
     ) as ArrayBuffer;
   }
   return null;
+}
+
+/** Machine/host prefix parsed from a terminal address (e.g. `n252/w1` -> `n252`,
+ * `mac24:term` -> `mac24`). Local addresses return `null`. */
+export function terminalMachine(address: string): string | null {
+  const trimmed = address.trim();
+  if (!trimmed) return null;
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx > 0) return trimmed.slice(0, slashIdx);
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) return trimmed.slice(0, colonIdx);
+  return null;
+}
+
+export interface AttachDiagnostic {
+  readonly headline: string;
+  readonly hint: string;
+  readonly suggestSnapshot: boolean;
+  readonly rawDetail: string | null;
+}
+
+/** Reduce raw close reasons / attach-ticket messages to closed status/close
+ * tokens so sensitive server details never appear in the UI. */
+export function sanitizeAttachDetail(
+  reason: AttachReason,
+  rawDetail?: string | null,
+): string | null {
+  if (rawDetail) {
+    const httpMatch = /\b(?:attach-ticket|HTTP)\s+(\d{3})\b/i.exec(rawDetail);
+    if (httpMatch) return `HTTP ${httpMatch[1]}`;
+    const closeMatch = /\bclose(?:\s+code)?\s+(\d{4})\b/i.exec(rawDetail);
+    if (closeMatch) return `close ${closeMatch[1]}`;
+  }
+  switch (reason) {
+    case "ticket_bad_request":
+      return "HTTP 400";
+    case "ticket_unauthorized":
+      return "HTTP 401";
+    case "ticket_forbidden":
+      return "HTTP 403";
+    case "ticket_not_found":
+      return "HTTP 404";
+    case "ticket_rate_limited":
+      return "HTTP 429";
+    case "ticket_unavailable":
+      return "HTTP 503";
+    case "ticket_server_error":
+      return "HTTP 5xx";
+    case "bad_gateway":
+      return "close 1014";
+    case "internal_error":
+      return "close 1011";
+    case "drain":
+    case "service_restart":
+      return "close 1012";
+    case "policy_closed":
+      return "close 1008";
+    case "protocol_error":
+      return "close 1002";
+    case "going_away":
+      return "close 1001";
+    case "abnormal_closure":
+      return "close 1006";
+    case "terminal_exited":
+      return "close 1000";
+    case "retries_exhausted":
+      return "reconnect limit";
+    case "network_error":
+      return "network";
+    default:
+      return null;
+  }
+}
+
+/** Human-facing bilingual diagnosis + next step for any attach failure or
+ * stalled live stream, including explicit remote-bridge explanations when a
+ * cross-node address fails at 503/5xx/1006/retries. */
+export function diagnoseAttachFailure(
+  state: AttachConnectionState,
+  address: string,
+  locale: Locale,
+): AttachDiagnostic {
+  const machine = terminalMachine(address);
+  const rawDetail = sanitizeAttachDetail(state.reason, state.detail);
+  const bridgeHint = machine
+    ? tr(
+        locale,
+        `目标终端位于远程节点 ${machine}：需要控制面与节点端同时开启终端桥接通道；请确认两者在线且已更新版本，或先切到「快照」查看屏幕。`,
+        `Target terminal is on remote node ${machine}: both the control plane and node terminal bridge must be connected and upgraded. Verify connectivity or switch to Snapshot.`,
+      )
+    : tr(
+        locale,
+        "本地控制面/终端代理尚未建立实时流，可先切到「快照」查看当前输出并稍后重试。",
+        "The local terminal daemon did not accept the live stream yet; switch to Snapshot or retry shortly.",
+      );
+
+  switch (state.reason) {
+    case "terminal_exited":
+      return {
+        headline: tr(locale, "终端进程已退出，已保留最后画面", "Terminal process exited; snapshot preserved"),
+        hint: tr(locale, "终端会话已结束，无法建立实时交互流，可在下方查看保留快照或事件记录。", "The session has ended so live streaming is closed. Review the preserved snapshot or events below."),
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "ticket_not_found":
+      return {
+        headline: tr(locale, "终端不存在或已释放（404）", "Terminal not found or released (404)"),
+        hint: tr(locale, "可能尚未创建实时入口或刚刚退出；刷新终端列表后再试，或切到「快照」排查。", "The terminal endpoint may not exist or already exited. Refresh the terminal list or check Snapshot."),
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "ticket_unauthorized":
+      return {
+        headline: tr(locale, "登录凭据已失效（401）", "Session unauthorized (401)"),
+        hint: tr(locale, "请重新验证访问令牌或刷新页面后再试。", "Re-verify your access token or refresh the page before retrying."),
+        suggestSnapshot: false,
+        rawDetail,
+      };
+    case "ticket_forbidden":
+      return {
+        headline: tr(locale, "当前凭据无权接入此终端（403）", "Forbidden to attach to this terminal (403)"),
+        hint: tr(locale, "只读或外部受限凭据不能建立终端实时流，请使用有权限的设备令牌。", "Read-only or restricted tokens cannot attach to this terminal. Use an operator device token."),
+        suggestSnapshot: false,
+        rawDetail,
+      };
+    case "ticket_bad_request":
+      return {
+        headline: tr(locale, "终端地址无效（400）", "Invalid terminal address (400)"),
+        hint: tr(locale, "请检查 URL 中的终端地址格式，并从侧栏重新选择终端。", "Verify the terminal address in the route and reselect from the sidebar."),
+        suggestSnapshot: false,
+        rawDetail,
+      };
+    case "ticket_rate_limited":
+      return {
+        headline: tr(locale, "实时连接过于频繁（429）", "Too many attach requests (429)"),
+        hint: tr(locale, "服务端正在限流，稍候几秒后会自动或手动重连。", "The server rate-limited attach tickets. Wait a moment and retry."),
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "ticket_unavailable":
+      return {
+        headline: tr(locale, "终端实时桥接暂不可用（503）", "Live terminal bridge unavailable (503)"),
+        hint: bridgeHint,
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "ticket_server_error":
+    case "bad_gateway":
+    case "internal_error":
+      return {
+        headline: tr(locale, "实时网关通信异常（502 / 5xx）", "Live attach gateway error (502 / 5xx)"),
+        hint: bridgeHint,
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "retries_exhausted":
+      return {
+        headline: tr(locale, `连续 ${state.maxAttempts} 次自动重连失败`, `Auto-reconnect failed after ${state.maxAttempts} attempts`),
+        hint: bridgeHint,
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "network_error":
+    case "abnormal_closure":
+    case "going_away":
+      return {
+        headline: tr(locale, "实时 WebSocket 链路中断（1006 / 网络异常）", "Live WebSocket connection dropped (1006 / network)"),
+        hint: bridgeHint,
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "drain":
+    case "service_restart":
+      return {
+        headline: tr(locale, "控制面或节点正在重启（1012）", "Control plane or node restarting (1012)"),
+        hint: tr(locale, "服务重启期间已保留快照 underlay，系统恢复后将自动重连。", "Service restart in progress; snapshot stays visible while auto-reconnect runs."),
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "policy_closed":
+    case "protocol_error":
+      return {
+        headline: tr(locale, "实时协议或策略校验未通过（1008 / 1002）", "Protocol or policy rejection (1008 / 1002)"),
+        hint: tr(locale, "控制面与节点端或浏览器协议版本可能不一致，请刷新页面或切换「快照」模式。", "Control plane, node bridge, or browser protocol version may mismatch. Reload or use Snapshot mode."),
+        suggestSnapshot: true,
+        rawDetail,
+      };
+    case "idle":
+    case "connecting":
+    case "ready":
+    case "canceled":
+      return {
+        headline: tr(locale, "实时屏幕暂未连接", "Live screen not connected"),
+        hint: bridgeHint,
+        suggestSnapshot: true,
+        rawDetail,
+      };
+  }
 }

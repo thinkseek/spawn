@@ -7,7 +7,9 @@ import {
   loadSnapshots,
   MAX_ENTRY_CHARS,
   MAX_SNAPSHOT_AGE_MS,
+  removeSnapshot,
   saveSnapshot,
+  SNAPSHOT_PATHS,
   SNAPSHOT_PREFIX,
   tokenScope,
   type SnapshotStorageLike,
@@ -59,6 +61,12 @@ test("saveSnapshot and loadSnapshots enforce allowlist, scope isolation, TTL, si
   const now = 1_795_000_000_000;
 
   assert.equal(isSnapshotAllowed("/api/fleet"), true);
+  assert.equal(isSnapshotAllowed("/api/home"), false);
+  assert.equal(SNAPSHOT_PATHS.includes("/api/home"), false);
+  assert.equal(isSnapshotAllowed("/api/hardware?window=24h"), true);
+  assert.equal(isSnapshotAllowed("/api/agents"), true);
+  assert.equal(isSnapshotAllowed("/api/nodes"), true);
+  assert.equal(SNAPSHOT_PATHS.includes("/api/agents"), true);
   assert.equal(isSnapshotAllowed("/api/missions?summary=1"), true);
   assert.equal(isSnapshotAllowed("/api/alerts?active=1"), true);
   assert.equal(isSnapshotAllowed("/api/sessions/session_1"), false);
@@ -98,4 +106,11 @@ test("saveSnapshot and loadSnapshots enforce allowlist, scope isolation, TTL, si
 
   clearSnapshots(storage);
   assert.deepEqual([...storage.map.keys()], ["unrelated.key"]);
+
+  // removeSnapshot removes only the targeted (scope, url) entry.
+  storage.quotaLimit = Infinity;
+  assert.equal(saveSnapshot(storage, scopeA, "/api/nodes", 'W/"n1"', { ok: true }, now), true);
+  assert.equal(saveSnapshot(storage, scopeA, "/api/agents", 'W/"a1"', { agents: [], count: 0 }, now), true);
+  removeSnapshot(storage, scopeA, "/api/agents");
+  assert.equal(loadSnapshots(storage, scopeA, now).map((e) => e.url).join(","), "/api/nodes");
 });

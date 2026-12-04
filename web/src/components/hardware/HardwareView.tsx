@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
 
 import { peekApi, readApi } from "../../api";
+import { peekHome } from "../../homeApi";
+import type { HomeNodeSummary } from "../../homeModel";
+import { deriveLinkTone, sanitizeLinkError } from "../../linkHealth";
 import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
@@ -30,18 +33,33 @@ import {
   type RolloutTone,
 } from "../../nodes";
 import { SegmentedControl } from "../aui/kit";
-import { Card, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale, type Locale } from "../ui";
+import { Card, EmptyState, LinkHealthBadge, LiveStatus, PageHeader, cx, tr, useLinkHealth, useLocale, useNow, type Locale } from "../ui";
+import { Loading, Skeleton } from "../ui/skeleton";
 import { TelemetryChart } from "./TelemetryChart";
 
 const POLL_MS = 15_000;
 
 /** Seconds/minutes/hours/days since `ms`, in the page's language. */
-function agoText(ms: number | null, locale: Locale): string {
+function agoText(ms: number | null, locale: Locale, now = Date.now()): string {
   if (ms === null || !Number.isFinite(ms) || ms <= 0) return tr(locale, "从未上报", "never seen");
-  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const s = Math.max(0, Math.floor((now - ms) / 1000));
   const [n, zh, en] =
     s < 60 ? [s, "秒前", "s ago"] : s < 3600 ? [Math.floor(s / 60), "分钟前", "m ago"] : s < 86_400 ? [Math.floor(s / 3600), "小时前", "h ago"] : [Math.floor(s / 86_400), "天前", "d ago"];
   return tr(locale, `${n} ${zh}`, `${n}${en}`);
+}
+
+function readNodeFromHash(): string | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const hash = window.location.hash;
+    const qIdx = hash.indexOf("?");
+    if (qIdx < 0) return null;
+    const params = new URLSearchParams(hash.slice(qIdx + 1));
+    const node = params.get("node");
+    return node && node.trim() ? node.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 function stepWords(stepMs: number, locale: Locale): string {
@@ -235,12 +253,14 @@ function NodeCard({
   node,
   selected,
   locale,
+  now,
   onPick,
   onWarm,
 }: {
   node: HardwareNode;
   selected: boolean;
   locale: Locale;
+  now: number;
   onPick: () => void;
   onWarm: () => void;
 }) {
@@ -375,7 +395,7 @@ function NodeCard({
 
       <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">
         <span className="truncate" title={absoluteTitle(node.last_seen_ms, locale)}>
-          {tr(locale, "上报", "seen")} {agoText(node.last_seen_ms, locale)}
+          {tr(locale, "上报", "seen")} {agoText(node.last_seen_ms, locale, now)}
         </span>
         <span className="tnum shrink-0">
           {tr(locale, `${node.samples_count} 个采样`, `${node.samples_count} sample${node.samples_count === 1 ? "" : "s"}`)}
@@ -430,6 +450,111 @@ function warmUrl(url: string): void {
   readApi(url, new AbortController().signal, normalizeHardware).catch(() => warmedAt.delete(url));
 }
 
+function HardwareBootstrap({
+  nodes,
+  selectedNode,
+  error,
+  now,
+  locale,
+  onPick,
+  onWarm,
+}: {
+  nodes: HomeNodeSummary[];
+  selectedNode: string | null;
+  error: string | null;
+  now: number;
+  locale: Locale;
+  onPick: (name: string) => void;
+  onWarm: (name: string) => void;
+}) {
+  const linkHealth = useLinkHealth();
+  const linkTone = deriveLinkTone(linkHealth);
+  const safeError = sanitizeLinkError(error);
+  return (
+    <Loading
+      label={tr(locale, "正在加载硬件遥测…", "Loading hardware telemetry…")}
+      className="flex min-w-0 flex-col gap-4"
+    >
+      {safeError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-destructive/30 bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
+        >
+          <span>{tr(locale, `无法获取硬件遥测明细：${safeError}`, `Could not read hardware telemetry: ${safeError}`)}</span>
+          <LinkHealthBadge compact />
+        </div>
+      )}
+      {!safeError && linkTone !== "live" && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/30 bg-wait-tint px-3.5 py-2 text-caption text-warning"
+        >
+          <span>
+            {nodes.length > 0
+              ? tr(locale, "网络同步较慢，已先基于控制面快照展示已知节点状态：", "Network sync is slow; showing known cluster nodes from control-plane cache:")
+              : tr(locale, "正在建立硬件遥测通道，请稍候…", "Connecting to hardware telemetry…")}
+          </span>
+          <LinkHealthBadge compact />
+        </div>
+      )}
+      <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 xl:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, idx) => (
+          <Skeleton key={idx} width="100%" height={106} radius={12} />
+        ))}
+      </div>
+      <Skeleton width="100%" height={240} radius={12} />
+      {nodes.length > 0 ? (
+        <section aria-label={tr(locale, "已知节点（预载）", "Known nodes (bootstrap)")} className="flex min-w-0 flex-col gap-2">
+          <div className="px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
+            {tr(locale, "已发现节点（实时指标加载中…）", "Known nodes (loading full metrics…)")}
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 [&>*]:min-w-0">
+            {nodes.map((node) => {
+              const tone = stateTone(node.state);
+              const selected = selectedNode === node.name;
+              return (
+                <button
+                  key={node.name}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onPick(node.name)}
+                  onPointerEnter={() => onWarm(node.name)}
+                  className={cx(
+                    "flex min-w-0 flex-col gap-3 rounded-card bg-surface p-4 text-left text-caption shadow-card transition-colors hover:bg-surface-hover",
+                    selected && "ring-2 ring-accent",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="truncate text-label font-semibold text-foreground">{node.name}</span>
+                    <span className={cx("inline-flex items-center gap-1 font-medium", tone.text)}>
+                      <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone.dot)} />
+                      {node.state}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Skeleton width="100%" height={8} radius={999} />
+                    <Skeleton width="100%" height={8} radius={999} />
+                  </div>
+                  <div className="flex items-center justify-between text-micro text-faint-foreground">
+                    <span>{node.kind === "control_plane" ? tr(locale, "控制面", "Control plane") : tr(locale, "工作节点", "Worker")}</span>
+                    <span className="tnum">{tr(locale, "心跳", "seen")} {agoText(node.last_seen_ms, locale, now)}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {Array.from({ length: 3 }).map((_, idx) => (
+            <Skeleton key={idx} width="100%" height={220} radius={12} />
+          ))}
+        </div>
+      )}
+    </Loading>
+  );
+}
+
 /**
  * `#/hardware`: every node's specs and live load, and one chart of CPU %,
  * memory % and tokens over 1h | 6h | 24h | 7d. The server does the work
@@ -441,10 +566,24 @@ function warmUrl(url: string): void {
  * reads it ahead, and every window of the scope is read in the background,
  * so a click usually paints at once).
  */
-export function HardwareView() {
+export function HardwareView({
+  initialNode,
+  onSelectNode,
+}: {
+  initialNode?: string | null;
+  onSelectNode?: (node: string | null) => void;
+} = {}) {
   const { locale } = useLocale();
+  const now = useNow(1_000);
   const [windowSpan, setWindowSpan] = useState<HardwareWindow>("24h");
-  const [selectedNode, setSelectedNode] = useState<string | null>(null);
+  const [selectedNode, setSelectedNode] = useState<string | null>(() => initialNode ?? readNodeFromHash());
+  const prevInitialNodeRef = useRef<string | null | undefined>(initialNode);
+  useEffect(() => {
+    if (initialNode !== undefined && initialNode !== prevInitialNodeRef.current) {
+      prevInitialNodeRef.current = initialNode;
+      setSelectedNode(initialNode);
+    }
+  }, [initialNode]);
   const poll = useStorePoll<HardwareResponse>(
     `hardware:${windowSpan}:${selectedNode ?? "all"}`,
     (signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware),
@@ -454,13 +593,28 @@ export function HardwareView() {
       initial: () => peekApi(hardwareUrl(windowSpan, selectedNode), normalizeHardware),
     },
   );
+  const homeBootstrapNodes = useMemo(
+    () => (poll.data ? [] : (peekHome()?.cluster.nodes ?? [])),
+    [poll.data, poll.error],
+  );
   const [shown, setShown] = useState<HardwareResponse | null>(null);
   useEffect(() => {
     if (poll.data) setShown(poll.data);
   }, [poll.data]);
   const data = poll.data ?? shown;
   const switching = poll.data === null && shown !== null;
-  const pick = (name: string | null) => setSelectedNode((prev) => (name === null || prev === name ? null : name));
+  const pick = (name: string | null) => {
+    const next = name === null || selectedNode === name ? null : name;
+    setSelectedNode(next);
+    if (onSelectNode) {
+      onSelectNode(next);
+    } else if (typeof window !== "undefined") {
+      const nextHash = next ? `#/hardware?node=${encodeURIComponent(next)}` : "#/hardware";
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, "", nextHash);
+      }
+    }
+  };
   // The scope a click on `name` would show, read ahead on hover or focus.
   const warmScope = (name: string | null) =>
     warmUrl(hardwareUrl(windowSpan, name === null || selectedNode === name ? null : name));
@@ -510,12 +664,15 @@ export function HardwareView() {
           onChange={(value) => setWindowSpan(value)}
           options={HARDWARE_WINDOWS.map((w) => ({ value: w, label: w }))}
         />
+        <LinkHealthBadge compact />
         <LiveStatus
-          error={poll.error}
+          error={sanitizeLinkError(poll.error)}
           label={
             data
               ? tr(locale, `${data.summary.live_nodes}/${data.summary.total_nodes} 在线`, `${data.summary.live_nodes}/${data.summary.total_nodes} live`)
-              : tr(locale, "连接中", "Connecting")
+              : homeBootstrapNodes.length > 0
+                ? tr(locale, `预载 ${homeBootstrapNodes.length} 节点`, `${homeBootstrapNodes.length} known`)
+                : tr(locale, "连接中", "Connecting")
           }
         />
       </PageHeader>
@@ -573,6 +730,7 @@ export function HardwareView() {
                       key={node.name}
                       node={node}
                       locale={locale}
+                      now={now}
                       selected={selectedNode === node.name}
                       onPick={() => pick(node.name)}
                       onWarm={() => warmScope(node.name)}
@@ -583,8 +741,14 @@ export function HardwareView() {
             </section>
           </div>
         ) : (
-          <EmptyState
-            title={poll.error ? tr(locale, "无法读取硬件遥测", "Could not read hardware telemetry") : tr(locale, "正在加载…", "Loading…")}
+          <HardwareBootstrap
+            nodes={homeBootstrapNodes}
+            selectedNode={selectedNode}
+            error={sanitizeLinkError(poll.error)}
+            now={now}
+            locale={locale}
+            onPick={(name) => pick(name)}
+            onWarm={(name) => warmScope(name)}
           />
         )}
       </div>

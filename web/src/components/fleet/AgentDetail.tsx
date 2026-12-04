@@ -5,6 +5,7 @@ import {
   ChevronRight,
   CircleAlert,
   Copy,
+  ExternalLink,
   History,
   RefreshCw,
   Send,
@@ -19,7 +20,8 @@ import type { SessionDetail } from "../../api";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
 import { matchAgentTerminal } from "../../agentRoster";
 import type { DiscoveredTerminal } from "../../agentRuntime";
-import { fetchGlobalAgents } from "../../agentRuntimeApi";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
+import { hashFor } from "../../navigation";
 import type { ObserveWidthMode } from "../agents/agentConsoleHelpers";
 import { AgentObserveViewport } from "../agents/AgentObserveViewport";
 import { keepsKey, newKey } from "../../input";
@@ -150,20 +152,42 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
     replyRef.current?.scrollIntoView({ block: "nearest" });
   }, [sessionId]);
 
+  const cachedAgents = peekGlobalAgents()?.agents ?? null;
+  const cachedMatched = cachedAgents ? matchAgentTerminal(cachedAgents, sessionId) : null;
+  const cachedLiveAddress =
+    cachedMatched && cachedMatched.state.state === "live"
+      ? cachedMatched.address
+      : null;
+
   return (
     <Drawer
       width="max-w-6xl"
       onClose={onClose}
       actions={
-        <Button
-          onClick={() => onOpenTimeline(sessionId)}
-          title={tr(locale, "打开事件时间线", "Open the event timeline")}
-          className="shrink-0"
-        >
-          <span className="hidden sm:inline">{tr(locale, "会话时间线", "Session timeline")}</span>
-          <span className="sm:hidden">{tr(locale, "时间线", "Timeline")}</span>
-          <ArrowRight size={12} />
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {cachedLiveAddress && (
+            <a
+              href={hashFor({ view: "terminal", detail: cachedLiveAddress })}
+              title={tr(locale, "独立全屏打开终端", "Open standalone terminal")}
+              className={cx(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 text-caption font-medium text-muted-foreground shadow-hairline transition-colors hover:bg-surface-hover hover:text-foreground",
+                FOCUS_RING,
+              )}
+            >
+              <ExternalLink size={12} />
+              <span className="hidden sm:inline">{tr(locale, "独立终端", "Terminal")}</span>
+            </a>
+          )}
+          <Button
+            onClick={() => onOpenTimeline(sessionId)}
+            title={tr(locale, "打开事件时间线", "Open the event timeline")}
+            className="shrink-0"
+          >
+            <span className="hidden sm:inline">{tr(locale, "会话时间线", "Session timeline")}</span>
+            <span className="sm:hidden">{tr(locale, "时间线", "Timeline")}</span>
+            <ArrowRight size={12} />
+          </Button>
+        </div>
       }
       header={
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
@@ -1019,6 +1043,9 @@ function AgentScreen({
       throw new Error(res.error.message);
     },
     10_000,
+    {
+      initial: () => peekGlobalAgents()?.agents ?? null,
+    },
   );
   const matchedTerminal = terminals.data ? matchAgentTerminal(terminals.data, sessionId) : null;
   const liveAddress =
@@ -1235,6 +1262,17 @@ function AgentScreen({
                 {tr(locale, "重连", "Retry")}
               </button>
             )}
+            <a
+              href={hashFor({ view: "terminal", detail: liveAddress })}
+              title={tr(locale, "独立全屏界面打开此终端", "Open standalone terminal view")}
+              className={cx(
+                "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-8",
+                FOCUS_RING,
+              )}
+            >
+              <ExternalLink size={10} />
+              {tr(locale, "独立界面", "Standalone")}
+            </a>
           </div>
         ) : null
       }
