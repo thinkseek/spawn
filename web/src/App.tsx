@@ -40,8 +40,8 @@ import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   authStateFromProbe,
   authStateOnUnauthorized,
-  isAbortError,
   type AuthGateState,
+  type AuthProbeResult,
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
@@ -178,6 +178,16 @@ export default function App() {
     setAuth({ kind: "authenticated", hasStoredToken: getServeToken() !== null });
   }, []);
 
+  const completeSignedOut = useCallback(() => {
+    live.stop();
+    setAuth({
+      kind: "needs_token",
+      reason: "missing_token",
+      problem: null,
+      hasStoredToken: false,
+    });
+  }, []);
+
   const handleSignOut = useCallback(() => {
     live.stop();
     const tokenBeforeLogout = getServeToken();
@@ -232,7 +242,27 @@ export default function App() {
     setServeToken(null);
     const epochBeforeProbe = getAuthEpoch();
     const syncBeforeProbe = getAuthSyncEpoch();
-    const result = await probeAuth();
+    let result: AuthProbeResult;
+    try {
+      result = await probeAuth();
+    } catch (cause) {
+      if (
+        !mounted.current ||
+        getAuthEpoch() !== epochBeforeProbe ||
+        getAuthSyncEpoch() !== syncBeforeProbe
+      ) {
+        return false;
+      }
+      setAuth({
+        kind: "unreachable",
+        message:
+          cause instanceof Error
+            ? cause.message
+            : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
+        hasStoredToken: getServeToken() !== null,
+      });
+      return false;
+    }
     if (
       !mounted.current ||
       getAuthEpoch() !== epochBeforeProbe ||
@@ -267,7 +297,6 @@ export default function App() {
       })
       .catch((cause: unknown) => {
         if (
-          isAbortError(cause) ||
           controller.signal.aborted ||
           !mounted.current ||
           getAuthEpoch() !== requestEpoch ||
@@ -285,8 +314,10 @@ export default function App() {
   }, [probeSeq]);
 
   useEffect(() => {
-    const controller = new AbortController();
+    let activeController: AbortController | null = null;
     const unsubscribe = subscribeAuthSync((event) => {
+      activeController?.abort();
+      activeController = null;
       if (event.kind === "unauthorized") {
         dropToGate();
         return;
@@ -301,16 +332,34 @@ export default function App() {
         });
         return;
       }
+      const controller = new AbortController();
+      activeController = controller;
+      const requestEpoch = getAuthEpoch();
+      const requestSync = getAuthSyncEpoch();
       void probeAuth(controller.signal)
         .then((result) => {
-          if (controller.signal.aborted || !mounted.current) return;
+          if (
+            controller.signal.aborted ||
+            !mounted.current ||
+            getAuthEpoch() !== requestEpoch ||
+            getAuthSyncEpoch() !== requestSync
+          ) {
+            return;
+          }
           const next = authStateFromProbe(result, getServeToken() !== null, getInitialTokenProblem());
           setAuth((current) =>
             current.kind === "authenticated" && next.kind === "authenticated" ? current : next,
           );
         })
         .catch((cause: unknown) => {
-          if (isAbortError(cause) || controller.signal.aborted || !mounted.current) return;
+          if (
+            controller.signal.aborted ||
+            !mounted.current ||
+            getAuthEpoch() !== requestEpoch ||
+            getAuthSyncEpoch() !== requestSync
+          ) {
+            return;
+          }
           setAuth({
             kind: "unreachable",
             message: cause instanceof Error ? cause.message : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
@@ -319,7 +368,8 @@ export default function App() {
         });
     });
     return () => {
-      controller.abort();
+      activeController?.abort();
+      activeController = null;
       unsubscribe();
     };
   }, [dropToGate]);
@@ -472,6 +522,7 @@ export default function App() {
       hasStoredToken={auth.hasStoredToken}
       onUnauthorized={dropToGate}
       onSignOut={handleSignOut}
+      onSignedOut={completeSignedOut}
     />
   );
 }
@@ -480,10 +531,12 @@ function DashboardShell({
   hasStoredToken,
   onUnauthorized,
   onSignOut,
+  onSignedOut,
 }: {
   hasStoredToken: boolean;
   onUnauthorized: () => void;
   onSignOut: () => void;
+  onSignedOut: () => void;
 }) {
   const { locale } = useLocale();
   // The live log (stream.ts, shared among tabs): every poll that names a
@@ -963,7 +1016,7 @@ function DashboardShell({
                 setAuthSessionState(null);
                 setSessionRefreshSeq((n) => n + 1);
               }}
-              onSignedOut={onSignOut}
+              onSignedOut={onSignedOut}
             />
           </Suspense>
         </RouteErrorBoundary>

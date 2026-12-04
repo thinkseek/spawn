@@ -30,7 +30,9 @@ import {
   getAuthEpoch,
   getAuthSyncEpoch,
   getServeToken,
+  live,
   logoutCurrentDevice,
+  probeAuth,
   reads,
   reportUnauthorizedStatus,
   setServeToken,
@@ -1098,6 +1100,74 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
       ),
       false,
     );
+
+    // live.stop() subscriber replacing token during logoutCurrentDevice returns stale and keeps new session caches.
+    setServeToken("sd1.logout_orig.secret");
+    reads.clear();
+    let replacedDuringStop = false;
+    const unsubLiveStop = live.subscribe((signal) => {
+      if (!replacedDuringStop && signal.kind === "status" && signal.status.state === "idle") {
+        replacedDuringStop = true;
+        setServeToken("spw_replaced_in_stop");
+        reads.seed("/api/overview", 'W/"new-session"', { sessions: [] });
+      }
+    });
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ signed_out: true, revoked: false }), { status: 200 })) as typeof fetch;
+      const stopRaceRes = await logoutCurrentDevice({ revoke_current: false });
+      assert.equal(replacedDuringStop, true);
+      assert.deepEqual(stopRaceRes, { ok: false, status: 0, message: "", code: "stale" });
+      assert.equal(getServeToken(), "spw_replaced_in_stop");
+      assert.equal(reads.etagOf("/api/overview"), 'W/"new-session"');
+    } finally {
+      unsubLiveStop();
+      reads.clear();
+    }
+
+    // 401 listener aborting bindCurrentDeviceCookie's signal returns stale; un-aborted 401 returns refused(401).
+    setServeToken("sd1.dev_1.secret");
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 })) as typeof fetch;
+
+    const normal401Bind = await bindCurrentDeviceCookie({ mint_new: false });
+    assert.equal(normal401Bind.kind, "refused");
+    if (normal401Bind.kind === "refused") {
+      assert.equal(normal401Bind.status, 401);
+    }
+
+    const abortIn401Ac = new AbortController();
+    const unsub401Abort = subscribeAuthSync((ev) => {
+      if (ev.kind === "unauthorized") abortIn401Ac.abort();
+    });
+    try {
+      assert.deepEqual(
+        await bindCurrentDeviceCookie({ mint_new: false }, abortIn401Ac.signal),
+        { kind: "stale" },
+      );
+    } finally {
+      unsub401Abort();
+    }
+
+    // probeAuth with 200 body stream rejecting AbortError while signal stays live rethrows AbortError cleanly.
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async json() {
+          throw new DOMException("body aborted", "AbortError");
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }) as unknown as Response) as typeof fetch;
+    const probeLiveAc = new AbortController();
+    await assert.rejects(
+      probeAuth(probeLiveAc.signal),
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+    assert.equal(probeLiveAc.signal.aborted, false);
   } finally {
     setServeToken(null);
     globalThis.fetch = prevFetch;

@@ -33,6 +33,7 @@ import {
 } from "../api";
 import {
   buildDevicePairingUrl,
+  shouldClearAfterLogout,
   shouldClearBearerAfterAutoBind,
   suggestDefaultDeviceLabel,
 } from "../deviceAuth";
@@ -277,34 +278,79 @@ export function DeviceAuthModal({
     }
   };
 
+  const finishCurrentSignOut = async (revokeCurrent: boolean) => {
+    const tokenBeforeLogout = getServeToken();
+    const epochBeforeLogout = getAuthEpoch();
+    const syncBeforeLogout = getAuthSyncEpoch();
+    const logoutRes = await logoutCurrentDevice({ revoke_current: revokeCurrent }).catch(
+      () => null,
+    );
+    if (
+      !mountedRef.current ||
+      !shouldClearAfterLogout(
+        logoutRes,
+        tokenBeforeLogout,
+        getServeToken(),
+        epochBeforeLogout,
+        getAuthEpoch(),
+        syncBeforeLogout,
+        getAuthSyncEpoch(),
+      )
+    ) {
+      return;
+    }
+    setServeToken(null);
+    onSignedOut();
+  };
+
   const handleRevoke = async (device: DeviceTokenRecord) => {
     if (revokingId) return;
     setRevokingId(device.id);
     setActionError(null);
-    const res = await revokeBoundDevice(device.id);
-    setRevokingId(null);
-    setConfirmRevokeId(null);
-    if (!res.ok) {
-      setActionError(res.message);
-      return;
+    const tokenBeforeRevoke = getServeToken();
+    const epochBeforeRevoke = getAuthEpoch();
+    const syncBeforeRevoke = getAuthSyncEpoch();
+    try {
+      const res = await revokeBoundDevice(device.id);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (
+          getAuthEpoch() === epochBeforeRevoke &&
+          getAuthSyncEpoch() === syncBeforeRevoke
+        ) {
+          setActionError(res.message);
+        }
+        return;
+      }
+      if (device.is_current || session?.device?.id === device.id) {
+        if (
+          getServeToken() !== tokenBeforeRevoke ||
+          getAuthEpoch() !== epochBeforeRevoke ||
+          getAuthSyncEpoch() !== syncBeforeRevoke
+        ) {
+          return;
+        }
+        await finishCurrentSignOut(false);
+        return;
+      }
+      await loadDevices();
+    } finally {
+      if (mountedRef.current) {
+        setRevokingId(null);
+        setConfirmRevokeId(null);
+      }
     }
-    if (device.is_current || session?.device?.id === device.id) {
-      await logoutCurrentDevice({ revoke_current: false }).catch(() => undefined);
-      setServeToken(null);
-      onSignedOut();
-      return;
-    }
-    await loadDevices();
   };
 
   const handleSignOutCurrent = async (revokeCurrent: boolean) => {
     if (signingOut) return;
     setSigningOut(true);
     setActionError(null);
-    await logoutCurrentDevice({ revoke_current: revokeCurrent }).catch(() => undefined);
-    setServeToken(null);
-    setSigningOut(false);
-    onSignedOut();
+    try {
+      await finishCurrentSignOut(revokeCurrent);
+    } finally {
+      if (mountedRef.current) setSigningOut(false);
+    }
   };
 
   const pairingUrl = useMemo(() => {

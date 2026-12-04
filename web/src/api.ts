@@ -1163,7 +1163,18 @@ export async function bindCurrentDeviceCookie(
   if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
     return { kind: "stale" };
   }
-  if (res.kind === "refused") reportUnauthorizedStatus(res.status);
+  if (res.kind === "refused") {
+    const expectedSyncAfterReport = res.status === 401 ? requestSync + 1 : requestSync;
+    reportUnauthorizedStatus(res.status);
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeBind ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== expectedSyncAfterReport
+    ) {
+      return { kind: "stale" };
+    }
+  }
   if (res.kind === "bound") {
     advanceAuthEpoch("updated");
     if (
@@ -1230,9 +1241,23 @@ export async function logoutCurrentDevice(
     // disconnect by the appStore bridge) and advance the epoch with the
     // "signed_out" reason so retained snapshots are wiped without arming the
     // 0ms revalidation timer that a delayed React cleanup could race.
+    const bearerBeforeStop = serveToken;
     live.stop();
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeStop ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { ok: false, status: 0, message: "", code: "stale" };
+    }
     advanceAuthEpoch("signed_out");
-    if (signal?.aborted || getAuthEpoch() !== requestEpoch + 1 || authSyncEpoch !== requestSync) {
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeStop ||
+      getAuthEpoch() !== requestEpoch + 1 ||
+      authSyncEpoch !== requestSync
+    ) {
       return { ok: false, status: 0, message: "", code: "stale" };
     }
   }
