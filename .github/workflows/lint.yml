@@ -119,6 +119,14 @@ jobs:
       - name: ShellCheck strict on the new docs test harness
         run: shellcheck scripts/test-check-docs.sh
 
+      # Execute the fixture suite, not only lint it: the scratch fixtures
+      # pin every check-docs.py rule, including the fail-closed feature-map
+      # wild-file audit and its boundary.exclusions glob handling. Bash is
+      # required (the suite uses BASH_SOURCE); only bash, python3, coreutils
+      # and sha256sum are needed, all present on the runner.
+      - name: Run docs checker fixture suite
+        run: bash scripts/test-check-docs.sh
+
       - name: ShellCheck error-level sweep over scripts/ and deploy/
         run: |
           set -euo pipefail

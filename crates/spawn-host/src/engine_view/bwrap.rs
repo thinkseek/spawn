@@ -2,7 +2,7 @@
 //! check, and its private directory and empty file.
 
 use std::ffi::OsString;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -172,8 +172,13 @@ impl BwrapView {
 
     /// The private empty file a regular file is masked by: 0444, empty,
     /// this user's, in the view's private directory. When it is not so, a
-    /// fresh one is made (`create_new`, 0444 from the start) and renamed
-    /// over it, never removed first.
+    /// fresh one is made (`create_new`, then an explicit `0o444` chmod) and
+    /// renamed over it, never removed first.
+    ///
+    /// The open mode alone cannot be trusted: the process umask masks it, so
+    /// under `umask 0077` a `0o444` open lands as `0o400`, which the soundness
+    /// check below rejects. The permissions are therefore set explicitly on
+    /// the partial file before the atomic rename, regardless of the umask.
     pub(super) fn empty_file(&self) -> Result<PathBuf, String> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = self.private_dir()?;
@@ -191,12 +196,18 @@ impl BwrapView {
         }
         let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let partial = dir.join(format!("empty.{}.{ordinal}", std::process::id()));
-        std::fs::OpenOptions::new()
+        let partial_file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o444)
             .open(&partial)
             .map_err(|error| format!("create {}: {error}", partial.display()))?;
+        if let Err(error) = partial_file.set_permissions(std::fs::Permissions::from_mode(0o444)) {
+            drop(partial_file);
+            let _ = std::fs::remove_file(&partial);
+            return Err(format!("chmod {}: {error}", partial.display()));
+        }
+        drop(partial_file);
         if let Err(error) = std::fs::rename(&partial, &file) {
             let _ = std::fs::remove_file(&partial);
             return Err(format!("rename to {}: {error}", file.display()));

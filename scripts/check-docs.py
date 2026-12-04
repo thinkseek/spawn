@@ -48,6 +48,15 @@ Checks
    valid JSON, unique feature IDs, no ``*``/``?`` globs in file lists,
    no absolute/``..`` paths, and every listed file (and provenance
    test/artifact path) exists on disk.
+8. Fail-closed wild-file audit against the registry's own
+   ``boundary.exclusions`` glob rules (a Python port of the
+   ``feature_coverage.rs`` spawn-boundary matcher: ``*``/``?`` within a
+   path segment, ``**`` for zero or more segments, and a trailing
+   ``/**`` that also matches the directory itself). Every non-excluded
+   file on disk must be registered to at least one feature; symlinked
+   directories are never crawled and only in-root file symlinks count,
+   exactly as the Rust inventory does. A registry without a ``boundary``
+   key is audited with an empty exclusion list.
 """
 
 from __future__ import annotations
@@ -55,7 +64,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -128,6 +139,7 @@ class Report:
         self.checksums_verified = 0
         self.features = 0
         self.registry_file_refs = 0
+        self.wild_files = 0
 
     def rel(self, path: Path) -> str:
         try:
@@ -616,6 +628,8 @@ def check_registry(root: Path, report: Report) -> None:
         report.fail(rel_registry, 1, "top-level 'features' must be a JSON array")
         return
 
+    resolved_root = root.resolve()
+    tracked = _git_tracked_files(root, report)
     seen_ids: set[str] = set()
     search_from = 0
     for feature in features:
@@ -671,7 +685,9 @@ def check_registry(root: Path, report: Report) -> None:
                     entry_line,
                     f"invalid (absolute or traversal) registry path: {entry}",
                 )
-            elif not (root / entry).is_file():
+            elif not _is_valid_inventory_file(
+                root / entry, resolved_root, Path(entry).as_posix(), tracked
+            ):
                 report.fail(
                     rel_registry,
                     entry_line,
@@ -696,6 +712,243 @@ def check_registry(root: Path, report: Report) -> None:
                             id_line,
                             f"provenance.{key} path does not exist on disk: {entry}",
                         )
+
+    check_wild_files(root, data, report, tracked)
+
+
+# ---------------------------------------------------------------------------
+# Wild-file audit (stdlib Python port of feature_coverage.rs boundary rules)
+# ---------------------------------------------------------------------------
+
+def _segment_matches(pattern: str, text: str) -> bool:
+    """Match one path segment with ``*`` (any run) and ``?`` (one char).
+
+    Direct port of ``segment_matches`` in feature_coverage.rs, including
+    its backtracking on a star.
+    """
+    pat = list(pattern)
+    seg = list(text)
+    pi = ti = 0
+    star_idx: int | None = None
+    match_idx = 0
+    while ti < len(seg):
+        if pi < len(pat) and (pat[pi] == "?" or pat[pi] == seg[ti]):
+            pi += 1
+            ti += 1
+        elif pi < len(pat) and pat[pi] == "*":
+            star_idx = pi
+            match_idx = ti
+            pi += 1
+        elif star_idx is not None:
+            pi = star_idx + 1
+            match_idx += 1
+            ti = match_idx
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+
+
+def _match_segments(pat: list[str], path: list[str]) -> bool:
+    """Match segment lists where ``**`` means zero or more segments."""
+    if not pat:
+        return not path
+    if pat[0] == "**":
+        return _match_segments(pat[1:], path) or (
+            bool(path) and _match_segments(pat, path[1:])
+        )
+    if not path:
+        return False
+    return _segment_matches(pat[0], path[0]) and _match_segments(pat[1:], path[1:])
+
+
+def boundary_glob_matches(pattern: str, path: str) -> bool:
+    """Mirror ``glob_matches`` in feature_coverage.rs exactly."""
+    pattern = pattern.rstrip("/")
+    path = path.rstrip("/")
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        if boundary_glob_matches(prefix, path):
+            return True
+    return _match_segments(pattern.split("/"), path.split("/"))
+
+
+def _exclusion_patterns(data: dict) -> list[str]:
+    """Read ``boundary.exclusions[*].pattern``; a missing boundary means
+    no exclusions (fixture registries are allowed to omit the key)."""
+    boundary = data.get("boundary")
+    if not isinstance(boundary, dict):
+        return []
+    raw = boundary.get("exclusions", [])
+    if not isinstance(raw, list):
+        return []
+    patterns: list[str] = []
+    for rule in raw:
+        if isinstance(rule, dict) and isinstance(rule.get("pattern"), str):
+            patterns.append(rule["pattern"])
+    return patterns
+
+
+def _directory_is_excluded(patterns: list[str], dir_rel: str) -> bool:
+    """Port of ``match_directory_exclusion``: only whole-subtree
+    (``/**``) rules can prune a directory, and the rule matches the
+    directory itself or a probe path below it."""
+    probe = f"{dir_rel}/__probe__"
+    for pattern in patterns:
+        if pattern.endswith("/**") and (
+            boundary_glob_matches(pattern, dir_rel)
+            or boundary_glob_matches(pattern, probe)
+        ):
+            return True
+    return False
+
+
+def _file_is_excluded(patterns: list[str], rel: str) -> bool:
+    return any(boundary_glob_matches(pattern, rel) for pattern in patterns)
+
+
+def _is_within_root(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _git_tracked_files(root: Path, report: Report) -> set[str]:
+    """Return git-tracked POSIX relative paths under ``root``.
+
+    Used solely to match ``feature_inventory.rs`` handling of dangling
+    symlinks: a broken symlink counts only when tracked by git. Non-git
+    scratch fixtures (without ``.git``) have no tracked dangling links; inside a
+    git checkout or worktree, a failing ``git ls-files`` fails closed.
+    """
+    if not (root / ".git").exists():
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as err:
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild-file-walk: failed to query tracked files via git ls-files: {err}",
+        )
+        return set()
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild-file-walk: git ls-files failed: {detail}",
+        )
+        return set()
+    return {
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in proc.stdout.split(b"\x00")
+        if entry
+    }
+
+
+def _is_valid_inventory_file(
+    full: Path, resolved_root: Path, rel: str, tracked: set[str]
+) -> bool:
+    """Return True iff ``full`` counts as a valid inventory/registry file.
+
+    Matches ``feature_inventory.rs``: regular files pass; symlinks to regular
+    files pass only when their target resolves within ``resolved_root``;
+    symlinks to directories or special files are rejected; dangling symlinks
+    pass only when tracked by git.
+    """
+    if os.path.islink(full):
+        if os.path.isfile(full):
+            return _is_within_root(resolved_root, full)
+        if os.path.exists(full):
+            return False
+        return rel in tracked
+    return os.path.isfile(full)
+
+
+def _walk_in_scope_files(
+    root: Path,
+    patterns: list[str],
+    tracked: set[str],
+    walk_errors: list[str],
+) -> set[str]:
+    """Every non-excluded file below ``root`` as repo-relative POSIX paths.
+
+    Symlinked directories are never crawled; files and symlinks follow
+    ``_is_valid_inventory_file``, matching ``feature_inventory.rs``. Directory
+    read errors are collected in ``walk_errors`` so callers fail closed.
+    """
+    resolved_root = root.resolve()
+    in_scope: set[str] = set()
+
+    def on_walk_error(err: OSError) -> None:
+        location = err.filename or str(root)
+        detail = err.strerror or str(err)
+        walk_errors.append(f"wild-file-walk: cannot read {location}: {detail}")
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=on_walk_error
+    ):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+        kept_dirs = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if _directory_is_excluded(patterns, rel):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if not _is_valid_inventory_file(Path(full), resolved_root, rel, tracked):
+                continue
+            if _file_is_excluded(patterns, rel):
+                continue
+            in_scope.add(rel)
+    return in_scope
+
+
+def check_wild_files(
+    root: Path, data: dict, report: Report, tracked: set[str] | None = None
+) -> None:
+    """Fail closed on every in-scope disk file no feature registers."""
+    patterns = _exclusion_patterns(data)
+    registered: set[str] = set()
+    features = data.get("features")
+    if isinstance(features, list):
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+            files = feature.get("files")
+            if isinstance(files, list):
+                registered.update(
+                    entry for entry in files if isinstance(entry, str)
+                )
+    if tracked is None:
+        tracked = _git_tracked_files(root, report)
+    walk_errors: list[str] = []
+    in_scope = _walk_in_scope_files(root, patterns, tracked, walk_errors)
+    for err in walk_errors:
+        report.fail("docs/feature-map/registry.json", 1, err)
+    for rel in sorted(in_scope - registered):
+        report.wild_files += 1
+        report.fail(
+            "docs/feature-map/registry.json",
+            1,
+            f"wild file not registered to any feature: {rel}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -753,7 +1006,8 @@ def main(argv: list[str] | None = None) -> int:
         "check-docs: OK — "
         f"{report.md_files} markdown files, {report.links_checked} links "
         f"({report.anchors_checked} anchors), {report.checksums_verified} checksum entries, "
-        f"{report.features} registry features / {report.registry_file_refs} file refs"
+        f"{report.features} registry features / {report.registry_file_refs} file refs, "
+        f"{report.wild_files} wild files"
     )
     return 0
 

@@ -13,7 +13,9 @@
 # removed affectui.sha256 mention / empty referenced manifest), the GitHub
 # "each whitespace -> one hyphen, no collapse" anchor parity, rejection of
 # Pandoc {#id} attributes, the unclosed-fence error, indented list fences,
-# and code-span <placeholder> slug fidelity (inner words survive).
+# code-span <placeholder> slug fidelity (inner words survive), and the
+# fail-closed feature-map wild-file audit (unregistered in-scope files fail;
+# boundary.exclusions glob rules are honored).
 #
 # Runs in a few seconds with only python3 + coreutils + sha256sum.
 set -u
@@ -237,7 +239,10 @@ EOF
         "deploy/systemd/README.md",
         "deploy/systemd/spawn-x.service",
         "deploy/session-backup.sh",
+        "crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256",
+        "crates/spawn-core/testdata/spawn-ipc-v1/events.ndjson",
         "web/THIRD_PARTY_NOTICES.md",
+        "web/src/inline-lib.js",
         "web/src/components/ui/affectui.sha256",
         "web/src/components/ui/badge.tsx",
         "docs/feature-map/registry.json"
@@ -545,6 +550,126 @@ EOF
 run_check "$FIX"
 expect_rc1 "T27 deleting code-placeholder words via tag stripping is rejected"
 expect_contains "T27 names the over-stripped anchor" "manifest-placeholder-fmjson"
+
+# --- T28: an unregistered in-scope file fails the wild-file audit ----------
+FIX=$(new_fixture)
+printf 'export const fixtureWild = 1;\n' > "$FIX/web/src/wild-module.js"
+run_check "$FIX"
+expect_rc1 "T28 unregistered wild file fails closed"
+expect_contains "T28 reports the wild-file rule" "wild file not registered to any feature"
+expect_contains "T28 names the unregistered path" "web/src/wild-module.js"
+
+# --- T29: boundary.exclusions glob rules keep excluded files out of wild ---
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["boundary"]["exclusions"] = [
+    {
+        "id": "transient-logs",
+        "pattern": "**/*.log",
+        "category": "transient",
+        "reason": "fixture exclusion rule",
+    }
+]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+printf 'noise\n' > "$FIX/web/src/scratch.log"
+printf 'export const stillWild = 1;\n' > "$FIX/web/src/still-wild.ts"
+run_check "$FIX"
+expect_rc1 "T29 a non-excluded wild file still fails while the excluded log is ignored"
+expect_contains "T29 names the non-excluded wild path" "web/src/still-wild.ts"
+case "$OUT" in
+  *"scratch.log"*)
+    not_ok "T29 excluded scratch.log must not be reported as a wild file"
+    ;;
+  *)
+    ok "T29 boundary.exclusions pattern keeps scratch.log out of the wild audit"
+    ;;
+esac
+
+# --- T30: tracked dangling symlinks count as wild; untracked ones do not ---
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["boundary"]["exclusions"] = [
+    {
+        "id": "git-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "git metadata",
+    }
+]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+git -C "$FIX" init -q
+ln -s ./no-such-target "$FIX/web/src/dangling-wild.ts"
+git -C "$FIX" add web/src/dangling-wild.ts
+ln -s ./no-such-target "$FIX/web/src/untracked-dangling.ts"
+run_check "$FIX"
+expect_rc1 "T30 tracked dangling symlink fails wild-file audit"
+expect_contains "T30 names tracked dangling symlink" "web/src/dangling-wild.ts"
+case "$OUT" in
+  *"untracked-dangling.ts"*)
+    not_ok "T30 untracked dangling symlink must not be inventoried"
+    ;;
+  *)
+    ok "T30 ignores untracked dangling symlink"
+    ;;
+esac
+
+# Registering the tracked dangling symlink clears both wild-file and existence checks.
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" "web/src/dangling-wild.ts" <<'PY'
+import json
+import sys
+
+path, rel = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["features"][0]["files"].append(rel)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc0 "T30 registering tracked dangling symlink clears the finding"
+
+# Registering an untracked dangling symlink stays rejected as missing on disk.
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" "web/src/untracked-dangling.ts" <<'PY'
+import json
+import sys
+
+path, rel = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["features"][0]["files"].append(rel)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+run_check "$FIX"
+expect_rc1 "T30 registering untracked dangling symlink is rejected"
+expect_contains "T30 reports missing disk target for untracked symlink" "listed file does not exist on disk"
+
+# --- T31: unreadable directory inside scope fails closed (never silent skip) -
+if [ "$(id -u)" -ne 0 ]; then
+  FIX=$(new_fixture)
+  mkdir -p "$FIX/web/src/unreadable"
+  chmod 000 "$FIX/web/src/unreadable"
+  run_check "$FIX"
+  chmod 0700 "$FIX/web/src/unreadable"
+  expect_rc1 "T31 unreadable directory inside walk fails closed"
+  expect_contains "T31 reports wild-file-walk error" "wild-file-walk"
+fi
 
 printf '\ncheck-docs-test: %d passed, %d failed\n' "$OK_COUNT" "$BAD_COUNT"
 if [ "$BAD_COUNT" -ne 0 ]; then

@@ -888,12 +888,70 @@ mod wire_tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[cfg(unix)]
-    fn empty_mask(scratch: &crate::Scratch, name: &str) -> PathBuf {
-        let path = scratch.join(name);
+    fn empty_mask(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
         std::fs::write(&path, []).expect("create empty mask");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
             .expect("chmod mask to 0444");
         path
+    }
+
+    /// A private 0700 scratch directory under a short, canonical root
+    /// (`/tmp` when it exists, else `std::env::temp_dir()`), so the Unix
+    /// domain socket paths created below stay well under `SUN_LEN` (108)
+    /// even with a ~92-byte `TMPDIR`.
+    ///
+    /// The directory is created atomically and exclusively with
+    /// `DirBuilder::create` (never `create_dir_all` over a predictable
+    /// name in the shared `/tmp`: an existing entry, symlink included,
+    /// makes us retry with a fresh sequence instead of reusing it) and the
+    /// returned guard removes it on drop, before any listener outlives it.
+    #[cfg(unix)]
+    struct ShortScratch(PathBuf);
+
+    #[cfg(unix)]
+    impl ShortScratch {
+        fn create(prefix: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = if Path::new("/tmp").is_dir() {
+                std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+            } else {
+                std::env::temp_dir()
+            };
+            for _ in 0..32 {
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = root.join(format!("{prefix}-{}-{seq}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        panic!("create the short scratch {}: {error}", dir.display())
+                    }
+                }
+            }
+            panic!(
+                "could not allocate a unique short scratch under {}",
+                root.display()
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::Deref for ShortScratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ShortScratch {
+        fn drop(&mut self) {
+            let _ = crate::scratch::remove_tree(&self.0);
+        }
     }
 
     #[test]
@@ -1038,10 +1096,16 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn emit_pins_mask_and_socket_with_exact_identity_and_slots() {
-        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
-        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-emit-pins");
+        // A short canonical /tmp root keeps `relay.sock` under SUN_LEN even
+        // when TMPDIR itself is ~92 bytes long.
+        let scratch = ShortScratch::create("sh-w-emit");
         let mask = empty_mask(&scratch, "empty");
         let socket = scratch.join("relay.sock");
+        assert!(
+            socket.as_os_str().len() < 100,
+            "socket path must stay under SUN_LEN: {}",
+            socket.display()
+        );
         let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
         let mask_dst = PathBuf::from("/home/u/.secret");
         let socket_dst = PathBuf::from("/run/relay.sock");
@@ -1139,9 +1203,15 @@ mod wire_tests {
     #[cfg(unix)]
     #[test]
     fn socket_pin_rejects_replacement_regular_file() {
-        let tempdir = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize tempdir");
-        let scratch = crate::Scratch::new_in(&tempdir, "spawn-host-wire-socket-tamper");
+        // Short canonical /tmp root: the bound path stays under SUN_LEN with
+        // a long TMPDIR and the exclusive 0700 scratch is RAII-removed.
+        let scratch = ShortScratch::create("sh-w-tamper");
         let socket = scratch.join("relay.sock");
+        assert!(
+            socket.as_os_str().len() < 100,
+            "socket path must stay under SUN_LEN: {}",
+            socket.display()
+        );
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
         let meta = std::fs::symlink_metadata(&socket).expect("socket metadata");
         let pin = pin_from_metadata(
