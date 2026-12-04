@@ -4077,14 +4077,36 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "spawn-cas-unit-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
+            // Allocate under a short root (`/tmp` when it exists, else
+            // std::env::temp_dir()) so sockets such as `src/ctrl.sock` stay
+            // under SUN_LEN even with a ~92-byte TMPDIR. The directory is
+            // created atomically and exclusively at 0700: never reuse a
+            // predictable name in the shared /tmp (an existing entry,
+            // symlink included, forces a fresh sequence).
+            use std::os::unix::fs::DirBuilderExt;
+            let root = if Path::new("/tmp").is_dir() {
+                std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+            } else {
+                std::env::temp_dir()
+            };
+            let mut path = None;
+            for _ in 0..32 {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = root.join(format!("sp-cas-{label}-{}-{seq}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                    Ok(()) => {
+                        path = Some(candidate);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        panic!("create temp dir {}: {error}", candidate.display())
+                    }
+                }
+            }
+            Self {
+                path: path.expect("could not allocate a unique short temp dir"),
+            }
         }
 
         fn path(&self) -> &Path {
@@ -5090,8 +5112,15 @@ mod tests {
             mtime,
         );
         #[cfg(unix)]
-        let _listener = std::os::unix::net::UnixListener::bind(src.path().join("ctrl.sock"))
-            .expect("bind unix socket");
+        let _listener = {
+            let sock_path = src.path().join("ctrl.sock");
+            assert!(
+                sock_path.as_os_str().len() < 100,
+                "backup unix socket path must stay under SUN_LEN: {}",
+                sock_path.display()
+            );
+            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix socket")
+        };
 
         let snap1 = cas1.create_snapshot(src.path(), None, None).expect("snap1");
         #[cfg(unix)]

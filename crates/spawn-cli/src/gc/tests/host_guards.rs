@@ -255,7 +255,14 @@ fn an_open_file_or_a_bound_socket_keeps_scratch_where_proc_shows_it() {
     let _reading = File::open(open.join("data.txt")).expect("hold the file open");
     let bound = sandbox.tmp.join("spawn-sock");
     fs::create_dir_all(&bound).expect("socket dir");
-    let listener = std::os::unix::net::UnixListener::bind(bound.join("s")).ok();
+    let sock_path = bound.join("s");
+    assert!(
+        sock_path.as_os_str().len() < 100,
+        "gc unix socket path must stay under SUN_LEN: {}",
+        sock_path.display()
+    );
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path)
+        .unwrap_or_else(|error| panic!("bind gc unix socket {}: {error}", sock_path.display()));
     let facts = HostFacts::read();
     // Two days on, the TTL keeps neither: only what /proc shows can.
     let later = SystemTime::now() + Duration::from_secs(TMP_OLD_SECS);
@@ -266,9 +273,7 @@ fn an_open_file_or_a_bound_socket_keeps_scratch_where_proc_shows_it() {
         GcDecision::Skip(SkipReason::DryRun)
     };
     assert_eq!(decision_of(&dry, &open), Some(expected), "an open file");
-    if listener.is_some() {
-        assert_eq!(decision_of(&dry, &bound), Some(expected), "a bound socket");
-    }
+    assert_eq!(decision_of(&dry, &bound), Some(expected), "a bound socket");
 }
 
 #[test]

@@ -31,9 +31,47 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("spawn-http-contract-{}-{seq}", std::process::id()));
+        // Allocate under a short root (`/tmp` when it exists, else
+        // std::env::temp_dir()) so the fake herdr socket stays under SUN_LEN
+        // even with a ~92-byte TMPDIR. The directory is created atomically
+        // and exclusively at 0700 (never create_dir_all over a predictable
+        // name in the shared /tmp: an existing entry, symlink included, makes
+        // us retry with a fresh sequence). `Server::drop` is the RAII guard
+        // and already owns the directory before the socket binds.
+        use std::os::unix::fs::DirBuilderExt;
+        let root = if Path::new("/tmp").is_dir() {
+            fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        let mut dir = None;
+        for _ in 0..32 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = root.join(format!("sp-woc-{}-{seq}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!(
+                    "create contract server dir {}: {error}",
+                    candidate.display()
+                ),
+            }
+        }
+        let dir = dir.expect("could not allocate a unique contract server dir");
+        // RAII from the instant the directory exists: any panic while writing
+        // files, binding the fake herdr socket, or spawning the child still
+        // reaps the directory. The guard is disarmed once `Server` (which has
+        // its own `Drop`) takes ownership below.
+        let guard = ScratchGuard(dir.clone());
+        let herdr_path = dir.join("herdr.sock");
+        assert!(
+            herdr_path.as_os_str().len() < 100,
+            "fake herdr socket path must stay under SUN_LEN: {}",
+            herdr_path.display()
+        );
         fs::create_dir_all(dir.join("web")).expect("create web dir");
         fs::write(
             dir.join("web/index.html"),
@@ -72,6 +110,9 @@ impl Server {
             viewer: String::new(),
             herdr,
         };
+        // `Server` now owns the directory via its own `Drop`; disarm the
+        // temporary guard so the two destructors do not double-remove.
+        std::mem::forget(guard);
         let deadline = Instant::now() + Duration::from_secs(45);
         let port = loop {
             if let Ok(Some(status)) = server.child.try_wait() {
@@ -158,6 +199,16 @@ impl Drop for Server {
         let _ = self.child.wait();
         self.herdr.stop();
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stand-in RAII owner for the scratch directory during `Server::start`,
+/// covering the window between the exclusive `mkdir` and `Server` ownership.
+struct ScratchGuard(PathBuf);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

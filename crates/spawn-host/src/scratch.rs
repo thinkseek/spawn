@@ -48,6 +48,36 @@ impl Scratch {
         Self { path }
     }
 
+    /// A scratch created atomically and exclusively at mode `0700`, never
+    /// removing a same-named entry first.
+    ///
+    /// Use this under a shared world-writable root such as `/tmp`, where a
+    /// predictable pid/ordinal name could collide with a directory a dead
+    /// process left or a symlink another user planted. An `AlreadyExists`
+    /// result is answered with a fresh ordinal; every other error fails the
+    /// test closed, and the returned guard still owns removal on drop.
+    ///
+    /// # Panics
+    ///
+    /// When no unique directory can be created.
+    pub fn new_exclusive_in(parent: &Path, prefix: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..32 {
+            let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!("{prefix}-{}-{ordinal}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create the exclusive scratch {}: {error}", path.display()),
+            }
+        }
+        panic!(
+            "could not allocate a unique exclusive scratch under {}",
+            parent.display()
+        )
+    }
+
     /// The directory.
     pub fn path(&self) -> &Path {
         &self.path

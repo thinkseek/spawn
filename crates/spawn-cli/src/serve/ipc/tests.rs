@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
 use serde_json::{Value, json};
@@ -22,16 +22,51 @@ use super::{IpcState, RoleUrls, bind_uds, spawn_ipc_server, verify_peer_uid};
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    fn new(_tag: &str) -> Self {
+        // The verbose tag is deliberately kept out of the directory name:
+        // under a short `/tmp` root the full socket path (e.g.
+        // `/tmp/sp-ipc-<pid>-<seq>/.core.sock.tmp.<pid>.<n>`) stays well
+        // under SUN_LEN (108) even when TMPDIR itself is ~92 bytes long.
+        //
+        // The directory is created atomically and exclusively at 0700
+        // (never create_dir_all over a predictable name in the shared /tmp:
+        // an existing entry, symlink included, makes us retry with a fresh
+        // sequence), and the Drop guard removes it before any bound socket
+        // outlives it.
+        use std::os::unix::fs::DirBuilderExt;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spawn-ipc-test-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        let root = if Path::new("/tmp").is_dir() {
+            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        for _ in 0..32 {
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = root.join(format!("sp-ipc-{}-{seq}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    // Construct RAII owner immediately before enforcing the
+                    // worst-case `bind_uds` temporary pathname budget.
+                    let scratch = Self(dir);
+                    let max_tmp_socket = scratch.0.join("nested").join(format!(
+                        ".relative-core.sock.tmp.{}.999999",
+                        std::process::id()
+                    ));
+                    assert!(
+                        max_tmp_socket.as_os_str().len() < 100,
+                        "IPC scratch temp socket path must stay under SUN_LEN: {}",
+                        max_tmp_socket.display()
+                    );
+                    return scratch;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create the IPC scratch {}: {error}", dir.display()),
+            }
+        }
+        panic!(
+            "could not allocate a unique IPC scratch under {}",
+            root.display()
+        )
     }
 }
 
@@ -156,6 +191,14 @@ fn spawn_ipc_v1_golden_pools_match_serve_ipc_default_constants() {
 fn bind_uds_atomic_sets_0600_and_verifies_peercred() {
     let dir = Scratch::new("bind");
     let sock_path = dir.0.join("nested").join("core.sock");
+    let worst_tmp =
+        sock_path.with_file_name(format!(".core.sock.tmp.{}.999999", std::process::id()));
+    assert!(
+        sock_path.as_os_str().len() < 100 && worst_tmp.as_os_str().len() < 100,
+        "IPC socket and temporary bind paths must stay under SUN_LEN: {}, {}",
+        sock_path.display(),
+        worst_tmp.display()
+    );
     let (listener, _lock, _, ()) = bind_uds(&sock_path, |_| Ok(())).unwrap();
     let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);

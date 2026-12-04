@@ -1803,14 +1803,66 @@ fn ok_with_env(words: &[String], envs: &[(&str, &str)], script: &str) -> String 
     text(&out)
 }
 
-fn bind_host_socket_if_fits(path: &Path) -> Option<std::os::unix::net::UnixListener> {
+/// A live host socket kept for the duration of the isolation test, plus the
+/// short-root scratch that backs it when SUN_LEN forced a redirection.
+struct BoundHostSocket {
+    /// Held open until the test ends; dropping it closes the socket.
+    _listener: std::os::unix::net::UnixListener,
+    /// `Some` only when the socket file lives in a short `/tmp` scratch and
+    /// reaches the fixture path through a symlink; its guard reaps the dir.
+    _scratch: Option<Scratch>,
+}
+
+/// A short, canonical root for sockets when the fixture's own path is too
+/// deep for a 108-byte `sun_path`.
+fn short_socket_root() -> PathBuf {
+    let candidate = Path::new("/tmp");
+    if candidate.is_dir() {
+        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// Binds a host socket at `path`, never silently skipping the bind.
+///
+/// A fixture under a deep worktree can produce `sun_path` values longer
+/// than the 108-byte `SUN_LEN` limit. In that case the listener is bound in
+/// an exclusively-created 0700 scratch under the short `/tmp` root and a
+/// symlink at `path` points at it: the host still holds a live socket
+/// exactly where the view is expected to mask one. Both the link (inside a
+/// masked runtime/`cc-socks` directory) and its target (under the view's
+/// whole-`/tmp` tmpfs) are invisible inside the sandbox.
+fn bind_host_socket(path: &Path) -> BoundHostSocket {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("socket parent");
     }
     if path.as_os_str().len() < 100 {
-        Some(std::os::unix::net::UnixListener::bind(path).expect("bind host socket"))
-    } else {
-        None
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind host socket");
+        return BoundHostSocket {
+            _listener: listener,
+            _scratch: None,
+        };
+    }
+    let scratch = Scratch::new_exclusive_in(&short_socket_root(), "sp-ev-sock");
+    let sock_path = scratch.join("s.sock");
+    assert!(
+        sock_path.as_os_str().len() < 100,
+        "short-root socket still over SUN_LEN: {}",
+        sock_path.display()
+    );
+    let listener =
+        std::os::unix::net::UnixListener::bind(&sock_path).expect("bind redirected host socket");
+    std::os::unix::fs::symlink(&sock_path, path).unwrap_or_else(|error| {
+        panic!(
+            "symlink {} -> {}: {error}",
+            path.display(),
+            sock_path.display()
+        )
+    });
+    BoundHostSocket {
+        _listener: listener,
+        _scratch: Some(scratch),
     }
 }
 
@@ -1883,12 +1935,10 @@ fn run_socket_isolation_check(
     );
     fails(&words_b, "cat \"$XDG_RUNTIME_DIR/worker-a.sock\"");
     fails(&words_b, "cat /tmp/worker-a.sock");
+    let sup_sock = fixture.runtime().join("supervisor.sock");
     fails(
         &words_b,
-        &format!(
-            "test -e '{}'",
-            fixture.runtime().join("supervisor.sock").display()
-        ),
+        &format!("test -e '{0}' || test -L '{0}'", sup_sock.display()),
     );
     if engine == "claude" {
         assert_eq!(ok(&words_b, &format!("ls -A '{}'", cc_socks.display())), "");
@@ -1916,9 +1966,9 @@ fn runtime_and_socket_dirs_are_isolated_across_workers_for_all_three_engines() {
     write(&fixture.home().join(".cc-socks/peer.canary"), "host-sock");
     write(&claude_managed.join("cc-socks/host.canary"), "claude-sock");
     std::fs::create_dir_all(&custom_codex).expect("codex home");
-    let _host_sock = bind_host_socket_if_fits(&fixture.runtime().join("supervisor.sock"));
-    let _peer_sock = bind_host_socket_if_fits(&fixture.home().join(".cc-socks/peer.sock"));
-    let _claude_sock = bind_host_socket_if_fits(&claude_managed.join("cc-socks/claude.sock"));
+    let _host_sock = bind_host_socket(&fixture.runtime().join("supervisor.sock"));
+    let _peer_sock = bind_host_socket(&fixture.home().join(".cc-socks/peer.sock"));
+    let _claude_sock = bind_host_socket(&claude_managed.join("cc-socks/claude.sock"));
 
     let mut cfg = fixture.config();
     cfg.extra_mounts = Vec::new();
