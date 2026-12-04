@@ -2066,39 +2066,123 @@ impl Artifacts {
         Ok(published)
     }
 
+    /// Initialize the fresh scratch bare repository at `dir` and point its
+    /// `objects/info/alternates` at the held mirror's object store, so the
+    /// border export and `git bundle create` see the commits the mirror
+    /// already holds without re-streaming them from the local CAS.
+    fn prepare_mirror_alternates_scratch(dir: &Path, mirror: &Path) -> Result<(), String> {
+        let git_dir = ran(
+            crate::sources::controller_git()
+                .arg("--git-dir")
+                .arg(mirror)
+                .args(["rev-parse", "--path-format=absolute", "--git-dir"]),
+            "git rev-parse",
+        )?;
+        let mirror_objects =
+            PathBuf::from(String::from_utf8_lossy(&git_dir).trim()).join("objects");
+        ran(
+            crate::sources::controller_git()
+                .args(["init", "-q", "--bare"])
+                .arg(dir),
+            "git init",
+        )?;
+        std::fs::create_dir_all(dir.join("objects/info"))
+            .map_err(|error| format!("alternates dir: {error}"))?;
+        std::fs::write(
+            dir.join("objects/info/alternates"),
+            [mirror_objects.as_os_str().as_bytes(), b"\n"].concat(),
+        )
+        .map_err(|error| format!("alternates: {error}"))?;
+        Ok(())
+    }
+
+    /// Export D6 border refs into a fresh scratch bare repository and bundle
+    /// `args` from it, then upload the bundle.
+    ///
+    /// When `mirror` is the project's real bare mirror and it passes
+    /// [`crate::sources::hold_safe_mirror`], the scratch repository is
+    /// initialized with an `objects/info/alternates` line borrowing the
+    /// mirror's object store. Classification (`classify_against_mirror`)
+    /// then probes the mirror's commits through that alternates view and
+    /// stops at the commits the mirror already holds: a long chain exports
+    /// only the missing tail instead of re-streaming every commit from the
+    /// local CAS, and the ledger walks are batched. A missing mirror path
+    /// (`NotFound`, e.g. a D6-only fixture) falls back to exporting the
+    /// whole plan into the scratch repo as before. A present but unsafe
+    /// mirror (symlink, existing alternates, non-bare layout) fails closed
+    /// with `unsafe bare mirror`.
+    ///
+    /// The mirror shared lock is held only across the alternates setup, the
+    /// border export and the `git bundle create`; the scratch directory is
+    /// removed and the lock dropped BEFORE the bundle is uploaded, so the
+    /// mirror lock is never held across the network put.
     fn export_d6_bundle(
         &self,
         cas: &CasMerkleStore,
         ledger: &dyn RefLedger,
         targets: &[BorderRefTarget],
         args: &[&str],
+        mirror: Option<&Path>,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         let dir = self.scratch("d6-refs")?;
+        let hold = match mirror {
+            Some(repo) => match std::fs::symlink_metadata(repo) {
+                // No mirror on disk: D6+CAS alone must still produce the
+                // bundle (test `c_both_commits_in_d6_without_a_bare_mirror`).
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                // Present (including a symlink itself) or an unexpected
+                // metadata error: let hold_safe_mirror enforce the layout and
+                // fail closed rather than silently exporting without it.
+                Ok(_) | Err(_) => {
+                    let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| {
+                        format!(
+                            "unsafe bare mirror: {}",
+                            bounded_diagnostic(&error.to_string(), 256)
+                        )
+                    })?;
+                    if let Err(error) = Self::prepare_mirror_alternates_scratch(&dir, repo) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        drop(hold);
+                        return Err(error);
+                    }
+                    Some(hold)
+                }
+            },
+            None => None,
+        };
         if let Err(error) = GitBorderAdapter::new().export_refs(cas, Some(ledger), &dir, targets) {
             let _ = std::fs::remove_dir_all(&dir);
+            drop(hold);
             return Err(format!("export D6 border refs: {error}"));
         }
-        let out = self.scratch("bundle");
-        let result = out.and_then(|out| {
-            let created = ran(
-                crate::sources::controller_git()
-                    .arg("--git-dir")
-                    .arg(&dir)
-                    .args(["bundle", "create", "-q"])
-                    .arg(&out)
-                    .args(args)
-                    .stdout(Stdio::null()),
-                "git bundle create",
-            );
-            if let Err(error) = created {
-                let _ = std::fs::remove_file(&out);
+        let out = match self.scratch("bundle") {
+            Ok(out) => out,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                drop(hold);
                 return Err(error);
             }
-            self.put_file(&out, stopped)
-        });
+        };
+        let created = ran(
+            crate::sources::controller_git()
+                .arg("--git-dir")
+                .arg(&dir)
+                .args(["bundle", "create", "-q"])
+                .arg(&out)
+                .args(args)
+                .stdout(Stdio::null()),
+            "git bundle create",
+        );
+        // Release the scratch repo (and its alternates view) and the mirror
+        // lock before the upload: the lock must not span `put_file`.
         let _ = std::fs::remove_dir_all(&dir);
-        result
+        drop(hold);
+        if let Err(error) = created {
+            let _ = std::fs::remove_file(&out);
+            return Err(error);
+        }
+        self.put_file(&out, stopped)
     }
 
     #[cfg(test)]
@@ -2119,10 +2203,11 @@ impl Artifacts {
                 snapshot: snap,
             });
         }
-        self.export_d6_bundle(cas, ledger, &targets, args, stopped)
+        self.export_d6_bundle(cas, ledger, &targets, args, None, stopped)
     }
 
     /// D6-native `delta_bundle` reusing preflight snapshot digests.
+    #[allow(clippy::too_many_arguments)] // delta export binds base OID + base/candidate digests + mirror view + stop token
     fn delta_bundle_from_d6_snapshots(
         &self,
         cas: &CasMerkleStore,
@@ -2130,6 +2215,7 @@ impl Artifacts {
         base: &str,
         base_snap: Digest,
         candidate_snap: Digest,
+        mirror: Option<&Path>,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         self.export_d6_bundle(
@@ -2146,6 +2232,7 @@ impl Artifacts {
                 },
             ],
             &["refs/gate/candidate", &format!("^{base}")],
+            mirror,
             stopped,
         )
     }
@@ -2157,6 +2244,7 @@ impl Artifacts {
         ledger: &dyn RefLedger,
         base: &str,
         base_snap: Digest,
+        mirror: Option<&Path>,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         if let Some(published) = self.cached("baseline", base, stopped)? {
@@ -2170,6 +2258,7 @@ impl Artifacts {
                 snapshot: base_snap,
             }],
             &["refs/gate/base"],
+            mirror,
             stopped,
         )?;
         self.remember("baseline", base, &published);
@@ -4599,6 +4688,7 @@ impl Primary {
                 request.base,
                 base_snap.as_ref().expect("checked Some above").clone(),
                 candidate_snap.expect("checked Some above"),
+                Some(request.repo),
                 stopped,
             )?)
         } else {
@@ -4618,6 +4708,7 @@ impl Primary {
                 ledger,
                 request.base,
                 base_snap.expect("checked Some above"),
+                Some(request.repo),
                 stopped,
             )?,
         };

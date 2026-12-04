@@ -434,6 +434,123 @@ pub trait RefLedger {
         }
         Ok(recorded)
     }
+
+    /// Fetch the snapshot rows for `ids` in one logical batch, keyed by
+    /// canonical snapshot digest. Duplicate ids are queried once; ids with no
+    /// row are simply absent from the map.
+    ///
+    /// The default issues one [`RefLedger::get_snapshot`] per id; a ledger
+    /// backed by a database overrides this with a single `id = ANY(...)`
+    /// query so a level of the D6 graph never costs a round trip per node.
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let mut rows = HashMap::with_capacity(ids.len());
+        for id in ids {
+            if rows.contains_key(id) {
+                continue;
+            }
+            if let Some(row) = self.get_snapshot(id)? {
+                rows.insert(id.clone(), row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether `target` is a root or reachable from any root by following
+    /// snapshot parents. Cycle-safe BFS over ledger rows: a parent digest
+    /// with no row is a dead end (it is still compared as a node).
+    ///
+    /// Database-backed ledgers override this with a single recursive CTE
+    /// (`UNION` dedup, no depth column) so an ancestry question over a
+    /// thousands-commit chain is one query instead of one per commit.
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if root == target {
+                return Ok(true);
+            }
+            if seen.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if id == *target {
+                return Ok(true);
+            }
+            if let Some(row) = self.get_snapshot(&id)? {
+                for parent in row.parents {
+                    if seen.insert(parent.clone()) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every digest in the transitive parent closure of `roots`: the roots
+    /// themselves plus every parent digest referenced by a reachable row,
+    /// including dangling parent digests that have no snapshot row.
+    ///
+    /// The default is a cycle-safe BFS via [`RefLedger::get_snapshot`];
+    /// database ledgers override with one recursive CTE.
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        let mut reached: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if reached.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(row) = self.get_snapshot(&id)? {
+                for parent in row.parents {
+                    if reached.insert(parent.clone()) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    /// The snapshot rows present in the ledger for the transitive parent
+    /// closure of `roots`, keyed by canonical digest. Dangling parent
+    /// digests (no row) are omitted; see [`RefLedger::reachable_snapshots`]
+    /// for the full id closure.
+    ///
+    /// The default walks one row at a time; database ledgers override with a
+    /// single recursive CTE joined back to the snapshot table.
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let mut rows: HashMap<Digest, LedgerSnapshot> = HashMap::new();
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if seen.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(row) = self.get_snapshot(&id)? {
+                for parent in &row.parents {
+                    if seen.insert(parent.clone()) {
+                        queue.push_back(parent.clone());
+                    }
+                }
+                rows.insert(id.clone(), row);
+            }
+        }
+        Ok(rows)
+    }
 }
 
 /// The refusal of `row`, which names as its parent `parent`, a row of the
@@ -634,6 +751,115 @@ impl RefLedger for InMemoryRefLedger {
             .get(git_oid)
             .and_then(|id| guard.snapshots.get(id))
             .cloned())
+    }
+
+    /// Batch lookup under a single lock: one traversal of the map instead of
+    /// one lock + clone per id.
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows = HashMap::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = guard.snapshots.get(id) {
+                rows.insert(id.clone(), row.clone());
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Cycle-safe parent walk under one lock, matching the recursive CTE's
+    /// `UNION` dedup semantics (dangling parent ids are nodes but dead ends).
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if root == target {
+                return Ok(true);
+            }
+            if seen.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if id == *target {
+                return Ok(true);
+            }
+            if let Some(row) = guard.snapshots.get(&id) {
+                for parent in &row.parents {
+                    if seen.insert(parent.clone()) {
+                        queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Full transitive id closure under one lock, including dangling parents.
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reached: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if reached.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(row) = guard.snapshots.get(&id) {
+                for parent in &row.parents {
+                    if reached.insert(parent.clone()) {
+                        queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    /// Rows for the transitive closure that are present, under one lock.
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: HashMap<Digest, LedgerSnapshot> = HashMap::new();
+        let mut seen: HashSet<Digest> = HashSet::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for root in roots {
+            if seen.insert(root.clone()) {
+                queue.push_back(root.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(row) = guard.snapshots.get(&id) {
+                for parent in &row.parents {
+                    if seen.insert(parent.clone()) {
+                        queue.push_back(parent.clone());
+                    }
+                }
+                rows.insert(id.clone(), row.clone());
+            }
+        }
+        Ok(rows)
     }
 
     fn cas_ref(
@@ -3386,23 +3612,22 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
     let extra = ledger.list_extra_gc_roots_typed()?;
     let mut unique_roots = BTreeSet::new();
     let mut visited = HashSet::new();
-    let mut pending = VecDeque::new();
     let mut project_names = BTreeSet::new();
+    // Walk seeds: every ref snapshot and every typed extra snapshot is a
+    // ledger-graph root. Ref snapshots are unconditional GC roots; extra
+    // snapshots additionally flow through `&extra` below and are NOT inserted
+    // into `unique_roots` here. All seeds are pre-marked `visited` so the
+    // closure pass only classifies genuinely new digests.
+    let mut walk_seeds: Vec<Digest> = Vec::new();
     for r in &all_refs {
         unique_roots.insert(r.snapshot.clone());
         project_names.insert(r.project.clone());
-        if visited.insert(r.snapshot.clone())
-            && let Some(row) = ledger.get_snapshot(&r.snapshot)?
-        {
-            pending.extend(row.parents);
-        }
+        visited.insert(r.snapshot.clone());
+        walk_seeds.push(r.snapshot.clone());
     }
     for snap in &extra.snapshots {
-        if visited.insert(snap.clone())
-            && let Some(row) = ledger.get_snapshot(snap)?
-        {
-            pending.extend(row.parents);
-        }
+        visited.insert(snap.clone());
+        walk_seeds.push(snap.clone());
     }
     project_names.extend(ledger.list_projects()?);
     // A live mirror ref is an authorization root and a GC root even when the
@@ -3422,6 +3647,10 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
             if !visited.insert(row.id.clone()) {
                 continue;
             }
+            // Newly seen mirror-recorded row: the local CAS probe keeps the
+            // exact match semantics of the per-node walk (Ok -> explicit
+            // root; NotFound -> the ledger chain still crosses it; any other
+            // CAS error fails the GC pass closed).
             match store.cas().open_object(&row.id) {
                 Ok(_) => {
                     unique_roots.insert(row.id.clone());
@@ -3429,22 +3658,28 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
                 Err(error) if error.is_not_found() => {}
                 Err(error) => return Err(error.into()),
             }
-            pending.extend(row.parents);
+            walk_seeds.push(row.id);
         }
     }
-    while let Some(ancestor) = pending.pop_front() {
-        if !visited.insert(ancestor.clone()) {
-            continue;
-        }
+    // One batched recursive walk replaces the per-node
+    // `ledger.get_snapshot(&ancestor)` BFS: the closure is every seed plus
+    // every parent digest reachable through ledger rows (dangling parents
+    // included). Database ledgers answer this with a single recursive CTE;
+    // the trait default is the cycle-safe BFS.
+    let closure = ledger.reachable_snapshots(&walk_seeds)?;
+    let mut closure_nodes: Vec<Digest> = closure
+        .into_iter()
+        .filter(|id| visited.insert(id.clone()))
+        .collect();
+    // Deterministic probe order for reproducible failure and root sets.
+    closure_nodes.sort();
+    for ancestor in closure_nodes {
         match store.cas().open_object(&ancestor) {
             Ok(_) => {
-                unique_roots.insert(ancestor.clone());
+                unique_roots.insert(ancestor);
             }
             Err(error) if error.is_not_found() => {}
             Err(error) => return Err(error.into()),
-        }
-        if let Some(ancestor_row) = ledger.get_snapshot(&ancestor)? {
-            pending.extend(ancestor_row.parents);
         }
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();

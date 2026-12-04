@@ -100,6 +100,22 @@ fn from_pg_kind(kind: RefKind) -> D6RefKind {
     }
 }
 
+fn pg_row_to_ledger(r: spawn_postgres::SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+    let parents = r
+        .parents
+        .iter()
+        .map(|p| Digest::parse(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LedgerSnapshot {
+        id: Digest::parse(&r.id)?,
+        git_oid: GitOid::parse_hex(&r.git_oid)?,
+        tree: Digest::parse(&r.tree)?,
+        parents,
+        project: r.project,
+        created_at_ms: r.created_at_ms,
+    })
+}
+
 impl RefLedger for PgRefLedger {
     fn record_snapshot(
         &self,
@@ -130,22 +146,7 @@ impl RefLedger for PgRefLedger {
             .pg
             .get_snapshot(&id.to_string())
             .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        row.map(|r| {
-            let parents = r
-                .parents
-                .iter()
-                .map(|p| Digest::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LedgerSnapshot {
-                id: Digest::parse(&r.id)?,
-                git_oid: GitOid::parse_hex(&r.git_oid)?,
-                tree: Digest::parse(&r.tree)?,
-                parents,
-                project: r.project,
-                created_at_ms: r.created_at_ms,
-            })
-        })
-        .transpose()
+        row.map(pg_row_to_ledger).transpose()
     }
 
     fn get_snapshot_by_oid(
@@ -156,22 +157,53 @@ impl RefLedger for PgRefLedger {
             .pg
             .get_snapshot_by_oid(&git_oid.to_hex())
             .map_err(|e| D6StoreError::Ledger(e.to_string()))?;
-        row.map(|r| {
-            let parents = r
-                .parents
-                .iter()
-                .map(|p| Digest::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(LedgerSnapshot {
-                id: Digest::parse(&r.id)?,
-                git_oid: GitOid::parse_hex(&r.git_oid)?,
-                tree: Digest::parse(&r.tree)?,
-                parents,
-                project: r.project,
-                created_at_ms: r.created_at_ms,
-            })
-        })
-        .transpose()
+        row.map(pg_row_to_ledger).transpose()
+    }
+
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshots_by_ids(&ids)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .snapshot_reaches(&roots, &target.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn reachable_snapshots(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashSet<Digest>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshots(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
+            .collect()
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.pg
+            .reachable_snapshot_rows(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((Digest::parse(&row.id)?, pg_row_to_ledger(row)?)))
+            .collect()
     }
 
     fn cas_ref(

@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
@@ -130,6 +130,30 @@ impl<L: RefLedger + ?Sized> RefLedger for DynLedgerBridge<'_, L> {
         git_oids: &[GitOid],
     ) -> Result<HashMap<GitOid, crate::cas_merkle::LedgerSnapshot>, D6StoreError> {
         self.0.recorded_snapshots(git_oids)
+    }
+
+    // Forward the batch graph reads so the wrapped ledger's PostgreSQL
+    // recursive-CTE overrides are not shadowed by trait defaults.
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<HashMap<Digest, crate::cas_merkle::LedgerSnapshot>, D6StoreError> {
+        self.0.snapshots_by_ids(ids)
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        self.0.snapshot_reaches(roots, target)
+    }
+
+    fn reachable_snapshots(&self, roots: &[Digest]) -> Result<HashSet<Digest>, D6StoreError> {
+        self.0.reachable_snapshots(roots)
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<HashMap<Digest, crate::cas_merkle::LedgerSnapshot>, D6StoreError> {
+        self.0.reachable_snapshot_rows(roots)
     }
 
     fn cas_ref(
