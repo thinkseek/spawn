@@ -39,11 +39,11 @@ use spawn_core::coord::{
 use spawn_core::id::CommitId;
 use spawn_postgres::PostgresStore;
 
-use super::context_files::{context_dir, context_store};
+use super::context_files::context_store;
 use super::context_pack::{Record, feature_slice};
 use super::invariants::{self, REGISTRY, RegistryFile, Sources, Violation};
 use super::seal::{
-    CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, parse_draft, seal,
+    CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, fits, parse_draft, seal,
 };
 use super::stub::HANDOFF;
 use crate::coord_cli::cas::ContextCas;
@@ -332,12 +332,20 @@ pub(super) fn piped(
         Err(_) if over => Vec::new(),
         Err(why) => return Err(format!("git {named}: {why}")),
     };
-    // A pipe that could not be read is said in its place, so a run that
-    // ended badly is never reported with nothing said.
-    let said = match err.taken(until) {
-        Some(Ok(said)) => said,
-        Some(Err(why)) => why.into_bytes(),
-        None => Vec::new(),
+    // What it said is read as strictly as what it wrote, since a caller
+    // may accept the status it ended with (a `merge-tree` conflict ends
+    // 1): a standard error that could not be read, or that a descendant
+    // still holds open, is the host's own error and no answer at all.
+    // Past its cap the run is stopped and nothing of it is read.
+    let said = match (over, err.taken(until)) {
+        (true, _) => Vec::new(),
+        (false, Some(Ok(said))) => said,
+        (false, Some(Err(why))) => return Err(format!("git {named} stderr: {why}")),
+        (false, None) => {
+            return Err(format!(
+                "git {named} left its stderr held open past its deadline"
+            ));
+        }
     };
     Ok(Run {
         ended,
@@ -493,11 +501,6 @@ fn merge_base(mirror: &Path, a: &str, b: &str, deadline: Instant) -> Result<Stri
 /// them in a repository git keeps as sha256.
 fn is_object_name(name: &str) -> bool {
     matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Whether `size` bytes are within `cap`.
-fn fits(size: u64, cap: usize) -> bool {
-    usize::try_from(size).is_ok_and(|size| size <= cap)
 }
 
 /// The blob `oid` of `mirror` (`git cat-file blob`) handed to `sink` a
@@ -1174,24 +1177,17 @@ pub(crate) fn remote_report(
         )));
     }
     let opened = context_store(root);
-    // A host with no context store at all holds no object a contract
-    // could name: every read of one is none, as before. One that is
-    // configured and could not be opened is the host's own failure, so
-    // the lists read through it are errors a later pass tries again.
+    // A store this host could not open is the host's own failure, however
+    // it failed: a mount that is gone, a path that is no store, one that
+    // cannot be read. The protected lists read through it are then errors
+    // a later pass tries again, never a violation its worker is refused
+    // for — a return is never thrown away because the host lost its
+    // store. Only a reader with no store to speak of
+    // ([`ContextAccess::Absent`]: the base this return was delivered on,
+    // a feature slice, a unit test's tree) reads every object as none.
     let cas = match &opened {
         Ok(cas) => ContextAccess::Open(cas),
-        // Nothing at all at the configured path (never followed: a
-        // dangling symlink, or a path that cannot be read, is a store
-        // that is there and did not open).
-        Err(why) => match context_dir(root) {
-            Ok(dir)
-                if matches!(std::fs::symlink_metadata(&dir),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                ContextAccess::Absent
-            }
-            _ => ContextAccess::Unopened(why.as_str()),
-        },
+        Err(why) => ContextAccess::Unopened(why.as_str()),
     };
     let _hold = crate::sources::hold_safe_mirror_within(mirror, deadline)
         .map_err(|error| error.to_string())?;

@@ -30,6 +30,13 @@ use spawn_core::id::CommitId;
 /// is refused as cited ([`SealRefusal::TooLarge`]), never read whole.
 pub(crate) const MAX_SEAL_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
+/// Whether `size` bytes are within `cap`: the one test of a cap both
+/// sides of sealing apply ([`super::seal_git`] from a git listing,
+/// [`super::seal_d6`] from a tree entry).
+pub(crate) fn fits(size: u64, cap: usize) -> bool {
+    usize::try_from(size).is_ok_and(|size| size <= cap)
+}
+
 /// The entry a commit's tree holds at a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {

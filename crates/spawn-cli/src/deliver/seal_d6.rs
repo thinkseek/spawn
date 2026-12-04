@@ -15,7 +15,7 @@ use spawn_host::CasMerkleStore;
 use spawn_postgres::PostgresStore;
 
 use super::invariants::{REGISTRY, RegistryFile, Sources};
-use super::seal::{CommitView, Entry};
+use super::seal::{CommitView, Entry, MAX_SEAL_BLOB_BYTES, fits};
 use crate::coord_cli::cas::digest_of;
 
 /// The tree of one commit in the D6 store.
@@ -110,6 +110,45 @@ impl<'a> D6Tree<'a> {
     }
 }
 
+/// What a blob is streamed into while it is read: at most `cap` bytes,
+/// and a write past that is refused rather than held, so a blob larger
+/// than its tree entry says is never kept whole.
+struct Capped {
+    bytes: Vec<u8>,
+    cap: usize,
+    /// Set once a write would have gone past the cap.
+    over: bool,
+}
+
+impl Capped {
+    /// A writer taking at most `cap` bytes.
+    const fn within(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cap,
+            over: false,
+        }
+    }
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buffer.len()) > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other(format!(
+                "more than {} bytes",
+                self.cap
+            )));
+        }
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The main a `base_merged` merge (the commit `merge`, with the snapshot
 /// parents `parents`) took in: its second parent (a merge of main into a
 /// branch has the branch first). A merge with one parent is refused,
@@ -121,8 +160,12 @@ pub(crate) fn main_parent<'p>(merge: &str, parents: &'p [String]) -> Result<&'p 
     }
 }
 
-impl CommitView for D6Tree<'_> {
-    fn entry(&self, path: &RepoPath) -> Result<Option<Entry>, String> {
+impl D6Tree<'_> {
+    /// What the tree holds at `path`, with the entry's own byte size (`0`
+    /// where an entry has none): the one walk of the tree that
+    /// [`CommitView::entry`] and the registry read both take, so a file's
+    /// size is known before a byte of it is read.
+    fn lookup(&self, path: &RepoPath) -> Result<Option<(Entry, u64)>, String> {
         let mut tree = self.root.clone();
         let names: Vec<&str> = path.as_str().split('/').collect();
         for (index, name) in names.iter().enumerate() {
@@ -140,14 +183,14 @@ impl CommitView for D6Tree<'_> {
             let last = index + 1 == names.len();
             match (entry.kind, last) {
                 (TreeEntryKind::File | TreeEntryKind::Executable, true) => {
-                    return sha_of_id(entry.id).map(|blob| Some(Entry::Blob(blob)));
+                    return sha_of_id(entry.id).map(|blob| Some((Entry::Blob(blob), entry.size)));
                 }
-                (TreeEntryKind::Dir, true) => return Ok(Some(Entry::Directory)),
-                (TreeEntryKind::Symlink, true) => return Ok(Some(Entry::Symlink)),
-                (TreeEntryKind::Gitlink, true) => return Ok(Some(Entry::Gitlink)),
+                (TreeEntryKind::Dir, true) => return Ok(Some((Entry::Directory, entry.size))),
+                (TreeEntryKind::Symlink, true) => return Ok(Some((Entry::Symlink, entry.size))),
+                (TreeEntryKind::Gitlink, true) => return Ok(Some((Entry::Gitlink, entry.size))),
                 (TreeEntryKind::Dir, false) => tree = Digest::from_raw_sha256(entry.id),
                 (TreeEntryKind::Symlink, false) => {
-                    return Ok(Some(Entry::ThroughSymlink));
+                    return Ok(Some((Entry::ThroughSymlink, entry.size)));
                 }
                 // A file where a directory would be: nothing is below it.
                 (
@@ -159,6 +202,12 @@ impl CommitView for D6Tree<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+impl CommitView for D6Tree<'_> {
+    fn entry(&self, path: &RepoPath) -> Result<Option<Entry>, String> {
+        Ok(self.lookup(path)?.map(|(entry, _)| entry))
     }
 
     fn blob_verifies(&self, digest: &Sha256) -> Result<bool, String> {
@@ -188,23 +237,59 @@ impl Sources for D6Tree<'_> {
         self.read_blob(&digest_of(digest))
     }
 
-    /// The registry the tree holds. What the tree holds there is the
-    /// worker's own ([`RegistryFile::Unreadable`]: none, no file, or an
-    /// object the store itself no longer holds); only the store failing
-    /// to read at all is an error.
+    /// The registry the tree holds, within [`MAX_SEAL_BLOB_BYTES`] as the
+    /// git side reads it. What the tree holds there is the worker's own
+    /// ([`RegistryFile::Unreadable`]: none, no file, or one larger than a
+    /// seal reads — told from the entry's own size before a byte is read,
+    /// and from the bytes themselves while they are streamed, so a size
+    /// that understated a chunked blob holds nothing whole either). A
+    /// store that cannot hand over a blob the tree holds a file entry for
+    /// is the host's own error, as a mirror git cannot read is: the pass
+    /// tries again instead of refusing the return.
     fn registry(&self) -> Result<RegistryFile, String> {
         let path = RepoPath::new(REGISTRY).map_err(|error| error.to_string())?;
-        Ok(match self.entry(&path)? {
-            Some(Entry::Blob(blob)) => match self.read_blob(&digest_of(&blob))? {
-                Some(bytes) => RegistryFile::Bytes(bytes),
-                None => {
-                    RegistryFile::Unreadable(format!("the store holds no `{REGISTRY}` ({blob})"))
-                }
-            },
-            Some(other) => {
-                RegistryFile::Unreadable(format!("`{REGISTRY}` is {}, not a file", other.kind()))
+        let (blob, size) = match self.lookup(&path)? {
+            Some((Entry::Blob(blob), size)) => (blob, size),
+            Some((other, _)) => {
+                return Ok(RegistryFile::Unreadable(format!(
+                    "`{REGISTRY}` is {}, not a file",
+                    other.kind()
+                )));
             }
-            None => RegistryFile::Unreadable(format!("the tree holds no `{REGISTRY}`")),
-        })
+            None => {
+                return Ok(RegistryFile::Unreadable(format!(
+                    "the tree holds no `{REGISTRY}`"
+                )));
+            }
+        };
+        if !fits(size, MAX_SEAL_BLOB_BYTES) {
+            return Ok(RegistryFile::Unreadable(format!(
+                "`{REGISTRY}` is {size} bytes in the tree, over the {MAX_SEAL_BLOB_BYTES} a seal \
+                 reads"
+            )));
+        }
+        let mut read = Capped::within(MAX_SEAL_BLOB_BYTES);
+        let streamed =
+            self.cas
+                .cas()
+                .stream_blob_with(&digest_of(&blob), &mut read, OnDamage::Keep);
+        if read.over {
+            return Ok(RegistryFile::Unreadable(format!(
+                "`{REGISTRY}` holds more than the {MAX_SEAL_BLOB_BYTES} bytes a seal reads, \
+                 whatever the tree says of it"
+            )));
+        }
+        match streamed {
+            Ok(_) => Ok(RegistryFile::Bytes(read.bytes)),
+            // The tree holds a file entry there, so a store that does not
+            // hold its bytes has lost them: the same error the git side
+            // gives for a mirror it cannot read.
+            Err(error) if error.is_not_found() => {
+                Err(format!("the store holds no `{REGISTRY}` ({blob})"))
+            }
+            Err(error) => Err(format!(
+                "read `{REGISTRY}` ({blob}) from the store: {error}"
+            )),
+        }
     }
 }

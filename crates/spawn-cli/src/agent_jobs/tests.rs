@@ -2099,15 +2099,19 @@ fn a_registry_that_is_no_readable_file_refuses_the_return() {
     }
 }
 
-/// A context store that is there and cannot be opened is the host's own
-/// failure: a contract whose protected list is read through it leaves the
-/// return for a later pass, and is never refused for a list nobody could
-/// have read. With the store open, the very same return is refused and
-/// its worker told.
+/// A context store this host could not open is the host's own failure,
+/// however it failed: a contract whose protected list is read through it
+/// leaves the return for a later pass — the mount gone, a dangling
+/// symlink where it was, a file in its place — and is never refused for a
+/// list nobody could have read. With the store open and holding no such
+/// list, the worker is told; with the store back and holding it, the very
+/// same return seals.
 #[test]
 fn a_context_store_that_cannot_be_opened_leaves_the_return_for_a_later_pass() {
     let world = World::new("store_unopenable", "Fix the parser.");
-    let list = spawn_core::coord::Sha256::of(b"a protected list no store holds");
+    // A list protecting `docs/`, which this return touches nothing of.
+    let protects = b"docs/\n";
+    let list = spawn_core::coord::Sha256::of(protects);
     let contract = world.contract_naming(
         &[dir_lease("src")],
         true,
@@ -2160,19 +2164,41 @@ fn a_context_store_that_cannot_be_opened_leaves_the_return_for_a_later_pass() {
         matches!(&told, Ok(RemoteReport::Refused(why)) if why.contains("protected list")),
         "{told:?}"
     );
-    // The store's own directory replaced by a file: it is configured and
-    // cannot be opened, which is the host's error and no answer at all.
+    // Every way the host can lose its store: none of them is an answer
+    // about the return, and none refuses it.
     let dir = crate::config::D6RuntimeConfig::from_env()
         .expect("the D6 settings")
         .effective_cas_dir(&world.root());
+    let nowhere = world.root().join(".d6").join("nowhere");
     std::fs::remove_dir_all(&dir).expect("the store goes");
+    let gone = report();
+    assert!(
+        matches!(&gone, Err(why) if why.contains("context store")),
+        "the mount gone: {gone:?}"
+    );
+    std::os::unix::fs::symlink(&nowhere, &dir).expect("a dangling symlink");
+    let dangling = report();
+    assert!(
+        matches!(&dangling, Err(why) if why.contains("context store")),
+        "a dangling symlink: {dangling:?}"
+    );
+    std::fs::remove_file(&dir).expect("the symlink goes");
     std::fs::write(&dir, b"not a store\n").expect("a file in its place");
     let unopened = report();
     assert!(
         matches!(&unopened, Err(why) if why.contains("context store")),
-        "{unopened:?}"
+        "a file in its place: {unopened:?}"
     );
     assert!(world.records("task.reported").is_empty(), "never sealed");
+    // The store back where it belongs, holding the list: the very same
+    // return seals.
+    std::fs::remove_file(&dir).expect("the file goes");
+    assert_eq!(
+        world.cas().put_bytes(protects).expect("the list is kept"),
+        list
+    );
+    let sealed = report();
+    assert!(matches!(&sealed, Ok(RemoteReport::Sealed(_))), "{sealed:?}");
 }
 
 /// A sealed handoff holding credential-shaped text is refused before
@@ -2207,6 +2233,106 @@ fn a_handoff_with_credential_shaped_text_is_refused_and_keeps_nothing() {
         None,
         "nothing it cites kept"
     );
+}
+
+/// Phase 2A: a recovery is the same delivery, so the collection reads the
+/// task's remote job as the END of its recovery chain. A contracted task
+/// delivered as J0, checkpointed and recovered onto its node as J1, is
+/// reported from J1's sealed return; J0's own late return — stored before
+/// the recovery and collected in the very same pass — is judged valid and
+/// claimed by nothing. Read from the delivery record alone the pass would
+/// seal the predecessor's work and leave the running job's return
+/// unclaimed forever.
+#[test]
+fn a_recovered_contracted_delivery_is_reported_from_its_successors_return() {
+    let world = World::new("recovered_report", "Fix the parser.");
+    let contract = world.contract(&[dir_lease("src")], true);
+    world.dispatch().expect("delivered with its context");
+    let (j0, epoch, _) = world.lease();
+    // The turn's own durable checkpoint, which a recovery carries on.
+    let checkpoint = json!({
+        "turn_seq": 1,
+        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+        "git_oid": "cc".repeat(20),
+        "source_event_id": "evt-recovered-1",
+        "idempotency_key": "idem-recovered-1",
+        "summary": "half the parser"
+    });
+    let committed = world
+        .store
+        .node_gw_checkpoint(&world.node, BOOT, &j0, epoch, &checkpoint, |answer| {
+            answer["ok"] == true
+        })
+        .expect("the checkpoint call");
+    assert!(committed.committed, "{}", committed.answer);
+    // J0's own work reaches the gateway's spool before the recovery: the
+    // node was lost, not what it had written.
+    let half = handoff_draft(&contract, "Half the parser.");
+    let (base, half_head, half_bundle) = world.work_with(&[
+        ("src/fix.rs", "pub fn half() {}\n"),
+        (".spawn/handoff.json", half.as_str()),
+    ]);
+    let (half_meta, half_log) = meta(
+        &j0,
+        epoch,
+        Some(agent_return(&base, &half_head, &half_bundle, "half")),
+    );
+    world.finish(&half_meta, &half_log, &half_bundle);
+    // Recovered onto the same node (so no origin is excluded): the
+    // successor is the one job this delivery is now.
+    let j1 = "agent-recovered-0001";
+    let recovered = world
+        .store
+        .remote_job_recover(&j0, j1, Some(world.node.as_str()), &json!({}))
+        .expect("the recovery answers");
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(
+        world.facts().remote_job.as_deref(),
+        Some(j1),
+        "the delivery is its successor's"
+    );
+    let (leased, next_epoch, _) = world.lease();
+    assert_eq!(leased, j1, "the node takes the successor");
+    let draft = handoff_draft(&contract, "Fixed the parser.");
+    let (_, head, bundle) = world.work_with(&[
+        ("src/fix.rs", "pub fn fixed() {}\n"),
+        (".spawn/handoff.json", draft.as_str()),
+    ]);
+    let (done_meta, done_log) = meta(
+        &j1,
+        next_epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&done_meta, &done_log, &bundle);
+    // One pass collects both returns.
+    let collected = world.collect();
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    let outcome = |job: &str| -> Collected {
+        let found = collected.iter().find(|(id, _)| id.as_str() == job);
+        let Some((_, came)) = found else {
+            panic!("{job} collected: {collected:?}");
+        };
+        came.clone()
+    };
+    let left = outcome(&j0);
+    assert!(
+        matches!(&left, Collected::Unclaimed(why) if why.contains("no longer waits")),
+        "the predecessor's return is claimed by nothing: {left:?}"
+    );
+    let done = outcome(j1);
+    let Collected::Reported { task, head: sealed } = &done else {
+        panic!("the successor's return reports the task: {done:?}");
+    };
+    assert_eq!(*task, world.task);
+    assert_ne!(sealed, &half_head, "never the predecessor's own work");
+    assert_eq!(world.facts().state, "reported");
+    let reports = world.records("task.reported");
+    let [record] = reports.as_slice() else {
+        panic!("one report: {reports:?}");
+    };
+    assert_eq!(record["commit"], sealed.as_str(), "{record}");
+    assert_eq!(record["report"], "Fixed the parser.", "{record}");
 }
 
 /// The world's task contracted on `src/`, delivered with its context pack,
