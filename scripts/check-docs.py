@@ -628,6 +628,8 @@ def check_registry(root: Path, report: Report) -> None:
         report.fail(rel_registry, 1, "top-level 'features' must be a JSON array")
         return
 
+    resolved_root = root.resolve()
+    tracked = _git_tracked_files(root, report)
     seen_ids: set[str] = set()
     search_from = 0
     for feature in features:
@@ -683,7 +685,9 @@ def check_registry(root: Path, report: Report) -> None:
                     entry_line,
                     f"invalid (absolute or traversal) registry path: {entry}",
                 )
-            elif not (root / entry).is_file():
+            elif not _is_valid_inventory_file(
+                root / entry, resolved_root, Path(entry).as_posix(), tracked
+            ):
                 report.fail(
                     rel_registry,
                     entry_line,
@@ -709,7 +713,7 @@ def check_registry(root: Path, report: Report) -> None:
                             f"provenance.{key} path does not exist on disk: {entry}",
                         )
 
-    check_wild_files(root, data, report)
+    check_wild_files(root, data, report, tracked)
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +854,25 @@ def _git_tracked_files(root: Path, report: Report) -> set[str]:
     }
 
 
+def _is_valid_inventory_file(
+    full: Path, resolved_root: Path, rel: str, tracked: set[str]
+) -> bool:
+    """Return True iff ``full`` counts as a valid inventory/registry file.
+
+    Matches ``feature_inventory.rs``: regular files pass; symlinks to regular
+    files pass only when their target resolves within ``resolved_root``;
+    symlinks to directories or special files are rejected; dangling symlinks
+    pass only when tracked by git.
+    """
+    if os.path.islink(full):
+        if os.path.isfile(full):
+            return _is_within_root(resolved_root, full)
+        if os.path.exists(full):
+            return False
+        return rel in tracked
+    return os.path.isfile(full)
+
+
 def _walk_in_scope_files(
     root: Path,
     patterns: list[str],
@@ -858,9 +881,8 @@ def _walk_in_scope_files(
 ) -> set[str]:
     """Every non-excluded file below ``root`` as repo-relative POSIX paths.
 
-    Symlinked directories are never crawled; a symlink counts when its target is
-    a regular file inside ``root`` or when it is a broken symlink tracked by git,
-    matching the Rust inventory walker in ``feature_inventory.rs``. Directory
+    Symlinked directories are never crawled; files and symlinks follow
+    ``_is_valid_inventory_file``, matching ``feature_inventory.rs``. Directory
     read errors are collected in ``walk_errors`` so callers fail closed.
     """
     resolved_root = root.resolve()
@@ -890,24 +912,17 @@ def _walk_in_scope_files(
         for name in filenames:
             full = os.path.join(dirpath, name)
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if os.path.islink(full):
-                if os.path.isfile(full):
-                    if not _is_within_root(resolved_root, Path(full)):
-                        continue
-                elif os.path.exists(full):
-                    # Symlink to directory or special file: never inventoried.
-                    continue
-                elif rel not in tracked:
-                    # Broken symlink: mirror feature_inventory.rs:404 — record
-                    # only when git-tracked.
-                    continue
+            if not _is_valid_inventory_file(Path(full), resolved_root, rel, tracked):
+                continue
             if _file_is_excluded(patterns, rel):
                 continue
             in_scope.add(rel)
     return in_scope
 
 
-def check_wild_files(root: Path, data: dict, report: Report) -> None:
+def check_wild_files(
+    root: Path, data: dict, report: Report, tracked: set[str] | None = None
+) -> None:
     """Fail closed on every in-scope disk file no feature registers."""
     patterns = _exclusion_patterns(data)
     registered: set[str] = set()
@@ -921,7 +936,8 @@ def check_wild_files(root: Path, data: dict, report: Report) -> None:
                 registered.update(
                     entry for entry in files if isinstance(entry, str)
                 )
-    tracked = _git_tracked_files(root, report)
+    if tracked is None:
+        tracked = _git_tracked_files(root, report)
     walk_errors: list[str] = []
     in_scope = _walk_in_scope_files(root, patterns, tracked, walk_errors)
     for err in walk_errors:
