@@ -1,4 +1,7 @@
-//! Automatic re-dispatch of unattended remote `revise` tasks.
+//! Automatic dispatch of the remote work no session on this host delivers:
+//! unattended remote `revise` tasks, and the first delivery of an assigned
+//! task whose mission places it on a node (`objectives.placement`
+//! `remote`, Phase 3).
 //!
 //! A remote task sent back by its judging (a conflict, a failed check) is
 //! normally re-delivered only when an operator runs `spawn task remote`
@@ -26,13 +29,20 @@
 //!   and retried with a 30 s / 60 s / 120 s capped backoff per key; it
 //!   never crashes or blocks the pass. A successful dispatch clears the
 //!   key's backoff; a new revision number is a new key.
+//!
+//! A task its mission places on a node is dispatched the same way, by
+//! [`dispatch_placements`] over [`PostgresStore::remote_placement_assigned_waiting`]:
+//! the same kill switch, the same per-key backoff, and no revision cap,
+//! since a first delivery is no revision round. Its state key holds
+//! [`FIRST_DELIVERY`], which no `revise` row can take: a task sent back is
+//! at revision 1 or more.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use spawn_postgres::{PostgresStore, RemoteAgentRevision};
+use spawn_postgres::{PostgresStore, RemoteAgentRevision, RemotePlacementTask};
 
 use crate::agent_jobs::{self, Remote};
 use crate::integrate::AgentResults;
@@ -53,6 +63,11 @@ use effect_pool::{EffectKey, EffectOutcome, EffectPool, SubmitError};
 /// drives (the initial delivery is not a revision). Past it the task waits
 /// for an operator.
 pub(crate) const MAX_AUTO_REMOTE_REVISIONS: i32 = 6;
+
+/// The revision round of a task's first delivery: a task sent back is at
+/// revision 1 or more, so a first delivery's key never meets a revision's
+/// in [`RedispatchState`].
+pub(crate) const FIRST_DELIVERY: i32 = 0;
 
 /// Kill-switch environment variable: a falsy value disables automatic
 /// re-dispatch.
@@ -225,7 +240,88 @@ fn dispatch_remote_row(
         .map(drop)
 }
 
-/// The state key: a task and the revision round it is waiting in.
+/// Dispatch one assigned task its mission places on a node: its first
+/// delivery, through the same [`crate::agent_jobs::dispatch`] path a
+/// `spawn task remote` call uses (which refuses anything but an assigned
+/// or sent-back task, checks the prompt and the agent's source, and
+/// re-checks the mission immediately before the fenced delivery).
+///
+/// Its engine is its own override, else its graded preset's, else the
+/// default engine; its model is the label either names, else its `model`
+/// profile resolved as `spawn task remote --model` resolves it (the
+/// `default` profile with no `SPAWN_DEFAULT_MODEL` set is the engine's own
+/// model, which blocks nothing).
+fn dispatch_remote_placement(
+    store: &PostgresStore,
+    root: &Path,
+    row: &RemotePlacementTask,
+) -> Result<(), String> {
+    let model = match row.model_label.as_deref().map(str::trim) {
+        Some(label) if !label.is_empty() => Some(label.to_string()),
+        _ => agent_jobs::resolve_model(&row.model, &crate::config::env_value)
+            .map_err(|error| format!("task {}: {error}", row.task_id))?,
+    };
+    let remote = Remote {
+        task: row.task_id,
+        engine: row
+            .engine
+            .clone()
+            .unwrap_or_else(|| agent_jobs::DEFAULT_ENGINE.to_string()),
+        model,
+        attended_on: None,
+        timeout_s: agent_jobs::DEFAULT_TIMEOUT.as_secs(),
+    };
+    agent_jobs::dispatch(
+        store,
+        root,
+        &remote,
+        &crate::config::env_value,
+        agent_jobs::DispatchMode::Auto,
+    )
+    .map(|_| ())
+}
+
+/// One pass over the assigned tasks their missions place on a node: the
+/// kill switch, the per-key backoff and the state transitions of
+/// [`redispatch_revisions`], with no revision cap (a first delivery is no
+/// revision round), and the log lines the caller prints.
+pub(crate) fn dispatch_placements<F>(
+    rows: &[RemotePlacementTask],
+    enabled: bool,
+    now: Instant,
+    state: &mut RedispatchState,
+    mut dispatch_one: F,
+) -> Vec<String>
+where
+    F: FnMut(&RemotePlacementTask) -> Result<(), String>,
+{
+    let mut lines = Vec::new();
+    if !enabled {
+        return lines;
+    }
+    for row in rows {
+        let key = (row.task_id, FIRST_DELIVERY);
+        if !state.is_due(key, now) {
+            continue;
+        }
+        match dispatch_one(row) {
+            Ok(()) => state.record_success(key),
+            Err(error) => {
+                let failures = state.record_failure(key, now);
+                lines.push(format!(
+                    "remote-redispatch: task {} is placed on a node and its first delivery \
+                     failed (consecutive failure {failures}); next try after {}s: {error}",
+                    row.task_id,
+                    backoff_delay(failures).as_secs()
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// The state key: a task and the revision round it is waiting in
+/// ([`FIRST_DELIVERY`] for its first delivery).
 type RedispatchKey = (i64, i32);
 
 /// Per-key retry bookkeeping kept on the long-lived [`crate::integrate::Integrator`].
@@ -372,9 +468,12 @@ where
     lines
 }
 
-/// Read the waiting revise rows from `store` and run one automatic
-/// re-dispatch pass, logging every skip and failure. Never returns an
-/// error: the integrator pass must continue regardless of this mechanism.
+/// Read the waiting rows from `store` and run one automatic dispatch pass
+/// over both kinds of remote work no session here delivers: the sent-back
+/// tasks ([`redispatch_revisions`]) and the first delivery of every task
+/// its mission places on a node ([`dispatch_placements`]). Logs every skip
+/// and failure. Never returns an error: the integrator pass must continue
+/// regardless of this mechanism.
 pub(crate) fn redispatch_revisions_from_env(
     store: &PostgresStore,
     root: &Path,
@@ -410,6 +509,19 @@ pub(crate) fn redispatch_revisions_from_env(
     for line in lines {
         eprintln!("{line}");
     }
+    let placed = match store.remote_placement_assigned_waiting() {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("remote-redispatch: read the tasks placed on a node: {error}");
+            return;
+        }
+    };
+    let lines = dispatch_placements(&placed, enabled, now, state, |row| {
+        dispatch_remote_placement(store, root, row)
+    });
+    for line in lines {
+        eprintln!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +551,68 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    fn placement(task_id: i64) -> RemotePlacementTask {
+        RemotePlacementTask {
+            task_id,
+            mission_id: 3,
+            revisions: FIRST_DELIVERY,
+            updated_at_ms: 1_700_000_000_000 + task_id,
+            engine: None,
+            model_label: None,
+            model: "default".to_string(),
+        }
+    }
+
+    /// A first delivery is no revision round: the cap never touches it, the
+    /// kill switch stops it, a failure takes the same per-key backoff, and
+    /// its key never collides with a revision's of the same task.
+    #[test]
+    fn a_first_delivery_takes_the_backoff_and_no_revision_cap() {
+        let rows = vec![placement(10), placement(11)];
+        let mut state = RedispatchState::default();
+        let t0 = Instant::now();
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let dispatch = |row: &RemotePlacementTask| -> Result<(), String> {
+            attempted.borrow_mut().push(row.task_id);
+            if row.task_id == 10 {
+                Err("the mirror is busy".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        // The kill switch stops the whole pass.
+        assert!(
+            dispatch_placements(&rows, false, t0, &mut state, dispatch).is_empty(),
+            "the kill switch dispatches nothing"
+        );
+        assert!(attempted.borrow().is_empty());
+        let lines = dispatch_placements(&rows, true, t0, &mut state, dispatch);
+        assert_eq!(*attempted.borrow(), vec![10, 11]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("task 10") && lines[0].contains("first delivery"),
+            "{lines:?}"
+        );
+        // Task 10 waits for its backoff; task 11 succeeded and has no key.
+        let waiting = dispatch_placements(&rows, true, t0, &mut state, dispatch);
+        assert_eq!(*attempted.borrow(), vec![10, 11, 11], "{waiting:?}");
+        assert!(
+            waiting.is_empty(),
+            "a task waiting for its backoff is no failure to log: {waiting:?}"
+        );
+        // Its key is its own: a revision of the same task is unaffected.
+        assert!(state.is_due((10, 1), t0), "revision 1 of task 10 is due");
+        // Past the backoff it is tried again.
+        let later = t0 + Duration::from_mins(5);
+        let retried = dispatch_placements(&rows, true, later, &mut state, dispatch);
+        assert_eq!(*attempted.borrow(), vec![10, 11, 11, 10, 11], "{retried:?}");
+        assert_eq!(retried.len(), 1, "{retried:?}");
+        assert!(
+            retried[0].contains("task 10") && retried[0].contains("consecutive failure 2"),
+            "{retried:?}"
+        );
     }
 
     #[test]

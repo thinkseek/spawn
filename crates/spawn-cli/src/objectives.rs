@@ -116,7 +116,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use spawn_postgres::PostgresStore;
@@ -127,6 +127,8 @@ use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficu
 use spawn_core::mission::TaskState;
 
 use crate::integrate::Mission;
+
+pub(crate) mod project;
 
 /// Gate verdicts quoted in an objective task's brief.
 const HISTORY: i64 = 6;
@@ -139,20 +141,132 @@ const PRIOR_WORK: i64 = 3;
 const REPORT_CHARS: usize = 3000;
 const REASON_CHARS: usize = 300;
 
+/// Which way a recurring objective's metric gets better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// A lower value is better (the default: times, bytes, counts).
+    Lower,
+    /// A higher value is better (`"direction": "higher"`).
+    Higher,
+}
+
+impl Direction {
+    /// The backlog's word for it.
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            Self::Lower => "lower",
+            Self::Higher => "higher",
+        }
+    }
+}
+
+/// What solves an objective: one landing, or a metric that meets its
+/// target. A recurring objective always has both a metric and a target
+/// (without them it could never be met), so neither is optional here.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ObjectiveKind {
+    /// Solved once a task for it lands (or its scenario passes on the base).
+    OneShot,
+    /// Open until the metric of its latest landing meets `target`.
+    Recurring {
+        metric: String,
+        target: f64,
+        dir: Direction,
+    },
+}
+
+impl ObjectiveKind {
+    /// The kind a backlog file names. `"kind": "one_shot" | "recurring"`, or
+    /// the older `"recurring": true | false` every backlog before it uses
+    /// (both may be given only when they agree); a recurring one takes its
+    /// `metric`, `target` and `direction` (`lower` unless `higher`) from the
+    /// same object. A one-shot objective's metric fields are not read.
+    fn parse(value: &serde_json::Value, at: &str) -> Result<Self, String> {
+        let named = match value.get("kind") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(kind) => match kind.as_str() {
+                Some("one_shot" | "one-shot" | "oneshot") => Some(false),
+                Some("recurring") => Some(true),
+                _ => return Err(format!("{at}: `kind` is one_shot or recurring, not {kind}")),
+            },
+        };
+        let flagged = match value.get("recurring") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(flag) => Some(
+                flag.as_bool()
+                    .ok_or_else(|| format!("{at}: `recurring` is not true or false"))?,
+            ),
+        };
+        let recurring = match (named, flagged) {
+            (Some(named), Some(flagged)) if named != flagged => {
+                return Err(format!("{at}: `kind` and `recurring` disagree"));
+            }
+            (Some(recurring), _) | (None, Some(recurring)) => recurring,
+            (None, None) => false,
+        };
+        if !recurring {
+            return Ok(Self::OneShot);
+        }
+        let metric = value.get("metric").and_then(serde_json::Value::as_str);
+        let target = value.get("target").and_then(serde_json::Value::as_f64);
+        // Without both, a recurring objective could never be met.
+        let (Some(metric), Some(target)) = (metric, target) else {
+            return Err(format!("{at} is recurring but has no metric and target"));
+        };
+        let dir = match value.get("direction").and_then(serde_json::Value::as_str) {
+            Some("higher") => Direction::Higher,
+            _ => Direction::Lower,
+        };
+        Ok(Self::Recurring {
+            metric: metric.to_string(),
+            target,
+            dir,
+        })
+    }
+
+    /// The metric a recurring objective is measured by.
+    pub(crate) fn metric(&self) -> Option<&str> {
+        match self {
+            Self::OneShot => None,
+            Self::Recurring { metric, .. } => Some(metric.as_str()),
+        }
+    }
+
+    /// The target a recurring objective's metric must meet.
+    pub(crate) const fn target(&self) -> Option<f64> {
+        match self {
+            Self::OneShot => None,
+            Self::Recurring { target, .. } => Some(*target),
+        }
+    }
+
+    /// Which way a recurring objective's metric gets better.
+    pub(crate) const fn direction(&self) -> Option<Direction> {
+        match self {
+            Self::OneShot => None,
+            Self::Recurring { dir, .. } => Some(*dir),
+        }
+    }
+
+    /// Whether it stays open until a metric meets a target.
+    pub(crate) const fn is_recurring(&self) -> bool {
+        matches!(self, Self::Recurring { .. })
+    }
+}
+
 /// One backlog task.
 ///
 /// A recurring task is an objective: landing once does not solve it. It stays
-/// open until the metric its scenario prints reaches `target`.
+/// open until the metric its scenario prints reaches its target
+/// ([`ObjectiveKind::Recurring`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Task {
     pub(crate) id: u32,
     pub(crate) title: String,
     pub(crate) prompt: String,
-    pub(crate) recurring: bool,
-    pub(crate) metric: Option<String>,
+    pub(crate) kind: ObjectiveKind,
+    /// The unit a recurring objective's metric is shown in.
     pub(crate) unit: String,
-    pub(crate) lower_is_better: bool,
-    pub(crate) target: Option<f64>,
     /// The objectives it comes after (`"after": [..]`): it is not assigned
     /// while one of them is open ([`choose`]).
     pub(crate) after: Vec<u32>,
@@ -167,18 +281,47 @@ pub(crate) struct Task {
     /// Optional explicit model profile override (`"default"` or `"cheap"`) set
     /// in the objective backlog JSON to bypass catalog routing.
     pub(crate) model: Option<ModelProfile>,
+    /// The FeatureMap capability it advances (`"feature": "<id>"`), when the
+    /// backlog was planned from the project's feature registry
+    /// (`spawn project up`): none for a backlog written by hand.
+    pub(crate) feature: Option<String>,
 }
 
 impl Task {
-    /// Whether `value` meets the target.
+    /// Whether `value` meets the target; a one-shot objective has none.
     pub(crate) fn meets(&self, value: f64) -> bool {
-        self.target.is_some_and(|target| {
-            if self.lower_is_better {
-                value <= target
+        match &self.kind {
+            ObjectiveKind::OneShot => false,
+            ObjectiveKind::Recurring { target, dir, .. } => match dir {
+                Direction::Lower => value <= *target,
+                Direction::Higher => value >= *target,
+            },
+        }
+    }
+
+    /// A backlog task as a test writes it: one-shot, or recurring on
+    /// `ingest_total_ns` (lower is better) with target 1100.
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u32, recurring: bool) -> Self {
+        Self {
+            id,
+            title: format!("objective {id}"),
+            prompt: "do it".to_string(),
+            kind: if recurring {
+                ObjectiveKind::Recurring {
+                    metric: "ingest_total_ns".to_string(),
+                    target: 1100.0,
+                    dir: Direction::Lower,
+                }
             } else {
-                value >= target
-            }
-        })
+                ObjectiveKind::OneShot
+            },
+            unit: "ns".to_string(),
+            after: Vec::new(),
+            owner_judged: false,
+            model: None,
+            feature: None,
+        }
     }
 }
 
@@ -246,73 +389,165 @@ pub(crate) fn load_backlog(directory: &Path) -> Result<Vec<Task>, String> {
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| format!("parse {}: {error}", path.display()))?;
-        let text_field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_string);
-        let id = value
-            .get("id")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|id| u32::try_from(id).ok())
-            .ok_or_else(|| format!("{} has no id", path.display()))?;
-        let prompt =
-            text_field("prompt").ok_or_else(|| format!("{} has no prompt", path.display()))?;
-        let task = Task {
-            id,
-            title: text_field("title").unwrap_or_else(|| format!("Task {id}")),
-            prompt,
-            recurring: value.get("recurring").and_then(serde_json::Value::as_bool) == Some(true),
-            metric: text_field("metric"),
-            unit: text_field("unit").unwrap_or_default(),
-            lower_is_better: text_field("direction").as_deref() != Some("higher"),
-            target: value.get("target").and_then(serde_json::Value::as_f64),
-            // A boolean and nothing else: an absent field is the fleet's,
-            // and `null` is refused like any other non-boolean (a flag that
-            // json tools leave unset is not a statement about the owner).
-            owner_judged: match value.get("owner_judged") {
-                None => false,
-                Some(flag) => flag.as_bool().ok_or_else(|| {
-                    format!("{}: `owner_judged` is not true or false", path.display())
-                })?,
-            },
-            model: match value.get("model") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(raw) => {
-                    let text = raw.as_str().ok_or_else(|| {
-                        format!("{}: `model` must be default or cheap", path.display())
-                    })?;
-                    Some(ModelProfile::parse(text).ok_or_else(|| {
-                        format!(
-                            "{}: `model` must be default or cheap, not {text}",
-                            path.display()
-                        )
-                    })?)
-                }
-            },
-            after: match value.get("after") {
-                None | Some(serde_json::Value::Null) => Vec::new(),
-                Some(after) => after
-                    .as_array()
-                    .and_then(|ids| {
-                        ids.iter()
-                            .map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
-                            .collect::<Option<Vec<u32>>>()
-                    })
-                    .ok_or_else(|| {
-                        format!("{}: `after` is not a list of objective ids", path.display())
-                    })?,
-            },
-        };
-        // Without both, a recurring objective could never be met.
-        if task.recurring && (task.metric.is_none() || task.target.is_none()) {
-            return Err(format!(
-                "{} is recurring but has no metric and target",
-                path.display()
-            ));
-        }
-        tasks.push(task);
+        tasks.push(task_of(&text, &path.display().to_string())?);
     }
     tasks.sort_by_key(|task| task.id);
     Ok(tasks)
+}
+
+/// Where a mission's backlog is read (`objectives.backlog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BacklogAt {
+    /// An absolute path: a directory on the controller, as every mission
+    /// before the mirror-backed backlog names it (and every test).
+    Disk(PathBuf),
+    /// A relative path: a directory of the mission's source at `main`,
+    /// read from the source's mirror through the controller's git
+    /// ([`crate::sources::main_blobs`]), never from a checkout on this
+    /// host. `directory` has no `.` or `..` segment and no slash at either
+    /// end.
+    Mirror { mirror: PathBuf, directory: String },
+}
+
+impl BacklogAt {
+    /// Where `backlog` (as a mission's `objectives.backlog` names it) is:
+    /// an absolute path on the controller, else a directory of `source`'s
+    /// main in its mirror under `root` (the workspace root,
+    /// `SPAWN_WORKSPACE_ROOT` when none is given).
+    pub(crate) fn of(
+        backlog: &str,
+        source: Option<&str>,
+        root: Option<&Path>,
+    ) -> Result<Self, String> {
+        if Path::new(backlog).is_absolute() {
+            return Ok(Self::Disk(PathBuf::from(backlog)));
+        }
+        let directory = mirror_directory(backlog)?;
+        let source = source.ok_or_else(|| {
+            format!(
+                "backlog {directory} is read from the source's main, and the mission names none"
+            )
+        })?;
+        let root = root
+            .map(Path::to_path_buf)
+            .or_else(crate::config::workspace_root_dir)
+            .ok_or_else(|| {
+                format!(
+                    "backlog {directory} is read from the source's mirror, and no workspace \
+                     root says where the mirrors are"
+                )
+            })?;
+        let mirror =
+            crate::sources::mirror_path(&root, Some(source)).map_err(|error| error.to_string())?;
+        Ok(Self::Mirror { mirror, directory })
+    }
+
+    /// Its tasks, by id. A directory on the controller that does not exist
+    /// is an error ([`load_backlog`]); a directory main does not hold yet is
+    /// an empty backlog: a project's planner has not landed it
+    /// (`spawn project up`), and nothing on this host could make it appear.
+    pub(crate) fn load(&self) -> Result<Vec<Task>, String> {
+        match self {
+            Self::Disk(directory) => load_backlog(directory),
+            Self::Mirror { mirror, directory } => {
+                let mut tasks = Vec::new();
+                for (path, text) in crate::sources::main_blobs(mirror, directory, ".json")? {
+                    tasks.push(task_of(&text, &format!("main:{path}"))?);
+                }
+                tasks.sort_by_key(|task| task.id);
+                Ok(tasks)
+            }
+        }
+    }
+}
+
+/// A relative path in a source (a backlog directory, a registry file)
+/// checked and written without a slash at either end: segments of letters,
+/// digits, `.`, `_` and `-`, none of them `.` or `..`, and no `-` first (git
+/// would read it as an option).
+pub(crate) fn mirror_directory(backlog: &str) -> Result<String, String> {
+    let trimmed = backlog.trim_end_matches('/');
+    let sound = !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        });
+    if sound {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!(
+            "backlog {backlog:?} is an absolute path or a directory of the source \
+             (letters, digits, `.`, `_` and `-` between slashes, no `..`)"
+        ))
+    }
+}
+
+/// One backlog file's task, `at` naming where it was read.
+fn task_of(text: &str, at: &str) -> Result<Task, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("parse {at}: {error}"))?;
+    let text_field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_string);
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or_else(|| format!("{at} has no id"))?;
+    let prompt = text_field("prompt").ok_or_else(|| format!("{at} has no prompt"))?;
+    Ok(Task {
+        id,
+        title: text_field("title").unwrap_or_else(|| format!("Task {id}")),
+        prompt,
+        kind: ObjectiveKind::parse(&value, at)?,
+        unit: text_field("unit").unwrap_or_default(),
+        // A boolean and nothing else: an absent field is the fleet's,
+        // and `null` is refused like any other non-boolean (a flag that
+        // json tools leave unset is not a statement about the owner).
+        owner_judged: match value.get("owner_judged") {
+            None => false,
+            Some(flag) => flag
+                .as_bool()
+                .ok_or_else(|| format!("{at}: `owner_judged` is not true or false"))?,
+        },
+        model: match value.get("model") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => {
+                let text = raw
+                    .as_str()
+                    .ok_or_else(|| format!("{at}: `model` must be default or cheap"))?;
+                Some(
+                    ModelProfile::parse(text).ok_or_else(|| {
+                        format!("{at}: `model` must be default or cheap, not {text}")
+                    })?,
+                )
+            }
+        },
+        after: match value.get("after") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(after) => after
+                .as_array()
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
+                        .collect::<Option<Vec<u32>>>()
+                })
+                .ok_or_else(|| format!("{at}: `after` is not a list of objective ids"))?,
+        },
+        feature: match value.get("feature") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(feature) => Some(
+                feature
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| format!("{at}: `feature` is a feature id"))?
+                    .to_string(),
+            ),
+        },
+    })
 }
 
 /// One landed objective task, newest first in a list, or a record that
@@ -366,7 +601,7 @@ fn cut(text: &str, chars: usize) -> String {
 
 /// The latest landed value of a recurring objective's metric.
 pub(crate) fn landed_value(task: &Task, landings: &[Landing]) -> Option<f64> {
-    let name = task.metric.as_deref()?;
+    let name = task.kind.metric()?;
     landings
         .iter()
         .filter(|landing| landing.objective == task.id)
@@ -384,7 +619,7 @@ pub(crate) fn is_open(task: &Task, landings: &[Landing]) -> bool {
         .any(|landing| landing.retired && landing.objective == task.id)
     {
         false
-    } else if task.recurring {
+    } else if task.kind.is_recurring() {
         !landed_value(task, landings).is_some_and(|value| task.meets(value))
     } else {
         !landings.iter().any(|landing| landing.objective == task.id)
@@ -401,21 +636,22 @@ pub(crate) fn is_open(task: &Task, landings: &[Landing]) -> bool {
 /// worker can never make such an objective's scenario fail on the base, so
 /// the old verdict (a rejection, the task sent back) left it unable to land
 /// or close.
-pub(crate) fn recurring(mission: &Mission, objective: u32) -> bool {
-    let Some(backlog) = mission
-        .objectives
-        .as_ref()
-        .and_then(|config| config.get("backlog"))
-    else {
-        return false;
-    };
-    let Some(backlog) = backlog.as_str().map(std::path::Path::new) else {
-        return false;
-    };
-    load_backlog(backlog)
-        .ok()
+pub(crate) fn recurring(root: Option<&Path>, mission: &Mission, objective: u32) -> bool {
+    backlog_of(mission, root)
+        .and_then(Result::ok)
+        .and_then(|backlog| backlog.load().ok())
         .and_then(|tasks| tasks.into_iter().find(|task| task.id == objective))
-        .is_some_and(|task| task.recurring)
+        .is_some_and(|task| task.kind.is_recurring())
+}
+
+/// Where `mission`'s backlog is ([`BacklogAt::of`], its mirror under
+/// `root`): `None` when its objectives name no backlog.
+pub(crate) fn backlog_of(
+    mission: &Mission,
+    root: Option<&Path>,
+) -> Option<Result<BacklogAt, String>> {
+    let backlog = mission.objectives.as_ref()?.get("backlog")?.as_str()?;
+    Some(BacklogAt::of(backlog, mission.source.as_deref(), root))
 }
 
 /// Whether the fleet may be given `task`: open, and not the owner's to
@@ -938,24 +1174,21 @@ pub(crate) fn brief(
 ) -> String {
     let mut brief = format!("Objective {}: {}\n\n{}\n", task.id, task.title, task.prompt);
     brief.push_str(STANDING_RULES);
-    if task.recurring
-        && let Some(name) = &task.metric
+    if let ObjectiveKind::Recurring {
+        metric,
+        target,
+        dir,
+    } = &task.kind
     {
         let _ = write!(
             brief,
-            "\nObjective metric: `{name}` ({} is better).",
-            if task.lower_is_better {
-                "lower"
-            } else {
-                "higher"
-            }
+            "\nObjective metric: `{metric}` ({} is better).",
+            dir.word()
         );
         if let Some(value) = current {
             let _ = write!(brief, " Current landed value: {value} {}.", task.unit);
         }
-        if let Some(target) = task.target {
-            let _ = write!(brief, " Target: {target} {}.", task.unit);
-        }
+        let _ = write!(brief, " Target: {target} {}.", task.unit);
         brief.push('\n');
     }
     if let Some(over) = continues {
@@ -1037,6 +1270,7 @@ pub(crate) fn brief(
 /// was assigned.
 pub(crate) fn assign_next(
     store: &PostgresStore,
+    root: Option<&Path>,
     mission: &Mission,
     settled: &BTreeSet<i64>,
 ) -> Result<Vec<i64>, String> {
@@ -1082,11 +1316,9 @@ pub(crate) fn assign_next(
     if free == 0 {
         return Ok(Vec::new());
     }
-    let backlog = config
-        .get("backlog")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "objectives have no backlog".to_string())?;
-    let objectives = load_backlog(Path::new(backlog))?;
+    let objectives = backlog_of(mission, root)
+        .ok_or_else(|| "objectives have no backlog".to_string())??
+        .load()?;
     let landings: Vec<Landing> = serde_json::from_value(
         store
             .objective_landings(mission.id)
@@ -1528,19 +1760,7 @@ mod tests {
     }
 
     fn objective(id: u32, recurring: bool) -> Task {
-        Task {
-            id,
-            title: format!("objective {id}"),
-            prompt: "do it".to_string(),
-            recurring,
-            metric: recurring.then(|| "ingest_total_ns".to_string()),
-            unit: "ns".to_string(),
-            lower_is_better: true,
-            target: recurring.then_some(1100.0),
-            after: Vec::new(),
-            owner_judged: false,
-            model: None,
-        }
+        Task::for_test(id, recurring)
     }
 
     fn landing(objective: u32, metric: Option<&str>) -> Landing {
@@ -2607,20 +2827,23 @@ mod tests {
                 "metric": "made_up_ms", "target": 100, "direction": "lower"}"#,
         )
         .expect("two");
-        assert!(!recurring(&mission, 1), "one-shot");
-        assert!(recurring(&mission, 2), "recurring");
-        assert!(!recurring(&mission, 3), "not in the backlog");
+        assert!(!recurring(None, &mission, 1), "one-shot");
+        assert!(recurring(None, &mission, 2), "recurring");
+        assert!(!recurring(None, &mission, 3), "not in the backlog");
         // A malformed file: the backlog cannot be read at all.
         std::fs::write(dir.join("x.json"), "{\n").expect("malformed");
-        assert!(!recurring(&mission, 2), "malformed backlog");
+        assert!(!recurring(None, &mission, 2), "malformed backlog");
         std::fs::remove_file(dir.join("x.json")).expect("unmalformed");
-        assert!(recurring(&mission, 2), "readable again");
+        assert!(recurring(None, &mission, 2), "readable again");
         // No such directory, and a mission naming no backlog.
-        assert!(!recurring(&at(&dir.join("gone")), 2), "missing backlog");
+        assert!(
+            !recurring(None, &at(&dir.join("gone")), 2),
+            "missing backlog"
+        );
         let none: crate::integrate::Mission =
             serde_json::from_value(json!({"id": 4, "gate": "/g", "accept": "gate"}))
                 .expect("a mission");
-        assert!(!recurring(&none, 2), "no backlog named");
+        assert!(!recurring(None, &none, 2), "no backlog named");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2679,5 +2902,181 @@ mod tests {
                        "by": "lead", "reason": "renumbered to 63"})
             );
         }
+    }
+
+    /// Phase 3: an objective's kind is one sum type. The older backlog
+    /// files (`"recurring": true` with `metric`, `target`, `direction`) and
+    /// the newer `"kind"` read the same; the two together must agree; a
+    /// recurring one without both a metric and a target is refused, and a
+    /// one-shot one's metric fields are not read. `feature` names the
+    /// capability it advances.
+    #[test]
+    fn an_objective_kind_reads_old_and_new_backlog_files_alike() {
+        use super::{Direction, ObjectiveKind, task_of};
+        let kind = |text: &str| task_of(text, "t.json").map(|task| task.kind);
+        let ns = ObjectiveKind::Recurring {
+            metric: "ns".to_string(),
+            target: 900.0,
+            dir: Direction::Lower,
+        };
+        let old = r#"{"id": 1, "prompt": "p", "recurring": true, "metric": "ns", "target": 900}"#;
+        let new = r#"{"id": 1, "prompt": "p", "kind": "recurring", "metric": "ns", "target": 900}"#;
+        let both = r#"{"id": 1, "prompt": "p", "kind": "recurring", "recurring": true,
+                       "metric": "ns", "target": 900, "direction": "lower"}"#;
+        for text in [old, new, both] {
+            assert_eq!(kind(text), Ok(ns.clone()), "{text}");
+        }
+        assert_eq!(
+            kind(
+                r#"{"id": 1, "prompt": "p", "recurring": true, "metric": "rps", "target": 5,
+                     "direction": "higher"}"#
+            ),
+            Ok(ObjectiveKind::Recurring {
+                metric: "rps".to_string(),
+                target: 5.0,
+                dir: Direction::Higher
+            })
+        );
+        for one_shot in [
+            r#"{"id": 1, "prompt": "p"}"#,
+            r#"{"id": 1, "prompt": "p", "recurring": false, "metric": "ns", "target": 1}"#,
+            r#"{"id": 1, "prompt": "p", "kind": "one_shot"}"#,
+            r#"{"id": 1, "prompt": "p", "kind": "one-shot", "recurring": null}"#,
+        ] {
+            assert_eq!(kind(one_shot), Ok(ObjectiveKind::OneShot), "{one_shot}");
+        }
+        for refused in [
+            r#"{"id": 1, "prompt": "p", "kind": "recurring", "metric": "ns"}"#,
+            r#"{"id": 1, "prompt": "p", "kind": "recurring", "recurring": false,
+                "metric": "ns", "target": 1}"#,
+            r#"{"id": 1, "prompt": "p", "kind": "sometimes"}"#,
+            r#"{"id": 1, "prompt": "p", "recurring": "yes"}"#,
+        ] {
+            assert!(kind(refused).is_err(), "{refused}");
+        }
+        let task = task_of(old, "t.json").expect("a task");
+        assert!(task.kind.is_recurring());
+        assert!(task.meets(900.0) && task.meets(10.0) && !task.meets(901.0));
+        assert_eq!(task.kind.metric(), Some("ns"));
+        assert_eq!(task.feature, None);
+        let planned = task_of(
+            r#"{"id": 2, "prompt": "p", "feature": "cap-engine", "after": [1]}"#,
+            "t.json",
+        )
+        .expect("a planned task");
+        assert_eq!(planned.feature.as_deref(), Some("cap-engine"));
+        assert_eq!(planned.after, [1]);
+        assert!(!planned.meets(0.0), "a one-shot objective has no target");
+        assert!(task_of(r#"{"id": 2, "prompt": "p", "feature": 7}"#, "t.json").is_err());
+    }
+
+    /// Phase 3: an absolute backlog is a directory on this host; a relative
+    /// one is a directory of the source's main in its mirror under the
+    /// root, and needs a source and a sound path.
+    #[test]
+    fn a_relative_backlog_is_read_from_the_sources_mirror() {
+        use super::{BacklogAt, mirror_directory};
+        let root = Path::new("/srv/spawn-root");
+        assert_eq!(
+            BacklogAt::of("/srv/acme/rsi/backlog", Some("/srv/acme"), Some(root)),
+            Ok(BacklogAt::Disk(
+                Path::new("/srv/acme/rsi/backlog").to_path_buf()
+            ))
+        );
+        assert_eq!(
+            BacklogAt::of("rsi/backlog/core/", Some("/srv/acme"), Some(root)),
+            Ok(BacklogAt::Mirror {
+                mirror: crate::sources::mirror_path(root, Some("/srv/acme")).expect("a mirror"),
+                directory: "rsi/backlog/core".to_string(),
+            })
+        );
+        assert!(
+            BacklogAt::of("rsi/backlog/core", None, Some(root)).is_err(),
+            "no source"
+        );
+        for unsound in ["../x", "rsi/../x", "./rsi", "rsi//x", "-rsi", "rsi/b c", ""] {
+            assert!(mirror_directory(unsound).is_err(), "{unsound:?}");
+        }
+        assert_eq!(
+            mirror_directory("rsi/backlog/web-ui/"),
+            Ok("rsi/backlog/web-ui".to_string())
+        );
+    }
+
+    /// A mirror-backed backlog reads every `*.json` directly in its
+    /// directory at main, by id, through git (never a checkout): files
+    /// elsewhere, other names and directories are not objectives, and a
+    /// directory main does not hold yet is an empty backlog. `recurring`
+    /// reads the mission's mirror under the integrator's root.
+    #[test]
+    fn a_mirror_backlog_is_read_at_main() {
+        use super::BacklogAt;
+        use crate::sources::test_git;
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-mirror-backlog-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("acme");
+        let backlog = work.join("rsi/backlog/core");
+        std::fs::create_dir_all(backlog.join("drafts")).expect("the backlog");
+        std::fs::write(
+            backlog.join("002.json"),
+            r#"{"id": 2, "title": "Two", "prompt": "Faster.", "kind": "recurring",
+                "metric": "made_up_ms", "target": 100, "feature": "cap-engine"}"#,
+        )
+        .expect("two");
+        std::fs::write(
+            backlog.join("001.json"),
+            r#"{"id": 1, "title": "One", "prompt": "Do it."}"#,
+        )
+        .expect("one");
+        std::fs::write(backlog.join("notes.txt"), "not an objective").expect("notes");
+        std::fs::write(backlog.join("drafts/003.json"), "{").expect("a draft");
+        let path = work.display().to_string();
+        test_git(&["init", "-q", "-b", "main", &path]).expect("init");
+        test_git(&["-C", &path, "add", "-A"]).expect("add");
+        test_git(&["-C", &path, "commit", "-q", "-m", "backlog"]).expect("commit");
+        // Not committed: main does not hold it.
+        std::fs::write(backlog.join("004.json"), "{").expect("uncommitted");
+        let root = dir.join("root");
+        let mirror =
+            crate::sources::mirror_path(&root, Some(path.as_str())).expect("the mirror's path");
+        std::fs::create_dir_all(mirror.parent().expect("sources")).expect(".sources");
+        test_git(&[
+            "clone",
+            "-q",
+            "--bare",
+            &path,
+            &mirror.display().to_string(),
+        ])
+        .expect("a mirror");
+        let at = |directory: &str| BacklogAt::Mirror {
+            mirror: mirror.clone(),
+            directory: directory.to_string(),
+        };
+        let tasks = at("rsi/backlog/core").load().expect("the backlog");
+        let read: Vec<(u32, bool, Option<&str>)> = tasks
+            .iter()
+            .map(|task| (task.id, task.kind.is_recurring(), task.feature.as_deref()))
+            .collect();
+        assert_eq!(read, [(1, false, None), (2, true, Some("cap-engine"))]);
+        assert!(at("rsi/backlog/web").load().expect("none yet").is_empty());
+        let mission: crate::integrate::Mission = serde_json::from_value(json!({
+            "id": 4, "gate": "/g", "accept": "gate", "source": path,
+            "objectives": {"backlog": "rsi/backlog/core", "resident": "acme_core"},
+        }))
+        .expect("a mission");
+        assert!(!recurring(Some(root.as_path()), &mission, 1), "one-shot");
+        assert!(
+            recurring(Some(root.as_path()), &mission, 2),
+            "recurring, read at main"
+        );
+        assert!(
+            !recurring(Some(dir.join("elsewhere").as_path()), &mission, 2),
+            "no mirror there"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

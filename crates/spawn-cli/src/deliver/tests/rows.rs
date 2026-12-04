@@ -20,11 +20,64 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
                          "reassigned_to_session": null, "restart": null,
                          "reissued_attempts": null, "mission_text": "m", "gated": false,
                          "mission_state": "open", "mission_halted": false,
-                         "charter": null, "resident": null, "reassign_from_job": null});
+                         "charter": null, "resident": null, "reassign_from_job": null,
+                         "placement": "local"});
     for (key, value) in fields.as_object().expect("fields") {
         row[key] = value.clone();
     }
     serde_json::from_value(row).expect("a delivery row reads")
+}
+
+/// Phase 3: a task its mission places on a node (`objectives.placement`
+/// `remote`) is a node's work from its first delivery, so nothing here
+/// delivers it, restarts it, holds a session in flight for it, retires a
+/// worker for it or re-issues a delivery of it; the same task placed here
+/// is delivered and restarted.
+#[test]
+fn a_task_placed_on_a_node_is_delivered_nothing_here() {
+    let placed = delivery_row(&json!({"placement": "remote"}));
+    let here = delivery_row(&json!({}));
+    assert!(placed.is_a_nodes_work() && !here.is_a_nodes_work());
+    assert!(!placed.reissuable() && here.reissuable());
+    assert!(
+        super::orders(&super::work(vec![placed]), &[]).is_empty(),
+        "nothing here delivers a task placed on a node"
+    );
+    assert!(
+        !super::orders(&super::work(vec![here]), &[]).is_empty(),
+        "the same task placed here is delivered"
+    );
+    // Delivered: its session here runs none of it, so nothing waits on it
+    // and its restart stops and resumes nothing here.
+    let mut facts = super::worker(true, false);
+    facts.session_id = "session_worker_task_9".to_string();
+    facts.agent_id = "agent_worker_task_9".to_string();
+    let restart = json!({"n": 1, "execution_id": "exec_3", "by": "owner", "reason": "stuck"});
+    let working = super::work(vec![delivery_row(
+        &json!({"state": "delivered", "placement": "remote", "restart": restart}),
+    )]);
+    assert!(
+        working.in_flight().is_empty(),
+        "no session here is in flight"
+    );
+    assert!(working.serves_a_node("session_worker_task_9"));
+    assert!(
+        super::orders(&working, &[facts.clone()]).is_empty(),
+        "a restart of a node's work stops nothing here"
+    );
+    let working_here = super::work(vec![delivery_row(
+        &json!({"state": "delivered", "restart": restart}),
+    )]);
+    assert_eq!(working_here.in_flight().len(), 1);
+    assert!(
+        !super::orders(&working_here, &[facts]).is_empty(),
+        "the same restart here stops the worker"
+    );
+    // Finished: a worker here is retired only for work done here.
+    assert!(
+        !delivery_row(&json!({"state": "landed", "placement": "remote"})).retires_its_worker_here()
+    );
+    assert!(delivery_row(&json!({"state": "landed"})).retires_its_worker_here());
 }
 
 /// AR-5C: a task reassigned from a node's work waits for no worker here,

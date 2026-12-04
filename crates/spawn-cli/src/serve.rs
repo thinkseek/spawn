@@ -207,8 +207,8 @@ use spawn_core::tui::{TerminalAddress, TuiAction};
 use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
 
 use crate::objectives::{
-    Landing, Outcome, Task, attempts, choose, holds, landed_value, load_backlog, metric_lines,
-    overruns,
+    BacklogAt, Direction, Landing, Outcome, Task, attempts, choose, holds, landed_value,
+    load_backlog, metric_lines, overruns,
 };
 use crate::{Flags, env_or, env_value};
 use input_cache::{Freshness, TtlCache};
@@ -6318,6 +6318,13 @@ fn v1_node_json(
         "lost": v1_node_is_lost(node, now, lost_after_ms),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
+        // Why a beating node still takes no grant: its own beat's state,
+        // its readiness, and whether it holds the spec it was given. A
+        // reader of the list counts live capacity by these, as the
+        // supervisor's capacity section does ([`v1_takes_grants`]).
+        "beat_state": node.beat_state,
+        "unready_reasons": node.unready_reasons,
+        "spec_matched": node.spec_matched,
         "spec_sha256": node.spec_sha256,
         "warm_bases": node.warm_bases,
         "power": node.power,
@@ -6339,6 +6346,25 @@ fn v1_node_json(
         "mem_used_bytes": hw.mem_used_bytes,
         "mem_used_pct": hw.mem_used_pct,
     })
+}
+
+/// Whether an enrolled v1 node takes grants now: the rule the
+/// supervisor's capacity section reads a node by (`crate::supervise`'s
+/// `NodeHealth::Active`). Beating is not enough: a node drained, degraded,
+/// whose own beat says `draining`, that gives an unready reason, or that
+/// owes a new spec, is granted nothing, so the merged list never calls it
+/// `live` and nothing is scheduled on it (`nodes::power::schedulable`).
+fn v1_takes_grants(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> bool {
+    node.status == spawn_postgres::NodeStatus::Active
+        && !v1_node_is_lost(node, now, lost_after_ms)
+        && !node.drained
+        && !node.degraded
+        && node
+            .beat_state
+            .as_deref()
+            .is_some_and(|state| state != "draining")
+        && node.unready_reasons.is_empty()
+        && node.spec_matched
 }
 
 fn merge_nodes_with_v1(
@@ -6367,10 +6393,7 @@ fn merge_nodes_with_v1(
                     let mut obj = v1_node_json(node, now, lost_after_ms, release);
                     let mapped = if node.drained {
                         "drained"
-                    } else if node.status == spawn_postgres::NodeStatus::Active
-                        && !v1_node_is_lost(node, now, lost_after_ms)
-                        && !node.degraded
-                    {
+                    } else if v1_takes_grants(node, now, lost_after_ms) {
                         "live"
                     } else {
                         original_state.as_str()
@@ -6417,7 +6440,12 @@ fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, S
 /// `power` (null without a battery or AC sensor) and the low-battery soft drain
 /// at `SPAWN_NODE_LOW_BATTERY_PCT` (issue #91, crate nodes/power.rs):
 /// `low_battery_drain`, `effective_drained` and `schedulable`, which leave
-/// its `state` and the owner's drain as they are.
+/// its `state` and the owner's drain as they are. An enrolled v1 node also
+/// carries why a beating node still takes no grant: its last beat's
+/// `beat_state` and `unready_reasons`, and `spec_matched` (false while it
+/// owes a new spec). `schedulable` is false for every one of them
+/// ([`v1_takes_grants`]), and Home counts such a node degraded, never
+/// live.
 fn nodes() -> Result<Value, String> {
     let store = open_store()?;
     Ok(json!({ "nodes": merged_nodes(&store)? }))
@@ -7546,6 +7574,7 @@ fn with_activity(board: &mut Value, activity: &Value) {
 ///       "metric": "ingest_total_ns" | null, "unit": "ns",
 ///       "direction": "lower" | "higher", "target": 1100 | null,
 ///       "owner_judged": false,            // the owner judges it, not the fleet
+///       "feature": "cap-engine" | null,   // the FeatureMap capability it advances
 ///       "status": "open" | "solved" | "met" | "owner",   // "solved" by a landing
 ///                                         // or by an objective.solved record
 ///       "solved_on_base": {"event": 109278, "task": 201, "base": "<commit>",
@@ -7665,6 +7694,14 @@ fn resolve_mission_backlog(
     bool,
     Option<String>,
 ) {
+    // A relative backlog is a directory of the source's main, read from
+    // its mirror (`spawn project up`): no host directory to fall back to.
+    if !Path::new(path).is_absolute() {
+        return match BacklogAt::of(path, mission_source(mission), None).and_then(|at| at.load()) {
+            Ok(objectives) => (objectives, Some(path.to_string()), None, false, None),
+            Err(error) => (Vec::new(), Some(path.to_string()), Some(error), false, None),
+        };
+    }
     resolve_mission_backlog_with(
         mission,
         path,
@@ -7707,11 +7744,32 @@ fn resolve_mission_backlog_with(
     }
 }
 
+/// The first source a mission row names (`sources`), if any.
+fn mission_source(mission: &Value) -> Option<&str> {
+    mission["sources"]
+        .as_array()
+        .and_then(|sources| sources.first())
+        .and_then(Value::as_str)
+}
+
+/// The mirror a mission row's backlog is read from, when its backlog is a
+/// directory of the source's main ([`BacklogAt::Mirror`]): the feature map
+/// reads the mission's registry from the same mirror.
+fn backlog_mirror(mission: &Value, backlog: &str) -> Option<String> {
+    match BacklogAt::of(backlog, mission_source(mission), None) {
+        Ok(BacklogAt::Mirror { mirror, .. }) => Some(mirror.display().to_string()),
+        Ok(BacklogAt::Disk(_)) | Err(_) => None,
+    }
+}
+
 pub(crate) fn with_objectives(mut mission: Value) -> Value {
     let configured_backlog = mission
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let mirror = configured_backlog
+        .as_deref()
+        .and_then(|backlog| backlog_mirror(&mission, backlog));
     let features_file = mission
         .pointer("/objectives/features")
         .and_then(Value::as_str)
@@ -7777,6 +7835,9 @@ pub(crate) fn with_objectives(mut mission: Value) -> Value {
             );
         }
         fields.insert("features_file".to_string(), json!(features_file));
+        if let Some(mirror) = mirror {
+            fields.insert("backlog_mirror".to_string(), json!(mirror));
+        }
         fields.insert("next_objective".to_string(), json!(next));
         fields.insert("objectives".to_string(), Value::Array(rows));
     }
@@ -7911,7 +7972,7 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
         // The owner's, not the fleet's: it is never assigned, and
         // `next_objective` below (which reads status "open") never names it.
         "owner"
-    } else if objective.recurring {
+    } else if objective.kind.is_recurring() {
         if current.is_some_and(|value| objective.meets(value)) {
             "met"
         } else {
@@ -7929,8 +7990,8 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
             let line = task["metric"].as_str();
             let metric = line.and_then(|line| {
                 let mut metrics = metric_lines(line);
-                match &objective.metric {
-                    Some(name) => metrics.into_iter().find(|metric| &metric.name == name),
+                match objective.kind.metric() {
+                    Some(name) => metrics.into_iter().find(|metric| metric.name == name),
                     None => metrics.pop(),
                 }
             });
@@ -7947,11 +8008,12 @@ fn objective_json(objective: &Task, tasks: &[Value], solved: Option<&Value>) -> 
         "id": objective.id,
         "title": objective.title,
         "prompt": objective.prompt,
-        "recurring": objective.recurring,
-        "metric": objective.metric,
+        "recurring": objective.kind.is_recurring(),
+        "metric": objective.kind.metric(),
         "unit": objective.unit,
-        "direction": if objective.lower_is_better { "lower" } else { "higher" },
-        "target": objective.target,
+        "direction": objective.kind.direction().map_or("lower", Direction::word),
+        "target": objective.kind.target(),
+        "feature": objective.feature,
         "owner_judged": objective.owner_judged,
         "status": status,
         "current": current,
@@ -8047,16 +8109,18 @@ fn rsi_objective(rest: &str) -> Result<Value, String> {
 /// Objective `objective` of mission `mission` among the open objective
 /// `missions`, with its whole prompt, from the mission's backlog.
 fn objective_prompt(missions: &Value, mission: i64, objective: u32) -> Result<Value, String> {
-    let backlog = missions
+    let row = missions
         .as_array()
         .into_iter()
         .flatten()
         .find(|row| row["id"].as_i64() == Some(mission))
-        .ok_or_else(|| format!("mission {mission} is not an open objective mission"))?
+        .ok_or_else(|| format!("mission {mission} is not an open objective mission"))?;
+    let backlog = row
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("mission {mission} names no backlog"))?;
-    let found = load_backlog(Path::new(backlog))?
+    let found = BacklogAt::of(backlog, mission_source(row), None)?
+        .load()?
         .into_iter()
         .find(|task| task.id == objective)
         .ok_or_else(|| format!("objective {objective} is not in mission {mission}'s backlog"))?;
@@ -11003,19 +11067,7 @@ mod tests {
     }
 
     fn objective(id: u32, recurring: bool) -> Task {
-        Task {
-            id,
-            title: format!("objective {id}"),
-            prompt: "do it".to_string(),
-            recurring,
-            metric: recurring.then(|| "ingest_total_ns".to_string()),
-            unit: "ns".to_string(),
-            lower_is_better: true,
-            target: recurring.then_some(1100.0),
-            after: Vec::new(),
-            owner_judged: false,
-            model: None,
-        }
+        Task::for_test(id, recurring)
     }
 
     fn task(

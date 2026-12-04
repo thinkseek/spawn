@@ -115,7 +115,7 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
             let task = work.tasks.iter().find(|task| {
                 task.session_id == worker.session_id
                     && task.state == TaskState::Delivered
-                    && task.remote_job.is_none()
+                    && !task.is_a_nodes_work()
             });
             orders.push(Order {
                 agent_id: worker.agent_id.clone(),

@@ -4,7 +4,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{derive, facts_of, mission, parse_mapping, read_mapping};
+use super::{
+    Declared, derive, facts_of, mission, parse_mapping, parse_mapping_declared, read_mapping,
+};
 
 /// A `schema_version: 1` registry: nodes carry `provenance`, a parent and
 /// its child may share an objective, and every provenance list becomes a
@@ -350,4 +352,100 @@ fn portable_registry_rebinds_single_mission_and_accepts_bare_objectives() {
     let multi_m4 = parse_mapping(&multi, 4).expect("multi-mission read on 4");
     assert_eq!(multi_m4[0].objectives, vec![1]);
     assert_eq!(multi_m4[0].sources[1].reference, "external-objective:5/003");
+}
+
+/// Phase 3: a backlog objective names the capability it advances
+/// (`feature`), so a capability the registry gives no numeric provenance
+/// is still bound to it, with the objective's title, and that objective's
+/// records decide the capability's state.
+#[test]
+fn an_objective_that_names_its_capability_binds_it_and_decides_its_state() {
+    let registry = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-engine", "title": "Engine", "kind": "capability",
+             "summary": "runs the work", "provenance": {"commits": ["a".repeat(40)]}}
+        ]
+    });
+    let unmapped =
+        parse_mapping_declared(&registry, 4, &Declared::none()).expect("a registry reads");
+    assert!(
+        unmapped[0].objectives.is_empty(),
+        "nothing binds it without an objective naming it"
+    );
+    let objectives = json!([
+        {"id": 7, "title": "Make the engine run", "status": "open", "landings": [],
+         "solved_on_base": null, "feature": "cap-engine"}
+    ]);
+    let declared = Declared::of(&objectives);
+    let specs = parse_mapping_declared(&registry, 4, &declared).expect("a registry reads");
+    assert_eq!(specs[0].objectives, vec![7]);
+    let native: Vec<(&str, Option<&str>)> = specs[0]
+        .sources
+        .iter()
+        .filter(|source| source.kind == "objective")
+        .map(|source| (source.reference.as_str(), source.title.as_deref()))
+        .collect();
+    assert_eq!(
+        native,
+        [("objective:4/007", Some("Make the engine run"))],
+        "{:?}",
+        specs[0].sources
+    );
+    // Its state is that objective's records: planned until it lands.
+    let mut owner = mission();
+    owner["objectives"] = objectives;
+    let planned = derive(&specs[0], &owner, &facts_of(&[], &[], &[], &[]));
+    assert_eq!(planned["state"], "planned");
+    let landings = vec![
+        json!({"mission": 4, "objective": 7, "task": 70, "landed_ms": 100,
+                               "event": 102, "brief": ""}),
+    ];
+    let landed = derive(&specs[0], &owner, &facts_of(&landings, &[], &[], &[]));
+    assert_eq!(landed["state"], "implemented", "{landed}");
+}
+
+/// Phase 3: while a mission's objectives name their capabilities, the
+/// registry's numeric provenance is read strictly. A historical
+/// `"<mission>/<n>"` of another mission stays an `external-objective`
+/// link instead of being rebound onto this mission, and a claim on an
+/// objective that names another capability counts for nothing.
+#[test]
+fn a_declared_objective_stops_a_historical_prefix_from_being_rebound() {
+    let registry = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-engine", "title": "Engine", "kind": "capability",
+             "provenance": {"objectives": ["4/1"]}},
+            {"id": "cap-store", "title": "Store", "kind": "capability"}
+        ]
+    });
+    // With nothing declared, the one historical prefix is rebound onto 12.
+    let rebound =
+        parse_mapping_declared(&registry, 12, &Declared::none()).expect("a registry reads");
+    assert_eq!(rebound[0].objectives, vec![1]);
+    assert_eq!(rebound[0].sources[0].reference, "objective:12/001");
+    // Mission 12's objective 1 names another capability: the historical
+    // reference is a link, and claims nothing of this mission.
+    let declared = Declared::of(&json!([
+        {"id": 1, "title": "Keep the store", "feature": "cap-store"}
+    ]));
+    let specs = parse_mapping_declared(&registry, 12, &declared).expect("a registry reads");
+    assert!(specs[0].objectives.is_empty(), "{:?}", specs[0].sources);
+    assert_eq!(specs[0].sources[0].reference, "external-objective:4/1");
+    assert_eq!(specs[1].objectives, vec![1]);
+    assert_eq!(specs[1].sources[0].reference, "objective:12/001");
+    // A bare claim on an objective that names another capability is none.
+    let bare = json!({
+        "schema_version": 1,
+        "features": [
+            {"id": "cap-engine", "title": "Engine", "kind": "capability",
+             "provenance": {"objectives": ["001"]}},
+            {"id": "cap-store", "title": "Store", "kind": "capability"}
+        ]
+    });
+    let specs = parse_mapping_declared(&bare, 12, &declared).expect("a registry reads");
+    assert!(specs[0].objectives.is_empty(), "{:?}", specs[0].sources);
+    assert!(specs[0].sources.is_empty(), "{:?}", specs[0].sources);
+    assert_eq!(specs[1].objectives, vec![1]);
 }

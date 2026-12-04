@@ -187,7 +187,7 @@ impl Work {
     pub(crate) fn in_flight(&self) -> BTreeSet<&str> {
         self.tasks
             .iter()
-            .filter(|task| task.state == TaskState::Delivered && task.remote_job.is_none())
+            .filter(|task| task.state == TaskState::Delivered && !task.is_a_nodes_work())
             .map(|task| task.session_id.as_str())
             .collect()
     }
@@ -199,7 +199,7 @@ impl Work {
         self.tasks.iter().any(|task| {
             task.session_id == session
                 && task.state == TaskState::Delivered
-                && task.remote_job.is_some()
+                && task.is_a_nodes_work()
         })
     }
 

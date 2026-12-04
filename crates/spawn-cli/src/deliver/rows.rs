@@ -130,6 +130,23 @@ pub(crate) struct TaskRow {
     /// replacement waits for none ([`reassign_held`](super::orders::reassign_held)).
     #[serde(default)]
     pub(crate) reassign_from_job: Option<String>,
+    /// Where its mission places its work ([`TaskPlacement`], Phase 3).
+    #[serde(default)]
+    pub(crate) placement: TaskPlacement,
+}
+
+/// Where a task's mission places its work (`objectives.placement`, Phase
+/// 3; `DELIVERY_TASKS` gives it as `placement`). `Remote` says its
+/// **first** delivery is a node's, unlike [`TaskRow::remote_job`], which
+/// says a delivery already went to one ([`TaskRow::is_a_nodes_work`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskPlacement {
+    /// A terminal on this host does its work.
+    #[default]
+    Local,
+    /// A node does its work, from its first delivery.
+    Remote,
 }
 
 /// A resident of the roster (objective 239): its state and pool.
@@ -236,16 +253,27 @@ impl TaskRow {
             || (self.state == TaskState::Accepted && !self.gated)
     }
 
+    /// A node does this task's work, not a session here: its mission
+    /// places it on one ([`TaskPlacement::Remote`], Phase 3), or a
+    /// delivery of it already went to one ([`Self::remote_job`], AR-5C).
+    /// Nothing here delivers it, restarts it, resumes it, collects its
+    /// report or retires a worker for it.
+    pub(crate) fn is_a_nodes_work(&self) -> bool {
+        self.placement == TaskPlacement::Remote || self.remote_job.is_some()
+    }
+
     /// A finished ephemeral task whose worker here is retired (stopped):
-    /// one delivered to a node (AR-5C) had none here doing it.
+    /// one a node worked had none here doing it.
     pub(super) fn retires_its_worker_here(&self) -> bool {
-        self.is_finished() && self.kind == "ephemeral" && self.remote_job.is_none()
+        self.is_finished() && self.kind == "ephemeral" && !self.is_a_nodes_work()
     }
 
     /// A spent delivery of this task is re-issued, not escalated: its first
     /// delivery (assigned, never sent back), and it is no re-issue itself.
+    /// A task placed on a node has no delivery here to spend.
     pub(super) fn reissuable(&self) -> bool {
         self.state == TaskState::Assigned
+            && self.placement == TaskPlacement::Local
             && self.revisions == 0
             && matches!(
                 self.predecessor(),
