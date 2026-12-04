@@ -628,7 +628,6 @@
         "crates/spawn-cli/src/config.rs",
         "crates/spawn-cli/src/runtime.rs",
         "crates/spawn-core/Cargo.toml",
-        "crates/spawn-core/build.rs",
         "crates/spawn-core/src/agent_events.rs",
         "crates/spawn-core/src/agent_queue.rs",
         "crates/spawn-core/src/bridge/abandoned.rs",
