@@ -916,9 +916,9 @@ fn assert_shared_child_and_duplicate_parent_refused() {
 
     let mut children = Vec::new();
     let mut digests = Vec::new();
-    for idx in 0..6 {
+    for idx in 0_i64..6 {
         let child = scoped_contract(
-            720 + i64::try_from(idx).expect("small index"),
+            720 + idx,
             base_leaf.anchor.clone(),
             LeasePath::File(path(&format!("crates/spawn-core/src/part_{idx}.rs"))),
         );
@@ -1246,6 +1246,7 @@ fn principal_identity_rejects_invisible_control_case_and_homoglyph_spoofs() {
 fn adr013_scanner_blocks_lexical_evasions_and_preserves_legitimate_code() {
     assert_rust_lexical_evasions_and_safe_constructs();
     assert_shell_ts_go_py_lexical_evasions();
+    assert_r2_residual_scanner_evasions_and_controls();
 }
 
 fn assert_rust_lexical_evasions_and_safe_constructs() {
@@ -1378,5 +1379,63 @@ fn assert_shell_ts_go_py_lexical_evasions() {
         )
         .as_deref(),
         Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+}
+
+fn assert_r2_residual_scanner_evasions_and_controls() {
+    let sh = path("scripts/deploy.sh");
+    for heredoc in [
+        "cat <<'EOF'\n# SPAWN_GATE_TEST_PG_FAIL\nEOF\n",
+        "cat <<EOF\n# SPAWN_GATE_TEST_PG_FAIL\nEOF\n",
+        "cat <<-EOF\n\t# SPAWN_GATE_TEST_PG_FAIL\n\tEOF\n# safe trailing\n",
+    ] {
+        assert_eq!(
+            find_test_env_in_production(&sh, heredoc).as_deref(),
+            Some("SPAWN_GATE_TEST_PG_FAIL")
+        );
+    }
+    assert_eq!(
+        find_test_env_in_production(
+            &sh,
+            "cat <<'EOF'\nharmless\nEOF\n# SPAWN_GATE_TEST_PG_FAIL\n"
+        ),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(&sh, "x=$(( 1 << 2 )) # SPAWN_GATE_TEST_PG_FAIL\n"),
+        None
+    );
+
+    let ts = path("web/src/app.ts");
+    for evasion in [
+        "const s = `x${`https://e//y`}z`; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+        "const s = `a${ { k: `https://e//y` }.k }b`; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+        "const re = /^https?:\\/\\//; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+        "if (ok) /^https?:\\/\\//; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+        "const x = 1\n/^https?:\\/\\//; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+        "const re = /https:\\/[/]\\//g; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n",
+    ] {
+        assert_eq!(
+            find_test_env_in_production(&ts, evasion).as_deref(),
+            Some("SPAWN_GATE_TEST_PG_FAIL"),
+            "failed on TS case: {evasion}"
+        );
+    }
+    assert_eq!(
+        find_test_env_in_production(&ts, "const x = a / b; // SPAWN_GATE_TEST_PG_FAIL\n"),
+        None
+    );
+    assert_eq!(
+        find_test_env_in_production(&ts, "const x = foo(a) / b // SPAWN_GATE_TEST_PG_FAIL\n"),
+        None
+    );
+
+    let rs = path("crates/spawn-core/src/lib.rs");
+    assert_eq!(
+        find_test_env_in_production(
+            &rs,
+            "#[cfg(all(test, unix))]\nmod t { const K: &str = \"SPAWN_GATE_TEST_PG_FAIL\"; }\npub fn ok() {}\n"
+        ),
+        None
     );
 }

@@ -25,7 +25,7 @@
 //! - fail-closed `ADR-013` static hygiene (`SPAWN_*_TEST*` env tokens forbidden
 //!   in non-test production sources).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -1005,8 +1005,12 @@ pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<Str
             let prod = strip_shell_comments(content);
             first_test_env_token(&prod)
         }
-        Some("ts" | "tsx" | "js" | "mjs" | "go") => {
-            let prod = strip_c_style_comments(content, ext.as_deref() != Some("go"));
+        Some("ts" | "tsx" | "js" | "mjs") => {
+            let prod = strip_js_comments(content);
+            first_test_env_token(&prod)
+        }
+        Some("go") => {
+            let prod = strip_go_comments(content);
             first_test_env_token(&prod)
         }
         Some("py") => {
@@ -1526,71 +1530,199 @@ fn shell_comment_boundary(bytes: &[u8], idx: usize) -> bool {
         )
 }
 
+#[derive(Default)]
+struct ShellState {
+    in_single: bool,
+    ansi_c_single: bool,
+    in_double: bool,
+    in_backtick: bool,
+    escaped: bool,
+    param_brace_depth: usize,
+    arith_depth: usize,
+}
+
+impl ShellState {
+    fn consume_quoted_byte(&mut self, b: u8) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return true;
+        }
+        if self.in_single {
+            if self.ansi_c_single && b == b'\\' {
+                self.escaped = true;
+            } else if b == b'\'' {
+                self.in_single = false;
+                self.ansi_c_single = false;
+            }
+            return true;
+        }
+        if b == b'\\' {
+            self.escaped = true;
+            return true;
+        }
+        if self.in_double {
+            if b == b'"' {
+                self.in_double = false;
+            }
+            return true;
+        }
+        if self.in_backtick {
+            if b == b'`' {
+                self.in_backtick = false;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn parse_shell_heredoc(bytes: &[u8], mut i: usize) -> Option<(String, bool, usize)> {
+    let mut strip_tabs = false;
+    if bytes.get(i) == Some(&b'-') {
+        strip_tabs = true;
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    let mut delim = Vec::new();
+    let start = i;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(
+            b,
+            b'\n' | b'\r' | b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        ) {
+            break;
+        }
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    delim.push(bytes[i]);
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'\'') {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    delim.push(bytes[i]);
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'"') {
+                    i += 1;
+                }
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                delim.push(bytes[i]);
+                i += 1;
+            }
+            _ => {
+                delim.push(b);
+                i += 1;
+            }
+        }
+    }
+    if i == start && delim.is_empty() {
+        return None;
+    }
+    String::from_utf8(delim)
+        .ok()
+        .map(|word| (word, strip_tabs, i))
+}
+
+fn consume_shell_heredocs(
+    bytes: &[u8],
+    mut idx: usize,
+    pending: &mut VecDeque<(String, bool)>,
+) -> usize {
+    while let Some((delim, strip_tabs)) = pending.pop_front() {
+        while idx < bytes.len() {
+            let line_start = idx;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            let line_end = idx;
+            if idx < bytes.len() && bytes[idx] == b'\n' {
+                idx += 1;
+            }
+            let mut trimmed = &bytes[line_start..line_end];
+            trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+            if strip_tabs {
+                while let Some(rest) = trimmed.strip_prefix(b"\t") {
+                    trimmed = rest;
+                }
+            }
+            if trimmed == delim.as_bytes() {
+                break;
+            }
+        }
+    }
+    idx
+}
+
 fn strip_shell_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
-    let mut in_single = false;
-    let mut ansi_c_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    let mut param_brace_depth: usize = 0;
-    let mut escaped = false;
+    let mut state = ShellState::default();
+    let mut pending_heredocs: VecDeque<(String, bool)> = VecDeque::new();
     let mut last_kept = 0usize;
     let mut idx = 0usize;
 
     while idx < bytes.len() {
         let b = bytes[idx];
-        if escaped {
-            escaped = false;
-            idx += 1;
-            continue;
-        }
-        if in_single {
-            if ansi_c_single && b == b'\\' {
-                escaped = true;
-            } else if b == b'\'' {
-                in_single = false;
-                ansi_c_single = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            idx += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if in_backtick {
-            if b == b'`' {
-                in_backtick = false;
-            }
+        if state.consume_quoted_byte(b) {
             idx += 1;
             continue;
         }
         match b {
+            b'\n' if !pending_heredocs.is_empty() => {
+                idx = consume_shell_heredocs(bytes, idx + 1, &mut pending_heredocs);
+                continue;
+            }
             b'$' if bytes.get(idx + 1) == Some(&b'\'') => {
-                in_single = true;
-                ansi_c_single = true;
+                state.in_single = true;
+                state.ansi_c_single = true;
                 idx += 2;
+                continue;
+            }
+            b'$' if bytes[idx..].starts_with(b"$((") => {
+                state.arith_depth += 1;
+                idx += 3;
                 continue;
             }
             b'$' if bytes.get(idx + 1) == Some(&b'{') => {
-                param_brace_depth += 1;
+                state.param_brace_depth += 1;
                 idx += 2;
                 continue;
             }
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'`' => in_backtick = true,
-            b'}' => param_brace_depth = param_brace_depth.saturating_sub(1),
-            b'#' if param_brace_depth == 0 && shell_comment_boundary(bytes, idx) => {
+            b')' if state.arith_depth > 0 && bytes[idx..].starts_with(b"))") => {
+                state.arith_depth -= 1;
+                idx += 2;
+                continue;
+            }
+            b'\'' => state.in_single = true,
+            b'"' => state.in_double = true,
+            b'`' => state.in_backtick = true,
+            b'}' => state.param_brace_depth = state.param_brace_depth.saturating_sub(1),
+            b'<' if state.arith_depth == 0
+                && bytes[idx..].starts_with(b"<<")
+                && bytes.get(idx + 2) != Some(&b'<') =>
+            {
+                if let Some((delim, strip_tabs, next_idx)) = parse_shell_heredoc(bytes, idx + 2) {
+                    pending_heredocs.push_back((delim, strip_tabs));
+                    idx = next_idx;
+                    continue;
+                }
+            }
+            b'#' if state.param_brace_depth == 0 && shell_comment_boundary(bytes, idx) => {
                 out.push_str(&content[last_kept..idx]);
                 while idx < bytes.len() && bytes[idx] != b'\n' {
                     idx += 1;
@@ -1606,7 +1738,266 @@ fn strip_shell_comments(content: &str) -> String {
     out
 }
 
-fn strip_c_style_comments(content: &str, backtick_escapes: bool) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsCtx {
+    Template,
+    TemplateExpr,
+    Brace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsParen {
+    Control,
+    Expr,
+}
+
+struct JsLexerState {
+    js_stack: Vec<JsCtx>,
+    paren_stack: Vec<JsParen>,
+    regex_allowed: bool,
+    last_ident_is_control: bool,
+}
+
+impl JsLexerState {
+    fn new() -> Self {
+        Self {
+            js_stack: Vec::new(),
+            paren_stack: Vec::new(),
+            regex_allowed: true,
+            last_ident_is_control: false,
+        }
+    }
+
+    fn step_template(&mut self, bytes: &[u8], idx: usize) -> usize {
+        match bytes[idx] {
+            b'\\' => (idx + 2).min(bytes.len()),
+            b'$' if bytes.get(idx + 1) == Some(&b'{') => {
+                self.js_stack.push(JsCtx::TemplateExpr);
+                self.regex_allowed = true;
+                self.last_ident_is_control = false;
+                idx + 2
+            }
+            b'`' => {
+                self.js_stack.pop();
+                self.regex_allowed = false;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            _ => idx + 1,
+        }
+    }
+
+    fn step_code_token(&mut self, content: &str, bytes: &[u8], idx: usize) -> usize {
+        match bytes[idx] {
+            b'+' | b'-' if bytes[idx..].starts_with(b"++") || bytes[idx..].starts_with(b"--") => {
+                self.regex_allowed = false;
+                self.last_ident_is_control = false;
+                idx + 2
+            }
+            b'{' => {
+                if !self.js_stack.is_empty() {
+                    self.js_stack.push(JsCtx::Brace);
+                }
+                self.regex_allowed = true;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b'}' => {
+                if matches!(
+                    self.js_stack.last(),
+                    Some(JsCtx::Brace | JsCtx::TemplateExpr)
+                ) {
+                    self.js_stack.pop();
+                }
+                self.regex_allowed = true;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b'(' => {
+                self.paren_stack.push(if self.last_ident_is_control {
+                    JsParen::Control
+                } else {
+                    JsParen::Expr
+                });
+                self.regex_allowed = true;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b')' => {
+                self.regex_allowed = self.paren_stack.pop() == Some(JsParen::Control);
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b'\n' => {
+                self.regex_allowed = true;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b' ' | b'\t' | b'\r' => idx + 1,
+            b']' | b'0'..=b'9' => {
+                self.regex_allowed = false;
+                self.last_ident_is_control = false;
+                idx + 1
+            }
+            b if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => {
+                let end = lex_js_ident(bytes, idx);
+                let ident = &content[idx..end];
+                self.last_ident_is_control = matches!(ident, "if" | "while" | "for" | "with");
+                self.regex_allowed = js_ident_allows_regex(ident);
+                end
+            }
+            b => {
+                if b.is_ascii() {
+                    self.regex_allowed = true;
+                    self.last_ident_is_control = false;
+                }
+                idx + 1
+            }
+        }
+    }
+}
+
+fn skip_js_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn try_lex_js_regex(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'/') {
+        return None;
+    }
+    if matches!(bytes.get(start + 1), Some(b'/' | b'*' | b'\n') | None) {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            return None;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() || bytes[i + 1] == b'\n' {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+        } else if b == b']' {
+            in_class = false;
+        } else if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn js_ident_allows_regex(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "yield"
+            | "await"
+            | "new"
+            | "else"
+            | "do"
+            | "export"
+            | "default"
+    )
+}
+
+fn lex_js_ident(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$')) {
+        i += 1;
+    }
+    i
+}
+
+fn strip_js_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut state = JsLexerState::new();
+    let mut last_kept = 0usize;
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if state.js_stack.last() == Some(&JsCtx::Template) {
+            idx = state.step_template(bytes, idx);
+            continue;
+        }
+        match bytes[idx] {
+            b'"' | b'\'' => {
+                idx = skip_js_quoted(bytes, idx, bytes[idx]);
+                state.regex_allowed = false;
+                state.last_ident_is_control = false;
+            }
+            b'`' => {
+                state.js_stack.push(JsCtx::Template);
+                state.last_ident_is_control = false;
+                idx += 1;
+            }
+            b'/' if bytes[idx..].starts_with(b"//") => {
+                out.push_str(&content[last_kept..idx]);
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                last_kept = idx;
+            }
+            b'/' if bytes[idx..].starts_with(b"/*")
+                && let Some(rel_end) = content[idx + 2..].find("*/") =>
+            {
+                out.push_str(&content[last_kept..idx]);
+                out.push(' ');
+                idx = idx + 2 + rel_end + 2;
+                last_kept = idx;
+            }
+            b'/' if state.regex_allowed => {
+                if let Some(end) = try_lex_js_regex(bytes, idx) {
+                    idx = end;
+                    state.regex_allowed = false;
+                    state.last_ident_is_control = false;
+                } else {
+                    state.regex_allowed = true;
+                    state.last_ident_is_control = false;
+                    idx += 1;
+                }
+            }
+            _ => idx = state.step_code_token(content, bytes, idx),
+        }
+    }
+    out.push_str(&content[last_kept..]);
+    out
+}
+
+fn strip_go_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
     let mut quote: Option<u8> = None;
@@ -1619,7 +2010,7 @@ fn strip_c_style_comments(content: &str, backtick_escapes: bool) -> String {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if b == b'\\' && (q != b'`' || backtick_escapes) {
+            } else if b == b'\\' && q != b'`' {
                 escaped = true;
             } else if b == q {
                 quote = None;
