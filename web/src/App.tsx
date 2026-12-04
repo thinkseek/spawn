@@ -709,9 +709,10 @@ function DashboardShell({
   if (view === "terminal") {
     return (
       <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
-        <RouteErrorBoundary resetKey={`terminal:${route.detail ?? ""}`}>
+        <RouteErrorBoundary resetKey={`terminal:${sessionRefreshSeq}:${route.detail ?? ""}`}>
           <Suspense fallback={<PageFrame title={navLabel("terminal", locale)} />}>
             <StandaloneTerminalView
+              key={sessionRefreshSeq}
               address={route.detail}
               role={tokenRole}
               onSelectAddress={selectTerminalAddress}

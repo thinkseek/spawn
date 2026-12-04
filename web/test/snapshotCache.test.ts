@@ -61,7 +61,8 @@ test("saveSnapshot and loadSnapshots enforce allowlist, scope isolation, TTL, si
   const now = 1_795_000_000_000;
 
   assert.equal(isSnapshotAllowed("/api/fleet"), true);
-  assert.equal(isSnapshotAllowed("/api/home"), true);
+  assert.equal(isSnapshotAllowed("/api/home"), false);
+  assert.equal(SNAPSHOT_PATHS.includes("/api/home"), false);
   assert.equal(isSnapshotAllowed("/api/hardware?window=24h"), true);
   assert.equal(isSnapshotAllowed("/api/agents"), true);
   assert.equal(isSnapshotAllowed("/api/nodes"), true);
@@ -108,8 +109,8 @@ test("saveSnapshot and loadSnapshots enforce allowlist, scope isolation, TTL, si
 
   // removeSnapshot removes only the targeted (scope, url) entry.
   storage.quotaLimit = Infinity;
-  assert.equal(saveSnapshot(storage, scopeA, "/api/home", 'W/"h1"', { ok: true }, now), true);
+  assert.equal(saveSnapshot(storage, scopeA, "/api/nodes", 'W/"n1"', { ok: true }, now), true);
   assert.equal(saveSnapshot(storage, scopeA, "/api/agents", 'W/"a1"', { agents: [], count: 0 }, now), true);
   removeSnapshot(storage, scopeA, "/api/agents");
-  assert.equal(loadSnapshots(storage, scopeA, now).map((e) => e.url).join(","), "/api/home");
+  assert.equal(loadSnapshots(storage, scopeA, now).map((e) => e.url).join(","), "/api/nodes");
 });

@@ -50,6 +50,11 @@ import {
   peekGlobalAgents,
   postGlobalAgentAction,
 } from "../../agentRuntimeApi";
+import {
+  getAuthEpoch,
+  subscribeAuthEpoch,
+  subscribeAuthSync,
+} from "../../api";
 import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
 import { pageHidden } from "../../validated";
@@ -174,10 +179,37 @@ export function StandaloneTerminalView({
 
   const activeRef = useRef<string | null>(activeAddress);
   activeRef.current = activeAddress;
+  const roleRef = useRef<SessionRole>(role);
+  roleRef.current = role;
   const selectionEpochRef = useRef(0);
   const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
   const snapshotFetchSeqRef = useRef(0);
   const answeredSeqRef = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    const resetOnAuthChange = () => {
+      selectionEpochRef.current += 1;
+      latestSnapshotRef.current = null;
+      answeredSeqRef.current.clear();
+      setServerReadOnlyRefused(false);
+      setDraftsByAddress({});
+      setActionFeedback(null);
+      setStaleGuardAddress(null);
+      setActionBusy(false);
+      setAttachState(INITIAL_CONNECTING_STATE);
+      setAttachmentId((id) => id + 1);
+      setSnapshotState({ kind: "idle" });
+      setTerminals([]);
+      setDiscoveryLoaded(false);
+      setDiscoveryError(null);
+    };
+    const unsubEpoch = subscribeAuthEpoch(resetOnAuthChange);
+    const unsubSync = subscribeAuthSync(resetOnAuthChange);
+    return () => {
+      unsubEpoch();
+      unsubSync();
+    };
+  }, []);
 
   const prevAddressRef = useRef<string | null>(activeAddress);
   if (prevAddressRef.current !== activeAddress) {
@@ -431,25 +463,55 @@ export function StandaloneTerminalView({
     if (!activeAddress || isReadOnly || actionBusy) return;
     const targetAddress = activeAddress;
     const epoch = selectionEpochRef.current;
+    const requestAuthEpoch = getAuthEpoch();
     const freshCaps = capabilitiesNow(targetAddress);
+    const displayedSnapshot =
+      snapshot && snapshot.address === targetAddress ? snapshot : null;
+    const displayedGuard = displayedSnapshot?.guard ?? null;
+    const screenChangedMessage = tr(
+      locale,
+      "当前画面版本已变化或与后台快照不一致，操作未发送；请切到快照确认后重试。",
+      "Displayed screen changed or no longer matches the polled guard; action was not sent.",
+    );
     let builtAction: TuiAction | null = null;
     let submittedText: string | null = null;
 
+    if (
+      (request.action === "send_text" || request.action === "send_keys") &&
+      effectiveLive
+    ) {
+      setActionFeedback({
+        address: targetAddress,
+        ok: false,
+        text: tr(
+          locale,
+          "实时终端流会遮挡快照底层；为防止盲操，请先切到「快照模式」再发送。",
+          "Live stream hides the guarded snapshot; switch to Snapshot mode before sending.",
+        ),
+      });
+      return;
+    }
+
     if (request.action === "send_text") {
       submittedText = request.text;
-      const clickedSnapshot =
-        snapshot && snapshot.address === targetAddress ? snapshot : null;
-      const mode = defaultSendPolicyMode(clickedSnapshot);
-      const clickedGuard = clickedSnapshot?.guard ?? null;
+      if (displayedSnapshot === null) {
+        setActionFeedback({
+          address: targetAddress,
+          ok: false,
+          text: tr(
+            locale,
+            "当前终端画面尚未就绪，暂不能发送文本。",
+            "Displayed terminal snapshot is not ready yet.",
+          ),
+        });
+        return;
+      }
+      const mode = defaultSendPolicyMode(displayedSnapshot);
       if (mode === "only_if_guard") {
         const pinRefusal = pinnedGuardRefusal(
           freshCaps,
-          clickedGuard,
-          tr(
-            locale,
-            "点击发送时的屏幕版本已变化，文本未发送；请按当前画面确认后重试。",
-            "Screen guard changed; text was not sent. Check the updated screen and retry.",
-          ),
+          displayedGuard,
+          screenChangedMessage,
         );
         if (pinRefusal !== null) {
           setActionFeedback({ address: targetAddress, ok: false, text: pinRefusal.message });
@@ -469,6 +531,16 @@ export function StandaloneTerminalView({
       }
       builtAction = built.action;
     } else if (request.action === "send_keys") {
+      const pinRefusal = pinnedGuardRefusal(
+        freshCaps,
+        displayedGuard,
+        screenChangedMessage,
+      );
+      if (pinRefusal !== null) {
+        setActionFeedback({ address: targetAddress, ok: false, text: pinRefusal.message });
+        if (pinRefusal.staleGuard) setStaleGuardAddress(targetAddress);
+        return;
+      }
       const built = buildSendKeysAction({
         keys: request.keys,
         useGuard: true,
@@ -498,9 +570,15 @@ export function StandaloneTerminalView({
     setActionFeedback(null);
     try {
       const res = await postGlobalAgentAction(targetAddress, builtAction);
-      answeredSeqRef.current.set(targetAddress, snapshotFetchSeqRef.current);
       if (
         !mountedRef.current ||
+        getAuthEpoch() !== requestAuthEpoch ||
+        roleRef.current.kind === "viewer"
+      ) {
+        return;
+      }
+      answeredSeqRef.current.set(targetAddress, snapshotFetchSeqRef.current);
+      if (
         selectionEpochRef.current !== epoch ||
         activeRef.current !== targetAddress
       ) {
@@ -537,6 +615,8 @@ export function StandaloneTerminalView({
     } catch {
       if (
         !mountedRef.current ||
+        getAuthEpoch() !== requestAuthEpoch ||
+        roleRef.current.kind === "viewer" ||
         selectionEpochRef.current !== epoch ||
         activeRef.current !== targetAddress
       ) {
@@ -548,7 +628,11 @@ export function StandaloneTerminalView({
         text: tr(locale, "发送请求未完成，请重试", "Request failed to complete; retry shortly"),
       });
     } finally {
-      if (mountedRef.current && selectionEpochRef.current === epoch) {
+      if (
+        mountedRef.current &&
+        getAuthEpoch() === requestAuthEpoch &&
+        selectionEpochRef.current === epoch
+      ) {
         setActionBusy(false);
       }
     }
@@ -904,7 +988,12 @@ export function StandaloneTerminalView({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (commandText.trim() && capabilities.canMutate && !capabilities.terminalExited) {
+                if (
+                  !effectiveLive &&
+                  commandText.trim() &&
+                  capabilities.canMutate &&
+                  !capabilities.terminalExited
+                ) {
                   void sendAction({ action: "send_text", text: commandText });
                 }
               }}
@@ -914,17 +1003,39 @@ export function StandaloneTerminalView({
                 type="text"
                 value={commandText}
                 onChange={(e) => setCommandTextForActive(e.target.value)}
-                disabled={actionBusy || !capabilities.canMutate || capabilities.terminalExited}
-                placeholder={tr(locale, "向当前终端发送指令或回复…", "Send command or reply to this terminal…")}
+                disabled={
+                  effectiveLive ||
+                  actionBusy ||
+                  !capabilities.canMutate ||
+                  capabilities.terminalExited
+                }
+                placeholder={
+                  effectiveLive
+                    ? tr(locale, "实时查看模式下已锁定盲输；切到「快照模式」发送", "Live view is observe-only; switch to Snapshot to send")
+                    : tr(locale, "向当前终端发送指令或回复…", "Send command or reply to this terminal…")
+                }
                 aria-label={tr(locale, "发送终端指令", "Send terminal command")}
                 className={cx(
                   "h-8 min-w-[12rem] flex-1 rounded border border-white/15 bg-black/30 px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50",
                   FOCUS_RING,
                 )}
               />
+              {effectiveLive && (
+                <button
+                  type="button"
+                  onClick={() => setObserveLive(false)}
+                  className={cx(
+                    "inline-flex h-8 items-center rounded border border-info/40 bg-info-tint px-2.5 text-micro font-medium text-info hover:opacity-90",
+                    FOCUS_RING,
+                  )}
+                >
+                  {tr(locale, "切到快照输入", "Switch to Snapshot")}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={
+                  effectiveLive ||
                   actionBusy ||
                   !commandText.trim() ||
                   !capabilities.canMutate ||
@@ -940,8 +1051,14 @@ export function StandaloneTerminalView({
               </button>
               <button
                 type="button"
-                disabled={actionBusy || !capabilities.guarded.allowed}
-                title={!capabilities.guarded.allowed ? capabilities.guarded.message : undefined}
+                disabled={effectiveLive || actionBusy || !capabilities.guarded.allowed}
+                title={
+                  effectiveLive
+                    ? tr(locale, "请先切到「快照模式」以基于可见画面校验发送按键", "Switch to Snapshot mode so Enter binds to the visible screen")
+                    : !capabilities.guarded.allowed
+                      ? capabilities.guarded.message
+                      : undefined
+                }
                 onClick={() => void sendAction({ action: "send_keys", keys: ["Enter"] })}
                 className={cx(
                   "inline-flex h-8 items-center gap-1 rounded border border-white/15 px-2 font-mono text-micro text-muted-foreground hover:text-foreground disabled:opacity-50",
@@ -953,8 +1070,14 @@ export function StandaloneTerminalView({
               </button>
               <button
                 type="button"
-                disabled={actionBusy || !capabilities.guarded.allowed}
-                title={!capabilities.guarded.allowed ? capabilities.guarded.message : undefined}
+                disabled={effectiveLive || actionBusy || !capabilities.guarded.allowed}
+                title={
+                  effectiveLive
+                    ? tr(locale, "请先切到「快照模式」以基于可见画面校验发送按键", "Switch to Snapshot mode so Esc binds to the visible screen")
+                    : !capabilities.guarded.allowed
+                      ? capabilities.guarded.message
+                      : undefined
+                }
                 onClick={() => void sendAction({ action: "send_keys", keys: ["Escape"] })}
                 className={cx(
                   "inline-flex h-8 items-center rounded border border-white/15 px-2 font-mono text-micro text-muted-foreground hover:text-foreground disabled:opacity-50",

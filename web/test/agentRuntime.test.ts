@@ -142,7 +142,7 @@ import {
   peekGlobalAgents,
   sanitizeAgentsListForCache,
 } from "../src/agentRuntimeApi.ts";
-import { setServeToken } from "../src/api.ts";
+import { reportUnauthorizedStatus, setServeToken } from "../src/api.ts";
 import { resetLinkHealthForTests, getLinkHealth } from "../src/linkHealth.ts";
 import { SNAPSHOT_PREFIX, tokenScope } from "../src/snapshotCache.ts";
 import { classifyTokenRole, type SessionRole } from "../src/token.ts";
@@ -5730,6 +5730,41 @@ test("PR #513 CR R2: epoch cutoff blocks stale ETags/401s and cache strips secre
         storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
         false,
         "delayed alpha response never writes into beta storage scope",
+      );
+      assert.equal(getLinkHealth().inFlight, 0);
+
+      // 4. Same-epoch 401 unauthorized clears cacheGeneration and invalidates in-flight reads.
+      let releaseAfter401: (() => void) | null = null;
+      globalThis.fetch = (async () => {
+        await new Promise<void>((r) => {
+          releaseAfter401 = r;
+        });
+        return new Response(
+          JSON.stringify({
+            agents: [],
+            count: 0,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", ETag: 'W/"late-200"' },
+          },
+        );
+      }) as typeof fetch;
+
+      const ac401 = new AbortController();
+      const pendingBefore401 = fetchGlobalAgents(false, ac401.signal);
+      await new Promise((r) => setImmediate(r));
+      reportUnauthorizedStatus(401);
+      releaseAfter401?.();
+      await assert.rejects(
+        pendingBefore401,
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(peekGlobalAgents(), null, "late 200 after 401 never repopulates memory cache");
+      assert.equal(
+        storageMap.has(`${SNAPSHOT_PREFIX}${tokenScope("token-beta")}:/api/agents`),
+        false,
+        "late 200 after 401 never writes sessionStorage",
       );
       assert.equal(getLinkHealth().inFlight, 0);
     } finally {

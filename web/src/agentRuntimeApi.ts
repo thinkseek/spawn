@@ -98,6 +98,7 @@ let latestGlobalAgents: AgentsListResponse | null = null;
 let hydratedAgentsScope: string | null = null;
 let warmAgentsPromise: Promise<void> | null = null;
 let warmAgentsController: AbortController | null = null;
+let cacheGeneration = 0;
 
 function browserSessionStorage(): SnapshotStorageLike | null {
   try {
@@ -140,6 +141,7 @@ export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsList
 }
 
 function clearAgentRuntimeCaches(): void {
+  cacheGeneration += 1;
   listEtagCache.clear();
   snapshotEtagCache.clear();
   eventsEtagCache.clear();
@@ -159,11 +161,24 @@ const browserFetch: AgentFetch = (url, init) =>
   fetch(url, { credentials: "same-origin", ...init });
 
 function epochGuards(requestEpoch: number, signal?: AbortSignal) {
-  const isCurrent = () => !signal?.aborted && getAuthEpoch() === requestEpoch;
+  const requestGeneration = cacheGeneration;
+  let selfTriggeredUnauthorized = false;
+  const isCurrent = () =>
+    !signal?.aborted &&
+    getAuthEpoch() === requestEpoch &&
+    cacheGeneration === requestGeneration;
   const onUnauthorized = () => {
-    if (isCurrent()) reportUnauthorizedStatus(401);
+    if (isCurrent()) {
+      selfTriggeredUnauthorized = true;
+      reportUnauthorizedStatus(401);
+    }
   };
-  return { isCurrent, onUnauthorized };
+  return {
+    isCurrent,
+    onUnauthorized,
+    requestGeneration,
+    didSelfTriggerUnauthorized: () => selfTriggeredUnauthorized,
+  };
 }
 
 /** Synchronously return cached global agent list from memory or session storage.
@@ -214,7 +229,10 @@ export async function fetchGlobalAgents(
 ): Promise<AgentResult<AgentsListResponse>> {
   const requestEpoch = getAuthEpoch();
   const requestScope = tokenScope(getServeToken());
-  const { isCurrent, onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { isCurrent, onUnauthorized, didSelfTriggerUnauthorized } = epochGuards(
+    requestEpoch,
+    signal,
+  );
   if (!isCurrent()) {
     throw new DOMException("The operation was aborted.", "AbortError");
   }
@@ -229,7 +247,7 @@ export async function fetchGlobalAgents(
     });
     const elapsed =
       (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
-    if (!isCurrent()) {
+    if (!isCurrent() && !(didSelfTriggerUnauthorized() && !result.ok)) {
       recordReadCancel();
       throw new DOMException("The operation was aborted.", "AbortError");
     }
@@ -252,7 +270,7 @@ export async function fetchGlobalAgents(
     }
     return result;
   } catch (cause) {
-    if (isAbortError(cause) || !isCurrent()) {
+    if (isAbortError(cause) || (!isCurrent() && !didSelfTriggerUnauthorized())) {
       recordReadCancel();
     } else {
       recordReadFailure(cause instanceof Error ? cause.message : String(cause));
@@ -384,10 +402,15 @@ export function fetchGlobalAgentQueue(
 async function invalidateQueueOnSuccess<T>(
   address: string,
   requestEpoch: number,
+  requestGeneration: number,
   promise: Promise<AgentResult<T>>,
 ): Promise<AgentResult<T>> {
   const result = await promise;
-  if (result.ok && getAuthEpoch() === requestEpoch) {
+  if (
+    result.ok &&
+    getAuthEpoch() === requestEpoch &&
+    cacheGeneration === requestGeneration
+  ) {
     invalidateGlobalAgentQueueCache(address);
   }
   return result;
@@ -399,10 +422,11 @@ export function postGlobalAgentQueueDispatch(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     postAgentQueueDispatchWithFetch(browserFetch, apiHeaders(), address, request, {
       signal,
       onUnauthorized,
@@ -417,10 +441,11 @@ export function patchGlobalAgentQueueItem(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     patchAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, text, {
       signal,
       onUnauthorized,
@@ -434,10 +459,11 @@ export function deleteGlobalAgentQueueItem(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     deleteAgentQueueItemWithFetch(browserFetch, apiHeaders(), address, id, {
       signal,
       onUnauthorized,
@@ -452,10 +478,11 @@ export function postGlobalAgentQueueReorder(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueReorderResult>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     postAgentQueueReorderWithFetch(browserFetch, apiHeaders(), address, id, beforeId, {
       signal,
       onUnauthorized,
@@ -470,10 +497,11 @@ export function postGlobalAgentQueuePromote(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDispatchOutcome>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     postAgentQueuePromoteWithFetch(browserFetch, apiHeaders(), address, id, request, {
       signal,
       onUnauthorized,
@@ -487,10 +515,11 @@ export function postGlobalAgentQueueRequeue(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueItem>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     postAgentQueueRequeueWithFetch(browserFetch, apiHeaders(), address, id, {
       signal,
       onUnauthorized,
@@ -504,10 +533,11 @@ export function postGlobalAgentQueueDrain(
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentQueueDrainOutcome>> {
   const requestEpoch = getAuthEpoch();
-  const { onUnauthorized } = epochGuards(requestEpoch, signal);
+  const { onUnauthorized, requestGeneration } = epochGuards(requestEpoch, signal);
   return invalidateQueueOnSuccess(
     address,
     requestEpoch,
+    requestGeneration,
     postAgentQueueDrainWithFetch(browserFetch, apiHeaders(), address, request, {
       signal,
       onUnauthorized,

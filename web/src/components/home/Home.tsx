@@ -28,7 +28,7 @@ import type {
   SupervisorNote,
   SupervisorSummary,
 } from "../../homeModel";
-import { deriveLinkTone, SLOW_RTT_MS } from "../../linkHealth";
+import { deriveLinkTone, sanitizeLinkError, SLOW_RTT_MS } from "../../linkHealth";
 import {
   MISSION_BADGE,
   bucketWords,
@@ -150,8 +150,11 @@ export function SystemStatusHero({
   const disk = status.host_resources.disk;
   const alwaysOnDown = alwaysOn.missing.length > 0;
   const incomplete = freshness?.incomplete ?? [];
+  const safeReadError = sanitizeLinkError(error) ?? (error ? tr(locale, "同步失败", "sync error") : null);
+  const safeSseError = sanitizeLinkError(linkHealth.sseError);
+  const safeLastError = sanitizeLinkError(linkHealth.lastError);
   const hasTransportIssue = linkTone !== "live";
-  const hasDiagnosticsIssue = Boolean(error) || incomplete.length > 0 || hasTransportIssue;
+  const hasDiagnosticsIssue = Boolean(safeReadError) || incomplete.length > 0 || hasTransportIssue;
 
   return (
     <section
@@ -218,7 +221,7 @@ export function SystemStatusHero({
         data-testid="system-diagnostics"
         className={cx(
           "mt-3 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
-          error || linkTone === "offline"
+          safeReadError || linkTone === "offline"
             ? "border border-destructive/25 bg-fail-tint/60 text-destructive"
             : hasDiagnosticsIssue
               ? "border border-warning/25 bg-wait-tint/60 text-warning"
@@ -238,17 +241,24 @@ export function SystemStatusHero({
           </>
         ) : (
           <>
-            {error && (
-              <span className={cx(PILL, "bg-fail-tint text-destructive")} title={error}>
-                {tr(locale, `控制面拉取异常：${error}`, `Control-plane read error: ${error}`)}
+            {safeReadError && (
+              <span className={cx(PILL, "bg-fail-tint text-destructive")} title={safeReadError}>
+                {tr(locale, `控制面拉取异常（${safeReadError}）`, `Control-plane read error (${safeReadError})`)}
               </span>
             )}
             {incomplete.map((entry) => {
-              const label = tr(
-                locale,
-                `数据源 ${entry.source} 未完整：${entry.error}`,
-                `Source ${entry.source} incomplete: ${entry.error}`,
-              );
+              const safeSourceErr = sanitizeLinkError(entry.error);
+              const label = safeSourceErr
+                ? tr(
+                    locale,
+                    `数据源 ${entry.source} 未完整（${safeSourceErr}）`,
+                    `Source ${entry.source} incomplete (${safeSourceErr})`,
+                  )
+                : tr(
+                    locale,
+                    `数据源 ${entry.source} 暂未完整`,
+                    `Source ${entry.source} incomplete`,
+                  );
               if (entry.source === "nodes" || entry.source === "alerts") {
                 return (
                   <a key={entry.source} href="#/hardware" className={cx(PILL, "bg-wait-tint text-warning hover:underline", FOCUS_RING)}>
@@ -273,13 +283,13 @@ export function SystemStatusHero({
                   PILL,
                   linkTone === "offline" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
                 )}
-                title={linkHealth.sseError ?? linkHealth.lastError ?? undefined}
+                title={safeSseError ?? safeLastError ?? undefined}
               >
                 {linkTone === "offline"
                   ? tr(
                       locale,
-                      `链路离线（${linkHealth.sseError ?? linkHealth.lastError ?? "网络不可达"}）`,
-                      `Link offline (${linkHealth.sseError ?? linkHealth.lastError ?? "unreachable"})`,
+                      `链路离线（${safeSseError ?? safeLastError ?? "网络不可达"}）`,
+                      `Link offline (${safeSseError ?? safeLastError ?? "unreachable"})`,
                     )
                   : linkTone === "slow"
                     ? tr(
@@ -289,8 +299,8 @@ export function SystemStatusHero({
                       )
                     : tr(
                         locale,
-                        `实时连接${linkHealth.sseState === "reconnecting" ? "重连中" : "建立中"}${linkHealth.sseError ? `：${linkHealth.sseError}` : ""}`,
-                        `SSE ${linkHealth.sseState}${linkHealth.sseError ? `: ${linkHealth.sseError}` : ""}`,
+                        `实时连接${linkHealth.sseState === "reconnecting" ? "重连中" : "建立中"}${safeSseError ? `（${safeSseError}）` : ""}`,
+                        `SSE ${linkHealth.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
                       )}
               </span>
             )}

@@ -8,7 +8,6 @@ export const SNAPSHOT_PREFIX = "spawn.snap.v1:";
 /** Read-only endpoints safe to hydrate across reloads within the same session. */
 export const SNAPSHOT_PATHS: ReadonlyArray<string> = [
   "/api/overview",
-  "/api/home",
   "/api/fleet",
   "/api/hardware?window=24h",
   "/api/agents",

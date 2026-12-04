@@ -7,6 +7,7 @@ import { agentNames, nameTask } from "../../home";
 import type { Home } from "../../homeModel";
 import { copyFreshness } from "../../homeModel";
 import { tr } from "../../i18n";
+import { sanitizeLinkError } from "../../linkHealth";
 import type { FleetContext } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import { LinkHealthBadge, LiveStatus, PageHeader, useLocale, useNow } from "../ui";
@@ -45,15 +46,16 @@ function HomeSkeleton({
   error: string | null;
   locale: "zh" | "en";
 }) {
+  const safeError = sanitizeLinkError(error) ?? (error ? tr(locale, "同步异常", "sync failed") : null);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
-        {error && (
+        {safeError && (
           <div
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-destructive/30 bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
           >
-            <span>{tr(locale, `无法获取控制面状态：${error}`, `Could not read Home: ${error}`)}</span>
+            <span>{tr(locale, `无法获取控制面状态（${safeError}）`, `Could not read Home (${safeError})`)}</span>
             <LinkHealthBadge compact />
           </div>
         )}
