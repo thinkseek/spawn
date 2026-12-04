@@ -1,5 +1,6 @@
-import { Bot, Search, SquareTerminal } from "lucide-react";
+import { Bot, ExternalLink, Search, SquareTerminal } from "lucide-react";
 
+import { terminalMachine } from "../../agentAttach.ts";
 import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
@@ -9,9 +10,11 @@ import {
 import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
 import type { Locale } from "../../i18n.ts";
+import { hashFor } from "../../navigation.ts";
 import type { SessionRole } from "../../token.ts";
 import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
 import { Badge, type BadgeTone } from "../ui/badge";
+import { Skeleton } from "../ui/skeleton";
 import {
   terminalStatusPill,
   type OriginFilter,
@@ -103,9 +106,15 @@ function RosterAgents({
         {failure !== null ? (
           <ReadFailure read={failure} locale={locale} />
         ) : (
-          <p className="px-1 text-caption text-faint-foreground">
-            {tr(locale, "正在读取智能体…", "Reading the agents…")}
-          </p>
+          <div
+            aria-busy="true"
+            aria-label={tr(locale, "正在读取智能体…", "Reading the agents…")}
+            className="space-y-1.5 px-1"
+          >
+            {Array.from({ length: 3 }).map((_, idx) => (
+              <Skeleton key={idx} width="100%" height={54} radius={8} />
+            ))}
+          </div>
         )}
       </section>
     );
@@ -162,15 +171,16 @@ function RosterAgentRow({
   const { agent, terminal } = entry;
   const words = statusWords(agent.status, locale);
   const since = statusSince(agent.status);
+  const machine = terminal ? terminalMachine(terminal.address) : null;
   return (
-    <li>
+    <li className="flex items-stretch gap-1">
       <button
         type="button"
         onClick={onOpen}
         aria-current={selected ? "true" : undefined}
         data-agent-row-address={terminal !== null ? terminal.address : undefined}
         className={cx(
-          "flex min-h-11 w-full flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
+          "flex min-h-11 min-w-0 flex-1 flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
           FOCUS_RING_INSET,
           selected ? "bg-surface-selected shadow-hairline" : "hover:bg-surface-hover",
         )}
@@ -178,6 +188,11 @@ function RosterAgentRow({
         <div className="flex min-w-0 items-center gap-1.5">
           <Bot size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
           <span className="truncate font-mono text-label font-semibold text-foreground">{agent.agent_id}</span>
+          {machine && (
+            <Badge tone="info" className="shrink-0">
+              {machine}
+            </Badge>
+          )}
           <Badge tone={STATUS_TONE[words.tone]} dot className="ml-auto shrink-0" title={agent.session_id}>
             {words.label}
           </Badge>
@@ -191,6 +206,19 @@ function RosterAgentRow({
           {since !== null && <span className="tnum shrink-0 text-faint-foreground">{relativeTime(since, locale)}</span>}
         </div>
       </button>
+      {terminal !== null && (
+        <a
+          href={hashFor({ view: "terminal", detail: terminal.address })}
+          aria-label={tr(locale, `独立界面打开 ${terminal.address}`, `Open ${terminal.address} standalone`)}
+          title={tr(locale, "独立界面打开", "Open standalone terminal")}
+          className={cx(
+            "inline-flex w-8 shrink-0 items-center justify-center rounded-control text-faint-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+            FOCUS_RING_INSET,
+          )}
+        >
+          <ExternalLink size={12} aria-hidden="true" />
+        </a>
+      )}
     </li>
   );
 }
@@ -293,8 +321,14 @@ export function AgentDiscoverySidebar({
           {tr(locale, "这台主机的终端", "This host's terminals")}
         </h2>
         {terminalsRead.kind === "reading" && rawAgents.length === 0 ? (
-          <div className="grid h-40 place-items-center text-caption text-faint-foreground">
-            {tr(locale, "正在发现终端…", "Discovering terminals…")}
+          <div
+            aria-busy="true"
+            aria-label={tr(locale, "正在发现终端…", "Discovering terminals…")}
+            className="space-y-1.5 px-1 py-1"
+          >
+            {Array.from({ length: 4 }).map((_, idx) => (
+              <Skeleton key={idx} width="100%" height={64} radius={8} />
+            ))}
           </div>
         ) : (
           <>
@@ -322,15 +356,16 @@ export function AgentDiscoverySidebar({
                 {visibleAgents.map((terminal) => {
                   const selected = terminal.address === selectedAddress;
                   const status = terminalStatusPill(terminal, locale);
+                  const machine = terminalMachine(terminal.address);
                   return (
-                    <li key={terminal.address}>
+                    <li key={terminal.address} className="flex items-stretch gap-1">
                       <button
                         type="button"
                         onClick={() => onSelectTerminal(terminal.address)}
                         aria-current={selected ? "true" : undefined}
                         data-agent-row-address={terminal.address}
                         className={cx(
-                          "flex min-h-11 w-full flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
+                          "flex min-h-11 min-w-0 flex-1 flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
                           FOCUS_RING_INSET,
                           selected
                             ? "bg-surface-selected shadow-hairline"
@@ -341,6 +376,7 @@ export function AgentDiscoverySidebar({
                           <span className="truncate font-mono text-label font-semibold text-foreground">
                             {terminal.address}
                           </span>
+                          {machine && <Badge tone="info">{machine}</Badge>}
                           {terminal.origin.kind === "spawn_managed" ? (
                             <Badge tone="purple">Spawn</Badge>
                           ) : (
@@ -406,6 +442,17 @@ export function AgentDiscoverySidebar({
                           </div>
                         )}
                       </button>
+                      <a
+                        href={hashFor({ view: "terminal", detail: terminal.address })}
+                        aria-label={tr(locale, `独立界面打开 ${terminal.address}`, `Open ${terminal.address} standalone`)}
+                        title={tr(locale, "独立界面打开", "Open standalone terminal")}
+                        className={cx(
+                          "inline-flex w-8 shrink-0 items-center justify-center rounded-control text-faint-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                          FOCUS_RING_INSET,
+                        )}
+                      >
+                        <ExternalLink size={12} aria-hidden="true" />
+                      </a>
                     </li>
                   );
                 })}

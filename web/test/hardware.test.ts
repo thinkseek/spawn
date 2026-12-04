@@ -17,6 +17,7 @@ import {
   type HardwareSeriesPoint,
 } from "../src/hardware.ts";
 import { rolloutText } from "../src/nodes.ts";
+import { Validated } from "../src/validated.ts";
 
 const GIB = 1024 ** 3;
 
@@ -311,4 +312,55 @@ test("normalizeHardware carries the Issue #350 rollout verdict on node cards", (
   // P1/control-plane cards and malformed projections normalize to null.
   assert.equal(byName.get("p1-only")!.rollout, null);
   assert.equal(byName.get("malformed")!.rollout, null);
+});
+
+test("normalizeHardware rejects malformed elements and Validated evicts them on peek and 304", async () => {
+  for (const bad of [
+    { nodes: [null], series: [] },
+    { nodes: [{}], series: [] },
+    { nodes: [], series: [false] },
+    { nodes: [], series: [{}] },
+    { nodes: [], series: [], summary: "bad" },
+  ]) {
+    assert.throws(() => normalizeHardware(bad), /not a valid hardware telemetry payload/);
+  }
+
+  const evicted: string[] = [];
+  const seenHeaders: Array<string | undefined> = [];
+  let calls = 0;
+  const reads = new Validated(
+    async (_url, init) => {
+      calls += 1;
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      seenHeaders.push(headers["If-None-Match"]);
+      if (calls === 1) {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"bad"' } });
+      }
+      return new Response(JSON.stringify({ nodes: [], series: [], window: "24h" }), {
+        status: 200,
+        headers: { ETag: 'W/"clean"' },
+      });
+    },
+    {
+      onEvict: (url) => {
+        evicted.push(url);
+      },
+    },
+  );
+
+  reads.seed("/api/hardware?window=24h", 'W/"bad"', { nodes: [null], series: [false] }, 0);
+  assert.equal(reads.peek("/api/hardware?window=24h", normalizeHardware), null);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), null);
+  assert.deepEqual(evicted, ["/api/hardware?window=24h"]);
+
+  reads.seed("/api/hardware?window=24h", 'W/"bad"', { nodes: [null], series: [false] }, 0);
+  const res = await reads.read("/api/hardware?window=24h", normalizeHardware, {
+    signal: new AbortController().signal,
+    headers: {},
+    fail: (s, d) => new Error(`${s}:${d}`),
+  });
+  assert.deepEqual(seenHeaders, ['W/"bad"', undefined]);
+  assert.equal(reads.etagOf("/api/hardware?window=24h"), 'W/"clean"');
+  assert.deepEqual(res.nodes, []);
+  assert.deepEqual(res.series, []);
 });

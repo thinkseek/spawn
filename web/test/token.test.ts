@@ -287,3 +287,33 @@ test("auth state machine handles stale-token escape hatch, unreachable errors, a
     token: "new-tok",
   });
 });
+
+test("verifyTokenWithFetch and probeAuthWithFetch rethrow AbortError from response body reads while signal is live", async () => {
+  const controller = new AbortController();
+  const bodyAbort = () =>
+    new Response(null, { status: 200 }) as unknown as Response;
+
+  const makeAbortingBodyFetch = () => async () =>
+    ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      async json() {
+        throw new DOMException("body aborted", "AbortError");
+      },
+      async arrayBuffer() {
+        return new ArrayBuffer(0);
+      },
+    }) as unknown as Response;
+
+  void bodyAbort;
+  await assert.rejects(
+    verifyTokenWithFetch("spw_live", makeAbortingBodyFetch(), () => {}, controller.signal),
+    (err: unknown) => err instanceof Error && err.name === "AbortError",
+  );
+  await assert.rejects(
+    probeAuthWithFetch(makeAbortingBodyFetch(), { Accept: "application/json" }, controller.signal),
+    (err: unknown) => err instanceof Error && err.name === "AbortError",
+  );
+  assert.equal(controller.signal.aborted, false);
+});

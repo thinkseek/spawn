@@ -1,4 +1,12 @@
-import { URL_TOKEN_FRAGMENT, classifyTokenRole, serveCredential, type SessionRole } from "./token.ts";
+import { getLocale, tr } from "./i18n.ts";
+import {
+  URL_TOKEN_FRAGMENT,
+  classifyTokenRole,
+  isAbortError,
+  serveCredential,
+  type ApplyTokenResult,
+  type SessionRole,
+} from "./token.ts";
 import { isRecord, readOptionalTextAny as asString, readOptionalNumber as asFiniteNumber } from "./wire.ts";
 
 export type DeviceRole = "operator" | "viewer";
@@ -68,7 +76,10 @@ export type CookieBindResult =
    * behind: the device was the caller's own, or it was minted for this
    * browser and revoked again. */
   | { kind: "cookie_not_kept"; device: DeviceTokenRecord; left_active: RevokeFailure | null }
-  | { kind: "refused"; status: number; message: string; code?: string };
+  | { kind: "refused"; status: number; message: string; code?: string }
+  /** Auth state changed (token swap, sign-out, 401, or abort) while the
+   * bind was in flight; callers must discard it and never clear the bearer. */
+  | { kind: "stale" };
 
 /** Why the device minted for a cookie the browser dropped is still active:
  * the server's answer to revoking it. No one holds that device's secret, and
@@ -170,6 +181,309 @@ export function sessionRoleFromAuthSession(
     };
   }
   return classifyTokenRole(fallbackToken);
+}
+
+/** Fail-closed variant for live dashboard shells: only a verified `operator`
+ * session grants operator controls, preventing stale operator capabilities
+ * across token swaps or when `/api/auth/session` is pending or failing. */
+export function sessionRoleForVerifiedSession(
+  session: AuthSessionInfo | null,
+  fallbackToken: string | null,
+  nowMs = Date.now(),
+): SessionRole {
+  if (session) {
+    return sessionRoleFromAuthSession(session, fallbackToken, nowMs);
+  }
+  const tokenRole = classifyTokenRole(fallbackToken);
+  if (tokenRole.kind === "viewer") {
+    return tokenRole;
+  }
+  return {
+    kind: "viewer",
+    expiresAtMs: nowMs + TEN_YEARS_MS,
+  };
+}
+
+/** True only when `bindCurrentDeviceCookie` just bound the same bearer token
+ * that started the bind and no concurrent auth epoch or auth-sync change
+ * intervened (`bindCurrentDeviceCookie` advances auth epoch by 1 on `bound`). */
+export function shouldClearBearerAfterAutoBind(
+  bind: CookieBindResult | null,
+  boundBearer: string,
+  currentBearer: string | null,
+  epochBeforeBind: number,
+  epochAfterBind: number,
+  syncGenBeforeBind = 0,
+  syncGenAfterBind = 0,
+): boolean {
+  return (
+    bind !== null &&
+    bind.kind === "bound" &&
+    currentBearer === boundBearer &&
+    epochAfterBind === epochBeforeBind + 1 &&
+    syncGenAfterBind === syncGenBeforeBind
+  );
+}
+
+/** True only when a gate cookie bind succeeded and no concurrent auth change
+ * landed after `bindDeviceCookieWithToken` advanced the auth epoch by 1. */
+export function shouldCompleteGateBind(
+  bind: CookieBindResult,
+  epochBeforeBind: number,
+  epochAfterBind: number,
+  syncBeforeBind: number,
+  syncAfterBind: number,
+): boolean {
+  return (
+    bind.kind === "bound" &&
+    epochAfterBind === epochBeforeBind + 1 &&
+    syncAfterBind === syncBeforeBind
+  );
+}
+
+/** True only when `verifyAndApplyToken` applied the token and no concurrent
+ * auth change landed after `setServeToken` advanced the auth epoch by 1. */
+export function shouldCompleteGateVerify(
+  verdict: ApplyTokenResult,
+  epochBeforeVerify: number,
+  epochAfterVerify: number,
+  syncBeforeVerify: number,
+  syncAfterVerify: number,
+): boolean {
+  return (
+    verdict.kind === "applied" &&
+    epochAfterVerify === epochBeforeVerify + 1 &&
+    syncAfterVerify === syncBeforeVerify
+  );
+}
+
+/** True only when a sign-out / clear-and-retry logout settled without an
+ * intervening credential swap or auth-sync update. */
+export function shouldClearAfterLogout(
+  logout: DeviceAuthResult<LogoutDeviceResponse> | null,
+  tokenBeforeLogout: string | null,
+  currentToken: string | null,
+  epochBeforeLogout: number,
+  epochAfterLogout: number,
+  syncBeforeLogout: number,
+  syncAfterLogout: number,
+): boolean {
+  if (logout && !logout.ok && logout.code === "stale") return false;
+  const expectedEpoch = logout?.ok ? epochBeforeLogout + 1 : epochBeforeLogout;
+  return (
+    currentToken === tokenBeforeLogout &&
+    epochAfterLogout === expectedEpoch &&
+    syncAfterLogout === syncBeforeLogout
+  );
+}
+
+export type SignOutResult =
+  | { kind: "signed_out"; revoked: boolean }
+  | { kind: "revoke_failed"; signedOut: boolean; message: string }
+  | { kind: "stale" };
+
+export interface SignOutCoordinatorDeps {
+  isAppMounted: () => boolean;
+  getToken: () => string | null;
+  getEpoch: () => number;
+  getSync: () => number;
+  getAuthSync?: () => number;
+  stopLive: () => void;
+  invalidatePendingOps: () => void;
+  logout: (
+    body: LogoutDeviceRequest,
+    signal?: AbortSignal,
+  ) => Promise<DeviceAuthResult<LogoutDeviceResponse>>;
+  clearTokenForSignOut: () => boolean;
+  onSignedOut: (detail: { problem: string | null }) => void;
+  onPendingChange?: (pending: boolean) => void;
+}
+
+/** App-lifetime single-flight sign-out coordinator shared across sidebar sign-out,
+ * modal sign-out, and current-device revocation so closing the drawer never cancels
+ * local sign-out completion, concurrent equal-or-weaker actions share one logout,
+ * pending plain sign-out upgrades to `revoke_current: true`, and unrevoked
+ * revocation attempts fail closed or surface an explicit warning. */
+export function createSignOutCoordinator(deps: SignOutCoordinatorDeps): {
+  runSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
+} {
+  interface InFlightSignOut {
+    promise: Promise<SignOutResult>;
+    token: string | null;
+    epoch: number;
+    sync: number;
+    revokeCurrent: boolean;
+    controller: AbortController;
+    supersededBy: Promise<SignOutResult> | null;
+  }
+
+  let inFlight: InFlightSignOut | null = null;
+  let pendingActive = false;
+
+  const setPending = (next: boolean) => {
+    if (pendingActive !== next) {
+      pendingActive = next;
+      deps.onPendingChange?.(next);
+    }
+  };
+
+  return {
+    runSignOut(options) {
+      const revokeCurrent = Boolean(options?.revokeCurrent);
+      const tokenBeforeLogout = deps.getToken();
+      const epochBeforeLogout = deps.getEpoch();
+      const syncBeforeLogout = deps.getSync();
+      const authSyncBeforeLogout = deps.getAuthSync?.() ?? 0;
+      const existing = inFlight;
+      if (
+        existing !== null &&
+        existing.token === tokenBeforeLogout &&
+        existing.epoch === epochBeforeLogout &&
+        existing.sync === syncBeforeLogout &&
+        (!revokeCurrent || existing.revokeCurrent)
+      ) {
+        return existing.promise;
+      }
+
+      const upgrading =
+        existing !== null &&
+        existing.token === tokenBeforeLogout &&
+        existing.epoch === epochBeforeLogout &&
+        existing.sync === syncBeforeLogout &&
+        !existing.revokeCurrent &&
+        revokeCurrent
+          ? existing
+          : null;
+      const wasUpgrade = upgrading !== null;
+
+      let resolvePromise!: (result: SignOutResult) => void;
+      const promise = new Promise<SignOutResult>((resolve) => {
+        resolvePromise = resolve;
+      });
+      const controller = new AbortController();
+      const entry: InFlightSignOut = {
+        promise,
+        token: tokenBeforeLogout,
+        epoch: epochBeforeLogout,
+        sync: syncBeforeLogout,
+        revokeCurrent,
+        controller,
+        supersededBy: null,
+      };
+      inFlight = entry;
+      setPending(true);
+      if (upgrading !== null) {
+        upgrading.supersededBy = promise;
+        upgrading.controller.abort();
+      }
+
+      let settled = false;
+      const finish = (result: SignOutResult): SignOutResult => {
+        if (settled) return result;
+        settled = true;
+        if (inFlight === entry) {
+          inFlight = null;
+          setPending(false);
+        }
+        if (entry.supersededBy !== null) {
+          void entry.supersededBy.then(resolvePromise);
+          return result;
+        }
+        resolvePromise(result);
+        return result;
+      };
+
+      const isSupersededOrStale = () =>
+        controller.signal.aborted ||
+        entry.supersededBy !== null ||
+        !deps.isAppMounted();
+
+      let logoutPromise: Promise<DeviceAuthResult<LogoutDeviceResponse> | null>;
+      try {
+        deps.invalidatePendingOps();
+        if (!revokeCurrent) {
+          deps.stopLive();
+        }
+        if (
+          isSupersededOrStale() ||
+          deps.getToken() !== tokenBeforeLogout ||
+          deps.getEpoch() !== epochBeforeLogout ||
+          deps.getSync() !== syncBeforeLogout
+        ) {
+          finish({ kind: "stale" });
+          return promise;
+        }
+        logoutPromise = Promise.resolve(
+          deps.logout({ revoke_current: revokeCurrent }, controller.signal),
+        ).catch(() => null);
+      } catch {
+        finish({ kind: "stale" });
+        return promise;
+      }
+
+      void logoutPromise
+        .then((logoutRes) => {
+          if (
+            isSupersededOrStale() ||
+            !shouldClearAfterLogout(
+              logoutRes,
+              tokenBeforeLogout,
+              deps.getToken(),
+              epochBeforeLogout,
+              deps.getEpoch(),
+              syncBeforeLogout,
+              deps.getSync(),
+            )
+          ) {
+            return finish({ kind: "stale" });
+          }
+
+          if (revokeCurrent && !(logoutRes?.ok && logoutRes.data.revoked)) {
+            const droppedToGateDuringLogout =
+              deps.getAuthSync !== undefined &&
+              deps.getAuthSync() !== authSyncBeforeLogout;
+            const cookieMayHaveCleared =
+              Boolean(logoutRes?.ok) || wasUpgrade || droppedToGateDuringLogout;
+            if (!cookieMayHaveCleared) {
+              const message =
+                logoutRes && !logoutRes.ok && logoutRes.message
+                  ? logoutRes.message
+                  : tr(
+                      getLocale(),
+                      "无法吊销当前设备，请重试或改为普通退出登录。",
+                      "Could not revoke this device; try again or use plain sign out.",
+                    );
+              return finish({ kind: "revoke_failed", signedOut: false, message });
+            }
+
+            if (!deps.clearTokenForSignOut() || isSupersededOrStale()) {
+              return finish({ kind: "stale" });
+            }
+            const warning = tr(
+              getLocale(),
+              "此浏览器已退出登录，但服务端未能吊销该记住的设备凭据；请重新登录后在「设备与访问」中手动吊销。",
+              "Signed out of this browser, but the remembered device credential was not revoked on the server. Sign in again and revoke it under Devices & access.",
+            );
+            deps.invalidatePendingOps();
+            deps.onSignedOut({ problem: warning });
+            return finish({ kind: "revoke_failed", signedOut: true, message: warning });
+          }
+
+          if (!deps.clearTokenForSignOut() || isSupersededOrStale()) {
+            return finish({ kind: "stale" });
+          }
+          deps.invalidatePendingOps();
+          deps.onSignedOut({ problem: null });
+          return finish({
+            kind: "signed_out",
+            revoked: Boolean(logoutRes?.ok && logoutRes.data.revoked),
+          });
+        })
+        .catch(() => finish({ kind: "stale" }));
+
+      return promise;
+    },
+  };
 }
 
 export function normalizeDeviceRecord(raw: unknown): DeviceTokenRecord | null {
@@ -316,7 +630,7 @@ async function requestJson<T>(
       ...init,
     });
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") throw err;
+    if (isAbortError(err)) throw err;
     return {
       ok: false,
       status: 0,
@@ -325,7 +639,18 @@ async function requestJson<T>(
     };
   }
 
-  const payload = await readJsonSafe(response);
+  let payload: unknown;
+  try {
+    payload = await readJsonSafe(response);
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    return {
+      ok: false,
+      status: 0,
+      message: err instanceof Error ? err.message : String(err),
+      code: "network_error",
+    };
+  }
   if (!response.ok) {
     const { message, code } = errorMessageFromPayload(payload, response.status);
     return { ok: false, status: response.status, message, ...(code ? { code } : {}) };
