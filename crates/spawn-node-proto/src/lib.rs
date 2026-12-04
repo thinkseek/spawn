@@ -18,6 +18,7 @@ pub mod grant;
 pub mod heartbeat;
 pub mod keys;
 pub mod response;
+pub mod terminal_bridge;
 
 pub use spawn_cas::Digest;
 pub use spawn_core::node_proto::{

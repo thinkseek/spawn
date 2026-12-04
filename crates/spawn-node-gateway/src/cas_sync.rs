@@ -1438,30 +1438,23 @@ impl Gateway {
     /// `unknown_node` body carries no public key to verify) is intentionally
     /// NOT cleared here: without a verified key the caller's identity is not
     /// proven, and the budget/grant TTLs (10 min) reclaim the stale entry.
-    fn refuse_cas_lease(
+    fn cleanup_refused_cas_lease(
         &self,
-        answer: &serde_json::Value,
         verified: bool,
+        err: Answer,
         node_id: &str,
         job_id: &str,
         lease_epoch: u64,
-    ) -> Result<(), Answer> {
-        match self.refused(answer, verified, node_id) {
-            Ok(()) => Ok(()),
-            Err(Answer::Refuse(refusal)) => {
-                if verified
-                    && matches!(
-                        refusal,
-                        Refusal::LeaseFenced | Refusal::UnknownNode | Refusal::Revoked
-                    )
-                {
-                    self.cas_staging
-                        .clear_job_owner_epoch(job_id, node_id, lease_epoch);
-                    self.cas_grants.forget_job(node_id, job_id, lease_epoch);
-                }
-                Err(Answer::Refuse(refusal))
-            }
-            Err(other) => Err(other),
+    ) {
+        if verified
+            && matches!(
+                err,
+                Answer::Refuse(Refusal::LeaseFenced | Refusal::UnknownNode | Refusal::Revoked)
+            )
+        {
+            self.cas_staging
+                .clear_job_owner_epoch(job_id, node_id, lease_epoch);
+            self.cas_grants.forget_job(node_id, job_id, lease_epoch);
         }
     }
 
@@ -1492,34 +1485,50 @@ impl Gateway {
         let epoch_i64 = i64::try_from(lease_epoch).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_cas_auth(
-                &envelope.node_id,
-                &envelope.boot_id,
-                job_id,
-                epoch_i64,
-                write,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
+        let auth_result = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_cas_auth(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    job_id,
+                    epoch_i64,
+                    write,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            match self.refused(&called.answer, verified.is_some(), &envelope.node_id) {
+                Ok(()) => match (verified, called.committed) {
+                    (Some(key), true) => {
+                        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+                        Ok(called)
+                    }
+                    _ => Err(Answer::Refuse(Refusal::Unavailable)),
                 },
-            )
-        })?;
-        self.refuse_cas_lease(
-            &called.answer,
-            verified.is_some(),
-            &envelope.node_id,
-            job_id,
-            lease_epoch,
-        )?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+                Err(err) => Err(err),
+            }
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        let called = match auth_result {
+            Ok(called) => called,
+            Err(err) => {
+                self.cleanup_refused_cas_lease(
+                    verified.is_some(),
+                    err,
+                    &envelope.node_id,
+                    job_id,
+                    lease_epoch,
+                );
+                return Err(err);
+            }
+        };
 
         // Parse the ledger's job-scoped root grant. Every entry is expected
         // to be canonical `sha256:<64hex>`; anything unparseable is dropped
@@ -1981,34 +1990,50 @@ impl Gateway {
             self.cas_staging
                 .generation_for_owner(job_id, &envelope.node_id, req.lease_epoch);
         let mut verified = None;
-        let called = self.ledger(store, |ledger| {
-            ledger.node_gw_checkpoint(
-                &envelope.node_id,
-                &envelope.boot_id,
-                job_id,
-                epoch_i64,
-                &payload,
-                |answer| {
-                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
-                    else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
+        let auth_result = {
+            let _auth = self.lock_node_auth(&envelope.node_id);
+            let called = self.ledger(store, |ledger| {
+                ledger.node_gw_checkpoint(
+                    &envelope.node_id,
+                    &envelope.boot_id,
+                    job_id,
+                    epoch_i64,
+                    &payload,
+                    |answer| {
+                        let Some(key) =
+                            ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                        else {
+                            return false;
+                        };
+                        verified = Some(key);
+                        answer["ok"] == true
+                    },
+                )
+            })?;
+            match self.refused(&called.answer, verified.is_some(), &envelope.node_id) {
+                Ok(()) => match (verified, called.committed) {
+                    (Some(key), true) => {
+                        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+                        Ok(called)
+                    }
+                    _ => Err(Answer::Refuse(Refusal::Unavailable)),
                 },
-            )
-        })?;
-        self.refuse_cas_lease(
-            &called.answer,
-            verified.is_some(),
-            &envelope.node_id,
-            job_id,
-            req.lease_epoch,
-        )?;
-        let (Some(key), true) = (verified, called.committed) else {
-            return Err(Refusal::Unavailable.into());
+                Err(err) => Err(err),
+            }
         };
-        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        let called = match auth_result {
+            Ok(called) => called,
+            Err(err) => {
+                self.cleanup_refused_cas_lease(
+                    verified.is_some(),
+                    err,
+                    &envelope.node_id,
+                    job_id,
+                    req.lease_epoch,
+                );
+                return Err(err);
+            }
+        };
 
         let recorded_at_ms = called.answer["recorded_at_ms"].as_u64().unwrap_or(now);
         let dedup = called.answer["dedup"].as_bool().unwrap_or(false);
