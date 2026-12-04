@@ -105,6 +105,39 @@ fn the_default_threshold_fires_on_the_incident_shape_of_19_main_reds() {
 }
 
 #[test]
+fn a_pure_other_fault_run_fires_with_the_gate_logs_pointer_and_no_red_main_name() {
+    // R1 review B2 at the fold level: five plain host faults (e.g. five
+    // cannot_judge / database-crash verdicts) with main_reds == 0 cross the
+    // default threshold and fire, but the alert text must not claim a
+    // source_main_red alert exists.
+    let mut monitor = Monitor::with(settings());
+    let events = read(
+        &mut monitor,
+        T0 + 5 * 3_600_000,
+        &reading(&[streak(6, 5, 9600, 0, 5)]),
+    );
+    assert_eq!(super::fires(&events), [streak_key(6, 9600)]);
+    let Event::Fire { text, evidence, .. } = &events[0] else {
+        panic!("expected Fire: {events:?}");
+    };
+    assert_eq!(evidence["main_reds"], 0);
+    assert_eq!(evidence["other_host_faults"], 5);
+    assert!(
+        text.contains("mission #6 has 5 consecutive host-fault gate verdicts"),
+        "{text}"
+    );
+    assert!(
+        text.contains("(5 host-fault verdicts across 2 tasks)"),
+        "{text}"
+    );
+    assert!(text.contains("gate logs"), "{text}");
+    assert!(
+        !text.contains("source_main_red"),
+        "zero-main-red text must not name the red-main alert: {text}"
+    );
+}
+
+#[test]
 fn count_growth_updates_the_same_run_key_in_place() {
     let mut monitor = with_threshold(5);
     let first = read(

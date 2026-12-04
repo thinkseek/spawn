@@ -8,7 +8,7 @@
 //! stable `since_ms`; the text names the scenario, how long the red has
 //! lasted, the exact failing-test count and the first few names only.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
@@ -43,31 +43,43 @@ impl Monitor {
     /// one `source_main_red` alert per red source episode. The first reading
     /// after the ledger row fires (within one check pass, default 30 s); a
     /// moved commit/scenario/failure set updates the same alert in place
-    /// (objective 219); an open key whose source has no red row clears
-    /// (main green or the row otherwise gone). A key the owner already
-    /// judged (row non-open) is never re-fired for the same episode.
+    /// (objective 219); an open episode whose exact stable key is absent
+    /// from the reading clears (main green or the row otherwise gone).
+    /// Reconciliation is by the full episode key
+    /// `source_main_red:<source>:<since_ms>`, not by source alone: a source
+    /// can end one red episode and start another with a new `since_ms` while
+    /// the old open row is still in `known` (a restart after a missed green
+    /// pass, or a failed read tick), and key-based clearing clears the old
+    /// alert in the same pass the new one fires instead of stacking two
+    /// critical alerts for one source. A key the owner already judged (row
+    /// non-open) is never re-fired for the same episode.
     pub(super) fn source_reds(&mut self, now: i64, reading: &Value, out: &mut Vec<Event>) {
         const KIND: &str = "source_main_red";
         let reds = reading["reds"].as_array().map_or(&[][..], Vec::as_slice);
 
-        let live: BTreeMap<&str, &Value> = reds
-            .iter()
-            .filter_map(|red| red["source"].as_str().map(|source| (source, red)))
-            .collect();
+        // The live episode keys. The fire key below is exactly this shape,
+        // so the clear loop and the fire loop reconcile on the same identity
+        // (the idiom `host_fault_streaks` uses with its `qualified` set).
+        let mut live_keys: BTreeSet<String> = BTreeSet::new();
+        for red in reds {
+            if let Some(source) = red["source"].as_str() {
+                let since = red["since_ms"].as_i64().unwrap_or(now);
+                live_keys.insert(format!("{KIND}:{source}:{since}"));
+            }
+        }
 
-        // Clear open alerts for sources the ledger no longer lists. The
-        // subject is the source path, which is also the key's first
-        // qualifier.
+        // Clear open alerts for episodes the ledger no longer lists under
+        // their stable key. A same-source new episode has a different
+        // `since_ms` key, so the stale open row clears here while the new
+        // episode fires below in the same pass.
         for (key, row) in &self.known {
-            if !row.open() || row.kind != KIND {
+            if !row.open() || row.kind != KIND || live_keys.contains(key) {
                 continue;
             }
-            if !live.contains_key(row.subject.as_str()) {
-                out.push(Event::Clear {
-                    key: key.clone(),
-                    evidence: json!({"source": row.subject, "red": false, "reading_ms": now}),
-                });
-            }
+            out.push(Event::Clear {
+                key: key.clone(),
+                evidence: json!({"source": row.subject, "red": false, "reading_ms": now}),
+            });
         }
 
         for red in reds {

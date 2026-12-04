@@ -1892,8 +1892,16 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
     missions whose `sources` array names the source. It fires at the first
     reading after the row appears (within one 30 s pass) with no threshold
     and no environment knob; a moved episode records one `alert.updated`
-    in place; the reading that no longer lists the source clears it. A
-    key the owner judged is not re-fired for the same episode; a later
+    in place. Reconciliation is by the full episode key
+    `source_main_red:<source>:<since_ms>` (not the source path alone): the
+    reading whose ledger no longer lists that exact key clears the open
+    row — the row is gone on `source.main_green` (matching source and
+    scenario) or otherwise deleted, or a same-source new episode with a
+    fresh `since_ms` replaces the stale open key in the same pass. The
+    latter is the restart / failed-read-tick path that misses the green
+    reading: key-based clearing removes the old critical alert while the
+    new episode fires, instead of stacking two alerts for one source. A key
+    the owner judged is not re-fired for the same episode; a later
     green-and-red is a new `since_ms` key. This is the alert the 69.5 h
     `check-tests.sh` red-main incident lacked: the ledger row with 21
     failures existed the whole time and only its surface was missing.
@@ -1913,17 +1921,33 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
     rather than task level: the red source is one shared root cause already
     named once per source by `source_main_red`, and one red main can spin
     many tasks across missions, so task-level alerts would storm. The
-    threshold sits above the integrator's counted plain-fault halt
-    (`HALT_AFTER = 3`, which already raises `mission_halted`) but below the
-    19-verdict main-red run of the incident, whose `evidence: "main_red"`
-    verdicts are recorded as `host_fault` with `backoff_ms: 0` and
-    `escalate: false` and do **not** increment `gate_host_faults`; at the
-    measured ~3.7 h cadence the fifth verdict lands around 15 h instead of
-    the nineteenth at ~69.5 h. Count growth updates the same key in place;
-    a breaking verdict, mission close or run leaving the reading clears it;
-    a judged run key is not re-fired and the next run has a new first-event
-    key. The web causal trace classifies `source_main_red` as `main_red`
-    and `host_fault_streak` as `holding` (the `/host/` regex fallback would
+    threshold of **5** sits above transient 1-4 host-fault blips and above
+    the two existing host-fault escalation points — the one-time supervisor
+    escalation at `HOST_FAULT_ESCALATE_AT = 2` and the `base_disagrees`
+    alert at `BASE_DISAGREES_ALERT_AT = 3` — but well below the incident's
+    19-verdict main-red run. The halt rule is a different stream:
+    `HALT_AFTER = 3` in `crates/spawn-cli/src/integrate.rs` applies only to
+    consecutive `gate_rejections`/`gate_aborts`, which raise
+    `mission_halted`; plain `gate_host_faults` "counts toward no halt"
+    (`crates/spawn-postgres/sql/schema.sql`) and only drives doubling
+    backoff plus the escalation above. The incident's
+    `evidence: "main_red"` verdicts are recorded as `host_fault` with
+    `backoff_ms: 0` and `escalate: false` and increment no counter and
+    escalate not at all; at the measured ~3.7 h cadence the fifth verdict
+    lands around 15 h instead of the nineteenth at ~69.5 h. The alert text
+    cross-references `source_main_red` only when the run's `main_reds`
+    split is positive; a pure other-fault run (for example five
+    `cannot_judge` or database-crash verdicts) instead points at the gate
+    logs and the host-fault verdict records, because no red-main alert
+    exists for that run. The SQL read applies the `open`/`active` mission
+    filter inside the `gated` CTE (before windowing) and orders the bounded
+    failure names and the distinct classes with `WITH ORDINALITY`, so the
+    first-five name slice and the class list are deterministic across
+    reads. Count growth updates the same key in place; a breaking verdict,
+    mission close or run leaving the reading clears it; a judged run key is
+    not re-fired and the next run has a new first-event key. The web causal
+    trace classifies `source_main_red` as `main_red` and
+    `host_fault_streak` as `holding` (the `/host/` regex fallback would
     otherwise read the streak as a transient flake).
   - Investigation of `SPAWN_ALERT_CONTROLLER_BEHIND_SECS` /
     `SPAWN_ALERT_MISSION_IDLE_SECS` after the ~20-minute controller-behind
