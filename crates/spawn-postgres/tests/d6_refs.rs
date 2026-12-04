@@ -12,6 +12,8 @@ use spawn_postgres::{PostgresStore, RefKind, SnapshotState};
 mod common;
 use common::{admin, as_login, migrate_warnings, store};
 
+use std::collections::BTreeSet;
+
 fn sha256_of_hex(fill: &str) -> String {
     format!("sha256:{}", fill.repeat(32))
 }
@@ -1077,4 +1079,372 @@ fn list_d6_projects_unions_snapshot_and_ref_projects_in_order() {
             "proj-snapshot-only".to_string(),
         ]
     );
+}
+
+/// Fixed graph for the batch-walk / recursive-CTE tests:
+///
+/// ```text
+/// chain:   c2 -> c1 -> c0 -> dangling (well-formed digest, no row)
+/// diamond: dm -> d1 -> d0
+///                 \-> d2 -> d0
+/// cycle:   x <-> y
+/// alone:   u (no parents)
+/// ```
+struct WalkGraph {
+    c0: String,
+    c1: String,
+    c2: String,
+    dangling: String,
+    d0: String,
+    d1: String,
+    d2: String,
+    dm: String,
+    x: String,
+    y: String,
+    u: String,
+    tree: String,
+}
+
+fn walk_id(label: &str) -> String {
+    sha256_of_hex(label)
+}
+
+fn walk_oid(label: &str) -> String {
+    oid_of_hex(label)
+}
+
+fn record_walk_graph(store: &PostgresStore) -> WalkGraph {
+    let graph = WalkGraph {
+        c0: walk_id("20"),
+        c1: walk_id("21"),
+        c2: walk_id("22"),
+        dangling: walk_id("2f"),
+        d0: walk_id("30"),
+        d1: walk_id("31"),
+        d2: walk_id("32"),
+        dm: walk_id("33"),
+        x: walk_id("40"),
+        y: walk_id("41"),
+        u: walk_id("50"),
+        tree: sha256_of_hex("77"),
+    };
+    let record = |id: &str, label: &str, parents: &[&str], at_ms: i64| {
+        let parents = parents.iter().map(|p| walk_id(p)).collect::<Vec<_>>();
+        store
+            .record_snapshot(
+                id,
+                &walk_oid(label),
+                &graph.tree,
+                &parents,
+                "proj-walk",
+                at_ms,
+            )
+            .expect("record graph snapshot");
+    };
+    record(&graph.c0, "20", &["2f"], 1_000);
+    record(&graph.c1, "21", &["20"], 1_001);
+    record(&graph.c2, "22", &["21"], 1_002);
+    record(&graph.d0, "30", &[], 1_010);
+    record(&graph.d1, "31", &["30"], 1_011);
+    record(&graph.d2, "32", &["30"], 1_012);
+    record(&graph.dm, "33", &["31", "32"], 1_013);
+    record(&graph.x, "40", &["41"], 1_020);
+    record(&graph.y, "41", &["40"], 1_021);
+    record(&graph.u, "50", &[], 1_030);
+    graph
+}
+
+fn row_id_set(rows: Vec<spawn_postgres::SnapshotRow>) -> BTreeSet<String> {
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+fn string_id_set(ids: Vec<String>) -> BTreeSet<String> {
+    ids.into_iter().collect()
+}
+
+#[test]
+fn snapshots_by_ids_batches_empty_partial_and_full_hits() {
+    let (store, _schema) = store("d6_batch_ids");
+    let graph = record_walk_graph(&store);
+
+    // An empty slice costs no query and returns no rows.
+    assert!(
+        store.snapshots_by_ids(&[]).expect("empty batch").is_empty(),
+        "empty id batch must be empty"
+    );
+
+    // Partial hit: two recorded ids plus one well-formed but absent digest.
+    let absent = sha256_of_hex("99");
+    let partial = store
+        .snapshots_by_ids(&[graph.c2.clone(), graph.u.clone(), absent])
+        .expect("partial batch");
+    assert_eq!(partial.len(), 2);
+    assert_eq!(
+        row_id_set(partial),
+        BTreeSet::from([graph.c2.clone(), graph.u.clone()])
+    );
+
+    // Full hit: every recorded row in the graph comes back in one statement.
+    let all_ids = vec![
+        graph.c0.clone(),
+        graph.c1.clone(),
+        graph.c2.clone(),
+        graph.d0.clone(),
+        graph.d1.clone(),
+        graph.d2.clone(),
+        graph.dm.clone(),
+        graph.x.clone(),
+        graph.y.clone(),
+        graph.u.clone(),
+    ];
+    let all = store.snapshots_by_ids(&all_ids).expect("full batch");
+    assert_eq!(all.len(), 10);
+    assert_eq!(row_id_set(all), BTreeSet::from_iter(all_ids));
+
+    // Columns round-trip through the batch mapping, including the dangling
+    // parent array and the default `live` state.
+    let c0 = store
+        .snapshots_by_ids(std::slice::from_ref(&graph.c0))
+        .expect("one id")
+        .pop()
+        .expect("c0 row present");
+    assert_eq!(c0.git_oid, walk_oid("20"));
+    assert_eq!(c0.tree, graph.tree);
+    assert_eq!(c0.parents, vec![graph.dangling.clone()]);
+    assert_eq!(c0.project, "proj-walk");
+    assert_eq!(c0.created_at_ms, 1_000);
+    assert_eq!(c0.state, SnapshotState::Live);
+}
+
+#[test]
+fn snapshot_reaches_walks_chain_diamond_cycle_and_dangling() {
+    let (store, _schema) = store("d6_reaches_cte");
+    let graph = record_walk_graph(&store);
+
+    // Empty root set is always false.
+    assert!(
+        !store.snapshot_reaches(&[], &graph.c0).expect("empty roots"),
+        "no roots cannot reach anything"
+    );
+
+    // A root equal to the target is true without a walk.
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &graph.c2)
+            .expect("root equals target"),
+        "root==target must be true"
+    );
+
+    // Linear chain, including the row-less dangling parent digest.
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &graph.c1)
+            .expect("c2 reaches c1"),
+        "one hop"
+    );
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &graph.c0)
+            .expect("c2 reaches c0"),
+        "two hops"
+    );
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &graph.dangling)
+            .expect("c2 reaches dangling"),
+        "dangling parent digest is in the walk"
+    );
+    assert!(
+        !store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &graph.u)
+            .expect("chain misses u"),
+        "unrelated component is not reachable"
+    );
+
+    // Diamond merge: the shared base is reachable through either branch.
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.dm), &graph.d0)
+            .expect("dm reaches d0"),
+        "diamond base reachable"
+    );
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.dm), &graph.d1)
+            .expect("dm reaches d1")
+    );
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.dm), &graph.d2)
+            .expect("dm reaches d2")
+    );
+    assert!(
+        !store
+            .snapshot_reaches(std::slice::from_ref(&graph.dm), &graph.c0)
+            .expect("diamond misses chain"),
+        "separate components do not connect"
+    );
+
+    // A cycle terminates because the CTE uses UNION (dedup), not UNION ALL.
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.x), &graph.y)
+            .expect("x reaches y in cycle"),
+        "cycle edge x->y"
+    );
+    assert!(
+        store
+            .snapshot_reaches(std::slice::from_ref(&graph.y), &graph.x)
+            .expect("y reaches x in cycle"),
+        "cycle edge y->x"
+    );
+    assert!(
+        !store
+            .snapshot_reaches(std::slice::from_ref(&graph.x), &graph.u)
+            .expect("cycle misses u"),
+        "cycle component stays separate"
+    );
+
+    // Multiple roots: the union of closures is searched.
+    assert!(
+        store
+            .snapshot_reaches(&[graph.u.clone(), graph.c2.clone()], &graph.dangling)
+            .expect("multi-root reaches dangling"),
+        "any root may carry the path"
+    );
+    assert!(
+        !store
+            .snapshot_reaches(&[graph.u.clone(), graph.dm.clone()], &graph.c2)
+            .expect("multi-root miss"),
+        "union of unrelated roots still misses"
+    );
+
+    // A well-formed target that was never recorded is not in the walk.
+    let nowhere = sha256_of_hex("9a");
+    assert!(
+        !store
+            .snapshot_reaches(std::slice::from_ref(&graph.c2), &nowhere)
+            .expect("nowhere target"),
+        "unrecorded target is false"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one closure/dangling matrix, asserted case by case
+fn reachable_closures_include_dangling_ids_but_rows_omit_them() {
+    let (store, _schema) = store("d6_closure_cte");
+    let graph = record_walk_graph(&store);
+
+    assert!(
+        store
+            .reachable_snapshots(&[])
+            .expect("empty id closure")
+            .is_empty(),
+        "empty roots yield no ids"
+    );
+    assert!(
+        store
+            .reachable_snapshot_rows(&[])
+            .expect("empty row closure")
+            .is_empty(),
+        "empty roots yield no rows"
+    );
+
+    // The id closure of the chain contains the dangling digest; the row
+    // closure joins back to the table and therefore omits it.
+    let chain_ids = string_id_set(
+        store
+            .reachable_snapshots(std::slice::from_ref(&graph.c2))
+            .expect("chain id closure"),
+    );
+    assert_eq!(
+        chain_ids,
+        BTreeSet::from([
+            graph.c2.clone(),
+            graph.c1.clone(),
+            graph.c0.clone(),
+            graph.dangling.clone(),
+        ])
+    );
+
+    let chain_rows = store
+        .reachable_snapshot_rows(std::slice::from_ref(&graph.c2))
+        .expect("chain row closure");
+    assert_eq!(
+        row_id_set(chain_rows.clone()),
+        BTreeSet::from([graph.c2.clone(), graph.c1.clone(), graph.c0.clone()])
+    );
+    let c0 = chain_rows
+        .into_iter()
+        .find(|row| row.id == graph.c0)
+        .expect("c0 row in closure");
+    assert_eq!(c0.parents, vec![graph.dangling.clone()]);
+    assert_eq!(c0.state, SnapshotState::Live);
+
+    // Diamond closure is exactly the four recorded diamond nodes (UNION
+    // dedups the shared d0 reached via both branches).
+    let diamond_ids = string_id_set(
+        store
+            .reachable_snapshots(std::slice::from_ref(&graph.dm))
+            .expect("diamond id closure"),
+    );
+    assert_eq!(
+        diamond_ids,
+        BTreeSet::from([
+            graph.dm.clone(),
+            graph.d1.clone(),
+            graph.d2.clone(),
+            graph.d0.clone(),
+        ])
+    );
+    let diamond_rows = store
+        .reachable_snapshot_rows(std::slice::from_ref(&graph.dm))
+        .expect("diamond row closure");
+    assert_eq!(diamond_rows.len(), 4);
+
+    // Cycle closure is exactly the two cycle nodes and the query returns.
+    let cycle_ids = string_id_set(
+        store
+            .reachable_snapshots(std::slice::from_ref(&graph.x))
+            .expect("cycle id closure"),
+    );
+    assert_eq!(
+        cycle_ids,
+        BTreeSet::from([graph.x.clone(), graph.y.clone()])
+    );
+    let cycle_rows = store
+        .reachable_snapshot_rows(std::slice::from_ref(&graph.y))
+        .expect("cycle row closure");
+    assert_eq!(
+        row_id_set(cycle_rows),
+        BTreeSet::from([graph.x.clone(), graph.y.clone()])
+    );
+
+    // Union of all four tips reaches all ten recorded rows plus the single
+    // row-less dangling parent.
+    let tips = vec![
+        graph.c2.clone(),
+        graph.dm.clone(),
+        graph.x.clone(),
+        graph.u.clone(),
+    ];
+    let all_rows = store
+        .reachable_snapshot_rows(&tips)
+        .expect("all row closure");
+    assert_eq!(all_rows.len(), 10);
+    let all_ids = string_id_set(store.reachable_snapshots(&tips).expect("all id closure"));
+    let mut expected_ids = BTreeSet::from_iter([
+        graph.c0.clone(),
+        graph.c1.clone(),
+        graph.c2.clone(),
+        graph.d0.clone(),
+        graph.d1.clone(),
+        graph.d2.clone(),
+        graph.dm.clone(),
+        graph.x.clone(),
+        graph.y.clone(),
+        graph.u.clone(),
+    ]);
+    expected_ids.insert(graph.dangling.clone());
+    assert_eq!(all_ids, expected_ids);
 }

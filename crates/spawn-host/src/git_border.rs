@@ -1856,14 +1856,29 @@ fn classify_against_mirror(
             frontier.push(target.snapshot.clone());
         }
     }
+    // Depth of the level being classified (the targets are depth 0).
+    let mut depth = 0u32;
+    let mut prefetched = false;
     while !frontier.is_empty() {
         let level = std::mem::take(&mut frontier);
-        for id in &level {
-            match ledger.get_snapshot(id)? {
-                Some(row) => {
-                    rows.insert(id.clone(), row);
+        // One batch read for every level row not already in the closure
+        // cache. A level id with no ledger row makes the plan un-derivable
+        // here, exactly as the per-id lookup did, and the caller falls back
+        // to the CAS walk.
+        let missing: Vec<Digest> = level
+            .iter()
+            .filter(|id| !rows.contains_key(*id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let fetched = ledger.snapshots_by_ids(&missing)?;
+            for id in &missing {
+                match fetched.get(id) {
+                    Some(row) => {
+                        rows.insert(id.clone(), row.clone());
+                    }
+                    None => return Ok(None),
                 }
-                None => return Ok(None),
             }
         }
         let oids: Vec<GitOid> = level.iter().map(|id| rows[id].git_oid).collect();
@@ -1880,6 +1895,21 @@ fn classify_against_mirror(
                 }
             }
         }
+        // Past the second level, one recursive closure read prefetches the
+        // whole remaining chain into `rows`: a cold 6,000-commit
+        // mirrorless export then costs at most four ledger queries (three
+        // level batches plus this walk) instead of one round trip per
+        // commit. `reachable_snapshot_rows` returns only rows that exist;
+        // a dangling parent still surfaces at its level and triggers the
+        // CAS fallback exactly as before.
+        if depth >= 2 && !prefetched && !frontier.is_empty() {
+            prefetched = true;
+            let closure = ledger.reachable_snapshot_rows(&frontier)?;
+            for (id, row) in closure {
+                rows.entry(id).or_insert(row);
+            }
+        }
+        depth += 1;
     }
     Ok(Some((held, rows)))
 }
@@ -2008,6 +2038,14 @@ fn build_export_plan_from_cas(
         dfs_topo(&t.snapshot, &visited, &no_terminal, &mut perm, &mut topo)?;
     }
 
+    // One batch read for every topo id instead of a ledger round trip per
+    // commit; ids absent from the ledger simply skip the OID cross-check, as
+    // the per-id `get_snapshot` returning `None` did.
+    let ledger_rows = match ledger {
+        Some(ledger_ref) => ledger_ref.snapshots_by_ids(&topo)?,
+        None => HashMap::new(),
+    };
+
     let mut projected_bodies = HashMap::with_capacity(visited.len());
     let mut expected_trees = HashMap::new();
     let mut expected_commits = HashMap::new();
@@ -2027,8 +2065,7 @@ fn build_export_plan_from_cas(
         let git_body = project_commit_git_body(commit);
         let commit_oid = store.project_commit_object_oid(commit, &p_oids)?;
 
-        if let Some(ledger_ref) = ledger
-            && let Some(row) = ledger_ref.get_snapshot(id)?
+        if let Some(row) = ledger_rows.get(id)
             && (row.tree != *tree_digest || row.git_oid != commit_oid)
         {
             return Err(D6StoreError::OidMismatch {

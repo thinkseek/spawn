@@ -8,8 +8,8 @@ use std::time::Duration;
 use spawn_cas::{Digest, GitOid};
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{
-    CasMerkleStore, D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef, LedgerSnapshot,
-    RefLedger,
+    BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef,
+    LedgerSnapshot, RefLedger,
 };
 
 use super::tests::{Scratch, git};
@@ -56,6 +56,22 @@ impl GitFixture {
             &["push", "-q", self.repo.to_str().unwrap(), "main"],
         );
         candidate
+    }
+
+    /// Add one more linear commit to the seed work repository, optionally
+    /// advancing the bare mirror. Returns the new commit's 40-hex OID.
+    fn add_commit(&self, file: &str, content: &str, message: &str, push: bool) -> String {
+        std::fs::write(self.seed.join(file), content).unwrap();
+        git(&self.seed, &["add", file]);
+        git(&self.seed, &["commit", "-q", "-m", message]);
+        let oid = git(&self.seed, &["rev-parse", "HEAD"]);
+        if push {
+            git(
+                &self.seed,
+                &["push", "-q", self.repo.to_str().unwrap(), "main"],
+            );
+        }
+        oid
     }
 }
 
@@ -537,5 +553,242 @@ fn i_d6_preflight_looks_up_base_once_before_upload() {
             .load(std::sync::atomic::Ordering::SeqCst),
         2,
         "preflight should query base and candidate once each"
+    );
+}
+
+/// Create a fresh bare scratch repository whose `objects/info/alternates`
+/// borrows `mirror`'s object database — the exact setup
+/// [`Primary::export_d6_bundle`] uses on the both-commits-in-D6 path.
+fn alternates_scratch(root: &Path, mirror: &Path, tag: &str) -> PathBuf {
+    let scratch = root.join(format!("alt-scratch-{tag}"));
+    std::fs::create_dir_all(&scratch).unwrap();
+    git(&scratch, &["init", "-q", "--bare"]);
+    let git_dir = git(
+        mirror,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    let mirror_objects = PathBuf::from(git_dir).join("objects");
+    std::fs::create_dir_all(scratch.join("objects/info")).unwrap();
+    std::fs::write(
+        scratch.join("objects/info/alternates"),
+        format!("{}\n", mirror_objects.display()),
+    )
+    .unwrap();
+    scratch
+}
+
+/// Build the shared five-commit chain (c0 is the fixture's bootstrap commit,
+/// c1..c4 are added here and pushed to the mirror) and return the OIDs
+/// `[c0, c1, c2, c3, c4]`.
+fn five_commit_chain(fixture: &GitFixture, prefix: &str) -> Vec<String> {
+    let mut oids = vec![fixture.base.clone()];
+    for step in 1..=4 {
+        oids.push(fixture.add_commit(
+            &format!("{prefix}-chain-{step}.txt"),
+            &format!("{prefix} chain {step}\n"),
+            &format!("{prefix} chain {step}"),
+            true,
+        ));
+    }
+    oids
+}
+
+/// J: a multi-commit chain where BOTH the base (c1, with c0 beneath it) and
+/// the candidate (c4) are imported into D6 and the real bare mirror holds
+/// the whole chain. The publish takes the new alternates path; the baseline
+/// and delta bundles must both verify against a fresh consumer, with the
+/// delta packing exactly the c2..c4 tail on top of the c1 prerequisite.
+#[test]
+fn j_full_chain_both_in_d6_real_mirror_produces_verifiable_bundles() {
+    let dir = Scratch::new("d6-fallback-j");
+    let fixture = GitFixture::new(&dir.0);
+    let oids = five_commit_chain(&fixture, "j");
+    let base = oids[1].clone();
+    let candidate = oids[4].clone();
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    let (delta, baseline) = publish(&dir.0, &fixture.repo, &base, &candidate, cas, ledger).unwrap();
+    let delta = delta.expect("base and candidate differ: a delta is required");
+    assert_delta_on_base(&dir.0, &base, &candidate, &delta, &baseline);
+
+    let check = dir.0.join("check.git");
+    let tail = git(
+        &check,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{base}..refs/gate/candidate"),
+        ],
+    );
+    assert_eq!(tail, "3", "the delta carries exactly c2, c3 and c4");
+}
+
+/// K: when the alternates scratch can see every chain commit through the
+/// mirror, the border export streams ZERO commits (`snapshots_exported == 0`)
+/// while still projecting the exact ref OIDs; the end-to-end publish still
+/// yields a verifiable baseline+delta (the bundle pack reads the borrowed
+/// objects and records the base prerequisite).
+#[test]
+fn k_alternates_export_of_fully_held_chain_streams_zero_commits() {
+    let dir = Scratch::new("d6-fallback-k");
+    let fixture = GitFixture::new(&dir.0);
+    let oids = five_commit_chain(&fixture, "k");
+    let base = oids[1].clone();
+    let candidate = oids[4].clone();
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    let base_oid = GitOid::parse_hex(&base).unwrap();
+    let candidate_oid = GitOid::parse_hex(&candidate).unwrap();
+    let base_snap = ledger
+        .get_snapshot_by_oid(&base_oid)
+        .unwrap()
+        .expect("base row");
+    let candidate_snap = ledger
+        .get_snapshot_by_oid(&candidate_oid)
+        .unwrap()
+        .expect("candidate row");
+
+    let scratch = alternates_scratch(&dir.0, &fixture.repo, "k");
+    let report = spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            cas.as_ref(),
+            Some(ledger.as_ref()),
+            &scratch,
+            &[
+                BorderRefTarget {
+                    git_ref: "refs/gate/base".to_string(),
+                    snapshot: base_snap.id,
+                },
+                BorderRefTarget {
+                    git_ref: "refs/gate/candidate".to_string(),
+                    snapshot: candidate_snap.id,
+                },
+            ],
+        )
+        .expect("alternates export of a fully held chain");
+    assert_eq!(
+        report.snapshots_exported, 0,
+        "every commit is held via alternates"
+    );
+    assert_eq!(report.refs["refs/gate/base"], base_oid);
+    assert_eq!(report.refs["refs/gate/candidate"], candidate_oid);
+
+    let (delta, baseline) = publish(&dir.0, &fixture.repo, &base, &candidate, cas, ledger).unwrap();
+    let delta = delta.expect("base and candidate differ: a delta is required");
+    assert_delta_on_base(&dir.0, &base, &candidate, &delta, &baseline);
+}
+
+/// L: the request mirror is stopped at c2 while D6 was imported from a
+/// second, complete bare clone (`d6source.git`) through c4. The alternates
+/// view of the lagging mirror holds only c0..c2, so classification plans the
+/// missing c3/c4 tail from CAS and the published delta verifies against the
+/// c2 baseline with exactly two new commits.
+#[test]
+fn l_lagging_mirror_exports_only_the_missing_tail_from_d6() {
+    let dir = Scratch::new("d6-fallback-l");
+    let fixture = GitFixture::new(&dir.0);
+    // Advance the request mirror through c2, then keep committing c3/c4 only
+    // in the seed work repository.
+    let c1 = fixture.add_commit("l-chain-1.txt", "l chain 1\n", "l chain 1", true);
+    let base = fixture.add_commit("l-chain-2.txt", "l chain 2\n", "l chain 2", true);
+    let _c3 = fixture.add_commit("l-chain-3.txt", "l chain 3\n", "l chain 3", false);
+    let candidate = fixture.add_commit("l-chain-4.txt", "l chain 4\n", "l chain 4", false);
+    assert_eq!(git(&fixture.repo, &["rev-parse", "refs/heads/main"]), base);
+    assert_eq!(c1.len(), 40);
+
+    // A second bare clone of the complete seed history is the D6 source.
+    let d6source = dir.0.join("d6source.git");
+    git(
+        &dir.0,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            fixture.seed.to_str().unwrap(),
+            d6source.to_str().unwrap(),
+        ],
+    );
+
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&d6source, cas.as_ref(), ledger.as_ref());
+
+    let (delta, baseline) = publish(&dir.0, &fixture.repo, &base, &candidate, cas, ledger).unwrap();
+    let delta = delta.expect("base and candidate differ: a delta is required");
+    assert_delta_on_base(&dir.0, &base, &candidate, &delta, &baseline);
+
+    let check = dir.0.join("check.git");
+    let tail = git(
+        &check,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{base}..refs/gate/candidate"),
+        ],
+    );
+    assert_eq!(tail, "2", "only c3 and c4 are missing from the c2 mirror");
+}
+
+/// M: when BOTH base and candidate are already in D6, a tampered
+/// `request.repo` (a symlink to a valid mirror, or a bare repo carrying an
+/// `objects/info/alternates` pointer) is rejected by the new alternates path
+/// itself with `unsafe bare mirror` — the error must not be the older
+/// "missing from D6 RefLedger" fallback message.
+#[test]
+fn m_unsafe_mirror_with_both_commits_in_d6_fails_closed_on_hold() {
+    let dir = Scratch::new("d6-fallback-m");
+    let fixture = GitFixture::new(&dir.0);
+    let candidate = fixture.add_candidate();
+    let cas = cas(&dir.0);
+    let ledger = memory_ledger();
+    import_into_d6(&fixture.repo, cas.as_ref(), ledger.as_ref());
+
+    // 1. Symlink at the mirror path pointing at the real bare mirror.
+    let symlink_repo = dir.0.join("symlink-mirror.git");
+    std::os::unix::fs::symlink(&fixture.repo, &symlink_repo).unwrap();
+    let symlink_err = publish(
+        &dir.0,
+        &symlink_repo,
+        &fixture.base,
+        &candidate,
+        cas.clone(),
+        ledger.clone(),
+    )
+    .unwrap_err();
+    assert!(symlink_err.contains("unsafe bare mirror"), "{symlink_err}");
+    assert!(
+        !symlink_err.contains("missing from D6 RefLedger"),
+        "the both-in-D6 path must fail on the mirror hold, not the preflight: {symlink_err}"
+    );
+
+    // 2. A real bare repository whose alternates borrows the good mirror.
+    let alternates_repo = dir.0.join("alternates-mirror.git");
+    std::fs::create_dir_all(&alternates_repo).unwrap();
+    git(&alternates_repo, &["init", "-q", "--bare"]);
+    std::fs::write(
+        alternates_repo.join("objects/info/alternates"),
+        format!("{}/objects\n", fixture.repo.display()),
+    )
+    .unwrap();
+    let alternates_err = publish(
+        &dir.0,
+        &alternates_repo,
+        &fixture.base,
+        &candidate,
+        cas,
+        ledger,
+    )
+    .unwrap_err();
+    assert!(
+        alternates_err.contains("unsafe bare mirror"),
+        "{alternates_err}"
+    );
+    assert!(
+        !alternates_err.contains("missing from D6 RefLedger"),
+        "the both-in-D6 path must fail on the mirror hold, not the preflight: {alternates_err}"
     );
 }

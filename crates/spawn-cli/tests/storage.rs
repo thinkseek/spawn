@@ -182,6 +182,86 @@ impl RefLedger for TestPgRefLedger {
         .transpose()
     }
 
+    fn snapshots_by_ids(
+        &self,
+        ids: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let ids: Vec<String> = ids.iter().map(Digest::to_string).collect();
+        self.0
+            .snapshots_by_ids(&ids)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|r| {
+                let parents = r
+                    .parents
+                    .iter()
+                    .map(|s| Digest::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((
+                    Digest::parse(&r.id)?,
+                    LedgerSnapshot {
+                        id: Digest::parse(&r.id)?,
+                        git_oid: GitOid::parse_hex(&r.git_oid)?,
+                        tree: Digest::parse(&r.tree)?,
+                        parents,
+                        project: r.project,
+                        created_at_ms: r.created_at_ms,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.0
+            .snapshot_reaches(&roots, &target.to_string())
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
+    fn reachable_snapshots(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashSet<Digest>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.0
+            .reachable_snapshots(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|id| Digest::parse(&id).map_err(|e| D6StoreError::Ledger(e.to_string())))
+            .collect()
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[Digest],
+    ) -> Result<std::collections::HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(Digest::to_string).collect();
+        self.0
+            .reachable_snapshot_rows(&roots)
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+            .into_iter()
+            .map(|r| {
+                let parents = r
+                    .parents
+                    .iter()
+                    .map(|s| Digest::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((
+                    Digest::parse(&r.id)?,
+                    LedgerSnapshot {
+                        id: Digest::parse(&r.id)?,
+                        git_oid: GitOid::parse_hex(&r.git_oid)?,
+                        tree: Digest::parse(&r.tree)?,
+                        parents,
+                        project: r.project,
+                        created_at_ms: r.created_at_ms,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     fn cas_ref(
         &self,
         project: &str,

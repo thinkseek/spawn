@@ -303,6 +303,116 @@ impl PostgresStore {
         .collect()
     }
 
+    /// Fetch the snapshot rows whose canonical ids are among `ids`, in one
+    /// query. An empty slice returns no rows without a round trip.
+    ///
+    /// This is the batch counterpart of [`PostgresStore::get_snapshot`]: a
+    /// level of the D6 graph (or a whole topo order) is read in a single
+    /// statement instead of one round trip per snapshot.
+    pub fn snapshots_by_ids(&self, ids: &[String]) -> Result<Vec<SnapshotRow>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.query(
+            &format!("select {SNAPSHOT_COLUMNS} from spawn_snapshots where id = any($1)"),
+            &[&ids],
+        )?
+        .iter()
+        .map(snapshot_row)
+        .collect()
+    }
+
+    /// Whether `target` is one of `roots` or reachable from any root by
+    /// following snapshot `parents`, in one recursive CTE.
+    ///
+    /// The walk's working set is a single `id` column with `UNION` (never
+    /// `UNION ALL` and never a depth column): `UNION` deduplicates visited
+    /// ids, so merge diamonds do not fan out exponentially and cycles
+    /// terminate. A root equal to `target` is answered without a walk. An
+    /// empty root set is `false`. Parent digests that have no row are still
+    /// traversed as ids (they simply join no `spawn_snapshots` row).
+    pub fn snapshot_reaches(&self, roots: &[String], target: &str) -> Result<bool, StoreError> {
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        if roots.iter().any(|root| root == target) {
+            return Ok(true);
+        }
+        let rows = self.query(
+            "with recursive walk(id) as (
+                 select unnest($1::text[])
+                 union
+                 select p
+                 from walk w
+                 join spawn_snapshots s on s.id = w.id
+                 cross join lateral unnest(s.parents) as p
+             )
+             select exists (select 1 from walk where id = $2) as reaches",
+            &[&roots, &target],
+        )?;
+        Ok(rows.first().is_some_and(|row| row.get::<_, bool>(0)))
+    }
+
+    /// Every digest in the transitive parent closure of `roots`, including
+    /// the roots themselves and parent digests that lack a snapshot row
+    /// (dangling references). One recursive CTE with `UNION` dedup.
+    ///
+    /// An empty root set yields an empty vector.
+    pub fn reachable_snapshots(&self, roots: &[String]) -> Result<Vec<String>, StoreError> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .query(
+                "with recursive walk(id) as (
+                     select unnest($1::text[])
+                     union
+                     select p
+                     from walk w
+                     join spawn_snapshots s on s.id = w.id
+                     cross join lateral unnest(s.parents) as p
+                 )
+                 select id from walk",
+                &[&roots],
+            )?
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
+    }
+
+    /// The snapshot rows for every id in the transitive parent closure of
+    /// `roots` that has a row in `spawn_snapshots`. One recursive CTE plus
+    /// a join back to the table; dangling parent digests are absent from the
+    /// result (use [`PostgresStore::reachable_snapshots`] for the full id
+    /// closure).
+    ///
+    /// An empty root set yields an empty vector.
+    pub fn reachable_snapshot_rows(
+        &self,
+        roots: &[String],
+    ) -> Result<Vec<SnapshotRow>, StoreError> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "with recursive walk(id) as (
+                 select unnest($1::text[])
+                 union
+                 select p
+                 from walk w
+                 join spawn_snapshots s on s.id = w.id
+                 cross join lateral unnest(s.parents) as p
+             )
+             select s.{SNAPSHOT_COLUMNS}
+             from spawn_snapshots s
+             join walk w on w.id = s.id"
+        );
+        self.query(&sql, &[&roots])?
+            .iter()
+            .map(snapshot_row)
+            .collect()
+    }
+
     /// Idempotently record `rows`, up to [`SNAPSHOT_RECORD_CHUNK`] per
     /// statement (`spawn_snapshot_record`, owner only), all in one
     /// transaction, returning each row's canonical id in the input order.

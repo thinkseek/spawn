@@ -3868,6 +3868,75 @@ impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
             .collect()
     }
 
+    fn snapshots_by_ids(
+        &self,
+        ids: &[spawn_cas::Digest],
+    ) -> Result<
+        std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
+        spawn_host::D6StoreError,
+    > {
+        let ids: Vec<String> = ids.iter().map(spawn_cas::Digest::to_string).collect();
+        self.0
+            .snapshots_by_ids(&ids)
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    spawn_cas::Digest::parse(&row.id)?,
+                    pg_snapshot_to_ledger(row)?,
+                ))
+            })
+            .collect()
+    }
+
+    fn snapshot_reaches(
+        &self,
+        roots: &[spawn_cas::Digest],
+        target: &spawn_cas::Digest,
+    ) -> Result<bool, spawn_host::D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
+        self.0
+            .snapshot_reaches(&roots, &target.to_string())
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
+    }
+
+    fn reachable_snapshots(
+        &self,
+        roots: &[spawn_cas::Digest],
+    ) -> Result<std::collections::HashSet<spawn_cas::Digest>, spawn_host::D6StoreError> {
+        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
+        self.0
+            .reachable_snapshots(&roots)
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
+            .into_iter()
+            .map(|id| {
+                spawn_cas::Digest::parse(&id)
+                    .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
+            })
+            .collect()
+    }
+
+    fn reachable_snapshot_rows(
+        &self,
+        roots: &[spawn_cas::Digest],
+    ) -> Result<
+        std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
+        spawn_host::D6StoreError,
+    > {
+        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
+        self.0
+            .reachable_snapshot_rows(&roots)
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    spawn_cas::Digest::parse(&row.id)?,
+                    pg_snapshot_to_ledger(row)?,
+                ))
+            })
+            .collect()
+    }
+
     fn cas_ref(
         &self,
         _project: &str,

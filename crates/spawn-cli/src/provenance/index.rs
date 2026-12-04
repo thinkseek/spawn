@@ -2266,6 +2266,24 @@ mod commit_v2_tests {
         }
     }
 
+    fn pg_snapshot_to_ledger(
+        r: spawn_postgres::SnapshotRow,
+    ) -> Result<spawn_host::LedgerSnapshot, spawn_host::D6StoreError> {
+        let parents = r
+            .parents
+            .iter()
+            .map(|p| CasDigest::parse(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(spawn_host::LedgerSnapshot {
+            id: CasDigest::parse(&r.id)?,
+            git_oid: spawn_cas::GitOid::parse_hex(&r.git_oid)?,
+            tree: CasDigest::parse(&r.tree)?,
+            parents,
+            project: r.project,
+            created_at_ms: r.created_at_ms,
+        })
+    }
+
     impl spawn_host::RefLedger for PgCliRefLedger<'_> {
         fn record_snapshot(
             &self,
@@ -2325,22 +2343,66 @@ mod commit_v2_tests {
                 .pg
                 .get_snapshot_by_oid(&git_oid.to_hex())
                 .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?;
-            row.map(|r| {
-                let parents = r
-                    .parents
-                    .iter()
-                    .map(|p| CasDigest::parse(p))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(spawn_host::LedgerSnapshot {
-                    id: CasDigest::parse(&r.id)?,
-                    git_oid: spawn_cas::GitOid::parse_hex(&r.git_oid)?,
-                    tree: CasDigest::parse(&r.tree)?,
-                    parents,
-                    project: r.project,
-                    created_at_ms: r.created_at_ms,
+            row.map(pg_snapshot_to_ledger).transpose()
+        }
+
+        fn snapshots_by_ids(
+            &self,
+            ids: &[CasDigest],
+        ) -> Result<
+            std::collections::HashMap<CasDigest, spawn_host::LedgerSnapshot>,
+            spawn_host::D6StoreError,
+        > {
+            let ids: Vec<String> = ids.iter().map(CasDigest::to_string).collect();
+            self.pg
+                .snapshots_by_ids(&ids)
+                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+                .into_iter()
+                .map(|row| Ok((CasDigest::parse(&row.id)?, pg_snapshot_to_ledger(row)?)))
+                .collect()
+        }
+
+        fn snapshot_reaches(
+            &self,
+            roots: &[CasDigest],
+            target: &CasDigest,
+        ) -> Result<bool, spawn_host::D6StoreError> {
+            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
+            self.pg
+                .snapshot_reaches(&roots, &target.to_string())
+                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))
+        }
+
+        fn reachable_snapshots(
+            &self,
+            roots: &[CasDigest],
+        ) -> Result<std::collections::HashSet<CasDigest>, spawn_host::D6StoreError> {
+            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
+            self.pg
+                .reachable_snapshots(&roots)
+                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+                .into_iter()
+                .map(|id| {
+                    CasDigest::parse(&id)
+                        .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))
                 })
-            })
-            .transpose()
+                .collect()
+        }
+
+        fn reachable_snapshot_rows(
+            &self,
+            roots: &[CasDigest],
+        ) -> Result<
+            std::collections::HashMap<CasDigest, spawn_host::LedgerSnapshot>,
+            spawn_host::D6StoreError,
+        > {
+            let roots: Vec<String> = roots.iter().map(CasDigest::to_string).collect();
+            self.pg
+                .reachable_snapshot_rows(&roots)
+                .map_err(|e| spawn_host::D6StoreError::Ledger(e.to_string()))?
+                .into_iter()
+                .map(|row| Ok((CasDigest::parse(&row.id)?, pg_snapshot_to_ledger(row)?)))
+                .collect()
         }
 
         fn cas_ref(
