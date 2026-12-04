@@ -512,8 +512,10 @@ export function getAuthSyncEpoch(): number {
 }
 
 /** Monotonic counter incremented only on credential-changing auth-sync events
- * (`signed_out`, `token_updated`), excluding same-session `unauthorized` (401)
- * signals so in-flight logout responses can still complete and surface warnings. */
+ * (`signed_out`, `token_updated`) and replacement gate sign-ins
+ * (`bindDeviceCookieWithToken`, `verifyAndApplyToken`), excluding same-session
+ * `unauthorized` (401) signals so an in-flight logout still completes across
+ * a 401 while yielding to any replacement sign-in. */
 export function getAuthCredentialSyncEpoch(): number {
   return authCredentialSyncEpoch;
 }
@@ -682,6 +684,11 @@ export async function verifyAndApplyToken(
   if (!isStillCurrent()) {
     return { kind: "stale" };
   }
+  const checked = validateSubmittedToken(raw);
+  if (!checked.ok) {
+    return { kind: "error", message: checked.message };
+  }
+  authCredentialSyncEpoch += 1;
   let appliedToken: string | null = null;
   const isAppliedStillCurrent = () =>
     appliedToken !== null &&
@@ -1165,6 +1172,7 @@ export async function bindDeviceCookieWithToken(
   if (!checked.ok) {
     return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
   }
+  authCredentialSyncEpoch += 1;
   const requestEpoch = getAuthEpoch();
   const requestSync = authSyncEpoch;
   let res: CookieBindResult;

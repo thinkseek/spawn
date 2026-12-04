@@ -1624,6 +1624,158 @@ test("clearServeTokenForSignOut, createSignOutCoordinator, and aborted probeAuth
       assert.deepEqual(await pReplacedRace, { kind: "stale" });
       assert.equal(getServeToken(), "spw_replaced_after_401");
       assert.deepEqual(realSignedOutDetails, []);
+
+      // 8d. Exact R14 race: pending logout resolves after a new device sign-in sets its cookie
+      // while GET /api/auth/session is still confirming it. Older logout must yield as stale.
+      setServeToken(null);
+      let logoutTextStarted = false;
+      let newCookieSet = false;
+      let sessionConfirmStarted = false;
+      let resolveOldLogoutText!: () => void;
+      const oldLogoutTextGate = new Promise<void>((resolve) => {
+        resolveOldLogoutText = resolve;
+      });
+      let resolveSessionConfirm!: () => void;
+      const sessionConfirmGate = new Promise<void>((resolve) => {
+        resolveSessionConfirm = resolve;
+      });
+      const newBoundDevice = {
+        id: "dev_new",
+        label: "New Mac",
+        role: "operator" as const,
+        user_agent: null,
+        created_at_ms: 1_700_000_000_000,
+        last_seen_at_ms: 1_700_000_000_000,
+        revoked_at_ms: null,
+      };
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/auth/logout") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            async text() {
+              logoutTextStarted = true;
+              await oldLogoutTextGate;
+              return JSON.stringify({ signed_out: true, revoked: false });
+            },
+          } as unknown as Response;
+        }
+        if (url === "/api/auth/device/bind") {
+          newCookieSet = true;
+          return new Response(
+            JSON.stringify({ device: newBoundDevice, reused: true, cookie_bound: true }),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/auth/session") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            async text() {
+              sessionConfirmStarted = true;
+              await sessionConfirmGate;
+              return JSON.stringify({
+                authenticated: true,
+                principal: "device_operator",
+                role: "operator",
+                can_mutate: true,
+                persistent: true,
+                expires_at_ms: null,
+                cookie_bound: true,
+                device: { id: "dev_new", label: "New Mac", role: "operator" },
+              });
+            },
+          } as unknown as Response;
+        }
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }) as typeof fetch;
+
+      realSignedOutDetails.length = 0;
+      const epochBeforeBindRace = getAuthEpoch();
+      const pStaleLogout = realCoord.runSignOut({ revokeCurrent: true });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(logoutTextStarted, true);
+      reportUnauthorizedStatus(401);
+
+      const pNewBind = bindDeviceCookieWithToken("sd1.new_dev.secret", { label: "New Mac" });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(newCookieSet, true);
+      assert.equal(sessionConfirmStarted, true);
+
+      // Older logout text() resolves while /api/auth/session is still pending confirmation.
+      resolveOldLogoutText();
+      assert.deepEqual(await pStaleLogout, { kind: "stale" });
+      assert.equal(getAuthEpoch(), epochBeforeBindRace);
+      assert.deepEqual(realSignedOutDetails, []);
+
+      resolveSessionConfirm();
+      const newBindOutcome = await pNewBind;
+      assert.equal(newBindOutcome.kind, "bound");
+      assert.equal(getAuthEpoch(), epochBeforeBindRace + 1);
+
+      // 8e. Pending logout yields while verifyAndApplyToken is verifying a replacement bearer.
+      let verifyLogoutTextStarted = false;
+      let verifyOverviewStarted = false;
+      let resolveVerifyLogoutText!: () => void;
+      const verifyLogoutTextGate = new Promise<void>((resolve) => {
+        resolveVerifyLogoutText = resolve;
+      });
+      let resolveVerifyOverview!: () => void;
+      const verifyOverviewGate = new Promise<void>((resolve) => {
+        resolveVerifyOverview = resolve;
+      });
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/auth/logout") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            async text() {
+              verifyLogoutTextStarted = true;
+              await verifyLogoutTextGate;
+              return JSON.stringify({ signed_out: true, revoked: false });
+            },
+          } as unknown as Response;
+        }
+        if (url === "/api/overview") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            async json() {
+              verifyOverviewStarted = true;
+              await verifyOverviewGate;
+              return { sessions: [] };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          } as unknown as Response;
+        }
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }) as typeof fetch;
+
+      realSignedOutDetails.length = 0;
+      const pStaleVerifyLogout = realCoord.runSignOut({ revokeCurrent: true });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(verifyLogoutTextStarted, true);
+      reportUnauthorizedStatus(401);
+
+      const pReplacementVerify = verifyAndApplyToken("spw_new_replacement");
+      await new Promise((r) => setImmediate(r));
+      assert.equal(verifyOverviewStarted, true);
+
+      resolveVerifyLogoutText();
+      assert.deepEqual(await pStaleVerifyLogout, { kind: "stale" });
+      assert.deepEqual(realSignedOutDetails, []);
+
+      resolveVerifyOverview();
+      assert.deepEqual(await pReplacementVerify, { kind: "applied" });
+      assert.equal(getServeToken(), "spw_new_replacement");
     } finally {
       unsubGate401();
     }
