@@ -217,6 +217,10 @@ const HOLDING_ALERT_KINDS = new Set([
   // an owner-actionable hold, not a transient infrastructure blip.
   "task_revise_stalled",
   "task_gate_wait_stalled",
+  // red-main blind-spot closure: a mission's trailing run of host_fault
+  // verdicts past the threshold is a sustained factory stall awaiting the
+  // owner (the `/host/` regex would otherwise read it as a flaky blip).
+  "host_fault_streak",
 ]);
 const TRANSIENT_ALERT_KINDS = new Set([
   "disk_low",
@@ -240,6 +244,7 @@ const TRANSIENT_ALERT_KINDS = new Set([
 ]);
 const RED_ALERT_KINDS = new Set([
   "scenario_red",
+  "source_main_red",
   "command_failed",
   "deploy_failed",
   "validator_defect",

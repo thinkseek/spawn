@@ -1092,6 +1092,7 @@ mod r4_edge_tests {
             reported_stall_ms: 7_800_000,
             server_error_quiet_ms: 1_800_000,
             server_error_log: log,
+            host_fault_streak: crate::alerts::settings::DEFAULT_HOST_FAULT_STREAK,
         }
     }
 

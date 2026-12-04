@@ -49,7 +49,16 @@ pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
 /// real tasks pinned for hours (revise median 23,692 s; gate-wait
 /// 108,108 s total), so hiding them would repeat the blind spot the
 /// watchdog was built to close.
-pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 15] = [
+///
+/// `source_main_red` and `host_fault_streak` (red-main blind-spot closure,
+/// 2026-12-04) join it for the same reason at the factory level: a source
+/// main red on a gate scenario means every candidate verdict is a
+/// `host_fault` that is "not a verdict on the work" (69.5 h, 19 consecutive
+/// verdicts in the incident), and the streak is the backstop that fires
+/// once per mission run at the fixed threshold 5. Neither names a command
+/// that clears itself; only an owner (fix the red main / move it green, or
+/// investigate the host fault) ends the stall.
+pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 17] = [
     "owner_request_waiting",
     "deploy_failed",
     "integrator_down",
@@ -69,6 +78,14 @@ pub(in crate::serve) const CRITICAL_ALERT_KINDS: [&str; 15] = [
     // #448: a redacted server-error/panic episode is an infrastructure
     // failure the owner must see even though it names no command.
     "server_error",
+    // Red source main on a gate scenario (mission_source_reds ledger): the
+    // factory runs but no candidate can be judged. Fires at the first red
+    // reading; clears when main goes green or moves off the red commit.
+    "source_main_red",
+    // A mission's trailing run of consecutive host_fault verdicts past the
+    // fixed threshold (default 5): the uncounted main_red path that hid the
+    // 19-verdict / 69.5 h stall. One alert per mission run.
+    "host_fault_streak",
 ];
 
 /// Low-signal alert kinds kept to the alerts log, never on Home.
@@ -87,7 +104,7 @@ pub(in crate::serve) const NOISY_ALERT_KINDS: [&str; 7] = [
 /// side of `web/test/homeAlerts.test.ts`'s drift contract: a kind added to
 /// the alert step must be placed here (always-action, noisy, or
 /// command-gated in [`alerts`]) and titled in `web/src/home.ts`.
-pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 38] = [
+pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 40] = [
     "admission_wait",
     "agent_stuck",
     "archive_failed",
@@ -103,6 +120,7 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 38] = [
     "drill_failed",
     "gate_base_disagrees",
     "guardrail_out_of_range",
+    "host_fault_streak",
     "integrator_down",
     "judge_down",
     "memory_low",
@@ -117,6 +135,7 @@ pub(in crate::serve) const ALL_ALERT_KINDS: [&str; 38] = [
     "scenario_red",
     "server_error",
     "source_away",
+    "source_main_red",
     "task_gate_wait_stalled",
     "task_parked",
     "task_revise_stalled",

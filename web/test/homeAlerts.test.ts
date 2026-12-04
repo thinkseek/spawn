@@ -99,7 +99,7 @@ test("the Rust placement universe covers every kind the alert steps raise", () =
 });
 
 test("the Home placement lists are a disjoint partition of the universe", () => {
-  assert.equal(CRITICAL_KINDS.length, 15);
+  assert.equal(CRITICAL_KINDS.length, 17);
   assert.equal(NOISY_KINDS.length, 7);
   const all = new Set(ALL_KINDS);
   for (const kind of CRITICAL_KINDS) {
