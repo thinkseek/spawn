@@ -22,8 +22,10 @@ import {
 import {
   apiHeaders,
   bindCurrentDeviceCookie,
+  bindDeviceCookieWithToken,
   fetchAuthSession,
   getAuthEpoch,
+  getAuthSyncEpoch,
   getServeToken,
   reportUnauthorizedStatus,
   setServeToken,
@@ -506,6 +508,16 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
   );
   assert.equal(
     shouldClearBearerAfterAutoBind(
+      { kind: "stale" },
+      "sd1.dev_1.secret",
+      "sd1.dev_1.secret",
+      4,
+      5,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldClearBearerAfterAutoBind(
       { kind: "bound", device },
       "sd1.dev_1.secret",
       "sd1.other.secret",
@@ -650,15 +662,17 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
       }) as typeof fetch;
 
       const epochBeforeRace = getAuthEpoch();
-      const syncGenBeforeRace = syncGen;
+      const syncGenBeforeRace = getAuthSyncEpoch();
+      const localSyncBeforeRace = syncGen;
       const pendingBind = bindCurrentDeviceCookie({ mint_new: false });
       await new Promise((r) => setImmediate(r));
       reportUnauthorizedStatus(401);
       releaseBind();
       const racedBind = await pendingBind;
-      assert.equal(racedBind.kind, "bound");
+      assert.deepEqual(racedBind, { kind: "stale" });
       assert.equal(getAuthEpoch(), epochBeforeRace, "401-raced bind must not advance auth epoch");
-      assert.equal(syncGen, syncGenBeforeRace + 1);
+      assert.equal(syncGen, localSyncBeforeRace + 1);
+      assert.equal(getAuthSyncEpoch(), syncGenBeforeRace + 1);
       assert.equal(
         shouldClearBearerAfterAutoBind(
           racedBind,
@@ -667,11 +681,46 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
           epochBeforeRace,
           getAuthEpoch(),
           syncGenBeforeRace,
-          syncGen,
+          getAuthSyncEpoch(),
         ),
         false,
       );
       assert.equal(getServeToken(), bearer);
+
+      // Deferred bindCurrentDeviceCookie racing a token swap returns stale and preserves replacement bearer.
+      setServeToken(bearer);
+      const swapBind = bindCurrentDeviceCookie({ mint_new: false });
+      await new Promise((r) => setImmediate(r));
+      setServeToken("sd1.replacement.secret");
+      const epochAfterSwap = getAuthEpoch();
+      releaseBind();
+      const swappedResult = await swapBind;
+      assert.deepEqual(swappedResult, { kind: "stale" });
+      assert.equal(getAuthEpoch(), epochAfterSwap, "swapped bind must not advance auth epoch");
+      assert.equal(getServeToken(), "sd1.replacement.secret");
+      assert.equal(store.get(TOKEN_KEY), "sd1.replacement.secret");
+
+      // Deferred bindCurrentDeviceCookie racing controller.abort() returns stale and preserves bearer.
+      const abortBindController = new AbortController();
+      const epochBeforeAbortBind = getAuthEpoch();
+      const abortBind = bindCurrentDeviceCookie({ mint_new: false }, abortBindController.signal);
+      await new Promise((r) => setImmediate(r));
+      abortBindController.abort();
+      releaseBind();
+      assert.deepEqual(await abortBind, { kind: "stale" });
+      assert.equal(getAuthEpoch(), epochBeforeAbortBind);
+      assert.equal(getServeToken(), "sd1.replacement.secret");
+      assert.equal(store.get(TOKEN_KEY), "sd1.replacement.secret");
+
+      // Deferred bindDeviceCookieWithToken racing a token swap returns stale without advancing auth epoch.
+      const gateSwapBind = bindDeviceCookieWithToken("sd1.dev_1.secret", { mint_new: false });
+      await new Promise((r) => setImmediate(r));
+      setServeToken("sd1.replacement2.secret");
+      const epochAfterSwap2 = getAuthEpoch();
+      releaseBind();
+      assert.deepEqual(await gateSwapBind, { kind: "stale" });
+      assert.equal(getAuthEpoch(), epochAfterSwap2);
+      assert.equal(getServeToken(), "sd1.replacement2.secret");
     } finally {
       unsub();
     }

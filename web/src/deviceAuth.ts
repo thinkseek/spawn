@@ -68,7 +68,10 @@ export type CookieBindResult =
    * behind: the device was the caller's own, or it was minted for this
    * browser and revoked again. */
   | { kind: "cookie_not_kept"; device: DeviceTokenRecord; left_active: RevokeFailure | null }
-  | { kind: "refused"; status: number; message: string; code?: string };
+  | { kind: "refused"; status: number; message: string; code?: string }
+  /** Auth state changed (token swap, sign-out, 401, or abort) while the
+   * bind was in flight; callers must discard it and never clear the bearer. */
+  | { kind: "stale" };
 
 /** Why the device minted for a cookie the browser dropped is still active:
  * the server's answer to revoking it. No one holds that device's secret, and

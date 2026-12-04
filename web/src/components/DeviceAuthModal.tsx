@@ -13,11 +13,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   bindCurrentDeviceCookie,
   fetchBoundDevices,
+  getAuthEpoch,
+  getAuthSyncEpoch,
+  getServeToken,
   logoutCurrentDevice,
   mintPairingDevice,
   renameBoundDevice,
@@ -28,7 +31,11 @@ import {
   type DeviceRole,
   type DeviceTokenRecord,
 } from "../api";
-import { buildDevicePairingUrl, suggestDefaultDeviceLabel } from "../deviceAuth";
+import {
+  buildDevicePairingUrl,
+  shouldClearBearerAfterAutoBind,
+  suggestDefaultDeviceLabel,
+} from "../deviceAuth";
 import { Ago, Drawer, FOCUS_RING, cx, tr, useLocale } from "./ui";
 import { Badge } from "./ui/badge";
 
@@ -95,6 +102,13 @@ export function DeviceAuthModal({
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const defaultLabel = useMemo(
     () =>
@@ -145,13 +159,19 @@ export function DeviceAuthModal({
     setBindingBrowser(true);
     setBindFeedback(null);
     setActionError(null);
+    const bearerBeforeBind = getServeToken();
+    const epochBeforeBind = getAuthEpoch();
+    const syncBeforeBind = getAuthSyncEpoch();
     const bind = await bindCurrentDeviceCookie({
       label: bindLabel.trim() || defaultLabel,
       role: "operator",
       mint_new: false,
     });
+    if (!mountedRef.current) return;
     setBindingBrowser(false);
     switch (bind.kind) {
+      case "stale":
+        return;
       case "refused":
         setActionError(bind.message);
         return;
@@ -171,14 +191,32 @@ export function DeviceAuthModal({
         );
         void loadDevices();
         return;
-      case "bound":
-        setServeToken(null, { keepLive: true });
+      case "bound": {
+        const stillCurrent =
+          bearerBeforeBind !== null
+            ? shouldClearBearerAfterAutoBind(
+                bind,
+                bearerBeforeBind,
+                getServeToken(),
+                epochBeforeBind,
+                getAuthEpoch(),
+                syncBeforeBind,
+                getAuthSyncEpoch(),
+              )
+            : getServeToken() === null &&
+              getAuthEpoch() === epochBeforeBind + 1 &&
+              getAuthSyncEpoch() === syncBeforeBind;
+        if (!stillCurrent) return;
+        if (bearerBeforeBind !== null) {
+          setServeToken(null, { keepLive: true });
+        }
         setBindLabel("");
         setBindFeedback(
           tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
         );
         onSessionChanged();
         void loadDevices();
+      }
     }
   };
 

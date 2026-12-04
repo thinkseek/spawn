@@ -500,6 +500,11 @@ export function subscribeAuthSync(listener: AuthSyncListener): () => void {
 
 let authSyncEpoch = 0;
 
+/** Monotonic counter incremented on every emitted auth-sync event (`unauthorized`, `signed_out`, `token_updated`). */
+export function getAuthSyncEpoch(): number {
+  return authSyncEpoch;
+}
+
 function emitAuthSync(event: AuthSyncEvent): void {
   authSyncEpoch += 1;
   for (const listener of authSyncListeners) listener(event);
@@ -1034,6 +1039,8 @@ export async function bindDeviceCookieWithToken(
   if (!checked.ok) {
     return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
   }
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
   const res = await bindDeviceCookieWithFetch(
     sameOriginFetch,
     body,
@@ -1041,6 +1048,9 @@ export async function bindDeviceCookieWithToken(
     signal,
   );
   warnOfDeviceLeftActive(res);
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return { kind: "stale" };
+  }
   if (res.kind === "bound") advanceAuthEpoch("updated");
   return res;
 }
@@ -1063,10 +1073,11 @@ export async function bindCurrentDeviceCookie(
   const requestSync = authSyncEpoch;
   const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
   warnOfDeviceLeftActive(res);
-  if (!signal?.aborted && getAuthEpoch() === requestEpoch && authSyncEpoch === requestSync) {
-    if (res.kind === "refused") reportUnauthorizedStatus(res.status);
-    if (res.kind === "bound") advanceAuthEpoch("updated");
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return { kind: "stale" };
   }
+  if (res.kind === "refused") reportUnauthorizedStatus(res.status);
+  if (res.kind === "bound") advanceAuthEpoch("updated");
   return res;
 }
 

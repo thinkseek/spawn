@@ -79,6 +79,7 @@ export function TokenGate({
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
+        if (bind.kind === "stale") return;
         if (bind.kind === "bound") {
           // The browser sent the HttpOnly cookie back: it holds the
           // credential now, so any secret saved in localStorage goes.
