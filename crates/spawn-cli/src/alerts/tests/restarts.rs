@@ -718,7 +718,10 @@ fn a_start_replays_no_other_record_as_a_deploy() {
 /// it on the next start's replay.
 #[test]
 fn a_restart_replays_failed_drilled_controllers_into_drill_failed() {
-    in_schema("alerts_drilled_controllers_replay", |store, client| {
+    // Short case label: TestSchema builds `spawn_test_<pid>_<subsec>_<n>_<case>`
+    // and PostgreSQL caps identifiers at 63 bytes; the long descriptive label
+    // exceeded it on the n252 gate host (R2 fix for PR #525).
+    in_schema("alerts_drill_rep", |store, client| {
         let failed = record(
             client,
             2,
