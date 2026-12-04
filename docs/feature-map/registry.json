@@ -2989,6 +2989,7 @@
         "crates/spawn-cli/src/alerts/tasks.rs",
         "crates/spawn-cli/src/alerts/tests/archive_failed.rs",
         "crates/spawn-cli/src/alerts/tests/database_size.rs",
+        "crates/spawn-cli/src/alerts/tests/drilled.rs",
         "crates/spawn-cli/src/alerts/tests/host_fault_streaks.rs",
         "crates/spawn-cli/src/alerts/tests/mod.rs",
         "crates/spawn-cli/src/alerts/tests/restarts.rs",
