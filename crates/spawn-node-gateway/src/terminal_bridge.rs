@@ -1306,7 +1306,10 @@ struct NodeLoopState {
     session: Arc<NodeSession>,
     ws_sock: Box<dyn BridgeSocket>,
     ws_rx: WsDecoder,
-    ws_tx: VecDeque<u8>,
+    ws_tx: VecDeque<Vec<u8>>,
+    ws_tx_front_offset: usize,
+    ws_tx_bytes: usize,
+    ws_tx_mid_frame: bool,
     streams: HashMap<String, RelayStream>,
     /// Frames arriving between `AttachOpen`/`AttachReady` and `ActivateStream`
     /// (such as initial `first_paint` bytes sent right after `AttachReady`).
@@ -1318,10 +1321,21 @@ struct NodeLoopState {
 }
 
 impl NodeLoopState {
+    fn drop_ws_tx(&mut self) {
+        if self.ws_tx_front_offset > 0 {
+            self.ws_tx_mid_frame = true;
+        }
+        self.ws_tx.clear();
+        self.ws_tx_front_offset = 0;
+        self.ws_tx_bytes = 0;
+    }
+
     fn enqueue_ws_frame(&mut self, opcode: u8, payload: &[u8]) {
         let encoded = encode_ws_frame(opcode, payload);
-        if self.ws_tx.len().saturating_add(encoded.len()) <= STREAM_OUTBOUND_CAP {
-            self.ws_tx.extend(encoded);
+        let encoded_len = encoded.len();
+        if self.ws_tx_bytes.saturating_add(encoded_len) <= STREAM_OUTBOUND_CAP {
+            self.ws_tx_bytes += encoded_len;
+            self.ws_tx.push_back(encoded);
         } else {
             self.session.stop.store(true, Ordering::Relaxed);
         }
@@ -1397,30 +1411,33 @@ impl NodeLoopState {
     }
 
     fn flush_ws(&mut self) -> bool {
-        while !self.ws_tx.is_empty() {
-            let outcome = {
-                let (slice, _) = self.ws_tx.as_slices();
-                Self::write_ws_slice_authorized(
-                    &self.inner,
-                    &self.session,
-                    &mut *self.ws_sock,
-                    self.abort_tx,
-                    slice,
-                    true,
-                )
-            };
+        while let Some(front) = self.ws_tx.front() {
+            let front_len = front.len();
+            let outcome = Self::write_ws_slice_authorized(
+                &self.inner,
+                &self.session,
+                &mut *self.ws_sock,
+                self.abort_tx,
+                &front[self.ws_tx_front_offset..],
+                true,
+            );
             match outcome {
                 WsWriteOutcome::Wrote(n) => {
-                    self.ws_tx.drain(..n);
+                    self.ws_tx_front_offset += n;
+                    self.ws_tx_bytes = self.ws_tx_bytes.saturating_sub(n);
+                    if self.ws_tx_front_offset >= front_len {
+                        self.ws_tx.pop_front();
+                        self.ws_tx_front_offset = 0;
+                    }
                 }
                 WsWriteOutcome::WouldBlock => break,
                 WsWriteOutcome::Unauthorized => {
                     self.abort_tx = true;
-                    self.ws_tx.clear();
+                    self.drop_ws_tx();
                     return false;
                 }
                 WsWriteOutcome::Displaced => {
-                    self.ws_tx.clear();
+                    self.drop_ws_tx();
                     return false;
                 }
                 WsWriteOutcome::IoError => return false,
@@ -1443,13 +1460,21 @@ impl NodeLoopState {
             ) {
                 WsWriteOutcome::Wrote(n) => written += n,
                 WsWriteOutcome::Unauthorized => {
+                    if written > 0 && written < frame.len() {
+                        self.ws_tx_mid_frame = true;
+                    }
                     self.abort_tx = true;
-                    self.ws_tx.clear();
+                    self.drop_ws_tx();
                     return;
                 }
                 WsWriteOutcome::WouldBlock
                 | WsWriteOutcome::Displaced
-                | WsWriteOutcome::IoError => return,
+                | WsWriteOutcome::IoError => {
+                    if written > 0 && written < frame.len() {
+                        self.ws_tx_mid_frame = true;
+                    }
+                    return;
+                }
             }
         }
     }
@@ -1481,11 +1506,11 @@ impl NodeLoopState {
                     self.last_rx = Instant::now();
                 }
                 Ok(Some(WsClientMessage::Close)) => {
-                    self.ws_tx.clear();
+                    self.drop_ws_tx();
                     if !self.check_authorized() || self.abort_tx {
                         return false;
                     }
-                    if !self.close_sent {
+                    if !self.close_sent && !self.ws_tx_mid_frame {
                         self.close_sent = true;
                         self.write_close_frame_only(1000);
                     }
@@ -2059,7 +2084,7 @@ impl NodeLoopState {
     }
 
     fn finish_session(&mut self) {
-        self.ws_tx.clear();
+        self.drop_ws_tx();
         if !self.check_authorized() || self.abort_tx {
             let _ = self.ws_sock.shutdown_both();
             for (_, stream) in self.streams.drain() {
@@ -2067,7 +2092,7 @@ impl NodeLoopState {
             }
             return;
         }
-        if !self.close_sent {
+        if !self.close_sent && !self.ws_tx_mid_frame {
             self.close_sent = true;
             self.write_close_frame_only(1001);
         }
@@ -2093,6 +2118,9 @@ fn run_node_session(
         ws_sock,
         ws_rx: WsDecoder::new(leftover),
         ws_tx: VecDeque::new(),
+        ws_tx_front_offset: 0,
+        ws_tx_bytes: 0,
+        ws_tx_mid_frame: false,
         streams: HashMap::new(),
         pending_streams: HashMap::new(),
         last_rx: Instant::now(),
@@ -2763,6 +2791,7 @@ mod tests {
         eof_seen: Arc<AtomicBool>,
         allow_close_writes: bool,
         close_seen: AtomicBool,
+        partial_write_remaining: usize,
         write_blocked: Arc<AtomicBool>,
     }
 
@@ -2781,6 +2810,7 @@ mod tests {
                 eof_seen: Arc::new(AtomicBool::new(false)),
                 allow_close_writes: false,
                 close_seen: AtomicBool::new(false),
+                partial_write_remaining: 0,
                 write_blocked,
             }
         }
@@ -2798,6 +2828,26 @@ mod tests {
                 eof_seen: Arc::new(AtomicBool::new(false)),
                 allow_close_writes: true,
                 close_seen: AtomicBool::new(false),
+                partial_write_remaining: 0,
+                write_blocked,
+            }
+        }
+
+        fn partial_then_block_non_close(
+            inner: UnixStream,
+            prefix_len: usize,
+            block_write_once_or_flag: Arc<AtomicBool>,
+            write_blocked: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                inner,
+                block_write_once_or_flag,
+                clear_after_one_block: false,
+                eof_unblocks_write: false,
+                eof_seen: Arc::new(AtomicBool::new(false)),
+                allow_close_writes: true,
+                close_seen: AtomicBool::new(false),
+                partial_write_remaining: prefix_len,
                 write_blocked,
             }
         }
@@ -2811,6 +2861,7 @@ mod tests {
                 eof_seen: Arc::new(AtomicBool::new(false)),
                 allow_close_writes: false,
                 close_seen: AtomicBool::new(false),
+                partial_write_remaining: 0,
                 write_blocked,
             }
         }
@@ -2834,6 +2885,12 @@ mod tests {
 
     impl Write for ControlledBridgeSocket {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.partial_write_remaining > 0 {
+                let limit = buf.len().min(self.partial_write_remaining);
+                let written = self.inner.write(&buf[..limit])?;
+                self.partial_write_remaining -= written;
+                return Ok(written);
+            }
             let bypass_for_close = self.allow_close_writes
                 && (buf.first().copied() == Some(0x80 | OPCODE_CLOSE)
                     || self.close_seen.load(Ordering::Acquire));
@@ -3781,5 +3838,121 @@ mod tests {
             );
         }
         bridge.drain(Duration::from_secs(2));
+    }
+
+    fn setup_partial_outbound_rpc_block(
+        prefix_len: usize,
+    ) -> (
+        Arc<TerminalBridge>,
+        UnixStream,
+        thread::JoinHandle<Result<BridgeRpcResult, BridgeRpcError>>,
+    ) {
+        let bridge = Arc::new(TerminalBridge::new());
+        let block_write = Arc::new(AtomicBool::new(true));
+        let write_blocked = Arc::new(AtomicBool::new(false));
+        let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        node_sock
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let inv = BridgeFrame::Inventory(TerminalInventoryPush {
+            seq: 1,
+            terminals: vec![sample_node_terminal("t1", true)],
+        });
+        node_sock
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
+            .unwrap();
+        bridge.attach_node(
+            &"d".repeat(64),
+            &"e".repeat(32),
+            "orb",
+            Box::new(ControlledBridgeSocket::partial_then_block_non_close(
+                gw_sock,
+                prefix_len,
+                block_write,
+                Arc::clone(&write_blocked),
+            )),
+            Vec::new(),
+        );
+        wait_for_marker(&bridge, "orb/t1");
+
+        let rpc_bridge = Arc::clone(&bridge);
+        let rpc_handle = thread::spawn(move || {
+            rpc_bridge.rpc(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                BridgeRpcCommand::Keys {
+                    keys: vec!["PARTIAL_OUTBOUND_RPC".to_string()],
+                },
+                Duration::from_secs(2),
+            )
+        });
+        for _ in 0..100 {
+            if write_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(write_blocked.load(Ordering::Acquire));
+        (bridge, node_sock, rpc_handle)
+    }
+
+    #[test]
+    fn partial_outbound_frame_teardown_skips_close_frame_on_shutdown() {
+        let (bridge, mut node_sock, rpc_handle) = setup_partial_outbound_rpc_block(5);
+        bridge.drain(Duration::from_secs(2));
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+
+        let mut received = Vec::new();
+        node_sock.read_to_end(&mut received).unwrap();
+        assert_eq!(
+            received.len(),
+            5,
+            "mid-frame teardown must not splice a Close frame or extra bytes: {received:?}"
+        );
+        assert_eq!(received[0], 0x80 | OPCODE_TEXT);
+    }
+
+    #[test]
+    fn partial_outbound_frame_peer_close_skips_close_reply() {
+        let (bridge, mut node_sock, rpc_handle) = setup_partial_outbound_rpc_block(5);
+        node_sock
+            .write_all(&mask_client_frame(OPCODE_CLOSE, &1000u16.to_be_bytes()))
+            .unwrap();
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+
+        let mut received = Vec::new();
+        node_sock.read_to_end(&mut received).unwrap();
+        assert_eq!(
+            received.len(),
+            5,
+            "mid-frame peer Close must not splice a Close reply: {received:?}"
+        );
+        assert_eq!(received[0], 0x80 | OPCODE_TEXT);
+        bridge.drain(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unstarted_queued_frame_drain_emits_close_1001() {
+        let (bridge, mut node_sock, rpc_handle) = setup_partial_outbound_rpc_block(0);
+        bridge.drain(Duration::from_secs(2));
+        assert_eq!(rpc_handle.join().unwrap().unwrap_err().status, 503);
+
+        let (op, close_pl) = read_server_ws_frame(&mut node_sock);
+        assert_eq!(op, OPCODE_CLOSE);
+        assert_eq!(close_pl, 1001u16.to_be_bytes());
+        let mut rest = Vec::new();
+        node_sock.read_to_end(&mut rest).unwrap();
+        assert!(
+            rest.is_empty(),
+            "unexpected trailing bytes after Close(1001): {rest:?}"
+        );
     }
 }
