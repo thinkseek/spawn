@@ -146,17 +146,47 @@ impl KeyCache {
         evicted_ids
     }
 
+    /// Refreshes `key` and the cache entry's timestamp only if `node_id` is
+    /// already present, unexpired, and matches `boot_id`, preserving `node_name`.
+    pub fn refresh_if_present(&self, node_id: &str, key: PublicKey, boot_id: &str) -> bool {
+        let mut entries = self.lock();
+        let Some(entry) = entries.get_mut(node_id) else {
+            return false;
+        };
+        if entry.at.elapsed() >= self.ttl {
+            entries.remove(node_id);
+            return false;
+        }
+        if entry.cached.boot_id != boot_id {
+            return false;
+        }
+        entry.cached.key = key;
+        entry.at = Instant::now();
+        true
+    }
+
     /// Removes any cached public key for `node_id`.
     pub fn evict(&self, node_id: &str) {
         self.lock().remove(node_id);
     }
 
-    /// Removes every cached public key bound to `node_name` whose `node_id`
-    /// differs from `keep_node_id`, returning the evicted `node_id`s without
-    /// inserting `keep_node_id`.
-    pub fn evict_by_name_except(&self, node_name: &str, keep_node_id: &str) -> Vec<String> {
+    /// Removes `node_id` (if present) and every cached public key bound to
+    /// `node_name`, returning all evicted `node_id`s without inserting anything.
+    pub fn evict_by_id_or_name(&self, node_id: &str, node_name: Option<&str>) -> Vec<String> {
         let mut entries = self.lock();
-        evict_name_entries(&mut entries, node_name, keep_node_id)
+        let mut evicted_ids = Vec::new();
+        entries.retain(|id, entry| {
+            let matches_id = id == node_id;
+            let matches_name =
+                node_name.is_some_and(|name| entry.cached.node_name.as_deref() == Some(name));
+            if matches_id || matches_name {
+                evicted_ids.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        evicted_ids
     }
 
     /// Returns the number of entries currently in the cache (including unexpired and uncollected ones).
@@ -238,29 +268,60 @@ mod tests {
     }
 
     #[test]
-    fn evict_by_name_except_removes_superseded_node_without_inserting_replacement() {
+    fn evict_by_id_or_name_removes_same_id_and_same_name_without_inserting() {
         let cache = KeyCache::new(Duration::from_mins(2), 16);
         assert!(
             cache
                 .insert_with_name("old_node", key(1), "b1", Some("orb".to_string()))
                 .is_empty()
         );
+        cache.insert("same_id_unnamed", key(2), "b1");
         assert!(
             cache
-                .insert_with_name("other_node", key(2), "b2", Some("mac24".to_string()))
+                .insert_with_name("other_node", key(3), "b2", Some("mac24".to_string()))
                 .is_empty()
         );
 
-        let evicted = cache.evict_by_name_except("orb", "new_node");
-        assert_eq!(evicted, vec!["old_node".to_string()]);
+        let mut evicted = cache.evict_by_id_or_name("same_id_unnamed", Some("orb"));
+        evicted.sort();
+        assert_eq!(
+            evicted,
+            vec!["old_node".to_string(), "same_id_unnamed".to_string()]
+        );
         assert!(cache.get("old_node").is_none());
-        assert!(cache.get("new_node").is_none());
+        assert!(cache.get("same_id_unnamed").is_none());
+        assert!(cache.get("fresh_id").is_none());
         assert_eq!(
             cache.get("other_node").unwrap().node_name.as_deref(),
             Some("mac24")
         );
-        assert!(cache.evict_by_name_except("mac24", "other_node").is_empty());
-        assert_eq!(cache.get("other_node").unwrap().key, key(2));
+
+        let by_id_only = cache.evict_by_id_or_name("other_node", None);
+        assert_eq!(by_id_only, vec!["other_node".to_string()]);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn refresh_if_present_only_refreshes_matching_unexpired_boot() {
+        let cache = KeyCache::new(Duration::from_mins(1), 8);
+        assert!(!cache.refresh_if_present("missing", key(1), "b1"));
+        assert!(cache.get("missing").is_none());
+
+        cache.insert_with_name("n1", key(1), "b1", Some("orb".to_string()));
+        assert!(!cache.refresh_if_present("n1", key(2), "b2"));
+        assert_eq!(cache.get("n1").unwrap().key, key(1));
+        assert_eq!(cache.get("n1").unwrap().boot_id, "b1");
+
+        assert!(cache.refresh_if_present("n1", key(3), "b1"));
+        let refreshed = cache.get("n1").unwrap();
+        assert_eq!(refreshed.key, key(3));
+        assert_eq!(refreshed.boot_id, "b1");
+        assert_eq!(refreshed.node_name.as_deref(), Some("orb"));
+
+        let expired = KeyCache::new(Duration::ZERO, 8);
+        expired.insert_with_name("n2", key(4), "b1", Some("mac24".to_string()));
+        assert!(!expired.refresh_if_present("n2", key(5), "b1"));
+        assert!(expired.is_empty());
     }
 
     #[test]
