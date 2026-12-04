@@ -1,8 +1,14 @@
 import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
-import { bindDeviceCookieWithToken, setServeToken, verifyAndApplyToken } from "../api";
+import {
+  bindDeviceCookieWithToken,
+  getAuthEpoch,
+  getAuthSyncEpoch,
+  setServeToken,
+  verifyAndApplyToken,
+} from "../api";
 import { suggestDefaultDeviceLabel } from "../deviceAuth";
 import type { AuthPromptReason } from "../token";
 import { LocaleSwitch, ThemeSwitch } from "./Sidebar";
@@ -42,6 +48,13 @@ export function TokenGate({
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [clearedNote, setClearedNote] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const host = typeof window !== "undefined" ? window.location.host : "";
   const defaultDeviceName = useMemo(
     () =>
@@ -76,16 +89,33 @@ export function TokenGate({
     setClearedNote(null);
     try {
       if (rememberDevice) {
+        const epochBeforeBind = getAuthEpoch();
+        const syncBeforeBind = getAuthSyncEpoch();
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
-        if (bind.kind === "stale") return;
+        if (!mountedRef.current || bind.kind === "stale") return;
         if (bind.kind === "bound") {
+          // Recheck both auth counters immediately before clearing the bearer
+          // and entering the dashboard (`bindDeviceCookieWithToken` advances
+          // authEpoch by 1 on `bound`).
+          if (
+            getAuthEpoch() !== epochBeforeBind + 1 ||
+            getAuthSyncEpoch() !== syncBeforeBind
+          ) {
+            return;
+          }
           // The browser sent the HttpOnly cookie back: it holds the
           // credential now, so any secret saved in localStorage goes.
           setServeToken(null);
           setToken("");
           onAuthenticated();
+          return;
+        }
+        if (
+          getAuthEpoch() !== epochBeforeBind ||
+          getAuthSyncEpoch() !== syncBeforeBind
+        ) {
           return;
         }
         if (bind.kind === "refused" && bind.status === 401) {
@@ -107,15 +137,30 @@ export function TokenGate({
         // and stays saved.
       }
 
+      const epochBeforeVerify = getAuthEpoch();
+      const syncBeforeVerify = getAuthSyncEpoch();
       const verdict = await verifyAndApplyToken(token);
+      if (!mountedRef.current || (!verdict.ok && verdict.stale)) return;
       if (verdict.ok) {
+        if (
+          getAuthEpoch() !== epochBeforeVerify + 1 ||
+          getAuthSyncEpoch() !== syncBeforeVerify
+        ) {
+          return;
+        }
         setToken("");
         onAuthenticated();
         return;
       }
+      if (
+        getAuthEpoch() !== epochBeforeVerify ||
+        getAuthSyncEpoch() !== syncBeforeVerify
+      ) {
+        return;
+      }
       setError(verdict.message);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 

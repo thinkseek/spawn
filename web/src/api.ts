@@ -609,18 +609,62 @@ export async function verifyAndApplyToken(
   raw: string,
   signal?: AbortSignal,
 ): Promise<TokenVerifyResult> {
-  return verifyTokenWithFetch(
-    raw,
-    sameOriginFetch,
-    (token) => setServeToken(token),
-    signal,
-    (payload, etag) => {
-      reads.seed("/api/overview", etag, payload, 1_500);
-      if (etag) {
-        saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
-      }
-    },
-  );
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
+  const isStillCurrent = () =>
+    !signal?.aborted &&
+    getAuthEpoch() === requestEpoch &&
+    authSyncEpoch === requestSync;
+  if (!isStillCurrent()) {
+    return { ok: false, stale: true, message: "" };
+  }
+  let applied = false;
+  let appliedEpoch: number | null = null;
+  let result: TokenVerifyResult;
+  try {
+    result = await verifyTokenWithFetch(
+      raw,
+      sameOriginFetch,
+      (token) => {
+        if (!isStillCurrent()) return;
+        setServeToken(token);
+        applied = true;
+        appliedEpoch = getAuthEpoch();
+      },
+      signal,
+      (payload, etag) => {
+        if (
+          !applied ||
+          signal?.aborted ||
+          getAuthEpoch() !== appliedEpoch ||
+          authSyncEpoch !== requestSync
+        ) {
+          return;
+        }
+        reads.seed("/api/overview", etag, payload, 1_500);
+        if (etag) {
+          saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+        }
+      },
+    );
+  } catch (cause) {
+    if (isAbortError(cause) || signal?.aborted) {
+      return { ok: false, stale: true, message: "" };
+    }
+    throw cause;
+  }
+  if (!result.ok) {
+    return isStillCurrent() ? result : { ok: false, stale: true, message: "" };
+  }
+  if (
+    !applied ||
+    signal?.aborted ||
+    getAuthEpoch() !== appliedEpoch ||
+    authSyncEpoch !== requestSync
+  ) {
+    return { ok: false, stale: true, message: "" };
+  }
+  return result;
 }
 
 if (typeof window !== "undefined") {
@@ -1035,18 +1079,29 @@ export async function bindDeviceCookieWithToken(
   body: DeviceCookieRequest,
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
+  if (signal?.aborted) {
+    return { kind: "stale" };
+  }
   const checked = validateSubmittedToken(rawToken);
   if (!checked.ok) {
     return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
   }
   const requestEpoch = getAuthEpoch();
   const requestSync = authSyncEpoch;
-  const res = await bindDeviceCookieWithFetch(
-    sameOriginFetch,
-    body,
-    { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
-    signal,
-  );
+  let res: CookieBindResult;
+  try {
+    res = await bindDeviceCookieWithFetch(
+      sameOriginFetch,
+      body,
+      { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
+      signal,
+    );
+  } catch (cause) {
+    if (isAbortError(cause) || signal?.aborted) {
+      return { kind: "stale" };
+    }
+    throw cause;
+  }
   warnOfDeviceLeftActive(res);
   if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
     return { kind: "stale" };
@@ -1069,9 +1124,20 @@ export async function bindCurrentDeviceCookie(
   body: DeviceCookieRequest = {},
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
+  if (signal?.aborted) {
+    return { kind: "stale" };
+  }
   const requestEpoch = getAuthEpoch();
   const requestSync = authSyncEpoch;
-  const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  let res: CookieBindResult;
+  try {
+    res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  } catch (cause) {
+    if (isAbortError(cause) || signal?.aborted) {
+      return { kind: "stale" };
+    }
+    throw cause;
+  }
   warnOfDeviceLeftActive(res);
   if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
     return { kind: "stale" };

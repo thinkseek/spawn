@@ -108,7 +108,7 @@ export type TokenSubmitValidation =
 /** Closed result of submitting a candidate token through the login gate. */
 export type TokenVerifyResult =
   | { ok: true }
-  | { ok: false; message: string };
+  | { ok: false; message: string; stale?: boolean };
 
 /** Canonical auth synchronization events emitted at HTTP boundaries or storage events. */
 export type AuthSyncEvent =

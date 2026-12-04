@@ -30,6 +30,7 @@ import {
   reportUnauthorizedStatus,
   setServeToken,
   subscribeAuthSync,
+  verifyAndApplyToken,
 } from "../src/api.ts";
 import { TOKEN_KEY, takeUrlToken } from "../src/token.ts";
 
@@ -721,6 +722,38 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
       assert.deepEqual(await gateSwapBind, { kind: "stale" });
       assert.equal(getAuthEpoch(), epochAfterSwap2);
       assert.equal(getServeToken(), "sd1.replacement2.secret");
+
+      // Fetch rejecting with AbortError on signal abort also resolves to stale without throwing.
+      globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal;
+          const failAbort = () =>
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          if (sig?.aborted) {
+            failAbort();
+            return;
+          }
+          sig?.addEventListener("abort", failAbort, { once: true });
+        })) as typeof fetch;
+
+      const epochBeforeAbortReject = getAuthEpoch();
+      const acReject1 = new AbortController();
+      const pRejectCurrent = bindCurrentDeviceCookie({ mint_new: false }, acReject1.signal);
+      await new Promise((r) => setImmediate(r));
+      acReject1.abort();
+      assert.deepEqual(await pRejectCurrent, { kind: "stale" });
+
+      const acReject2 = new AbortController();
+      const pRejectToken = bindDeviceCookieWithToken(
+        "sd1.dev_1.secret",
+        { mint_new: false },
+        acReject2.signal,
+      );
+      await new Promise((r) => setImmediate(r));
+      acReject2.abort();
+      assert.deepEqual(await pRejectToken, { kind: "stale" });
+      assert.equal(getAuthEpoch(), epochBeforeAbortReject);
+      assert.equal(getServeToken(), "sd1.replacement2.secret");
     } finally {
       unsub();
     }
@@ -761,6 +794,61 @@ test("shouldClearBearerAfterAutoBind allows clearing bound bearer only when only
     } finally {
       unsubStale();
     }
+
+    // verifyAndApplyToken applies fresh verification and refuses stale overwrite on token swap, 401, or abort.
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ sessions: [] }), { status: 200 })) as typeof fetch;
+    const freshVerify = await verifyAndApplyToken("spw_fresh");
+    assert.deepEqual(freshVerify, { ok: true });
+    assert.equal(getServeToken(), "spw_fresh");
+    assert.equal(store.get(TOKEN_KEY), "spw_fresh");
+
+    let releaseVerifySwap!: () => void;
+    globalThis.fetch = (async () => {
+      await new Promise<void>((r) => {
+        releaseVerifySwap = r;
+      });
+      return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+    }) as typeof fetch;
+    const pVerifySwap = verifyAndApplyToken("spw_old");
+    await new Promise((r) => setImmediate(r));
+    setServeToken("spw_newer");
+    releaseVerifySwap();
+    assert.deepEqual(await pVerifySwap, { ok: false, stale: true, message: "" });
+    assert.equal(getServeToken(), "spw_newer");
+    assert.equal(store.get(TOKEN_KEY), "spw_newer");
+
+    let releaseVerify401!: () => void;
+    globalThis.fetch = (async () => {
+      await new Promise<void>((r) => {
+        releaseVerify401 = r;
+      });
+      return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+    }) as typeof fetch;
+    const pVerify401 = verifyAndApplyToken("spw_old");
+    await new Promise((r) => setImmediate(r));
+    reportUnauthorizedStatus(401);
+    releaseVerify401();
+    assert.deepEqual(await pVerify401, { ok: false, stale: true, message: "" });
+    assert.equal(getServeToken(), "spw_newer");
+
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        const failAbort = () =>
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        if (sig?.aborted) {
+          failAbort();
+          return;
+        }
+        sig?.addEventListener("abort", failAbort, { once: true });
+      })) as typeof fetch;
+    const verifyAc = new AbortController();
+    const pVerifyAbort = verifyAndApplyToken("spw_abort", verifyAc.signal);
+    await new Promise((r) => setImmediate(r));
+    verifyAc.abort();
+    assert.deepEqual(await pVerifyAbort, { ok: false, stale: true, message: "" });
+    assert.equal(getServeToken(), "spw_newer");
   } finally {
     setServeToken(null);
     globalThis.fetch = prevFetch;
