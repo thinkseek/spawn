@@ -1875,36 +1875,51 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   can receive a verdict and the alert stream stays silent. Both are always
   on Home (`CRITICAL_ALERT_KINDS`) with EN/ZH titles.
   - `source_main_red` (subject the source path, key
-    `source_main_red:<source>:<mission_source_reds.since_ms>`): at every
-    `SPAWN_ALERT_CHECK_SECS` reading the store's `SOURCE_REDS` read returns
-    the `mission_source_reds` ledger — one row per source whose main is red
-    on a gate scenario, written by the integrator's believed `MainRed`
-    path (a `Class::Work` failure set, no connection/database fault, no
-    crash, and the probe finding no green main) and deleted by
-    `source.main_green`. The fold keeps the first record's `since_ms` and
-    `event` for the whole episode while later red probes move `main`,
-    `scenario`, `failures` and `red_ms`, so the key is stable across
-    restarts and updates. The text names the scenario, the episode's
-    duration (`idle_words(since_ms .. now)`), the exact
-    `failure_count` and the first three test names (the SQL bounds
-    `failure_names` to five; failure messages are never surfaced); evidence
-    carries the full bounded names, distinct classes, the task list and the
-    missions whose `sources` array names the source. It fires at the first
-    reading after the row appears (within one 30 s pass) with no threshold
-    and no environment knob; a moved episode records one `alert.updated`
-    in place. Reconciliation is by the full episode key
-    `source_main_red:<source>:<since_ms>` (not the source path alone): the
-    reading whose ledger no longer lists that exact key clears the open
-    row — the row is gone on `source.main_green` (matching source and
-    scenario) or otherwise deleted, or a same-source new episode with a
-    fresh `since_ms` replaces the stale open key in the same pass. The
-    latter is the restart / failed-read-tick path that misses the green
-    reading: key-based clearing removes the old critical alert while the
-    new episode fires, instead of stacking two alerts for one source. A key
-    the owner judged is not re-fired for the same episode; a later
-    green-and-red is a new `since_ms` key. This is the alert the 69.5 h
-    `check-tests.sh` red-main incident lacked: the ledger row with 21
-    failures existed the whole time and only its surface was missing.
+    `source_main_red:<source>:<scenario>:<mission_source_reds.since_ms>`):
+    at every `SPAWN_ALERT_CHECK_SECS` reading the store's `SOURCE_REDS` read
+    returns the `mission_source_reds` ledger — one row per red EPISODE whose
+    identity is the composite primary key `(source, scenario)` ("this
+    scenario is red on this source's main"), written by the integrator's
+    believed `MainRed` path (a `Class::Work` failure set, no
+    connection/database fault, no crash, and the probe finding no green
+    main) and deleted scenario-scoped by `source.main_green` (the producer
+    emits the green only when the gate's passed base check equals the
+    episode's `scenario`, `integrate.rs`). A source red on two checks at
+    once keeps two rows and fires two keys; the old source-only primary key
+    fused those episodes and last-writer-won (the cardinality defect fixed
+    by this identity). The fold keeps the first record's `since_ms` and
+    `event` for each `(source, scenario)` episode while later red records
+    for the same episode move `main`, `failures` and `red_ms` and
+    accumulate `tasks`, so the key is stable across restarts and updates.
+    The source-level probe accounting — "has this candidate SHA already
+    been probed on this red main?" — is a separate concept in
+    `mission_source_red_probes`, keyed by `source` alone with the
+    append-only `probed_candidates` ledger and `probed_ms`; it is joined
+    onto every scenario row of the read (and onto the GATED `red` model the
+    integrator judges with), survives one scenario's green while another
+    episode is red, and is reaped when the source's last red row ends. The
+    text names the scenario, the episode's duration
+    (`idle_words(since_ms .. now)`), the exact `failure_count` and the
+    first three test names (the SQL bounds `failure_names` to five; failure
+    messages are never surfaced); evidence carries the full bounded names,
+    distinct classes, the task list and the missions whose `sources` array
+    names the source. It fires at the first reading after the row appears
+    (within one 30 s pass) with no threshold and no environment knob; a
+    moved episode records one `alert.updated` in place. Reconciliation is
+    by the full episode key
+    `source_main_red:<source>:<scenario>:<since_ms>` (not the source path
+    alone): the reading whose ledger no longer lists that exact key clears
+    the open row — the row is gone on its scenario's `source.main_green`
+    (matching source and scenario) or otherwise deleted, or a same-source
+    new episode with a fresh `since_ms` replaces the stale open key in the
+    same pass. The latter is the restart / failed-read-tick path that
+    misses the green reading: key-based clearing removes the old critical
+    alert while the new episode fires, instead of stacking two alerts for
+    one episode. A key the owner judged is not re-fired for the same
+    episode; a later green-and-red is a new `since_ms` key. This is the
+    alert the 69.5 h `check-tests.sh` red-main incident lacked: the ledger
+    row with 21 failures existed the whole time and only its surface was
+    missing.
   - `host_fault_streak` (subject `mission #<id>`, key
     `host_fault_streak:<mission>:<the run's first task.gated event id>`):
     the store's `HOST_FAULT_STREAKS` read reconstructs, per mission, the
@@ -3854,32 +3869,48 @@ are per-agent uids or a mount per engine.
      host's), and the test server's log shows no crash in the gate's window;
      otherwise it is a `candidate and base` host fault, as before (`base`
      when the base check below found it, before any candidate ran). A red is
-     one record per source,
-     `source.main_red` (`main`, `scenario`, `failures` with their class),
-     the first of its red carrying `alert`; the store keeps one row per
-     source (`mission_source_reds`: one row per source, whatever the check;
-     a later red, on the same main or a later one, moves `main` on and
-     keeps `since_ms`, with no new alert, and a red on a second check
-     replaces the first's `scenario`) and GATED gives each mission its
-     source's `red`. The task's gate is recorded `host_fault` with evidence
+     one record per red EPISODE,
+     `source.main_red` (`source`, `scenario`, `main`, `failures` with their
+     class), the first record for an identity carrying `alert`; the store
+     keeps one row per `(source, scenario)` in `mission_source_reds` (the
+     composite primary key is the record's real identity — "this scenario is
+     red on this source's main"): a later red for the SAME episode, on the
+     same main or a later one, moves `main`/`failures` on and advances
+     `red_ms`, accumulates `tasks`, and keeps the first record's
+     `since_ms`/`event` with no new alert; a red on a second check is a
+     separate row with its own `since_ms` and its own alert rather than
+     replacing the first's `scenario`. GATED gives each mission its
+     source's oldest episode `red` deterministically (`since_ms, scenario`
+     limit 1 — the integrator judges one gate's `BASE_CHECK` at a time),
+     while `SOURCE_REDS` enumerates every scenario for the alert stream.
+     The task's gate is recorded `host_fault` with evidence
      `main_red` and `fact.on` `main`: no backoff, no run of host faults, no
      escalation, never counted toward the cap or a halt.
      While the source's fetched main is the red one, a ready task is not
      starved: `Integrator::red_holds` decides a probe per task. The interval
      rule is unchanged for repeats: each `SPAWN_GATE_MAIN_RED_PROBE_MS` (an
-     hour by default) after the last red or probe, a gate runs anyway, a
-     probe (`source.main_probe`, written as its gate starts, so a ready task
-     that gets no gate that pass spends none; the store refuses one that is
-     not due, and the gate then does not start; `probe` on its `task.gated`).
-     Issue #373 adds the fresh-candidate bypass: the red row carries an
-     additive `probed_candidates` jsonb ledger of candidate SHAs spent on
-     that red main, and a task whose `candidate` SHA is absent from it is
-     probed on the next pass with no interval wait. The probe record names
-     the candidate; the `source.main_probe` fold appends it (deduped), and
-     the store's due guard accepts the immediate probe through the same
-     ledger clause, so the decision and the persistence agree. The same SHA
-     probed again is in the ledger and keeps the hourly backoff; a task with
-     no candidate keeps interval-only behavior.
+     hour by default) after the latest red across the source's episodes or
+     the latest probe, a gate runs anyway, a probe (`source.main_probe`,
+     written as its gate starts, so a ready task that gets no gate that
+     pass spends none; the store refuses one that is not due, and the gate
+     then does not start; `probe` on its `task.gated`).
+     Issue #373 adds the fresh-candidate bypass: the SOURCE-LEVEL probe
+     ledger `mission_source_red_probes` (one row per `source`, its own
+     correct key — the probe question is "has this candidate SHA already
+     been probed on this source's red main?", independent of which scenario
+     episode drove the gate) carries an additive `probed_candidates` jsonb
+     ledger of candidate SHAs spent on that red main plus `probed_ms`; it
+     is joined onto every `mission_source_reds` read (GATED and
+     SOURCE_REDS). A task whose `candidate` SHA is absent from it is probed
+     on the next pass with no interval wait. The probe record names the
+     candidate; the `source.main_probe` fold upserts the source row and
+     appends the candidate (deduped), and the store's due guard accepts
+     the immediate probe through the same ledger clause, so the decision
+     and the persistence agree. The same SHA probed again is in the ledger
+     and keeps the hourly backoff; a task with no candidate keeps
+     interval-only behavior. The probe row is created by the first probe
+     and reaped by `source.main_green` only when the last `(source,
+     scenario)` red row for the source ends.
      A matching-main probe is judged under `SPAWN_GATE_RED_UNSOLVED=1` and is
      NOT given `SPAWN_GATE_BASE_CHECK`: gate.sh's candidate-phase diff
      semantics excuse exactly the tests main's red runs fail (the shared
@@ -3894,11 +3925,17 @@ are per-agent uids or a mount per engine.
      written to the verdict file at once and kept in every fact the gate
      writes after (`base_check`), so the integrator records
      `source.main_green` whatever the gate ends with (a verdict, a host fault
-     on another check, no room, an abort); it deletes the row (with the red's
-     `since_ms`), and the gate goes on judging the candidate as usual. A
-     still-red confirmation folds a new `source.main_red` forward (moving
-     `main`/`scenario`/`failures`/`red_ms`, keeping `since_ms` and the
-     ledger). A mission on the source whose scenarios have no such check
+     on another check, no room, an abort). Green is scenario-scoped: the
+     producer sends it only when the passed base check equals the red
+     episode's `scenario`, so the fold deletes exactly that
+     `(source, scenario)` row (the green enrichment carries the red's
+     `since_ms`/`red_main`), leaves a concurrent second scenario's row, and
+     reaps the source probe ledger once the last red row ends; the gate
+     goes on judging the candidate as usual. A still-red confirmation for
+     the same episode folds a new `source.main_red` forward (moving
+     `main`/`failures`/`red_ms`, accumulating `tasks`, keeping `scenario`,
+     `since_ms` and the first `event`); a red on a different check is a new
+     episode row. A mission on the source whose scenarios have no such check
      cannot run it ("not run"): it waits like the others, until main moves
      or another mission's gate finds main green. The head's re-judging of a
      rejection runs on an older base and strips both red flags. Defense in

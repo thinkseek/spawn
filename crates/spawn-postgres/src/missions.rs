@@ -1289,9 +1289,15 @@ select jsonb_build_object(
 /// the integrator may judge, land, or hold to its budget, with the brief and
 /// the report a landing's message is written from. Each names `hold`, the
 /// active owner's hold on its source (or null), `red` its source's red main
-/// (`mission_source_reds`: main, scenario, since_ms, latest_ms, probed_ms,
-/// probed_candidates — the candidate SHAs already probed on this red main; or
-/// null), and each task `held_by`. The mission's baseline and each task's
+/// episode that matches this mission's baseline main (`mission_source_reds`:
+/// main, scenario, since_ms, latest_ms, probed_ms, probed_candidates — the
+/// candidate SHAs already probed on this red main; or null). `latest_ms` is
+/// the commit-mapped `max(red_ms)` over EVERY episode of the source on the
+/// same main — the exact anchor the `source.main_probe` due guard uses — and
+/// the representative episode is the NEWEST such episode (then latest
+/// `since_ms`, then scenario), so a stale permanently-stuck episode on an
+/// older main cannot shadow the current red this mission judges. Each task
+/// `held_by`. The mission's baseline and each task's
 /// base and candidate are read through the commit map (objective 173): the
 /// commits they are now, after a history rewrite (null for a dropped one),
 /// through `spawn_commit_now_rows` joined LATERAL, which PostgreSQL inlines
@@ -1310,13 +1316,51 @@ from (
          m.gate_host_due_ms, m.gate_base_disagrees, m.gate_rejection_objective,
          m.objectives, m.sources ->> 0 as source,
          (select h.hold from mission_source_holds h where h.source = m.sources ->> 0) as hold,
-         (select jsonb_build_object('main', coalesce(rm.now, r.main), 'scenario', r.scenario,
-                                    'since_ms', r.since_ms, 'latest_ms', r.red_ms,
-                                    'probed_ms', r.probed_ms,
-                                    'probed_candidates', coalesce(r.probed_candidates, '[]'::jsonb))
-            from mission_source_reds r
-           cross join lateral spawn_commit_now_rows(r.main) rm
-           where r.source = m.sources ->> 0) as red,
+         (select jsonb_build_object('main', coalesce(rm.now, pick.main),
+                                    'scenario', pick.scenario,
+                                    'since_ms', pick.since_ms,
+                                    'latest_ms', agg.last_red_ms,
+                                    'probed_ms', p.probed_ms,
+                                    'probed_candidates', coalesce(p.probed_candidates, '[]'::jsonb))
+            from lateral (
+              -- The episodes on THIS mission's baseline main, commit-mapped
+              -- through the same inlined rows lateral the rest of GATED uses
+              -- (objective 190: the plan reads the map's primary key, no
+              -- plpgsql call per episode), and exactly the set the
+              -- `source.main_probe` due guard filters on; a null baseline
+              -- (fixtures / a baseline the map dropped) keeps the
+              -- source-wide set. The representative is the newest red, not
+              -- the oldest: an old stuck episode on a previous main must not
+              -- name the scenario the integrator runs for the current red.
+              select r.*,
+                     row_number() over (order by r.red_ms desc,
+                                               r.since_ms desc,
+                                               r.scenario asc) as pick_rn
+                from mission_source_reds r
+                cross join lateral spawn_commit_now_rows(r.main) rmap
+               where r.source = m.sources ->> 0
+                 and (m.baseline is null
+                      or coalesce(rmap.now, r.main) = coalesce(mb.now, m.baseline))
+            ) pick
+            cross join lateral spawn_commit_now_rows(pick.main) rm
+            cross join lateral (
+              -- The SAME filtered set as the pick, with the same per-episode
+              -- mapping: the due guard anchors the interval on
+              -- max(r.red_ms) across all commit-mapped episodes, so the
+              -- client's red_holds math must project that same max (R2 P1:
+              -- an oldest-row `red_ms` made a 70-minute check-tests episode
+              -- outrank a 30-minute check-web one and the client declared
+              -- every pass due while the server guard refused the probe as
+              -- not due).
+              select max(r2.red_ms) as last_red_ms
+                from mission_source_reds r2
+                cross join lateral spawn_commit_now_rows(r2.main) amap
+               where r2.source = m.sources ->> 0
+                 and (m.baseline is null
+                      or coalesce(amap.now, r2.main) = coalesce(mb.now, m.baseline))
+            ) agg
+            left join mission_source_red_probes p on p.source = pick.source
+           where pick.pick_rn = 1) as red,
          (select max(e.recorded_at_ms) from spawn_events e
            where e.session_id = 'session_control' and e.event_name = 'control.recorded'
              and e.kind -> 'detail' -> 'record' ->> 'type' = 'mission.configured'
@@ -3636,10 +3680,12 @@ mod tests {
     }
 
     /// Objective 190: the integrator's polled read of the gated missions
-    /// reads each baseline, base and candidate, the red's main and the
-    /// gate's two pushed commits (objective 177's) through the commit map
-    /// inlined: its plan reads the map's primary key and calls no
-    /// `spawn_commit_now`, so no function runs per row.
+    /// reads each baseline, base and candidate, the red episode set's main
+    /// mappings (the pick filter, the picked episode's projected main and
+    /// the max-anchor filter) and the gate's two pushed commits (objective
+    /// 177's) through the commit map inlined: its plan reads the map's
+    /// primary key and calls no plpgsql `spawn_commit_now`, so no function
+    /// runs per row.
     #[test]
     fn the_gated_read_reads_the_commit_map_inlined() {
         let schema = crate::testing::TestSchema::new("gated_inlined");
@@ -3655,8 +3701,10 @@ mod tests {
         assert_eq!(
             plan.matches(r#""Relation Name":"spawn_commit_map""#)
                 .count(),
-            6,
-            "the baseline, the base, the candidate, the red's main and the two pushed: {plan}"
+            8,
+            "the mission baseline, the task base/candidate, the red pick \
+             mapping, the picked red main, the red max-anchor mapping and the \
+             two pushed commits: {plan}"
         );
     }
 
@@ -3688,6 +3736,26 @@ mod tests {
                      from generate_series(1, 398) i;
                  update mission_tasks set gate_parked_pushed = base where id % 3 = 0;
                  update mission_tasks set gate_load_sensitive_pushed = base where id % 4 = 0;
+                 -- Two red episodes on the source mission 1 names. Mission 1's
+                 -- baseline is 0x002 and the map translates 0x002 -> 1000002
+                 -- while 0x004 -> 1000004, so the baseline-matched set is
+                 -- only the check-tests episode; the parity comparison below
+                 -- therefore executes the red lateral/scalar translation with
+                 -- real rows on both forms.
+                 update mission_missions set sources = jsonb_build_array('/data01/live-red-source')
+                  where id = 1;
+                 insert into mission_source_reds
+                   (source, scenario, event, main, failures, since_ms, red_ms, tasks)
+                 values ('/data01/live-red-source', 'check-tests.sh', 900001,
+                         lpad(to_hex(2), 40, '0'),
+                         jsonb_build_array(jsonb_build_object('test', 'live t1', 'class', 'red')),
+                         1000, 2000, jsonb_build_array(7)),
+                        ('/data01/live-red-source', 'check-web.sh', 900002,
+                         lpad(to_hex(4), 40, '0'),
+                         jsonb_build_array(jsonb_build_object('test', 'live t2', 'class', 'red')),
+                         3000, 4000, jsonb_build_array(8));
+                 insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+                 values ('/data01/live-red-source', 1500, '[]'::jsonb);
                  analyze mission_missions; analyze mission_tasks;",
                 name = schema.name()
             ))
@@ -3702,19 +3770,20 @@ mod tests {
     fn gated_scalar_form() -> String {
         let mut text = super::GATED.to_string();
         for (lateral, scalar) in [
-            (
-                "mb.now as baseline",
-                "spawn_commit_now(m.baseline) as baseline",
-            ),
+            // `mb.now` is read in the select list AND in the red episode
+            // filters, so the substring rewrite covers every reference.
+            ("mb.now", "spawn_commit_now(m.baseline)"),
             ("'base', kb.now", "'base', spawn_commit_now(k.base)"),
             (
                 "'candidate', kc.now",
                 "'candidate', spawn_commit_now(k.candidate)",
             ),
             (
-                "coalesce(rm.now, r.main)",
-                "coalesce(spawn_commit_now(r.main), r.main)",
+                "coalesce(rm.now, pick.main)",
+                "coalesce(spawn_commit_now(pick.main), pick.main)",
             ),
+            ("rmap.now", "spawn_commit_now(r.main)"),
+            ("amap.now", "spawn_commit_now(r2.main)"),
             (
                 "coalesce(kl.now, k.gate_load_sensitive_pushed)",
                 "coalesce(spawn_commit_now(k.gate_load_sensitive_pushed), k.gate_load_sensitive_pushed)",
@@ -3723,28 +3792,27 @@ mod tests {
                 "coalesce(kp.now, k.gate_parked_pushed)",
                 "coalesce(spawn_commit_now(k.gate_parked_pushed), k.gate_parked_pushed)",
             ),
+            // Drop every rows-lateral join clause (indentation and the
+            // surrounding whitespace stay; the scalar calls above carry the
+            // mapping). The assertion below proves no rows call survives.
             (
-                "    cross join lateral spawn_commit_now_rows(m.baseline) mb\n",
+                "cross join lateral spawn_commit_now_rows(m.baseline) mb",
+                "",
+            ),
+            ("cross join lateral spawn_commit_now_rows(r.main) rmap", ""),
+            ("cross join lateral spawn_commit_now_rows(pick.main) rm", ""),
+            ("cross join lateral spawn_commit_now_rows(r2.main) amap", ""),
+            ("cross join lateral spawn_commit_now_rows(k.base) kb", ""),
+            (
+                "cross join lateral spawn_commit_now_rows(k.candidate) kc",
                 "",
             ),
             (
-                "           cross join lateral spawn_commit_now_rows(r.main) rm\n",
+                "cross join lateral spawn_commit_now_rows(k.gate_load_sensitive_pushed) kl",
                 "",
             ),
             (
-                "        cross join lateral spawn_commit_now_rows(k.base) kb\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.candidate) kc\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.gate_load_sensitive_pushed) kl\n",
-                "",
-            ),
-            (
-                "        cross join lateral spawn_commit_now_rows(k.gate_parked_pushed) kp\n",
+                "cross join lateral spawn_commit_now_rows(k.gate_parked_pushed) kp",
                 "",
             ),
         ] {
