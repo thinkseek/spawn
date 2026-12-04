@@ -1504,62 +1504,44 @@ mod tests {
     /// Build a real source worktree with one commit holding `files`
     /// `(path, text, mode)`, plus a bare `mirror.git` clone of it.
     /// Returns `(source path, mirror path, HEAD full sha)`.
+    ///
+    /// Test-owned git goes through [`crate::sources::test_git`] (the
+    /// sanctioned test seam over `spawn_host::test_git_command`, which
+    /// isolates the host's git configuration and supplies a test identity);
+    /// test code must not name the controller's own git builder — the
+    /// `sources::tests::every_controller_git_is_built_in_one_place` source
+    /// audit pins that single-place rule. `-C <dir>` sets the work
+    /// directory because the seam takes arguments only.
     fn git_fixture(base: &Path, files: &[(&str, &str, u32)]) -> (PathBuf, PathBuf, String) {
         let source = base.join("source");
         fs::create_dir_all(&source).expect("source dir");
         for (path, text, mode) in files {
             write(&source, path, text, *mode);
         }
-        let isolate = |command: &mut std::process::Command| {
-            command
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-        };
-        let mut init = super::git();
-        init.args(["init", "-q"]).current_dir(&source);
-        isolate(&mut init);
-        assert!(init.status().expect("git init").success(), "git init");
+        let source_dir = source.display().to_string();
+        crate::sources::test_git(&["-C", &source_dir, "init", "-q"]).expect("git init");
         for (key, value) in [
             ("user.email", "spawn-test@example.invalid"),
             ("user.name", "spawn test"),
         ] {
-            let mut config = super::git();
-            config.args(["config", key, value]).current_dir(&source);
-            isolate(&mut config);
-            assert!(
-                config.status().expect("git config").success(),
-                "git config {key}"
-            );
+            crate::sources::test_git(&["-C", &source_dir, "config", key, value])
+                .unwrap_or_else(|error| panic!("git config {key}: {error}"));
         }
-        let mut add = super::git();
-        add.args(["add", "-A"]).current_dir(&source);
-        isolate(&mut add);
-        assert!(add.status().expect("git add").success(), "git add");
-        let mut commit = super::git();
-        commit
-            .args(["commit", "-q", "-m", "fixture"])
-            .current_dir(&source);
-        isolate(&mut commit);
-        assert!(
-            commit.status().expect("git commit").success(),
-            "git commit (the fixture files are new)"
-        );
-        let mut head = super::git();
-        head.args(["rev-parse", "HEAD"]).current_dir(&source);
-        isolate(&mut head);
-        let commit = super::run_git(head, "git rev-parse HEAD")
-            .expect("HEAD sha")
-            .trim()
-            .to_string();
+        crate::sources::test_git(&["-C", &source_dir, "add", "-A"]).expect("git add");
+        crate::sources::test_git(&["-C", &source_dir, "commit", "-q", "-m", "fixture"])
+            .expect("git commit (the fixture files are new)");
+        let commit =
+            crate::sources::test_git(&["-C", &source_dir, "rev-parse", "HEAD"]).expect("HEAD sha");
         assert_eq!(commit.len(), 40, "a full sha");
         let mirror = base.join("mirror.git");
-        let mut clone = super::git();
-        clone
-            .args(["clone", "-q", "--bare"])
-            .arg(&source)
-            .arg(&mirror);
-        isolate(&mut clone);
-        assert!(clone.status().expect("git clone --bare").success());
+        crate::sources::test_git(&[
+            "clone",
+            "-q",
+            "--bare",
+            &source.display().to_string(),
+            &mirror.display().to_string(),
+        ])
+        .expect("git clone --bare");
         (source, mirror, commit)
     }
 
