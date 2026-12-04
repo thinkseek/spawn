@@ -44,7 +44,21 @@ impl Scratch {
             let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = root.join(format!("sp-ipc-{}-{seq}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(dir),
+                Ok(()) => {
+                    // Construct RAII owner immediately before enforcing the
+                    // worst-case `bind_uds` temporary pathname budget.
+                    let scratch = Self(dir);
+                    let max_tmp_socket = scratch.0.join("nested").join(format!(
+                        ".relative-core.sock.tmp.{}.999999",
+                        std::process::id()
+                    ));
+                    assert!(
+                        max_tmp_socket.as_os_str().len() < 100,
+                        "IPC scratch temp socket path must stay under SUN_LEN: {}",
+                        max_tmp_socket.display()
+                    );
+                    return scratch;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create the IPC scratch {}: {error}", dir.display()),
             }
@@ -177,6 +191,14 @@ fn spawn_ipc_v1_golden_pools_match_serve_ipc_default_constants() {
 fn bind_uds_atomic_sets_0600_and_verifies_peercred() {
     let dir = Scratch::new("bind");
     let sock_path = dir.0.join("nested").join("core.sock");
+    let worst_tmp =
+        sock_path.with_file_name(format!(".core.sock.tmp.{}.999999", std::process::id()));
+    assert!(
+        sock_path.as_os_str().len() < 100 && worst_tmp.as_os_str().len() < 100,
+        "IPC socket and temporary bind paths must stay under SUN_LEN: {}, {}",
+        sock_path.display(),
+        worst_tmp.display()
+    );
     let (listener, _lock, _, ()) = bind_uds(&sock_path, |_| Ok(())).unwrap();
     let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);

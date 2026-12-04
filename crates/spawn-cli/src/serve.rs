@@ -9119,13 +9119,16 @@ mod tests {
             let dir = root.join(format!("sp-sv-{}-{seq}", std::process::id()));
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {
-                    let socket = dir.join("hc.sock");
+                    // Construct RAII owner immediately before fallible checks so
+                    // even a path-budget panic removes the created directory.
+                    let scratch = UdsScratch(dir);
+                    let socket = scratch.0.join("hc.sock");
                     assert!(
                         socket.as_os_str().len() < 100,
                         "mock agent socket path must stay under SUN_LEN: {}",
                         socket.display()
                     );
-                    return UdsScratch(dir);
+                    return scratch;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create the UDS scratch {}: {error}", dir.display()),

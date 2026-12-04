@@ -593,6 +593,53 @@ case "$OUT" in
     ;;
 esac
 
+# --- T30: tracked dangling symlinks count as wild; untracked ones do not ---
+FIX=$(new_fixture)
+"$PYTHON" -I - "$FIX/docs/feature-map/registry.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as handle:
+    registry = json.load(handle)
+registry["boundary"]["exclusions"] = [
+    {
+        "id": "git-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "git metadata",
+    }
+]
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(registry, indent=2) + "\n")
+PY
+git -C "$FIX" init -q
+ln -s ./no-such-target "$FIX/web/src/dangling-wild.ts"
+git -C "$FIX" add web/src/dangling-wild.ts
+ln -s ./no-such-target "$FIX/web/src/untracked-dangling.ts"
+run_check "$FIX"
+expect_rc1 "T30 tracked dangling symlink fails wild-file audit"
+expect_contains "T30 names tracked dangling symlink" "web/src/dangling-wild.ts"
+case "$OUT" in
+  *"untracked-dangling.ts"*)
+    not_ok "T30 untracked dangling symlink must not be inventoried"
+    ;;
+  *)
+    ok "T30 ignores untracked dangling symlink"
+    ;;
+esac
+
+# --- T31: unreadable directory inside scope fails closed (never silent skip) -
+if [ "$(id -u)" -ne 0 ]; then
+  FIX=$(new_fixture)
+  mkdir -p "$FIX/web/src/unreadable"
+  chmod 000 "$FIX/web/src/unreadable"
+  run_check "$FIX"
+  chmod 0700 "$FIX/web/src/unreadable"
+  expect_rc1 "T31 unreadable directory inside walk fails closed"
+  expect_contains "T31 reports wild-file-walk error" "wild-file-walk"
+fi
+
 printf '\ncheck-docs-test: %d passed, %d failed\n' "$OK_COUNT" "$BAD_COUNT"
 if [ "$BAD_COUNT" -ne 0 ]; then
   exit 1

@@ -5112,8 +5112,15 @@ mod tests {
             mtime,
         );
         #[cfg(unix)]
-        let _listener = std::os::unix::net::UnixListener::bind(src.path().join("ctrl.sock"))
-            .expect("bind unix socket");
+        let _listener = {
+            let sock_path = src.path().join("ctrl.sock");
+            assert!(
+                sock_path.as_os_str().len() < 100,
+                "backup unix socket path must stay under SUN_LEN: {}",
+                sock_path.display()
+            );
+            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix socket")
+        };
 
         let snap1 = cas1.create_snapshot(src.path(), None, None).expect("snap1");
         #[cfg(unix)]

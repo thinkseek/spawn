@@ -1935,12 +1935,10 @@ fn run_socket_isolation_check(
     );
     fails(&words_b, "cat \"$XDG_RUNTIME_DIR/worker-a.sock\"");
     fails(&words_b, "cat /tmp/worker-a.sock");
+    let sup_sock = fixture.runtime().join("supervisor.sock");
     fails(
         &words_b,
-        &format!(
-            "test -e '{}'",
-            fixture.runtime().join("supervisor.sock").display()
-        ),
+        &format!("test -e '{0}' || test -L '{0}'", sup_sock.display()),
     );
     if engine == "claude" {
         assert_eq!(ok(&words_b, &format!("ls -A '{}'", cc_socks.display())), "");
