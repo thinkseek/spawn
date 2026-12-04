@@ -751,59 +751,6 @@ impl Store {
         plain_dir(&algo.join(digest.shard()))
     }
 
-    /// Store pre-hashed in-memory `bytes` (`<= 4 MiB` by callers of D6 objects)
-    /// into `objects/`, recording `namespace` use.
-    pub fn put_hashed_bytes(
-        &self,
-        namespace: &str,
-        bytes: &[u8],
-        digest: &Digest,
-    ) -> Result<PathBuf, CasError> {
-        check_name("namespace", namespace)?;
-        let persistent = crate::gc::is_persistent_namespace(namespace);
-        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
-        let _repair_lock = self.lock_object_repair()?;
-        if self.has(digest) {
-            if persistent {
-                self.refresh_file_mtime(&self.object_path(digest))?;
-            }
-            self.touch(namespace, digest)?;
-            return Ok(self.object_path(digest));
-        }
-        let (mut file, staged) = self.temp_file("obj")?;
-        let now = self.now();
-        let write_result = file
-            .write_all(bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| {
-                if persistent {
-                    file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))?;
-                }
-                Ok(())
-            })
-            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o444)));
-        drop(file);
-        if let Err(error) = write_result {
-            remove_missing_ok(&staged)?;
-            return Err(error.into());
-        }
-        let target = self.object_path(digest);
-        self.object_dir(digest)?;
-        let link_result = fs::hard_link(&staged, &target);
-        let _ = remove_missing_ok(&staged);
-        match link_result {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if persistent {
-                    self.refresh_file_mtime(&target)?;
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        self.touch(namespace, digest)?;
-        Ok(target)
-    }
-
     /// Refresh an immutable regular file's access/modification timestamps to
     /// [`Store::now`], refusing symlinks and special files.
     pub(crate) fn refresh_file_mtime(&self, path: &Path) -> Result<(), CasError> {

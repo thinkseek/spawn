@@ -5030,11 +5030,10 @@ struct NativeJudgePair {
     worker_git_oid: spawn_cas::GitOid,
 }
 
-fn seed_native_judge_pair(
+fn seed_native_judge_ancestor_a(
     store: &TestD6Store,
     main_row: &spawn_host::LedgerSnapshot,
-    mirror_s: &str,
-) -> NativeJudgePair {
+) -> (spawn_cas::Digest, spawn_cas::GitOid, spawn_cas::Digest) {
     use spawn_host::RefLedger as _;
 
     let tree_a = native_test_tree_with_file(
@@ -5062,6 +5061,18 @@ fn seed_native_judge_pair(
             1_700_000_100_000,
         )
         .expect("record other-project native A without a ref");
+    (ancestor_snapshot, ancestor_git_oid, tree_a)
+}
+
+fn seed_native_judge_pair(
+    store: &TestD6Store,
+    main_row: &spawn_host::LedgerSnapshot,
+    mirror_s: &str,
+) -> NativeJudgePair {
+    use spawn_host::RefLedger as _;
+
+    let (ancestor_snapshot, ancestor_git_oid, tree_a) =
+        seed_native_judge_ancestor_a(store, main_row);
 
     let tree_b = native_test_tree_with_file(
         store.store(),
@@ -6061,6 +6072,35 @@ fn native_tag_only_project_mirror(
     mirror
 }
 
+fn native_tag_only_mirror_for_commit(
+    base: &std::path::Path,
+    store: &TestD6Store,
+    snapshot: &spawn_cas::Digest,
+    git_oid: &spawn_cas::GitOid,
+) -> std::path::PathBuf {
+    use crate::sources::test_git as git;
+
+    let mirror = base.join(format!("independent-project-a-{}", fastrand_name()));
+    let tracking_ref = format!("refs/spawn-integrate/r10_cross_project_{}", fastrand_name());
+    spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            store.store(),
+            Some(store.ledger().as_ref()),
+            &mirror,
+            &[spawn_host::BorderRefTarget {
+                git_ref: tracking_ref.clone(),
+                snapshot: snapshot.clone(),
+            }],
+        )
+        .expect("export native A into independent mirror");
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let ancestor_hex = git_oid.to_hex();
+    git(&["--git-dir", &mirror_s, "tag", "native-root", &ancestor_hex]).expect("tag native A");
+    git(&["--git-dir", &mirror_s, "update-ref", "-d", &tracking_ref])
+        .expect("leave only A's native tag as the Git root");
+    mirror
+}
+
 fn record_project_b_tracker(
     store: &TestD6Store,
     main_row: &spawn_host::LedgerSnapshot,
@@ -6246,6 +6286,16 @@ fn assert_recorded_snapshot_complete<L: spawn_host::RefLedger>(
         )
         .expect("inspect recorded snapshot content");
     assert_eq!(missing, None, "snapshot {snapshot} is missing {missing:?}");
+}
+
+fn assert_native_v2_commit<L: spawn_host::RefLedger>(
+    d6: &spawn_host::D6Workspace<L>,
+    snapshot: &spawn_cas::Digest,
+) {
+    assert!(matches!(
+        d6.store().cas().get_commit_object(snapshot),
+        Ok(spawn_cas::CommitObject::V2(_))
+    ));
 }
 
 fn make_sparse_oversized_file(path: &std::path::Path, len: u64) {
@@ -6493,6 +6543,61 @@ fn add_ordinary_git_tip_above_native_b(
     (tip_hex, tip_row)
 }
 
+fn add_ordinary_git_commit_on_tree(
+    store: &TestD6Store,
+    project: &std::path::Path,
+    tree_hex: &str,
+    parent_hex: &str,
+    message: &str,
+) -> (String, spawn_host::LedgerSnapshot) {
+    use spawn_host::RefLedger as _;
+
+    let project_s = project.to_string_lossy().into_owned();
+    let commit_hex = crate::sources::test_git(&[
+        "--git-dir",
+        &project_s,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit-tree",
+        tree_hex,
+        "-p",
+        parent_hex,
+        "-m",
+        message,
+    ])
+    .expect("create ordinary Git commit");
+    crate::sources::test_git(&[
+        "--git-dir",
+        &project_s,
+        "tag",
+        "-f",
+        "native-root",
+        &commit_hex,
+    ])
+    .expect("move the only mirror tag to the new commit");
+    let commit_git_oid = spawn_cas::GitOid::parse_hex(&commit_hex).expect("new commit oid");
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_commit(
+            store.store(),
+            store.ledger().as_ref(),
+            &project_s,
+            project,
+            commit_git_oid,
+            "refs/tags/native-root",
+        )
+        .expect("record ordinary Git commit");
+    let row = store
+        .ledger()
+        .get_snapshot_by_oid(&commit_git_oid)
+        .expect("read ordinary commit row")
+        .expect("ordinary commit row exists");
+    (commit_hex, row)
+}
+
 #[test]
 fn persistent_gc_missing_mirror_tip_preserves_native_ancestor_for_judge_retry() {
     use spawn_host::RefLedger as _;
@@ -6586,6 +6691,109 @@ fn persistent_gc_missing_mirror_tip_preserves_native_ancestor_for_judge_retry() 
         .expect("Judge reimports missing C through its live native tag");
     assert_d6_snapshot_complete(d6_b, &tip_hex);
     assert!(d6_b.store().cas().has(&pair.ancestor_snapshot));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn persistent_gc_missing_intermediate_preserves_native_ancestor_for_judge_retry() {
+    use spawn_host::RefLedger as _;
+
+    let tag = format!("d6-judge-missing-middle-gc-{}", fastrand_name());
+    let (base, _source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let main_row = store
+        .main_snapshot()
+        .expect("main row")
+        .expect("main exists");
+    let (ancestor_snapshot, ancestor_git_oid, _) = seed_native_judge_ancestor_a(&store, &main_row);
+    let project_b =
+        native_tag_only_mirror_for_commit(&base, &store, &ancestor_snapshot, &ancestor_git_oid);
+    let project_b_s = project_b.to_string_lossy().into_owned();
+    let main_tree_hex = crate::sources::test_git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-parse",
+        "refs/heads/main^{tree}",
+    ])
+    .expect("read main tree");
+    let ancestor_hex = ancestor_git_oid.to_hex();
+    let (b_hex, b_row) = add_ordinary_git_commit_on_tree(
+        &store,
+        &project_b,
+        &main_tree_hex,
+        &ancestor_hex,
+        "ordinary reimportable B",
+    );
+    let (c_hex, c_row) = add_ordinary_git_commit_on_tree(
+        &store,
+        &project_b,
+        &main_tree_hex,
+        &b_hex,
+        "ordinary live C",
+    );
+    assert_eq!(b_row.parents, vec![ancestor_snapshot.clone()]);
+    assert_eq!(c_row.parents, vec![b_row.id.clone()]);
+
+    let local_b = local_d6_for_project(&store, &root, &project_b_s);
+    let d6_b = local_b.d6_workspace();
+    let ancestor_row = d6_b
+        .ledger()
+        .get_snapshot(&ancestor_snapshot)
+        .expect("read A row")
+        .expect("A row exists");
+    let ancestor_leaves = d6_b
+        .store()
+        .flatten_tree(&ancestor_row.tree)
+        .expect("flatten A tree before GC");
+    let ancestor_only_blob = ancestor_leaves
+        .get(b"native-ancestor.txt".as_slice())
+        .and_then(spawn_cas::TreeEntry::digest)
+        .expect("A-specific blob")
+        .clone();
+    let c_leaves = d6_b
+        .store()
+        .flatten_tree(&c_row.tree)
+        .expect("flatten C tree");
+    assert!(
+        !c_leaves.contains_key(b"native-ancestor.txt".as_slice()),
+        "A-specific blob must be unshared with live C"
+    );
+
+    assert!(
+        d6_b.store()
+            .cas()
+            .remove_object(&b_row.id)
+            .expect("remove B"),
+        "only B's envelope is removed"
+    );
+    run_test_persistent_gc(d6_b);
+
+    assert!(d6_b.store().cas().has(&c_row.id), "C must remain a root");
+    assert!(!d6_b.store().cas().has(&b_row.id));
+    assert_native_v2_commit(d6_b, &ancestor_snapshot);
+    assert!(d6_b.store().cas().has(&ancestor_row.tree));
+    assert!(
+        d6_b.store().cas().has(&ancestor_only_blob),
+        "A-only blob must survive GC"
+    );
+    for leaf in ancestor_leaves.values() {
+        if let Some(digest) = leaf.digest() {
+            assert!(
+                d6_b.store().cas().has(&digest),
+                "A blob {digest} must survive GC"
+            );
+        }
+    }
+    assert_recorded_snapshot_complete(d6_b, &ancestor_snapshot, &ancestor_row.tree);
+
+    let main_hex = main_row.git_oid.to_hex();
+    super::Judge::sync_judge_main_into_d6(d6_b, &project_b, &main_hex, Some(&c_hex), None)
+        .expect("Judge reimports missing ordinary B while preserving native A");
+    assert_d6_snapshot_complete(d6_b, &c_hex);
+    assert_recorded_snapshot_complete(d6_b, &b_row.id, &b_row.tree);
+    assert_recorded_snapshot_complete(d6_b, &ancestor_snapshot, &ancestor_row.tree);
+    assert_native_v2_commit(d6_b, &ancestor_snapshot);
 
     let _ = std::fs::remove_dir_all(&base);
 }

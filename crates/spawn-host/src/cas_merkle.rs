@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
@@ -1057,6 +1057,15 @@ pub struct VerifiedCasObjects {
     blobs: HashSet<Digest>,
 }
 
+fn is_recoverable_blob_damage(error: &CasError) -> bool {
+    error.is_not_found()
+        || error.is_mismatch()
+        || matches!(
+            error,
+            CasError::CorruptIndex { .. } | CasError::BadFormat(_) | CasError::TooLarge { .. }
+        )
+}
+
 impl CasMerkleStore {
     /// Open or initialize a `CasMerkleStore` at `cas_root`.
     pub fn open(cas_root: impl Into<PathBuf>) -> Result<Self, D6StoreError> {
@@ -1204,7 +1213,7 @@ impl CasMerkleStore {
         match self.cas.open_object(blob) {
             Ok(_) => match self.cas.stream_blob(blob, &mut io::sink()) {
                 Ok(_) => {}
-                Err(error) if error.is_not_found() || error.is_mismatch() => {
+                Err(error) if is_recoverable_blob_damage(&error) => {
                     return Ok(Some(blob.clone()));
                 }
                 Err(error) => return Err(error.into()),
@@ -1215,16 +1224,7 @@ impl CasMerkleStore {
                 // complete chunk closure rather than assuming absence.
                 let index = match self.cas.read_chunk_index(blob) {
                     Ok(index) => index,
-                    Err(error)
-                        if error.is_not_found()
-                            || error.is_mismatch()
-                            || matches!(
-                                &error,
-                                CasError::CorruptIndex { .. }
-                                    | CasError::BadFormat(_)
-                                    | CasError::TooLarge { .. }
-                            ) =>
-                    {
+                    Err(error) if is_recoverable_blob_damage(&error) => {
                         return Ok(Some(blob.clone()));
                     }
                     Err(error) => return Err(error.into()),
@@ -1240,16 +1240,7 @@ impl CasMerkleStore {
                 }
                 match self.cas.stream_blob(blob, &mut io::sink()) {
                     Ok(_) => {}
-                    Err(error)
-                        if error.is_not_found()
-                            || error.is_mismatch()
-                            || matches!(
-                                &error,
-                                CasError::CorruptIndex { .. }
-                                    | CasError::BadFormat(_)
-                                    | CasError::TooLarge { .. }
-                            ) =>
-                    {
+                    Err(error) if is_recoverable_blob_damage(&error) => {
                         return Ok(Some(blob.clone()));
                     }
                     Err(error) => return Err(error.into()),
@@ -3375,53 +3366,6 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
     Ok(oids)
 }
 
-/// Preserve the nearest present commit envelopes behind a mirror tip whose
-/// own CAS object is gone. A present ancestor is a complete GC root: the
-/// reachability walk expands its parents, tree, and blob closure. Missing
-/// ancestors are followed through ledger parent links until a present row
-/// or the end of the recorded DAG. Other filesystem/CAS errors fail closed.
-fn collect_present_ledger_ancestors<L: RefLedger + ?Sized>(
-    store: &CasMerkleStore,
-    ledger: &L,
-    row: &LedgerSnapshot,
-    visited: &mut HashSet<Digest>,
-    roots: &mut BTreeSet<Digest>,
-) -> Result<(), D6StoreError> {
-    if !visited.insert(row.id.clone()) {
-        return Ok(());
-    }
-    match store.cas().open_object(&row.id) {
-        Ok(_) => {
-            roots.insert(row.id.clone());
-            return Ok(());
-        }
-        Err(error) if error.is_not_found() => {}
-        Err(error) => return Err(error.into()),
-    }
-
-    let mut pending = row.parents.clone();
-    let mut next = 0;
-    while next < pending.len() {
-        let ancestor = pending[next].clone();
-        next += 1;
-        if !visited.insert(ancestor.clone()) {
-            continue;
-        }
-        match store.cas().open_object(&ancestor) {
-            Ok(_) => {
-                roots.insert(ancestor);
-            }
-            Err(error) if error.is_not_found() => {
-                if let Some(ancestor_row) = ledger.get_snapshot(&ancestor)? {
-                    pending.extend(ancestor_row.parents);
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
 /// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
 /// [`Store::gc_persistent`] pass protected by `.gc-fence`.
 ///
@@ -3439,19 +3383,34 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
 ) -> Result<PersistentGcReport, D6StoreError> {
     let _journal_lock = store.lock_refs_journal()?;
     let all_refs = ledger.list_refs(None)?;
+    let extra = ledger.list_extra_gc_roots_typed()?;
     let mut unique_roots = BTreeSet::new();
+    let mut visited = HashSet::new();
+    let mut pending = VecDeque::new();
     let mut project_names = BTreeSet::new();
     for r in &all_refs {
         unique_roots.insert(r.snapshot.clone());
         project_names.insert(r.project.clone());
+        if visited.insert(r.snapshot.clone())
+            && let Some(row) = ledger.get_snapshot(&r.snapshot)?
+        {
+            pending.extend(row.parents);
+        }
+    }
+    for snap in &extra.snapshots {
+        if visited.insert(snap.clone())
+            && let Some(row) = ledger.get_snapshot(snap)?
+        {
+            pending.extend(row.parents);
+        }
     }
     project_names.extend(ledger.list_projects()?);
     // A live mirror ref is an authorization root and a GC root even when the
     // corresponding private tracking/external-main commit was never published
-    // as a D6 ref. A present row roots its full closure; for a missing tip
-    // envelope, ledger parent links preserve the nearest present ancestors.
-    // Unimported mirror OIDs are ignored, while real filesystem/CAS errors
-    // fail closed.
+    // as a D6 ref. Walk ledger parents through both present and missing commits:
+    // a missing intermediate envelope must not hide a native ancestor. Every
+    // present ancestor becomes an explicit root because CAS reachability cannot
+    // cross that missing envelope. Other filesystem/CAS errors fail closed.
     for project in project_names {
         let oids = mirror_ref_oids(Path::new(&project))?;
         if oids.is_empty() {
@@ -3459,13 +3418,36 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
         }
         let oids: Vec<GitOid> = oids.into_iter().collect();
         let recorded = ledger.recorded_snapshots(&oids)?;
-        let mut visited = HashSet::new();
         for row in recorded.into_values() {
-            collect_present_ledger_ancestors(store, ledger, &row, &mut visited, &mut unique_roots)?;
+            if !visited.insert(row.id.clone()) {
+                continue;
+            }
+            match store.cas().open_object(&row.id) {
+                Ok(_) => {
+                    unique_roots.insert(row.id.clone());
+                }
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+            pending.extend(row.parents);
+        }
+    }
+    while let Some(ancestor) = pending.pop_front() {
+        if !visited.insert(ancestor.clone()) {
+            continue;
+        }
+        match store.cas().open_object(&ancestor) {
+            Ok(_) => {
+                unique_roots.insert(ancestor.clone());
+            }
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(ancestor_row) = ledger.get_snapshot(&ancestor)? {
+            pending.extend(ancestor_row.parents);
         }
     }
     let roots: Vec<Digest> = unique_roots.into_iter().collect();
-    let extra = ledger.list_extra_gc_roots_typed()?;
     let report = store.cas().gc_persistent_with_extra_roots(
         &roots,
         &extra,
@@ -3484,6 +3466,54 @@ mod tests {
 
     use super::*;
     use crate::scratch::Scratch;
+
+    #[test]
+    fn recoverable_blob_damage_classification() {
+        let digest = sha256_of(b"blob damage");
+        let cases = [
+            (
+                CasError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+                true,
+            ),
+            (
+                CasError::Mismatch {
+                    want: digest.clone(),
+                    got: "other".to_string(),
+                },
+                true,
+            ),
+            (
+                CasError::CorruptIndex {
+                    want: digest,
+                    reason: "corrupt",
+                },
+                true,
+            ),
+            (CasError::BadFormat("bad index"), true),
+            (
+                CasError::TooLarge {
+                    kind: "chunk index",
+                    size: 5,
+                    max: 4,
+                },
+                true,
+            ),
+            (
+                CasError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                )),
+                false,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(
+                is_recoverable_blob_damage(&error),
+                expected,
+                "unexpected classification for {error}"
+            );
+        }
+    }
 
     /// [`InMemoryRefLedger`] behind the trait's default
     /// [`RefLedger::record_snapshots`]: only the required methods forward.

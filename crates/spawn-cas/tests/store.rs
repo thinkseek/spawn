@@ -642,15 +642,15 @@ fn repair_lock_waiter_count(dev: u64, ino: u64) -> usize {
         .count()
 }
 
-fn wait_for_repair_lock_waiter_count(dev: u64, ino: u64, timeout: Duration, minimum: usize) {
+fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if repair_lock_waiter_count(dev, ino) >= minimum {
+        if repair_lock_waiter_count(dev, ino) >= 1 {
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for {minimum} /proc/locks repair-lock waiter(s) \
+            "timed out waiting for a /proc/locks repair-lock waiter \
              (dev={dev} ino={ino}); observed={}; /proc/locks:\n{}",
             repair_lock_waiter_count(dev, ino),
             fs::read_to_string("/proc/locks").unwrap_or_default()
@@ -659,10 +659,7 @@ fn wait_for_repair_lock_waiter_count(dev: u64, ino: u64, timeout: Duration, mini
     }
 }
 
-fn wait_for_repair_lock_waiter(dev: u64, ino: u64, timeout: Duration) {
-    wait_for_repair_lock_waiter_count(dev, ino, timeout, 1);
-}
-
+#[cfg(target_os = "linux")]
 /// `/proc/locks` prints only one waiter for several threads in this process
 /// parked on the same flock. Count blocked `flock` syscalls through each
 /// task's procfs entry instead, so the race test can rendezvous both the
@@ -697,6 +694,7 @@ fn repair_lock_syscall_waiter_count(lock_path: &Path) -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_repair_lock_syscall_waiters(lock_path: &Path, timeout: Duration, minimum: usize) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1160,6 +1158,7 @@ fn stream_blob_identity_guard_keeps_racing_oversized_replacement() {
     assert_eq!(final_identity, new_identity, "replacement must survive");
 }
 
+#[cfg(target_os = "linux")]
 fn stage_verified_publish(
     store: &Store,
     payload: &[u8],
@@ -1174,11 +1173,12 @@ fn stage_verified_publish(
     (path, verify, verified)
 }
 
-fn assert_hardlink_publisher_races_stale_remove(publish: bool) {
-    let mode = if publish { "publish" } else { "hashed" };
-    let scratch = Scratch::new(&format!("r9-hardlink-{mode}"));
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_serializes_with_stale_remove() {
+    let scratch = Scratch::new("r10-publish");
     let store = Arc::new(Store::open(scratch.join("cas")).expect("open cas"));
-    let payload = format!("r9 {mode} hardlink replacement").into_bytes();
+    let payload = "r10 publish hardlink replacement".as_bytes().to_vec();
     let digest = sha256_of(&payload);
     store
         .put_or_repair_bytes(NS_DATA, &payload)
@@ -1220,32 +1220,22 @@ fn assert_hardlink_publisher_races_stale_remove(publish: bool) {
     // inode, while its pathname is removed before the replacement hard-link.
     fs::remove_file(&object_path).expect("remove old pathname under test lock");
     let publisher_store = Arc::clone(&store);
-    let publisher_digest = digest.clone();
-    let publisher_payload = payload.clone();
-    let staged = if publish {
-        Some(stage_verified_publish(&store, &payload))
-    } else {
-        None
-    };
+    let (staged_path, staged_file, verified) = stage_verified_publish(&store, &payload);
     let publisher = std::thread::spawn(move || -> Result<(), CasError> {
-        if let Some((staged_path, staged_file, verified)) = staged {
-            publisher_store.publish(&staged_path, &staged_file, &verified)?;
-        } else {
-            publisher_store.put_hashed_bytes(NS_DATA, &publisher_payload, &publisher_digest)?;
-        }
+        publisher_store.publish(&staged_path, &staged_file, &verified)?;
         Ok(())
     });
     wait_for_repair_lock_syscall_waiters(&lock_path, Duration::from_secs(15), 2);
     assert!(
         !object_path.exists(),
-        "{mode} must not hard-link while blocked on the repair lock"
+        "publish must not hard-link while blocked on the repair lock"
     );
 
     drop(test_lock);
     publisher
         .join()
         .expect("publisher thread joined")
-        .unwrap_or_else(|error| panic!("{mode} failed: {error}"));
+        .unwrap_or_else(|error| panic!("publish failed: {error}"));
     let reader_result = reader.join().expect("reader thread joined");
     assert!(
         matches!(reader_result, Err(CasError::Mismatch { .. })),
@@ -1263,13 +1253,6 @@ fn assert_hardlink_publisher_races_stale_remove(publish: bool) {
     };
     assert_ne!(
         final_identity, old_identity,
-        "{mode} must preserve the newly hard-linked inode"
+        "publish must preserve the newly hard-linked inode"
     );
-}
-
-#[test]
-fn publish_and_put_hashed_serialize_with_stale_remove() {
-    for publish in [false, true] {
-        assert_hardlink_publisher_races_stale_remove(publish);
-    }
 }
