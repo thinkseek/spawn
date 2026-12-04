@@ -7,9 +7,11 @@ import { agentNames, nameTask } from "../../home";
 import type { Home } from "../../homeModel";
 import { copyFreshness } from "../../homeModel";
 import { tr } from "../../i18n";
+import { sanitizeLinkError } from "../../linkHealth";
 import type { FleetContext } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
-import { LiveStatus, PageHeader, useLocale, useNow } from "../ui";
+import { LinkHealthBadge, LiveStatus, PageHeader, useLocale, useNow } from "../ui";
+import { Loading, Skeleton } from "../ui/skeleton";
 import { HomeView } from "../home/HomeView";
 
 const loadAgentDetail = () =>
@@ -31,9 +33,73 @@ interface FleetViewProps {
   onShowMissions: () => void;
   onShowAgents: () => void;
   onOpenMaster: () => void;
+  onShowHardware?: (nodeName?: string) => void;
   selectedId: string | null;
   onSelect: (sessionId: string | null) => void;
   onOpenTimeline: (sessionId: string) => void;
+}
+
+function HomeSkeleton({
+  error,
+  locale,
+}: {
+  error: string | null;
+  locale: "zh" | "en";
+}) {
+  const safeError = sanitizeLinkError(error) ?? (error ? tr(locale, "同步异常", "sync failed") : null);
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
+        {safeError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-destructive/30 bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
+          >
+            <span>{tr(locale, `无法获取控制面状态（${safeError}）`, `Could not read Home (${safeError})`)}</span>
+            <LinkHealthBadge compact />
+          </div>
+        )}
+        <Loading
+          label={tr(locale, "正在加载系统总览…", "Loading system overview…")}
+          className="flex flex-col gap-3"
+        >
+          <div className="rounded-card border border-surface-border bg-surface p-4 shadow-card sm:p-5">
+            <div className="flex items-center justify-between gap-3 border-b border-surface-border pb-3">
+              <Skeleton width={180} height={18} />
+              <Skeleton width={130} height={20} radius={999} />
+            </div>
+            <Skeleton width="100%" height={28} className="mt-3" />
+            <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <Skeleton key={idx} width="100%" height={76} radius={10} />
+              ))}
+            </div>
+          </div>
+          <div className="rounded-card border border-surface-border bg-surface p-4 shadow-card">
+            <div className="mb-3 flex items-center justify-between">
+              <Skeleton width={120} height={16} />
+              <Skeleton width={88} height={20} radius={999} />
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {Array.from({ length: 3 }).map((_, idx) => (
+                <Skeleton key={idx} width="100%" height={104} radius={10} />
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-12">
+            <div className="flex flex-col gap-3 lg:col-span-7">
+              <Skeleton width="100%" height={132} radius={12} />
+              <Skeleton width="100%" height={220} radius={12} />
+            </div>
+            <div className="flex flex-col gap-3 lg:col-span-5">
+              <Skeleton width="100%" height={180} radius={12} />
+              <Skeleton width="100%" height={180} radius={12} />
+            </div>
+          </div>
+        </Loading>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -52,10 +118,12 @@ export function FleetView({
   onShowMissions,
   onShowAgents,
   onOpenMaster,
+  onShowHardware,
 }: FleetViewProps) {
   const { locale } = useLocale();
   const now = useNow(15_000);
   const data = home.data;
+  const safeHomeError = sanitizeLinkError(home.error);
   const agents = fleet.data?.agents;
   const selected = agents?.find((agent) => agent.session_id === selectedId) ?? null;
   const names = useMemo(() => agentNames(agents ?? [], context), [agents, context]);
@@ -93,20 +161,15 @@ export function FleetView({
           </h1>
         }
       >
-        <LiveStatus error={home.error} freshness={freshness?.level ?? "fresh"} label={freshnessLabel} />
+        <LinkHealthBadge compact />
+        <LiveStatus error={safeHomeError} freshness={freshness?.level ?? "fresh"} label={freshnessLabel} />
       </PageHeader>
 
       {!data ? (
-        <div className="grid flex-1 place-items-center">
-          <p className="text-caption text-faint-foreground">
-            {home.error
-              ? tr(locale, `无法获取控制面状态：${home.error}`, `Could not read Home: ${home.error}`)
-              : tr(locale, "正在加载系统状态与任务进度…", "Loading system status and missions…")}
-          </p>
-        </div>
+        <HomeSkeleton error={safeHomeError} locale={locale} />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1200px] flex-col gap-3 p-3 sm:p-4">
+          <div className="mx-auto flex max-w-[1360px] flex-col gap-3 p-3 sm:p-4">
             {freshness?.level === "frozen" && (
               <div
                 role="status"
@@ -122,11 +185,12 @@ export function FleetView({
 
             <HomeView
               home={data}
-              error={home.error}
+              error={safeHomeError}
               onOpenAgent={openAgent}
               onOpenMaster={onOpenMaster}
               onShowMissions={onShowMissions}
               onShowAgents={onShowAgents}
+              onShowHardware={onShowHardware}
             />
           </div>
         </div>

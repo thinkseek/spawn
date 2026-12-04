@@ -1,8 +1,16 @@
-import { WifiOff, X } from "lucide-react";
+import { RefreshCw, WifiOff, X } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
 import { absoluteTitle, relativeTime, sinceText } from "../format";
+import {
+  deriveLinkTone,
+  getLinkHealth,
+  linkStatusLabel,
+  sanitizeLinkError,
+  subscribeLinkHealth,
+  type LinkHealthSnapshot,
+} from "../linkHealth";
 import { Skeleton } from "./ui/skeleton";
 import {
   getLocale,
@@ -140,13 +148,14 @@ export function LiveStatus({
 }) {
   const { locale } = useLocale();
   if (error) {
+    const safeError = sanitizeLinkError(error) ?? "transport error";
     return (
       <span
-        title={error}
+        title={safeError}
         className="inline-flex h-6 items-center gap-1.5 rounded-md bg-fail-tint px-2 text-caption font-medium text-destructive ring-1 ring-destructive/25 ring-inset"
       >
         <WifiOff size={12} />
-        {error.startsWith("HTTP 401")
+        {safeError.startsWith("HTTP 401")
           ? tr(locale, "需要令牌", "Token needed")
           : tr(locale, "连接断开", "Disconnected")}
       </span>
@@ -185,6 +194,96 @@ export function LiveStatus({
         <span className="relative inline-flex size-2 rounded-full bg-success" />
       </span>
       <span className="tnum">{label}</span>
+    </span>
+  );
+}
+
+/** Subscribe to live SSE/HTTP transport telemetry from `linkHealth.ts`. */
+export function useLinkHealth(): LinkHealthSnapshot {
+  return useSyncExternalStore(subscribeLinkHealth, getLinkHealth, getLinkHealth);
+}
+
+/** Compact transport telemetry pill: shows SSE state, HTTP latency, in-flight
+ * sync indicator, and rich diagnostics on hover. */
+export function LinkHealthBadge({
+  compact = false,
+  className,
+}: {
+  compact?: boolean;
+  className?: string;
+}) {
+  const { locale } = useLocale();
+  const health = useLinkHealth();
+  const tone = deriveLinkTone(health);
+  const label = linkStatusLabel(health, locale);
+
+  const safeSseError = sanitizeLinkError(health.sseError);
+  const safeLastError = sanitizeLinkError(health.lastError);
+
+  const tooltipLines: string[] = [
+    tr(
+      locale,
+      `实时通道：${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
+      `Live SSE: ${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
+    ),
+  ];
+  if (health.lastRttMs !== null || health.avgRttMs !== null) {
+    tooltipLines.push(
+      tr(
+        locale,
+        `接口耗时：最近 ${health.lastRttMs ?? "—"}ms / 平均 ${health.avgRttMs ?? "—"}ms`,
+        `API RTT: last ${health.lastRttMs ?? "—"}ms / avg ${health.avgRttMs ?? "—"}ms`,
+      ),
+    );
+  }
+  if (health.inFlight > 0) {
+    tooltipLines.push(
+      tr(locale, `并发请求中：${health.inFlight}`, `In-flight requests: ${health.inFlight}`),
+    );
+  }
+  if (safeLastError) {
+    tooltipLines.push(tr(locale, `最近错误：${safeLastError}`, `Last error: ${safeLastError}`));
+  }
+
+  const toneClass =
+    tone === "offline"
+      ? "bg-fail-tint text-destructive ring-destructive/25"
+      : tone === "reconnecting" || tone === "slow"
+        ? "bg-wait-tint text-warning ring-warning/25"
+        : "bg-ok-tint text-success ring-success/25";
+
+  const dotClass =
+    tone === "offline"
+      ? "bg-destructive"
+      : tone === "reconnecting" || tone === "slow"
+        ? "bg-warning"
+        : "bg-success";
+
+  return (
+    <span
+      data-testid="link-health-badge"
+      data-link-tone={tone}
+      title={tooltipLines.join("\n")}
+      className={cx(
+        "tnum inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset",
+        toneClass,
+        className,
+      )}
+    >
+      {tone === "offline" ? (
+        <WifiOff size={12} aria-hidden="true" />
+      ) : (
+        <span className="relative flex size-2" aria-hidden="true">
+          {tone === "live" && (
+            <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-success/50" />
+          )}
+          <span className={cx("relative inline-flex size-2 rounded-full", dotClass)} />
+        </span>
+      )}
+      <span>{label}</span>
+      {!compact && health.inFlight > 0 && (
+        <RefreshCw size={11} aria-hidden="true" className="animate-spin opacity-75" />
+      )}
     </span>
   );
 }

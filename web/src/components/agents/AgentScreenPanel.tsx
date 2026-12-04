@@ -1,4 +1,4 @@
-import { Clock, Keyboard, RefreshCw, SquareTerminal } from "lucide-react";
+import { Clock, ExternalLink, Keyboard, RefreshCw, SquareTerminal } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -21,10 +21,14 @@ import {
 } from "../../agentRuntime.ts";
 import {
   ATTACH_MAX_ATTEMPTS,
+  diagnoseAttachFailure,
   effectiveAttachState,
+  sanitizeAttachDetail,
+  terminalMachine,
   type AttachConnectionState,
   type AttachReason,
 } from "../../agentAttach.ts";
+import { hashFor } from "../../navigation.ts";
 import { relativeTime } from "../../format";
 import type { Locale } from "../../i18n.ts";
 import { Card, FOCUS_RING, cx, tr } from "../ui";
@@ -181,6 +185,8 @@ export function AgentScreenPanel({
   onAttachTerminalExited,
   locale,
 }: AgentScreenPanelProps) {
+  const machine = terminalMachine(selectedAddress);
+  const standaloneHref = hashFor({ view: "terminal", detail: selectedAddress });
   const directKeyboardHintId = useId();
   const directToggleRef = useRef<HTMLButtonElement>(null);
   const viewportNodeRef = useRef<HTMLDivElement | null>(null);
@@ -361,6 +367,11 @@ export function AgentScreenPanel({
             <h2 className="min-w-0 truncate font-mono text-label font-semibold text-foreground">
               {selectedAddress}
             </h2>
+            {machine && (
+              <Badge tone="info" className="shrink-0">
+                {machine}
+              </Badge>
+            )}
             {selectedSummary?.origin.kind === "spawn_managed" ? (
               <Badge tone="purple" className="max-w-full shrink-0">
                 Spawn · {selectedSummary.origin.terminal_name}
@@ -582,21 +593,24 @@ export function AgentScreenPanel({
                 the guarded snapshot, NO stale Live/Retry UI is rendered;
                 every hook reads effectiveAttach (scope-folded), never the
                 raw attachState. */}
-            {attachGateOpen && (
-              <span
-                className="agent-observe-badge"
-                data-attach-state={effectiveAttach.kind}
-                data-attach-reason={effectiveAttach.reason}
-                title={effectiveAttach.detail ?? undefined}
-              >
+            {attachGateOpen && (() => {
+              const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
+              return (
                 <span
-                  className="agent-observe-dot"
-                  data-attach-dot={effectiveAttach.kind}
-                  aria-hidden="true"
-                />
-                {attachBadgeLabel(effectiveAttach, locale)}
-              </span>
-            )}
+                  className="agent-observe-badge"
+                  data-attach-state={effectiveAttach.kind}
+                  data-attach-reason={effectiveAttach.reason}
+                  title={safeDetail ?? undefined}
+                >
+                  <span
+                    className="agent-observe-dot"
+                    data-attach-dot={effectiveAttach.kind}
+                    aria-hidden="true"
+                  />
+                  {attachBadgeLabel(effectiveAttach, locale)}
+                </span>
+              );
+            })()}
             {attachGateOpen && (
               <button
                 type="button"
@@ -617,6 +631,32 @@ export function AgentScreenPanel({
                 {tr(locale, "重连", "Retry")}
               </button>
             )}
+            <a
+              href={standaloneHref}
+              data-open-standalone-terminal=""
+              title={tr(locale, "全屏独立界面打开终端", "Open full-viewport standalone terminal")}
+              className={cx(
+                "inline-flex items-center gap-1 rounded border border-white/15 px-2 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
+                FOCUS_RING,
+              )}
+            >
+              <SquareTerminal size={11} aria-hidden="true" />
+              <span>{tr(locale, "独立界面", "Standalone")}</span>
+            </a>
+            <a
+              href={standaloneHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-open-terminal-tab=""
+              title={tr(locale, "在新浏览器标签页打开终端", "Open terminal in a new tab")}
+              className={cx(
+                "inline-flex items-center gap-1 rounded border border-white/15 px-1.5 py-0.5 font-mono text-micro text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-9",
+                FOCUS_RING,
+              )}
+            >
+              <ExternalLink size={11} aria-hidden="true" />
+              <span className="hidden xl:inline">{tr(locale, "新标签", "Tab")}</span>
+            </a>
             <div
               role="radiogroup"
               aria-label={tr(locale, "屏幕宽度模式", "Screen width mode")}
@@ -691,54 +731,86 @@ export function AgentScreenPanel({
             visibility gate and Direct Keyboard. R3 P2-1: the strip (like
             the badge/Retry/layer) is gated on the same attachGateOpen and
             reads ONLY effectiveAttach — never the raw scoped ADT. */}
-        {attachGateOpen && effectiveAttach.kind !== "live" && (
-          <div
-            className="agent-observe-notice"
-            data-attach-fallback=""
-            data-attach-notice={effectiveAttach.kind}
-            data-attach-state={effectiveAttach.kind}
-            data-attach-reason={effectiveAttach.reason}
-            // Only a terminal failure is assertively announced. Connecting /
-            // reconnecting are transient visual status (R1's status pills had
-            // no ARIA role); a role="alert" on the initial connecting render
-            // would also hijack the console's global alert collections.
-            role={effectiveAttach.kind === "fallback" ? "alert" : undefined}
-            aria-live={effectiveAttach.kind === "fallback" ? undefined : "polite"}
-          >
-            <span
-              className="agent-observe-notice-dot"
-              data-attach-dot={effectiveAttach.kind}
-              aria-hidden="true"
-            />
-            <span className="agent-observe-notice-text">
-              {effectiveAttach.kind === "connecting"
-                ? tr(locale, "正在连接实时屏幕…", "Connecting to live screen…")
-                : effectiveAttach.kind === "reconnecting"
-                  ? tr(
-                      locale,
-                      `实时连接中断，正在重连（第 ${effectiveAttach.attempt} 次）…`,
-                      `Live connection dropped; reconnecting (attempt ${effectiveAttach.attempt})…`,
-                    )
-                  : attachFallbackTitle(effectiveAttach.reason, locale)}
-              {effectiveAttach.detail ? (
-                <span className="agent-observe-notice-detail" title={effectiveAttach.detail}>
-                  {effectiveAttach.detail}
+        {attachGateOpen && effectiveAttach.kind !== "live" && (() => {
+          const diagnostic =
+            effectiveAttach.kind === "fallback"
+              ? diagnoseAttachFailure(effectiveAttach, selectedAddress, locale)
+              : null;
+          const safeDetail = sanitizeAttachDetail(effectiveAttach.reason, effectiveAttach.detail);
+          return (
+            <div
+              className="agent-observe-notice"
+              data-attach-fallback=""
+              data-attach-notice={effectiveAttach.kind}
+              data-attach-state={effectiveAttach.kind}
+              data-attach-reason={effectiveAttach.reason}
+              // Only a terminal failure is assertively announced. Connecting /
+              // reconnecting are transient visual status (R1's status pills had
+              // no ARIA role); a role="alert" on the initial connecting render
+              // would also hijack the console's global alert collections.
+              role={effectiveAttach.kind === "fallback" ? "alert" : undefined}
+              aria-live={effectiveAttach.kind === "fallback" ? undefined : "polite"}
+            >
+              <span
+                className="agent-observe-notice-dot"
+                data-attach-dot={effectiveAttach.kind}
+                aria-hidden="true"
+              />
+              <span className="agent-observe-notice-text">
+                <span>
+                  {effectiveAttach.kind === "connecting"
+                    ? tr(locale, "正在连接实时屏幕…", "Connecting to live screen…")
+                    : effectiveAttach.kind === "reconnecting"
+                      ? tr(
+                          locale,
+                          `实时连接中断，正在重连（第 ${effectiveAttach.attempt} 次）…`,
+                          `Live connection dropped; reconnecting (attempt ${effectiveAttach.attempt})…`,
+                        )
+                      : attachFallbackTitle(effectiveAttach.reason, locale)}
                 </span>
-              ) : null}
-            </span>
-            {effectiveAttach.canRetry && (
-              <button
-                type="button"
-                data-attach-fallback-retry
-                onClick={handleAttachRetry}
+                {safeDetail ? (
+                  <span className="agent-observe-notice-detail" title={safeDetail}>
+                    {safeDetail}
+                  </span>
+                ) : null}
+                {diagnostic && (
+                  <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                    {diagnostic.hint}
+                  </span>
+                )}
+              </span>
+              {diagnostic?.suggestSnapshot && (
+                <button
+                  type="button"
+                  data-attach-fallback-snapshot=""
+                  onClick={() => onObserveModeChange(false)}
+                  className={cx("agent-observe-notice-retry", FOCUS_RING)}
+                >
+                  {tr(locale, "切到快照", "Use snapshot")}
+                </button>
+              )}
+              <a
+                href={standaloneHref}
+                data-attach-fallback-standalone=""
                 className={cx("agent-observe-notice-retry", FOCUS_RING)}
               >
-                <RefreshCw size={12} />
-                {tr(locale, "重试", "Retry")}
-              </button>
-            )}
-          </div>
-        )}
+                <ExternalLink size={11} aria-hidden="true" />
+                {tr(locale, "独立界面打开", "Pop out")}
+              </a>
+              {effectiveAttach.canRetry && (
+                <button
+                  type="button"
+                  data-attach-fallback-retry
+                  onClick={handleAttachRetry}
+                  className={cx("agent-observe-notice-retry", FOCUS_RING)}
+                >
+                  <RefreshCw size={12} />
+                  {tr(locale, "重试", "Retry")}
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="relative min-h-0 flex-1">
           {/* Snapshot underlay — and the active Direct Keyboard surface

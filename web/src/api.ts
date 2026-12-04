@@ -4,16 +4,24 @@ import {
   TOKEN_KEY,
   chooseToken,
   classifyStorageTokenEvent,
+  isAbortError,
   probeAuthWithFetch,
   serveCredential,
   takeUrlToken,
   validateSubmittedToken,
   verifyTokenWithFetch,
+  type ApplyTokenResult,
   type AuthProbeResult,
   type AuthSyncEvent,
   type TokenChoice,
   type TokenVerifyResult,
 } from "./token.ts";
+import {
+  recordReadCancel,
+  recordReadFailure,
+  recordReadStart,
+  recordReadSuccess,
+} from "./linkHealth.ts";
 import {
   bindDeviceCookieWithFetch,
   bindDeviceWithFetch,
@@ -37,6 +45,7 @@ import {
 import {
   clearSnapshots,
   loadSnapshots,
+  removeSnapshot,
   saveSnapshot,
   tokenScope,
   type SnapshotStorageLike,
@@ -476,9 +485,13 @@ export function subscribeAuthEpoch(listener: AuthEpochListener): () => void {
 }
 
 function advanceAuthEpoch(reason: AuthEpochReason = "updated"): void {
-  authEpoch += 1;
+  const nextEpoch = ++authEpoch;
   reads.clear();
-  for (const listener of authEpochListeners) listener(authEpoch, reason);
+  for (const listener of [...authEpochListeners]) {
+    if (authEpoch !== nextEpoch) return;
+    if (!authEpochListeners.has(listener)) continue;
+    listener(nextEpoch, reason);
+  }
 }
 
 const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
@@ -490,8 +503,41 @@ export function subscribeAuthSync(listener: AuthSyncListener): () => void {
   return () => authSyncListeners.delete(listener);
 }
 
+let authSyncEpoch = 0;
+let authCredentialSyncEpoch = 0;
+
+/** Monotonic counter incremented on every emitted auth-sync event (`unauthorized`, `signed_out`, `token_updated`). */
+export function getAuthSyncEpoch(): number {
+  return authSyncEpoch;
+}
+
+/** Monotonic counter incremented only on credential-changing auth-sync events
+ * (`signed_out`, `token_updated`) and replacement gate sign-ins
+ * (`bindDeviceCookieWithToken`, `verifyAndApplyToken`), excluding same-session
+ * `unauthorized` (401) signals so an in-flight logout still completes across
+ * a 401 while yielding to any replacement sign-in. */
+export function getAuthCredentialSyncEpoch(): number {
+  return authCredentialSyncEpoch;
+}
+
 function emitAuthSync(event: AuthSyncEvent): void {
-  for (const listener of authSyncListeners) listener(event);
+  const startEpoch = authEpoch;
+  const nextSyncEpoch = ++authSyncEpoch;
+  if (event.kind !== "unauthorized") {
+    authCredentialSyncEpoch += 1;
+  }
+  const nextCredentialSyncEpoch = authCredentialSyncEpoch;
+  for (const listener of [...authSyncListeners]) {
+    if (
+      authSyncEpoch !== nextSyncEpoch ||
+      authCredentialSyncEpoch !== nextCredentialSyncEpoch ||
+      authEpoch !== startEpoch
+    ) {
+      return;
+    }
+    if (!authSyncListeners.has(listener)) continue;
+    listener(event);
+  }
 }
 
 /** Notify subscribers ONLY when the HTTP boundary returned 401 (never on 403 read-only refusals). */
@@ -507,8 +553,7 @@ export function getInitialTokenProblem(): string | null {
   return initialTokenProblem;
 }
 
-/** Update or clear the active serve token, persist/clear localStorage, and flush cached ETags. */
-export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
+function applyServeToken(next: string | null, options?: { keepLive?: boolean }): boolean {
   const normalized = next === null ? null : serveCredential(next);
   serveToken = normalized;
   initialTokenProblem = null;
@@ -536,14 +581,46 @@ export function setServeToken(next: string | null, options?: { keepLive?: boolea
     // Reversing this order let the paused/idle status kick a fresh Home read
     // (cookie-authenticated after a cross-tab sign-out) before React released
     // Home, repopulating the wiped cache.
+    const epochBeforeStop = authEpoch;
+    const credentialSyncBeforeStop = authCredentialSyncEpoch;
     live.stop();
+    if (
+      serveToken !== null ||
+      authEpoch !== epochBeforeStop ||
+      authCredentialSyncEpoch !== credentialSyncBeforeStop
+    ) {
+      return false;
+    }
     advanceAuthEpoch("signed_out");
-  } else {
-    advanceAuthEpoch("updated");
+    return (
+      serveToken === null &&
+      authEpoch === epochBeforeStop + 1 &&
+      authCredentialSyncEpoch === credentialSyncBeforeStop
+    );
   }
+  const epochBeforeUpdate = authEpoch;
+  const syncBeforeUpdate = authSyncEpoch;
+  advanceAuthEpoch("updated");
+  return (
+    serveToken === normalized &&
+    authEpoch === epochBeforeUpdate + 1 &&
+    authSyncEpoch === syncBeforeUpdate
+  );
+}
+
+/** Update or clear the active serve token, persist/clear localStorage, and flush cached ETags. */
+export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
+  applyServeToken(next, options);
+}
+
+/** Clear the active serve token for sign-out, returning `true` only if no
+ * replacement credential or auth transition landed during SSE stop or epoch advance. */
+export function clearServeTokenForSignOut(): boolean {
+  return applyServeToken(null);
 }
 
 export type {
+  ApplyTokenResult,
   AuthProbeResult,
   AuthSessionInfo,
   BindDeviceRequest,
@@ -561,6 +638,7 @@ export type {
 /** Probe whether the current session (stored token or loopback no-token host) is accepted. */
 export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> {
   const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
   const headers: Record<string, string> = {
     ...apiHeaders(),
     "Cache-Control": SHARED_FOR,
@@ -572,14 +650,18 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
     headers,
     signal,
     (payload, etag) => {
-      if (getAuthEpoch() !== requestEpoch) return;
+      if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+        return;
+      }
       reads.seed("/api/overview", etag, payload, 1_500);
       if (etag) {
         saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
       }
     },
   );
-  if (getAuthEpoch() !== requestEpoch) return result;
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return result;
+  }
   if (result.kind === "needs_token") {
     reads.clear();
   } else if (result.kind === "authenticated" && cachedTag && reads.etagOf("/api/overview") === cachedTag) {
@@ -592,19 +674,67 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
 export async function verifyAndApplyToken(
   raw: string,
   signal?: AbortSignal,
-): Promise<TokenVerifyResult> {
-  return verifyTokenWithFetch(
-    raw,
-    sameOriginFetch,
-    (token) => setServeToken(token),
-    signal,
-    (payload, etag) => {
-      reads.seed("/api/overview", etag, payload, 1_500);
-      if (etag) {
-        saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
-      }
-    },
-  );
+): Promise<ApplyTokenResult> {
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
+  const isStillCurrent = () =>
+    !signal?.aborted &&
+    getAuthEpoch() === requestEpoch &&
+    authSyncEpoch === requestSync;
+  if (!isStillCurrent()) {
+    return { kind: "stale" };
+  }
+  const checked = validateSubmittedToken(raw);
+  if (!checked.ok) {
+    return { kind: "error", message: checked.message };
+  }
+  authCredentialSyncEpoch += 1;
+  let appliedToken: string | null = null;
+  const isAppliedStillCurrent = () =>
+    appliedToken !== null &&
+    !signal?.aborted &&
+    serveToken === appliedToken &&
+    getAuthEpoch() === requestEpoch + 1 &&
+    authSyncEpoch === requestSync;
+  let result: TokenVerifyResult;
+  try {
+    result = await verifyTokenWithFetch(
+      raw,
+      sameOriginFetch,
+      (token) => {
+        if (!isStillCurrent()) return;
+        setServeToken(token);
+        appliedToken = token;
+      },
+      signal,
+      (payload, etag) => {
+        if (!isAppliedStillCurrent()) return;
+        reads.seed("/api/overview", etag, payload, 1_500);
+        if (etag) {
+          saveSnapshot(browserSessionStorage(), tokenScope(serveToken), "/api/overview", etag, payload);
+        }
+      },
+    );
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      signal?.aborted ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { kind: "stale" };
+    }
+    throw cause;
+  }
+  if (!result.ok) {
+    return isStillCurrent()
+      ? { kind: "error", message: result.message }
+      : { kind: "stale" };
+  }
+  if (!isAppliedStillCurrent()) {
+    return { kind: "stale" };
+  }
+  return { kind: "applied" };
 }
 
 if (typeof window !== "undefined") {
@@ -621,8 +751,24 @@ if (typeof window !== "undefined") {
       // revalidation timer is armed for a Home consumer whose React cleanup
       // has not run yet (the device cookie may still authenticate the read
       // and repopulate Home after sign-out).
+      const epochBeforeStop = authEpoch;
+      const syncBeforeStop = authSyncEpoch;
       live.stop();
+      if (
+        serveToken !== null ||
+        authEpoch !== epochBeforeStop ||
+        authSyncEpoch !== syncBeforeStop
+      ) {
+        return;
+      }
       advanceAuthEpoch("signed_out");
+      if (
+        serveToken !== null ||
+        authEpoch !== epochBeforeStop + 1 ||
+        authSyncEpoch !== syncBeforeStop
+      ) {
+        return;
+      }
       emitAuthSync(change);
       return;
     }
@@ -637,7 +783,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("hashchange", () => {
     const token = serveCredential(takeAddressToken());
     if (token === null || token === serveToken) return;
-    setServeToken(token);
+    if (!applyServeToken(token)) return;
     emitAuthSync({ kind: "token_updated", token });
   });
 }
@@ -699,6 +845,9 @@ export const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
     saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
   },
+  onEvict: (url) => {
+    removeSnapshot(browserSessionStorage(), tokenScope(serveToken), url);
+  },
   onClear: () => {
     clearSnapshots(browserSessionStorage());
   },
@@ -739,18 +888,37 @@ export function readApi<T>(
   // auth epoch change must surface AbortError and never reach
   // reportUnauthorizedStatus (the global token-gate sync).
   const isCurrent = () => !signal.aborted && getAuthEpoch() === requestEpoch;
-  return reads.read(url, normalize, {
-    signal,
-    headers: apiHeaders(),
-    isCurrent,
-    fail: (status, detail) => {
-      if (signal.aborted || getAuthEpoch() !== requestEpoch) {
-        throw new DOMException("The operation was aborted.", "AbortError");
-      }
-      reportUnauthorizedStatus(status);
-      return apiError(status, detail, "read");
-    },
-  });
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  recordReadStart();
+  return reads
+    .read(url, normalize, {
+      signal,
+      headers: apiHeaders(),
+      isCurrent,
+      fail: (status, detail) => {
+        if (signal.aborted || getAuthEpoch() !== requestEpoch) {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        }
+        reportUnauthorizedStatus(status);
+        return apiError(status, detail, "read");
+      },
+    })
+    .then(
+      (value) => {
+        const elapsed =
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+        recordReadSuccess(elapsed);
+        return value;
+      },
+      (cause: unknown) => {
+        if (isAbortError(cause) || signal.aborted || getAuthEpoch() !== requestEpoch) {
+          recordReadCancel();
+        } else {
+          recordReadFailure(cause instanceof Error ? cause.message : String(cause));
+        }
+        throw cause;
+      },
+    );
 }
 
 export async function fetchOverview(signal: AbortSignal): Promise<Overview> {
@@ -838,6 +1006,7 @@ async function postJson(
   signal?: AbortSignal,
   extra: Record<string, string> = {},
 ): Promise<{ status: number | null; body: unknown }> {
+  const requestEpoch = getAuthEpoch();
   let response: Response;
   try {
     response = await fetch(url, {
@@ -852,7 +1021,9 @@ async function postJson(
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
     return { status: null, body: null };
   }
-  reportUnauthorizedStatus(response.status);
+  if (!signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(response.status);
+  }
   let answer: unknown = null;
   try {
     answer = await response.json();
@@ -979,8 +1150,11 @@ export function sessionReader(id: string, signal: AbortSignal): PageReader {
 export async function fetchAuthSession(
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<AuthSessionInfo>> {
+  const requestEpoch = getAuthEpoch();
   const res = await fetchAuthSessionWithFetch(sameOriginFetch, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -991,18 +1165,49 @@ export async function bindDeviceCookieWithToken(
   body: DeviceCookieRequest,
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
+  if (signal?.aborted) {
+    return { kind: "stale" };
+  }
   const checked = validateSubmittedToken(rawToken);
   if (!checked.ok) {
     return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
   }
-  const res = await bindDeviceCookieWithFetch(
-    sameOriginFetch,
-    body,
-    { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
-    signal,
-  );
+  authCredentialSyncEpoch += 1;
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
+  let res: CookieBindResult;
+  try {
+    res = await bindDeviceCookieWithFetch(
+      sameOriginFetch,
+      body,
+      { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
+      signal,
+    );
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      signal?.aborted ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { kind: "stale" };
+    }
+    throw cause;
+  }
   warnOfDeviceLeftActive(res);
-  if (res.kind === "bound") advanceAuthEpoch("updated");
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return { kind: "stale" };
+  }
+  if (res.kind === "bound") {
+    advanceAuthEpoch("updated");
+    if (
+      signal?.aborted ||
+      getAuthEpoch() !== requestEpoch + 1 ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { kind: "stale" };
+    }
+  }
   return res;
 }
 
@@ -1020,10 +1225,53 @@ export async function bindCurrentDeviceCookie(
   body: DeviceCookieRequest = {},
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
-  const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  if (signal?.aborted) {
+    return { kind: "stale" };
+  }
+  const requestEpoch = getAuthEpoch();
+  const requestSync = authSyncEpoch;
+  const bearerBeforeBind = serveToken;
+  let res: CookieBindResult;
+  try {
+    res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      signal?.aborted ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { kind: "stale" };
+    }
+    throw cause;
+  }
   warnOfDeviceLeftActive(res);
-  if (res.kind === "refused") reportUnauthorizedStatus(res.status);
-  if (res.kind === "bound") advanceAuthEpoch("updated");
+  if (signal?.aborted || getAuthEpoch() !== requestEpoch || authSyncEpoch !== requestSync) {
+    return { kind: "stale" };
+  }
+  if (res.kind === "refused") {
+    const expectedSyncAfterReport = res.status === 401 ? requestSync + 1 : requestSync;
+    reportUnauthorizedStatus(res.status);
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeBind ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncEpoch !== expectedSyncAfterReport
+    ) {
+      return { kind: "stale" };
+    }
+  }
+  if (res.kind === "bound") {
+    advanceAuthEpoch("updated");
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeBind ||
+      getAuthEpoch() !== requestEpoch + 1 ||
+      authSyncEpoch !== requestSync
+    ) {
+      return { kind: "stale" };
+    }
+  }
   return res;
 }
 
@@ -1033,13 +1281,16 @@ export async function mintPairingDevice(
   body: Pick<BindDeviceRequest, "label" | "role">,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<BindDeviceResponse>> {
+  const requestEpoch = getAuthEpoch();
   const res = await bindDeviceWithFetch(
     sameOriginFetch,
     { ...body, set_cookie: false, mint_new: true },
     apiHeaders(),
     signal,
   );
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1048,15 +1299,57 @@ export async function logoutCurrentDevice(
   body: LogoutDeviceRequest = {},
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<LogoutDeviceResponse>> {
-  const res = await logoutDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  if (signal?.aborted) {
+    return { ok: false, status: 0, message: "", code: "stale" };
+  }
+  const requestEpoch = getAuthEpoch();
+  const requestCredentialSync = authCredentialSyncEpoch;
+  let res: DeviceAuthResult<LogoutDeviceResponse>;
+  try {
+    res = await logoutDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  } catch (cause) {
+    if (
+      isAbortError(cause) ||
+      signal?.aborted ||
+      getAuthEpoch() !== requestEpoch ||
+      authCredentialSyncEpoch !== requestCredentialSync
+    ) {
+      return { ok: false, status: 0, message: "", code: "stale" };
+    }
+    throw cause;
+  }
+  if (
+    signal?.aborted ||
+    getAuthEpoch() !== requestEpoch ||
+    authCredentialSyncEpoch !== requestCredentialSync
+  ) {
+    return { ok: false, status: 0, message: "", code: "stale" };
+  }
   if (res.ok) {
     // R4 P1: a successful device logout is a real sign-out. Stop the SSE
     // stream first (synchronous terminal idle status, mapped to a no-kick
     // disconnect by the appStore bridge) and advance the epoch with the
     // "signed_out" reason so retained snapshots are wiped without arming the
     // 0ms revalidation timer that a delayed React cleanup could race.
+    const bearerBeforeStop = serveToken;
     live.stop();
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeStop ||
+      getAuthEpoch() !== requestEpoch ||
+      authCredentialSyncEpoch !== requestCredentialSync
+    ) {
+      return { ok: false, status: 0, message: "", code: "stale" };
+    }
     advanceAuthEpoch("signed_out");
+    if (
+      signal?.aborted ||
+      serveToken !== bearerBeforeStop ||
+      getAuthEpoch() !== requestEpoch + 1 ||
+      authCredentialSyncEpoch !== requestCredentialSync
+    ) {
+      return { ok: false, status: 0, message: "", code: "stale" };
+    }
   }
   return res;
 }
@@ -1066,8 +1359,11 @@ export async function fetchBoundDevices(
   includeRevoked = false,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord[]>> {
+  const requestEpoch = getAuthEpoch();
   const res = await listDevicesWithFetch(sameOriginFetch, includeRevoked, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1077,8 +1373,11 @@ export async function renameBoundDevice(
   label: string,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const requestEpoch = getAuthEpoch();
   const res = await renameDeviceWithFetch(sameOriginFetch, deviceId, label, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }
 
@@ -1087,7 +1386,10 @@ export async function revokeBoundDevice(
   deviceId: string,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const requestEpoch = getAuthEpoch();
   const res = await revokeDeviceWithFetch(sameOriginFetch, deviceId, apiHeaders(), signal);
-  if (!res.ok) reportUnauthorizedStatus(res.status);
+  if (!res.ok && !signal?.aborted && getAuthEpoch() === requestEpoch) {
+    reportUnauthorizedStatus(res.status);
+  }
   return res;
 }

@@ -13,12 +13,15 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   bindCurrentDeviceCookie,
   fetchBoundDevices,
-  logoutCurrentDevice,
+  getAuthCredentialSyncEpoch,
+  getAuthEpoch,
+  getAuthSyncEpoch,
+  getServeToken,
   mintPairingDevice,
   renameBoundDevice,
   revokeBoundDevice,
@@ -28,16 +31,22 @@ import {
   type DeviceRole,
   type DeviceTokenRecord,
 } from "../api";
-import { buildDevicePairingUrl, suggestDefaultDeviceLabel } from "../deviceAuth";
+import {
+  buildDevicePairingUrl,
+  shouldClearBearerAfterAutoBind,
+  suggestDefaultDeviceLabel,
+  type SignOutResult,
+} from "../deviceAuth";
 import { Ago, Drawer, FOCUS_RING, cx, tr, useLocale } from "./ui";
 import { Badge } from "./ui/badge";
 
 export interface DeviceAuthModalProps {
   session: AuthSessionInfo | null;
   hasStoredToken: boolean;
+  appSigningOut?: boolean;
   onClose: () => void;
   onSessionChanged: () => void;
-  onSignedOut: () => void;
+  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 }
 
 /**
@@ -64,9 +73,10 @@ function roleWord(role: DeviceRole, locale: "zh" | "en"): string {
 export function DeviceAuthModal({
   session,
   hasStoredToken,
+  appSigningOut = false,
   onClose,
   onSessionChanged,
-  onSignedOut,
+  onSignOut,
 }: DeviceAuthModalProps) {
   const { locale } = useLocale();
   const canMutate = Boolean(session?.can_mutate);
@@ -94,7 +104,15 @@ export function DeviceAuthModal({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const signOutBusy = signingOut || appSigningOut;
   const [actionError, setActionError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const defaultLabel = useMemo(
     () =>
@@ -145,40 +163,84 @@ export function DeviceAuthModal({
     setBindingBrowser(true);
     setBindFeedback(null);
     setActionError(null);
-    const bind = await bindCurrentDeviceCookie({
-      label: bindLabel.trim() || defaultLabel,
-      role: "operator",
-      mint_new: false,
-    });
-    setBindingBrowser(false);
-    switch (bind.kind) {
-      case "refused":
-        setActionError(bind.message);
-        return;
-      case "cookie_not_kept":
+    const bearerBeforeBind = getServeToken();
+    const epochBeforeBind = getAuthEpoch();
+    const syncBeforeBind = getAuthSyncEpoch();
+    try {
+      const bind = await bindCurrentDeviceCookie({
+        label: bindLabel.trim() || defaultLabel,
+        role: "operator",
+        mint_new: false,
+      });
+      if (!mountedRef.current) return;
+      switch (bind.kind) {
+        case "stale":
+          return;
+        case "refused":
+          setActionError(bind.message);
+          return;
+        case "cookie_not_kept":
+          setActionError(
+            bind.left_active === null
+              ? tr(
+                  locale,
+                  "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
+                  "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
+                )
+              : tr(
+                  locale,
+                  `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
+                  `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
+                ),
+          );
+          void loadDevices();
+          return;
+        case "bound": {
+          const stillCurrent =
+            bearerBeforeBind !== null
+              ? shouldClearBearerAfterAutoBind(
+                  bind,
+                  bearerBeforeBind,
+                  getServeToken(),
+                  epochBeforeBind,
+                  getAuthEpoch(),
+                  syncBeforeBind,
+                  getAuthSyncEpoch(),
+                )
+              : getServeToken() === null &&
+                getAuthEpoch() === epochBeforeBind + 1 &&
+                getAuthSyncEpoch() === syncBeforeBind;
+          if (!stillCurrent) return;
+          if (bearerBeforeBind !== null) {
+            setServeToken(null, { keepLive: true });
+          }
+          setBindLabel("");
+          setBindFeedback(
+            tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
+          );
+          onSessionChanged();
+          void loadDevices();
+          return;
+        }
+        default: {
+          const _exhaustive: never = bind;
+          return _exhaustive;
+        }
+      }
+    } catch (cause) {
+      if (
+        mountedRef.current &&
+        getAuthEpoch() === epochBeforeBind &&
+        getAuthSyncEpoch() === syncBeforeBind
+      ) {
         setActionError(
-          bind.left_active === null
-            ? tr(
-                locale,
-                "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
-                "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
-              )
-            : tr(
-                locale,
-                `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
-                `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
-              ),
+          cause instanceof Error
+            ? cause.message
+            : tr(locale, "绑定当前设备失败，请稍后重试。", "Could not remember this device; try again."),
         );
-        void loadDevices();
-        return;
-      case "bound":
-        setServeToken(null, { keepLive: true });
-        setBindLabel("");
-        setBindFeedback(
-          tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
-        );
-        onSessionChanged();
-        void loadDevices();
+      }
+    } finally {
+      if (mountedRef.current) setBindingBrowser(false);
     }
   };
 
@@ -220,33 +282,59 @@ export function DeviceAuthModal({
   };
 
   const handleRevoke = async (device: DeviceTokenRecord) => {
-    if (revokingId) return;
+    if (revokingId || signOutBusy) return;
     setRevokingId(device.id);
     setActionError(null);
-    const res = await revokeBoundDevice(device.id);
-    setRevokingId(null);
-    setConfirmRevokeId(null);
-    if (!res.ok) {
-      setActionError(res.message);
-      return;
+    const tokenBeforeRevoke = getServeToken();
+    const epochBeforeRevoke = getAuthEpoch();
+    const syncBeforeRevoke = getAuthSyncEpoch();
+    const credentialSyncBeforeRevoke = getAuthCredentialSyncEpoch();
+    const isCurrentDevice = Boolean(device.is_current || session?.device?.id === device.id);
+    try {
+      const res = await revokeBoundDevice(device.id);
+      if (!res.ok) {
+        if (
+          mountedRef.current &&
+          getAuthEpoch() === epochBeforeRevoke &&
+          getAuthSyncEpoch() === syncBeforeRevoke
+        ) {
+          setActionError(res.message);
+        }
+        return;
+      }
+      if (isCurrentDevice) {
+        if (
+          getServeToken() !== tokenBeforeRevoke ||
+          getAuthEpoch() !== epochBeforeRevoke ||
+          getAuthCredentialSyncEpoch() !== credentialSyncBeforeRevoke
+        ) {
+          return;
+        }
+        await onSignOut({ revokeCurrent: false });
+        return;
+      }
+      if (!mountedRef.current) return;
+      await loadDevices();
+    } finally {
+      if (mountedRef.current) {
+        setRevokingId(null);
+        setConfirmRevokeId(null);
+      }
     }
-    if (device.is_current || session?.device?.id === device.id) {
-      await logoutCurrentDevice({ revoke_current: false }).catch(() => undefined);
-      setServeToken(null);
-      onSignedOut();
-      return;
-    }
-    await loadDevices();
   };
 
   const handleSignOutCurrent = async (revokeCurrent: boolean) => {
-    if (signingOut) return;
+    if (signOutBusy || revokingId !== null) return;
     setSigningOut(true);
     setActionError(null);
-    await logoutCurrentDevice({ revoke_current: revokeCurrent }).catch(() => undefined);
-    setServeToken(null);
-    setSigningOut(false);
-    onSignedOut();
+    try {
+      const res = await onSignOut({ revokeCurrent });
+      if (res.kind === "revoke_failed" && !res.signedOut && mountedRef.current) {
+        setActionError(res.message);
+      }
+    } finally {
+      if (mountedRef.current) setSigningOut(false);
+    }
   };
 
   const pairingUrl = useMemo(() => {
@@ -318,7 +406,7 @@ export function DeviceAuthModal({
                 {session?.device && (
                   <button
                     type="button"
-                    disabled={signingOut}
+                    disabled={signOutBusy || revokingId !== null}
                     onClick={() => void handleSignOutCurrent(true)}
                     className={cx(
                       "inline-flex h-8 items-center gap-1.5 rounded-control bg-fail-tint px-2.5 text-caption font-medium text-destructive transition-opacity hover:opacity-90 disabled:opacity-50",
@@ -331,7 +419,7 @@ export function DeviceAuthModal({
                 )}
                 <button
                   type="button"
-                  disabled={signingOut}
+                  disabled={signOutBusy || revokingId !== null}
                   onClick={() => void handleSignOutCurrent(false)}
                   className={cx(
                     "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground disabled:opacity-50",
@@ -674,7 +762,7 @@ export function DeviceAuthModal({
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
-                                  disabled={revokingId === device.id}
+                                  disabled={revokingId !== null || signOutBusy}
                                   onClick={() => void handleRevoke(device)}
                                   className="inline-flex h-8 items-center gap-1 rounded-control bg-fail-tint px-2.5 text-caption font-semibold text-destructive hover:opacity-90 disabled:opacity-50"
                                 >
@@ -695,9 +783,10 @@ export function DeviceAuthModal({
                             ) : (
                               <button
                                 type="button"
+                                disabled={signOutBusy || revokingId !== null}
                                 onClick={() => setConfirmRevokeId(device.id)}
                                 className={cx(
-                                  "inline-flex h-8 items-center gap-1 rounded-control bg-surface px-2 text-caption font-medium text-destructive shadow-hairline hover:bg-fail-tint",
+                                  "inline-flex h-8 items-center gap-1 rounded-control bg-surface px-2 text-caption font-medium text-destructive shadow-hairline hover:bg-fail-tint disabled:opacity-50",
                                   FOCUS_RING,
                                 )}
                               >
