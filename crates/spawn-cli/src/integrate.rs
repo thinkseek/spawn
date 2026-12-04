@@ -5288,9 +5288,34 @@ impl Integrator {
     }
 }
 
+/// How a missing candidate commit is pinned by live refs in the held mirror.
+enum JudgeBranchPin {
+    /// Reached by this task's private tracking ref (`refs/spawn-integrate/<agent>`),
+    /// whose direct commit tip OID in `mirror` is `tip_oid` (`tip_oid == branch` or descendant).
+    TrackingRef {
+        ref_name: String,
+        tip_oid: spawn_cas::GitOid,
+    },
+    /// Reached by a public head or tag in `mirror`; `ref_name` and `tip_oid`
+    /// are the exact ref and peeled commit selected by `for-each-ref`.
+    PublicRef {
+        ref_name: String,
+        tip_oid: spawn_cas::GitOid,
+    },
+}
+
 pub(super) enum D6SnapshotLookup {
     Found(spawn_host::LedgerSnapshot),
     NotInD6,
+}
+
+/// A judge-pair side's recorded row and CAS completeness. A row whose CAS
+/// envelope or tree content was collected is repairable from the mirror, but
+/// is not treated as an ordinary absent snapshot.
+enum JudgeD6Side {
+    FoundComplete(spawn_host::LedgerSnapshot),
+    NotInD6,
+    MissingCasObject(String),
 }
 
 impl Judge {
@@ -5447,6 +5472,78 @@ impl Judge {
                 None => D6SnapshotLookup::NotInD6,
             })
             .map_err(|error| error.to_string())
+    }
+
+    /// Resolve a judge-pair side through the authorized ledger resolver, then
+    /// verify its complete commit-parent DAG and snapshot content. Ledger and
+    /// authorization errors stay errors; only typed absent/damaged CAS objects
+    /// become the repairable [`JudgeD6Side::MissingCasObject`] state.
+    fn lookup_judge_d6_side<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        rev: &str,
+        verified_commits: &mut std::collections::HashSet<spawn_cas::Digest>,
+        complete_objects: &mut spawn_host::VerifiedCasObjects,
+    ) -> Result<JudgeD6Side, String> {
+        let snap = match d6.try_resolve_authorized_snapshot(rev) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => return Ok(JudgeD6Side::NotInD6),
+            Err(error) => return Err(error.to_string()),
+        };
+
+        // A tree alone is not enough: merkle merge and ancestry read every
+        // commit envelope in the parent DAG. Dedup successfully verified
+        // commits across both sides. Keep this walk's newly verified IDs in a
+        // local set and publish them only after the complete snapshot check
+        // succeeds, so a failed attempt cannot hide an unverified ancestor.
+        let mut scheduled = std::collections::HashSet::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        scheduled.insert(snap.id.clone());
+        queue.push_back(snap.id.clone());
+        while let Some(id) = queue.pop_front() {
+            if verified_commits.contains(&id) {
+                continue;
+            }
+            let commit = match d6.store().cas().get_commit_object(&id) {
+                Ok(commit) => commit,
+                Err(error)
+                    if error.is_not_found()
+                        || error.is_mismatch()
+                        || matches!(
+                            &error,
+                            spawn_cas::CasError::TooLarge { .. }
+                                | spawn_cas::CasError::BadFormat(_)
+                        ) =>
+                {
+                    return Ok(JudgeD6Side::MissingCasObject(format!(
+                        "snapshot {} for {rev} is missing CAS commit object {id}",
+                        snap.id
+                    )));
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            visited.insert(id);
+            for parent in commit.parents() {
+                if !verified_commits.contains(parent) && scheduled.insert(parent.clone()) {
+                    queue.push_back(parent.clone());
+                }
+            }
+        }
+
+        match d6
+            .store()
+            .missing_object(&snap.id, &snap.tree, complete_objects)
+        {
+            Ok(None) => {
+                verified_commits.extend(visited);
+                Ok(JudgeD6Side::FoundComplete(snap))
+            }
+            Ok(Some(missing)) => Ok(JudgeD6Side::MissingCasObject(format!(
+                "snapshot {} for {rev} is missing CAS object {missing}",
+                snap.id
+            ))),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn resolve_d6_snapshot<L: spawn_host::RefLedger>(
@@ -5805,81 +5902,578 @@ impl Judge {
         Ok(out.stdout.len())
     }
 
-    /// Import the bare `mirror` into D6 when the judged `main` revision is
-    /// still absent from the `RefLedger` and the candidate worker head is
-    /// already recorded in D6.
+    /// Import either side of the judged pair that is absent or has missing CAS
+    /// content, so the pair can use the D6 conflict/landing reads.
     ///
-    /// `main` can advance on the mission source outside this integrator and
-    /// be fetched into `mirror` without ever being imported into D6, while
-    /// the agent's worker branches already have snapshot rows. In that state
-    /// [`Judge::store_conflict_markers`] takes the D6 path because the worker
-    /// side is present and fails with `commit <main> missing from D6
-    /// RefLedger` until a new worker forks and happens to import main. The
-    /// same border-adapter import as
-    /// [`integrate::landing::ensure_landed_snapshot`] records the external
-    /// main; an import never moves an existing D6 main ref. A mirror without
-    /// a `HEAD` file is not a bare repository and is left to the Git
-    /// fallback. Real import or lookup errors propagate.
+    /// An externally advanced `main` may be in the mirror but absent from the
+    /// RefLedger while the worker is recorded. Conversely, a remote-returned
+    /// worker may exist only in Git while `main` is recorded. In either state
+    /// [`Judge::store_conflict_markers`] takes the D6 path because one side is
+    /// present and fails with `commit <missing> missing from D6 RefLedger`.
     ///
-    /// The candidate-presence guard is essential: `import_bare_repo` enumerates
-    /// only `refs/heads` and `refs/tags`, while the integrator fetches a
-    /// pushed worker branch into the mirror's private `refs/spawn-integrate/*`
-    /// namespace. A candidate that exists only in Git (raw pushes in the
-    /// database harnesses, git-only adopters) is therefore not imported by
-    /// this call. Importing main alone would create a one-sided D6 pair and
-    /// make `store_conflict_markers`'s fail-closed D6 reader fail on the
-    /// missing head; leaving the mirror untouched keeps the Git landing path
-    /// the base behavior for that mixed state.
+    /// Missing `main` keeps the full bare-repository border import. A missing
+    /// candidate is imported only when a live tracking ref reaches it or a
+    /// head/tag contains it; [`GitBorderAdapter::import_bare_commit`] records
+    /// its unrecorded ancestors without publishing the private tracking ref as
+    /// a D6 branch. Both sides complete or both absent are no-ops, preserving
+    /// the Git-only path. A recorded row with missing CAS content is imported
+    /// again from the mirror; if the mirror has no `HEAD`, or the post-import
+    /// CAS check still fails, that missing-object error is returned. A missing
+    /// commit or an unpinned/dangling candidate is otherwise left untouched so
+    /// the caller's D6 reads fail closed. Real lookup and import errors
+    /// propagate.
     fn sync_judge_main_into_d6<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         mirror: &Path,
         main: &str,
         branch: Option<&str>,
+        tracking_ref: Option<&str>,
     ) -> Result<(), String> {
-        // The sync serves the D6-native judging path, whose worker head is
-        // already a D6 row (the agent's push records its snapshot). A
-        // git-only candidate keeps the caller on the Git path.
+        // With no candidate there is no D6 pair to complete.
         let Some(branch) = branch else {
             return Ok(());
         };
-        if !matches!(
-            Self::lookup_d6_snapshot(d6, branch)?,
-            D6SnapshotLookup::Found(_)
+        let mut verified_commits = std::collections::HashSet::new();
+        let mut complete_objects = spawn_host::VerifiedCasObjects::default();
+        let main_state =
+            Self::lookup_judge_d6_side(d6, main, &mut verified_commits, &mut complete_objects)?;
+        let branch_state =
+            Self::lookup_judge_d6_side(d6, branch, &mut verified_commits, &mut complete_objects)?;
+        if matches!(
+            (&main_state, &branch_state),
+            (JudgeD6Side::NotInD6, JudgeD6Side::NotInD6)
         ) {
             return Ok(());
         }
-        if !matches!(
-            Self::lookup_d6_snapshot(d6, main)?,
-            D6SnapshotLookup::NotInD6
-        ) {
+        let mut need_main = !matches!(&main_state, JudgeD6Side::FoundComplete(_));
+        let mut need_branch = !matches!(&branch_state, JudgeD6Side::FoundComplete(_));
+        let mut merge_base_missing = None;
+        let mut merge_base_pair = None;
+        if let (JudgeD6Side::FoundComplete(main_snap), JudgeD6Side::FoundComplete(branch_snap)) =
+            (&main_state, &branch_state)
+            && main_snap.id != branch_snap.id
+        {
+            merge_base_pair = Some((main_snap.id.clone(), branch_snap.id.clone()));
+            merge_base_missing = Self::missing_judge_merge_base(
+                d6,
+                &main_snap.id,
+                &branch_snap.id,
+                &mut complete_objects,
+            )?;
+            if merge_base_missing.is_some() {
+                // Either import may be the one that reaches the missing
+                // ancestor, so repair both sides before rechecking the base.
+                need_main = true;
+                need_branch = true;
+            }
+        }
+        if !need_main && !need_branch {
             return Ok(());
         }
         if !mirror.join("HEAD").is_file() {
+            if let Some(missing) = &merge_base_missing {
+                return Err(format!(
+                    "judge merge-base content {missing} is missing and mirror has no HEAD"
+                ));
+            }
+            if let JudgeD6Side::MissingCasObject(error) = &main_state {
+                return Err(error.clone());
+            }
+            if let JudgeD6Side::MissingCasObject(error) = &branch_state {
+                return Err(error.clone());
+            }
             return Ok(());
         }
-        // Imported only while the mirror is one of its own, held
-        // ([`sources::hold_safe_mirror`]): nothing is imported into D6 from
-        // a repository a link at its path leads to.
+        if need_main {
+            Self::import_missing_main(d6, mirror, main)?;
+        }
+        if need_branch {
+            Self::import_missing_branch(d6, mirror, branch, tracking_ref)?;
+        }
+        // A still-absent row remains the caller's fail-closed D6 read, but a
+        // recorded row whose CAS is still gone must never be swallowed.
+        if need_main
+            && let JudgeD6Side::MissingCasObject(error) =
+                Self::lookup_judge_d6_side(d6, main, &mut verified_commits, &mut complete_objects)?
+        {
+            return Err(error);
+        }
+        if need_branch
+            && let JudgeD6Side::MissingCasObject(error) = Self::lookup_judge_d6_side(
+                d6,
+                branch,
+                &mut verified_commits,
+                &mut complete_objects,
+            )?
+        {
+            return Err(error);
+        }
+        if merge_base_missing.is_some()
+            && let Some((main_id, branch_id)) = &merge_base_pair
+        {
+            let still_missing =
+                Self::missing_judge_merge_base(d6, main_id, branch_id, &mut complete_objects)?;
+            if let Some(missing) = still_missing {
+                return Err(format!(
+                    "judge merge-base content {missing} is still missing after import"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a missing merge-base commit/tree/blob description, or `None`
+    /// when there is no distinct single base to verify. Criss-cross and
+    /// unrelated histories are left to the downstream merge engine.
+    fn missing_judge_merge_base<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        main: &spawn_cas::Digest,
+        branch: &spawn_cas::Digest,
+        complete_objects: &mut spawn_host::VerifiedCasObjects,
+    ) -> Result<Option<String>, String> {
+        use spawn_host::merkle_merge::MergeBaseError;
+
+        let base = match spawn_host::merkle_merge::find_single_merge_base(d6.store(), main, branch)
+        {
+            Ok(base) => base,
+            Err(
+                MergeBaseError::NoCommonAncestor { .. } | MergeBaseError::MultipleMergeBases { .. },
+            ) => return Ok(None),
+            Err(MergeBaseError::Store(spawn_host::D6StoreError::Cas(error)))
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(
+                        &error,
+                        spawn_cas::CasError::TooLarge { .. } | spawn_cas::CasError::BadFormat(_)
+                    ) =>
+            {
+                return Ok(Some("commit".to_string()));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if &base == main || &base == branch {
+            return Ok(None);
+        }
+        let commit = match d6.store().cas().get_commit_object(&base) {
+            Ok(commit) => commit,
+            Err(error)
+                if error.is_not_found()
+                    || error.is_mismatch()
+                    || matches!(
+                        &error,
+                        spawn_cas::CasError::TooLarge { .. } | spawn_cas::CasError::BadFormat(_)
+                    ) =>
+            {
+                return Ok(Some(base.to_string()));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        match d6
+            .store()
+            .missing_object(&base, commit.tree(), complete_objects)
+        {
+            Ok(None) => Ok(None),
+            Ok(Some(missing)) => Ok(Some(missing.to_string())),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Import an externally advanced `main` after proving its commit exists
+    /// in the held mirror. The border adapter never moves an existing D6 main
+    /// ref.
+    fn import_missing_main<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        mirror: &Path,
+        main: &str,
+    ) -> Result<(), String> {
         let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+        let present = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{main}^{{commit}}"),
+            ])
+            .output()
+            .map_err(|error| format!("resolve judge d6 sync main {main}: {error}"))?;
+        if !present.stderr.is_empty() {
+            return Err(format!(
+                "resolve judge d6 sync main {main} in mirror {} failed with {}: {}",
+                mirror.display(),
+                present.status,
+                String::from_utf8_lossy(&present.stderr).trim()
+            ));
+        }
+        match present.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                drop(hold);
+                return Ok(());
+            }
+            _ => {
+                return Err(format!(
+                    "resolve judge d6 sync main {main} in mirror {} failed with {}: {}",
+                    mirror.display(),
+                    present.status,
+                    String::from_utf8_lossy(&present.stderr).trim()
+                ));
+            }
+        }
         spawn_host::GitBorderAdapter::new()
             .import_bare_repo(
                 d6.store(),
                 d6.ledger().as_ref(),
                 d6.project_name(),
                 mirror,
-                "judge main sync",
+                "judge d6 sync",
             )
             .map_err(|error| {
                 format!(
-                    "import judge main {main} into D6 project {}: {error}",
+                    "import judge d6 sync main {main} into D6 project {}: {error}",
                     d6.project_name()
                 )
             })?;
         drop(hold);
-        // Re-resolve after the import so the caller's branch selects the D6
-        // landing/conflict path for the now-recorded main row.
-        let _ = Self::lookup_d6_snapshot(d6, main)?;
         Ok(())
+    }
+
+    /// Import a missing candidate only when a live ref pins it. A tracking
+    /// ref imports its direct tip so this project's mirror reaches reused
+    /// canonical ancestors; a public head/tag gets the full ref import.
+    fn import_missing_branch<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        mirror: &Path,
+        branch: &str,
+        tracking_ref: Option<&str>,
+    ) -> Result<(), String> {
+        if spawn_cas::GitOid::parse_hex(branch).is_err() {
+            return Ok(());
+        }
+        let hold = sources::hold_safe_mirror(mirror).map_err(|error| error.to_string())?;
+        if !Self::rev_object_is_commit(mirror, branch)? {
+            drop(hold);
+            return Ok(());
+        }
+        let Some(pinned) = Self::pinned_judge_branch_ref(mirror, branch, tracking_ref)? else {
+            drop(hold);
+            return Ok(());
+        };
+        Self::import_pinned_judge_branch(d6, mirror, branch, pinned)?;
+        drop(hold);
+        Ok(())
+    }
+
+    /// Import a previously captured live pin. Public-ref imports reconcile
+    /// the full-repo report against the exact captured tip before falling
+    /// back to a commit-only import.
+    fn import_pinned_judge_branch<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        mirror: &Path,
+        branch: &str,
+        pinned: JudgeBranchPin,
+    ) -> Result<(), String> {
+        let pin_name = match &pinned {
+            JudgeBranchPin::TrackingRef { ref_name, .. }
+            | JudgeBranchPin::PublicRef { ref_name, .. } => ref_name.clone(),
+        };
+        let adapter = spawn_host::GitBorderAdapter::new();
+        let imported = match pinned {
+            JudgeBranchPin::TrackingRef { ref_name, tip_oid } => adapter
+                .import_bare_commit(
+                    d6.store(),
+                    d6.ledger().as_ref(),
+                    d6.project_name(),
+                    mirror,
+                    tip_oid,
+                    &ref_name,
+                )
+                .map(|_| ()),
+            JudgeBranchPin::PublicRef { ref_name, tip_oid } => {
+                match adapter.import_bare_repo(
+                    d6.store(),
+                    d6.ledger().as_ref(),
+                    d6.project_name(),
+                    mirror,
+                    "judge d6 sync",
+                ) {
+                    Ok(report) => {
+                        // The ref may have moved between pinning and the shared
+                        // mirror hold. Accept the report only when this exact
+                        // ref still names the captured tip; otherwise import
+                        // that tip directly below.
+                        if report
+                            .refs
+                            .iter()
+                            .any(|r| r.git_ref == ref_name && r.git_oid == tip_oid)
+                        {
+                            Ok(())
+                        } else {
+                            adapter
+                                .import_bare_commit(
+                                    d6.store(),
+                                    d6.ledger().as_ref(),
+                                    d6.project_name(),
+                                    mirror,
+                                    tip_oid,
+                                    &ref_name,
+                                )
+                                .map(|_| ())
+                        }
+                    }
+                    Err(spawn_host::D6StoreError::OidMismatch { what: "ref", .. }) => adapter
+                        .import_bare_commit(
+                            d6.store(),
+                            d6.ledger().as_ref(),
+                            d6.project_name(),
+                            mirror,
+                            tip_oid,
+                            &ref_name,
+                        )
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        imported.map_err(|error| {
+            format!(
+                "import judge d6 sync branch {branch} from {pin_name} into D6 project {}: {error}",
+                d6.project_name()
+            )
+        })
+    }
+
+    /// Whether `rev` names a commit object present in `mirror`. A missing or
+    /// non-commit object is a safe no-op; failure to execute Git is an error.
+    fn rev_object_is_commit(mirror: &Path, rev: &str) -> Result<bool, String> {
+        let out = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["cat-file", "-t", rev])
+            .output()
+            .map_err(|error| format!("git cat-file -t {rev}: {error}"))?;
+        if out.status.success() && out.stderr.is_empty() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim() == "commit");
+        }
+        if out.status.success() {
+            return Err(format!(
+                "git cat-file -t {rev} emitted warnings in mirror {}: {}",
+                mirror.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        // `cat-file` uses 128 for both an absent object and a broken mirror.
+        // `rev-parse --verify --quiet` uses 1 only for an unresolvable name;
+        // repository, object-read and spawn failures remain errors.
+        let resolved = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{rev}^{{commit}}"))
+            .output()
+            .map_err(|error| format!("resolve judge branch object {rev}: {error}"))?;
+        match resolved.status.code() {
+            Some(1) if resolved.stderr.is_empty() => Ok(false),
+            _ => Err(format!(
+                "git cat-file -t {rev} failed in mirror {} with {}: {}",
+                mirror.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    }
+
+    fn tracking_judge_branch_pin(
+        mirror: &Path,
+        branch: &str,
+        tracking: &str,
+    ) -> Result<Option<JudgeBranchPin>, String> {
+        let rev_parse = |spec: &str| -> Result<Option<String>, String> {
+            let out = sources::controller_git()
+                .arg("--git-dir")
+                .arg(mirror)
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(spec)
+                .output()
+                .map_err(|error| format!("resolve judge tracking ref {tracking}: {error}"))?;
+            if !out.stderr.is_empty() {
+                return Err(format!(
+                    "resolve judge tracking ref {tracking} failed with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            match out.status.code() {
+                Some(0) => Ok(Some(
+                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                )),
+                Some(1) => Ok(None),
+                _ => Err(format!(
+                    "resolve judge tracking ref {tracking} failed with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+            }
+        };
+        let peeled_spec = format!("{tracking}^{{commit}}");
+        if let (Some(direct_oid), Some(peeled_oid)) =
+            (rev_parse(tracking)?, rev_parse(&peeled_spec)?)
+            && direct_oid == peeled_oid
+            && let Ok(tip_oid) = spawn_cas::GitOid::parse_hex(&direct_oid)
+        {
+            let reaches_branch = if direct_oid == branch {
+                true
+            } else {
+                let out = sources::controller_git()
+                    .arg("--git-dir")
+                    .arg(mirror)
+                    .args(["merge-base", "--is-ancestor", branch, &direct_oid])
+                    .output()
+                    .map_err(|error| {
+                        format!("check whether {tracking} contains judge branch {branch}: {error}")
+                    })?;
+                match out.status.code() {
+                    Some(0) => true,
+                    Some(1) => false,
+                    _ => {
+                        return Err(format!(
+                            "check whether {tracking} contains judge branch {branch} failed \
+                             with {}: {}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                }
+            };
+            if reaches_branch {
+                return Ok(Some(JudgeBranchPin::TrackingRef {
+                    ref_name: tracking.to_string(),
+                    tip_oid,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn peel_nested_judge_tag(
+        mirror: &Path,
+        tag_oid: &str,
+    ) -> Result<Option<spawn_cas::GitOid>, String> {
+        let resolved = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["rev-parse", "--verify"])
+            .arg(format!("{tag_oid}^{{}}"))
+            .output()
+            .map_err(|error| format!("resolve nested judge tag {tag_oid}: {error}"))?;
+        if !resolved.status.success() || !resolved.stderr.is_empty() {
+            return Err(format!(
+                "resolve nested judge tag {tag_oid} in mirror {} failed with {}: {}",
+                mirror.display(),
+                resolved.status,
+                String::from_utf8_lossy(&resolved.stderr).trim()
+            ));
+        }
+        let final_oid = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+        let kind = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["cat-file", "-t", &final_oid])
+            .output()
+            .map_err(|error| format!("inspect nested judge tag {tag_oid}: {error}"))?;
+        if !kind.status.success() || !kind.stderr.is_empty() {
+            return Err(format!(
+                "inspect nested judge tag {tag_oid} in mirror {} failed with {}: {}",
+                mirror.display(),
+                kind.status,
+                String::from_utf8_lossy(&kind.stderr).trim()
+            ));
+        }
+        match String::from_utf8_lossy(&kind.stdout).trim() {
+            "commit" => spawn_cas::GitOid::parse_hex(&final_oid)
+                .map(Some)
+                .map_err(|error| format!("invalid nested judge tag tip {final_oid}: {error}")),
+            "tree" | "blob" => Ok(None),
+            other => Err(format!(
+                "nested judge tag {tag_oid} peeled to unsupported object type {other:?}"
+            )),
+        }
+    }
+
+    /// A live ref that reaches `branch`: the judge's own commit tracking ref
+    /// first, then any head or tag. An unreachable or unpinned object is `None`.
+    fn pinned_judge_branch_ref(
+        mirror: &Path,
+        branch: &str,
+        tracking_ref: Option<&str>,
+    ) -> Result<Option<JudgeBranchPin>, String> {
+        if let Some(tracking) = tracking_ref
+            && let Some(pin) = Self::tracking_judge_branch_pin(mirror, branch, tracking)?
+        {
+            return Ok(Some(pin));
+        }
+
+        let out = sources::controller_git()
+            .arg("--git-dir")
+            .arg(mirror)
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+                &format!("--contains={branch}"),
+                "refs/heads",
+                "refs/tags",
+            ])
+            .output()
+            .map_err(|error| format!("find a head or tag containing {branch}: {error}"))?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return Err(format!(
+                "find a head or tag containing {branch} failed with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = stdout.lines().find(|line| !line.is_empty()) {
+            let fields: Vec<&str> = line.split('\0').collect();
+            let [ref_name, object_type, object_hex, peeled_type, peeled_hex] = fields.as_slice()
+            else {
+                return Err(format!(
+                    "malformed for-each-ref output while finding a public ref containing {branch}"
+                ));
+            };
+            // An annotated tag names its tag object; its one-level peeled
+            // field is the commit the import must capture exactly. Git 2.39
+            // does not recursively peel nested tags in this format.
+            let tip_oid = match (*object_type, *peeled_type) {
+                ("commit", _) => spawn_cas::GitOid::parse_hex(object_hex).map_err(|error| {
+                    format!("invalid public ref tip {object_hex} for {ref_name}: {error}")
+                })?,
+                ("tag", "commit") => spawn_cas::GitOid::parse_hex(peeled_hex).map_err(|error| {
+                    format!("invalid public tag tip {peeled_hex} for {ref_name}: {error}")
+                })?,
+                ("tag", "tag") => {
+                    let Some(oid) = Self::peel_nested_judge_tag(mirror, peeled_hex)? else {
+                        return Ok(None);
+                    };
+                    oid
+                }
+                ("tag", "tree" | "blob") | ("tree" | "blob", _) => return Ok(None),
+                _ => {
+                    return Err(format!(
+                        "unsupported public ref object types {object_type:?}/{peeled_type:?} \
+                         for {ref_name}"
+                    ));
+                }
+            };
+            return Ok(Some(JudgeBranchPin::PublicRef {
+                ref_name: (*ref_name).to_string(),
+                tip_oid,
+            }));
+        }
+        Ok(None)
     }
 
     /// Judge `branch`, the agent's pushed head already in the mirror (`None`:
@@ -5898,13 +6492,20 @@ impl Judge {
         jobs: Option<usize>,
     ) -> Result<(), String> {
         let repo = sources::open_workspace_store_readonly(mirror, &self.root, store)?;
-        // An externally advanced main fetched into the mirror may be absent
-        // from the RefLedger while worker branches are already in it; import
-        // the mirror once so main resolves on the D6 conflict/landing paths.
-        // The helper no-ops for a git-only candidate, preserving the Git
-        // fallback; `store_conflict_markers` keeps its fail-closed behavior
-        // for rows that remain missing or corrupt.
-        Self::sync_judge_main_into_d6(repo.d6_workspace(), mirror, main, branch)?;
+        // An externally advanced main or a remote-returned worker head may
+        // be absent from the RefLedger while the other side is already in it.
+        // Import main from the mirror, or a candidate pinned by this task's
+        // private tracking ref/head/tag, so the missing revision resolves on
+        // the D6 conflict/landing paths. Missing CAS content is rehydrated from
+        // a live Git pin and otherwise fails closed; both absent/complete and
+        // unpinned candidates retain their existing behavior.
+        Self::sync_judge_main_into_d6(
+            repo.d6_workspace(),
+            mirror,
+            main,
+            branch,
+            Some(&integrator_ref(&task.agent_id)),
+        )?;
         if matches!(
             Self::lookup_d6_snapshot(repo.d6_workspace(), main)?,
             D6SnapshotLookup::Found(_)

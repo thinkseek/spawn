@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_cas::{
@@ -41,6 +41,34 @@ fn big_payload() -> Vec<u8> {
     (0..4_718_592_u64)
         .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) % 251).expect("byte"))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ChunkDamage {
+    Flipped,
+    Oversized,
+    Sparse256Mib,
+}
+
+fn plant_damaged_chunk(path: &Path, original: &[u8], damage: ChunkDamage) {
+    if path.exists() {
+        fs::remove_file(path).expect("remove read-only chunk before planting damage");
+    }
+    let mut damaged = original.to_vec();
+    match damage {
+        ChunkDamage::Flipped => damaged[0] ^= 0xff,
+        ChunkDamage::Oversized => damaged.push(0xa5),
+        ChunkDamage::Sparse256Mib => {}
+    }
+    fs::write(path, damaged).expect("plant damaged chunk");
+    if matches!(damage, ChunkDamage::Sparse256Mib) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open sparse chunk for growth");
+        file.set_len(256 * 1024 * 1024)
+            .expect("extend sparse chunk to 256 MiB");
+    }
 }
 
 #[test]
@@ -389,4 +417,91 @@ fn put_chunk_index_rejects_unverifiable_candidate_and_keeps_good_index() {
         .read_chunk_index_bytes(&stored.digest)
         .expect("raw good index");
     assert_eq!(ChunkIndex::decode(&raw).expect("decode"), good_index);
+}
+
+#[test]
+fn put_blob_repairs_missing_index_and_damaged_later_chunk_on_first_retry() {
+    let payload = big_payload();
+    for damage in [
+        ChunkDamage::Flipped,
+        ChunkDamage::Oversized,
+        ChunkDamage::Sparse256Mib,
+    ] {
+        let label = match damage {
+            ChunkDamage::Flipped => "flipped",
+            ChunkDamage::Oversized => "oversized",
+            ChunkDamage::Sparse256Mib => "sparse-256m",
+        };
+        let dir = Scratch::new(&format!("r8-missing-index-{label}"));
+        let store = Store::open(dir.0.join("cas")).expect("open");
+        let stored = store
+            .put_blob(NS_BLOB, &mut payload.as_slice())
+            .expect("initial put_blob");
+        let index = store.read_chunk_index(&stored.digest).expect("index");
+        assert!(index.chunks.len() >= 2, "payload must span chunks");
+        let later = index.chunks.len() - 1;
+        let chunk = &index.chunks[later];
+        let chunk_path = store.object_path(&chunk.id);
+        let original = fs::read(&chunk_path).expect("original later chunk");
+
+        plant_damaged_chunk(&chunk_path, &original, damage);
+        fs::remove_file(store.chunk_index_path(&stored.digest))
+            .expect("remove the chunk index before reimport");
+
+        let repaired = store
+            .put_blob(NS_BLOB, &mut payload.as_slice())
+            .unwrap_or_else(|error| panic!("{label}: first reimport must repair: {error}"));
+        assert_eq!(repaired.digest, stored.digest, "{label}: same blob");
+        assert_eq!(
+            store.read_blob(&stored.digest).expect("repaired blob"),
+            payload,
+            "{label}: bytes must reconstruct exactly"
+        );
+        assert_eq!(
+            fs::metadata(&chunk_path)
+                .expect("repaired chunk metadata")
+                .len(),
+            u64::from(chunk.len),
+            "{label}: repair must replace the damaged inode with the exact chunk"
+        );
+    }
+}
+
+#[test]
+fn put_blob_repairs_missing_first_and_corrupt_later_chunk_with_intact_index() {
+    let dir = Scratch::new("r8-missing-first-corrupt-later");
+    let store = Store::open(dir.0.join("cas")).expect("open");
+    let payload = big_payload();
+    let stored = store
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("initial put_blob");
+    let index = store.read_chunk_index(&stored.digest).expect("index");
+    assert!(index.chunks.len() >= 2, "payload must span chunks");
+
+    let first_path = store.object_path(&index.chunks[0].id);
+    fs::remove_file(first_path).expect("remove first chunk");
+    let later = (1..index.chunks.len())
+        .rfind(|&position| index.chunks[position].id != index.chunks[0].id)
+        .expect("a distinct later chunk");
+    let later_chunk = &index.chunks[later];
+    let later_path = store.object_path(&later_chunk.id);
+    let original = fs::read(&later_path).expect("original later chunk");
+    plant_damaged_chunk(&later_path, &original, ChunkDamage::Flipped);
+    store
+        .read_chunk_index(&stored.digest)
+        .expect("the index itself remains intact");
+
+    store
+        .put_blob(NS_BLOB, &mut payload.as_slice())
+        .expect("first reimport must repair both missing and corrupt chunks");
+    assert_eq!(
+        store.read_blob(&stored.digest).expect("repaired blob"),
+        payload
+    );
+    assert_eq!(
+        fs::metadata(later_path)
+            .expect("repaired later chunk")
+            .len(),
+        u64::from(later_chunk.len)
+    );
 }

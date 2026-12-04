@@ -2409,6 +2409,12 @@ mod commit_v2_tests {
                 .collect()
         }
 
+        fn list_projects(&self) -> Result<Vec<String>, spawn_host::D6StoreError> {
+            self.pg
+                .list_d6_projects()
+                .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
+        }
+
         fn retire_project_refs(
             &self,
             project: &str,

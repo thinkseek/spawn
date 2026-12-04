@@ -24,7 +24,7 @@ use spawn_cas::{
 
 use crate::cas_merkle::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger, SnapshotRecord,
-    is_pointer_sized, project_commit_git_body,
+    VerifiedCasObjects, is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
 use crate::tree_path::nul_fields;
@@ -37,13 +37,16 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 struct ImportCaches {
     blobs: HashMap<(GitOid, bool), (Digest, u64)>,
     trees: HashMap<GitOid, Digest>,
-    complete: HashSet<Digest>,
+    complete: VerifiedCasObjects,
 }
 
 /// Runs of one import ([`GitBorderAdapter::import_bare_repo`]): the first,
 /// and one more for each fresh ledger lookup that answers other rows after
 /// the batched record refused a row a concurrent writer recorded meanwhile.
 const MAX_IMPORT_ATTEMPTS: usize = 3;
+
+/// Snapshots one import has resolved or built, keyed by source Git OID.
+type ImportedCommitMap = HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>;
 
 /// The import's `commit_map` entry for a commit whose ledger row it reuses:
 /// the row's id, tree, parents and creation time.
@@ -890,6 +893,22 @@ impl GitBorderAdapter {
         GitOid::parse_hex(&hex).map_err(D6StoreError::from)
     }
 
+    fn verify_source_ref_oid(
+        &self,
+        source_repo: &Path,
+        raw: &SourceRef,
+    ) -> Result<GitOid, D6StoreError> {
+        let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
+        if verified_oid != raw.commit_oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "ref",
+                expected: raw.commit_oid.to_hex(),
+                actual: verified_oid.to_hex(),
+            });
+        }
+        Ok(verified_oid)
+    }
+
     fn rev_parse_tree(
         &self,
         mirror_dir: &Path,
@@ -925,17 +944,109 @@ impl GitBorderAdapter {
             });
         }
 
-        let commit_order = self.topo_rev_list(source_repo, &raw_refs)?;
+        let tips = raw_refs
+            .iter()
+            .map(|raw| raw.commit_oid)
+            .collect::<Vec<_>>();
+        let commit_order = self.topo_rev_list(source_repo, &tips)?;
+        let (commit_map, snapshots_imported) = self.import_snapshots(
+            store,
+            ledger,
+            project,
+            source_repo,
+            &raw_refs,
+            &commit_order,
+        )?;
+
+        let imported_refs = self.publish_imported_refs(
+            store,
+            ledger,
+            project,
+            source_repo,
+            reason,
+            &raw_refs,
+            &commit_map,
+        )?;
+
+        Ok(ImportReport {
+            source_repo: source_repo.to_path_buf(),
+            snapshots_imported,
+            refs: imported_refs,
+        })
+    }
+
+    /// Import one pinned commit and its unrecorded ancestors into CAS and the
+    /// snapshot ledger without publishing any branch, tag, main, or private
+    /// tracking ref. `reaching_ref` is used only to identify the source in
+    /// diagnostics. The history uses the same deduplication, canonical-row
+    /// handling, CAS sync, and bounded concurrent-record retries as
+    /// [`Self::import_bare_repo`].
+    pub fn import_bare_commit(
+        &self,
+        store: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        project: &str,
+        source_repo: &Path,
+        commit_oid: GitOid,
+        reaching_ref: &str,
+    ) -> Result<usize, D6StoreError> {
+        let raw_refs = [SourceRef {
+            git_ref: reaching_ref.to_string(),
+            ledger_name: String::new(),
+            kind: D6RefKind::Branch,
+            commit_oid,
+        }];
+        let type_out = self
+            .git_bare(source_repo)
+            .args(["cat-file", "-t", &commit_oid.to_hex()])
+            .output()?;
+        ensure_git_ok("cat-file -t", &type_out)?;
+        let kind = String::from_utf8_lossy(&type_out.stdout).trim().to_string();
+        if kind != "commit" {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git object {commit_oid} is {kind}, expected commit"
+            )));
+        }
+        let commit_order = self.topo_rev_list(source_repo, &[commit_oid])?;
+        if commit_order.last() != Some(&commit_oid) {
+            return Err(D6StoreError::InvalidInput(format!(
+                "rev-list for {commit_oid} did not end at requested commit"
+            )));
+        }
+        let (_commit_map, snapshots_imported) = self.import_snapshots(
+            store,
+            ledger,
+            project,
+            source_repo,
+            &raw_refs,
+            &commit_order,
+        )?;
+        Ok(snapshots_imported)
+    }
+
+    /// Import and record every commit in `commit_order`, reusing rows and CAS
+    /// objects already present. The returned map feeds ref verification and
+    /// publication for a full bare-repo import; the count is the number of
+    /// commits newly built by the successful attempt.
+    fn import_snapshots(
+        &self,
+        store: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        commit_order: &[GitOid],
+    ) -> Result<(ImportedCommitMap, usize), D6StoreError> {
         // One lookup for the whole history: a commit already recorded and
         // still whole in this root's CAS is not imported again, whichever
         // project recorded it first (a snapshot is its content; this
         // project's refs may name it). A recorded commit whose envelope this
         // root does not have (a fresh root sharing the ledger) is imported
         // like any other ([`Self::reuse_recorded`]).
-        let mut recorded = ledger.recorded_snapshots(&commit_order)?;
+        let mut recorded = ledger.recorded_snapshots(commit_order)?;
         let mut reused: HashSet<GitOid> = HashSet::new();
         let mut caches = ImportCaches::default();
-        let mut commit_map: HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)> = HashMap::new();
+        let mut commit_map: ImportedCommitMap = HashMap::new();
 
         // A concurrent writer can record one of these commits under another
         // id after the lookup. The batched record then refuses the row's
@@ -947,14 +1058,14 @@ impl GitBorderAdapter {
         for attempt in 1..=MAX_IMPORT_ATTEMPTS {
             reused.clear();
             commit_map.clear();
-            for commit_oid in &commit_order {
+            for commit_oid in commit_order {
                 let row = recorded.get(commit_oid);
                 if let Some(row) = row
                     && self.reuse_recorded(
                         store,
                         project,
                         source_repo,
-                        &raw_refs,
+                        raw_refs,
                         row,
                         &mut caches,
                     )?
@@ -975,7 +1086,7 @@ impl GitBorderAdapter {
                 if let Some(row) = row
                     && row.id != built.0
                 {
-                    self.reuse_canonical(store, project, source_repo, &raw_refs, row, &mut caches)?;
+                    self.reuse_canonical(store, project, source_repo, raw_refs, row, &mut caches)?;
                     commit_map.insert(*commit_oid, recorded_entry(row));
                     reused.insert(*commit_oid);
                     continue;
@@ -991,14 +1102,14 @@ impl GitBorderAdapter {
                 ledger,
                 project,
                 source_repo,
-                &raw_refs,
-                &commit_order,
+                raw_refs,
+                commit_order,
                 &reused,
                 &mut commit_map,
             ) {
                 Ok(()) => break,
                 Err(error @ D6StoreError::Ledger(_)) if attempt < MAX_IMPORT_ATTEMPTS => {
-                    let fresh = ledger.recorded_snapshots(&commit_order)?;
+                    let fresh = ledger.recorded_snapshots(commit_order)?;
                     if fresh == recorded {
                         return Err(error);
                     }
@@ -1007,22 +1118,8 @@ impl GitBorderAdapter {
                 Err(error) => return Err(error),
             }
         }
-
-        let imported_refs = self.publish_imported_refs(
-            store,
-            ledger,
-            project,
-            source_repo,
-            reason,
-            &raw_refs,
-            &commit_map,
-        )?;
-
-        Ok(ImportReport {
-            source_repo: source_repo.to_path_buf(),
-            snapshots_imported: commit_order.len() - reused.len(),
-            refs: imported_refs,
-        })
+        let snapshots_imported = commit_order.len() - reused.len();
+        Ok((commit_map, snapshots_imported))
     }
 
     /// Build `commit_oid`'s snapshot from `source_repo` into `store`: its
@@ -1035,7 +1132,7 @@ impl GitBorderAdapter {
         store: &CasMerkleStore,
         source_repo: &Path,
         commit_oid: GitOid,
-        commit_map: &HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &ImportedCommitMap,
         caches: &mut ImportCaches,
     ) -> Result<(Digest, Digest, Vec<Digest>, i64), D6StoreError> {
         let parsed = self.read_git_commit(source_repo, commit_oid)?;
@@ -1104,7 +1201,7 @@ impl GitBorderAdapter {
         raw_refs: &[SourceRef],
         commit_order: &[GitOid],
         reused: &HashSet<GitOid>,
-        commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &mut ImportedCommitMap,
     ) -> Result<(), D6StoreError> {
         let mut rows = Vec::with_capacity(commit_order.len() - reused.len());
         for commit_oid in commit_order {
@@ -1258,6 +1355,7 @@ impl GitBorderAdapter {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .filter(|name| !name.is_empty())
+            .or_else(|| raw_refs.first().map(|raw| raw.git_ref.clone()))
             .unwrap_or_else(|| format!("a ref of {}", repo.display()))
     }
 
@@ -1270,7 +1368,7 @@ impl GitBorderAdapter {
         source_repo: &Path,
         reason: &str,
         raw_refs: &[SourceRef],
-        commit_map: &HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        commit_map: &ImportedCommitMap,
     ) -> Result<Vec<ImportedRef>, D6StoreError> {
         let existing_refs: HashMap<String, LedgerRef> = ledger
             .list_refs(Some(project))?
@@ -1285,14 +1383,7 @@ impl GitBorderAdapter {
                 .get(&raw.ledger_name)
                 .map(|r| r.snapshot.clone());
             if expected.as_ref() == Some(snap_id) {
-                let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
-                if verified_oid != raw.commit_oid {
-                    return Err(D6StoreError::OidMismatch {
-                        what: "ref",
-                        expected: raw.commit_oid.to_hex(),
-                        actual: verified_oid.to_hex(),
-                    });
-                }
+                let verified_oid = self.verify_source_ref_oid(source_repo, raw)?;
                 imported_refs.push(ImportedRef {
                     git_ref: raw.git_ref.clone(),
                     ledger_name: raw.ledger_name.clone(),
@@ -1322,6 +1413,7 @@ impl GitBorderAdapter {
                 }
                 D6RefKind::Main => {
                     let _journal_lock = store.lock_refs_journal()?;
+                    self.verify_source_ref_oid(source_repo, raw)?;
                     let seq = ledger.land_main_ref(
                         project,
                         &raw.ledger_name,
@@ -1346,6 +1438,7 @@ impl GitBorderAdapter {
                 // lacks.
                 D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip => {
                     let _journal_lock = store.lock_refs_journal()?;
+                    self.verify_source_ref_oid(source_repo, raw)?;
                     let seq = ledger.cas_ref(
                         project,
                         &raw.ledger_name,
@@ -1368,14 +1461,7 @@ impl GitBorderAdapter {
                 }
             };
 
-            let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;
-            if verified_oid != raw.commit_oid {
-                return Err(D6StoreError::OidMismatch {
-                    what: "ref",
-                    expected: raw.commit_oid.to_hex(),
-                    actual: verified_oid.to_hex(),
-                });
-            }
+            let verified_oid = self.verify_source_ref_oid(source_repo, raw)?;
 
             imported_refs.push(ImportedRef {
                 git_ref: raw.git_ref.clone(),
@@ -1389,25 +1475,78 @@ impl GitBorderAdapter {
         Ok(imported_refs)
     }
 
+    fn peel_nested_bare_tag(
+        &self,
+        repo: &Path,
+        tag_oid: &str,
+    ) -> Result<Option<GitOid>, D6StoreError> {
+        let out = self
+            .git_bare(repo)
+            .args(["rev-parse", "--verify"])
+            .arg(format!("{tag_oid}^{{}}"))
+            .output()?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "rev-parse nested tag^{}".to_string(),
+                detail: format!(
+                    "status {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        let final_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let kind_out = self
+            .git_bare(repo)
+            .args(["cat-file", "-t", &final_oid])
+            .output()?;
+        if !kind_out.status.success() || !kind_out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "cat-file -t nested tag".to_string(),
+                detail: format!(
+                    "status {}: {}",
+                    kind_out.status,
+                    String::from_utf8_lossy(&kind_out.stderr).trim()
+                ),
+            });
+        }
+        match String::from_utf8_lossy(&kind_out.stdout).trim() {
+            "commit" => Ok(Some(GitOid::parse_hex(&final_oid)?)),
+            "tree" | "blob" => Ok(None),
+            other => Err(D6StoreError::InvalidInput(format!(
+                "nested tag {tag_oid} peeled to unsupported object type {other:?}"
+            ))),
+        }
+    }
+
     fn list_bare_commit_refs(&self, repo: &Path) -> Result<Vec<SourceRef>, D6StoreError> {
         let out = self
             .git_bare(repo)
             .args([
                 "for-each-ref",
-                "--format=%(refname)%09%(objecttype)%09%(*objectname)%09%(objectname)%00",
+                "--format=%(refname)%09%(objecttype)%09%(*objecttype)%09%(*objectname)%09%(objectname)%00",
                 "refs/heads",
                 "refs/tags",
             ])
             .output()?;
         ensure_git_ok("for-each-ref", &out)?;
+        if !out.stderr.is_empty() {
+            return Err(D6StoreError::GitBorder {
+                command: "for-each-ref".to_string(),
+                detail: format!(
+                    "ref enumeration emitted warnings: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
         let mut items = Vec::new();
         for raw_rec in out.stdout.split(|&b| b == 0) {
             let rec = raw_rec.strip_prefix(b"\n").unwrap_or(raw_rec);
             if rec.is_empty() {
                 continue;
             }
-            let fields: Vec<&[u8]> = rec.splitn(4, |&b| b == b'\t').collect();
-            if fields.len() != 4 {
+            let fields: Vec<&[u8]> = rec.splitn(5, |&b| b == b'\t').collect();
+            if fields.len() != 5 {
                 return Err(D6StoreError::InvalidInput(
                     "malformed for-each-ref record".to_string(),
                 ));
@@ -1417,20 +1556,21 @@ impl GitBorderAdapter {
                 .trim()
                 .to_string();
             let obj_type = std::str::from_utf8(fields[1]).unwrap_or("").trim();
-            let peeled = std::str::from_utf8(fields[2]).unwrap_or("").trim();
-            let direct = std::str::from_utf8(fields[3]).unwrap_or("").trim();
+            let peeled_type = std::str::from_utf8(fields[2]).unwrap_or("").trim();
+            let peeled = std::str::from_utf8(fields[3]).unwrap_or("").trim();
+            let direct = std::str::from_utf8(fields[4]).unwrap_or("").trim();
 
             let commit_hex = if obj_type == "tag" {
-                let peeled_oid = GitOid::parse_hex(peeled)?;
-                let kind_out = self
-                    .git_bare(repo)
-                    .args(["cat-file", "-t", peeled])
-                    .output()?;
-                ensure_git_ok("cat-file -t", &kind_out)?;
-                if String::from_utf8_lossy(&kind_out.stdout).trim() != "commit" {
-                    continue;
+                match peeled_type {
+                    "commit" => GitOid::parse_hex(peeled)?,
+                    "tag" => {
+                        let Some(oid) = self.peel_nested_bare_tag(repo, peeled)? else {
+                            continue;
+                        };
+                        oid
+                    }
+                    _ => continue,
                 }
-                peeled_oid
             } else if obj_type == "commit" {
                 GitOid::parse_hex(direct)?
             } else {
@@ -1459,10 +1599,10 @@ impl GitBorderAdapter {
         Ok(items)
     }
 
-    fn topo_rev_list(&self, repo: &Path, refs: &[SourceRef]) -> Result<Vec<GitOid>, D6StoreError> {
+    fn topo_rev_list(&self, repo: &Path, tips: &[GitOid]) -> Result<Vec<GitOid>, D6StoreError> {
         let mut unique_tips = BTreeSet::new();
-        for r in refs {
-            unique_tips.insert(r.commit_oid.to_hex());
+        for tip in tips {
+            unique_tips.insert(tip.to_hex());
         }
         // Tips go on stdin, never argv: a mirror with tens of thousands of
         // refs (a branch per agent) would overrun the argument list before
@@ -2516,7 +2656,7 @@ mod stdin_drain_tests {
 
 #[cfg(test)]
 mod rev_list_tips_tests {
-    use super::{D6RefKind, GitBorderAdapter, GitOid, SourceRef, parse_marks_file};
+    use super::{GitBorderAdapter, GitOid, parse_marks_file};
     use crate::Scratch;
     use std::fmt::Write as _;
     use std::process::Stdio;
@@ -2582,14 +2722,7 @@ mod rev_list_tips_tests {
         let marks: std::collections::HashMap<usize, GitOid> =
             parse_marks_file(&marks_path).expect("marks");
         assert_eq!(marks.len(), COMMITS);
-        let tips: Vec<SourceRef> = (1..=COMMITS)
-            .map(|mark| SourceRef {
-                git_ref: format!("refs/heads/b{mark}"),
-                ledger_name: format!("b{mark}"),
-                kind: D6RefKind::Branch,
-                commit_oid: marks[&mark],
-            })
-            .collect();
+        let tips: Vec<GitOid> = (1..=COMMITS).map(|mark| marks[&mark]).collect();
         assert!(
             tips.len() * 41 > 2_000_000,
             "the tips overrun a 2 MB argument list"
@@ -2599,6 +2732,97 @@ mod rev_list_tips_tests {
             .topo_rev_list(&repo, &tips)
             .expect("60,000 tips are read from stdin");
         assert_eq!(commits.len(), COMMITS);
+    }
+}
+
+#[cfg(test)]
+mod import_commit_type_tests {
+    use super::{D6StoreError, GitBorderAdapter, GitOid};
+    use crate::Scratch;
+    use crate::cas_merkle::{CasMerkleStore, InMemoryRefLedger, RefLedger};
+    use std::sync::Arc;
+
+    #[test]
+    fn bare_commit_import_rejects_blobs_and_annotated_tags() {
+        let scratch = Scratch::new("import-commit-type");
+        let work = scratch.join("work");
+        let work_s = work.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let out = crate::test_git_command()
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", &work_s]);
+        std::fs::write(work.join("file.txt"), b"content\n").expect("write blob");
+        git(&["-C", &work_s, "add", "file.txt"]);
+        git(&[
+            "-C",
+            &work_s,
+            "-c",
+            "user.name=Spawn Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ]);
+        git(&[
+            "-C",
+            &work_s,
+            "-c",
+            "user.name=Spawn Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "tag",
+            "-a",
+            "-m",
+            "annotated",
+            "v1",
+        ]);
+        let parse = |hex: String| GitOid::parse_hex(&hex).expect("parse oid");
+        let commit_oid = parse(git(&["-C", &work_s, "rev-parse", "HEAD"]));
+        let blob_oid = parse(git(&["-C", &work_s, "rev-parse", "HEAD:file.txt"]));
+        let tag_oid = parse(git(&["-C", &work_s, "rev-parse", "refs/tags/v1"]));
+        assert_eq!(
+            git(&["-C", &work_s, "cat-file", "-t", &tag_oid.to_hex()]),
+            "tag"
+        );
+
+        let store = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open CAS"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let adapter = GitBorderAdapter::new();
+        let repo = work.join(".git");
+        for (kind, oid) in [("blob", blob_oid), ("annotated tag", tag_oid)] {
+            let error = adapter
+                .import_bare_commit(
+                    &store,
+                    ledger.as_ref(),
+                    "test-project",
+                    &repo,
+                    oid,
+                    "test-pin",
+                )
+                .expect_err(&format!("{kind} must not import as a commit"));
+            assert!(
+                matches!(error, D6StoreError::InvalidInput(_)),
+                "{kind}: {error}"
+            );
+        }
+        let recorded = ledger
+            .recorded_snapshots(&[commit_oid, blob_oid, tag_oid])
+            .expect("count recorded objects");
+        assert!(
+            recorded.is_empty(),
+            "rejected objects recorded no snapshots"
+        );
     }
 }
 

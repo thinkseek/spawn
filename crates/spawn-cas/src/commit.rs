@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chunker::CHUNK_MAX;
 use crate::merkle::SNAPSHOT_MAGIC;
-use crate::{CasError, Digest, NS_TREE, Snapshot, Store, sha256_of};
+use crate::{CasError, Digest, NS_TREE, OnDamage, Snapshot, Store, sha256_of};
 
 /// Magic header for canonical `spawn-commit-v2` commit objects.
 pub const COMMIT_V2_MAGIC: &[u8] = b"spawn-commit-v2\n";
@@ -871,14 +871,18 @@ impl Store {
     pub fn put_commit_v2(&self, commit: &CommitV2) -> Result<Digest, CasError> {
         let bytes = commit.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
         Ok(digest)
     }
 
     /// Read, SHA-256 verify, and decode either a legacy `spawn-snapshot-v1` or a
     /// `spawn-commit-v2` object at `digest`.
     pub fn get_commit_object(&self, digest: &Digest) -> Result<CommitObject, CasError> {
-        let bytes = self.read(digest)?;
+        let bytes = self.read_with_bounded(
+            digest,
+            OnDamage::Remove,
+            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
+        )?;
         CommitObject::decode(&bytes)
     }
 }

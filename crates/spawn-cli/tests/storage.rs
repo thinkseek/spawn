@@ -243,6 +243,12 @@ impl RefLedger for TestPgRefLedger {
             .collect()
     }
 
+    fn list_projects(&self) -> Result<Vec<String>, D6StoreError> {
+        self.0
+            .list_d6_projects()
+            .map_err(|e| D6StoreError::Ledger(e.to_string()))
+    }
+
     fn retire_project_refs(&self, project: &str, reason: &str) -> Result<usize, D6StoreError> {
         let retired = self
             .0

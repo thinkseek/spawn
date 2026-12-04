@@ -277,7 +277,7 @@ impl Store {
         if available <= CHUNK_MAX && eof {
             let slice = &buf[..available];
             let digest = sha256_of(slice);
-            self.put_hashed_bytes(namespace, slice, &digest)?;
+            self.put_or_repair_hashed_bytes(namespace, slice, &digest)?;
             return Ok(StoredBlob {
                 digest,
                 size: u64::try_from(available).map_err(|_| bad_format("blob size overflow"))?,
@@ -303,7 +303,7 @@ impl Store {
             let cut = next_chunk_len(view);
             let chunk_bytes = &buf[..cut];
             let chunk_digest = sha256_of(chunk_bytes);
-            self.put_hashed_bytes(namespace, chunk_bytes, &chunk_digest)?;
+            self.put_or_repair_hashed_bytes(namespace, chunk_bytes, &chunk_digest)?;
             whole_hasher.update(chunk_bytes);
             total_size = total_size
                 .checked_add(u64::try_from(cut).map_err(|_| bad_format("chunk len overflow"))?)
@@ -544,22 +544,26 @@ impl Store {
         writer: &mut impl Write,
         on_damage: OnDamage,
     ) -> Result<u64, CasError> {
-        if self.has(digest) {
-            let meta = fs::symlink_metadata(self.object_path(digest))?;
-            if meta.len() <= u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX) {
-                let bytes = self.read_with(digest, on_damage)?;
+        match self.read_with_bounded(
+            digest,
+            on_damage,
+            u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX),
+        ) {
+            Ok(bytes) => {
                 writer.write_all(&bytes)?;
-                return u64::try_from(bytes.len()).map_err(|_| bad_format("size overflow"));
+                u64::try_from(bytes.len()).map_err(|_| bad_format("size overflow"))
             }
-            // Legacy pre-D6 oversized whole object: verify first before streaming.
-            self.verify(digest)?;
-            let mut file = self.open_object(digest)?;
-            let copied = io::copy(&mut file, writer)?;
-            return Ok(copied);
+            Err(CasError::TooLarge { .. }) => {
+                let mut file = self.verify_and_open_with(digest, on_damage)?;
+                let copied = io::copy(&mut file, writer)?;
+                Ok(copied)
+            }
+            Err(error) if error.is_not_found() => {
+                let index = self.read_chunk_index(digest)?;
+                self.verify_index_chunks(digest, &index, on_damage, Some(writer))
+            }
+            Err(error) => Err(error),
         }
-
-        let index = self.read_chunk_index(digest)?;
-        self.verify_index_chunks(digest, &index, on_damage, Some(writer))
     }
 
     /// Verify and read an entire blob (chunked or unchunked) into memory.
