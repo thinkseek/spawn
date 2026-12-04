@@ -2857,33 +2857,175 @@ revoke execute on function spawn_coord_handover_predecessor(bigint) from public;
 
 -- A source whose main is red on a check (docs/fleet-architecture.md §10.3,
 -- "Main is red"; issue #373): the fold of the integrator's `source.main_red`
--- records (keyed by source: a red on a later main moves `main` on, keeping
--- `since_ms`) less the `source.main_green` that ends it. While a source has
--- a row and its main is still `main`, the integrator judges task candidates
--- under SPAWN_GATE_RED_UNSOLVED diff semantics: a candidate SHA the ledger
--- has not probed on this red main starts immediately (the fresh-SHA bypass of
--- the hourly interval), while a SHA already probed keeps the one-interval
--- backoff (`source.main_probe`). `event` is the first red record's id,
--- `since_ms` its time, `red_ms` the latest red record's, `probed_ms` the
--- latest probe's; `probed_candidates` is the append-only ledger of candidate
--- SHAs spent on this red main; `failures` the latest red record's shared
--- failures and `tasks` the tasks whose gates found it, in order.
+-- records, one row per red EPISODE whose real identity is `(source,
+-- scenario)` — "this scenario is red on this source's main" — less the
+-- scenario-scoped `source.main_green` that ends that episode. A source can be
+-- red on several checks at once (the gate's main-red fact names the check
+-- that failed twice on the base); the old source-only primary key fused those
+-- two concepts and last-writer-won, collapsing concurrent scenarios into one
+-- row (the cardinality defect fixed with the composite identity). The fold
+-- keeps the first record's `since_ms` and `event` for each `(source,
+-- scenario)` episode while later red records for the same episode move
+-- `main`/`failures` on and advance `red_ms`; `tasks` accumulates the tasks
+-- whose gates found it, in order.
 create table if not exists mission_source_reds (
-    source             text   primary key,
+    source             text   not null,
+    scenario           text   not null,
     event              bigint not null,
     main               text   not null,
-    scenario           text   not null,
     failures           jsonb  not null,
     since_ms           bigint not null,
     red_ms             bigint not null,
-    probed_ms          bigint,
-    probed_candidates  jsonb  not null default '[]'::jsonb,
-    tasks              jsonb  not null default '[]'::jsonb
+    tasks              jsonb  not null default '[]'::jsonb,
+    primary key (source, scenario)
 );
--- Additive upgrade for databases created before the per-candidate ledger
--- (the create above only adds the column to fresh schemas).
-alter table mission_source_reds
-    add column if not exists probed_candidates jsonb not null default '[]'::jsonb;
+
+-- The SOURCE-LEVEL probe ledger for the red-main condition (issue #373):
+-- `source.main_probe` answers "has this candidate SHA already been probed on
+-- this source's red main?" and the due interval runs between probes/reds on
+-- that main. Both are source/main-level questions, independent of which
+-- scenario's episode drove the gate, so this is one record per source with
+-- its own correct key — NOT probe columns duplicated onto every
+-- `(source, scenario)` red row (that would fuse two concepts with two
+-- natural keys and duplicate the candidate ledger per scenario). `probed_ms`
+-- is the latest probe's time; `probed_candidates` is the append-only ledger
+-- of candidate SHAs spent on this red main. The row is created by the first
+-- `source.main_probe` and reaped by `source.main_green` only when the last
+-- `(source, scenario)` red row for the source ends. While a source has a red
+-- row and its main is still `main`, the integrator judges task candidates
+-- under SPAWN_GATE_RED_UNSOLVED diff semantics: a candidate SHA this ledger
+-- has not probed starts immediately (the fresh-SHA bypass of the hourly
+-- interval), while a SHA already probed keeps the one-interval backoff.
+create table if not exists mission_source_red_probes (
+    source             text   primary key,
+    probed_ms          bigint,
+    probed_candidates  jsonb  not null default '[]'::jsonb
+);
+
+-- One-time, catalog-guarded in-place migration for the composite identity
+-- (PR #521 R2). The episode table is NOT new: it shipped in f57186e75
+-- (2026-11-09) with `PRIMARY KEY (source)` and the fused `probed_ms`
+-- column, and d577a35ce (#456) appended `probed_candidates`; the live
+-- control plane runs be5549499, which has that legacy shape. The canonical
+-- `create table if not exists` above is a no-op on such a database, so
+-- without this block the composite `on conflict (source, scenario)` fold
+-- fails ("no unique or exclusion constraint matching the ON CONFLICT
+-- specification") and the upgrade oracle
+-- (rsi/scenarios/check-schema-upgrade.sh) sees the old column order and the
+-- fused probe columns. The block is idempotent: a table whose primary key is
+-- already `(source, scenario)` (a fresh install, or a database this block
+-- already migrated) takes the early return, so every later start applies the
+-- whole file and changes nothing. On a legacy table it (1) backfills the
+-- source-keyed probe ledger from the fused columns, guarding each column's
+-- existence because the f57186e75 birth shape has no `probed_candidates`,
+-- then (2) rebuilds the episode table in the canonical column order with
+-- the canonical constraint/index name, dropping the fused columns (their
+-- accounting now lives in `mission_source_red_probes`). No view, foreign
+-- key or trigger depends on the table (checked at the migration's writing);
+-- the later GRANT/REVOKE statements in this file apply to the rebuilt
+-- table. The whole schema file runs in one transaction
+-- (`PostgresStore::migrate_once`), so a failure rolls the rebuild back.
+do $migrate_mission_source_reds_r2$
+declare
+    v_legacy_pk boolean := false;
+    v_has_probed_ms boolean := false;
+    v_has_probed_candidates boolean := false;
+begin
+    if to_regclass('mission_source_reds') is null then
+        return;
+    end if;
+
+    -- Legacy identity: the primary key is exactly the single `source`
+    -- column (every shape from f57186e75 through 92a768369). The canonical
+    -- key is `(source, scenario)`; any other key shape is left untouched.
+    select exists (
+        select 1
+          from pg_constraint c
+          join pg_attribute a
+            on a.attrelid = c.conrelid and a.attnum = c.conkey[1]
+         where c.conrelid = 'mission_source_reds'::regclass
+           and c.contype = 'p'
+           and array_length(c.conkey, 1) = 1
+           and a.attname = 'source'
+    ) into v_legacy_pk;
+    if not v_legacy_pk then
+        return;
+    end if;
+
+    select exists (
+        select 1 from information_schema.columns
+         where table_schema = current_schema()
+           and table_name = 'mission_source_reds'
+           and column_name = 'probed_ms'
+    ) into v_has_probed_ms;
+    select exists (
+        select 1 from information_schema.columns
+         where table_schema = current_schema()
+           and table_name = 'mission_source_reds'
+           and column_name = 'probed_candidates'
+    ) into v_has_probed_candidates;
+
+    -- 1) Backfill the source-level probe ledger from the fused columns. The
+    -- probe table is created by the statement above and is empty on a legacy
+    -- database; the legacy source-only key guarantees one row per source.
+    -- The DML is STATIC PL/pgSQL on purpose: the lock-order guard
+    -- (tests/lock_order_guard.rs) audits every DML statement in a DO block
+    -- and forbids DML hidden inside dynamic EXECUTE strings. Each branch
+    -- references only fused columns that exist for its shape; PL/pgSQL
+    -- prepares a static statement on first execution, so the birth shape
+    -- (f57186e75: probed_ms, no probed_candidates) never prepares the
+    -- candidates branch and the absent column never resolves.
+    if v_has_probed_ms and v_has_probed_candidates then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, probed_ms, probed_candidates
+          from mission_source_reds;
+    elsif v_has_probed_ms then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, probed_ms, '[]'::jsonb
+          from mission_source_reds;
+    elsif v_has_probed_candidates then
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, null::bigint, probed_candidates
+          from mission_source_reds;
+    else
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        select source, null::bigint, '[]'::jsonb
+          from mission_source_reds;
+    end if;
+
+    -- 2) Rebuild the episode table in the canonical shape and physical
+    -- order (the upgrade harness compares raw ordinal positions and the
+    -- oracle renumbers but still compares names/order, so an in-place
+    -- drop of the fused columns would leave the old column order and fail
+    -- both). The new table's inline key is named
+    -- `mission_source_reds_new_pkey`; dropping the old table drops the old
+    -- `mission_source_reds_pkey` index/constraint, and renaming the new
+    -- backing index renames its primary-key constraint to the canonical
+    -- `mission_source_reds_pkey` as well.
+    execute $reds_r2_new_ddl$
+        create table mission_source_reds_new (
+            source    text   not null,
+            scenario  text   not null,
+            event     bigint not null,
+            main      text   not null,
+            failures  jsonb  not null,
+            since_ms  bigint not null,
+            red_ms    bigint not null,
+            tasks     jsonb  not null default '[]'::jsonb,
+            primary key (source, scenario)
+        )
+    $reds_r2_new_ddl$;
+    -- Static copy (same lock-order-audit reason as the backfill above): all
+    -- eight columns exist in every legacy shape from f57186e75 onward.
+    insert into mission_source_reds_new
+        (source, scenario, event, main, failures, since_ms, red_ms, tasks)
+    select source, scenario, event, main, failures, since_ms, red_ms, tasks
+      from mission_source_reds;
+    execute 'drop table mission_source_reds';
+    execute 'alter table mission_source_reds_new rename to mission_source_reds';
+    execute 'alter index mission_source_reds_new_pkey rename to mission_source_reds_pkey';
+end
+$migrate_mission_source_reds_r2$;
 
 -- What went wrong, in the record (docs/fleet-architecture.md, "Alerts";
 -- docs/storage.md, "Alerts"). One row per occurrence, keyed by the key its
@@ -3978,41 +4120,66 @@ begin
     when 'source.main_red' then
         -- Main of a source is red on a check (the integrator, after a gate
         -- found it failing twice on the base with the same tests): the first
-        -- record starts the row, a later one (another task's gate, or a later
-        -- main red the same way) moves `main` and `failures` on and keeps
-        -- `since_ms` and `event`.
-        insert into mission_source_reds (source, event, main, scenario, failures, since_ms,
+        -- record for the `(source, scenario)` episode starts the row, a later
+        -- one for the SAME episode (another task's gate, or a later main red
+        -- the same way) moves `main` and `failures` on and keeps
+        -- `since_ms` and `event`. A red on a second scenario is a separate
+        -- row with its own identity, not an overwrite.
+        insert into mission_source_reds (source, scenario, event, main, failures, since_ms,
                                          red_ms, tasks)
-        values (p_record ->> 'source', p_event, p_record ->> 'main', p_record ->> 'scenario',
+        values (p_record ->> 'source', p_record ->> 'scenario', p_event, p_record ->> 'main',
                 p_record -> 'failures', p_at, p_at,
                 jsonb_build_array((p_record ->> 'task')::bigint))
-        on conflict (source) do update
-           set main = excluded.main, scenario = excluded.scenario,
+        on conflict (source, scenario) do update
+           set main = excluded.main,
                failures = excluded.failures, red_ms = excluded.red_ms,
                tasks = mission_source_reds.tasks || excluded.tasks;
     when 'source.main_probe' then
-        -- A task candidate is judged while the source's main is red on the
+        -- A task candidate is judged while the source's main is red on a
         -- check, under red-unsolved diff semantics (issue #373): the next
         -- probe of the SAME candidate SHA is due an interval after this one.
-        -- A probe may name a fresh candidate SHA; append it to the ledger so
-        -- the fresh-SHA bypass fires exactly once per SHA on this red main and
-        -- the store's due guard accepts the immediate probe. Records without
-        -- a candidate (the legacy interval-only probe) leave the ledger alone.
-        update mission_source_reds r
-           set probed_ms = p_at,
+        -- The probe ledger is source-level (one row per source, see the
+        -- table comment): a probe may name a fresh candidate SHA; append it
+        -- to the ledger so the fresh-SHA bypass fires exactly once per SHA on
+        -- this red main and the store's due guard accepts the immediate
+        -- probe. Records without a candidate (the legacy interval-only
+        -- probe) leave the candidate list alone but still advance
+        -- `probed_ms`.
+        insert into mission_source_red_probes (source, probed_ms, probed_candidates)
+        values (p_record ->> 'source', p_at,
+                case when coalesce(p_record ->> 'candidate', '') = ''
+                     then '[]'::jsonb
+                     else jsonb_build_array(p_record ->> 'candidate')
+                end)
+        on conflict (source) do update
+           set probed_ms = excluded.probed_ms,
                probed_candidates = case
-                   when coalesce(p_record ->> 'candidate', '') = '' then r.probed_candidates
+                   when coalesce(p_record ->> 'candidate', '') = ''
+                       then mission_source_red_probes.probed_candidates
                    -- Parenthesize the ->> operand: the generic `?` operator
                    -- and `->>` share left-associative precedence, so without
                    -- parens this parses as (ledger ? p_record) ->> 'candidate'
                    -- and fails with "operator does not exist: jsonb ? jsonb".
-                   when r.probed_candidates ? (p_record ->> 'candidate') then r.probed_candidates
-                   else r.probed_candidates || jsonb_build_array(p_record ->> 'candidate')
-               end
-         where r.source = p_record ->> 'source';
+                   when mission_source_red_probes.probed_candidates
+                            ? (p_record ->> 'candidate')
+                       then mission_source_red_probes.probed_candidates
+                   else mission_source_red_probes.probed_candidates
+                        || jsonb_build_array(p_record ->> 'candidate')
+               end;
     when 'source.main_green' then
-        -- The red check passed on main's base (a probe's, or a later main's): green.
-        delete from mission_source_reds where source = p_record ->> 'source';
+        -- The red check passed on main's base (a probe's, or a later main's):
+        -- green is SCENARIO-SCOPED — the producer emits this only when the
+        -- gate's base_check equals this episode's scenario (integrate.rs),
+        -- so delete exactly that `(source, scenario)` row; a red on another
+        -- scenario stays. The source-level probe ledger ends with the last
+        -- open red episode for the source.
+        delete from mission_source_reds
+         where source = p_record ->> 'source'
+           and scenario = p_record ->> 'scenario';
+        delete from mission_source_red_probes p
+         where p.source = p_record ->> 'source'
+           and not exists (select 1 from mission_source_reds r
+                            where r.source = p.source);
     when 'task.rerouted' then
         -- Agent grading's rework step-up (docs/agent-grading.md,
         -- `spawn_task_reroute`): a task sent back runs its next revision on
@@ -4742,6 +4909,7 @@ begin
     delete from mission_source_holds;
     delete from mission_retired_objectives;
     delete from mission_source_reds;
+    delete from mission_source_red_probes;
     delete from spawn_alerts;
     delete from coord_leases;
     delete from coord_contracts;
@@ -8887,8 +9055,9 @@ begin
     end if;
     -- Main of a source red on a check (docs/fleet-architecture.md §10.3,
     -- "Main is red"): a red names its source, main, check and the shared
-    -- failures, and says whether it is the first (`alert`, the store's: the
-    -- owner is told once a red); a probe is due only an interval after the
+    -- failures, and says whether it is the first episode for that
+    -- `(source, scenario)` identity (`alert`, the store's: the owner is
+    -- told once per red episode); a probe is due only an interval after the
     -- last red or probe on that main (`probe_ms`), so two missions on one
     -- source never probe at once; a green names the check that was red, and
     -- carries the red's `since_ms`.
@@ -8902,7 +9071,9 @@ begin
                             p_record;
         end if;
         p_record := p_record || jsonb_build_object('alert', not exists (
-            select 1 from mission_source_reds r where r.source = p_record ->> 'source'));
+            select 1 from mission_source_reds r
+             where r.source = p_record ->> 'source'
+               and r.scenario = p_record ->> 'scenario'));
     end if;
     if p_record ->> 'type' = 'source.main_probe' then
         if jsonb_typeof(p_record -> 'probe_ms') is distinct from 'number'
@@ -8910,25 +9081,45 @@ begin
            or jsonb_typeof(p_record -> 'task') is distinct from 'number' then
             raise exception 'a source.main_probe names its task and probe_ms: %', p_record;
         end if;
+        -- Source-level due guard over the source's red episodes on the probed
+        -- main (commit-mapped, objective 177): the interval runs from the
+        -- latest red record across those scenarios or the latest source
+        -- probe, and the candidate ledger is the source probe row. A fresh
+        -- candidate SHA is due immediately (issue #373). The probe row may
+        -- not exist yet (the first probe), hence the LEFT JOIN.
         if not exists (
-            select 1 from mission_source_reds r
-             where r.source = p_record ->> 'source'
-               -- Both through the commit map (objective 177): a red main
-               -- recorded before a history rewrite is its new commit.
-               and coalesce(spawn_commit_now(r.main), r.main)
-                   = coalesce(spawn_commit_now(p_record ->> 'main'), p_record ->> 'main')
-               and (spawn_now_ms() - greatest(r.red_ms, coalesce(r.probed_ms, r.red_ms))
+            with reds as (
+                select max(r.red_ms) as last_red_ms
+                  from mission_source_reds r
+                 where r.source = p_record ->> 'source'
+                   -- Both through the commit map (objective 177): a red main
+                   -- recorded before a history rewrite is its new commit.
+                   and coalesce(spawn_commit_now(r.main), r.main)
+                       = coalesce(spawn_commit_now(p_record ->> 'main'), p_record ->> 'main')
+            ), probe_ledger as (
+                select probed_ms, probed_candidates
+                  from mission_source_red_probes
+                 where source = p_record ->> 'source'
+            )
+            select 1
+              from reds
+              left join probe_ledger on true
+             where reds.last_red_ms is not null
+               and (spawn_now_ms()
+                        - greatest(reds.last_red_ms,
+                                   coalesce(probe_ledger.probed_ms, reds.last_red_ms))
                        >= (p_record ->> 'probe_ms')::numeric
-                    -- Issue #373: a candidate SHA this red main's ledger has
-                    -- never probed is due immediately, whatever the interval;
-                    -- the fold appends it, so the same SHA's next probe is
-                    -- back on the interval.
+                    -- Issue #373: a candidate SHA this source's probe ledger
+                    -- has never recorded is due immediately, whatever the
+                    -- interval; the fold appends it, so the same SHA's next
+                    -- probe is back on the interval.
                     or (coalesce(p_record ->> 'candidate', '') <> ''
-                        and not coalesce(r.probed_candidates, '[]'::jsonb)
+                        -- Parenthesize the `?` operand: the generic `?`
+                        -- operator and `->>` share left-associative
+                        -- precedence, so without parens this parses as
+                        -- (ledger ? p_record) ->> 'candidate'.
+                        and not coalesce(probe_ledger.probed_candidates, '[]'::jsonb)
                                 ? (p_record ->> 'candidate')))) then
-            -- Four closes here: the `?` operand paren, the `or (...)`
-            -- freshness group, the `and (...)` due-expression group, and
-            -- the outer `not exists (` subquery.
             raise exception 'no probe of % is due', p_record ->> 'source';
         end if;
     end if;
@@ -8940,7 +9131,8 @@ begin
         end if;
         p_record := p_record || (select jsonb_build_object('since_ms', r.since_ms, 'red_main', r.main)
                                    from mission_source_reds r
-                                  where r.source = p_record ->> 'source');
+                                  where r.source = p_record ->> 'source'
+                                    and r.scenario = p_record ->> 'scenario');
     end if;
     -- The integrator cancels one kind of task: an objective's task in flight
     -- whose objective ran out of attempts, which yields its slot
@@ -15200,7 +15392,8 @@ where c.principal = 'spawn-dispatch' and c.session_id = 'session_supervisor'
 order by g.tag, c.id;
 
 revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
-               mission_source_reds, spawn_alerts, mission_retired_objectives,
+               mission_source_reds, mission_source_red_probes, spawn_alerts,
+               mission_retired_objectives,
                grading_presets, coord_contracts, coord_leases, coord_decisions from public;
 -- Every mission function: search_path pinned, closed to public. The
 -- supervisor may call the ones it decides with; the rest are the owner's
@@ -15285,7 +15478,8 @@ begin
                        spawn_login_role('spawn_supervisor'));
     end loop;
     execute format('grant select on mission_missions, mission_residents, mission_tasks, '
-                   'mission_source_holds, mission_source_reds, spawn_alerts, '
+                   'mission_source_holds, mission_source_reds, mission_source_red_probes, '
+                   'spawn_alerts, '
                    'mission_retired_objectives, grading_presets, '
                    'coord_contracts, coord_leases, coord_decisions, '
                    'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '

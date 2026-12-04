@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 const T0: i64 = 1_733_000_000_000; // 2026-12-01T00:00:00Z-ish
 const SOURCE: &str = "/data01/spawn";
+const SCENARIO: &str = "check-tests.sh";
 const SINCE: i64 = T0;
 
 fn red_row() -> Value {
@@ -20,7 +21,7 @@ fn red_row() -> Value {
         "source": SOURCE,
         "event": 4242,
         "main": "6d8e10cbc0000000000000000000000000000000",
-        "scenario": "check-tests.sh",
+        "scenario": SCENARIO,
         "since_ms": SINCE,
         "red_ms": T0 + 60_000,
         "probed_ms": T0 + 120_000,
@@ -28,6 +29,26 @@ fn red_row() -> Value {
         "failure_names": ["alpha_test", "beta_test", "gamma_test", "delta_test", "epsilon_test"],
         "failure_classes": ["ClassA", "ClassB"],
         "tasks": [{"id": 3}],
+        "missions": [3],
+    })
+}
+
+/// A second scenario red on the SAME source (the cardinality the source-only
+/// ledger key used to collapse): `check-web.sh` with its own failure set and
+/// its own episode time.
+fn second_scenario_row() -> Value {
+    json!({
+        "source": SOURCE,
+        "event": 4299,
+        "main": "6d8e10cbc0000000000000000000000000000000",
+        "scenario": "check-web.sh",
+        "since_ms": SINCE + 5_000,
+        "red_ms": T0 + 65_000,
+        "probed_ms": null,
+        "failure_count": 2,
+        "failure_names": ["web_render::case_one", "web_render::case_two"],
+        "failure_classes": ["Class::Work"],
+        "tasks": [{"id": 9}],
         "missions": [3],
     })
 }
@@ -46,7 +67,11 @@ fn read(monitor: &mut Monitor, now: i64, value: &Value) -> Vec<Event> {
 }
 
 fn fire_key() -> String {
-    format!("source_main_red:{SOURCE}:{SINCE}")
+    format!("source_main_red:{SOURCE}:{SCENARIO}:{SINCE}")
+}
+
+fn second_key() -> String {
+    format!("source_main_red:{SOURCE}:check-web.sh:{}", SINCE + 5_000)
 }
 
 #[test]
@@ -200,7 +225,7 @@ fn multiple_sources_each_get_one_alert_and_only_the_gone_one_clears() {
     assert_eq!(
         keys,
         vec![
-            format!("source_main_red:/data01/other:{}", T0 + 1_000),
+            format!("source_main_red:/data01/other:gate.sh:{}", T0 + 1_000),
             fire_key(),
         ]
     );
@@ -209,7 +234,7 @@ fn multiple_sources_each_get_one_alert_and_only_the_gone_one_clears() {
     let next = read(&mut monitor, T0 + 3_600_000, &reading(&[red_row()]));
     assert_eq!(next.len(), 1);
     assert!(matches!(&next[0], Event::Clear { key, .. }
-        if key == &format!("source_main_red:/data01/other:{}", T0 + 1_000)));
+        if key == &format!("source_main_red:/data01/other:gate.sh:{}", T0 + 1_000)));
 }
 
 #[test]
@@ -306,7 +331,7 @@ fn a_new_episode_clears_the_stale_open_old_key_and_fires_the_new_key_same_pass()
     // A later red episode: the fold starts a fresh ledger row with a new
     // since_ms (the old row was deleted by source.main_green).
     let new_since = T0 + 200 * 3_600_000;
-    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let new_key = format!("source_main_red:{SOURCE}:{SCENARIO}:{new_since}");
     let mut new_red = red_row();
     new_red["since_ms"] = json!(new_since);
     new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
@@ -373,7 +398,7 @@ fn a_missed_green_pass_two_reads_reproduce_the_stale_episode() {
     assert!(monitor.is_open(&fire_key()));
 
     let new_since = T0 + 200 * 3_600_000;
-    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let new_key = format!("source_main_red:{SOURCE}:{SCENARIO}:{new_since}");
     let mut new_red = red_row();
     new_red["since_ms"] = json!(new_since);
     new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
@@ -423,7 +448,7 @@ fn an_owner_cleared_old_episode_does_not_emit_a_redundant_clear() {
         },
     );
     let new_since = T0 + 200 * 3_600_000;
-    let new_key = format!("source_main_red:{SOURCE}:{new_since}");
+    let new_key = format!("source_main_red:{SOURCE}:{SCENARIO}:{new_since}");
     let mut new_red = red_row();
     new_red["since_ms"] = json!(new_since);
     new_red["main"] = json!("cccccccccccccccccccccccccccccccccccccccc");
@@ -439,4 +464,123 @@ fn an_owner_cleared_old_episode_does_not_emit_a_redundant_clear() {
         "a judged old key must not produce another Clear: {events:?}"
     );
     assert!(monitor.is_open(&new_key));
+}
+
+/// Cardinality regression for the `mission_source_reds` identity fix: two
+/// scenarios red on the SAME source concurrently are two episodes with two
+/// distinct `(source, scenario, since)` keys, and each Fire carries its own
+/// scenario, count and failure names. The old source-only key
+/// (`source_main_red:<source>:<since>` with one row per source) collapsed
+/// these: the SQL fold last-writer-won and the alert loop could only ever
+/// see one episode per source.
+#[test]
+fn two_scenarios_on_one_source_fire_distinct_keys_with_their_own_evidence() {
+    let mut monitor = Monitor::with(settings());
+    let events = read(
+        &mut monitor,
+        T0 + 30_000,
+        &reading(&[red_row(), second_scenario_row()]),
+    );
+
+    let mut keys = super::fires(&events);
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![fire_key(), second_key()],
+        "one Fire per scenario episode"
+    );
+
+    // Each Fire carries its own scenario, exact count and name list.
+    let fires: Vec<&Event> = events
+        .iter()
+        .filter(|event| matches!(event, Event::Fire { .. }))
+        .collect();
+    assert_eq!(fires.len(), 2);
+    for event in fires {
+        let Event::Fire { key, evidence, .. } = event else {
+            panic!("expected Fire");
+        };
+        if key == &fire_key() {
+            assert_eq!(evidence["scenario"], SCENARIO);
+            assert_eq!(evidence["failure_count"], 21);
+            assert_eq!(evidence["failure_names"][0], "alpha_test");
+            assert_eq!(evidence["failure_names"][4], "epsilon_test");
+        } else {
+            assert_eq!(key, &second_key());
+            assert_eq!(evidence["scenario"], "check-web.sh");
+            assert_eq!(evidence["failure_count"], 2);
+            assert_eq!(evidence["failure_names"][0], "web_render::case_one");
+            assert_eq!(evidence["failure_names"][1], "web_render::case_two");
+        }
+    }
+    // Both episodes are open in the commit simulation.
+    assert!(monitor.is_open(&fire_key()));
+    assert!(monitor.is_open(&second_key()));
+}
+
+/// Per-scenario reconciliation through the real fold/commit helpers: pass 1
+/// fires both scenario episodes; pass 2 lists only `check-tests.sh` (the web
+/// scenario went green), so exactly the web key Clears and the tests key
+/// stays open and quiet. Under the old source-only identity the two episodes
+/// shared one key/row, so one scenario's green removed the source's only
+/// alert.
+#[test]
+fn one_scenario_green_clears_only_that_scenarios_key() {
+    let mut monitor = Monitor::with(settings());
+    let fired = read(
+        &mut monitor,
+        T0 + 30_000,
+        &reading(&[red_row(), second_scenario_row()]),
+    );
+    assert_eq!(super::fires(&fired).len(), 2);
+    assert!(monitor.is_open(&fire_key()));
+    assert!(monitor.is_open(&second_key()));
+
+    let events = read(&mut monitor, T0 + 3_600_000, &reading(&[red_row()]));
+    assert_eq!(events.len(), 1, "only the web episode clears: {events:?}");
+    match &events[0] {
+        Event::Clear { key, evidence } => {
+            assert_eq!(key, &second_key(), "the green scenario's key clears");
+            assert_eq!(evidence["source"], SOURCE);
+        }
+        other => panic!("expected the web Clear, got {other:?}"),
+    }
+    assert!(
+        monitor.is_open(&fire_key()),
+        "the surviving scenario stays open"
+    );
+    assert!(
+        !monitor.is_open(&second_key()),
+        "the green scenario's key is closed"
+    );
+    assert_eq!(monitor.known[&second_key()].state, "cleared");
+    assert_eq!(monitor.known[&fire_key()].state, "open");
+
+    // A repeat of the surviving episode is a no-op (signature stable).
+    let repeat = read(&mut monitor, T0 + 4 * 3_600_000, &reading(&[red_row()]));
+    assert!(
+        repeat.is_empty(),
+        "surviving episode repeat must be quiet: {repeat:?}"
+    );
+}
+
+/// Same source, same `since_ms`, different scenario must still be two keys:
+/// the scenario segment is what disambiguates episodes that start in the
+/// same millisecond (two gates reporting in one pass).
+#[test]
+fn same_since_different_scenario_keys_do_not_collide() {
+    let row_a = red_row();
+    let mut row_b = second_scenario_row();
+    row_b["since_ms"] = json!(SINCE);
+    row_b["event"] = json!(4298);
+    let key_b = format!("source_main_red:{SOURCE}:check-web.sh:{SINCE}");
+
+    let mut monitor = Monitor::with(settings());
+    let events = read(&mut monitor, T0 + 30_000, &reading(&[row_a, row_b]));
+    let mut keys = super::fires(&events);
+    keys.sort_unstable();
+    assert_eq!(keys, vec![fire_key(), key_b.clone()]);
+    assert_ne!(fire_key(), key_b);
+    assert!(monitor.is_open(&fire_key()));
+    assert!(monitor.is_open(&key_b));
 }
