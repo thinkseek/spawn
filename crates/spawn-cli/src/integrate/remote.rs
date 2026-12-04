@@ -1749,6 +1749,27 @@ pub(super) struct Artifacts {
     bridge: Option<AdminBridge>,
 }
 
+/// Classification of one D6 bundle scratch attempt, letting
+/// [`Artifacts::export_d6_bundle`] retry a failed alternates-assisted
+/// `git bundle create` exactly once against the complete CAS-only view.
+enum D6BundleAttemptError {
+    /// The border refs were exported and the scratch repo removed, but
+    /// `git bundle create` failed: the borrowed mirror may be incomplete
+    /// (a missing intermediate ancestor with no `shallow` marker).
+    BundleCreate(String),
+    /// Scratch setup or border export failed; switching object view does
+    /// not address the cause.
+    Fatal(String),
+}
+
+impl D6BundleAttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::BundleCreate(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
 impl Artifacts {
     /// The directory the gateway serves, shared with it.
     pub(super) fn new(root: PathBuf) -> Self {
@@ -2066,20 +2087,37 @@ impl Artifacts {
         Ok(published)
     }
 
-    /// Initialize the fresh scratch bare repository at `dir` and point its
-    /// `objects/info/alternates` at the held mirror's object store, so the
-    /// border export and `git bundle create` see the commits the mirror
-    /// already holds without re-streaming them from the local CAS.
-    fn prepare_mirror_alternates_scratch(dir: &Path, mirror: &Path) -> Result<(), String> {
-        let git_dir = ran(
-            crate::sources::controller_git()
-                .arg("--git-dir")
-                .arg(mirror)
-                .args(["rev-parse", "--path-format=absolute", "--git-dir"]),
-            "git rev-parse",
-        )?;
-        let mirror_objects =
-            PathBuf::from(String::from_utf8_lossy(&git_dir).trim()).join("objects");
+    /// Canonicalize `mirror` and validate its object directory as a Git
+    /// `objects/info/alternates` line. A Unix path is arbitrary bytes except
+    /// NUL, but Git reads one path per line (and treats CR/LF as line
+    /// structure), so a non-absolute path or one containing LF/CR/NUL is
+    /// rejected fail closed BEFORE any alternates scratch repository is
+    /// initialized. The returned path is later written byte-for-byte with a
+    /// single trailing LF (no lossy UTF-8 conversion, no trimming).
+    fn safe_alternates_objects(mirror: &Path) -> Result<PathBuf, String> {
+        let canonical_mirror = std::fs::canonicalize(mirror)
+            .map_err(|error| format!("unsafe bare mirror: canonicalize: {error}"))?;
+        let mirror_objects = canonical_mirror.join("objects");
+        let bytes = mirror_objects.as_os_str().as_bytes();
+        if !bytes.starts_with(b"/")
+            || bytes.contains(&b'\n')
+            || bytes.contains(&b'\r')
+            || bytes.contains(&b'\0')
+        {
+            return Err(
+                "unsafe bare mirror: mirror objects path cannot be represented safely in Git alternates"
+                    .to_string(),
+            );
+        }
+        Ok(mirror_objects)
+    }
+
+    /// Initialize the fresh scratch bare repository at `dir` and write its
+    /// `objects/info/alternates` line verbatim naming the already-validated
+    /// `mirror_objects` store, so the border export and `git bundle create`
+    /// see the commits the mirror already holds without re-streaming them
+    /// from the local CAS.
+    fn init_alternates_scratch(dir: &Path, mirror_objects: &Path) -> Result<(), String> {
         ran(
             crate::sources::controller_git()
                 .args(["init", "-q", "--bare"])
@@ -2088,80 +2126,124 @@ impl Artifacts {
         )?;
         std::fs::create_dir_all(dir.join("objects/info"))
             .map_err(|error| format!("alternates dir: {error}"))?;
-        std::fs::write(
-            dir.join("objects/info/alternates"),
-            [mirror_objects.as_os_str().as_bytes(), b"\n"].concat(),
-        )
-        .map_err(|error| format!("alternates: {error}"))?;
+        let bytes = mirror_objects.as_os_str().as_bytes();
+        std::fs::write(dir.join("objects/info/alternates"), [bytes, b"\n"].concat())
+            .map_err(|error| format!("alternates: {error}"))?;
         Ok(())
     }
 
-    /// Export D6 border refs into a fresh scratch bare repository and bundle
-    /// `args` from it, then upload the bundle.
+    /// Resolve the optional project mirror into the object view the D6
+    /// export should use.
     ///
-    /// When `mirror` is the project's real bare mirror and it passes
-    /// [`crate::sources::hold_safe_mirror`], the scratch repository is
-    /// initialized with an `objects/info/alternates` line borrowing the
-    /// mirror's object store. Classification (`classify_against_mirror`)
-    /// then probes the mirror's commits through that alternates view and
-    /// stops at the commits the mirror already holds: a long chain exports
-    /// only the missing tail instead of re-streaming every commit from the
-    /// local CAS, and the ledger walks are batched. A missing mirror path
-    /// (`NotFound`, e.g. a D6-only fixture) falls back to exporting the
-    /// whole plan into the scratch repo as before. A present but unsafe
-    /// mirror (symlink, existing alternates, non-bare layout) fails closed
-    /// with `unsafe bare mirror`.
-    ///
-    /// The mirror shared lock is held only across the alternates setup, the
-    /// border export and the `git bundle create`; the scratch directory is
-    /// removed and the lock dropped BEFORE the bundle is uploaded, so the
-    /// mirror lock is never held across the network put.
-    fn export_d6_bundle(
+    /// - `None` (no mirror argument, or no mirror path on disk with a
+    ///   non-link parent) means a CAS-only export: the whole plan is
+    ///   streamed from D6+CAS into a fresh scratch repo.
+    /// - A present mirror that passes [`crate::sources::hold_safe_mirror`]
+    ///   and has no `shallow` boundary yields `Some((objects_dir, hold))`:
+    ///   the scratch repo borrows the mirror's object store through
+    ///   `objects/info/alternates`.
+    /// - A present but unsafe mirror (symlink root/component, an existing
+    ///   alternates pointer, invalid bare layout, or an unrepresentable
+    ///   alternates path) is a strict fail-closed `Err("unsafe bare mirror:
+    ///   ...")`; callers must NEVER fall back to CAS-only for it.
+    /// - A mirror carrying a `shallow` file (or whose `shallow` metadata
+    ///   cannot be read for an unexpected reason) is treated as an
+    ///   incomplete history: the hold is released and the export runs
+    ///   CAS-only, because classification would stop at the shallow tip and
+    ///   bundle creation would miss the un-fetched parent.
+    fn prepare_mirror_view(
+        mirror: Option<&Path>,
+    ) -> Result<Option<(PathBuf, crate::sources::MirrorHold)>, String> {
+        let Some(repo) = mirror else {
+            return Ok(None);
+        };
+        match std::fs::symlink_metadata(repo) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A symlinked parent (e.g. `<root>/.sources` itself a link
+                // to a dangling target) makes the final-component lstat fail
+                // with NotFound even though a link is present. Route through
+                // the strict layout gate so it fails closed as
+                // `unsafe bare mirror` instead of a silent CAS fallback.
+                let parent_is_link = repo
+                    .parent()
+                    .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+                    .is_some_and(|metadata| metadata.file_type().is_symlink());
+                if parent_is_link {
+                    drop(crate::sources::hold_safe_mirror(repo).map_err(|error| {
+                        format!(
+                            "unsafe bare mirror: {}",
+                            bounded_diagnostic(&error.to_string(), 256)
+                        )
+                    })?);
+                }
+                Ok(None)
+            }
+            // Present (including a symlink itself) or an unexpected metadata
+            // error: let hold_safe_mirror enforce the layout and fail closed
+            // rather than silently exporting without it.
+            Ok(_) | Err(_) => {
+                let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| {
+                    format!(
+                        "unsafe bare mirror: {}",
+                        bounded_diagnostic(&error.to_string(), 256)
+                    )
+                })?;
+                match std::fs::symlink_metadata(repo.join("shallow")) {
+                    Ok(_) => {
+                        // A `shallow` boundary marker: the mirror history is
+                        // not complete; use the complete D6+CAS view.
+                        drop(hold);
+                        Ok(None)
+                    }
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        // An unexpected metadata error on the marker is also
+                        // treated as an unreadable/incomplete mirror: the
+                        // hold is released and the CAS-only export runs.
+                        drop(hold);
+                        Ok(None)
+                    }
+                    Err(_) => {
+                        let mirror_objects = Self::safe_alternates_objects(repo)?;
+                        Ok(Some((mirror_objects, hold)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run one D6 bundle export into a fresh scratch bare repository and
+    /// create the bundle file at a fresh scratch path. When
+    /// `alternates_objects` is `Some`, the scratch repo borrows that mirror
+    /// object store; otherwise every commit is streamed from CAS. The scratch
+    /// repository directory is always removed before returning; on bundle
+    /// failure the partial bundle file is removed too. On success the caller
+    /// owns `out` and uploads it via [`Artifacts::put_file`].
+    fn run_d6_bundle_attempt(
         &self,
         cas: &CasMerkleStore,
         ledger: &dyn RefLedger,
         targets: &[BorderRefTarget],
         args: &[&str],
-        mirror: Option<&Path>,
-        stopped: Stopped<'_>,
-    ) -> Result<Published, String> {
-        let dir = self.scratch("d6-refs")?;
-        let hold = match mirror {
-            Some(repo) => match std::fs::symlink_metadata(repo) {
-                // No mirror on disk: D6+CAS alone must still produce the
-                // bundle (test `c_both_commits_in_d6_without_a_bare_mirror`).
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                // Present (including a symlink itself) or an unexpected
-                // metadata error: let hold_safe_mirror enforce the layout and
-                // fail closed rather than silently exporting without it.
-                Ok(_) | Err(_) => {
-                    let hold = crate::sources::hold_safe_mirror(repo).map_err(|error| {
-                        format!(
-                            "unsafe bare mirror: {}",
-                            bounded_diagnostic(&error.to_string(), 256)
-                        )
-                    })?;
-                    if let Err(error) = Self::prepare_mirror_alternates_scratch(&dir, repo) {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        drop(hold);
-                        return Err(error);
-                    }
-                    Some(hold)
-                }
-            },
-            None => None,
-        };
+        alternates_objects: Option<&Path>,
+    ) -> Result<PathBuf, D6BundleAttemptError> {
+        let dir = self
+            .scratch("d6-refs")
+            .map_err(D6BundleAttemptError::Fatal)?;
+        if let Some(mirror_objects) = alternates_objects {
+            Self::init_alternates_scratch(&dir, mirror_objects)
+                .map_err(D6BundleAttemptError::Fatal)?;
+        }
         if let Err(error) = GitBorderAdapter::new().export_refs(cas, Some(ledger), &dir, targets) {
             let _ = std::fs::remove_dir_all(&dir);
-            drop(hold);
-            return Err(format!("export D6 border refs: {error}"));
+            return Err(D6BundleAttemptError::Fatal(format!(
+                "export D6 border refs: {error}"
+            )));
         }
         let out = match self.scratch("bundle") {
             Ok(out) => out,
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&dir);
-                drop(hold);
-                return Err(error);
+                return Err(D6BundleAttemptError::Fatal(error));
             }
         };
         let created = ran(
@@ -2174,15 +2256,73 @@ impl Artifacts {
                 .stdout(Stdio::null()),
             "git bundle create",
         );
-        // Release the scratch repo (and its alternates view) and the mirror
-        // lock before the upload: the lock must not span `put_file`.
+        // The scratch repo (and its alternates view) is gone before the
+        // result is classified; the mirror hold is owned by the caller and
+        // released around the upload.
         let _ = std::fs::remove_dir_all(&dir);
-        drop(hold);
-        if let Err(error) = created {
-            let _ = std::fs::remove_file(&out);
-            return Err(error);
+        match created {
+            Ok(_) => Ok(out),
+            Err(error) => {
+                let _ = std::fs::remove_file(&out);
+                Err(D6BundleAttemptError::BundleCreate(error))
+            }
         }
-        self.put_file(&out, stopped)
+    }
+
+    /// Export D6 border refs into a fresh scratch bare repository and bundle
+    /// `args` from it, then upload the bundle.
+    ///
+    /// When `mirror` is the project's real bare mirror and it passes
+    /// [`crate::sources::hold_safe_mirror`] with no `shallow` boundary and a
+    /// safe alternates path, the scratch repository is initialized with an
+    /// `objects/info/alternates` line borrowing the mirror's object store.
+    /// Classification (`classify_against_mirror`) then probes the mirror's
+    /// commits through that alternates view and stops at the commits the
+    /// mirror already holds: a long chain exports only the missing tail
+    /// instead of re-streaming every commit from the local CAS, and the
+    /// ledger walks are batched.
+    ///
+    /// Two completeness fallbacks keep the export correct when the mirror
+    /// cannot serve the whole graph: a `shallow` marker (or an unreadable
+    /// marker) switches to CAS-only before any alternates setup, and an
+    /// alternates-assisted `git bundle create` failure (an incomplete mirror
+    /// missing an intermediate ancestor even without a `shallow` file) is
+    /// retried exactly once with a CAS-only scratch. A missing mirror path
+    /// (`NotFound` with a non-link parent, e.g. a D6-only fixture) exports
+    /// the whole plan from CAS as before. A present but unsafe mirror
+    /// (symlink, existing alternates, non-bare layout, unsafe alternates
+    /// bytes) fails closed with `unsafe bare mirror` and never falls back.
+    ///
+    /// The mirror shared lock is held only across the alternates attempt
+    /// (and released before the CAS-only retry and before the bundle
+    /// upload); the scratch directory is removed by the attempt helper.
+    fn export_d6_bundle(
+        &self,
+        cas: &CasMerkleStore,
+        ledger: &dyn RefLedger,
+        targets: &[BorderRefTarget],
+        args: &[&str],
+        mirror: Option<&Path>,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
+        let mut alternates = Self::prepare_mirror_view(mirror)?;
+        let objects = alternates
+            .as_ref()
+            .map(|(objects, _hold)| objects.as_path());
+        let mut attempt = self.run_d6_bundle_attempt(cas, ledger, targets, args, objects);
+        // An alternates view can still be incomplete without a shallow marker
+        // (a missing intermediate ancestor object): retry once from the
+        // complete D6+CAS store. Drop the mirror hold first: the retry never
+        // touches the mirror.
+        if matches!(&attempt, Err(D6BundleAttemptError::BundleCreate(_))) && alternates.is_some() {
+            alternates = None;
+            attempt = self.run_d6_bundle_attempt(cas, ledger, targets, args, None);
+        }
+        // Release the mirror lock before the upload: the lock must not span
+        // `put_file`'s hashing/network.
+        drop(alternates);
+        let bundle = attempt.map_err(D6BundleAttemptError::into_message)?;
+        self.put_file(&bundle, stopped)
     }
 
     #[cfg(test)]
