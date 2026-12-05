@@ -1387,8 +1387,8 @@ mod tests {
 
     #[test]
     fn parses_go_universal_discovery_wire_json_with_session_and_telemetry() {
-        let frame =
-            parse_bridge_frame(GO_UNIVERSAL_WIRE_JSON.as_bytes()).expect("Go wire JSON must decode");
+        let frame = parse_bridge_frame(GO_UNIVERSAL_WIRE_JSON.as_bytes())
+            .expect("Go wire JSON must decode");
         let BridgeFrame::Inventory(inv) = frame else {
             panic!("expected inventory frame");
         };

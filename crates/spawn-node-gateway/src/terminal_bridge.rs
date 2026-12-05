@@ -4043,7 +4043,9 @@ mod tests {
     fn non_full_pty_rpc_and_interactive_gates_fail_closed() {
         let bridge = Arc::new(TerminalBridge::new());
         let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
-        node_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut tmux = sample_node_terminal("tmux-p4", false);
         tmux.origin = TerminalOrigin::External;
         tmux.carrier = AgentCarrier::TmuxPane {
@@ -4066,9 +4068,18 @@ mod tests {
             terminals: vec![tmux, t3],
         });
         node_sock
-            .write_all(&mask_client_frame(OPCODE_TEXT, &encode_bridge_frame(&inv).unwrap()))
+            .write_all(&mask_client_frame(
+                OPCODE_TEXT,
+                &encode_bridge_frame(&inv).unwrap(),
+            ))
             .unwrap();
-        bridge.attach_node(&"a".repeat(64), &"b".repeat(32), "orb", Box::new(gw_sock), Vec::new());
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
         wait_for_marker(&bridge, "orb/tmux-p4");
 
         let rpc_err = bridge
@@ -4108,7 +4119,10 @@ mod tests {
             )
             .err()
             .expect("must refuse interactive on ObserveOnly");
-        assert_eq!((unsup_err.status, unsup_err.kind.as_str()), (409, "unsupported_interactive"));
+        assert_eq!(
+            (unsup_err.status, unsup_err.kind.as_str()),
+            (409, "unsupported_interactive")
+        );
         bridge.drain(Duration::from_secs(1));
     }
 
@@ -4116,8 +4130,16 @@ mod tests {
     fn interactive_relay_forwards_input_and_resize_and_passive_rejects_input() {
         let bridge = Arc::new(TerminalBridge::new());
         let (gw_sock, mut node_sock) = UnixStream::pair().unwrap();
-        node_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        bridge.attach_node(&"a".repeat(64), &"b".repeat(32), "orb", Box::new(gw_sock), Vec::new());
+        node_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        bridge.attach_node(
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "orb",
+            Box::new(gw_sock),
+            Vec::new(),
+        );
 
         let node_thread = thread::spawn(move || {
             let mut got_input = None;
@@ -4133,7 +4155,9 @@ mod tests {
                                 error: None,
                             });
                             let enc = encode_bridge_frame(&ready).unwrap();
-                            node_sock.write_all(&mask_client_frame(OPCODE_TEXT, &enc)).unwrap();
+                            node_sock
+                                .write_all(&mask_client_frame(OPCODE_TEXT, &enc))
+                                .unwrap();
                         }
                         BridgeFrame::AttachClose(_) => saw_passive_close = true,
                         _ => {}
@@ -4149,19 +4173,48 @@ mod tests {
             (got_input, saw_passive_close)
         });
 
-        let p_obs = bridge.prepare_attach("orb", "t1", BridgeScope::All, 80, 24, false, Duration::from_secs(2)).unwrap();
+        let p_obs = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                false,
+                Duration::from_secs(2),
+            )
+            .unwrap();
         let (gw_obs, mut admin_obs) = UnixStream::pair().unwrap();
         bridge.activate_attach(p_obs, Box::new(gw_obs), Vec::new());
-        admin_obs.write_all(&encode_herdr_wire(WIRE_INPUT, b"nope").unwrap()).unwrap();
+        admin_obs
+            .write_all(&encode_herdr_wire(WIRE_INPUT, b"nope").unwrap())
+            .unwrap();
 
-        let p_int = bridge.prepare_attach("orb", "t1", BridgeScope::All, 80, 24, true, Duration::from_secs(2)).unwrap();
+        let p_int = bridge
+            .prepare_attach(
+                "orb",
+                "t1",
+                BridgeScope::All,
+                80,
+                24,
+                true,
+                Duration::from_secs(2),
+            )
+            .unwrap();
         let (gw_int, mut admin_int) = UnixStream::pair().unwrap();
         bridge.activate_attach(p_int, Box::new(gw_int), Vec::new());
-        admin_int.write_all(&encode_herdr_wire(WIRE_RESIZE, &[100, 0, 40, 0]).unwrap()).unwrap();
-        admin_int.write_all(&encode_herdr_wire(WIRE_INPUT, b"pwd\n").unwrap()).unwrap();
+        admin_int
+            .write_all(&encode_herdr_wire(WIRE_RESIZE, &[100, 0, 40, 0]).unwrap())
+            .unwrap();
+        admin_int
+            .write_all(&encode_herdr_wire(WIRE_INPUT, b"pwd\n").unwrap())
+            .unwrap();
 
         let (got_input, saw_passive_close) = node_thread.join().unwrap();
-        assert!(saw_passive_close, "passive observe stream must reject WIRE_INPUT");
+        assert!(
+            saw_passive_close,
+            "passive observe stream must reject WIRE_INPUT"
+        );
         assert_eq!(got_input.as_deref(), Some(b"pwd\n".as_slice()));
         bridge.drain(Duration::from_secs(1));
     }

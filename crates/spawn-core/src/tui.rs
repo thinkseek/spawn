@@ -3690,7 +3690,10 @@ mod tests {
                 .is_ok()
         );
 
-        assert!(validate_carrier_control_pair(&herdr, &AgentControlMode::ObserveOnly { reason: None }).is_err());
+        assert!(
+            validate_carrier_control_pair(&herdr, &AgentControlMode::ObserveOnly { reason: None })
+                .is_err()
+        );
         assert!(validate_carrier_control_pair(&tmux, &AgentControlMode::FullPty {}).is_err());
         assert!(
             validate_carrier_control_pair(

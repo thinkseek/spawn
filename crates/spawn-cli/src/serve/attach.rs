@@ -534,7 +534,10 @@ fn parse_attach_mode(query: &str) -> Result<Option<AttachMode>, (u16, String)> {
                 "observe" => AttachMode::Observe,
                 "ttyd" => AttachMode::InteractiveTtyd,
                 _ => {
-                    return Err((400, "mode query parameter must be observe or ttyd".to_string()));
+                    return Err((
+                        400,
+                        "mode query parameter must be observe or ttyd".to_string(),
+                    ));
                 }
             };
             if found.is_some() {
@@ -2454,7 +2457,13 @@ fn handle_stream(
         };
         let visibility = super::agent_visibility(&principal);
         let deadline = principal.stream_deadline(Instant::now());
-        (address.as_str().to_owned(), visibility, deadline, mode, None)
+        (
+            address.as_str().to_owned(),
+            visibility,
+            deadline,
+            mode,
+            None,
+        )
     };
 
     // Open the passive herdr stream (or Owner interactive ttyd) on the worker so
@@ -2979,7 +2988,14 @@ fn run_attach_thread(
     // socket inside run_session.
     prefix.extend_from_slice(&lease.trailing);
 
-    run_session_with_mode(lease.client, &mut session.herdr, prefix, address, deadline, mode);
+    run_session_with_mode(
+        lease.client,
+        &mut session.herdr,
+        prefix,
+        address,
+        deadline,
+        mode,
+    );
     // `session` (ActiveSession) drops here on every return path: herdr's
     // boundary-safe Drop (finish partial outbound frame, queue ordered
     // CLOSE) runs first, then the AttachSlot release, then the SessionGuard
@@ -4062,7 +4078,14 @@ fn run_session<S: AttachStreamOps>(
     address: &str,
     deadline: StreamDeadline,
 ) {
-    run_session_with_mode(client, herdr, trailing, address, deadline, AttachMode::Observe);
+    run_session_with_mode(
+        client,
+        herdr,
+        trailing,
+        address,
+        deadline,
+        AttachMode::Observe,
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9833,7 +9856,10 @@ mod tests {
     #[test]
     fn parse_attach_mode_and_resize_enforces_strict_bounds() {
         assert_eq!(parse_attach_mode("").unwrap(), None);
-        assert_eq!(parse_attach_mode("mode=observe").unwrap(), Some(AttachMode::Observe));
+        assert_eq!(
+            parse_attach_mode("mode=observe").unwrap(),
+            Some(AttachMode::Observe)
+        );
         assert_eq!(
             parse_attach_mode("foo=1&mode=ttyd").unwrap(),
             Some(AttachMode::InteractiveTtyd)
@@ -9845,8 +9871,14 @@ mod tests {
             parse_resize(br#"{"type":"resize","cols":120,"rows":40}"#),
             Some((120, 40))
         );
-        assert_eq!(parse_resize(br#"{"type":"resize","cols":0,"rows":24}"#), None);
-        assert_eq!(parse_resize(br#"{"type":"resize","cols":80,"rows":501}"#), None);
+        assert_eq!(
+            parse_resize(br#"{"type":"resize","cols":0,"rows":24}"#),
+            None
+        );
+        assert_eq!(
+            parse_resize(br#"{"type":"resize","cols":80,"rows":501}"#),
+            None
+        );
         assert_eq!(
             parse_resize(br#"{"type":"resize","cols":80,"rows":24,"extra":1}"#),
             None
@@ -9866,7 +9898,10 @@ mod tests {
             let mut req_buf = [0u8; 2048];
             let n = sock.read(&mut req_buf).unwrap();
             let head = std::str::from_utf8(&req_buf[..n]).unwrap();
-            assert!(head.contains("interactive=1"), "expected interactive=1: {head}");
+            assert!(
+                head.contains("interactive=1"),
+                "expected interactive=1: {head}"
+            );
             sock.write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
             )
@@ -9909,12 +9944,23 @@ mod tests {
         let ws_addr = ws_listener.local_addr().unwrap();
         let ws_client = std::thread::spawn(move || {
             let mut browser = TcpStream::connect(ws_addr).unwrap();
-            browser.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let (_, ready) = read_tcp_ws_frame(&mut browser);
-            assert!(std::str::from_utf8(&ready).unwrap().contains("\"mode\":\"ttyd\""));
+            assert!(
+                std::str::from_utf8(&ready)
+                    .unwrap()
+                    .contains("\"mode\":\"ttyd\"")
+            );
             let mask = [0x11, 0x22, 0x33, 0x44];
             browser
-                .write_all(&masked_frame(OP_TEXT, true, br#"{"type":"resize","cols":100,"rows":30}"#, mask))
+                .write_all(&masked_frame(
+                    OP_TEXT,
+                    true,
+                    br#"{"type":"resize","cols":100,"rows":30}"#,
+                    mask,
+                ))
                 .unwrap();
             browser
                 .write_all(&masked_frame(OP_BINARY, true, b"pwd\n", mask))
@@ -9936,6 +9982,9 @@ mod tests {
         drop(upstream);
         ws_client.join().unwrap();
         let relayed = relay_thread.join().unwrap();
-        assert!(relayed.windows(4).any(|w| w == b"pwd\n"), "relayed wire missing pwd\\n: {relayed:?}");
+        assert!(
+            relayed.windows(4).any(|w| w == b"pwd\n"),
+            "relayed wire missing pwd\\n: {relayed:?}"
+        );
     }
 }

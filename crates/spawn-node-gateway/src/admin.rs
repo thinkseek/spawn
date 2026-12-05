@@ -1715,13 +1715,24 @@ mod tests {
 
     #[test]
     fn parse_terminal_route_handles_interactive_query() {
-        let Some(TerminalAdminRoute::Attach { interactive, cols, rows, .. }) =
-            parse_terminal_route("/internal/v1/terminals/orb/tmux-p4/attach?scope=all&cols=120&rows=40&interactive=1")
+        let Some(TerminalAdminRoute::Attach {
+            interactive,
+            cols,
+            rows,
+            ..
+        }) = parse_terminal_route(
+            "/internal/v1/terminals/orb/tmux-p4/attach?scope=all&cols=120&rows=40&interactive=1",
+        )
         else {
             panic!("expected attach route");
         };
         assert!(interactive);
         assert_eq!((cols, rows), (120, 40));
-        assert!(parse_terminal_route("/internal/v1/terminals/orb/tmux-p4/attach?scope=all&interactive=bogus").is_none());
+        assert!(
+            parse_terminal_route(
+                "/internal/v1/terminals/orb/tmux-p4/attach?scope=all&interactive=bogus"
+            )
+            .is_none()
+        );
     }
 }
