@@ -24,7 +24,8 @@ use crate::coord_store::keys::{compute_d6_merkle_changes, open_existing_d6_cas};
 const MAX_SOURCE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 /// Usage text for `spawn context export-chain`.
-pub(crate) const EXPORT_CHAIN_USAGE: &str = "usage: spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
+pub(crate) const EXPORT_CHAIN_USAGE: &str =
+    "usage: spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
       (assembles a self-contained ChainBundle JSON from persisted PG contracts, sealed
        handoffs, signed acceptance records, D6 Merkle diffs/sources, and protected lists
        for `spawn context verify-chain --trust-anchors <file> -`)";
@@ -325,19 +326,22 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let mut merkle_by_task = Vec::with_capacity(task_ids.len());
     let mut sources_by_task = Vec::with_capacity(task_ids.len());
     for (id, opt_ev) in task_ids.into_iter().zip(maybe_evidences) {
-        let evidence = opt_ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff"))?;
-        let merkle_changes = compute_d6_merkle_changes(
-            &cas_merkle,
-            &evidence.base_tree,
-            &evidence.result_tree,
-        )?;
+        let evidence =
+            opt_ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff"))?;
+        let merkle_changes =
+            compute_d6_merkle_changes(&cas_merkle, &evidence.base_tree, &evidence.result_tree)?;
         let sources = read_d6_sources_strict(&cas_merkle, &evidence, &merkle_changes)?;
         evidences.push(evidence);
         merkle_by_task.push(merkle_changes);
         sources_by_task.push(sources);
     }
     let protected_lists = load_protected_lists(&context_cas, &evidences)?;
-    let bundle = build_bundle(&evidences, &merkle_by_task, &sources_by_task, protected_lists)?;
+    let bundle = build_bundle(
+        &evidences,
+        &merkle_by_task,
+        &sources_by_task,
+        protected_lists,
+    )?;
     let json = serde_json::to_string_pretty(&bundle).map_err(|error| error.to_string())?;
     if json.len() + 1 > MAX_CHAIN_BUNDLE_BYTES {
         return Err(format!(
@@ -540,7 +544,8 @@ mod tests {
             BTreeMap::new(),
         )
         .expect("build bundle");
-        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw).expect("valid 2-link chain");
+        let receipt =
+            verify_chain(&bundle, &trust, verify_ed25519_raw).expect("valid 2-link chain");
         assert_eq!(receipt.link_count, 2);
     }
 
@@ -611,10 +616,10 @@ mod tests {
             evidence_digest: ed,
             signature: sig,
         };
-        let bundle = build_bundle(&[e1], &[merkle], &[src], BTreeMap::new())
-            .expect("build review bundle");
-        let receipt = verify_chain(&bundle, &trust, verify_ed25519_raw)
-            .expect("independent review verifies");
+        let bundle =
+            build_bundle(&[e1], &[merkle], &[src], BTreeMap::new()).expect("build review bundle");
+        let receipt =
+            verify_chain(&bundle, &trust, verify_ed25519_raw).expect("independent review verifies");
         assert_eq!(receipt.link_count, 1);
     }
 }

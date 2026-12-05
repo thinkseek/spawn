@@ -223,7 +223,10 @@ pub(super) fn bundle() -> ContextBundle {
         mission: 7,
         through_event: 918_211,
         goal: sha("mission 7 goal"),
-        invariants: BTreeSet::from([Invariant::RegistryCoversFiles {}, Invariant::BaseTestsKept {}]),
+        invariants: BTreeSet::from([
+            Invariant::RegistryCoversFiles {},
+            Invariant::BaseTestsKept {},
+        ]),
         facts: BTreeSet::from([fact_digest(), sha("fact 609")]),
         decisions: BTreeSet::from([decision().digest().expect("decision digest")]),
         siblings: BTreeSet::from([

@@ -202,7 +202,9 @@ pub struct AttestationStatement {
 impl Canonical for AttestationStatement {}
 
 /// Canonical `spawn-context-v1` bytes signed by a gate verifier or reviewer.
-pub fn attestation_statement_bytes(statement: &AttestationStatement) -> Result<Vec<u8>, CoordError> {
+pub fn attestation_statement_bytes(
+    statement: &AttestationStatement,
+) -> Result<Vec<u8>, CoordError> {
     statement.encode()
 }
 
@@ -229,8 +231,7 @@ pub struct TrustPolicy {
 impl TrustPolicy {
     /// Register a trusted machine gate verifier public key under normalized `identity`.
     pub fn insert_gate_key(&mut self, identity: &str, pubkey: [u8; 32]) {
-        self.gate_keys
-            .insert(canonical_principal(identity), pubkey);
+        self.gate_keys.insert(canonical_principal(identity), pubkey);
     }
 
     /// Register a trusted independent reviewer public key under normalized `identity`.
@@ -975,12 +976,8 @@ fn verify_merge_binding(index: usize, link: &ChainLink, violations: &mut Vec<Cha
             }
             let has_base = binding
                 .result_parents
-                .iter()
-                .any(|p| *p == link.contract.base.snapshot);
-            let has_handoff = binding
-                .result_parents
-                .iter()
-                .any(|p| *p == binding.handoff_snapshot);
+                .contains(&link.contract.base.snapshot);
+            let has_handoff = binding.result_parents.contains(&binding.handoff_snapshot);
             if !has_base || !has_handoff {
                 violations.push(invalid(
                     "merge binding result_parents must include both base_snapshot and handoff_snapshot".to_string(),
@@ -1376,7 +1373,8 @@ fn verify_signed_statement<F>(
             identity: check.signer.clone(),
         });
     }
-    if canonical_principal(check.signer.as_str()) == canonical_principal(check.link.producer.as_str())
+    if canonical_principal(check.signer.as_str())
+        == canonical_principal(check.link.producer.as_str())
     {
         violations.push(ChainViolation::SelfVerification {
             index,
@@ -1396,7 +1394,8 @@ fn verify_signed_statement<F>(
         });
         return;
     };
-    if let Some(producer_pk) = TrustPolicy::lookup_key(&trust.producer_keys, check.link.producer.as_str())
+    if let Some(producer_pk) =
+        TrustPolicy::lookup_key(&trust.producer_keys, check.link.producer.as_str())
         && producer_pk == signer_pk
     {
         violations.push(ChainViolation::SelfVerification {
@@ -1836,7 +1835,10 @@ fn is_test_only_path(path: &RepoPath) -> bool {
     file.ends_with(".test.ts")
         || file.ends_with(".test.tsx")
         || file.ends_with(".spec.ts")
-        || (file.starts_with("test-") && file.ends_with(".sh"))
+        || (file.starts_with("test-")
+            && std::path::Path::new(file)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh")))
 }
 
 /// Whether `path` is a non-executable documentation path exempt from production
@@ -1870,10 +1872,7 @@ struct RsStrFlavor {
 enum RsTokenKind {
     Ident,
     RawIdent,
-    QuotedString {
-        flavor: RsStrFlavor,
-        closed: bool,
-    },
+    QuotedString { flavor: RsStrFlavor, closed: bool },
     RawStringLit,
     CharLit,
     UnclosedComment,
@@ -1982,13 +1981,25 @@ fn decode_rs_escape(
             Ok((None, idx))
         }
         b'x' => {
-            let hi = bytes.get(after_slash + 1).copied().and_then(hex_value).ok_or(())?;
-            let lo = bytes.get(after_slash + 2).copied().and_then(hex_value).ok_or(())?;
+            let hi = bytes
+                .get(after_slash + 1)
+                .copied()
+                .and_then(hex_value)
+                .ok_or(())?;
+            let lo = bytes
+                .get(after_slash + 2)
+                .copied()
+                .and_then(hex_value)
+                .ok_or(())?;
             let val = u8::try_from((hi << 4) | lo).map_err(|_| ())?;
             if !flavor.allow_high_hex && val > 0x7f {
                 return Err(());
             }
-            let ch = if val <= 0x7f { char::from(val) } else { '\u{FFFD}' };
+            let ch = if val <= 0x7f {
+                char::from(val)
+            } else {
+                '\u{FFFD}'
+            };
             Ok((Some(ch), after_slash + 3))
         }
         b'u' => {

@@ -640,9 +640,7 @@ fn mark_test_target(
     }
 }
 
-fn collect_external_mod_roles(
-    files: &[PathBuf],
-) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+fn collect_external_mod_roles(files: &[PathBuf]) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
     let mut cfg_test_files = BTreeSet::new();
     let mut prod_files = BTreeSet::new();
     for file in files {
@@ -1359,10 +1357,7 @@ fn scanner_self_tests_catch_evasions_and_ignore_comments_strings_and_cfg_test() 
 
 #[test]
 fn dual_included_external_module_is_never_skipped_as_test_only() {
-    let dir = std::env::temp_dir().join(format!(
-        "spawn-mod-guard-dual-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("spawn-mod-guard-dual-{}", std::process::id()));
     let mod_rs = dir.join("mod.rs");
     let shared_rs = dir.join("shared.rs");
     let only_test_rs = dir.join("only_test.rs");

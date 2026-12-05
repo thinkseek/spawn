@@ -62,14 +62,18 @@ fn b64u_encode_64(bytes: &[u8; 64]) -> String {
         let b0 = bytes[group * 3];
         let b1 = bytes[group * 3 + 1];
         let b2 = bytes[group * 3 + 2];
-        out.push(ALPHABET[usize::from(b0 >> 2)]);
-        out.push(ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))]);
-        out.push(ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))]);
-        out.push(ALPHABET[usize::from(b2 & 0x3f)]);
+        out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(char::from(
+            ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+        ));
+        out.push(char::from(ALPHABET[usize::from(b2 & 0x3f)]));
     }
     let last = bytes[63];
-    out.push(ALPHABET[usize::from(last >> 2)]);
-    out.push(ALPHABET[usize::from((last & 0x03) << 4)]);
+    out.push(char::from(ALPHABET[usize::from(last >> 2)]));
+    out.push(char::from(ALPHABET[usize::from((last & 0x03) << 4)]));
     out
 }
 
@@ -173,7 +177,11 @@ fn seal_with_gate(params: SealParams<'_>, verifier: &str, tag: &str) -> ChainLin
         ResultMerge::Direct {} => params.result.commit.clone(),
         ResultMerge::Merged(m) => m.handoff_commit.clone(),
     };
-    let touched: BTreeSet<RepoPath> = params.merkle_changes.iter().map(|c| c.path().clone()).collect();
+    let touched: BTreeSet<RepoPath> = params
+        .merkle_changes
+        .iter()
+        .map(|c| c.path().clone())
+        .collect();
     let contract_digest = params.contract.digest().expect("contract digest");
     let first_touched = touched
         .iter()
@@ -220,8 +228,17 @@ fn seal_with_gate(params: SealParams<'_>, verifier: &str, tag: &str) -> ChainLin
     finalize_link(params, handoff, handoff_digest, attestation)
 }
 
-fn seal_with_review(params: SealParams<'_>, reviewer: &str, key_label: &str, tag: &str) -> ChainLink {
-    let touched: BTreeSet<RepoPath> = params.merkle_changes.iter().map(|c| c.path().clone()).collect();
+fn seal_with_review(
+    params: SealParams<'_>,
+    reviewer: &str,
+    key_label: &str,
+    tag: &str,
+) -> ChainLink {
+    let touched: BTreeSet<RepoPath> = params
+        .merkle_changes
+        .iter()
+        .map(|c| c.path().clone())
+        .collect();
     let contract_digest = params.contract.digest().expect("contract digest");
     let handoff = HandoffPacket {
         task: params.contract.task,
@@ -564,7 +581,8 @@ fn adversarial_1_broken_chain_and_skipped_base_refused() {
         protected_paths: Vec::new(),
         protected_lists: default_protected_lists(),
     };
-    let violations = verify_chain(&broken, &trust, test_verify_sig).expect_err("broken chain fails");
+    let violations =
+        verify_chain(&broken, &trust, test_verify_sig).expect_err("broken chain fails");
     assert!(violations.contains(&ChainViolation::BrokenChainLink {
         index: 1,
         expected_base: s1,
@@ -635,8 +653,7 @@ fn assert_fanout_over_four_refused() {
         children: child_digests,
         child_budgets: vec![10; 5],
     });
-    let fanout_errs =
-        verify_chain(&s, &trust, test_verify_sig).expect_err("fan-out > 4 must fail");
+    let fanout_errs = verify_chain(&s, &trust, test_verify_sig).expect_err("fan-out > 4 must fail");
     assert!(fanout_errs.contains(&ChainViolation::FanOutOutOfRange {
         parent: parent_digest,
         count: 5,
@@ -698,8 +715,8 @@ fn assert_out_of_scope_and_protected_refused() {
         protected_paths: vec![path("scripts/rsi/gate.sh")],
         protected_lists: default_protected_lists(),
     };
-    let scope_errs = verify_chain(&out_of_scope, &trust, test_verify_sig)
-        .expect_err("out-of-scope must fail");
+    let scope_errs =
+        verify_chain(&out_of_scope, &trust, test_verify_sig).expect_err("out-of-scope must fail");
     assert!(scope_errs.contains(&ChainViolation::TouchedOutsideScope {
         index: 0,
         path: path(outside_file),
@@ -832,8 +849,8 @@ fn adversarial_3_child_drops_parent_invariant_refused() {
         protected_paths: Vec::new(),
         protected_lists: default_protected_lists(),
     };
-    let errs = verify_chain(&bundle, &trust, test_verify_sig)
-        .expect_err("dropped invariant must fail");
+    let errs =
+        verify_chain(&bundle, &trust, test_verify_sig).expect_err("dropped invariant must fail");
     assert!(errs.contains(&ChainViolation::InvariantWeakened {
         parent: parent_digest,
         child: child_digest,
@@ -1001,8 +1018,8 @@ fn adversarial_6_production_test_env_var_refused_while_test_code_allowed() {
         protected_paths: Vec::new(),
         protected_lists: default_protected_lists(),
     };
-    let errs = verify_chain(&bad_bundle, &trust, test_verify_sig)
-        .expect_err("test env in prod must fail");
+    let errs =
+        verify_chain(&bad_bundle, &trust, test_verify_sig).expect_err("test env in prod must fail");
     assert!(errs.contains(&ChainViolation::TestEnvInProduction {
         index: 0,
         path: path(prod_file),
@@ -1311,7 +1328,11 @@ fn assert_split_budgets_enforced() {
     let trust = default_trust();
     let base_leaf = single_leaf_bundle();
     let anchor = base_leaf.anchor.clone();
-    let p0 = scoped_contract(740, anchor.clone(), LeasePath::Dir(path("crates/spawn-core")));
+    let p0 = scoped_contract(
+        740,
+        anchor.clone(),
+        LeasePath::Dir(path("crates/spawn-core")),
+    );
     let c1 = scoped_contract(741, anchor, LeasePath::Dir(path("crates/spawn-core/src")));
     let leaf_d = base_leaf.links[0].contract.digest().expect("leaf");
     let p0_d = p0.digest().expect("p0");
@@ -1416,28 +1437,45 @@ fn handoff_source_and_bundle_mutations_bind_proof_and_chain_digest() {
 #[test]
 fn principal_identity_and_forged_key_checks() {
     let trust = default_trust();
-    assert!(verify_test_review(&trust, "worker-cli", "independent-reviewer", "independent-reviewer").is_ok());
+    assert!(
+        verify_test_review(
+            &trust,
+            "worker-cli",
+            "independent-reviewer",
+            "independent-reviewer"
+        )
+        .is_ok()
+    );
 
     let untrusted = verify_test_review(&trust, "worker-cli", "rogue-signer", "rogue-signer")
         .expect_err("untrusted signer fails");
-    assert!(untrusted.contains(&ChainViolation::UntrustedAttestationSigner {
-        index: 0,
-        role: PrincipalRole::Reviewer,
-        identity: text("rogue-signer"),
-    }));
+    assert!(
+        untrusted.contains(&ChainViolation::UntrustedAttestationSigner {
+            index: 0,
+            role: PrincipalRole::Reviewer,
+            identity: text("rogue-signer"),
+        })
+    );
 
     let bad_sig = verify_test_review(&trust, "worker-cli", "independent-reviewer", "wrong-key")
         .expect_err("bad signature fails");
-    assert!(bad_sig.contains(&ChainViolation::InvalidAttestationSignature {
-        index: 0,
-        role: PrincipalRole::Reviewer,
-        identity: text("independent-reviewer"),
-    }));
+    assert!(
+        bad_sig.contains(&ChainViolation::InvalidAttestationSignature {
+            index: 0,
+            role: PrincipalRole::Reviewer,
+            identity: text("independent-reviewer"),
+        })
+    );
 
     let mut key_alias_trust = trust;
     key_alias_trust.insert_review_key("alias-reviewer", test_pubkey("worker-cli"));
-    let alias_errs = verify_test_review(&key_alias_trust, "worker-cli", "alias-reviewer", "worker-cli")
-        .expect_err("producer key under reviewer alias must fail");
+    let alias_errs = verify_test_review(
+        &key_alias_trust,
+        "worker-cli",
+        "alias-reviewer",
+        "worker-cli",
+    )
+    .expect_err("producer key under reviewer alias must fail");
     assert!(alias_errs.contains(&ChainViolation::SelfVerification {
         index: 0,
         producer: text("worker-cli"),
@@ -1548,9 +1586,7 @@ fn merkle_deletions_protected_list_and_d6_merge_continuity() {
         "Excepted docs path after D6 merge",
         BTreeSet::from([lease(LeasePath::File(path(target1)), LeaseMode::Exclusive)]),
         full_invariants(),
-        vec![Acceptance::Check {
-            name: text("docs"),
-        }],
+        vec![Acceptance::Check { name: text("docs") }],
     );
     let ch1 = vec![MerkleFileChange::Added {
         path: path(target1),
@@ -1637,17 +1673,29 @@ fn adr013_scanner_blocks_shell_ts_go_py_and_ignores_docs() {
     );
     let ts = path("web/src/app.ts");
     assert_eq!(
-        find_test_env_in_production(&ts, "const re = /^https?:\\/\\//; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n").as_deref(),
+        find_test_env_in_production(
+            &ts,
+            "const re = /^https?:\\/\\//; process.env.SPAWN_GATE_TEST_PG_FAIL = \"1\";\n"
+        )
+        .as_deref(),
         Some("SPAWN_GATE_TEST_PG_FAIL")
     );
     let go = path("cmd/agent/main.go");
     assert_eq!(
-        find_test_env_in_production(&go, "p := `C:\\`; _ = os.Getenv(\"SPAWN_GATE_TEST_PG_FAIL\")\n").as_deref(),
+        find_test_env_in_production(
+            &go,
+            "p := `C:\\`; _ = os.Getenv(\"SPAWN_GATE_TEST_PG_FAIL\")\n"
+        )
+        .as_deref(),
         Some("SPAWN_GATE_TEST_PG_FAIL")
     );
     let py = path("scripts/check.py");
     assert_eq!(
-        find_test_env_in_production(&py, "s = \"\"\"#\"\"\"; x = os.environ[\"SPAWN_GATE_TEST_PG_FAIL\"]\n").as_deref(),
+        find_test_env_in_production(
+            &py,
+            "s = \"\"\"#\"\"\"; x = os.environ[\"SPAWN_GATE_TEST_PG_FAIL\"]\n"
+        )
+        .as_deref(),
         Some("SPAWN_GATE_TEST_PG_FAIL")
     );
     assert_eq!(

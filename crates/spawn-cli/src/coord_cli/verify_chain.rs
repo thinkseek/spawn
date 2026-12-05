@@ -15,7 +15,8 @@ use crate::coord_store::keys::{load_trust_policy, verify_ed25519_raw};
 pub(crate) const MAX_CHAIN_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Usage text for `spawn context verify-chain`.
-pub(crate) const VERIFY_CHAIN_USAGE: &str = "usage: spawn context verify-chain --trust-anchors <file> <file|->
+pub(crate) const VERIFY_CHAIN_USAGE: &str =
+    "usage: spawn context verify-chain --trust-anchors <file> <file|->
       (checks a chain bundle JSON for continuity, Merkle diff & scope, signed Ed25519
        attestation against --trust-anchors, proof integrity, split conservation, and
        ADR-013 env hygiene; prints {ok, receipt|violations} and exits 0 when valid or 1

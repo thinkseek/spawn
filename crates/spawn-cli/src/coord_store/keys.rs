@@ -35,14 +35,12 @@ pub(crate) fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
     let seed = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         decode_hex_32(trimmed)?
     } else {
-        PublicKey::from_b64u(trimmed)
-            .map(|pk| pk.0)
-            .map_err(|_| {
-                format!(
-                    "signing key {} must hold 32 bytes in unpadded base64url or 64-hex",
-                    path.display()
-                )
-            })?
+        PublicKey::from_b64u(trimmed).map(|pk| pk.0).map_err(|_| {
+            format!(
+                "signing key {} must hold 32 bytes in unpadded base64url or 64-hex",
+                path.display()
+            )
+        })?
     };
     SigningKey::from_seed(&seed)
         .map_err(|error| format!("invalid signing key {}: {error}", path.display()))
@@ -115,7 +113,8 @@ pub(crate) fn open_existing_d6_cas(dir: &Path) -> Result<CasMerkleStore, String>
     if !dir.join(CAS_MARKER).is_file() {
         return Err(format!("{} is not an existing D6 store", dir.display()));
     }
-    CasMerkleStore::open(dir).map_err(|error| format!("open D6 store at {}: {error}", dir.display()))
+    CasMerkleStore::open(dir)
+        .map_err(|error| format!("open D6 store at {}: {error}", dir.display()))
 }
 
 /// Compute canonical base-to-result [`MerkleFileChange`]s directly from two D6
@@ -125,8 +124,8 @@ pub(crate) fn compute_d6_merkle_changes(
     base_tree: &str,
     result_tree: &str,
 ) -> Result<Vec<MerkleFileChange>, String> {
-    let base_digest =
-        Digest::parse(base_tree).map_err(|error| format!("invalid base tree {base_tree}: {error}"))?;
+    let base_digest = Digest::parse(base_tree)
+        .map_err(|error| format!("invalid base tree {base_tree}: {error}"))?;
     let result_digest = Digest::parse(result_tree)
         .map_err(|error| format!("invalid result tree {result_tree}: {error}"))?;
     let mut out = Vec::new();
@@ -261,17 +260,19 @@ fn diff_trees(
     out: &mut Vec<MerkleFileChange>,
 ) -> Result<(), String> {
     let base_entries = match base {
-        Some(digest) => cas
-            .read_tree_cached_with(digest, OnDamage::Keep)
-            .map_err(|error| format!("read D6 base tree {digest}: {error}"))?
-            .entries,
+        Some(digest) => {
+            cas.read_tree_cached_with(digest, OnDamage::Keep)
+                .map_err(|error| format!("read D6 base tree {digest}: {error}"))?
+                .entries
+        }
         None => Vec::new(),
     };
     let result_entries = match result {
-        Some(digest) => cas
-            .read_tree_cached_with(digest, OnDamage::Keep)
-            .map_err(|error| format!("read D6 result tree {digest}: {error}"))?
-            .entries,
+        Some(digest) => {
+            cas.read_tree_cached_with(digest, OnDamage::Keep)
+                .map_err(|error| format!("read D6 result tree {digest}: {error}"))?
+                .entries
+        }
         None => Vec::new(),
     };
     let (mut bi, mut ri) = (0usize, 0usize);

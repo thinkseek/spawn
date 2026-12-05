@@ -412,10 +412,24 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
     let h1_tree = Sha256::of(b"handoff-tree").to_string();
     let merge_tree = Sha256::of(b"merged-tree").to_string();
     store
-        .record_snapshot(&base_snap_str, c1.base.commit.as_str(), &base_tree, &[], "spawn", 1)
+        .record_snapshot(
+            &base_snap_str,
+            c1.base.commit.as_str(),
+            &base_tree,
+            &[],
+            "spawn",
+            1,
+        )
         .expect("base snapshot");
     store
-        .record_snapshot(&h1_snap_str, h1.commit.as_str(), &h1_tree, &[base_snap_str.clone()], "spawn", 2)
+        .record_snapshot(
+            &h1_snap_str,
+            h1.commit.as_str(),
+            &h1_tree,
+            &[base_snap_str.clone()],
+            "spawn",
+            2,
+        )
         .expect("handoff snapshot");
     store
         .record_snapshot(
@@ -476,9 +490,20 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
     );
 }
 
-fn setup_reported_review_task(store: &PostgresStore, mission_id: i64, worker: &str, seed: u32) -> i64 {
+fn setup_reported_review_task(
+    store: &PostgresStore,
+    mission_id: i64,
+    worker: &str,
+    seed: u32,
+) -> i64 {
     let t = task(store, mission_id, worker);
-    let mut c = contract(t, mission_id, SOURCE, 1, &[lease("src/lib.rs", Exclusive)]);
+    let mut c = contract(
+        t,
+        mission_id,
+        SOURCE,
+        1,
+        &[lease(&format!("src/task_{seed}.rs"), Exclusive)],
+    );
     let suffix = char::from_digit(seed, 10).expect("digit");
     let h_char = char::from_digit(seed + 2, 10).expect("digit");
     c.base.commit = CommitId::new(suffix.to_string().repeat(40)).expect("base");

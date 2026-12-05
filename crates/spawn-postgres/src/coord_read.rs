@@ -629,7 +629,10 @@ impl PostgresStore {
     /// Read the [`TaskSigningContext`] for `task` in one `REPEATABLE READ`
     /// read-only snapshot so `integrate` and `spawn task accept` can sign
     /// an independent Ed25519 attestation over its contract, handoff, and D6 trees.
-    pub fn task_signing_context(&self, task: i64) -> Result<Option<TaskSigningContext>, StoreError> {
+    pub fn task_signing_context(
+        &self,
+        task: i64,
+    ) -> Result<Option<TaskSigningContext>, StoreError> {
         let mut client = self.lock();
         let mut tx = client
             .build_transaction()
@@ -714,7 +717,10 @@ fn read_task_base_tx(
         .map_err(|error| StoreError::Backend(format!("task {task}'s contract: {error}")))?;
     held.check(task).map_err(StoreError::Backend)?;
     let task_row = tx
-        .query_opt("select agent_id, revisions from mission_tasks where id = $1", &[&task])
+        .query_opt(
+            "select agent_id, revisions from mission_tasks where id = $1",
+            &[&task],
+        )
         .map_err(|error| crate::backend(&error))?
         .ok_or_else(|| StoreError::Backend(format!("task {task} has no row in mission_tasks")))?;
     let producer: String = task_row.get(0);
@@ -740,18 +746,19 @@ fn read_task_base_tx(
         )));
     }
     let base_snap_str = held.contract.base.snapshot.to_string();
-    let base_snap = read_snapshot_tx(tx, SNAPSHOT_BY_ID, &base_snap_str, "base")?.ok_or_else(|| {
-        StoreError::Backend(format!(
-            "task {task}'s base snapshot {base_snap_str} has no D6 snapshot"
-        ))
-    })?;
-    let handoff_snap = read_snapshot_tx(tx, SNAPSHOT_BY_OID, handoff.commit.as_str(), "handoff")?
-        .ok_or_else(|| {
+    let base_snap =
+        read_snapshot_tx(tx, SNAPSHOT_BY_ID, &base_snap_str, "base")?.ok_or_else(|| {
             StoreError::Backend(format!(
-                "task {task}'s handoff commit {} has no D6 snapshot",
-                handoff.commit.as_str()
+                "task {task}'s base snapshot {base_snap_str} has no D6 snapshot"
             ))
         })?;
+    let handoff_snap = read_snapshot_tx(tx, SNAPSHOT_BY_OID, handoff.commit.as_str(), "handoff")?
+        .ok_or_else(|| {
+        StoreError::Backend(format!(
+            "task {task}'s handoff commit {} has no D6 snapshot",
+            handoff.commit.as_str()
+        ))
+    })?;
     Ok(Some(TaskBaseTx {
         revisions,
         held,
@@ -800,7 +807,8 @@ fn resolve_gate_acceptance_tx(
     let Ok(verifier_digest) = vd_str.parse::<Sha256>() else {
         return Ok(None);
     };
-    let Some(result_snap) = read_snapshot_tx(tx, SNAPSHOT_BY_OID, candidate_commit.as_str(), "result")?
+    let Some(result_snap) =
+        read_snapshot_tx(tx, SNAPSHOT_BY_OID, candidate_commit.as_str(), "result")?
     else {
         return Err(StoreError::Backend(format!(
             "task {}'s gated candidate {} has no D6 snapshot",

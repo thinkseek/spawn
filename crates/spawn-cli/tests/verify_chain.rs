@@ -59,7 +59,10 @@ fn write_trust_anchors(gate_identity: &str, key: &SigningKey) -> ScratchFile {
     )
 }
 
-fn build_signed_bundle(source_text: &str, key: &SigningKey) -> (ChainBundle, TaskContract, ChainLink) {
+fn build_signed_bundle(
+    source_text: &str,
+    key: &SigningKey,
+) -> (ChainBundle, TaskContract, ChainLink) {
     let base = BaseRef {
         commit: CommitId::new("0000000000000000000000000000000000000001").expect("base commit"),
         snapshot: Sha256::of(b"snap-0"),

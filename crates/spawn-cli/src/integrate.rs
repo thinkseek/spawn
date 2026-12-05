@@ -6825,7 +6825,8 @@ impl Judge {
                 record_value["head_inputs"] = head;
             }
             if verdict == "accepted" {
-                let mut prepared = judging::named(&bound(&record_value)).into_owned();
+                let mut prepared =
+                    judging::named(&crate::integrate::bound(&record_value)).into_owned();
                 attach_gate_attestation(
                     store,
                     repo.d6_workspace().store().as_ref(),
