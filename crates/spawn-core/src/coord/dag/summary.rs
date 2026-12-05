@@ -40,7 +40,9 @@ fn write_branch<'a>(
         "{prefix}{} layer={} status={status} attempts={attempts}",
         node.id, node.layer
     );
-    let kids = children.get(node.id.as_str()).map_or(&[], Vec::as_slice);
+    let kids = children
+        .get(node.id.as_str())
+        .map_or(&[][..], Vec::as_slice);
     let last = kids.len().saturating_sub(1);
     for (index, child) in kids.iter().enumerate() {
         let (branch, next) = if index == last {
