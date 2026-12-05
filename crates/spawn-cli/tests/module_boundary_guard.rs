@@ -1064,20 +1064,18 @@ fn parse_workspace_members(root_toml: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        if !in_members {
-            if let Some(after) = line.strip_prefix("members")
-                && let Some(eq_after) = after.trim_start().strip_prefix('=')
-            {
-                in_members = true;
-                collected.push_str(eq_after);
-                if eq_after.contains(']') {
-                    break;
-                }
-            }
-        } else {
+        if in_members {
             collected.push(' ');
             collected.push_str(line);
             if line.contains(']') {
+                break;
+            }
+        } else if let Some(after) = line.strip_prefix("members")
+            && let Some(eq_after) = after.trim_start().strip_prefix('=')
+        {
+            in_members = true;
+            collected.push_str(eq_after);
+            if eq_after.contains(']') {
                 break;
             }
         }

@@ -413,9 +413,10 @@ mod tests {
         let bundle = build_bundle(&[e1], &[Vec::new()], None).expect("build unverified bundle");
         let violations = verify_chain(&bundle).expect_err("verify_chain must refuse Unverified");
         assert!(
-            violations
-                .iter()
-                .any(|v| matches!(v, ChainViolation::UnverifiedLink { index: 0 })),
+            violations.iter().any(|v| matches!(
+                v,
+                ChainViolation::MissingIndependentVerification { index: 0 }
+            )),
             "{violations:?}"
         );
     }
