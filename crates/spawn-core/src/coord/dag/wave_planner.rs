@@ -71,12 +71,12 @@ fn pack_waves(by_id: &BTreeMap<&str, &NodeSpec>) -> Result<Vec<PlannedWave>, Dag
             "an acyclic plan always has a ready node"
         );
         for id in &placed {
-            remaining.remove(id.as_str());
-            completed.insert(id.as_str());
+            remaining.remove(*id);
+            completed.insert(*id);
         }
         waves.push(PlannedWave {
             wave,
-            nodes: placed,
+            nodes: placed.into_iter().map(str::to_owned).collect(),
         });
         wave += 1;
     }
@@ -84,10 +84,13 @@ fn pack_waves(by_id: &BTreeMap<&str, &NodeSpec>) -> Result<Vec<PlannedWave>, Dag
 }
 
 /// Ids that may run now, in ascending id order, with no lease collision.
-fn fill_wave(
-    remaining: &BTreeMap<&str, &NodeSpec>,
+///
+/// Each id borrows that node's own `id`, which outlives the wave. Borrowing
+/// the temporary `Vec<String>` would die when the wave takes ownership of it.
+fn fill_wave<'a>(
+    remaining: &BTreeMap<&str, &'a NodeSpec>,
     completed: &BTreeSet<&str>,
-) -> Result<Vec<String>, DagError> {
+) -> Result<Vec<&'a str>, DagError> {
     let mut placed: Vec<&NodeSpec> = Vec::new();
     for candidate in remaining.values() {
         if !is_ready(candidate, completed) || collides(candidate, &placed)? {
@@ -95,7 +98,7 @@ fn fill_wave(
         }
         placed.push(*candidate);
     }
-    Ok(placed.iter().map(|node| node.id.clone()).collect())
+    Ok(placed.iter().map(|node| node.id.as_str()).collect())
 }
 
 /// Whether every parent and dependency of `node` is already done.
