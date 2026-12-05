@@ -57,6 +57,56 @@
 # planting .g2.. .g12 as occupied leaves .g13 free and a real `ctl build`
 # publishes <base>.g13 instead of dying with the old hardcoded cap.
 #
+# R7 multi-arch gate slots: build accepts --gate-linux-x86_64/
+# --gate-linux-aarch64 flags (interspersed with the 3..5 positionals and as
+# --flag=value) naming strict regular non-symlink executables installed at
+# bin/spawn-gate-linux-<arch> alongside the legacy fifth-positional
+# bin/spawn-gate (all mode 0555, byte-identical, executable). A first build
+# of a fresh commit lands at the plain primary carrying every supplied slot;
+# activate/verify/list report all slot SHA-256s and the list TSV keeps four
+# tab fields. Legacy-only requests keep the exact <commit>-<legacy-sha8>
+# naming and wording; any platform flag switches the generation suffix to an
+# 8-hex fingerprint of a versioned descriptor of the whole requested gate set,
+# so a legacy-only and a dual-arch build of one commit get distinct
+# generations, a one-arch generation is never reused for a full three-slot
+# request (the missing arch is published as a new content-addressed
+# generation while the old primary stays intact), identical requests reuse
+# idempotently, bad flag paths/modes/symlinks/unknown options/missing values
+# are refused before any temp dir, and verify fails closed naming a
+# symlinked platform slot.
+#
+# R8 regressions (Codex CR round 1, P1 #3/#4): the update dispatch captures
+# build's stdout in `built=$(build ...)`, a context in which bash clears
+# errexit for the build body, so every install / .controller write / chmod /
+# rename now has an explicit `|| die`, the update call site guards a failed or
+# empty build, and BEFORE mv -T each requested slot is re-verified as a
+# regular non-symlink executable read-only (mode has no write bits, has exec
+# bits) file whose SHA-256 equals the validated source. PATH shims simulate
+# a failing slot install and a wrong-byte install; both must abort update
+# with no pointer, no generation and no staging temp. P1 #4: a git archive
+# that supplies a symlinked or non-directory bin (a symlink to a directory
+# would let mkdir -p and the slot installs write THROUGH the staging tree to
+# an outside target), or any archive-supplied bin/spawn-gate{,-linux-*}
+# slot path (regular or symlink), is rejected before any install; the
+# symlinked-bin case additionally proves no bytes escape to the symlink
+# target. A clean all-three-slot update still succeeds and activates.
+#
+# R9 regressions (round-2 review, P1 #4 + P2 #5): the gate verification
+# loop moves EARLY — immediately after the slot installs and a per-slot
+# `chmod a-w`, BEFORE the .controller/.deps staging markers are written and
+# before the whole-tree a-w pass — with the new
+# "early gate verification failed for <rel> before writing staging markers"
+# phrase; a sha256sum PATH shim proves the marker is absent when the staged
+# slot is hashed and that a forced digest mismatch aborts before any marker
+# write/rename. The archive-marker hole is closed by rejecting any
+# archive-supplied .controller/.deps entry (symlink or otherwise) before the
+# marker writes can redirect them outside staging (both-markers and
+# single-marker arms with outside sentinels). Finally write_pin is guarded
+# (mkdir/printf failures return 1) and all three call sites propagate it:
+# replacing $dir/.pins with a regular file after a good build+activate+update
+# makes both build and update fail with empty stdout and pin/build
+# diagnostics while the live symlink and the blocker file are unchanged.
+#
 # TEST_CONTROLLER_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
 
@@ -1184,6 +1234,756 @@ check "R6#2 the planted .g12 occupant is untouched" [ -d "$r6g13_base.g12" ]
 check "R6#2 the planted .g2 occupant is untouched" [ -d "$r6g13_base.g2" ]
 check "R6#2 no allocation-cap failure is logged" \
   bash -c '! grep -q "cannot allocate a free generation name" "$1"' _ "$scratch/r6-g13-build"
+
+# --- R7: per-arch gate slots (--gate-linux-x86_64 / --gate-linux-aarch64).
+#     Three distinct executable fixture gates stand in for the pinned
+#     legacy host-native asset and the two closed platform slots. The arm
+#     fixture is a POSIX shell script too (controller.sh never parses ELF;
+#     the Rust pack side owns the header/OS assertions), so all three slots
+#     can be executed here and prove their installed bytes.
+echo "== R7: dual-arch gate slots, composite fingerprints, per-slot reuse"
+r7src=$scratch/r7src
+git init -q "$r7src"
+r7commit() { # r7commit <label> -> full commit sha on stdout
+  mkdir -p "$r7src/rsi/scenarios"
+  echo "$1" >"$r7src/rsi/scenarios/which"
+  git -C "$r7src" add -A
+  git -C "$r7src" -c user.name=t -c user.email=t@t commit -q -m "$1"
+  git -C "$r7src" rev-parse HEAD
+}
+r7git=$r7src/.git
+R7A=$(r7commit R7-A)
+
+r7legacy=$scratch/r7-legacy-gate
+r7x86=$scratch/r7-x86-gate
+r7arm=$scratch/r7-arm-gate
+printf '#!/bin/sh\nprintf "r7-legacy-marker\\n"\n' >"$r7legacy"
+printf '#!/bin/sh\nprintf "r7-x86-marker\\n"\n' >"$r7x86"
+printf '#!/bin/sh\nprintf "r7-arm-marker\\n"\n' >"$r7arm"
+chmod 0755 "$r7legacy" "$r7x86" "$r7arm"
+r7_leg_sha=$(sha256sum "$r7legacy" | awk '{ print $1 }')
+r7_x86_sha=$(sha256sum "$r7x86" | awk '{ print $1 }')
+r7_arm_sha=$(sha256sum "$r7arm" | awk '{ print $1 }')
+r7_leg8=${r7_leg_sha:0:8}
+# The expected composite suffix, computed with the same versioned descriptor
+# gate_request_fingerprint hashes (label<TAB>slot<TAB>size<TAB>sha lines).
+r7_full8=$(
+  {
+    printf 'spawn-controller-gate-set-v1\n'
+    printf 'legacy\tbin/spawn-gate\t%s\t%s\n' "$(stat -c %s "$r7legacy")" "$r7_leg_sha"
+    printf 'x86_64\tbin/spawn-gate-linux-x86_64\t%s\t%s\n' "$(stat -c %s "$r7x86")" "$r7_x86_sha"
+    printf 'aarch64\tbin/spawn-gate-linux-aarch64\t%s\t%s\n' "$(stat -c %s "$r7arm")" "$r7_arm_sha"
+  } | sha256sum | awk '{ print substr($1,1,8) }'
+)
+check "R7 the three fixture gates have distinct sha256 prefixes" \
+  bash -c 'a=$1; b=$2; c=$3; [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ]' \
+  _ "$r7_leg8" "${r7_x86_sha:0:8}" "${r7_arm_sha:0:8}"
+check "R7 the composite fingerprint differs from the legacy-only sha8" \
+  [ "$r7_full8" != "$r7_leg8" ]
+
+# R7.1: a first dual-arch build of a fresh name lands at the plain primary
+# carrying all three slots. One flag uses the space form, the other the
+# --flag=value form; both sit after the positionals here (R7.2 covers flags
+# before the positionals).
+r7dual_primary=$dir/r7dual-$R7A
+set +e
+r7dual_out=$(ctl build r7dual "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64="$r7arm" \
+  2>"$scratch/r7-dual-build")
+r7dual_st=$?
+set -e
+check "R7.1 dual-arch build rc0" [ "$r7dual_st" -eq 0 ]
+check "R7.1 first gated build of a fresh commit publishes the plain primary" \
+  [ "$r7dual_out" = "$r7dual_primary" ]
+for r7slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R7.1 slot $r7slot is a strict regular executable with mode 0555" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r7dual_primary/bin/$r7slot"
+done
+check "R7.1 legacy slot bytes match the source" cmp -s "$r7legacy" "$r7dual_primary/bin/spawn-gate"
+check "R7.1 x86_64 slot bytes match the source" cmp -s "$r7x86" "$r7dual_primary/bin/spawn-gate-linux-x86_64"
+check "R7.1 aarch64 slot bytes match the source" cmp -s "$r7arm" "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+check "R7.1 legacy slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-legacy-marker' _ "$r7dual_primary/bin/spawn-gate"
+check "R7.1 x86_64 slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-x86-marker' _ "$r7dual_primary/bin/spawn-gate-linux-x86_64"
+check "R7.1 aarch64 slot executes its own marker" \
+  bash -c '"$1" | grep -q r7-arm-marker' _ "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+check "R7.1 build log records the legacy slot install" \
+  grep -q "installed bin/spawn-gate from $r7legacy" "$scratch/r7-dual-build"
+check "R7.1 build log records the x86_64 slot install" \
+  grep -q "installed bin/spawn-gate-linux-x86_64 from $r7x86" "$scratch/r7-dual-build"
+check "R7.1 build log records the aarch64 slot install" \
+  grep -q "installed bin/spawn-gate-linux-aarch64 from $r7arm" "$scratch/r7-dual-build"
+
+set +e
+ctl activate r7dual "$r7dual_primary" >"$scratch/r7-dual-activate.out" 2>"$scratch/r7-dual-activate.err"
+r7activate_st=$?
+set -e
+check "R7.1 activate the dual-arch primary rc0" [ "$r7activate_st" -eq 0 ]
+check "R7.1 the active pointer names the dual primary" \
+  [ "$(readlink "$dir/r7dual" 2>/dev/null)" = "r7dual-$R7A" ]
+
+set +e
+ctl verify r7dual >"$scratch/r7-dual-verify.out" 2>"$scratch/r7-dual-verify.err"
+r7verify_st=$?
+set -e
+check "R7.1 verify rc0 on the dual-arch active generation" [ "$r7verify_st" -eq 0 ]
+check "R7.1 verify reports the legacy full SHA-256" \
+  grep -q "gate-sha256=$r7_leg_sha" "$scratch/r7-dual-verify.out"
+check "R7.1 verify reports the linux-x86_64 full SHA-256" \
+  grep -q "gate-linux-x86_64-sha256=$r7_x86_sha" "$scratch/r7-dual-verify.out"
+check "R7.1 verify reports the linux-aarch64 full SHA-256" \
+  grep -q "gate-linux-aarch64-sha256=$r7_arm_sha" "$scratch/r7-dual-verify.out"
+
+set +e
+ctl list r7dual >"$scratch/r7-dual-list.out" 2>"$scratch/r7-dual-list.err"
+r7list_st=$?
+set -e
+check "R7.1 list rc0" [ "$r7list_st" -eq 0 ]
+check "R7.1 list keeps the legacy sha16 in field 4" \
+  grep -q "gate=${r7_leg_sha:0:16};" "$scratch/r7-dual-list.out"
+check "R7.1 list appends the x86_64 sha16 summary" \
+  grep -q "x86_64=${r7_x86_sha:0:16}" "$scratch/r7-dual-list.out"
+check "R7.1 list appends the aarch64 sha16 summary" \
+  grep -q "aarch64=${r7_arm_sha:0:16}" "$scratch/r7-dual-list.out"
+check "R7.1 list keeps exactly four tab-separated fields per line" \
+  awk -F '\t' 'NF != 4 { bad=1 } END { exit bad+0 }' "$scratch/r7-dual-list.out"
+
+# R7.1 idempotency: the identical dual request reuses the active primary via
+# the current-link survivor preference and never mutates the generation.
+r7dual_mt_before=$(stat -c '%Y:%y' "$r7dual_primary")
+set +e
+r7dual_reout=$(ctl build r7dual "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-dual-rebuild")
+r7dual_rest=$?
+set -e
+r7dual_mt_after=$(stat -c '%Y:%y' "$r7dual_primary")
+check "R7.1 identical dual rebuild rc0" [ "$r7dual_rest" -eq 0 ]
+check "R7.1 identical dual rebuild reuses the same primary path" \
+  [ "$r7dual_reout" = "$r7dual_primary" ]
+check "R7.1 identical dual rebuild logs the gate-set reuse message" \
+  grep -q "already built with the supplied gate set" "$scratch/r7-dual-rebuild"
+check "R7.1 reuse does not mutate the published generation" \
+  [ "$r7dual_mt_before" = "$r7dual_mt_after" ]
+
+# R7.2 parser coverage: a platform flag BEFORE the controller name and the
+# --flag=value form after the positionals both parse and build all slots.
+r7parse_primary=$dir/r7parse-$R7A
+set +e
+r7parse_out=$(ctl build --gate-linux-x86_64 "$r7x86" r7parse "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64="$r7arm" 2>"$scratch/r7-parse-build")
+r7parse_st=$?
+set -e
+check "R7.2 flags interspersed before/after positionals parse and build rc0" \
+  [ "$r7parse_st" -eq 0 ]
+check "R7.2 interspersed build publishes the r7parse primary" \
+  [ "$r7parse_out" = "$r7parse_primary" ]
+check "R7.2 interspersed build installs all three strict slots" \
+  bash -c 'd="$1"; [ ! -L "$d/bin/spawn-gate" ] && [ -x "$d/bin/spawn-gate" ] && [ ! -L "$d/bin/spawn-gate-linux-x86_64" ] && [ -x "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -L "$d/bin/spawn-gate-linux-aarch64" ] && [ -x "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7parse_primary"
+
+# R7.3 the legacy-only form keeps the historical plain-primary first build
+# and the exact legacy sha8 suffix contract; a later dual request of the
+# SAME commit must publish a DISTINCT composite generation and leave the
+# legacy-only primary (with only its one slot) intact.
+r7single_primary=$dir/r7single-$R7A
+set +e
+r7single_out=$(ctl build r7single "$r7git" "$R7A" "" "$r7legacy" \
+  2>"$scratch/r7-single-legacy")
+r7single_st=$?
+set -e
+check "R7.3 legacy-only first build rc0" [ "$r7single_st" -eq 0 ]
+check "R7.3 legacy-only first build lands at the plain primary" \
+  [ "$r7single_out" = "$r7single_primary" ]
+check "R7.3 legacy-only primary carries the legacy slot and no platform slots" \
+  bash -c 'd="$1"; [ -f "$d/bin/spawn-gate" ] && [ ! -e "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -e "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7single_primary"
+r7single_dual=$dir/r7single-$R7A-$r7_full8
+set +e
+r7single_dual_out=$(ctl build r7single "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-single-dual")
+r7single_dual_st=$?
+set -e
+check "R7.3 same-commit dual rebuild rc0" [ "$r7single_dual_st" -eq 0 ]
+check "R7.3 dual rebuild publishes the composite-fingerprint generation" \
+  [ "$r7single_dual_out" = "$r7single_dual" ]
+check "R7.3 composite generation basename matches the 8-hex suffix contract" \
+  bash -c '[[ "$1" =~ ^r7single-'"$R7A"'-[0-9a-f]{8}$ ]]' _ "${r7single_dual##*/}"
+check "R7.3 the fresh-generation log names the composite target" \
+  grep -q "publishing fresh generation ${r7single_dual##*/}" "$scratch/r7-single-dual"
+for r7slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R7.3 composite generation slot $r7slot is strict mode 0555" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r7single_dual/bin/$r7slot"
+done
+check "R7.3 composite legacy bytes match" cmp -s "$r7legacy" "$r7single_dual/bin/spawn-gate"
+check "R7.3 composite x86_64 bytes match" cmp -s "$r7x86" "$r7single_dual/bin/spawn-gate-linux-x86_64"
+check "R7.3 composite aarch64 bytes match" cmp -s "$r7arm" "$r7single_dual/bin/spawn-gate-linux-aarch64"
+check "R7.3 the old legacy-only primary still has only the legacy slot" \
+  bash -c 'd="$1"; [ -f "$d/bin/spawn-gate" ] && [ ! -e "$d/bin/spawn-gate-linux-x86_64" ] && [ ! -e "$d/bin/spawn-gate-linux-aarch64" ]' \
+  _ "$r7single_primary"
+check "R7.3 the old legacy-only primary bytes are unchanged" \
+  cmp -s "$r7legacy" "$r7single_primary/bin/spawn-gate"
+check "R7.3 the old legacy-only primary stays read-only" \
+  [ "$(find "$r7single_primary" -maxdepth 0 -perm /0222 -print 2>/dev/null | wc -l)" -eq 0 ]
+
+# R7.4 a one-arch generation must never be reused for a full three-slot
+# request: the missing arm slot forces a new content-addressed generation,
+# and the old two-slot primary is left without the arm slot.
+r7miss_primary=$dir/r7miss-$R7A
+set +e
+ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" --gate-linux-x86_64 "$r7x86" \
+  2>"$scratch/r7-miss-2slot"
+r7miss1_st=$?
+set -e
+check "R7.4 legacy+x86 only build rc0" [ "$r7miss1_st" -eq 0 ]
+check "R7.4 two-slot first build lands at the plain primary" \
+  [ -f "$r7miss_primary/bin/spawn-gate" ] && \
+  [ -f "$r7miss_primary/bin/spawn-gate-linux-x86_64" ] && \
+  [ ! -e "$r7miss_primary/bin/spawn-gate-linux-aarch64" ]
+r7miss_full=$dir/r7miss-$R7A-$r7_full8
+set +e
+r7miss_full_out=$(ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-miss-full")
+r7miss2_st=$?
+set -e
+check "R7.4 full three-slot rebuild after a two-slot primary rc0" [ "$r7miss2_st" -eq 0 ]
+check "R7.4 the missing-arch request publishes the composite generation" \
+  [ "$r7miss_full_out" = "$r7miss_full" ]
+check "R7.4 the new composite generation carries the arm slot bytes" \
+  cmp -s "$r7arm" "$r7miss_full/bin/spawn-gate-linux-aarch64"
+check "R7.4 the old two-slot primary still lacks the arm slot" \
+  [ ! -e "$r7miss_primary/bin/spawn-gate-linux-aarch64" ]
+set +e
+r7miss_re_out=$(ctl build r7miss "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7x86" --gate-linux-aarch64 "$r7arm" \
+  2>"$scratch/r7-miss-reuse")
+r7miss_re_st=$?
+set -e
+check "R7.4 identical full request rebuild rc0" [ "$r7miss_re_st" -eq 0 ]
+check "R7.4 identical full request reuses the composite generation" \
+  [ "$r7miss_re_out" = "$r7miss_full" ]
+check "R7.4 the reuse logs the gate-set message" \
+  grep -q "already built with the supplied gate set" "$scratch/r7-miss-reuse"
+
+# R7.5 refusals: parser and strict-source validation run before valid_name's
+# controller work, the lock, a temp dir or any archive extraction.
+r7mode644=$scratch/r7-x86-gate-0644
+printf 'not executable\n' >"$r7mode644"
+chmod 0644 "$r7mode644"
+r7armsym=$scratch/r7-arm-gate-symlink
+ln -s "$r7arm" "$r7armsym"
+
+set +e
+ctl build r7badval "$r7git" "$R7A" "" "$r7legacy" --gate-linux-x86_64 \
+  2>"$scratch/r7-bad-val"
+r7badval_st=$?
+set -e
+check "R7.5 --gate-linux-x86_64 without a value is refused" [ "$r7badval_st" -ne 0 ]
+check "R7.5 missing flag value diagnostic names the flag" \
+  grep -q "requires a path" "$scratch/r7-bad-val"
+
+set +e
+ctl build r7badopt "$r7git" "$R7A" "" "$r7legacy" --bogus-gate-flag \
+  2>"$scratch/r7-bad-opt"
+r7badopt_st=$?
+set -e
+check "R7.5 an unknown build option is refused" [ "$r7badopt_st" -ne 0 ]
+check "R7.5 unknown option diagnostic names the option" \
+  grep -q "unknown build/update option: --bogus-gate-flag" "$scratch/r7-bad-opt"
+
+set +e
+ctl build r7badarm "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64 "$scratch/r7-no-such-arm-gate" \
+  2>"$scratch/r7-bad-arm-missing"
+r7badarm_st=$?
+set -e
+check "R7.5 a missing --gate-linux-aarch64 path is refused" [ "$r7badarm_st" -ne 0 ]
+check "R7.5 missing arm refusal names the flag and regular-executable rule" \
+  grep -q -- "--gate-linux-aarch64 path .* is not a regular executable file" "$scratch/r7-bad-arm-missing"
+
+set +e
+ctl build r7badmode "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-x86_64 "$r7mode644" \
+  2>"$scratch/r7-bad-x86-mode"
+r7badmode_st=$?
+set -e
+check "R7.5 a 0644 --gate-linux-x86_64 source is refused" [ "$r7badmode_st" -ne 0 ]
+check "R7.5 0644 flag refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/r7-bad-x86-mode"
+
+set +e
+ctl build r7badsym "$r7git" "$R7A" "" "$r7legacy" \
+  --gate-linux-aarch64 "$r7armsym" \
+  2>"$scratch/r7-bad-arm-symlink"
+r7badsym_st=$?
+set -e
+check "R7.5 a symlink --gate-linux-aarch64 source is refused" [ "$r7badsym_st" -ne 0 ]
+check "R7.5 symlink flag refusal names the regular-executable requirement" \
+  grep -q "regular executable file" "$scratch/r7-bad-arm-symlink"
+for r7badname in r7badval r7badopt r7badarm r7badmode r7badsym; do
+  check "R7.5 refusal of $r7badname leaves no controller directory" \
+    [ ! -e "$dir/$r7badname-$R7A" ]
+  check "R7.5 refusal of $r7badname leaves no staging temp directory" \
+    [ -z "$(find "$dir" -maxdepth 1 -name ".$r7badname-$R7A.tmp.*" -print -quit)" ]
+done
+
+# R7.6 fail-closed verification of a tampered slot: replace the active dual
+# generation's arm slot with a symlink. list summarizes it as `symlink` and
+# verify exits non-zero naming the exact slot (the generation is left
+# tampered for the trap's scratch cleanup).
+chmod -R u+w "$r7dual_primary"
+rm -f -- "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+ln -s /etc/hosts "$r7dual_primary/bin/spawn-gate-linux-aarch64"
+set +e
+ctl list r7dual >"$scratch/r7-dual-list-tampered.out" 2>&1
+r7list_tamper_st=$?
+ctl verify r7dual >"$scratch/r7-dual-verify-bad.out" 2>"$scratch/r7-dual-verify-bad.err"
+r7verify_bad_st=$?
+set -e
+check "R7.6 list still rc0 with a tampered slot" [ "$r7list_tamper_st" -eq 0 ]
+check "R7.6 list marks the swapped arm slot as symlink" \
+  grep -q "aarch64=symlink" "$scratch/r7-dual-list-tampered.out"
+check "R7.6 verify fails on the symlinked platform slot" [ "$r7verify_bad_st" -ne 0 ]
+check "R7.6 verify failure names bin/spawn-gate-linux-aarch64" \
+  grep -q "bin/spawn-gate-linux-aarch64 is not a regular non-symlink executable" \
+    "$scratch/r7-dual-verify-bad.err"
+
+# --- R8: Codex CR round 1 P1 #3 (explicit failure propagation + pre-rename
+#     SHA/mode verification) and P1 #4 (staging escape through an
+#     archive-supplied symlinked/non-directory bin or pre-existing slots). ---
+echo "== R8: CR1 P1#3/P1#4 propagation, pre-rename verification, staging escape"
+r8root=$scratch/r8
+mkdir -p "$r8root"
+
+# Three strict executable fixture gates (POSIX shell scripts stand in for the
+# pinned release assets; controller.sh never parses ELF itself).
+r8g0=$r8root/g0-legacy
+r8g1=$r8root/g1-x86
+r8g2=$r8root/g2-arm
+printf '#!/bin/sh\nprintf "r8-legacy-good\\n"\n' >"$r8g0"
+printf '#!/bin/sh\nprintf "r8-x86-good\\n"\n' >"$r8g1"
+printf '#!/bin/sh\nprintf "r8-arm-good\\n"\n' >"$r8g2"
+chmod 0755 "$r8g0" "$r8g1" "$r8g2"
+
+r8_git_init() { # r8_git_init <dir> -> prints the new repo's .git path
+  local d=$1
+  mkdir -p "$d"
+  git init -q "$d"
+  printf '%s\n' "$d/.git"
+}
+r8_commit() { # r8_commit <repo-dir> <message> -> full commit sha
+  local d=$1 msg=$2
+  git -C "$d" add -A
+  git -C "$d" -c user.name=t -c user.email=t@t commit -q -m "$msg"
+  git -C "$d" rev-parse HEAD
+}
+
+# A clean commit with no root pnpm-lock.yaml (update then skips the deps
+# step) for the positive control and the PATH-shim failure cases.
+r8oksrc=$r8root/oksrc
+r8okgit=$(r8_git_init "$r8oksrc")
+mkdir -p "$r8oksrc/rsi/scenarios"
+echo R8OK >"$r8oksrc/rsi/scenarios/which"
+R8OK=$(r8_commit "$r8oksrc" R8-OK)
+
+# R8.4a (P1 #4): the archive carries `bin` as a symlink to a directory
+# OUTSIDE the staging tree. The old `mkdir -p "$tmp/bin"` accepted the link
+# and the slot installs wrote through it into the escape target.
+r8symsrc=$r8root/symsrc
+r8escape=$r8root/escape-bin
+mkdir -p "$r8escape"
+r8symgit=$(r8_git_init "$r8symsrc")
+ln -s "$r8escape" "$r8symsrc/bin"
+R8SYM=$(r8_commit "$r8symsrc" R8-sym-bin)
+set +e
+ctl update r8symbin "$r8symgit" "$R8SYM" "" "$r8g0" \
+  2>"$scratch/r8-symbin.err"
+r8sym_st=$?
+set -e
+check "R8#4a update with an archive symlink at bin fails rc!=0" [ "$r8sym_st" -ne 0 ]
+check "R8#4a diagnostic rejects the symlinked bin" \
+  grep -q "supplies bin as a symbolic link" "$scratch/r8-symbin.err"
+check "R8#4a diagnostic names the symlink target" \
+  grep -Fq "$r8escape" "$scratch/r8-symbin.err"
+check "R8#4a the update call-site guard reports the failed build" \
+  grep -q "controller update: build failed for r8symbin" "$scratch/r8-symbin.err"
+check "R8#4a no primary generation is published" \
+  [ ! -e "$dir/r8symbin-$R8SYM" ]
+check "R8#4a no active pointer is created" [ ! -e "$dir/r8symbin" ]
+check "R8#4a no staging temp directory survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8symbin-$R8SYM.tmp.*" -print -quit)" ]
+check "R8#4a no gate bytes escape through the symlink target" \
+  [ ! -e "$r8escape/spawn-gate" ]
+
+# R8.4b (P1 #4): the archive itself supplies the exact legacy slot path as
+# a regular file; the pre-install archive-slot guard rejects it.
+r8slotregsrc=$r8root/slotregsrc
+r8slotreggit=$(r8_git_init "$r8slotregsrc")
+mkdir -p "$r8slotregsrc/bin"
+printf 'archived-legacy-slot-bytes\n' >"$r8slotregsrc/bin/spawn-gate"
+R8SLOTREG=$(r8_commit "$r8slotregsrc" R8-slot-regular)
+set +e
+ctl build r8slotreg "$r8slotreggit" "$R8SLOTREG" "" "$r8g0" \
+  2>"$scratch/r8-slotreg.err"
+r8slotreg_st=$?
+set -e
+check "R8#4b an archive-supplied regular bin/spawn-gate is rejected rc!=0" \
+  [ "$r8slotreg_st" -ne 0 ]
+check "R8#4b diagnostic names the pre-existing slot" \
+  grep -q "already supplies bin/spawn-gate in the archive" "$scratch/r8-slotreg.err"
+check "R8#4b no generation is published" [ ! -e "$dir/r8slotreg-$R8SLOTREG" ]
+check "R8#4b no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8slotreg-$R8SLOTREG.tmp.*" -print -quit)" ]
+
+# R8.4c (P1 #4): the archive supplies a NAMED slot as a symlink to a file
+# outside staging; the guard rejects it and the external target stays intact.
+r8slotsymsrc=$r8root/slotsymsrc
+r8archarmtarget=$r8root/r8-arch-arm-target
+printf 'archived-arm-target-bytes\n' >"$r8archarmtarget"
+r8slotsymgit=$(r8_git_init "$r8slotsymsrc")
+mkdir -p "$r8slotsymsrc/bin"
+ln -s "$r8archarmtarget" "$r8slotsymsrc/bin/spawn-gate-linux-aarch64"
+R8SLOTSYM=$(r8_commit "$r8slotsymsrc" R8-slot-symlink)
+set +e
+ctl build r8slotsym "$r8slotsymgit" "$R8SLOTSYM" "" "$r8g0" \
+  --gate-linux-aarch64 "$r8g2" 2>"$scratch/r8-slotsym.err"
+r8slotsym_st=$?
+set -e
+check "R8#4c an archive-supplied symlinked named slot is rejected rc!=0" \
+  [ "$r8slotsym_st" -ne 0 ]
+check "R8#4c diagnostic names the archived named slot" \
+  grep -q "already supplies bin/spawn-gate-linux-aarch64 in the archive" "$scratch/r8-slotsym.err"
+check "R8#4c the symlink target file outside staging is untouched" \
+  [ "$(cat "$r8archarmtarget")" = "archived-arm-target-bytes" ]
+check "R8#4c no generation is published" [ ! -e "$dir/r8slotsym-$R8SLOTSYM" ]
+check "R8#4c no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8slotsym-$R8SLOTSYM.tmp.*" -print -quit)" ]
+
+# R8.4d (P1 #4): `bin` itself is a regular file in the archive.
+r8binfilesrc=$r8root/binfilesrc
+r8binfilegit=$(r8_git_init "$r8binfilesrc")
+printf 'i-am-a-regular-file-at-bin\n' >"$r8binfilesrc/bin"
+R8BINFILE=$(r8_commit "$r8binfilesrc" R8-bin-file)
+set +e
+ctl build r8binfile "$r8binfilegit" "$R8BINFILE" "" "$r8g0" \
+  2>"$scratch/r8-binfile.err"
+r8binfile_st=$?
+set -e
+check "R8#4d an archive with a non-directory bin is rejected rc!=0" \
+  [ "$r8binfile_st" -ne 0 ]
+check "R8#4d diagnostic says bin is a non-directory" \
+  grep -q "supplies bin as a non-directory" "$scratch/r8-binfile.err"
+check "R8#4d no generation is published" [ ! -e "$dir/r8binfile-$R8BINFILE" ]
+
+# R8.3a (P1 #3): a PATH shim makes the x86_64 named-slot install fail. In
+# the `built=$(build ...)` context bash clears errexit for the build body;
+# the explicit `install ... || die` plus the update call-site guard must
+# propagate the failure and activate nothing.
+r8failshim=$r8root/fail-install-shim
+mkdir -p "$r8failshim"
+real_install=$(command -v install)
+cat >"$r8failshim/install" <<SH
+#!/bin/bash
+# R8#3a test double: fail the x86_64 named slot install; pass every other
+# install invocation through to the real coreutils install.
+for a in "\$@"; do
+  case "\$a" in
+    *spawn-gate-linux-x86_64)
+      echo "install-shim: simulated x86_64 slot install failure" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$real_install" "\$@"
+SH
+chmod +x "$r8failshim/install"
+set +e
+PATH="$r8failshim:$PATH" bash "$script" update r8failinst "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  2>"$scratch/r8-failinst.err"
+r8failinst_st=$?
+set -e
+check "R8#3a update with a failing slot install fails rc!=0" [ "$r8failinst_st" -ne 0 ]
+check "R8#3a the install failure is propagated with the slot name" \
+  grep -q "failed to install x86_64 named slot bin/spawn-gate-linux-x86_64" "$scratch/r8-failinst.err"
+check "R8#3a the shim's simulated failure is visible" \
+  grep -q "simulated x86_64 slot install failure" "$scratch/r8-failinst.err"
+check "R8#3a the update call-site guard fires" \
+  grep -q "controller update: build failed for r8failinst" "$scratch/r8-failinst.err"
+check "R8#3a no active pointer is created" [ ! -e "$dir/r8failinst" ]
+check "R8#3a no generation is published" [ ! -e "$dir/r8failinst-$R8OK" ]
+check "R8#3a no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8failinst-$R8OK.tmp.*" -print -quit)" ]
+
+# R8.3b (P1 #3): a PATH shim "installs" the legacy slot but substitutes wrong
+# bytes while returning success and a normal mode. The pre-rename SHA-256 +
+# mode verification must reject the staged generation before mv.
+r8tampershim=$r8root/tamper-install-shim
+mkdir -p "$r8tampershim"
+cat >"$r8tampershim/install" <<SH
+#!/bin/bash
+# R8#3b test double: run the real install for the exact legacy destination,
+# then overwrite that slot with wrong bytes (keeping 0755). The build's
+# pre-rename SHA-256 verification must reject the staged generation.
+for a in "\$@"; do
+  case "\$a" in
+    */bin/spawn-gate)
+      "$real_install" "\$@" || exit \$?
+      printf 'r8-tampered-wrong-bytes\n' >"\$a"
+      chmod 0755 -- "\$a"
+      echo "install-shim: substituted wrong bytes into \$a" >&2
+      exit 0
+      ;;
+  esac
+done
+exec "$real_install" "\$@"
+SH
+chmod +x "$r8tampershim/install"
+set +e
+PATH="$r8tampershim:$PATH" bash "$script" update r8wrongbytes "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  2>"$scratch/r8-wrongbytes.err"
+r8wrong_st=$?
+set -e
+check "R8#3b update with wrong installed bytes fails rc!=0" [ "$r8wrong_st" -ne 0 ]
+check "R8#3b early verification names the legacy slot" \
+  grep -q "early gate verification failed for bin/spawn-gate" "$scratch/r8-wrongbytes.err"
+check "R8#3b the SHA mismatch diagnostic names the source" \
+  grep -q "bytes do not match the requested source" "$scratch/r8-wrongbytes.err"
+check "R8#3b the tampering shim is visible in the log" \
+  grep -q "substituted wrong bytes" "$scratch/r8-wrongbytes.err"
+check "R8#3b no active pointer is created" [ ! -e "$dir/r8wrongbytes" ]
+check "R8#3b no generation is published" [ ! -e "$dir/r8wrongbytes-$R8OK" ]
+check "R8#3b no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r8wrongbytes-$R8OK.tmp.*" -print -quit)" ]
+check "R8#3b the trusted source gate is untouched" grep -q "r8-legacy-good" "$r8g0"
+
+# R8.5 positive control: the hardened build/verify/rename path still accepts
+# a clean all-three-slot update, publishes the plain primary and activates it.
+r8good_primary=$dir/r8good-$R8OK
+set +e
+ctl update r8good "$r8okgit" "$R8OK" "" "$r8g0" \
+  --gate-linux-x86_64 "$r8g1" --gate-linux-aarch64 "$r8g2" \
+  >"$scratch/r8-good-update.out" 2>"$scratch/r8-good-update.err"
+r8good_st=$?
+set -e
+check "R8.5 clean all-three-slot update rc0" [ "$r8good_st" -eq 0 ]
+check "R8.5 update is stdout-silent (the pointer is the contract)" \
+  [ ! -s "$scratch/r8-good-update.out" ]
+check "R8.5 update logs the plain primary build success" \
+  grep -q "controller: built r8good-$R8OK" "$scratch/r8-good-update.err"
+check "R8.5 the active pointer names the new primary" \
+  [ "$(readlink "$dir/r8good" 2>/dev/null)" = "r8good-$R8OK" ]
+for r8slot in spawn-gate spawn-gate-linux-x86_64 spawn-gate-linux-aarch64; do
+  check "R8.5 slot $r8slot passes verification as a strict regular 0555 executable" \
+    bash -c 'p=$1; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ] && [ "$(stat -c %a "$p")" = 555 ]' \
+    _ "$r8good_primary/bin/$r8slot"
+done
+check "R8.5 legacy slot bytes are the trusted source" cmp -s "$r8g0" "$r8good_primary/bin/spawn-gate"
+check "R8.5 x86 slot bytes are the trusted source" cmp -s "$r8g1" "$r8good_primary/bin/spawn-gate-linux-x86_64"
+check "R8.5 arm slot bytes are the trusted source" cmp -s "$r8g2" "$r8good_primary/bin/spawn-gate-linux-aarch64"
+check "R8.5 the update log records all three slot installs" \
+  bash -c 'grep -q "installed bin/spawn-gate from $1" "$2" && grep -q "installed bin/spawn-gate-linux-x86_64 from $3" "$2" && grep -q "installed bin/spawn-gate-linux-aarch64 from $4" "$2"' \
+  _ "$r8g0" "$scratch/r8-good-update.err" "$r8g1" "$r8g2"
+
+# --- R9: round-2 review P1 #4 (archive marker redirect + early verify
+#     ordering) and P2 #5 (write_pin failure propagation). ---
+echo "== R9: CR2 P1#4 marker redirect / early verification ordering, P2#5 pin guard"
+r9root=$scratch/r9
+mkdir -p "$r9root"
+
+# A strict executable fixture gate (POSIX shell stand-in for a release asset;
+# controller.sh never parses ELF itself).
+r9g0=$r9root/g0-legacy
+printf '#!/bin/sh\nprintf "r9-legacy-good\\n"\n' >"$r9g0"
+chmod 0755 "$r9g0"
+
+# R9.1 (P1 #4): an archive that supplies .controller/.deps as symlinks to
+# outside sentinel files must be rejected by the new marker guard BEFORE the
+# marker writes can follow the links and redirect bytes outside staging.
+# r9_mark_arm <arm-name> <marker-list> <expected-diagnostic-marker>
+r9_mark_arm() {
+  local arm=$1 markers=$2 expect=$3
+  local src=$r9root/mark-$arm-src gitdir sentinel needle sha err out st
+  src=$r9root/mark-$arm-src
+  gitdir=$(r8_git_init "$src")
+  for m in $markers; do
+    sentinel=$r9root/mark-$arm-$m.sentinel
+    needle="r9-$arm-$m-outside-sentinel-bytes"
+    printf '%s\n' "$needle" >"$sentinel"
+    ln -s -- "$sentinel" "$src/$m"
+  done
+  sha=$(r8_commit "$src" "R9-mark-$arm")
+  err=$scratch/r9-mark-$arm.err
+  out=$scratch/r9-mark-$arm.out
+  st=0
+  set +e
+  ctl build "r9mark$arm" "$gitdir" "$sha" "" "$r9g0" >"$out" 2>"$err"
+  st=$?
+  set -e
+  check "R9#1$arm archive marker symlink(s) ($markers) rejected rc!=0" \
+    [ "$st" -ne 0 ]
+  check "R9#1$arm the marker guard names the archived $expect entry" \
+    grep -q "already supplies $expect in the archive" "$err"
+  for m in $markers; do
+    sentinel=$r9root/mark-$arm-$m.sentinel
+    needle="r9-$arm-$m-outside-sentinel-bytes"
+    check "R9#1$arm outside $m sentinel remains a regular file with its bytes" \
+      bash -c 'p=$1; needle=$2; [ -f "$p" ] && [ ! -L "$p" ] && grep -Fq -- "$needle" "$p"' \
+      _ "$sentinel" "$needle"
+  done
+  check "R9#1$arm no generation is published" [ ! -e "$dir/r9mark$arm-$sha" ]
+  check "R9#1$arm no staging temp survives" \
+    [ -z "$(find "$dir" -maxdepth 1 -name ".r9mark$arm-$sha.tmp.*" -print -quit)" ]
+}
+r9_mark_arm both ".controller .deps" ".controller"
+r9_mark_arm c ".controller" ".controller"
+r9_mark_arm d ".deps" ".deps"
+
+# R9.2 (P1 #4 ordering): a sha256sum PATH shim returns a wrong digest for
+# hashes of staged gate slots while exec'ing the real sha256sum for every
+# other argument (source gates, git pipe input). It logs whether the staging
+# root's .controller marker exists at each staged hash. The early loop runs
+# before the marker write, so the log must contain marker=marker-absent and
+# never marker=marker-present; the build must abort with the new early
+# phrase plus the helper's own mismatch phrase, publishing nothing.
+r9shimsrc=$r9root/shimsrc
+r9shimgit=$(r8_git_init "$r9shimsrc")
+mkdir -p "$r9shimsrc/rsi/scenarios"
+echo R9-SHIM >"$r9shimsrc/rsi/scenarios/which"
+R9SHIM=$(r8_commit "$r9shimsrc" R9-shim-order)
+
+r9shimdir=$r9root/sha-shim
+mkdir -p "$r9shimdir"
+r9_real_sha=$(command -v sha256sum)
+r9_shim_log=$scratch/r9-sha-shim.log
+: >"$r9_shim_log"
+cat >"$r9shimdir/sha256sum" <<'R9_SHA_SHIM_EOF'
+#!/bin/bash
+# R9#2 test double: observe the early-verify ordering and force a staged
+# digest mismatch. Staged slot paths live under a mktemp staging dir whose
+# basename contains ".tmp."; everything else delegates to the real sha256sum.
+for arg in "$@"; do
+  case "$arg" in
+    *".tmp."*"/bin/spawn-gate"|*".tmp."*"/bin/spawn-gate-linux-"*)
+      stage=${arg%/bin/*}
+      if [ -e "$stage/.controller" ] || [ -L "$stage/.controller" ]; then
+        printf '%s\n' 'marker=marker-present' >>"$R9_SHIM_LOG"
+      else
+        printf '%s\n' 'marker=marker-absent' >>"$R9_SHIM_LOG"
+      fi
+      printf '%s  %s\n' '0000000000000000000000000000000000000000000000000000000000000000' "$arg"
+      exit 0
+      ;;
+  esac
+done
+exec "$R9_REAL_SHA256" "$@"
+R9_SHA_SHIM_EOF
+chmod 0755 "$r9shimdir/sha256sum"
+
+r9shim_err=$scratch/r9-shim-order.err
+r9shim_out=$scratch/r9-shim-order.out
+r9shim_st=0
+export R9_SHIM_LOG="$r9_shim_log" R9_REAL_SHA256="$r9_real_sha"
+set +e
+PATH="$r9shimdir:$PATH" ctl build r9shim "$r9shimgit" "$R9SHIM" "" "$r9g0" \
+  >"$r9shim_out" 2>"$r9shim_err"
+r9shim_st=$?
+set -e
+unset R9_SHIM_LOG R9_REAL_SHA256
+check "R9#2 the sha-shim forced staged mismatch fails rc!=0" [ "$r9shim_st" -ne 0 ]
+check "R9#2 the new early verification phrase names the legacy slot" \
+  grep -q "early gate verification failed for bin/spawn-gate" "$r9shim_err"
+check "R9#2 the helper's SHA mismatch diagnostic is present" \
+  grep -q "bytes do not match the requested source" "$r9shim_err"
+check "R9#2 the shim observed marker-absent while hashing the staged slot" \
+  grep -q "marker=marker-absent" "$r9_shim_log"
+check "R9#2 the staging marker was never present during slot hashing" \
+  bash -c '! grep -q "marker=marker-present" "$1"' _ "$r9_shim_log"
+check "R9#2 exactly one staged-slot hash was attempted before the abort" \
+  [ "$(wc -l <"$r9_shim_log")" -eq 1 ]
+check "R9#2 no active pointer is created" [ ! -e "$dir/r9shim" ]
+check "R9#2 no generation is published" [ ! -e "$dir/r9shim-$R9SHIM" ]
+check "R9#2 no staging temp survives" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r9shim-$R9SHIM.tmp.*" -print -quit)" ]
+check "R9#2 the trusted source gate is untouched" grep -Fq "r9-legacy-good" "$r9g0"
+
+# R9.3 (P2 #5): after a good build+activate+update, replace $dir/.pins (a
+# directory holding pin markers) with a regular file. The same-commit build
+# takes the surviving-generation reuse path and reaches the hardened
+# write_pin, whose mkdir now fails and returns 1; the guarded call site dies
+# with the build-pin diagnostic and prints no path. The update dispatch must
+# propagate that failure. The live symlink and the regular-file blocker must
+# both survive unchanged.
+r9pinsrc=$r9root/pinsrc
+r9pinsgit=$(r8_git_init "$r9pinsrc")
+mkdir -p "$r9pinsrc/rsi/scenarios"
+echo R9-PINS >"$r9pinsrc/rsi/scenarios/which"
+R9PINS=$(r8_commit "$r9pinsrc" R9-pins-blocker)
+r9pinsprimary=$dir/r9pins-$R9PINS
+
+set +e
+ctl build r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-build-good.out" 2>"$scratch/r9-pins-build-good.err"
+r9pins_build_good_st=$?
+ctl activate r9pins "$r9pinsprimary" \
+  >"$scratch/r9-pins-activate.out" 2>"$scratch/r9-pins-activate.err"
+r9pins_act_st=$?
+ctl update r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-update-good.out" 2>"$scratch/r9-pins-update-good.err"
+r9pins_update_good_st=$?
+set -e
+check "R9#3 good initial build rc0" [ "$r9pins_build_good_st" -eq 0 ]
+check "R9#3 good activate rc0" [ "$r9pins_act_st" -eq 0 ]
+check "R9#3 good update rc0" [ "$r9pins_update_good_st" -eq 0 ]
+r9_live_before=$(readlink "$dir/r9pins" 2>/dev/null || true)
+check "R9#3 the live pointer names the plain primary before sabotage" \
+  [ "$r9_live_before" = "r9pins-$R9PINS" ]
+
+# Sabotage: .pins is a directory with markers; replace it with a regular
+# file (the suite's own scratch tree; the EXIT cleanup removes all of it).
+rm -rf -- "$dir/.pins"
+printf 'r9-pins-blocker-regular-file\n' >"$dir/.pins"
+check "R9#3 the .pins blocker is a regular non-symlink file" \
+  bash -c 'p=$1; [ -f "$p" ] && [ ! -L "$p" ]' _ "$dir/.pins"
+
+set +e
+ctl build r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-build-bad.out" 2>"$scratch/r9-pins-build-bad.err"
+r9pins_build_bad_st=$?
+ctl update r9pins "$r9pinsgit" "$R9PINS" "" "$r9g0" \
+  >"$scratch/r9-pins-update-bad.out" 2>"$scratch/r9-pins-update-bad.err"
+r9pins_update_bad_st=$?
+set -e
+check "R9#3 build with a regular file at .pins fails rc!=0" \
+  [ "$r9pins_build_bad_st" -ne 0 ]
+check "R9#3 the failed reuse build prints no generation path" \
+  [ ! -s "$scratch/r9-pins-build-bad.out" ]
+check "R9#3 build reports the write-pin failure for the reused generation" \
+  grep -q "failed to write the build pin for r9pins-$R9PINS" \
+    "$scratch/r9-pins-build-bad.err"
+check "R9#3 update with a regular file at .pins fails rc!=0" \
+  [ "$r9pins_update_bad_st" -ne 0 ]
+check "R9#3 the failed update prints nothing to stdout" \
+  [ ! -s "$scratch/r9-pins-update-bad.out" ]
+check "R9#3 update propagates the failed build" \
+  grep -q "controller update: build failed for r9pins" \
+    "$scratch/r9-pins-update-bad.err"
+check "R9#3 the update stderr also carries the write-pin diagnostic" \
+  grep -q "failed to write the build pin for r9pins-$R9PINS" \
+    "$scratch/r9-pins-update-bad.err"
+check "R9#3 the live symlink still names the recorded generation" \
+  [ "$(readlink "$dir/r9pins" 2>/dev/null || true)" = "$r9_live_before" ]
+check "R9#3 the .pins blocker remains the regular file with its bytes" \
+  bash -c 'p=$1; [ -f "$p" ] && [ ! -L "$p" ] && grep -Fq "r9-pins-blocker-regular-file" "$p"' \
+  _ "$dir/.pins"
+check "R9#3 the failed reuse build leaves no staging temp" \
+  [ -z "$(find "$dir" -maxdepth 1 -name ".r9pins-$R9PINS.tmp.*" -print -quit)" ]
 
 echo
 if [ "$failures" -eq 0 ]; then echo "test-controller: all passed"; else

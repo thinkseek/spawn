@@ -1770,6 +1770,46 @@ check "sync_node_edge_env is a no-op when spawn.env has no SPAWN_SERVE_TOKEN (st
 p2_reset_state
 rm -rf "$p2"
 
+# --- Offline multi-arch gate wiring (always runs). The heavy PG/build E2E
+#     below additionally performs the real three-slot fetch and controller
+#     build; these checks pin the source-level contract so a regression in the
+#     fetch -> deploy -> controller flag wiring is caught even on a host
+#     without the test database URL or web/node_modules.
+echo "== offline wiring: three gate slots through gate-fetch -> deploy -> controller"
+check "deploy.sh passes bash -n" bash -n "$repo/deploy/deploy.sh"
+check "controller.sh passes bash -n" bash -n "$repo/deploy/controller.sh"
+check "gate-fetch.sh passes bash -n" bash -n "$repo/scripts/rsi/gate-fetch.sh"
+check "the pinned gate manifest validates all four arch/tool assets" \
+  "$repo/scripts/rsi/gate-fetch.sh" --check-manifest
+check "deploy.sh stages the legacy host-native gate slot" \
+  grep -q -- '--install-to spawn-gate "$gate_staged"' "$repo/deploy/deploy.sh"
+check "deploy.sh stages the linux-x86_64 gate slot explicitly" \
+  grep -q -- '--platform linux-x86_64 --install-to spawn-gate "$gate_x86_staged"' "$repo/deploy/deploy.sh"
+check "deploy.sh stages the linux-aarch64 gate slot explicitly" \
+  grep -q -- '--platform linux-aarch64 --install-to spawn-gate "$gate_arm_staged"' "$repo/deploy/deploy.sh"
+check "deploy.sh reverifies the staged x86_64 slot against the manifest" \
+  grep -q -- '--platform linux-x86_64 --verify-file spawn-gate "$gate_x86_staged"' "$repo/deploy/deploy.sh"
+check "deploy.sh reverifies the staged aarch64 slot against the manifest" \
+  grep -q -- '--platform linux-aarch64 --verify-file spawn-gate "$gate_arm_staged"' "$repo/deploy/deploy.sh"
+check "deploy.sh passes both platform slots to the controller build" \
+  bash -c 'grep -q -- "--gate-linux-x86_64 \"\$gate_x86_staged\"" "$1" && grep -q -- "--gate-linux-aarch64 \"\$gate_arm_staged\"" "$1"' \
+    _ "$repo/deploy/deploy.sh"
+check "controller.sh accepts --gate-linux-x86_64 in space and = forms" \
+  bash -c 'grep -q "      --gate-linux-x86_64)" "$1" && grep -q "      --gate-linux-x86_64=\*)" "$1"' \
+    _ "$repo/deploy/controller.sh"
+check "controller.sh accepts --gate-linux-aarch64 in space and = forms" \
+  bash -c 'grep -q "      --gate-linux-aarch64)" "$1" && grep -q "      --gate-linux-aarch64=\*)" "$1"' \
+    _ "$repo/deploy/controller.sh"
+check "controller.sh installs the bin/spawn-gate-linux-x86_64 slot with install -T" \
+  grep -q "install -T -m 0755 -- \"\$gate_x86\" \"\$tmp/bin/spawn-gate-linux-x86_64\"" "$repo/deploy/controller.sh"
+check "controller.sh installs the bin/spawn-gate-linux-aarch64 slot with install -T" \
+  grep -q "install -T -m 0755 -- \"\$gate_arm\" \"\$tmp/bin/spawn-gate-linux-aarch64\"" "$repo/deploy/controller.sh"
+check "controller.sh fingerprints the versioned gate-set descriptor" \
+  grep -q "spawn-controller-gate-set-v1" "$repo/deploy/controller.sh"
+check "controller.sh verify reports both platform slot SHA-256 fields" \
+  bash -c 'grep -q "gate-\$arch-sha256=" "$1" && grep -q "for arch in linux-x86_64 linux-aarch64" "$1"' \
+    _ "$repo/deploy/controller.sh"
+
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL
 # (a reviewer's own server; the file, never the URL, goes in the environment).
 test_url_file=${SPAWN_DEPLOY_TEST_URL_FILE:-$real_home/.config/spawn/test-database.url}
@@ -2050,9 +2090,22 @@ check "first install of spawn-hc writes no .prev" [ ! -e "$live/bin/spawn-hc.pre
 check "the controller is HEAD's tree" \
   bash -c '[ "$(cat "$1/controllers/spawn/.controller")" = "$2" ] && [ -f "$1/controllers/spawn/scripts/rsi/gate.sh" ]' _ "$live" "$head"
 check "the controller carries the standalone spawn-gate at bin/spawn-gate" \
-  bash -c '[ -f "$1/controllers/spawn/bin/spawn-gate" ] && [ -x "$1/controllers/spawn/bin/spawn-gate" ]' _ "$live"
+  bash -c '[ ! -L "$1/controllers/spawn/bin/spawn-gate" ] && [ -f "$1/controllers/spawn/bin/spawn-gate" ] && [ -x "$1/controllers/spawn/bin/spawn-gate" ]' _ "$live"
 check "the controller's bin/spawn-gate is the verified fetched binary" \
   bash -c '"$1/controllers/spawn/bin/spawn-gate" --version | grep -qx "spawn-gate [0-9]*\.[0-9]*\.[0-9]*"' _ "$live"
+check "the controller carries the linux-x86_64 gate slot as a strict executable" \
+  bash -c 'p="$1/controllers/spawn/bin/spawn-gate-linux-x86_64"; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ]' _ "$live"
+check "the controller carries the linux-aarch64 gate slot as a strict executable" \
+  bash -c 'p="$1/controllers/spawn/bin/spawn-gate-linux-aarch64"; [ ! -L "$p" ] && [ -f "$p" ] && [ -x "$p" ]' _ "$live"
+check "the x86_64 controller slot bytes match the protected linux-x86_64 pin" \
+  "$repo/scripts/rsi/gate-fetch.sh" --platform linux-x86_64 --verify-file spawn-gate \
+    "$live/controllers/spawn/bin/spawn-gate-linux-x86_64"
+check "the aarch64 controller slot bytes match the protected linux-aarch64 pin" \
+  "$repo/scripts/rsi/gate-fetch.sh" --platform linux-aarch64 --verify-file spawn-gate \
+    "$live/controllers/spawn/bin/spawn-gate-linux-aarch64"
+check "controller verify reports the legacy and both platform slot SHA-256s" \
+  bash -c 'out=$(SPAWN_LIVE="$1" bash "$2/deploy/controller.sh" verify spawn); printf "%s\n" "$out" | grep -q "gate-sha256=" && printf "%s\n" "$out" | grep -q "gate-linux-x86_64-sha256=" && printf "%s\n" "$out" | grep -q "gate-linux-aarch64-sha256="' \
+    _ "$live" "$repo"
 check "the controller has the UI's node_modules" [ -x "$live/controllers/spawn/web/node_modules/.bin/vite" ]
 check "the untracked web/public/stray.txt did not reach the controller" \
   [ ! -e "$live/controllers/spawn/web/public/stray.txt" ]
