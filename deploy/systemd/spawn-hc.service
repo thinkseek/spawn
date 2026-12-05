@@ -1,0 +1,44 @@
+[Unit]
+Description=Spawn Herdr terminal host (spawn-hc / herdr-core): persistent agent terminals
+Documentation=https://github.com/thinkseek/spawn/blob/main/deploy/systemd/README.md
+After=network-online.target
+Wants=network-online.target
+# A crash loop must stay loud instead of hammering the socket; the user
+# manager's default burst is enough for ordinary restarts.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# Not the owner's checkout: nothing live reads it (deploy/deploy.sh). The
+# binary is the deployed release layout: bin/spawn-hc is a symlink to
+# current/spawn-hc (scripts/release-spawn.sh builds --bin spawn-hc and
+# deploy/self-upgrade.sh stages it beside spawn).
+WorkingDirectory=%h/.local/share/spawn-rsi
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:%h/.local/opt/node-v22.23.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The user manager already exports XDG_RUNTIME_DIR=/run/user/%U; state it
+# for the direct `systemd-analyze`/manual cases. hc binds the default
+# session socket at %t/herdr-core/default.sock (38 bytes for UID 1000; at
+# most 44 bytes for a 10-digit UID), inside the 107-byte AF_UNIX limit
+# (SUN_PATH guard, ADR-012). The spawn-node config's herdr_socket points
+# at this exact path. hc creates and 0700-privates the directory itself.
+Environment=XDG_RUNTIME_DIR=%t
+# `serve` is the foreground core (the same ExecStart the herdr launcher
+# records in its transient hc-serve-*.unit). `spawn-hc server start` is the
+# client-side launcher that asks a systemd user instance to spawn this; a
+# managed service runs `serve` directly so Restart=always supervises it.
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn-hc serve
+# The terminal/PTY children live in this unit's cgroup but the core restart
+# must not kill the agents: KillMode=process signals only the hc main
+# process, matching the proven transient hc-serve unit and spawn-loop.service.
+# The herdr holder/adoption protocol reconnects surviving panes to the new
+# core; restarting spawn-loop or spawn-node (different units/cgroups) never
+# signals this service at all.
+KillMode=process
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

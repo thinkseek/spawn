@@ -8,9 +8,12 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 COPY . .
+# The terminal host is the workspace member crate `spawn-hc` (its binary is
+# `spawn-hc`, a thin wrapper over the pinned external `herdr-core` git dep);
+# there is no `spawn-herdr-core` workspace package.
 RUN cargo build --release --locked \
     -p spawn-cli --bin spawn \
-    -p spawn-herdr-core --bin spawn-hc
+    -p spawn-hc --bin spawn-hc
 
 FROM ${RUNTIME_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \

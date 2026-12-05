@@ -125,3 +125,128 @@ impl EngineView for ContainerView {
         ])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::ContainerEnv;
+    use crate::engine_view::EngineViews;
+    use spawn_core::port::{EngineView, ViewedLaunch};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn test_config(root: &Path) -> ViewConfig {
+        let home = root.join("home");
+        let runtime = root.join("run");
+        let private_dir = runtime.join("spawn-engine-view-test");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        ViewConfig {
+            home,
+            xdg_config_home: None,
+            xdg_state_home: None,
+            runtime_dir: runtime,
+            host_directories: Vec::new(),
+            loop_dirs: Vec::new(),
+            extra_files: Vec::new(),
+            host_tmpdir: None,
+            private_dir,
+            canonical_workspace: None,
+            home_isolation: super::super::policy::HomeIsolation::Blacklist,
+            extra_mounts: Vec::new(),
+            inherit_host: super::super::policy::HostInheritMode::Off,
+            inherit_host_paths: Vec::new(),
+            engines: EngineViews::default(),
+            path_env: None,
+            container_env: None,
+        }
+    }
+
+    fn docker_env() -> ContainerEnv {
+        ContainerEnv {
+            in_container: true,
+            runtime: Some("docker".to_string()),
+            signals: vec!["/.dockerenv".to_string()],
+        }
+    }
+
+    fn bare_env() -> ContainerEnv {
+        ContainerEnv {
+            in_container: false,
+            runtime: None,
+            signals: Vec::new(),
+        }
+    }
+
+    /// The optional container state must never be selected on a bare host:
+    /// it provides no mount namespace, so constructing it outside a real
+    /// outer container would silently remove isolation (three-state
+    /// boundary, Workstream 3).
+    #[test]
+    fn container_view_fails_closed_on_a_bare_host() {
+        let scratch = crate::Scratch::new("spawn-container-view-bare");
+        let config = test_config(&scratch);
+        let err = ContainerView::new_with_detector(config, &|| bare_env())
+            .expect_err("ContainerView refuses without container signals");
+        assert!(
+            err.contains("refusing ContainerView on a bare host"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Inside a detected outer container the view wraps the engine in a
+    /// shell that gives it a private TMPDIR and runtime dir under its own
+    /// engine home, scrubs the engine env, and execs the original command;
+    /// it does not remap the workspace or expose host paths.
+    #[test]
+    fn container_view_wraps_with_isolated_tmp_and_runtime() {
+        let scratch = crate::Scratch::new("spawn-container-view-wrap");
+        let workspace = scratch.join("ws");
+        let engine_home = scratch.join("engine-home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&engine_home).expect("engine home");
+        let config = test_config(&scratch);
+        let view = ContainerView::new_with_detector(config, &|| docker_env())
+            .expect("container signals + /bin/sh make the view");
+        assert_eq!(view.name(), "container");
+        assert_eq!(view.canonical_workspace(), None);
+
+        let launch = ViewedLaunch {
+            engine: "agy",
+            workspace: workspace.to_str().expect("ws utf8"),
+            engine_home: engine_home.to_str().expect("home utf8"),
+            worker_id: None,
+            exit_file: None,
+        };
+        let argv = view.wrap(&launch).expect("wrap");
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-c");
+        let script = &argv[2];
+        assert!(script.contains("TMPDIR=\"$1\""), "script: {script}");
+        assert!(
+            script.contains("XDG_RUNTIME_DIR=\"$2\""),
+            "script: {script}"
+        );
+        assert!(script.contains("exec \"$@\""), "script: {script}");
+        // argv[3] is the shell's $0 label; $1/$2/$3 are the three dirs.
+        assert_eq!(argv[3], "spawn-container-view");
+        let tmpdir = Path::new(&argv[4]);
+        let runtime_dir = Path::new(&argv[5]);
+        assert!(
+            tmpdir.starts_with(&engine_home),
+            "tmp under engine home: {tmpdir:?}"
+        );
+        assert!(
+            runtime_dir.starts_with(&engine_home),
+            "runtime under engine home: {runtime_dir:?}"
+        );
+        assert_eq!(argv[6], engine_home.display().to_string());
+        assert_eq!(argv[7], "--");
+        // The wrapper creates the private dirs with owner-only modes.
+        let mode = std::fs::metadata(tmpdir)
+            .expect("tmpdir created")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "private TMPDIR must be 0700, got {mode:o}");
+    }
+}

@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use super::{Cpu, on_shared_server};
+use super::{Cpu, host_cores, load_domain_cores, on_shared_server, parse_online_cpus};
 
 fn cpu(pairs: &[(&str, &str)], cores: usize) -> Result<Cpu, String> {
     let pairs: Vec<(String, String)> = pairs
@@ -138,11 +138,48 @@ fn parse_loadavg_parses_valid_and_rejects_malformed() {
 }
 
 #[test]
-fn cpu_jobs_under_load_sheds_concurrency_above_threshold() {
+fn parse_online_cpus_counts_ranges_and_lists() {
+    // /sys/devices/system/cpu/online cpulist grammar.
+    assert_eq!(parse_online_cpus("0-8\n"), Some(9));
+    // 0..=8 is 9 CPUs and 10..=11 is 2: eleven online CPUs total.
+    assert_eq!(parse_online_cpus("0-8,10-11"), Some(11));
+    assert_eq!(parse_online_cpus("0"), Some(1));
+    assert_eq!(parse_online_cpus("191"), Some(1));
+    // Malformed lists fall back to the caller's next source.
+    assert_eq!(parse_online_cpus(""), None);
+    assert_eq!(parse_online_cpus("0-"), None);
+    assert_eq!(parse_online_cpus("8-0"), None);
+    assert_eq!(parse_online_cpus("0,,1"), None);
+    assert_eq!(parse_online_cpus("a-b"), None);
+    // The load domain is never narrower than this process's affinity mask.
+    assert!(load_domain_cores() >= host_cores().max(1));
+}
+
+/// LOAD-SCOPE-01 invariant: the load-average threshold scales by the
+/// machine's online CPU count (the `/proc/loadavg` domain), NOT by this
+/// process's `sched_getaffinity` mask. Under `taskset -c 0-8` on a
+/// 192-core host this must still report 192; a mutant that delegates to
+/// `host_cores()` reports 9 and goes red.
+#[test]
+fn load_domain_cores_is_the_machine_online_count_not_affinity() {
+    if let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        && let Some(online) = parse_online_cpus(&text)
+    {
+        assert_eq!(load_domain_cores(), online);
+        assert!(online >= host_cores().max(1));
+    }
+}
+
+#[test]
+fn cpu_jobs_under_load_sheds_concurrency_above_absolute_ceiling() {
     let host = cpu(&[], 16).expect("defaults");
-    // base = (16 - 4) / 2 = 6; ceiling at 2.0/core = 32.0 (75% = 24.0)
-    assert_eq!(host.jobs_under_load(false, 2, 10.0, 2.0), 6);
-    assert_eq!(host.jobs_under_load(false, 2, 24.0, 2.0), 3);
-    assert_eq!(host.jobs_under_load(false, 2, 32.0, 2.0), 1);
-    assert_eq!(host.jobs_under_load(false, 2, f64::NAN, 2.0), 6);
+    // base = (16 - 4) / 2 = 6; the ceiling is the loadavg-domain threshold
+    // itself (32.0 here; 75% = 24.0), not per-core times this Cpu's cores.
+    assert_eq!(host.jobs_under_load(false, 2, 10.0, 32.0), 6);
+    assert_eq!(host.jobs_under_load(false, 2, 24.0, 32.0), 3);
+    assert_eq!(host.jobs_under_load(false, 2, 32.0, 32.0), 1);
+    assert_eq!(host.jobs_under_load(false, 2, f64::NAN, 32.0), 6);
+    // An unusable ceiling keeps the default base instead of shedding.
+    assert_eq!(host.jobs_under_load(false, 2, 100.0, 0.0), 6);
+    assert_eq!(host.jobs_under_load(false, 2, 100.0, f64::NAN), 6);
 }

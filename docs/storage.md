@@ -504,6 +504,56 @@ The choice is made in one place (`spawn_host::WorkspaceBackend::parse_strict`), 
 
 The size cap (`SPAWN_MAX_FILE_MB`, "Files over the cap" below) applies to `d6` checkpoints.
 
+### Three filesystem-isolation states (bwrap / container / direct)
+
+Every engine pane runs in one of three filesystem states, selected by
+`SPAWN_ENGINE_VIEW` in [`crates/spawn-cli/src/runtime.rs`](../crates/spawn-cli/src/runtime.rs)
+(`engine_view`); an unset, empty or invalid value is read as `required` (the
+safe side), and the choice is built in
+[`crates/spawn-host/src/engine_view/`](../crates/spawn-host/src/engine_view/mod.rs).
+The boundary uses Linux namespaces and bind mounts only — **no FUSE** — and
+the immutable CAS object store is never exposed writable to an engine in any
+state.
+
+| State | `SPAWN_ENGINE_VIEW` | Boundary | What the engine can write |
+| --- | --- | --- | --- |
+| **`bwrap` (default)** | `required` (unset) | `BwrapView`: `bwrap --ro-bind / / --unshare-pid` with credential/sibling-engine/runtime/`/tmp` masks (tmpfs or empty 0444 files) and writable binds added last | only the isolated workspace at its exact path and its own engine home (its private 0700 `TMPDIR` inside it), plus validated `SPAWN_ENGINE_VIEW_WRITABLE` extra mounts that cannot overlap a mask or the view private dir |
+| **optional container** | `container` | the outer container runtime is the boundary; `ContainerView` is the nested-`bwrap` fallback when the outer container blocks user/mount namespaces, and it fails closed on a bare host | per-engine 0700 `TMPDIR`/runtime under the engine home, scrubbed engine env; the outer container's mount plan decides the rest |
+| **controlled direct** | `off` | none: the owner's explicit choice for a trusted run (engines that carry their own deny rules, e.g. Claude Code with its settings) | whatever the invoking user can; one warning line is logged at startup |
+
+In the default `bwrap` state the whole host root is bound read-only, so the
+CAS store (under the loop/root data directory) is visible only read-only
+through that root bind; the writable workspace is a separate D6 workspace
+whose files are materialized from the immutable CAS with
+[`clone_or_copy`](../crates/spawn-host/src/reflink.rs): a `FICLONE` reflink
+when CAS and workspace share a filesystem, and a full byte copy when they do
+not (`EXDEV`/cross-device is detected per device pair and cached). Workspace
+files are therefore never hard-linked into CAS across disks (or at all as a
+materialization path), so a cross-disk move cannot invalidate a link and a
+workspace write can never mutate a CAS blob. All opens use `O_NOFOLLOW` and
+exclusive creation, so symlink swaps and pre-existing targets are refused.
+
+In the container state the reference launcher
+[`deploy/docker/run-inherit.sh`](../deploy/docker/run-inherit.sh)
+(`deploy/docker/Dockerfile`, non-root `spawn` user,
+`SPAWN_ENGINE_VIEW=container`) mounts only the dedicated data directory
+read-write at `/var/lib/spawn` (Spawn's own state and its write-once CAS),
+an optional isolated repository read-write at `/repo`, an optional config
+read-only at `/etc/spawn/spawn.toml`, and host toolchains/`.cargo`/`.rustup`
+and a credential-scanned `.gitconfig` read-only. It never bind-mounts the
+live controller root (`~/.local/share/spawn-rsi`), a compute node's
+`/data*/spawn-node` state, the host CAS as a separate writable mount,
+`~/.ssh`, or the node key. The mount policy and the image's build packages
+are pinned by the no-daemon contract test
+[`deploy/test-docker-boundary.sh`](../deploy/test-docker-boundary.sh)
+(`--dry-run` plan assertions); the `ContainerView` fail-closed and
+wrap-isolation behavior is pinned by the unit tests in
+[`crates/spawn-host/src/engine_view/container.rs`](../crates/spawn-host/src/engine_view/container.rs)
+and the broader `engine_view` suite. On a host where nested `bwrap` works
+inside the container (permitted user namespaces), `required` still builds the
+stronger namespace view first and only falls back to `ContainerView` on the
+namespace-block signature.
+
 ### Shared host build caches (`SPAWN_SHARED_BUILD_CACHES`, PR #180)
 
 Opt-in and disabled by default (`SPAWN_SHARED_BUILD_CACHES` unset or

@@ -91,24 +91,23 @@ impl Cpu {
     }
 
     /// Scale gate concurrency down under elevated host 1-minute load (#28)
-    /// while preserving at least one slot.
+    /// while preserving at least one slot. `ceiling` is the high-load
+    /// threshold expressed in the SAME scope as `load_1m`: the system-wide
+    /// `/proc/loadavg` domain, whose core count is [`load_domain_cores`]
+    /// (LOAD-SCOPE-01). The job base still comes from this gate's own CPU
+    /// budget ([`Cpu::cores`], affinity-aware); only the load tiers use the
+    /// absolute ceiling.
     pub(crate) fn jobs_under_load(
         &self,
         shared: bool,
         at_once: usize,
         load_1m: f64,
-        max_load_per_core: f64,
+        ceiling: f64,
     ) -> usize {
         let base = self.jobs_for(shared, at_once);
-        if !load_1m.is_finite()
-            || load_1m < 0.0
-            || !max_load_per_core.is_finite()
-            || max_load_per_core <= 0.0
-        {
+        if !load_1m.is_finite() || load_1m < 0.0 || !ceiling.is_finite() || ceiling <= 0.0 {
             return base;
         }
-        let cores_f64 = f64::from(u32::try_from(self.cores.max(1)).unwrap_or(u32::MAX));
-        let ceiling = max_load_per_core * cores_f64;
         if load_1m >= ceiling {
             1
         } else if load_1m >= ceiling * 0.75 {
@@ -138,8 +137,70 @@ pub(super) fn measured_load_1m() -> Option<f64> {
     parse_loadavg(&std::fs::read_to_string("/proc/loadavg").ok()?).map(|(one, _, _)| one)
 }
 
+/// The cores this process is allowed to run on: `sched_getaffinity`, which
+/// shrinks under `taskset`/cpuset. This is the right width for the gate's
+/// own scenario budget ([`Cpu`]); it is NOT the scope of `/proc/loadavg`.
 pub(super) fn host_cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// The core count of the load-average domain [`measured_load_1m`] reads:
+/// the machine's online CPUs, not this process's affinity mask.
+///
+/// `/proc/loadavg` is the kernel's system-wide runnable/uninterruptible
+/// average over every online CPU; it is neither cpuset- nor cgroup-scoped.
+/// The load guard's threshold (`SPAWN_GATE_MAX_LOAD_PER_CORE` times the core
+/// count) must therefore scale by this count. Using [`host_cores`] here
+/// made a `taskset -c 0-8` gate on a 192-core shared host compare a
+/// 192-core load (observed 254) against a 9-core threshold (18): the guard
+/// was permanently "high", every rejected candidate was silently run a
+/// second time and the failure resolved as a non-verdict `host_fault`
+/// (LOAD-SCOPE-01, R4 shard adjudication 2026-12-04). On a dedicated host
+/// the two counts are equal, so behavior there is unchanged.
+pub(super) fn load_domain_cores() -> usize {
+    online_cpu_count().unwrap_or_else(host_cores)
+}
+
+/// Parse the Linux `cpulist` grammar of `/sys/devices/system/cpu/online`
+/// (`"0-8,10"` → 10 online CPUs). Every entry is a single CPU index or an
+/// inclusive `A-B` range; an empty or malformed list yields `None` so the
+/// caller falls back rather than building a wrong threshold.
+pub(crate) fn parse_online_cpus(text: &str) -> Option<usize> {
+    let mut total = 0_usize;
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = entry.split_once('-') {
+            let start = start.trim().parse::<usize>().ok()?;
+            let end = end.trim().parse::<usize>().ok()?;
+            if end < start {
+                return None;
+            }
+            total = total.checked_add(end - start + 1)?;
+        } else {
+            entry.parse::<usize>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+fn online_cpu_count() -> Option<usize> {
+    if let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        && let Some(count) = parse_online_cpus(&text)
+    {
+        return Some(count);
+    }
+    // Fallback for environments without the sysfs online file: count the
+    // processor lines in /proc/cpuinfo (one per online logical CPU).
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let count = cpuinfo
+        .lines()
+        .filter(|line| line.starts_with("processor"))
+        .count();
+    (count > 0).then_some(count)
 }
 
 /// A whole number as gate.sh reads one: digits only, no sign, no leading

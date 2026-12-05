@@ -383,6 +383,31 @@ check "sync-units never adds snapshot drop-ins to live/worker host" \
   bash -c '[ ! -e "$1/spawn-serve.service.d" ] && [ ! -e "$1/spawn-core.service.d" ]' \
   _ "$snap_units_live"
 
+# spawn-hc independent persistent user unit (2026-12-05 Owner hard
+# requirement, task node-balance-hc-isolation): the Herdr terminal core must
+# be a stable enabled unit supervised by Restart=always in its own cgroup,
+# not only a hash-named transient hc-serve-*.unit that a session creates and
+# that vanishes on reboot. Restarting spawn-loop/spawn-node (other units)
+# must never signal it; KillMode=process keeps live agent panes across a
+# core restart, matching the proven transient hc-serve unit.
+hc_unit=$repo_units/spawn-hc.service
+check "repo deploy/systemd/spawn-hc.service is a regular file" \
+  bash -c '[ -f "$1" ] && [ ! -L "$1" ]' _ "$hc_unit"
+check "spawn-hc runs the foreground serve from the deployed release bin" \
+  grep -qE '^[[:space:]]*ExecStart=%h/\.local/share/spawn-rsi/bin/spawn-hc serve[[:space:]]*$' "$hc_unit"
+check "spawn-hc declares Restart=always and WantedBy=default.target" \
+  bash -c 'grep -qxE "Restart=always" "$1" && grep -qxE "WantedBy=default.target" "$1"' _ "$hc_unit"
+check "spawn-hc uses KillMode=process so a core restart keeps agent panes" \
+  grep -qE '^[[:space:]]*KillMode=process[[:space:]]*$' "$hc_unit"
+check "spawn-hc unit carries no EnvironmentFile or credential reference" \
+  bash -c '! grep -qiE "EnvironmentFile|spawn\.env|DATABASE_URL|api-key|token|secret|password" "$1"' _ "$hc_unit"
+check "spawn-hc default socket stays within the 107-byte SUN_PATH limit even for a 10-digit UID" \
+  python3 -I -c 'import sys; p="/run/user/4294967295/herdr-core/default.sock"; sys.exit(0 if len(p.encode("utf-8")) <= 107 else 1)'
+if command -v systemd-analyze >/dev/null 2>&1; then
+  check "spawn-hc.service passes systemd-analyze verify" \
+    bash -c 'systemd-analyze verify "$1" >/dev/null 2>&1' _ "$hc_unit"
+fi
+
 echo "sync-units: $passed passed, $failures failed"
 [ "$failures" = 0 ] && echo "sync-units: all cases pass"
 [ "$failures" = 0 ]
