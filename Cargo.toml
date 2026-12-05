@@ -88,6 +88,17 @@ opt-level = 3
 [profile.dev.package.spawn-kdf]
 opt-level = 3
 
+# Keep syn/proc-macro2/spawn-codegraph optimised in dev/test runs so
+# workspace source parsing doesn't bottleneck every feature gate or check.
+[profile.dev.package.syn]
+opt-level = 3
+
+[profile.dev.package.proc-macro2]
+opt-level = 3
+
+[profile.dev.package.spawn-codegraph]
+opt-level = 3
+
 [profile.test]
 inherits = "dev"
 

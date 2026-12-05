@@ -260,3 +260,50 @@ pub fn verify_reader(reader: &mut impl Read, want: &Digest) -> Result<Verified, 
         })
     }
 }
+
+/// A byte slice paired with its verified SHA-256 [`Digest`],
+/// constructible only by hashing the slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedBytes<'a> {
+    bytes: &'a [u8],
+    digest: Digest,
+}
+
+impl<'a> HashedBytes<'a> {
+    /// Hash `bytes` with SHA-256 and pair the slice with its digest.
+    #[must_use]
+    pub fn sha256(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            digest: sha256_of(bytes),
+        }
+    }
+
+    /// The original byte slice.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The verified SHA-256 digest of [`Self::bytes`].
+    #[must_use]
+    pub const fn digest(&self) -> &Digest {
+        &self.digest
+    }
+}
+
+/// Hash in-memory `bytes` directly without a 64 KiB scratch buffer and compare
+/// with `want`: [`CasError::Mismatch`] when it differs.
+pub fn verify_bytes(bytes: &[u8], want: &Digest) -> Result<Verified, CasError> {
+    let mut hasher = want.hasher();
+    hasher.update(bytes);
+    let got = hasher.finish_hex();
+    if got == want.hex {
+        Ok(Verified(want.clone()))
+    } else {
+        Err(CasError::Mismatch {
+            want: want.clone(),
+            got: format!("{}:{got}", want.algo),
+        })
+    }
+}

@@ -29,7 +29,6 @@ type BranchAndMain = (Option<LedgerSnapshot>, Option<LedgerSnapshot>);
 type FlatTreeMap = Arc<BTreeMap<Vec<u8>, TreeEntry>>;
 type ScannedTreeWithBytes = (Digest, Vec<(TreePath, u64)>, Option<Digest>, u64);
 type FilteredScanWithBytes = (Vec<ScannedWithMeta>, Vec<(TreePath, u64)>, u64);
-type FlattenCacheEntry = (Digest, FlatTreeMap);
 type StatCacheKey = (String, PathBuf);
 
 #[cfg(test)]
@@ -165,7 +164,6 @@ impl FastForward {
 }
 const COPIES_TAG: &str = "main-copies";
 const CONFLICT_READ_LIMIT: u64 = 64 << 20;
-const FLATTEN_CACHE_CAP: usize = 16;
 const VERIFIED_CLEAN_CAP: usize = 64;
 
 /// Minimum host RAM reserved before admitting D6 L1 `tmpfs` workspaces (`64 GiB`, capped at half of host RAM).
@@ -480,7 +478,6 @@ pub struct D6Workspace<L: RefLedger> {
     l1_memory_probe: L1MemoryProbe,
     l1_state: Mutex<L1RuntimeState>,
     stat_cache: Mutex<HashMap<StatCacheKey, HashMap<Vec<u8>, CachedStatEntry>>>,
-    flatten_cache: Mutex<VecDeque<FlattenCacheEntry>>,
     verified_clean: Mutex<VecDeque<(Digest, Option<Digest>)>>,
 }
 
@@ -725,7 +722,6 @@ impl<L: RefLedger> D6Workspace<L> {
             l1_memory_probe: Arc::new(probe_host_memory),
             l1_state: Mutex::new(L1RuntimeState::default()),
             stat_cache: Mutex::new(HashMap::new()),
-            flatten_cache: Mutex::new(VecDeque::new()),
             verified_clean: Mutex::new(VecDeque::new()),
         }
     }
@@ -1543,6 +1539,29 @@ impl<L: RefLedger> D6Workspace<L> {
             .cas()
             .get_commit_object(new_snapshot)
             .map_err(map_cas_err)?;
+        // Fast-fail stale CAS contention before `sync_store()` (`syncfs` / `sync_all`)
+        // and snapshot projection work when `expected_base` is already behind `main`.
+        if let Some(base) = expected_base
+            && task_id.is_some()
+            && let Some(existing) = self
+                .ledger
+                .list_refs(Some(&self.project))
+                .map_err(map_store_err)?
+                .into_iter()
+                .find(|row| row.name == BASE_BRANCH)
+            && existing.kind == D6RefKind::Main
+            && &existing.snapshot != base
+            && self
+                .ledger
+                .get_snapshot(base)
+                .map_err(map_store_err)?
+                .is_some()
+        {
+            return Err(map_store_err(D6StoreError::Ledger(format!(
+                "main ref CAS mismatch on ({}, {})",
+                self.project, BASE_BRANCH
+            ))));
+        }
         let parent_oids = self
             .store
             .resolve_parent_oids(self.ledger.as_ref(), commit.parents())
@@ -2181,9 +2200,16 @@ impl<L: RefLedger> D6Workspace<L> {
                 main_tree.as_ref(),
                 &self.store,
             )?
+            .into_iter()
+            .map(|entry| (entry, None))
+            .collect()
         } else {
             self.store
-                .scan_workspace_tree_with_pending(directory, &policy, pending_main_tree.as_ref())
+                .scan_workspace_tree_with_pending_meta(
+                    directory,
+                    &policy,
+                    pending_main_tree.as_ref(),
+                )
                 .map_err(map_store_err)?
         };
 
@@ -3106,7 +3132,7 @@ impl<L: RefLedger> D6Workspace<L> {
     fn filter_oversized_collecting_meta(
         &self,
         directory: &Path,
-        scanned: Vec<ScannedEntry>,
+        scanned: Vec<ScannedWithMeta>,
         main_tree: Option<&Digest>,
         exempt_trees: &[&Digest],
     ) -> Result<FilteredScanWithBytes, WorkspaceError> {
@@ -3115,12 +3141,16 @@ impl<L: RefLedger> D6Workspace<L> {
         let mut filtered = Vec::with_capacity(scanned.len());
         let mut measured_bytes = 0_u64;
 
-        for entry in scanned {
+        for (entry, meta_opt) in scanned {
             if matches!(entry.kind, ScannedKind::File | ScannedKind::Executable) {
-                let full_path = directory.join(entry.path.as_path());
-                let meta = fs::symlink_metadata(&full_path).map_err(|err| {
-                    WorkspaceError::Unavailable(format!("stat {}: {err}", full_path.display()))
-                })?;
+                let meta = if let Some(meta) = meta_opt {
+                    meta
+                } else {
+                    let full_path = directory.join(entry.path.as_path());
+                    fs::symlink_metadata(&full_path).map_err(|err| {
+                        WorkspaceError::Unavailable(format!("stat {}: {err}", full_path.display()))
+                    })?
+                };
                 if meta.file_type().is_file() {
                     measured_bytes = measured_bytes.saturating_add(meta.len());
                     if meta.len() > self.max_file_bytes {
@@ -3176,8 +3206,9 @@ impl<L: RefLedger> D6Workspace<L> {
         main_tree: Option<&Digest>,
         exempt_trees: &[&Digest],
     ) -> Result<FilteredScanWithMeta, WorkspaceError> {
+        let with_meta = scanned.into_iter().map(|entry| (entry, None)).collect();
         let (filtered, oversized, _) =
-            self.filter_oversized_collecting_meta(directory, scanned, main_tree, exempt_trees)?;
+            self.filter_oversized_collecting_meta(directory, with_meta, main_tree, exempt_trees)?;
         Ok((filtered, oversized))
     }
 
@@ -3389,47 +3420,98 @@ impl<L: RefLedger> D6Workspace<L> {
             WorkspaceError::Unavailable(format!("stat {}: {err}", disk_path.display()))
         })?;
         let size = fmeta.len();
-        let reuse = prev.is_some_and(|e| {
+        if size <= u64::try_from(spawn_cas::CHUNK_MAX).unwrap_or(u64::MAX) {
+            match self.mutation_for_small_regular_file(
+                rel, disk_path, &mut file, &fmeta, want_kind, prev, scan_fence, out_cache,
+            )? {
+                SmallFileOutcome::Resolved(res) => return Ok(res),
+                SmallFileOutcome::SizeChanged => {}
+            }
+        } else if prev.is_some_and(|e| {
             e.kind == want_kind
                 && e.size == size
                 && e.digest().is_some_and(|d| self.store.cas().has_blob(&d))
-        });
-        if reuse {
+        }) {
             let digest = sha256_reader(&mut file).map_err(|err| {
                 WorkspaceError::Unavailable(format!("hash {}: {err}", disk_path.display()))
             })?;
             if prev.is_some_and(|e| e.id == digest.as_bytes()) {
-                *out_cache = Some(CachedStatEntry {
-                    dev: fmeta.dev(),
-                    ino: fmeta.ino(),
-                    size,
-                    kind: want_kind,
-                    mtime: (fmeta.mtime(), fmeta.mtime_nsec()),
-                    ctime: (fmeta.ctime(), fmeta.ctime_nsec()),
-                    blob_id: digest.as_bytes(),
-                    fence: scan_fence,
-                });
+                *out_cache = Some(cached_stat_for(
+                    &fmeta, want_kind, size, &digest, scan_fence,
+                ));
                 return Ok(None);
             }
         }
         drop(file);
         let (digest, stored_size) = self.store.put_file_blob(disk_path).map_err(map_store_err)?;
-        *out_cache = Some(CachedStatEntry {
-            dev: fmeta.dev(),
-            ino: fmeta.ino(),
-            size: stored_size,
-            kind: want_kind,
-            mtime: (fmeta.mtime(), fmeta.mtime_nsec()),
-            ctime: (fmeta.ctime(), fmeta.ctime_nsec()),
-            blob_id: digest.as_bytes(),
-            fence: scan_fence,
-        });
+        *out_cache = Some(cached_stat_for(
+            &fmeta,
+            want_kind,
+            stored_size,
+            &digest,
+            scan_fence,
+        ));
         Ok(Some(TreeMutation::Upsert {
             path: split_rel_segments(rel),
             kind: want_kind,
             id: digest.as_bytes(),
             size: stored_size,
         }))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn mutation_for_small_regular_file(
+        &self,
+        rel: &[u8],
+        disk_path: &Path,
+        file: &mut fs::File,
+        fmeta: &fs::Metadata,
+        want_kind: TreeEntryKind,
+        prev: Option<&TreeEntry>,
+        scan_fence: (i64, i64),
+        out_cache: &mut Option<CachedStatEntry>,
+    ) -> Result<SmallFileOutcome, WorkspaceError> {
+        use std::io::Read as _;
+        let size = fmeta.len();
+        let cap = usize::try_from(size).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
+        file.by_ref()
+            .take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                WorkspaceError::Unavailable(format!("read {}: {err}", disk_path.display()))
+            })?;
+        if u64::try_from(bytes.len()).ok() != Some(size) {
+            return Ok(SmallFileOutcome::SizeChanged);
+        }
+        let hashed = spawn_cas::HashedBytes::sha256(&bytes);
+        let digest = hashed.digest();
+        if prev.is_some_and(|e| {
+            e.kind == want_kind
+                && e.size == size
+                && e.id == digest.as_bytes()
+                && self.store.cas().has_blob(digest)
+        }) {
+            *out_cache = Some(cached_stat_for(fmeta, want_kind, size, digest, scan_fence));
+            return Ok(SmallFileOutcome::Resolved(None));
+        }
+        let (stored_digest, stored_size) = self
+            .store
+            .put_small_hashed_bytes(&hashed)
+            .map_err(map_store_err)?;
+        *out_cache = Some(cached_stat_for(
+            fmeta,
+            want_kind,
+            stored_size,
+            &stored_digest,
+            scan_fence,
+        ));
+        Ok(SmallFileOutcome::Resolved(Some(TreeMutation::Upsert {
+            path: split_rel_segments(rel),
+            kind: want_kind,
+            id: stored_digest.as_bytes(),
+            size: stored_size,
+        })))
     }
 
     fn merge_main(
@@ -5099,28 +5181,7 @@ impl<L: RefLedger> D6Workspace<L> {
     }
 
     fn flatten_tree_cached(&self, tree: &Digest) -> Result<FlatTreeMap, WorkspaceError> {
-        if let Some(hit) = self
-            .flatten_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|(d, _)| d == tree)
-            .map(|(_, map)| map.clone())
-        {
-            return Ok(hit);
-        }
-        let flat = Arc::new(self.store.flatten_tree(tree).map_err(map_store_err)?);
-        let mut cache = self
-            .flatten_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.iter().any(|(d, _)| d == tree) {
-            if cache.len() >= FLATTEN_CACHE_CAP {
-                cache.pop_front();
-            }
-            cache.push_back((tree.clone(), flat.clone()));
-        }
-        Ok(flat)
+        self.store.flatten_tree_arc(tree).map_err(map_store_err)
     }
 
     fn is_verified_clean(&self, tree: &Digest, main_tree: Option<&Digest>) -> bool {
@@ -6170,6 +6231,30 @@ fn open_regular_file_nofollow(path: &Path) -> Result<fs::File, WorkspaceError> {
     Ok(file)
 }
 
+enum SmallFileOutcome {
+    Resolved(Option<TreeMutation>),
+    SizeChanged,
+}
+
+fn cached_stat_for(
+    meta: &fs::Metadata,
+    kind: TreeEntryKind,
+    size: u64,
+    digest: &Digest,
+    fence: (i64, i64),
+) -> CachedStatEntry {
+    CachedStatEntry {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size,
+        kind,
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+        blob_id: digest.as_bytes(),
+        fence,
+    }
+}
+
 /// Intentional negative-test helper: scans a workspace while bypassing `.gitignore`
 /// filtering (still excluding `.git` internal components, `.spawn/`, `target/`, and
 /// `ENGINE_RUNTIME_FILES` unless tracked in both `base_tree` and `main_tree`) so the
@@ -6181,12 +6266,12 @@ fn scan_without_gitignore(
     store: &CasMerkleStore,
 ) -> Result<Vec<ScannedEntry>, WorkspaceError> {
     let base_map = match base_tree {
-        Some(t) => store.flatten_tree(t).map_err(map_store_err)?,
-        None => BTreeMap::new(),
+        Some(t) => store.flatten_tree_arc(t).map_err(map_store_err)?,
+        None => Arc::new(BTreeMap::new()),
     };
     let main_map = match main_tree {
-        Some(t) => store.flatten_tree(t).map_err(map_store_err)?,
-        None => BTreeMap::new(),
+        Some(t) => store.flatten_tree_arc(t).map_err(map_store_err)?,
+        None => Arc::new(BTreeMap::new()),
     };
     let mut entries = Vec::new();
     walk_unfiltered(workspace_dir, b"", &base_map, &main_map, &mut entries)?;

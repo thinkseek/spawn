@@ -150,7 +150,11 @@ pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<Te
 }
 
 #[cfg(target_os = "linux")]
-fn started_at_ms(ticks: u64) -> Option<i64> {
+fn boot_time_seconds() -> Option<i64> {
+    static BOOT_TIME_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    if let Some(&boot) = BOOT_TIME_SECS.get() {
+        return Some(boot);
+    }
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     let boot: i64 = stat
         .lines()
@@ -158,7 +162,15 @@ fn started_at_ms(ticks: u64) -> Option<i64> {
         .trim()
         .parse()
         .ok()?;
-    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let _ = BOOT_TIME_SECS.set(boot);
+    Some(boot)
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(ticks: u64) -> Option<i64> {
+    static CLOCK_TICKS_PER_SEC: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let boot = boot_time_seconds()?;
+    let hertz = *CLOCK_TICKS_PER_SEC.get_or_init(|| rustix::param::clock_ticks_per_second().max(1));
     let after = i64::try_from(ticks.saturating_mul(1000) / hertz).ok()?;
     boot.checked_mul(1000)?.checked_add(after)
 }

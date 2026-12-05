@@ -1596,6 +1596,24 @@ fn prepare_context(
     }
 }
 
+type PinnedTaskKey = (Option<std::path::PathBuf>, std::path::PathBuf, i64);
+type PinnedTaskCache = std::sync::Mutex<std::collections::HashSet<PinnedTaskKey>>;
+
+fn pinned_accepted_tasks_cache() -> &'static PinnedTaskCache {
+    static CACHE: std::sync::OnceLock<PinnedTaskCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn mark_pinned_accepted_task(cache: &PinnedTaskCache, key: PinnedTaskKey) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 4096 {
+        guard.clear();
+    }
+    guard.insert(key);
+}
+
 fn persist_accepted_worker_commits(
     store: &PostgresStore,
     root: Option<&Path>,
@@ -1606,11 +1624,20 @@ fn persist_accepted_worker_commits(
         return;
     };
     let default_repo = crate::config::env_value("SPAWN_GIT_REPO").map(std::path::PathBuf::from);
+    let cache = pinned_accepted_tasks_cache();
     for task in work
         .tasks
         .iter()
         .filter(|task| task.state == spawn_core::mission::TaskState::Accepted)
     {
+        let key = (default_repo.clone(), root.to_path_buf(), task.id);
+        if cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            continue;
+        }
         if crate::sources::task_worker_head_pinned(
             store,
             default_repo.as_deref(),
@@ -1619,6 +1646,7 @@ fn persist_accepted_worker_commits(
             task.id,
             "accepted",
         ) {
+            mark_pinned_accepted_task(cache, key);
             continue;
         }
         match crate::sources::persist_task_worker_commits(
@@ -1629,10 +1657,13 @@ fn persist_accepted_worker_commits(
             task.id,
             "accepted",
         ) {
-            Ok(Some(sha)) => lines.push(format!(
-                "dispatch: task #{} preserved accepted worker HEAD {sha}",
-                task.id
-            )),
+            Ok(Some(sha)) => {
+                mark_pinned_accepted_task(cache, key);
+                lines.push(format!(
+                    "dispatch: task #{} preserved accepted worker HEAD {sha}",
+                    task.id
+                ));
+            }
             Ok(None) => {}
             Err(error) => lines.push(format!(
                 "dispatch: task #{} worker HEAD preserve: {error}",

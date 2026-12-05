@@ -76,17 +76,17 @@ pub fn next_chunk_len(buf: &[u8]) -> usize {
     let gear = fastcdc_gear_table();
     let limit = buf.len().min(CHUNK_MAX);
     let mut fp: u64 = 0;
-    for (offset, &byte) in buf[CHUNK_MIN..limit].iter().enumerate() {
+    let split = (CHUNK_AVG - 1).min(limit);
+    for (offset, &byte) in buf[CHUNK_MIN..split].iter().enumerate() {
         fp = (fp << 1).wrapping_add(gear[usize::from(byte)]);
-        let len = CHUNK_MIN + offset + 1;
-        if len == CHUNK_MAX {
-            return CHUNK_MAX;
+        if (fp & MASK_S) == 0 {
+            return CHUNK_MIN + offset + 1;
         }
-        if len < CHUNK_AVG && (fp & MASK_S) == 0 {
-            return len;
-        }
-        if len >= CHUNK_AVG && (fp & MASK_L) == 0 {
-            return len;
+    }
+    for (offset, &byte) in buf[split..limit].iter().enumerate() {
+        fp = (fp << 1).wrapping_add(gear[usize::from(byte)]);
+        if (fp & MASK_L) == 0 {
+            return split + offset + 1;
         }
     }
     limit
@@ -263,6 +263,27 @@ fn read_up_to(reader: &mut impl Read, dst: &mut [u8]) -> io::Result<(usize, bool
 }
 
 impl Store {
+    /// Fast-path single-object put for an already-hashed in-memory payload of
+    /// at most [`CHUNK_MAX`] bytes (zero 64 KiB scratch buffer and zero duplicate hash).
+    pub fn put_small_hashed_bytes(
+        &self,
+        namespace: &str,
+        hashed: &crate::digest::HashedBytes<'_>,
+    ) -> Result<(Digest, u64), CasError> {
+        let bytes = hashed.bytes();
+        let digest = hashed.digest();
+        if bytes.len() > CHUNK_MAX {
+            return Err(CasError::TooLarge {
+                kind: "small hashed blob",
+                size: bytes.len(),
+                max: CHUNK_MAX,
+            });
+        }
+        self.put_or_repair_hashed_bytes(namespace, bytes, digest)?;
+        let size = u64::try_from(bytes.len()).map_err(|_| bad_format("blob size overflow"))?;
+        Ok((digest.clone(), size))
+    }
+
     /// Store any blob stream in `namespace` under D6 Phase 0 rules:
     /// `<= 4 MiB` stored whole under `objects/sha256/`;
     /// `> 4 MiB` split deterministically with FastCDC v1 into `<= 4 MiB` chunk
@@ -272,8 +293,23 @@ impl Store {
         namespace: &str,
         reader: &mut impl Read,
     ) -> Result<StoredBlob, CasError> {
-        let mut buf = vec![0_u8; CHUNK_MAX + 1];
+        let mut buf = vec![0_u8; 64 * 1024];
         let (mut available, mut eof) = read_up_to(reader, &mut buf)?;
+        if eof {
+            let slice = &buf[..available];
+            let digest = sha256_of(slice);
+            self.put_or_repair_hashed_bytes(namespace, slice, &digest)?;
+            return Ok(StoredBlob {
+                digest,
+                size: u64::try_from(available).map_err(|_| bad_format("blob size overflow"))?,
+                chunked: false,
+                chunk_count: 1,
+            });
+        }
+        buf.resize(CHUNK_MAX + 1, 0);
+        let (read_more, hit_eof) = read_up_to(reader, &mut buf[available..])?;
+        available += read_more;
+        eof = hit_eof;
         if available <= CHUNK_MAX && eof {
             let slice = &buf[..available];
             let digest = sha256_of(slice);
@@ -636,5 +672,73 @@ impl Store {
 impl Hasher {
     pub(crate) fn from_sha256() -> Self {
         crate::Algo::Sha256.hasher()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_next_chunk_len(buf: &[u8]) -> usize {
+        if buf.len() <= CHUNK_MIN {
+            return buf.len();
+        }
+        let gear = fastcdc_gear_table();
+        let limit = buf.len().min(CHUNK_MAX);
+        let mut fp: u64 = 0;
+        for (offset, &byte) in buf[CHUNK_MIN..limit].iter().enumerate() {
+            fp = (fp << 1).wrapping_add(gear[usize::from(byte)]);
+            let len = CHUNK_MIN + offset + 1;
+            if len == CHUNK_MAX {
+                return CHUNK_MAX;
+            }
+            if len < CHUNK_AVG && (fp & MASK_S) == 0 {
+                return len;
+            }
+            if len >= CHUNK_AVG && (fp & MASK_L) == 0 {
+                return len;
+            }
+        }
+        limit
+    }
+
+    #[test]
+    fn next_chunk_len_two_loop_matches_reference_across_boundaries() {
+        let mut data = vec![0_u8; CHUNK_MAX + 4096];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for byte in &mut data {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = u8::try_from(state & 0xFF).unwrap_or(0);
+        }
+        for len in [
+            0,
+            1,
+            CHUNK_MIN - 1,
+            CHUNK_MIN,
+            CHUNK_MIN + 1,
+            CHUNK_AVG - 2,
+            CHUNK_AVG - 1,
+            CHUNK_AVG,
+            CHUNK_AVG + 1,
+            CHUNK_MAX - 1,
+            CHUNK_MAX,
+            CHUNK_MAX + 123,
+        ] {
+            let slice = &data[..len];
+            assert_eq!(
+                next_chunk_len(slice),
+                reference_next_chunk_len(slice),
+                "len={len}"
+            );
+        }
+        // Exhaustive check on a high-entropy slice and zero slice across split boundaries.
+        let zeros = vec![0_u8; CHUNK_MAX + 64];
+        assert_eq!(next_chunk_len(&zeros), reference_next_chunk_len(&zeros));
+        assert_eq!(
+            next_chunk_len(&zeros[..CHUNK_AVG - 1]),
+            reference_next_chunk_len(&zeros[..CHUNK_AVG - 1])
+        );
     }
 }

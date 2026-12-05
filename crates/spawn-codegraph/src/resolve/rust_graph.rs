@@ -91,37 +91,80 @@ pub(super) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub(super) fn parse_all(
     sources: &BTreeMap<String, String>,
 ) -> Vec<(String, Result<rust::FileFacts, String>)> {
-    let rust_sources = || {
-        sources
-            .iter()
-            .filter(|(path, _)| crate::is_rust_source(path))
-    };
-    let work = || {
-        rust_sources()
-            .map(|(path, text)| {
-                let facts = std::panic::catch_unwind(|| rust::parse(text))
-                    .unwrap_or_else(|_| Err("the parser panicked on this file".to_string()));
-                (path.clone(), facts)
-            })
-            .collect::<Vec<_>>()
-    };
-    let unparsed = |why: &str| {
-        rust_sources()
-            .map(|(path, _)| (path.clone(), Err(why.to_string())))
-            .collect::<Vec<_>>()
-    };
-    std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .name("codegraph-parse".to_string())
-            .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, work)
-        {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|_| unparsed("the parser panicked")),
-            Err(_) => unparsed("the parser's thread could not be started"),
+    type ParseResult = (String, Result<rust::FileFacts, String>);
+    type WorkerBucket = Vec<(usize, ParseResult)>;
+
+    let items: Vec<(&String, &String)> = sources
+        .iter()
+        .filter(|(path, _)| crate::is_rust_source(path))
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let total = items.len();
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(total);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let per_worker: Vec<Option<WorkerBucket>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_id in 0..worker_count {
+            let items = &items;
+            let next_idx = &next_idx;
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("codegraph-parse-{worker_id}"))
+                .stack_size(PARSE_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let (path, text) = items[idx];
+                        let facts =
+                            std::panic::catch_unwind(|| rust::parse(text)).unwrap_or_else(|_| {
+                                Err("the parser panicked on this file".to_string())
+                            });
+                        local.push((idx, (path.clone(), facts)));
+                    }
+                    local
+                })
+            {
+                handles.push(handle);
+            }
         }
-    })
+        if handles.is_empty() {
+            return Vec::new();
+        }
+        handles.into_iter().map(|h| h.join().ok()).collect()
+    });
+    if per_worker.is_empty() {
+        return items
+            .iter()
+            .map(|(path, _)| {
+                (
+                    (*path).clone(),
+                    Err("the parser's thread could not be started".to_string()),
+                )
+            })
+            .collect();
+    }
+    let mut out: Vec<Option<(String, Result<rust::FileFacts, String>)>> = vec![None; total];
+    for bucket in per_worker.into_iter().flatten() {
+        for (idx, item) in bucket {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = Some(item);
+            }
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| (items[idx].0.clone(), Err("the parser panicked".to_string())))
+        })
+        .collect()
 }
 
 pub(super) struct PackageUnit {
