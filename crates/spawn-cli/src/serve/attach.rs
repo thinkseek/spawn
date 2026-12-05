@@ -10154,8 +10154,8 @@ mod tests {
         drop(remote);
         srv.join().unwrap();
 
-        // Full WS session overflow check: sending more input than REMOTE_ATTACH_MAX_OUTBOUND
-        // without draining upstream must fail closed with CLOSE_POLICY (1008).
+        // Part B: Full WS -> RemoteAttachStream -> mock relay round-trip of MAX_INBOUND_FRAME
+        // (65,536 bytes + 9-byte wire header) proves 64 KiB inputs are delivered intact.
         let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay_addr = relay_listener.local_addr().unwrap();
         let relay_srv = std::thread::spawn(move || {
@@ -10164,10 +10164,25 @@ mod tests {
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
             )
             .unwrap();
-            // Do not drain outbound so buffer fills until WS closes.
-            let mut drain = [0u8; 64];
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = sock.read(&mut drain);
+            let mut hello_resize = Vec::new();
+            hello_resize.extend_from_slice(&1u32.to_le_bytes());
+            hello_resize.push(WIRE_RESIZE);
+            hello_resize.extend_from_slice(&4u32.to_le_bytes());
+            hello_resize.extend_from_slice(&[80, 0, 24, 0]);
+            sock.write_all(&hello_resize).unwrap();
+
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut got = Vec::new();
+            let mut tmp = [0u8; 16 * 1024];
+            let need = 9 + MAX_INBOUND_FRAME;
+            while got.len() < need {
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&tmp[..n]),
+                    Err(e) => panic!("relay_srv read failed after {} bytes: {e}", got.len()),
+                }
+            }
+            got
         });
         let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
             url: format!("http://{relay_addr}"),
@@ -10194,25 +10209,12 @@ mod tests {
             );
             let mask = [0x21, 0x32, 0x43, 0x54];
             let chunk = vec![b'A'; MAX_INBOUND_FRAME];
-            // Send 5 chunks (> 256 KiB); server must reject with CLOSE_POLICY (1008) when buffer saturates.
-            for _ in 0..5 {
-                if browser
-                    .write_all(&masked_frame(OP_BINARY, true, &chunk, mask))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            loop {
-                let (op, pl) = read_tcp_ws_frame(&mut browser);
-                if op == OP_CLOSE {
-                    let code = u16::from_be_bytes([pl[0], pl[1]]);
-                    assert_eq!(code, CLOSE_POLICY, "expected CLOSE_POLICY 1008 on overflow");
-                    let _ =
-                        browser.write_all(&masked_frame(OP_CLOSE, true, &code.to_be_bytes(), mask));
-                    break;
-                }
-            }
+            browser
+                .write_all(&masked_frame(OP_BINARY, true, &chunk, mask))
+                .unwrap();
+            browser
+                .write_all(&masked_frame(OP_CLOSE, true, &1000u16.to_be_bytes(), mask))
+                .unwrap();
         });
         let (server_ws, _) = ws_listener.accept().unwrap();
         server_ws.set_nonblocking(true).unwrap();
@@ -10226,6 +10228,107 @@ mod tests {
         );
         drop(upstream);
         ws_client.join().unwrap();
-        relay_srv.join().unwrap();
+        let relayed = relay_srv.join().unwrap();
+        assert!(
+            relayed.len() >= 9 + MAX_INBOUND_FRAME
+                && relayed[4] == WIRE_INPUT
+                && u32::from_le_bytes(relayed[5..9].try_into().unwrap()) as usize
+                    == MAX_INBOUND_FRAME
+                && relayed[9..9 + MAX_INBOUND_FRAME].iter().all(|&b| b == b'A'),
+            "expected full 64 KiB WIRE_INPUT frame intact on relay, got len={}",
+            relayed.len()
+        );
+
+        // Part C: Deterministically exercise queue_input returning false inside
+        // run_session_with_mode -> must close WS with CLOSE_POLICY (1008), not silently drop.
+        struct FullInputAttachStream {
+            fd_holder: TcpStream,
+            sent_resize: bool,
+        }
+        impl std::os::fd::AsFd for FullInputAttachStream {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.fd_holder.as_fd()
+            }
+        }
+        impl AttachStreamOps for FullInputAttachStream {
+            fn eof(&self) -> bool {
+                false
+            }
+            fn queue_credit(&mut self, _bytes: u32) {}
+            fn queue_input(&mut self, _bytes: &[u8]) -> bool {
+                false
+            }
+            fn queue_close(&mut self) {}
+            fn outbound_pending(&self) -> bool {
+                false
+            }
+            fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError> {
+                Ok(false)
+            }
+            fn poll_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
+                if !self.sent_resize {
+                    self.sent_resize = true;
+                    return Ok(Some(HerdrAttachFrame::Resize { cols: 80, rows: 24 }));
+                }
+                Ok(None)
+            }
+        }
+        let dummy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dummy_addr = dummy_listener.local_addr().unwrap();
+        let dummy_srv = std::thread::spawn(move || {
+            let (_s, _) = dummy_listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let fd_holder = TcpStream::connect(dummy_addr).unwrap();
+        fd_holder.set_nonblocking(true).unwrap();
+        let mut full_stream = FullInputAttachStream {
+            fd_holder,
+            sent_resize: false,
+        };
+        let ws_ovf_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_ovf_addr = ws_ovf_listener.local_addr().unwrap();
+        let ws_ovf_client = std::thread::spawn(move || {
+            let mut browser = TcpStream::connect(ws_ovf_addr).unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (_, ready) = read_tcp_ws_frame(&mut browser);
+            assert!(
+                std::str::from_utf8(&ready)
+                    .unwrap()
+                    .contains("\"mode\":\"ttyd\"")
+            );
+            let mask = [0x11, 0x22, 0x33, 0x44];
+            browser
+                .write_all(&masked_frame(OP_BINARY, true, b"hello", mask))
+                .unwrap();
+            loop {
+                let (op, pl) = read_tcp_ws_frame(&mut browser);
+                if op == OP_CLOSE {
+                    let code = u16::from_be_bytes([pl[0], pl[1]]);
+                    assert_eq!(code, CLOSE_POLICY, "expected CLOSE_POLICY 1008 on overflow");
+                    let reason = std::str::from_utf8(&pl[2..]).unwrap_or("");
+                    assert!(
+                        reason.contains("interactive relay outbound buffer full"),
+                        "unexpected close reason: {reason}"
+                    );
+                    let _ =
+                        browser.write_all(&masked_frame(OP_CLOSE, true, &code.to_be_bytes(), mask));
+                    break;
+                }
+            }
+        });
+        let (server_ovf_ws, _) = ws_ovf_listener.accept().unwrap();
+        server_ovf_ws.set_nonblocking(true).unwrap();
+        run_session_with_mode(
+            server_ovf_ws,
+            &mut full_stream,
+            Vec::new(),
+            "orb/tmux-p4",
+            StreamDeadline::Unbounded,
+            AttachMode::InteractiveTtyd,
+        );
+        ws_ovf_client.join().unwrap();
+        dummy_srv.join().unwrap();
     }
 }
