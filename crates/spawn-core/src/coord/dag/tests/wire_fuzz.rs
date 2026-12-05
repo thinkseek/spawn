@@ -168,7 +168,12 @@ fn with_extra(input: &impl serde::Serialize, path: &[&str]) -> String {
     let mut value = serde_json::to_value(input).expect("encode");
     let mut cursor = &mut value;
     for key in path {
-        cursor = &mut cursor[*key];
+        cursor = if cursor.is_array() {
+            let idx: usize = key.parse().expect("array index");
+            &mut cursor[idx]
+        } else {
+            &mut cursor[*key]
+        };
     }
     cursor
         .as_object_mut()
@@ -257,7 +262,12 @@ fn evaluate_dag_json_refuses_an_unknown_field_on_every_event_kind() {
         },
     ];
     for kind in events {
-        let body = with_extra(&envelope(1, None, kind), &["kind"]);
+        let req = DagVerifyRequest {
+            schema_version: DAG_SCHEMA_VERSION.to_owned(),
+            plan: two_node_plan(),
+            events: vec![envelope(1, None, kind)],
+        };
+        let body = with_extra(&req, &["events", "0", "kind"]);
         let error = evaluate_dag_json(&body).expect_err("extra");
         assert!(
             error.starts_with("invalid DagVerifyRequest JSON:"),
@@ -294,7 +304,7 @@ fn a_wrong_schema_version_is_a_domain_refusal() {
 #[test]
 fn an_unknown_node_is_a_domain_refusal() {
     let mut unknown = two_node_plan();
-    unknown.nodes[1].parent = Some("missing".to_owned());
+    unknown.nodes[1].depends_on = vec!["missing".to_owned()];
     let body = plan_waves_json(&json_of(&unknown)).expect("domain refusal");
     assert_domain_refusal(&body, "unknown_node");
 }
