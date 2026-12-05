@@ -2312,25 +2312,7 @@ impl AgentResults {
     }
 }
 
-/// The source's branch (`refs/heads/main`, the one rule every path uses)
-/// and its commit, as `git ls-remote` sees it. Never remote `HEAD`: its
-/// default may name another branch. `ls-remote` matches its pattern against
-/// every ref's tail, so `refs/heads/main` also lists
-/// `refs/heads/archive/refs/heads/main`, which sorts first: only the line
-/// whose ref column is exactly `refs/heads/main` is main (R4 P1-3).
-pub(crate) fn source_head(source: &str) -> Result<(String, String), String> {
-    const MAIN: &str = "refs/heads/main";
-    let source = sources::MissionSource::parse(source)?;
-    let listing = git(&["ls-remote", "--heads", "--", source.as_str(), MAIN])?;
-    let commit = listing
-        .lines()
-        .find_map(|line| {
-            line.split_once('\t')
-                .and_then(|(oid, name)| (name == MAIN && !oid.is_empty()).then_some(oid))
-        })
-        .ok_or_else(|| format!("{} has no {MAIN}", source.as_str()))?;
-    Ok((MAIN.to_string(), commit.to_string()))
-}
+pub(crate) use sources::source_head;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunMode {
@@ -7358,7 +7340,7 @@ impl Judge {
                         .iter()
                         .zip(&classes)
                         .map(|(failure, class)| {
-                            json!({"test": failure.test, "message": crate::deliver::one_line(&failure.message, 200),
+                            json!({"test": failure.test, "message": crate::text_util::one_line(&failure.message, 200),
                                    "class": class.name()})
                         })
                         .collect();

@@ -34,7 +34,7 @@ use super::stub::HANDOFF;
 use super::taken::{delivery_mark, taken};
 use super::unfinished_note::{REFUSED_KEY, note_retry, send_note};
 use super::waits::Waits;
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 use crate::dispatch::Facts;
 
 /// Where a sealed handoff's draft is kept, relative to the workspace.

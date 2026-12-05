@@ -259,7 +259,7 @@ fn landing(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<Value
     {
         return Err(format!("--deployed is a full commit id, not '{commit}'"));
     }
-    let (_, main) = crate::integrate::source_head(&source)?;
+    let (_, main) = crate::sources::source_head(&source)?;
     let mut read = store
         .main_landing(&source, &main, deployed.as_deref())
         .map_err(|error| error.to_string())?;
@@ -338,7 +338,7 @@ pub(crate) fn hold_source(
     let lock = store
         .source_hold_lock(source)
         .map_err(|error| error.to_string())?;
-    let (_, main) = crate::integrate::source_head(source)?;
+    let (_, main) = crate::sources::source_head(source)?;
     let held = store
         .source_hold(source, &main, bound, reason)
         .map_err(|error| error.to_string())?;
@@ -1980,8 +1980,8 @@ fn episodes_cmd(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<
     // From the replay checkpoint kept in the context store, when there is
     // one: only the records after it are read (the parity check above
     // always folds the whole stream).
-    let (episodes, summary) = match crate::coord_cli::cas::ContextCas::locate(None)
-        .and_then(|dir| crate::coord_cli::cas::ContextCas::open(&dir))
+    let (episodes, summary) = match crate::coord_store::cas::ContextCas::locate(None)
+        .and_then(|dir| crate::coord_store::cas::ContextCas::open(&dir))
     {
         Ok(cas) => {
             let (episodes, summary, _) = store
@@ -2058,7 +2058,7 @@ fn add(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<i64, Stri
 /// Refuses a local source (an absolute path) whose `HEAD` names no commit
 /// while it holds branches: a bare repository made with another default
 /// branch (`HEAD` at `refs/heads/master`, only `main` pushed). Every task
-/// would later fail on "`<source>` has no HEAD" ([`crate::integrate::source_head`]),
+/// would later fail on "`<source>` has no HEAD" ([`crate::sources::source_head`]),
 /// so `mission add` says it once, with the repair. A source that holds no
 /// branch yet (nothing pushed) is accepted: it is a new project's, and so is
 /// one git cannot read here, or a remote one, as before. The error names

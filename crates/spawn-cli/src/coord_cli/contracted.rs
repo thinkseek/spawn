@@ -19,9 +19,9 @@ use spawn_core::coord::{Canonical, Sha256, TaskContract};
 use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
 
-use super::cas::ContextCas;
 use super::revision::{ContractFile, Plan, Refusal, plan, publish, stage};
 use crate::Flags;
+use crate::coord_store::cas::ContextCas;
 
 /// A revision as written.
 pub(crate) struct Written {

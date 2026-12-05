@@ -23,12 +23,4 @@ or `ps -p <pid>`, in a command of its own.";
 pub(crate) const PROCESSES_LINE: &str =
     "Never kill a process you did not start; stop your own background jobs by their id.";
 
-/// `text` on one line, cut to `limit` characters.
-pub(crate) fn one_line(text: &str, limit: usize) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= limit {
-        flat
-    } else {
-        format!("{}…", flat.chars().take(limit).collect::<String>())
-    }
-}
+pub(crate) use crate::text_util::one_line;

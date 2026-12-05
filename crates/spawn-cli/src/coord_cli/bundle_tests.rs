@@ -29,7 +29,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
-use super::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, keep, pages};
+use crate::coord_store::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, keep, pages};
 
 pub(crate) const SOURCE: &str = "/tmp/spawn-bundle-repo";
 
@@ -552,8 +552,9 @@ fn every_decision_a_bundle_names_is_kept_beside_it() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&scratch);
-    let cas =
-        super::cas::ContextCas::new(spawn_cas::Store::open(scratch.join("cas")).expect("a store"));
+    let cas = crate::coord_store::cas::ContextCas::new(
+        spawn_cas::Store::open(scratch.join("cas")).expect("a store"),
+    );
     let kept = keep(&cas, &folded).expect("kept");
     assert_eq!(
         kept.first().copied(),

@@ -32,7 +32,7 @@ use super::before_send::text_of;
 use super::binding::{Launched, check, launched};
 use super::context_files::materialize_held;
 use super::stub::claimed_binding;
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// The Bridge's workspace hook ([`StartWorkspaceHook`]) for the commands
 /// of `trusted` logins: the context of the contracted task a start, a

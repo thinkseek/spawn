@@ -1,22 +1,22 @@
 //! The commands of the shared context plane (`spawn_core::coord`): a
 //! task's contract (`spawn task assign --contract-file`, `spawn task
 //! contract`), a decision (`spawn decide`), any record by its digest
-//! (`spawn context show`), and stateless chain verification (`spawn context
+//! (`spawn context show`), DB/CAS chain export (`spawn context
+//! export-chain`), and stateless chain verification (`spawn context
 //! verify-chain`).
 //!
 //! The log is the truth: every record is written through its SQL function,
 //! which keeps it inline. The `context` namespace of the D6 store
-//! ([`cas`]) is how workers and nodes read a record by digest without the
-//! database; an open task's records are pinned there, and a record that was
-//! evicted is rebuilt from the log ([`show`]). Nothing here reads or writes
-//! the D6 `tree` or `blob` namespaces.
+//! ([`crate::coord_store::cas`]) is how workers and nodes read a record by
+//! digest without the database; an open task's records are pinned there,
+//! and a record that was evicted is rebuilt from the log ([`show`]).
+//! Nothing here writes the D6 `tree` or `blob` namespaces (`export_chain`
+//! reads them read-only with `OnDamage::Keep`).
 
-pub(crate) mod bundle;
-pub(crate) mod cas;
 mod contracted;
 mod decide;
+mod export_chain;
 mod input;
-pub(crate) mod protected;
 mod revision;
 mod show;
 mod verify_chain;
@@ -45,11 +45,14 @@ pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|tas
 
 /// `spawn context`'s usage.
 pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--cas-dir <dir>]
+       spawn context export-chain --tasks <id1[,id2,...]> [--verifier-digest <sha256:...>] [--cas-dir <dir>]
        spawn context verify-chain <file|->
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from
        the log (a contract, a decision or a sealed handoff) and written back. The bytes are
        checked against the digest before they are printed; a digest nothing holds is an error.
+       export-chain: assembles a ChainBundle JSON from PG contracts, handoffs, acceptance
+       records, and D6 sources for `verify-chain -`.
        verify-chain: stateless verification of a chain bundle JSON, exiting 0 on receipt or 1
        on violations)";
 
@@ -57,6 +60,7 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
 pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
     match rest.split_first() {
         Some((verb, tail)) if verb == "show" => show::show(tail),
+        Some((verb, tail)) if verb == "export-chain" => export_chain::command(tail),
         Some((verb, tail)) if verb == "verify-chain" => verify_chain::command(tail),
         _ => Err(CONTEXT_USAGE.to_string()),
     }

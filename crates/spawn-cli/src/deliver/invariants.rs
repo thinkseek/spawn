@@ -22,7 +22,7 @@ use spawn_core::coord::{Invariant, RepoPath, Sha256, TaskContract};
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 
 use super::seal::CommitView;
-use crate::coord_cli::protected::ProtectedList;
+use crate::coord_store::protected::ProtectedList;
 
 /// Where the feature registry is in a source's tree.
 pub(crate) const REGISTRY: &str = "docs/feature-map/registry.json";

@@ -17,7 +17,7 @@ use spawn_core::coord::{
 
 use spawn_host::tree_path::TreePath;
 
-use super::protected::ProtectedList;
+use crate::coord_store::protected::ProtectedList;
 
 /// A `--contract-file`: JSON, every field but `goal` optional.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

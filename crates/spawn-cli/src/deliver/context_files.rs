@@ -40,7 +40,7 @@ use super::mounts::Mounts;
 use super::rows::TaskRow;
 use super::stub::CONTEXT_DIR;
 use super::work::Work;
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// How old a pin with no open task must be before it goes.
 pub(crate) const PIN_GRACE: Duration = Duration::from_mins(10);

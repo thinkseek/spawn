@@ -231,14 +231,14 @@ fn note(store: &PostgresStore, root: &Path, drift: &PendingDrift) -> Result<Stri
         .task_contract_held(drift.task)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("task #{} has no contract", drift.task))?;
-    let folded = crate::coord_cli::bundle::fold(
+    let folded = crate::coord_store::bundle::fold(
         store,
         drift.mission,
         drift.task,
         held.contract.invariants.clone(),
     )?;
     let cas = crate::deliver::context_store(root)?;
-    let kept = crate::coord_cli::bundle::keep(&cas, &folded)?;
+    let kept = crate::coord_store::bundle::keep(&cas, &folded)?;
     cas.pin_task(drift.task, &kept)?;
     let bundle = kept[0];
     let shown: Vec<String> = stale.iter().take(3).map(ToString::to_string).collect();

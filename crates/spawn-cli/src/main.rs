@@ -78,6 +78,7 @@ mod config;
 mod config_file;
 mod context;
 mod coord_cli;
+mod coord_store;
 mod coord_view;
 mod core_lines_sample;
 mod cost;
@@ -119,6 +120,7 @@ mod sources;
 mod storage;
 mod storage_bytes;
 mod supervise;
+mod text_util;
 mod toml_parser;
 mod verify;
 

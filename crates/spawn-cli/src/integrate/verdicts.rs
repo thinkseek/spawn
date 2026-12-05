@@ -284,7 +284,7 @@ pub(crate) fn cannot_judge_cause(scenario: &str, log: &str) -> Option<String> {
     }
     in_own_block
         .or(by_name)
-        .map(|text| crate::deliver::one_line(text, 400))
+        .map(|text| crate::text_util::one_line(text, 400))
 }
 
 /// The evidence a `host_fault` record names when the host cannot judge the

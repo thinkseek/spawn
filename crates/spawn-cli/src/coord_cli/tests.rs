@@ -9,12 +9,12 @@ use spawn_core::coord::{
 };
 use spawn_postgres::ContextRecord;
 
-use super::cas::{ContextCas, digest_of};
 use super::decide::{decision, subject, supersedes};
 use super::input::{Binding, ContractInput};
-use super::protected::ProtectedList;
 use super::show::{Found, find};
 use crate::Flags;
+use crate::coord_store::cas::{ContextCas, digest_of};
+use crate::coord_store::protected::ProtectedList;
 
 const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 const DECISION: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/decision.ctx");

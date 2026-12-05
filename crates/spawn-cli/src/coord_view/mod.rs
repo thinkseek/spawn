@@ -219,8 +219,8 @@ impl CoordinatorView {
         // (issue #423). The helper returns an empty list on any failure.
         inputs.owner_notes = crate::serve::attention::supervisor_owner_lines(store);
         let view = Self::of(&inputs);
-        if let Ok(cas) = crate::coord_cli::cas::ContextCas::locate(None)
-            .and_then(|dir| crate::coord_cli::cas::ContextCas::open(&dir))
+        if let Ok(cas) = crate::coord_store::cas::ContextCas::locate(None)
+            .and_then(|dir| crate::coord_store::cas::ContextCas::open(&dir))
         {
             let _ = cas.put_bytes(view.text.as_bytes());
         }

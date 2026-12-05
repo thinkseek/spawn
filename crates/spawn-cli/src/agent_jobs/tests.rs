@@ -857,11 +857,11 @@ impl World {
     }
 
     /// The host's context store, where its contracts' records are.
-    fn cas(&self) -> crate::coord_cli::cas::ContextCas {
+    fn cas(&self) -> crate::coord_store::cas::ContextCas {
         let cas_dir = crate::config::D6RuntimeConfig::from_env()
             .expect("the D6 settings")
             .effective_cas_dir(&self.root());
-        crate::coord_cli::cas::ContextCas::new(
+        crate::coord_store::cas::ContextCas::new(
             spawn_cas::Store::open(cas_dir).expect("the host's store"),
         )
     }

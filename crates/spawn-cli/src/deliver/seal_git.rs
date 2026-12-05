@@ -46,7 +46,7 @@ use super::seal::{
     CommitView, Entry, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, fits, parse_draft, seal,
 };
 use super::stub::HANDOFF;
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 
 /// How much of a blob is read from git at a time.
 const CHUNK: usize = 64 * 1024;

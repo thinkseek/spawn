@@ -48,7 +48,7 @@ const HEADING: usize = 64;
 /// `text` on one line, cut to at most `room` bytes on a character
 /// boundary (an ellipsis marking a cut).
 fn cut(text: &str, room: usize) -> String {
-    let flat = crate::deliver::one_line(text, usize::MAX);
+    let flat = crate::text_util::one_line(text, usize::MAX);
     if flat.len() <= room {
         return flat;
     }

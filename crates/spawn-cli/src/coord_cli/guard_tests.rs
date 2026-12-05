@@ -10,12 +10,12 @@ use std::os::unix::fs::PermissionsExt;
 
 use spawn_core::coord::{Canonical, ContextBundle, RECORD_CAP, Sha256, TaskContract, Text};
 
-use super::bundle::Folded;
-use super::cas::{ContextCas, digest_of};
 use super::decide::decision;
 use super::input::{ContractInput, read_capped};
 use super::revision::keep_checked;
 use crate::Flags;
+use crate::coord_store::bundle::Folded;
+use crate::coord_store::cas::{ContextCas, digest_of};
 
 const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 
@@ -107,7 +107,7 @@ fn folded() -> Folded {
         bundle: bundle(),
         facts: std::collections::BTreeMap::new(),
         decisions: std::collections::BTreeMap::new(),
-        omitted: super::bundle::Omitted::default(),
+        omitted: crate::coord_store::bundle::Omitted::default(),
     }
 }
 

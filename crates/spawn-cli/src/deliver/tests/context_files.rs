@@ -24,7 +24,7 @@ use super::super::rows::TaskRow;
 use super::super::stub::{CONTRACT_FILE, STUB_CAP, record_file};
 use super::stub::held;
 use super::{bare, task, work};
-use crate::coord_cli::cas::ContextCas;
+use crate::coord_store::cas::ContextCas;
 use crate::dispatch::Order;
 
 /// A directory under the system's temporary one, removed when dropped.

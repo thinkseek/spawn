@@ -56,6 +56,12 @@ pub use drift::{DriftAction, DriftCause, DriftRecord, Replan};
 pub use error::CoordError;
 pub use extend::{Extension, extension};
 pub use facts::{cited, fact_digests};
+pub use fission::{
+    AdmittedSplit, BudgetField, CONFLICT_TRAILER, FissionContext, Lineage,
+    MAX_ACTIVE_SUBTASKS_PER_RESIDENT, MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, RESIDENT_ID_CAP,
+    SPLIT_BRIEF_CAP, SPLIT_TITLE_CAP, SplitError, SplitProposal, SplitRejection, SubTaskProposal,
+    admit_split, lease_subset_of, parse_split_json,
+};
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HandoffDraft,
     HandoffPacket, Outcome,
