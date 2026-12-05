@@ -2979,6 +2979,16 @@ pub(crate) struct PackedGateTarget {
 /// (32 bytes) and the first fat Mach-O slice entry (offset 8 + 20).
 const GATE_HEADER_PROBE: usize = 64;
 
+/// Largest gate slot file the controller pack verifies and stages. A
+/// candidate slot whose sampled length exceeds this is rejected before any
+/// buffer is allocated, and the bounded read caps the bytes actually pulled
+/// in, so an oversized planted slot cannot exhaust the packer's memory
+/// (round-4 review P1: the unbounded `read_to_end`).
+const MAX_GATE_SLOT_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest pin-manifest document the gate verifier reads and parses; the
+/// closed 7-key manifest is a small fixed-domain JSON document.
+const MAX_GATE_PIN_MANIFEST_BYTES: u64 = 64 * 1024;
+
 /// ELF `EI_CLASS` values.
 const ELFCLASS32: u8 = 1;
 const ELFCLASS64: u8 = 2;
@@ -3770,6 +3780,40 @@ fn verify_controller_gate_inputs(controller: &Path) -> Result<VerifiedController
     })
 }
 
+/// Read a gate input through a hard size cap and return its exact bytes.
+/// When the caller already sampled the file metadata, a declared length over
+/// `max_bytes` is rejected BEFORE allocating any buffer. The read itself is
+/// capped at `max_bytes + 1` via [`std::io::Read::take`], which also catches
+/// a file that grew after the metadata sample or a stream with no known
+/// length; one byte past the cap fails closed with the established
+/// `exceeds maximum allowed size` diagnostic naming `shown`.
+fn read_bounded(
+    reader: &mut impl std::io::Read,
+    meta_len: Option<u64>,
+    max_bytes: u64,
+    shown: &Path,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = meta_len
+        && len > max_bytes
+    {
+        return Err(format!(
+            "{}: exceeds maximum allowed size of {max_bytes} bytes ({len} bytes)",
+            shown.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::take(reader, max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{}: exceeds maximum allowed size of {max_bytes} bytes",
+            shown.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Open one gate slot exactly once through [`open_regular_within`] and
 /// snapshot its mode from a single metadata call, its executable-header
 /// target from the buffer prefix and its SHA-256/size from the SAME whole-file
@@ -3786,9 +3830,7 @@ fn verify_gate_slot(controller: &Path, slot: GateSlot) -> Result<Option<Verified
         .map_err(|error| format!("{}: {error}", shown.display()))?;
     let key_mode = metadata.mode() & 0o7777;
     let obs_mode = metadata.mode() & 0o777;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    let bytes = read_bounded(&mut file, Some(metadata.len()), MAX_GATE_SLOT_BYTES, &shown)?;
     let header_len = bytes.len().min(GATE_HEADER_PROBE);
     let target = parse_packed_gate_target(&bytes[..header_len]).map_err(|why| {
         format!(
@@ -3818,14 +3860,16 @@ fn verify_gate_manifest(controller: &Path) -> Result<Option<VerifiedGateManifest
     let Some(mut file) = open_regular_within(controller, &GATE_PIN_MANIFEST)? else {
         return Ok(None);
     };
-    let key_mode = file
+    let metadata = file
         .metadata()
-        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?
-        .mode()
-        & 0o7777;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
+    let key_mode = metadata.mode() & 0o7777;
+    let bytes = read_bounded(
+        &mut file,
+        Some(metadata.len()),
+        MAX_GATE_PIN_MANIFEST_BYTES,
+        &manifest_shown,
+    )?;
     let (digest, size) = hash_reader(&mut &bytes[..])
         .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
     let pins = parse_gate_pin_manifest(&bytes)?;
@@ -10965,5 +11009,96 @@ pub(super) mod tests {
                 bad.display()
             );
         }
+    }
+
+    #[test]
+    fn gate_slot_read_is_bounded_by_max_gate_slot_bytes() {
+        // Round-4 review P1: an oversized candidate slot must be rejected
+        // from its sampled metadata length BEFORE any buffer is allocated.
+        // set_len plants a sparse file whose logical size is cap + 1 without
+        // consuming 64 MiB of disk. The same failure must surface through the
+        // production publish entry before key derivation or the cache.
+        let dir = Scratch::new("cr4-gate-slot-cap");
+        let controller = dir.0.join("controller");
+        let bin = controller.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let slot = bin.join("spawn-gate");
+        std::fs::File::create(&slot)
+            .unwrap()
+            .set_len(MAX_GATE_SLOT_BYTES + 1)
+            .unwrap();
+
+        let Err(error) = verify_controller_gate_inputs(&controller) else {
+            panic!("an oversized gate slot must fail closed");
+        };
+        assert!(
+            error.contains("bin/spawn-gate")
+                && error
+                    .contains("exceeds maximum allowed size of 67108864 bytes (67108865 bytes)"),
+            "expected the bounded-read diagnostic with the sampled length; got: {error}"
+        );
+
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = dir.0.join("scenarios");
+        std::fs::create_dir_all(&scenarios).unwrap();
+        let publish_error = artifacts
+            .controller_pack_publish(
+                &controller,
+                &scenarios,
+                Path::new("rsi/scenarios"),
+                "0000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                &|| false,
+            )
+            .expect_err("controller_pack_publish must reject the oversized slot");
+        assert_eq!(publish_error, error);
+    }
+
+    #[test]
+    fn gate_pin_manifest_read_is_bounded_by_max_gate_pin_manifest_bytes() {
+        // Round-4 review P1: the closed pin manifest is a small fixed-domain
+        // JSON document. A cap + 1 sparse manifest is rejected from its
+        // metadata length before buffering, hashing or strict parsing.
+        let dir = Scratch::new("cr4-gate-manifest-cap");
+        let controller = dir.0.join("controller");
+        let gate_dir = controller.join("deploy/gate");
+        std::fs::create_dir_all(&gate_dir).unwrap();
+        let manifest = gate_dir.join("pin-manifest.json");
+        std::fs::File::create(&manifest)
+            .unwrap()
+            .set_len(MAX_GATE_PIN_MANIFEST_BYTES + 1)
+            .unwrap();
+
+        let Err(error) = verify_controller_gate_inputs(&controller) else {
+            panic!("an oversized pin manifest must fail closed");
+        };
+        assert!(
+            error.contains("deploy/gate/pin-manifest.json")
+                && error.contains("exceeds maximum allowed size of 65536 bytes (65537 bytes)"),
+            "expected the bounded-manifest diagnostic with the sampled length; got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_rejects_a_stream_overflow_without_metadata_length() {
+        // Round-4 review P1: with no sampled length the helper must still
+        // cap the read at max_bytes + 1 via Read::take and reject the extra
+        // byte after reading — the path that protects against a file growing
+        // after its metadata sample or a length-less stream. Here
+        // max_bytes = 16 and the Cursor holds max_bytes + 1 = 17 bytes.
+        let mut overflow = std::io::Cursor::new(vec![0u8; 17]);
+        let error = read_bounded(&mut overflow, None, 16, Path::new("bounded-stream"))
+            .expect_err("a stream one byte over the cap must be rejected");
+        assert_eq!(
+            error,
+            "bounded-stream: exceeds maximum allowed size of 16 bytes"
+        );
+
+        // A stream of exactly the cap is accepted and returned verbatim.
+        let mut exact = std::io::Cursor::new(vec![b'z'; 16]);
+        let bytes = read_bounded(&mut exact, None, 16, Path::new("bounded-stream"))
+            .expect("a stream at exactly the cap is accepted");
+        assert_eq!(bytes.len(), 16);
+        assert!(bytes.iter().all(|byte| *byte == b'z'));
     }
 }
