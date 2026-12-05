@@ -524,7 +524,7 @@ exact_allow = {
 }
 proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
 prefix_allow = ("LC_", "XDG_", "CARGO_", "RUSTUP_", "CC_", "CXX_", "AR_", "ZIG_")
-secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+secret_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "API_KEY", "APIKEY", "PRIVATE_KEY")
 # Match embedded userinfo strictly inside URL authority (before '/', '?', or '#').
 url_userinfo_re = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#]*@")
 
