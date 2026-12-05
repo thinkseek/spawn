@@ -261,6 +261,17 @@ pub(super) struct RegistryManifest {
     pub(super) pack: Published,
 }
 
+/// Outcome of a controller pack: the cached or freshly built artifact plus
+/// the gate placement requirements validated from the SAME open-once
+/// snapshot the pack was built from. `gate_requires` is `None` only when the
+/// controller carries no gate slot; a cache hit returns the snapshot's map
+/// as well, so `publish` never re-reads `controller/bin/*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ControllerPack {
+    pub(super) published: Published,
+    pub(super) gate_requires: Option<BTreeMap<String, String>>,
+}
+
 impl RegistryManifest {
     /// `GET /node/v1/registry-manifest`'s body.
     pub(super) fn to_json(&self) -> Value {
@@ -2467,10 +2478,18 @@ impl Artifacts {
     /// The `controller_pack`: a deterministic pax tar archive (sorted names,
     /// mtime 0, owner and group 0) of the controller's `scripts/`, the scenario
     /// set `scenarios` under its place in the controller `scenarios_at` (e.g.
-    /// `rsi/scenarios`), `web/package-lock.json` and `bin/spawn-gate` (when
-    /// the controller revision carries the packaged gate binary). Cached
-    /// under `key` when one is given (built by [`controller_pack_key`] from
-    /// every packed input).
+    /// `rsi/scenarios`), `web/package-lock.json`, the gate slots under
+    /// `bin/` and `deploy/gate/pin-manifest.json` (when the controller
+    /// revision carries them). Cached under `key` when one is given (built by
+    /// [`controller_pack_key`] from every packed input).
+    ///
+    /// CR round 2: [`verify_controller_gate_inputs`] opens and validates all
+    /// gate inputs ONCE before the key is used and before the cache lookup,
+    /// so a pre-seeded v4 marker or any stale cache entry for a controller
+    /// whose gates fail the strict pin/placement checks can never serve a
+    /// pack. The returned [`ControllerPack`] carries the validated placement
+    /// map for [`Primary::requires_of`].
+    #[cfg(test)]
     pub(super) fn controller_pack(
         &self,
         controller: &Path,
@@ -2478,7 +2497,7 @@ impl Artifacts {
         scenarios_at: &Path,
         key: Option<&str>,
         stopped: Stopped<'_>,
-    ) -> Result<Published, String> {
+    ) -> Result<ControllerPack, String> {
         if scenarios_at.is_absolute()
             || scenarios_at
                 .components()
@@ -2490,29 +2509,92 @@ impl Artifacts {
                 scenarios_at.display()
             ));
         }
+        let verified = verify_controller_gate_inputs(controller)?;
+        self.pack_with_verified(controller, scenarios, scenarios_at, key, verified, stopped)
+    }
+
+    /// Verify-first production entry used by [`Primary::publish`]: verify the
+    /// gate snapshot, derive the v4 key from its descriptors (never from a
+    /// second tree read), then pack through the shared cache/stage path.
+    pub(super) fn controller_pack_publish(
+        &self,
+        controller: &Path,
+        scenarios: &Path,
+        scenarios_at: &Path,
+        controller_commit: &str,
+        scenarios_sha256: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<ControllerPack, String> {
+        let verified = verify_controller_gate_inputs(controller)?;
+        let key = controller_pack_key_from_verified(
+            controller,
+            controller_commit,
+            scenarios,
+            scenarios_at,
+            scenarios_sha256,
+            &verified,
+        )?;
+        self.pack_with_verified(
+            controller,
+            scenarios,
+            scenarios_at,
+            Some(&key),
+            verified,
+            stopped,
+        )
+    }
+
+    fn pack_with_verified(
+        &self,
+        controller: &Path,
+        scenarios: &Path,
+        scenarios_at: &Path,
+        key: Option<&str>,
+        verified: VerifiedControllerGates,
+        stopped: Stopped<'_>,
+    ) -> Result<ControllerPack, String> {
+        let gate_requires = verified.gate_requires.clone();
+        // Verification already ran (and the publish entry derived the key
+        // from the same snapshot); only now may a cache entry serve.
         if let Some(key) = key
             && let Some(published) = self.cached("controller", key, stopped)?
         {
-            return Ok(published);
+            return Ok(ControllerPack {
+                published,
+                gate_requires,
+            });
         }
         let stage = self.scratch("pack")?;
-        let result = self.stage_and_pack(controller, scenarios, scenarios_at, &stage, stopped);
+        let result = self.stage_verified_pack(
+            controller,
+            scenarios,
+            scenarios_at,
+            &stage,
+            verified,
+            stopped,
+        );
         remove_tree(&stage);
         let published = result?;
         if let Some(key) = key {
             self.remember("controller", key, &published);
         }
-        Ok(published)
+        Ok(ControllerPack {
+            published,
+            gate_requires,
+        })
     }
 
-    fn stage_and_pack(
+    fn stage_verified_pack(
         &self,
         controller: &Path,
         scenarios: &Path,
         scenarios_at: &Path,
         stage: &Path,
+        verified: VerifiedControllerGates,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
+        use std::io::Seek as _;
+        use std::os::unix::fs::PermissionsExt as _;
         let copy = |from: &Path, to: &Path| -> Result<(), String> {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
@@ -2539,86 +2621,51 @@ impl Artifacts {
             copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
         }
-        // The controller revision carries the gate set deploy/controller.sh
-        // installed under bin/ (mode 0755 before the read-only pass, 0555
-        // after): the legacy host-native bin/spawn-gate plus the two pinned
-        // per-architecture slots. Pack every present slot with its permission
-        // bits so an unpacked remote controller's gate resolver
-        // (scripts/rsi/gate-bin.sh) selects `bin/spawn-gate-linux-<arch>`
-        // on the matching kernel and falls back to the legacy slot. A
-        // symlink or non-regular slot is an error from the no-follow opener
-        // and fails the pack closed.
-        //
-        // Codex CR P1 #1: whenever a NAMED slot is packed the protected
-        // deploy/gate/pin-manifest.json is mandatory — a markerless pack must
-        // not accept named slots without their manifest — and each staged
-        // named copy is verified against its EXACT platform pin (size plus
-        // SHA-256). Verification is never skipped for a named slot.
-        let mut packed_named: Vec<GateSlot> = Vec::new();
-        for slot in GATE_SLOTS {
-            if let Some(mut gate) = open_regular_within(controller, slot.components)? {
-                copy_open(&mut gate, &stage.join(slot.relative))?;
-                members.push(PathBuf::from(slot.relative));
-                if slot.named_arch.is_some() {
-                    packed_named.push(slot);
-                }
-            }
-        }
-        // The pin manifest the slots were fetched and verified against rides
-        // the pack at its tracked path so the node-side resolver and any
-        // offline verification see the same pin.
-        let manifest_member = PathBuf::from("deploy/gate/pin-manifest.json");
-        let manifest_present = open_regular_within(controller, &GATE_PIN_MANIFEST)?;
-        if !packed_named.is_empty() && manifest_present.is_none() {
-            let names = packed_named
-                .iter()
-                .map(|slot| slot.relative)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "controller pack carries named gate slots ({names}) but no regular {}; named slots require the protected pin manifest and exact size/SHA verification",
-                manifest_member.display()
-            ));
-        }
-        if let Some(mut manifest) = manifest_present {
-            copy_open(&mut manifest, &stage.join(&manifest_member))?;
-            members.push(manifest_member.clone());
-            let manifest_bytes = std::fs::read(stage.join(&manifest_member)).map_err(|error| {
+        // Gate slots are copied from the retained handles opened once by
+        // verify_controller_gate_inputs: rewind each handle, copy through the
+        // same descriptor, then assert the staged bytes hash to the verified
+        // descriptor. No gate path is reopened between verification and
+        // staging, closing the placement-vs-artifact TOCTOU window.
+        for mut verified_slot in verified.slots {
+            let destination = stage.join(verified_slot.slot.relative);
+            verified_slot
+                .file
+                .seek(std::io::SeekFrom::Start(0))
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            copy_open(&mut verified_slot.file, &destination)?;
+            members.push(PathBuf::from(verified_slot.slot.relative));
+            let (staged_digest, staged_size) = hash_file(&destination).map_err(|error| {
                 format!(
-                    "{}: cannot read staged pin manifest: {error}",
-                    manifest_member.display()
+                    "{}: cannot hash staged gate slot: {error}",
+                    destination.display()
                 )
             })?;
-            let pins = parse_gate_pin_manifest(&manifest_bytes)?;
-            for slot in &packed_named {
-                let arch = slot
-                    .named_arch
-                    .expect("packed_named only contains named slots");
-                let pin = pins.get(&arch).ok_or_else(|| {
-                    format!(
-                        "{}: pin manifest has no {} spawn-gate pin",
-                        slot.relative,
-                        arch.holds_value()
-                    )
-                })?;
-                let staged = stage.join(slot.relative);
-                let (digest, size) = hash_file(&staged).map_err(|error| {
-                    format!(
-                        "{}: cannot hash staged gate slot: {error}",
-                        staged.display()
-                    )
-                })?;
-                if size != pin.size || digest != pin.sha256 {
-                    return Err(format!(
-                        "{}: staged named slot bytes do not match the protected pin for {} \
-                         (staged sha256={digest} size={size}; pin sha256={} size={})",
-                        slot.relative,
-                        arch.holds_value(),
-                        pin.sha256,
-                        pin.size
-                    ));
-                }
+            if staged_digest != verified_slot.digest || staged_size != verified_slot.size {
+                return Err(format!(
+                    "{}: staged gate copy does not match the bytes verified before packing \
+                     (staged sha256={staged_digest} size={staged_size}; verified sha256={} size={})",
+                    verified_slot.slot.relative, verified_slot.digest, verified_slot.size
+                ));
             }
+        }
+        // The validated manifest bytes ride the pack verbatim with the
+        // original permission bits; the strict parse and named-pin checks
+        // already ran against these exact bytes in the verify pass.
+        if let Some(manifest) = verified.manifest {
+            let manifest_member = PathBuf::from("deploy/gate/pin-manifest.json");
+            let destination = stage.join(&manifest_member);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("{}: {error}", parent.display()))?;
+            }
+            std::fs::write(&destination, &manifest.bytes)
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            std::fs::set_permissions(
+                &destination,
+                std::fs::Permissions::from_mode(manifest.key_mode & 0o777),
+            )
+            .map_err(|error| format!("{}: {error}", destination.display()))?;
+            members.push(manifest_member);
         }
         // A deployed controller is read-only and cp keeps the modes: the
         // stage must stay removable.
@@ -3174,63 +3221,213 @@ struct GatePin {
     size: u64,
 }
 
-/// Parse the exact-platform `spawn-gate` pins the pack path verifies named
-/// slots against. The manifest's full closed four-asset domain is validated
-/// by `scripts/rsi/gate-fetch.sh` at fetch/verify time; the pack only needs
-/// the two Linux named-slot pins and fails closed on a missing or malformed
-/// pin rather than packing an unverified named slot (Codex CR P1 #1).
+/// The protected pin manifest's closed release domain. These exact scalars
+/// and the exact four-asset shape are the same contract the worker's
+/// `scripts/rsi/gate-fetch.sh` validates with its isolated Python parser
+/// (`python3 -I`); the pack parser mirrors it field-for-field so a manifest
+/// the pack accepts is exactly the domain the fetch/verify path accepts
+/// (round-2 review P2 #6).
+const GATE_PIN_MANIFEST_REPO: &str = "thinkseek/spawn-gate";
+const GATE_PIN_MANIFEST_VERSION: &str = "v0.1.0";
+const GATE_PIN_MANIFEST_RELEASE_URL: &str =
+    "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0";
+const GATE_PIN_MANIFEST_COMMIT_SHA: &str = "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c";
+const GATE_PIN_MANIFEST_TAG_OBJECT_SHA: &str = "33903f6b6232a9d1fe68329497cbdc22a7cf173d";
+const GATE_PIN_MANIFEST_LINKING: &str = "static-musl";
+const GATE_PIN_MANIFEST_TOP_KEYS: [&str; 7] = [
+    "repo",
+    "version",
+    "release_url",
+    "commit_sha",
+    "tag_object_sha",
+    "linking",
+    "assets",
+];
+const GATE_PIN_PLATFORMS: [&str; 2] = ["linux-x86_64", "linux-aarch64"];
+const GATE_PIN_TOOLS: [&str; 2] = ["spawn-gate", "spawn-check"];
+
+/// Parse the protected `deploy/gate/pin-manifest.json` with the SAME closed
+/// four-asset domain as `scripts/rsi/gate-fetch.sh`:
+///
+/// * the top-level value is an object with EXACTLY the seven keys
+///   `repo`, `version`, `release_url`, `commit_sha`, `tag_object_sha`,
+///   `linking`, `assets`;
+/// * the six release scalars equal the pinned values exactly (string
+///   equality, no coercion);
+/// * `assets` has EXACTLY the two Linux platform keys; each platform entry
+///   has EXACTLY `spawn-gate` and `spawn-check`; each tool pin has EXACTLY
+///   `sha256` and `size`;
+/// * every one of the four digests is 64 lowercase hex, is not a
+///   repeated-character placeholder (`"0".repeat(64)` etc.), and the four
+///   digests are pairwise distinct;
+/// * every size is a positive integer (`as_u64` rejects floats, negatives
+///   and strings; zero is rejected explicitly).
+///
+/// The pack only verifies the two per-platform `spawn-gate` slots it carries,
+/// but the whole closed domain is validated so a pack never rides a manifest
+/// the worker's fetcher would reject (round-2 review P2 #6).
 fn parse_gate_pin_manifest(bytes: &[u8]) -> Result<BTreeMap<GateTargetArch, GatePin>, String> {
+    let manifest = "deploy/gate/pin-manifest.json";
     let document: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| format!("deploy/gate/pin-manifest.json is not valid JSON: {error}"))?;
-    let assets = document
+        .map_err(|error| format!("{manifest} is not valid JSON: {error}"))?;
+    let object = document.as_object().ok_or_else(|| {
+        format!(
+            "{manifest}: top-level value must be a JSON object with exactly the seven pinned keys"
+        )
+    })?;
+    if object.len() != GATE_PIN_MANIFEST_TOP_KEYS.len()
+        || GATE_PIN_MANIFEST_TOP_KEYS
+            .iter()
+            .any(|key| !object.contains_key(*key))
+    {
+        return Err(format!(
+            "{manifest}: top-level keys must be exactly {GATE_PIN_MANIFEST_TOP_KEYS:?}"
+        ));
+    }
+    require_gate_pin_scalar(object, manifest, "repo", GATE_PIN_MANIFEST_REPO)?;
+    require_gate_pin_scalar(object, manifest, "version", GATE_PIN_MANIFEST_VERSION)?;
+    require_gate_pin_scalar(
+        object,
+        manifest,
+        "release_url",
+        GATE_PIN_MANIFEST_RELEASE_URL,
+    )?;
+    require_gate_pin_scalar(object, manifest, "commit_sha", GATE_PIN_MANIFEST_COMMIT_SHA)?;
+    require_gate_pin_scalar(
+        object,
+        manifest,
+        "tag_object_sha",
+        GATE_PIN_MANIFEST_TAG_OBJECT_SHA,
+    )?;
+    require_gate_pin_scalar(object, manifest, "linking", GATE_PIN_MANIFEST_LINKING)?;
+
+    let assets = object
         .get("assets")
-        .and_then(|value| value.as_object())
-        .ok_or_else(|| "deploy/gate/pin-manifest.json: missing object \"assets\"".to_string())?;
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{manifest}: missing object \"assets\""))?;
+    if assets.len() != GATE_PIN_PLATFORMS.len()
+        || GATE_PIN_PLATFORMS
+            .iter()
+            .any(|platform| !assets.contains_key(*platform))
+    {
+        return Err(format!(
+            "{manifest}: assets keys must be exactly {GATE_PIN_PLATFORMS:?}"
+        ));
+    }
+
     let mut pins = BTreeMap::new();
+    let mut seen_digests: BTreeSet<String> = BTreeSet::new();
     for (platform, arch) in [
         ("linux-x86_64", GateTargetArch::X86_64),
         ("linux-aarch64", GateTargetArch::Aarch64),
     ] {
-        let pin = assets
+        let platform_assets = assets
             .get(platform)
-            .and_then(|platform_assets| platform_assets.get("spawn-gate"))
-            .ok_or_else(|| {
-                format!("deploy/gate/pin-manifest.json: missing assets.{platform}.spawn-gate")
-            })?;
-        let sha256 = pin
-            .get("sha256")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.sha256 must be a string"
-                )
-            })?;
-        let hex_ok =
-            sha256.len() == 64 && sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
-        if !hex_ok {
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| format!("{manifest}: assets.{platform} must be a JSON object"))?;
+        if platform_assets.len() != GATE_PIN_TOOLS.len()
+            || GATE_PIN_TOOLS
+                .iter()
+                .any(|tool| !platform_assets.contains_key(*tool))
+        {
             return Err(format!(
-                "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.sha256 must be 64 lowercase hex characters"
+                "{manifest}: assets.{platform} keys must be exactly {GATE_PIN_TOOLS:?}"
             ));
         }
-        let size = pin.get("size").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                format!(
-                    "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.size must be a positive integer"
-                )
-            })?;
-        if size == 0 {
-            return Err(format!(
-                "deploy/gate/pin-manifest.json: assets.{platform}.spawn-gate.size must be positive"
-            ));
+        for tool in GATE_PIN_TOOLS {
+            // The exact-key check above guarantees this tool entry exists.
+            let pin_value = platform_assets.get(tool).expect("closed tool key");
+            let pin = parse_gate_pin_entry(manifest, platform, tool, pin_value, &mut seen_digests)?;
+            if tool == "spawn-gate" {
+                pins.insert(arch, pin);
+            }
         }
-        pins.insert(
-            arch,
-            GatePin {
-                sha256: sha256.to_string(),
-                size,
-            },
-        );
     }
     Ok(pins)
+}
+
+/// Exact-string check for one pinned release scalar; the diagnostic shapes
+/// mirror the worker fetcher's isolated Python manifest validation.
+fn require_gate_pin_scalar(
+    object: &serde_json::Map<String, serde_json::Value>,
+    manifest: &str,
+    key: &str,
+    expected: &str,
+) -> Result<(), String> {
+    match object.get(key).and_then(serde_json::Value::as_str) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "{manifest}: {key} must equal {expected:?} (got {actual:?})"
+        )),
+        None => Err(format!(
+            "{manifest}: {key} must be the pinned string {expected:?}"
+        )),
+    }
+}
+
+/// Validate one tool pin object (`sha256` + `size`) in the closed manifest
+/// domain. The digest must be 64 lowercase hex, not a repeated-character
+/// placeholder, and pairwise distinct across all four assets; the size must
+/// be a positive JSON integer. Returns the parsed pin.
+fn parse_gate_pin_entry(
+    manifest: &str,
+    platform: &str,
+    tool: &str,
+    pin: &serde_json::Value,
+    seen_digests: &mut BTreeSet<String>,
+) -> Result<GatePin, String> {
+    let pin_object = pin
+        .as_object()
+        .ok_or_else(|| format!("{manifest}: assets.{platform}.{tool} must be a JSON object"))?;
+    if pin_object.len() != 2
+        || !pin_object.contains_key("sha256")
+        || !pin_object.contains_key("size")
+    {
+        return Err(format!(
+            "{manifest}: assets.{platform}.{tool} pin keys must be exactly [\"sha256\", \"size\"]"
+        ));
+    }
+    let sha256 = pin_object
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{manifest}: assets.{platform}.{tool}.sha256 must be a string"))?;
+    let hex_ok = sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !hex_ok {
+        return Err(format!(
+            "{manifest}: assets.{platform}.{tool}.sha256 must be 64 lowercase hex characters"
+        ));
+    }
+    // Mirror `len(set(digest)) == 1` in gate-fetch.sh: a run of one
+    // repeated character is a placeholder, not a content digest.
+    let distinct_bytes = sha256.bytes().collect::<BTreeSet<u8>>().len();
+    if distinct_bytes <= 1 {
+        return Err(format!(
+            "{manifest}: assets.{platform}.{tool}.sha256 is a repeated-character placeholder"
+        ));
+    }
+    let size = pin_object
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            format!("{manifest}: assets.{platform}.{tool}.size must be a positive integer")
+        })?;
+    if size == 0 {
+        return Err(format!(
+            "{manifest}: assets.{platform}.{tool}.size must be positive"
+        ));
+    }
+    if !seen_digests.insert(sha256.to_string()) {
+        return Err(format!(
+            "{manifest}: assets.{platform}.{tool}.sha256 duplicates another asset pin; all four digests must be pairwise distinct"
+        ));
+    }
+    Ok(GatePin {
+        sha256: sha256.to_string(),
+        size,
+    })
 }
 
 /// One validated gate slot observed in a controller tree: the static slot
@@ -3260,6 +3457,12 @@ impl GateSlotObservation {
 /// skipped; a symlink, non-regular file, unreadable header or
 /// unidentifiable/corrupt binary is an error so judging/packing fails before
 /// any job is queued for a worker that cannot execute the gate.
+///
+/// Production packing uses [`verify_controller_gate_inputs`], which opens
+/// each slot once and reuses the descriptor for the key, aggregation and
+/// stage copy; this direct reader remains for the focused observation-layer
+/// tests (round-2 review P1 #3).
+#[cfg(test)]
 fn read_gate_slot_observations(controller: &Path) -> Result<Vec<GateSlotObservation>, String> {
     let mut observed = Vec::new();
     for slot in GATE_SLOTS {
@@ -3410,9 +3613,263 @@ fn aggregate_gate_requires(
 /// non-executable, unidentifiable, corrupt or internally inconsistent slot
 /// set is an error so the judging fails before any job is queued for a worker
 /// that cannot execute the gate.
+///
+/// Production `publish` carries the map out of
+/// [`verify_controller_gate_inputs`] instead of re-reading the tree; this
+/// wrapper stays for the focused filesystem/aggregation tests.
+#[cfg(test)]
 fn packaged_gate_requires(controller: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
     let observed = read_gate_slot_observations(controller)?;
     aggregate_gate_requires(&observed)
+}
+
+/// The mode/size/sha256 descriptor the controller pack key encodes for one
+/// opened regular file (a gate slot or the pin manifest). `mode` is already
+/// masked with `0o7777`, exactly as the key stream's
+/// `present\0<mode octal>\0<size>\0<digest>` record uses it.
+#[derive(Debug, Clone)]
+struct KeyFileDescriptor {
+    mode: u32,
+    size: u64,
+    digest: String,
+}
+
+/// One present gate slot opened exactly once for a controller pack: the
+/// retained no-follow regular-file handle plus the snapshot facts the v4
+/// cache key, the header/placement aggregation and the stage copy all use.
+struct VerifiedGateSlot {
+    slot: GateSlot,
+    file: std::fs::File,
+    /// Permission bits for the cache-key descriptor (`mode & 0o7777`).
+    key_mode: u32,
+    /// Permission bits for the executable/placement observation (`mode & 0o777`).
+    obs_mode: u32,
+    target: PackedGateTarget,
+    digest: String,
+    size: u64,
+}
+
+impl VerifiedGateSlot {
+    /// The descriptor record the shared key encoder appends for this slot.
+    fn key_descriptor(&self) -> KeyFileDescriptor {
+        KeyFileDescriptor {
+            mode: self.key_mode,
+            size: self.size,
+            digest: self.digest.clone(),
+        }
+    }
+
+    /// The observation fed to [`aggregate_gate_requires`].
+    fn observation(&self) -> GateSlotObservation {
+        GateSlotObservation {
+            slot: self.slot,
+            target: self.target,
+            mode: self.obs_mode,
+        }
+    }
+}
+
+/// The pin manifest opened and validated once for a pack: its exact bytes
+/// (written verbatim into the stage with the original permission bits) and
+/// the key descriptor facts.
+struct VerifiedGateManifest {
+    key_mode: u32,
+    bytes: Vec<u8>,
+    digest: String,
+    size: u64,
+}
+
+impl VerifiedGateManifest {
+    fn key_descriptor(&self) -> KeyFileDescriptor {
+        KeyFileDescriptor {
+            mode: self.key_mode,
+            size: self.size,
+            digest: self.digest.clone(),
+        }
+    }
+}
+
+/// The opened pin-manifest snapshot plus the closed-domain pins parsed from
+/// its bytes; the pins cross-check the named per-arch slots before packing.
+struct VerifiedGateManifestWithPins {
+    manifest: VerifiedGateManifest,
+    pins: BTreeMap<GateTargetArch, GatePin>,
+}
+
+/// The single open-once, verify-before-cache snapshot of a controller's gate
+/// inputs. Every gate slot and the pin manifest are opened through
+/// [`open_regular_within`] exactly once; the retained handles are reused for
+/// the stage copy so no gate path is reopened between verification and
+/// packing (round-2 review P1 #1 cached-pack pin bypass and P1 #3
+/// placement-vs-artifact TOCTOU).
+struct VerifiedControllerGates {
+    slots: Vec<VerifiedGateSlot>,
+    manifest: Option<VerifiedGateManifest>,
+    /// Placement requirements aggregated from the same validated slot
+    /// observations the pack carries; threaded into the job's `requires`
+    /// without a second/third read of `controller/bin/*`.
+    gate_requires: Option<BTreeMap<String, String>>,
+}
+
+/// Open and validate every gate input of `controller` ONCE. This is the pack
+/// path's trust boundary and runs BEFORE the v4 key derivation and any
+/// cache lookup, so a pre-seeded or stale cache entry for a controller whose
+/// gates fail verification can never serve a cached artifact (round-2 review
+/// P1 #1).
+///
+/// For each present [`GATE_SLOTS`] entry the descriptor records its mode
+/// masked `& 0o7777` (key) and `& 0o777` (observation), parses the
+/// executable header to a [`PackedGateTarget`], and takes `(sha256,size)`
+/// from a rewind-then-[`hash_reader`] of the SAME retained handle. The
+/// manifest, when present, is read whole and checked by the strict closed
+/// domain parser; a named slot without a regular manifest fails closed with
+/// the established phrase; every present NAMED slot's descriptor is compared
+/// to its exact platform `spawn-gate` pin with the established mismatch
+/// shape. Finally the observations are aggregated once into `gate_requires`.
+fn verify_controller_gate_inputs(controller: &Path) -> Result<VerifiedControllerGates, String> {
+    let mut slots: Vec<VerifiedGateSlot> = Vec::new();
+    let mut observations: Vec<GateSlotObservation> = Vec::new();
+    for slot in GATE_SLOTS {
+        if let Some(verified_slot) = verify_gate_slot(controller, slot)? {
+            observations.push(verified_slot.observation());
+            slots.push(verified_slot);
+        }
+    }
+
+    let mut manifest: Option<VerifiedGateManifest> = None;
+    if let Some(verified_manifest) = verify_gate_manifest(controller)? {
+        assert_named_slots_match_pins(&slots, &verified_manifest.pins)?;
+        manifest = Some(verified_manifest.manifest);
+    } else if slots.iter().any(|slot| slot.slot.named_arch.is_some()) {
+        let names = slots
+            .iter()
+            .filter(|slot| slot.slot.named_arch.is_some())
+            .map(|slot| slot.slot.relative)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "controller pack carries named gate slots ({names}) but no regular deploy/gate/pin-manifest.json; \
+             named slots require the protected pin manifest and exact size/SHA verification"
+        ));
+    }
+
+    let gate_requires = aggregate_gate_requires(&observations)?;
+    Ok(VerifiedControllerGates {
+        slots,
+        manifest,
+        gate_requires,
+    })
+}
+
+/// Open one gate slot exactly once through [`open_regular_within`] and
+/// snapshot its mode, executable-header target and SHA-256/size together
+/// with the retained handle the pack stage copies from. Returns `None` when
+/// the slot path is absent; a symlink, non-regular file or unreadable/corrupt
+/// slot is an error.
+fn verify_gate_slot(controller: &Path, slot: GateSlot) -> Result<Option<VerifiedGateSlot>, String> {
+    use std::io::Seek as _;
+    let shown = controller.join(slot.relative);
+    let Some(mut file) = open_regular_within(controller, slot.components)? else {
+        return Ok(None);
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    let key_mode = metadata.mode() & 0o7777;
+    let obs_mode = metadata.mode() & 0o777;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    let mut header = [0u8; GATE_HEADER_PROBE];
+    let read = file
+        .read(&mut header)
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    let target = parse_packed_gate_target(&header[..read]).map_err(|why| {
+        format!(
+            "{}: cannot determine the packaged spawn-gate target: {why}",
+            shown.display()
+        )
+    })?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|error| format!("{}: {error}", shown.display()))?;
+    let (digest, size) =
+        hash_reader(&mut file).map_err(|error| format!("{}: {error}", shown.display()))?;
+    Ok(Some(VerifiedGateSlot {
+        slot,
+        file,
+        key_mode,
+        obs_mode,
+        target,
+        digest,
+        size,
+    }))
+}
+
+/// Open the pin manifest exactly once, read and hash its bytes and run the
+/// strict closed-domain parser. Returns the retained snapshot (its bytes are
+/// staged verbatim) together with the parsed pins; `None` when the manifest
+/// path is absent.
+fn verify_gate_manifest(controller: &Path) -> Result<Option<VerifiedGateManifestWithPins>, String> {
+    use std::io::Seek as _;
+    let manifest_shown = controller.join("deploy/gate/pin-manifest.json");
+    let Some(mut file) = open_regular_within(controller, &GATE_PIN_MANIFEST)? else {
+        return Ok(None);
+    };
+    let key_mode = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?
+        .mode()
+        & 0o7777;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
+    let (digest, size) = hash_reader(&mut &bytes[..])
+        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
+    let pins = parse_gate_pin_manifest(&bytes)?;
+    Ok(Some(VerifiedGateManifestWithPins {
+        manifest: VerifiedGateManifest {
+            key_mode,
+            bytes,
+            digest,
+            size,
+        },
+        pins,
+    }))
+}
+
+/// Assert every present named slot's snapshot matches its exact platform
+/// `spawn-gate` pin (size and lowercase-hex SHA-256) from the manifest.
+fn assert_named_slots_match_pins(
+    slots: &[VerifiedGateSlot],
+    pins: &BTreeMap<GateTargetArch, GatePin>,
+) -> Result<(), String> {
+    for verified in slots.iter().filter(|slot| slot.slot.named_arch.is_some()) {
+        let arch = verified
+            .slot
+            .named_arch
+            .expect("the filter only keeps named slots");
+        let pin = pins.get(&arch).ok_or_else(|| {
+            format!(
+                "{}: pin manifest has no {} spawn-gate pin",
+                verified.slot.relative,
+                arch.holds_value()
+            )
+        })?;
+        if verified.size != pin.size || verified.digest != pin.sha256 {
+            return Err(format!(
+                "{}: staged named slot bytes do not match the protected pin for {} \
+                 (staged sha256={} size={}; pin sha256={} size={})",
+                verified.slot.relative,
+                arch.holds_value(),
+                verified.digest,
+                verified.size,
+                pin.sha256,
+                pin.size
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The sha256 of the controller's `web/package-lock.json`, when it has one
@@ -3541,10 +3998,151 @@ fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
     std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).map_err(fail)
 }
 
+/// Length-prefixed field of the controller pack key stream.
+fn key_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// Append one self-describing gate record: the caller's path label followed
+/// by the fixed `absent` marker or the `present\0<mode octal>\0<size>\0
+/// <digest>` descriptor. The record bytes are identical whether the
+/// descriptor was hashed by the key pass itself or snapshotted once by
+/// [`verify_controller_gate_inputs`].
+fn append_key_file_record(key: &mut Sha256, label: &[u8], descriptor: Option<KeyFileDescriptor>) {
+    key_field(key, label);
+    match descriptor {
+        None => key_field(key, b"absent"),
+        Some(descriptor) => key_field(
+            key,
+            format!(
+                "present\0{:o}\0{}\0{}",
+                descriptor.mode, descriptor.size, descriptor.digest
+            )
+            .as_bytes(),
+        ),
+    }
+}
+
+/// Snapshot the key descriptor of an opened regular file at its current
+/// position (callers open it at offset zero).
+fn key_descriptor_from_file(
+    file: &mut std::fs::File,
+    shown: &Path,
+) -> Result<KeyFileDescriptor, String> {
+    let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
+    let mode = file.metadata().map_err(unread)?;
+    let mode = mode.mode() & 0o7777;
+    let (digest, size) = hash_reader(file).map_err(unread)?;
+    Ok(KeyFileDescriptor { mode, size, digest })
+}
+
+/// Everything the controller pack key covers, with the domain label and the
+/// gate descriptors supplied either by the verify snapshot (production pack
+/// path: verification, key derivation and staging share one open) or by
+/// opening the tree here (the direct unit-test entry).
+struct ControllerKeyInputs<'a> {
+    label: &'static [u8],
+    controller: &'a Path,
+    controller_commit: &'a str,
+    scenarios: &'a Path,
+    scenarios_at: &'a Path,
+    scenarios_sha256: &'a str,
+    verified: Option<&'a VerifiedControllerGates>,
+}
+
+fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String, String> {
+    let label = inputs.label;
+    let controller = inputs.controller;
+    let controller_commit = inputs.controller_commit;
+    let scenarios = inputs.scenarios;
+    let scenarios_at = inputs.scenarios_at;
+    let scenarios_sha256 = inputs.scenarios_sha256;
+    let verified = inputs.verified;
+    let mut key = Sha256::new();
+    key_field(&mut key, label);
+    key_field(&mut key, controller_commit.as_bytes());
+    key_field(&mut key, scenarios_at.as_os_str().as_bytes());
+    key_field(&mut key, scenarios_sha256.as_bytes());
+    // As `stage_verified_pack` decides: packed when it is a directory, an
+    // error when it is a symlink.
+    if let Some(scripts) = controller_scripts(controller)? {
+        key_field(&mut key, b"scripts:present");
+        key_field(
+            &mut key,
+            pack_tree_digest(&scripts, Path::new("scripts"))?.as_bytes(),
+        );
+    } else {
+        key_field(&mut key, b"scripts:absent");
+    }
+    key_field(&mut key, b"scenarios:present");
+    key_field(
+        &mut key,
+        pack_tree_digest(scenarios, Path::new("scenarios"))?.as_bytes(),
+    );
+    if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+        let shown = controller.join("web/package-lock.json");
+        let descriptor = key_descriptor_from_file(&mut lock, &shown)?;
+        key_field(&mut key, b"web-lock:present");
+        key_field(
+            &mut key,
+            format!(
+                "present\0{:o}\0{}\0{}",
+                descriptor.mode, descriptor.size, descriptor.digest
+            )
+            .as_bytes(),
+        );
+    } else {
+        key_field(&mut key, b"web-lock:absent");
+    }
+    // Every gate slot is part of the controller revision's pack: each
+    // slot's presence, mode and bytes invalidate the key independently, so
+    // adding or changing one arch slot never reuses a pack keyed without it.
+    for slot in GATE_SLOTS {
+        let label = format!("gate-slot:{}", slot.relative);
+        if let Some(verified) = verified {
+            let descriptor = verified
+                .slots
+                .iter()
+                .find(|candidate| candidate.slot.relative == slot.relative)
+                .map(VerifiedGateSlot::key_descriptor);
+            append_key_file_record(&mut key, label.as_bytes(), descriptor);
+        } else {
+            let shown = controller.join(slot.relative);
+            let descriptor = match open_regular_within(controller, slot.components)? {
+                Some(mut gate) => Some(key_descriptor_from_file(&mut gate, &shown)?),
+                None => None,
+            };
+            append_key_file_record(&mut key, label.as_bytes(), descriptor);
+        }
+    }
+    // The pin manifest the slots were built from rides the pack and is
+    // covered by the key the same way (presence, mode, size, digest).
+    let manifest_label = b"gate-manifest:deploy/gate/pin-manifest.json";
+    if let Some(verified) = verified {
+        append_key_file_record(
+            &mut key,
+            manifest_label,
+            verified
+                .manifest
+                .as_ref()
+                .map(VerifiedGateManifest::key_descriptor),
+        );
+    } else {
+        let manifest_shown = controller.join("deploy/gate/pin-manifest.json");
+        let descriptor = match open_regular_within(controller, &GATE_PIN_MANIFEST)? {
+            Some(mut manifest) => Some(key_descriptor_from_file(&mut manifest, &manifest_shown)?),
+            None => None,
+        };
+        append_key_file_record(&mut key, manifest_label, descriptor);
+    }
+    Ok(hex(&key.finalize()))
+}
+
 /// The cache key of a `controller_pack` ([`Artifacts::controller_pack`]):
 /// a sha256 over everything the pack holds, so no change the pack would
 /// carry can be served from a stale cache entry. Fields, each
-/// length-prefixed, under the `controller-pack-key-v3` domain label: the
+/// length-prefixed, under the `controller-pack-key-v4` domain label: the
 /// controller's commit, `scenarios_at`, the set's `scenarios_sha256`, a
 /// digest of the controller's `scripts/` (kinds, modes, contents and link
 /// targets, walked in bytewise path order; absent marked as such), a digest
@@ -3553,14 +4151,23 @@ fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
 /// the mode, size and sha256-or-absent of EACH of the three gate slots in
 /// [`GATE_SLOTS`] (`bin/spawn-gate`, `bin/spawn-gate-linux-x86_64`,
 /// `bin/spawn-gate-linux-aarch64`), and the mode, size and sha256-or-absent
-/// of `deploy/gate/pin-manifest.json`. The v3 label exists because v2 keys
+/// of `deploy/gate/pin-manifest.json`.
+///
+/// The v4 label exists because CR round 2 found that v3 keys were computed
+/// over gate descriptors BEFORE the strict pin verification and the
+/// open-once snapshot were enforced: a pre-seeded or stale v3 cache entry
+/// for a controller whose named slots failed pin/placement verification
+/// could be served without any verification running. v4 invalidates every
+/// v3-era cache entry and every production v4 key is derived only from
+/// descriptors of a [`verify_controller_gate_inputs`] snapshot (the direct
+/// [`controller_pack_key`] entry still verifies first inside
+/// [`Artifacts::controller_pack`]). The v3 label exists because v2 keys
 /// covered only the legacy `bin/spawn-gate`: a multi-arch generation adds
-/// two arch slots and the pin manifest, and any of them gaining, changing
-/// or disappearing must never reuse a v2-era cached tarball. The v2 label
-/// in turn existed because v1 keys did not cover the gate binary at all.
-/// Cargo lockfiles listed in [`TREE_SKIP_REGISTRY`] are skipped to match
-/// `tar --exclude`. An entry that cannot be read is an error: the caller
-/// packs uncached then.
+/// two arch slots and the pin manifest. The v2 label existed because v1 keys
+/// did not cover the gate binary at all. Cargo lockfiles listed in
+/// [`TREE_SKIP_REGISTRY`] are skipped to match `tar --exclude`. An entry
+/// that cannot be read is an error: the caller packs uncached then.
+#[cfg(test)]
 pub(super) fn controller_pack_key(
     controller: &Path,
     controller_commit: &str,
@@ -3568,88 +4175,60 @@ pub(super) fn controller_pack_key(
     scenarios_at: &Path,
     scenarios_sha256: &str,
 ) -> Result<String, String> {
-    fn field(hasher: &mut Sha256, bytes: &[u8]) {
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
-    }
-    /// Append the `mode\0size\0sha256` descriptor of an opened regular file,
-    /// or the fixed absent marker when the slot has no file. The caller
-    /// supplies the marker label so each slot's stream is self-describing.
-    fn gate_descriptor(
-        key: &mut Sha256,
-        label: &[u8],
-        file: Option<std::fs::File>,
-        shown: &Path,
-    ) -> Result<(), String> {
-        field(key, label);
-        let Some(mut gate) = file else {
-            field(key, b"absent");
-            return Ok(());
-        };
-        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
-        let mode = gate.metadata().map_err(unread)?.mode() & 0o7777;
-        let (digest, size) = hash_reader(&mut gate).map_err(unread)?;
-        field(
-            key,
-            format!("present\0{mode:o}\0{size}\0{digest}").as_bytes(),
-        );
-        Ok(())
-    }
-    let mut key = Sha256::new();
-    field(&mut key, b"controller-pack-key-v3");
-    field(&mut key, controller_commit.as_bytes());
-    field(&mut key, scenarios_at.as_os_str().as_bytes());
-    field(&mut key, scenarios_sha256.as_bytes());
-    // As `stage_and_pack` decides: packed when it is a directory, an error
-    // when it is a symlink.
-    if let Some(scripts) = controller_scripts(controller)? {
-        field(&mut key, b"scripts:present");
-        field(
-            &mut key,
-            pack_tree_digest(&scripts, Path::new("scripts"))?.as_bytes(),
-        );
-    } else {
-        field(&mut key, b"scripts:absent");
-    }
-    field(&mut key, b"scenarios:present");
-    field(
-        &mut key,
-        pack_tree_digest(scenarios, Path::new("scenarios"))?.as_bytes(),
-    );
-    if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
-        let shown = controller.join("web/package-lock.json");
-        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
-        let mode = lock.metadata().map_err(unread)?.mode() & 0o7777;
-        let (digest, size) = hash_reader(&mut lock).map_err(unread)?;
-        field(&mut key, b"web-lock:present");
-        field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
-    } else {
-        field(&mut key, b"web-lock:absent");
-    }
-    // Every gate slot is part of the controller revision's pack: each
-    // slot's presence, mode and bytes invalidate the key independently, so
-    // adding or changing one arch slot never reuses a pack keyed without it.
-    for slot in GATE_SLOTS {
-        let shown = controller.join(slot.relative);
-        let gate = open_regular_within(controller, slot.components)?;
-        gate_descriptor(
-            &mut key,
-            format!("gate-slot:{}", slot.relative).as_bytes(),
-            gate,
-            &shown,
-        )?;
-    }
-    // The pin manifest the slots were built from rides the pack and is
-    // covered by the key the same way (presence, mode, size, digest).
-    let manifest_shown = controller.join("deploy/gate/pin-manifest.json");
-    let manifest = open_regular_within(controller, &GATE_PIN_MANIFEST)?;
-    gate_descriptor(
-        &mut key,
-        b"gate-manifest:deploy/gate/pin-manifest.json",
-        manifest,
-        &manifest_shown,
-    )?;
-    Ok(hex(&key.finalize()))
+    encode_controller_pack_key(&ControllerKeyInputs {
+        label: b"controller-pack-key-v4",
+        controller,
+        controller_commit,
+        scenarios,
+        scenarios_at,
+        scenarios_sha256,
+        verified: None,
+    })
+}
+
+/// The v4 key derived from a verified snapshot: byte-for-byte the same
+/// stream [`controller_pack_key`] produces for the same tree, but the gate
+/// descriptors come from the single open-once verification pass so the key
+/// cannot describe bytes different from those staged and checked.
+fn controller_pack_key_from_verified(
+    controller: &Path,
+    controller_commit: &str,
+    scenarios: &Path,
+    scenarios_at: &Path,
+    scenarios_sha256: &str,
+    verified: &VerifiedControllerGates,
+) -> Result<String, String> {
+    encode_controller_pack_key(&ControllerKeyInputs {
+        label: b"controller-pack-key-v4",
+        controller,
+        controller_commit,
+        scenarios,
+        scenarios_at,
+        scenarios_sha256,
+        verified: Some(verified),
+    })
+}
+
+/// The CR1-era v3 key encoding over the current tree, retained only by the
+/// CR2 regression proving v3 cache markers live in a separate namespace and
+/// are never consulted under v4.
+#[cfg(test)]
+pub(super) fn controller_pack_key_legacy_v3(
+    controller: &Path,
+    controller_commit: &str,
+    scenarios: &Path,
+    scenarios_at: &Path,
+    scenarios_sha256: &str,
+) -> Result<String, String> {
+    encode_controller_pack_key(&ControllerKeyInputs {
+        label: b"controller-pack-key-v3",
+        controller,
+        controller_commit,
+        scenarios,
+        scenarios_at,
+        scenarios_sha256,
+        verified: None,
+    })
 }
 
 /// A deterministic digest of the packed tree at `root` (not following links):
@@ -5124,14 +5703,17 @@ impl Primary {
     /// What a node must hold for a gate of `controller`: the registry, the
     /// gate's PostgreSQL, the web lockfile (published for the node to
     /// fetch by its digest) and the toolchain, when the controller names
-    /// them. When the controller packages `bin/spawn-gate`, its parsed
-    /// OS/architecture are added as `os`/`arch` holds requirements so the
-    /// queue places the job only on a worker that can execute that exact
-    /// binary; an unparseable packaged gate fails the judging here.
+    /// them. The gate placement map is the one validated once by
+    /// [`verify_controller_gate_inputs`] while packing and threaded in as
+    /// `gate_requires` (never re-read from `controller/bin/*` here, so the
+    /// pack's trust snapshot and the job's requirements cannot diverge);
+    /// its `os`/`arch` holds place the job only on a worker that can
+    /// execute the exact packaged binary.
     fn requires_of(
         &self,
         controller: &Path,
         registry: String,
+        gate_requires: Option<BTreeMap<String, String>>,
         stopped: Stopped<'_>,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut requires = BTreeMap::from([
@@ -5148,7 +5730,7 @@ impl Primary {
         if let Some(channel) = toolchain_channel(controller)? {
             requires.insert("toolchain".to_string(), channel);
         }
-        if let Some(gate_requires) = packaged_gate_requires(controller)? {
+        if let Some(gate_requires) = gate_requires {
             requires.extend(gate_requires);
         }
         Ok(requires)
@@ -5390,30 +5972,21 @@ impl Primary {
             remove_tree(&snapshot);
             return Err(format!("cannot copy {}: {error}", scenarios.display()));
         }
-        let scenarios_sha256 = super::inputs::scenarios_sha256(&snapshot);
-        let pack = self.artifacts.controller_pack(
+        let scenarios_sha256 = super::inputs::scenarios_sha256(&snapshot)
+            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
+        // Verify the controller's gate inputs once, derive the v4 key from
+        // that snapshot and pack from the retained handles; the returned map
+        // is the exact placement set the job requires (CR2 P1 #1/#3).
+        let pack = self.artifacts.controller_pack_publish(
             &controller,
             &snapshot,
             &scenarios_at,
-            scenarios_sha256
-                .as_deref()
-                .and_then(|digest| {
-                    controller_pack_key(
-                        &controller,
-                        &controller_commit,
-                        &snapshot,
-                        &scenarios_at,
-                        digest,
-                    )
-                    .ok()
-                })
-                .as_deref(),
+            &controller_commit,
+            &scenarios_sha256,
             stopped,
         );
         remove_tree(&snapshot);
         let pack = pack?;
-        let scenarios_sha256 = scenarios_sha256
-            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
         let (delta, baseline) = self.publish_bundles(request, stopped)?;
         let inputs = json!({
             "base": request.base,
@@ -5425,7 +5998,12 @@ impl Primary {
                 .and_then(Path::file_name)
                 .map(|name| name.to_string_lossy().to_string()),
         });
-        let requires = self.requires_of(&controller, registry.registry, stopped)?;
+        let requires = self.requires_of(
+            &controller,
+            registry.registry,
+            pack.gate_requires.clone(),
+            stopped,
+        )?;
         let repo = repo_slug(request.repo);
         Ok(GateJob {
             kind: RemoteJobKind::Gate,
@@ -5441,7 +6019,7 @@ impl Primary {
                 .into_iter()
                 .chain([
                     baseline.url(ArtifactRole::BaselineBundle),
-                    pack.url(ArtifactRole::ControllerPack),
+                    pack.published.url(ArtifactRole::ControllerPack),
                 ])
                 .collect(),
             requires,
@@ -6795,7 +7373,8 @@ pub(super) mod tests {
         let at = Path::new("rsi/scenarios");
         let first = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
-            .unwrap();
+            .unwrap()
+            .published;
         // Touched files, a later time: the same bytes.
         std::thread::sleep(Duration::from_millis(1100));
         for file in ["scripts/rsi/gate.sh", "rsi/scenarios/check-ok.sh"] {
@@ -6804,7 +7383,8 @@ pub(super) mod tests {
         }
         let second = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
-            .unwrap();
+            .unwrap()
+            .published;
         assert_eq!(first, second);
         let listing = tar_list(&artifacts.path_of(&first.digest));
         assert_eq!(
@@ -6838,18 +7418,21 @@ pub(super) mod tests {
         assert!(copied.success());
         let from_snapshot = artifacts
             .controller_pack(&ctl, &snapshot, at, None, &|| false)
-            .unwrap();
+            .unwrap()
+            .published;
         assert_eq!(from_snapshot, first);
         // Another set, another pack; a key caches it.
         std::fs::write(snapshot.join("check-new.sh"), "exit 0\n").unwrap();
         let keyed = artifacts
             .controller_pack(&ctl, &snapshot, at, Some("k1"), &|| false)
-            .unwrap();
+            .unwrap()
+            .published;
         assert_ne!(keyed, first);
         assert_eq!(
             artifacts
                 .controller_pack(&ctl, &scenarios, at, Some("k1"), &|| false)
-                .unwrap(),
+                .unwrap()
+                .published,
             keyed
         );
         assert!(
@@ -6875,7 +7458,8 @@ pub(super) mod tests {
         let key = controller_pack_key(ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
         let published = artifacts
             .controller_pack(ctl, &scenarios, at, Some(&key), &|| false)
-            .unwrap();
+            .unwrap()
+            .published;
         (key, published)
     }
 
@@ -7000,7 +7584,8 @@ pub(super) mod tests {
             assert_ne!(published, last, "{what}: a stale pack");
             let fresh = artifacts
                 .controller_pack(&ctl, &ctl.join("rsi/scenarios"), at, None, &|| false)
-                .unwrap();
+                .unwrap()
+                .published;
             assert_eq!(published, fresh, "{what}: not what packing gives");
             seen.push(key);
             last = published;
@@ -7117,7 +7702,7 @@ pub(super) mod tests {
         assert_ne!(pack2, pack1);
         let extracted = Command::new("tar")
             .args(["-xOf"])
-            .arg(artifacts.path_of(&pack2.digest))
+            .arg(artifacts.path_of(&pack2.published.digest))
             .arg("scripts/rsi/gate.sh")
             .output()
             .unwrap();
@@ -7205,12 +7790,15 @@ pub(super) mod tests {
         );
 
         // Install the gate exactly as deploy/controller.sh does: a regular
-        // executable file at bin/spawn-gate with mode 0755.
+        // executable file at bin/spawn-gate with mode 0755. CR2 verification
+        // parses the ELF header of every present slot, so the probe is a
+        // header-valid Linux x86_64 ELF64 image with a deterministic suffix.
         let bin_dir = ctl.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let gate = bin_dir.join("spawn-gate");
-        let gate_bytes = b"#!/bin/sh\necho spawn-gate-pack-test-7f3a9c\nexit 0\n";
-        std::fs::write(&gate, gate_bytes).unwrap();
+        let mut gate_bytes = elf_header(62, 2, 1);
+        gate_bytes.extend_from_slice(b"-cr2-legacy-slot-bytes-7f3a9c\n");
+        std::fs::write(&gate, &gate_bytes).unwrap();
         std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let key_present = key_of();
@@ -9313,11 +9901,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // full v3 key matrix: three slots + manifest, per-field invalidation and restore arms
-    fn controller_pack_key_v3_covers_all_three_gate_slots_and_manifest() {
+    #[allow(clippy::too_many_lines)] // full v4 key matrix: three slots + manifest, per-field invalidation and restore arms
+    fn controller_pack_key_v4_covers_all_three_gate_slots_and_manifest() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = Scratch::new("gate-slots-key-v3");
+        let dir = Scratch::new("gate-slots-key-v4");
         let ctl = controller(&dir.0);
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
         let at = Path::new("rsi/scenarios");
@@ -9325,7 +9913,7 @@ pub(super) mod tests {
         let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
         let key_of = || {
             controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest)
-                .expect("the v3 key is computable")
+                .expect("the v4 key is computable")
         };
 
         let members = [
@@ -9335,7 +9923,7 @@ pub(super) mod tests {
             "deploy/gate/pin-manifest.json",
         ];
 
-        // A bare controller: every slot and the manifest are absent; the v3
+        // A bare controller: every slot and the manifest are absent; the v4
         // stream still yields a deterministic 64-hex key and packs no gate
         // member.
         let key_absent = key_of();
@@ -9353,35 +9941,27 @@ pub(super) mod tests {
         }
 
         // Plant the full multi-arch gate set exactly as deploy.sh fetches and
-        // controller.sh installs it: three regular executable slots plus the
-        // tracked pin manifest.
+        // controller.sh installs it: three regular executable ELF slots plus
+        // the tracked pin manifest. The probes carry valid ELF headers so the
+        // verify pass's target parse succeeds; distinct suffixes make the
+        // three digests distinct.
         let bin = ctl.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let deploy_gate = ctl.join("deploy/gate");
         std::fs::create_dir_all(&deploy_gate).unwrap();
-        let legacy_bytes = b"#!/bin/sh\necho legacy-host-native-slot-v3\n";
-        let x86_bytes = b"#!/bin/sh\necho spawn-gate-linux-x86_64-slot-v3\n";
-        let arm_bytes = b"#!/bin/sh\necho spawn-gate-linux-aarch64-slot-v3\n";
-        // CR P1 #1: packing named slots now requires a regular pin manifest
-        // whose exact size/SHA-256 pins match the staged named copies.
-        // Derive the manifest from the planted bytes so the happy pack
-        // exercises the real enforcement path.
+        let mut legacy_bytes = elf_header(62, 2, 1);
+        legacy_bytes.extend_from_slice(b"-cr2-key-v4-legacy-slot-7f3a9c\n");
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-key-v4-x86_64-slot-8b2d1e\n");
+        let mut arm_bytes = elf_header(183, 2, 1);
+        arm_bytes.extend_from_slice(b"-cr2-key-v4-aarch64-slot-9c4f07\n");
+        // CR P1 #1 / CR2 P2 #6: packing named slots requires the strict
+        // closed-domain pin manifest whose exact size/SHA-256 pins match the
+        // planted named copies. Derive the spawn-gate pins from the planted
+        // bytes and use the shipped spawn-check pins via the helper.
         let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
         let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
-        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
-            "schema": 1,
-            "version": "v0.1.0",
-            "commit": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
-            "assets": {
-                "linux-x86_64": {
-                    "spawn-gate": { "sha256": x86_sha, "size": x86_size }
-                },
-                "linux-aarch64": {
-                    "spawn-gate": { "sha256": arm_sha, "size": arm_size }
-                }
-            }
-        }))
-        .unwrap();
+        let manifest_bytes = cr2_pin_manifest(&x86_sha, x86_size, &arm_sha, arm_size);
         for (name, bytes) in [
             ("spawn-gate", &legacy_bytes[..]),
             ("spawn-gate-linux-x86_64", &x86_bytes[..]),
@@ -9396,9 +9976,15 @@ pub(super) mod tests {
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let key_all = key_of();
-        assert_ne!(key_all, key_absent, "the gate set changes the v3 key");
+        assert_ne!(key_all, key_absent, "the gate set changes the v4 key");
+        let key_v3 =
+            controller_pack_key_legacy_v3(&ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
+        assert_ne!(
+            key_all, key_v3,
+            "the CR2 v4 domain label separates the key namespace from v3"
+        );
         let (key_packed, published) = keyed_pack(&artifacts, &ctl, at);
-        assert_eq!(key_packed, key_all, "the pack is keyed by the v3 key");
+        assert_eq!(key_packed, key_all, "the pack is keyed by the v4 key");
         let pack_path = artifacts.path_of(&published.digest);
         let listing = tar_list(&pack_path);
         let packed_names = names(&listing);
@@ -9441,7 +10027,7 @@ pub(super) mod tests {
         // the key.
         std::fs::write(bin.join("spawn-gate"), b"#!/bin/sh\necho legacy-changed\n").unwrap();
         assert_ne!(key_of(), key_all, "legacy bytes invalidate the key");
-        std::fs::write(bin.join("spawn-gate"), legacy_bytes).unwrap();
+        std::fs::write(bin.join("spawn-gate"), &legacy_bytes).unwrap();
         assert_eq!(key_of(), key_all, "restoring legacy bytes restores the key");
 
         std::fs::set_permissions(
@@ -9463,7 +10049,7 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_ne!(key_of(), key_all, "aarch64 bytes invalidate the key");
-        std::fs::write(bin.join("spawn-gate-linux-aarch64"), arm_bytes).unwrap();
+        std::fs::write(bin.join("spawn-gate-linux-aarch64"), &arm_bytes).unwrap();
         assert_eq!(key_of(), key_all, "restoring arm bytes restores the key");
 
         std::fs::write(&manifest, br#"{"schema":1,"version":"v0.1.1"}"#).unwrap();
@@ -9477,7 +10063,7 @@ pub(super) mod tests {
             key_all,
             "removing the arm slot invalidates the key"
         );
-        std::fs::write(bin.join("spawn-gate-linux-aarch64"), arm_bytes).unwrap();
+        std::fs::write(bin.join("spawn-gate-linux-aarch64"), &arm_bytes).unwrap();
         std::fs::set_permissions(
             bin.join("spawn-gate-linux-aarch64"),
             std::fs::Permissions::from_mode(0o755),
@@ -9490,7 +10076,7 @@ pub(super) mod tests {
         );
 
         // Removing the whole gate set and the manifest returns the all-absent
-        // v3 stream (the legacy-only pack test asserts the same equality for
+        // v4 stream (the legacy-only pack test asserts the same equality for
         // its single slot).
         for name in [
             "spawn-gate",
@@ -9531,30 +10117,106 @@ pub(super) mod tests {
         );
     }
 
-    // --- Codex CR round 1: P1 #1 manifest-mandatory named packing and
-    // exact pin verification; P1 #2 executable/pair placement truth ---
+    // --- Gate packing across review rounds 1/2: manifest-mandatory named
+    // packing, exact pin verification, and the strict closed four-asset
+    // pin domain ---
 
-    /// Build a pin manifest document carrying exact pins for both Linux
-    /// named slots (the shape `parse_gate_pin_manifest` consumes).
-    fn cr1_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "schema": 1,
+    /// The two shipped `spawn-check` pins from `deploy/gate/pin-manifest.json`
+    /// (the spawn-gate pair is parameterized by the planted slot bytes; no
+    /// spawn-check slot is packed or verified here, but the closed parser
+    /// still requires their exact shape and distinct digests).
+    const CR2_X86_CHECK_SHA: &str =
+        "b426bb4e3c69f185c84a04e7da2494975ff76ab930d7cbe91a0f5c8418131ea7";
+    const CR2_X86_CHECK_SIZE: u64 = 3_730_656;
+    const CR2_ARM_CHECK_SHA: &str =
+        "6be7a682b7d00213d131c4880912b756c69b786f425cdff3a39c0bc4959a24f9";
+    const CR2_ARM_CHECK_SIZE: u64 = 3_289_064;
+
+    /// Well-formed non-placeholder synthetic digests for negative matrix
+    /// arms and synthetic closed manifests; distinct from every real pin.
+    const CR2_SYNTH_X86_SHA: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const CR2_SYNTH_ARM_SHA: &str =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// Build the COMPLETE closed-domain pin manifest the CR2 parser mirrors
+    /// from `scripts/rsi/gate-fetch.sh`: all seven exact top-level scalars,
+    /// both Linux platforms, both tools and exact `{sha256,size}` pins.
+    /// The two `spawn-gate` pins are the planted named-slot descriptors;
+    /// the two `spawn-check` pins are the shipped release values.
+    fn cr2_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
+        serde_json::to_vec(&cr2_manifest_value(x86_sha, x86_size, arm_sha, arm_size)).unwrap()
+    }
+
+    /// The same closed document as a `serde_json::Value`, so mutation arms
+    /// can add, remove or change exactly one key or scalar at a time.
+    fn cr2_manifest_value(
+        x86_sha: &str,
+        x86_size: u64,
+        arm_sha: &str,
+        arm_size: u64,
+    ) -> serde_json::Value {
+        json!({
+            "repo": "thinkseek/spawn-gate",
             "version": "v0.1.0",
+            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.0",
+            "commit_sha": "46fd90466cc9c50ba9d4f02e169d48f1237c7f7c",
+            "tag_object_sha": "33903f6b6232a9d1fe68329497cbdc22a7cf173d",
+            "linking": "static-musl",
             "assets": {
                 "linux-x86_64": {
-                    "spawn-gate": { "sha256": x86_sha, "size": x86_size }
+                    "spawn-gate": { "sha256": x86_sha, "size": x86_size },
+                    "spawn-check": { "sha256": CR2_X86_CHECK_SHA, "size": CR2_X86_CHECK_SIZE }
                 },
                 "linux-aarch64": {
-                    "spawn-gate": { "sha256": arm_sha, "size": arm_size }
+                    "spawn-gate": { "sha256": arm_sha, "size": arm_size },
+                    "spawn-check": { "sha256": CR2_ARM_CHECK_SHA, "size": CR2_ARM_CHECK_SIZE }
                 }
             }
-        }))
-        .unwrap()
+        })
+    }
+
+    /// Plant the complete CR2 gate set in `root/ctl`: a legacy x86_64 ELF
+    /// slot plus the named x86_64/aarch64 ELF pair, all executable, and the
+    /// closed four-asset manifest whose `spawn-gate` pins match the named
+    /// bytes exactly. Returns `(ctl, scenarios, scenarios_at, scenarios_sha256)`.
+    fn cr2_plant_complete_controller(root: &Path) -> (PathBuf, PathBuf, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ctl = controller(root);
+        let bin = ctl.join("bin");
+        let gate_dir = ctl.join("deploy/gate");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&gate_dir).unwrap();
+        let mut legacy_bytes = elf_header(62, 2, 1);
+        legacy_bytes.extend_from_slice(b"-cr2-complete-legacy-slot-0001\n");
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-complete-x86_64-slot-0002\n");
+        let mut arm_bytes = elf_header(183, 2, 1);
+        arm_bytes.extend_from_slice(b"-cr2-complete-aarch64-slot-0003\n");
+        for (name, bytes) in [
+            ("spawn-gate", &legacy_bytes[..]),
+            ("spawn-gate-linux-x86_64", &x86_bytes[..]),
+            ("spawn-gate-linux-aarch64", &arm_bytes[..]),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
+        let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
+        let manifest = cr2_pin_manifest(&x86_sha, x86_size, &arm_sha, arm_size);
+        let manifest_path = gate_dir.join("pin-manifest.json");
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios").to_path_buf();
+        let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+        (ctl, scenarios, at, digest)
     }
 
     #[test]
     fn parse_gate_pin_manifest_accepts_exact_pins_and_fails_closed_on_malformed() {
-        let good = cr1_pin_manifest(
+        let good = cr2_pin_manifest(
             "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371",
             4_346_184,
             "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e",
@@ -9581,29 +10243,33 @@ pub(super) mod tests {
                 .unwrap_err()
                 .contains("not valid JSON")
         );
+        // The CR2 parser enforces the closed seven-key top-level domain:
+        // a loose CR1-era document is rejected at the key-shape check.
         assert!(
             parse_gate_pin_manifest(br#"{"schema":1}"#)
                 .unwrap_err()
-                .contains("missing object \"assets\"")
+                .contains("top-level keys must be exactly")
         );
         assert!(
             parse_gate_pin_manifest(br#"{"assets":{}}"#)
                 .unwrap_err()
-                .contains("missing assets.linux-x86_64.spawn-gate")
+                .contains("top-level keys must be exactly")
         );
-        let bad_hex = cr1_pin_manifest(&"A".repeat(64), 1, &"0".repeat(64), 1);
+        let bad_hex = cr2_pin_manifest(&"A".repeat(64), 1, CR2_SYNTH_ARM_SHA, 2);
         assert!(
             parse_gate_pin_manifest(&bad_hex)
                 .unwrap_err()
                 .contains("64 lowercase hex characters")
         );
-        let short_hex = cr1_pin_manifest("deadbeef", 1, &"0".repeat(64), 1);
+        let short_hex = cr2_pin_manifest("deadbeef", 1, CR2_SYNTH_ARM_SHA, 2);
         assert!(
             parse_gate_pin_manifest(&short_hex)
                 .unwrap_err()
                 .contains("64 lowercase hex characters")
         );
-        let zero_size = cr1_pin_manifest(&"0".repeat(64), 0, &"0".repeat(64), 1);
+        // A zero size is reached only after the digest shape/placeholder
+        // checks, so use a well-formed non-placeholder digest here.
+        let zero_size = cr2_pin_manifest(CR2_SYNTH_X86_SHA, 0, CR2_SYNTH_ARM_SHA, 2);
         assert!(
             parse_gate_pin_manifest(&zero_size)
                 .unwrap_err()
@@ -9631,7 +10297,9 @@ pub(super) mod tests {
 
         // One named slot without any manifest is a markerless multi-arch
         // pack: rejected naming the slot and the required manifest path.
-        plant_named("spawn-gate-linux-x86_64", b"x86-named-without-manifest\n");
+        // The slot carries a header-valid ELF probe so header parsing passes
+        // and the missing-manifest check is the arm that fires.
+        plant_named("spawn-gate-linux-x86_64", &elf_header(62, 2, 1));
         let err = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
             .unwrap_err();
@@ -9645,7 +10313,7 @@ pub(super) mod tests {
 
         // Both named slots without a manifest keep failing and list both
         // slots as the packaged-tree evidence.
-        plant_named("spawn-gate-linux-aarch64", b"arm-named-without-manifest\n");
+        plant_named("spawn-gate-linux-aarch64", &elf_header(183, 2, 1));
         let err = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
             .unwrap_err();
@@ -9659,11 +10327,12 @@ pub(super) mod tests {
         std::fs::remove_file(bin.join("spawn-gate-linux-x86_64")).unwrap();
         std::fs::remove_file(bin.join("spawn-gate-linux-aarch64")).unwrap();
         let legacy = bin.join("spawn-gate");
-        std::fs::write(&legacy, b"legacy-host-native-only\n").unwrap();
+        std::fs::write(&legacy, elf_header(62, 2, 1)).unwrap();
         std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
         let published = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
-            .expect("a legacy-only controller packs without a manifest");
+            .expect("a legacy-only controller packs without a manifest")
+            .published;
         let listing = tar_list(&artifacts.path_of(&published.digest));
         let packed_names = names(&listing);
         assert!(
@@ -9691,8 +10360,10 @@ pub(super) mod tests {
         std::fs::create_dir_all(&gate_dir).unwrap();
         let manifest = gate_dir.join("pin-manifest.json");
 
-        let x86_bytes = b"x86-named-pin-bytes-cr1-0001\n";
-        let arm_bytes = b"arm-named-pin-bytes-cr1-0002\n";
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-x86-named-pin-bytes-0001\n");
+        let mut arm_bytes = elf_header(183, 2, 1);
+        arm_bytes.extend_from_slice(b"-cr2-arm-named-pin-bytes-0002\n");
         for (name, bytes) in [
             ("spawn-gate-linux-x86_64", &x86_bytes[..]),
             ("spawn-gate-linux-aarch64", &arm_bytes[..]),
@@ -9706,9 +10377,11 @@ pub(super) mod tests {
 
         // Correct structure and size but a wrong x86 digest: verification
         // must compare the STAGED bytes against the exact platform pin.
+        // The wrong digest is well-formed and non-placeholder so the strict
+        // parser accepts the manifest and the pin comparison is the arm.
         std::fs::write(
             &manifest,
-            cr1_pin_manifest(&"0".repeat(64), x86_size, &arm_sha, arm_size),
+            cr2_pin_manifest(CR2_SYNTH_X86_SHA, x86_size, &arm_sha, arm_size),
         )
         .unwrap();
         let err = artifacts
@@ -9723,14 +10396,14 @@ pub(super) mod tests {
         );
         assert!(err.contains("staged sha256="), "{err}");
         assert!(
-            err.contains(&format!("pin sha256={}", "0".repeat(64))),
+            err.contains(&format!("pin sha256={CR2_SYNTH_X86_SHA} size={x86_size}")),
             "{err}"
         );
 
         // Correct digest but a wrong size is rejected by the same check.
         std::fs::write(
             &manifest,
-            cr1_pin_manifest(&x86_sha, x86_size + 1, &arm_sha, arm_size),
+            cr2_pin_manifest(&x86_sha, x86_size + 1, &arm_sha, arm_size),
         )
         .unwrap();
         let err = artifacts
@@ -9745,28 +10418,20 @@ pub(super) mod tests {
             "{err}"
         );
 
-        // A manifest that omits the arm platform pin is rejected by the
-        // strict parser before any slot verification, naming the missing
-        // exact manifest key (fail closed for the dual-arch pack).
-        std::fs::write(
-            &manifest,
-            serde_json::to_vec(&json!({
-                "assets": {
-                    "linux-x86_64": {
-                        "spawn-gate": { "sha256": x86_sha, "size": x86_size }
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        // A closed-domain document carrying an extra top-level key is
+        // rejected by the strict parser before any slot verification
+        // (fail closed for the dual-arch pack); the full matrix lives in
+        // parse_gate_pin_manifest_mirrors_the_closed_four_asset_domain.
+        let mut extra_top = cr2_manifest_value(&x86_sha, x86_size, &arm_sha, arm_size);
+        extra_top
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_top_level".to_string(), serde_json::json!(true));
+        std::fs::write(&manifest, serde_json::to_vec(&extra_top).unwrap()).unwrap();
         let err = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
             .unwrap_err();
-        assert!(
-            err.contains("missing assets.linux-aarch64.spawn-gate"),
-            "{err}"
-        );
+        assert!(err.contains("top-level keys must be exactly"), "{err}");
     }
 
     #[test]
@@ -9783,9 +10448,12 @@ pub(super) mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&gate_dir).unwrap();
 
-        let legacy_bytes = b"legacy-host-native-slot-cr1\n";
-        let x86_bytes = b"x86-named-good-pin-cr1-0001\n";
-        let arm_bytes = b"arm-named-good-pin-cr1-0002\n";
+        let mut legacy_bytes = elf_header(62, 2, 1);
+        legacy_bytes.extend_from_slice(b"-cr2-legacy-good-pair-0001\n");
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-x86-good-pair-0002\n");
+        let mut arm_bytes = elf_header(183, 2, 1);
+        arm_bytes.extend_from_slice(b"-cr2-arm-good-pair-0003\n");
         for (name, bytes) in [
             ("spawn-gate", &legacy_bytes[..]),
             ("spawn-gate-linux-x86_64", &x86_bytes[..]),
@@ -9797,7 +10465,7 @@ pub(super) mod tests {
         }
         let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
         let (arm_sha, arm_size) = hash_reader(&mut &arm_bytes[..]).unwrap();
-        let manifest_bytes = cr1_pin_manifest(&x86_sha, x86_size, &arm_sha, arm_size);
+        let manifest_bytes = cr2_pin_manifest(&x86_sha, x86_size, &arm_sha, arm_size);
         let manifest = gate_dir.join("pin-manifest.json");
         std::fs::write(&manifest, &manifest_bytes).unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -9805,7 +10473,8 @@ pub(super) mod tests {
         // The enforcement path accepts the exact-pin set and publishes.
         let published = artifacts
             .controller_pack(&ctl, &scenarios, at, None, &|| false)
-            .expect("matching exact pins allow the named-slot pack");
+            .expect("matching exact pins allow the named-slot pack")
+            .published;
         let pack_path = artifacts.path_of(&published.digest);
         let listing = tar_list(&pack_path);
         let packed_names = names(&listing);
@@ -9844,5 +10513,420 @@ pub(super) mod tests {
             assert!(extracted.status.success(), "extract {member}");
             assert_eq!(extracted.stdout, expected, "{member} packed bytes");
         }
+    }
+
+    // --- Round-2 review regressions: strict four-asset matrix, v4 key
+    // namespace and verify-before-cache regressions, and the requires_of
+    // map wiring ---
+
+    /// Serialize one mutated manifest value and assert the strict parser
+    /// rejects it with a diagnostic containing `needle`.
+    fn cr2_expect_manifest_reject(value: &serde_json::Value, needle: &str) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let err = parse_gate_pin_manifest(&bytes).unwrap_err();
+        assert!(err.contains(needle), "expected {needle:?} in error: {err}");
+    }
+
+    #[allow(clippy::too_many_lines)] // closed-domain matrix: every mutation arm is asserted case by case
+    #[test]
+    fn parse_gate_pin_manifest_mirrors_the_closed_four_asset_domain() {
+        // A synthetic but fully valid closed document parses to exactly the
+        // two spawn-gate pins keyed by target arch.
+        let valid = cr2_pin_manifest(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        let pins = parse_gate_pin_manifest(&valid).expect("the closed synthetic manifest parses");
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[&GateTargetArch::X86_64].sha256, CR2_SYNTH_X86_SHA);
+        assert_eq!(pins[&GateTargetArch::X86_64].size, 1_000);
+        assert_eq!(pins[&GateTargetArch::Aarch64].sha256, CR2_SYNTH_ARM_SHA);
+        assert_eq!(pins[&GateTargetArch::Aarch64].size, 2_000);
+
+        // The shipped manifest tracked in the repo is the same closed domain
+        // and carries the exact release pins the pack verifies against.
+        let shipped_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/gate/pin-manifest.json");
+        let shipped = std::fs::read(&shipped_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", shipped_path.display()));
+        let shipped_pins = parse_gate_pin_manifest(&shipped)
+            .expect("the shipped pin manifest is the closed four-asset domain");
+        assert_eq!(
+            shipped_pins[&GateTargetArch::X86_64].sha256,
+            "76d6c18bbfbc01c835815d64e5e6e37dab5ad1a0842895f1110a73f433c7e371"
+        );
+        assert_eq!(shipped_pins[&GateTargetArch::X86_64].size, 4_346_184);
+        assert_eq!(
+            shipped_pins[&GateTargetArch::Aarch64].sha256,
+            "2328bbb989db5cc9b8890c73c8d1a4722a3e1913537d2034582c9bea55f6cf4e"
+        );
+        assert_eq!(shipped_pins[&GateTargetArch::Aarch64].size, 3_874_392);
+
+        let expect_reject = |bytes: &[u8], needle: &str| {
+            let err = parse_gate_pin_manifest(bytes).unwrap_err();
+            assert!(err.contains(needle), "expected {needle:?} in error: {err}");
+        };
+
+        // Lexical / top-level shape failures.
+        expect_reject(b"not json", "is not valid JSON");
+        expect_reject(b"", "is not valid JSON");
+        cr2_expect_manifest_reject(&json!([]), "top-level value must be a JSON object");
+        cr2_expect_manifest_reject(&json!({"schema": 1}), "top-level keys must be exactly");
+        let mut extra_top = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        extra_top
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_top_level".to_string(), json!(1));
+        cr2_expect_manifest_reject(&extra_top, "top-level keys must be exactly");
+        let mut missing_top =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        missing_top.as_object_mut().unwrap().remove("linking");
+        cr2_expect_manifest_reject(&missing_top, "top-level keys must be exactly");
+
+        // The six release scalars are exact strings, no coercion.
+        let mut wrong_repo = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_repo["repo"] = json!("other");
+        cr2_expect_manifest_reject(&wrong_repo, "repo must equal \"thinkseek/spawn-gate\"");
+        let mut wrong_version =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_version["version"] = json!("v9.9.9");
+        cr2_expect_manifest_reject(&wrong_version, "version must equal \"v0.1.0\"");
+        let mut wrong_url = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_url["release_url"] = json!("https://example.invalid/gate");
+        cr2_expect_manifest_reject(&wrong_url, "release_url must equal");
+        let mut wrong_commit =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_commit["commit_sha"] = json!("0000000000000000000000000000000000000000");
+        cr2_expect_manifest_reject(&wrong_commit, "commit_sha must equal");
+        let mut wrong_tag = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_tag["tag_object_sha"] = json!("1111111111111111111111111111111111111111");
+        cr2_expect_manifest_reject(&wrong_tag, "tag_object_sha must equal");
+        let mut wrong_linking =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        wrong_linking["linking"] = json!("glibc");
+        cr2_expect_manifest_reject(&wrong_linking, "linking must equal \"static-musl\"");
+        let mut non_string_scalar =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        non_string_scalar["repo"] = json!(123);
+        cr2_expect_manifest_reject(&non_string_scalar, "repo must be the pinned string");
+
+        // The assets / platform / tool / pin key domains are closed.
+        let mut assets_null =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        assets_null["assets"] = json!(null);
+        cr2_expect_manifest_reject(&assets_null, "missing object \"assets\"");
+        let mut extra_platform =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        extra_platform["assets"]["linux-riscv64"] = json!({});
+        cr2_expect_manifest_reject(&extra_platform, "assets keys must be exactly");
+        let mut missing_arm_platform =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        missing_arm_platform["assets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("linux-aarch64");
+        cr2_expect_manifest_reject(&missing_arm_platform, "assets keys must be exactly");
+        let mut extra_tool = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        extra_tool["assets"]["linux-x86_64"]["spawn-extra"] = json!({});
+        cr2_expect_manifest_reject(
+            &extra_tool,
+            "assets.linux-x86_64 keys must be exactly [\"spawn-gate\", \"spawn-check\"]",
+        );
+        let mut missing_check =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        missing_check["assets"]["linux-x86_64"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spawn-check");
+        cr2_expect_manifest_reject(
+            &missing_check,
+            "assets.linux-x86_64 keys must be exactly [\"spawn-gate\", \"spawn-check\"]",
+        );
+        let mut extra_pin_key =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        extra_pin_key["assets"]["linux-x86_64"]["spawn-gate"]["extra"] = json!(1);
+        cr2_expect_manifest_reject(&extra_pin_key, "pin keys must be exactly");
+
+        // Digest shape and placeholder rejection.
+        let mut uppercase_sha =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        uppercase_sha["assets"]["linux-x86_64"]["spawn-gate"]["sha256"] = json!("A".repeat(64));
+        cr2_expect_manifest_reject(&uppercase_sha, "64 lowercase hex characters");
+        let mut short_sha = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        short_sha["assets"]["linux-x86_64"]["spawn-gate"]["sha256"] = json!("deadbeef");
+        cr2_expect_manifest_reject(&short_sha, "64 lowercase hex characters");
+        let mut zero_placeholder =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        zero_placeholder["assets"]["linux-x86_64"]["spawn-gate"]["sha256"] = json!("0".repeat(64));
+        cr2_expect_manifest_reject(&zero_placeholder, "repeated-character placeholder");
+        let mut letter_placeholder =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        letter_placeholder["assets"]["linux-x86_64"]["spawn-gate"]["sha256"] =
+            json!("a".repeat(64));
+        cr2_expect_manifest_reject(&letter_placeholder, "repeated-character placeholder");
+        let mut non_string_sha =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        non_string_sha["assets"]["linux-x86_64"]["spawn-gate"]["sha256"] = json!(123);
+        cr2_expect_manifest_reject(&non_string_sha, "sha256 must be a string");
+
+        // Size must be a positive JSON integer (no float/negative/string/zero).
+        let mut zero_size = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        zero_size["assets"]["linux-x86_64"]["spawn-gate"]["size"] = json!(0);
+        cr2_expect_manifest_reject(&zero_size, "size must be positive");
+        for bad_size in [json!(1.5), json!(-1), json!("1000"), json!(true)] {
+            let mut bad = cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+            bad["assets"]["linux-x86_64"]["spawn-gate"]["size"] = bad_size;
+            cr2_expect_manifest_reject(&bad, "size must be a positive integer");
+        }
+
+        // All four digests must be pairwise distinct.
+        let mut duplicate_digest =
+            cr2_manifest_value(CR2_SYNTH_X86_SHA, 1_000, CR2_SYNTH_ARM_SHA, 2_000);
+        duplicate_digest["assets"]["linux-aarch64"]["spawn-check"]["sha256"] =
+            json!(CR2_SYNTH_X86_SHA);
+        cr2_expect_manifest_reject(&duplicate_digest, "duplicates another asset pin");
+    }
+
+    #[test]
+    fn controller_pack_key_v4_matches_key_from_verified_snapshot() {
+        let dir = Scratch::new("cr2-key-equality");
+        let (ctl, scenarios, at, digest) = cr2_plant_complete_controller(&dir.0);
+        let direct = controller_pack_key(&ctl, CONTROLLER, &scenarios, &at, &digest).unwrap();
+        let verified = verify_controller_gate_inputs(&ctl).unwrap();
+        let from_verified = controller_pack_key_from_verified(
+            &ctl, CONTROLLER, &scenarios, &at, &digest, &verified,
+        )
+        .unwrap();
+        assert_eq!(
+            direct, from_verified,
+            "both v4 encoders stream the same descriptors"
+        );
+        let legacy_v3 =
+            controller_pack_key_legacy_v3(&ctl, CONTROLLER, &scenarios, &at, &digest).unwrap();
+        assert_ne!(direct, legacy_v3, "the v4 domain label differs from v3");
+        assert_eq!(direct.len(), 64);
+    }
+
+    #[test]
+    fn controller_pack_rejects_preseeded_v4_cache_for_bad_named_controller() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("cr2-preseed-v4-bad");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let bin = ctl.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A header-valid named slot with NO manifest: verification must fail
+        // closed before the v4 key is used or the cache is consulted.
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-bad-preseed-slot-0001\n");
+        let slot = bin.join("spawn-gate-linux-x86_64");
+        std::fs::write(&slot, &x86_bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+        let key = controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
+
+        // Seed a structurally valid cache entry under that exact v4 key: a
+        // blob plus a marker the cache layer would happily serve.
+        let seed = dir.0.join("preseed-blob");
+        std::fs::write(&seed, b"cr2-preseeded-v4-cache-blob-not-a-pack\n").unwrap();
+        let seeded = artifacts.put_copy(&seed, &|| false).unwrap();
+        let marker = artifacts.cache_path("controller", &key);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, format!("{} {}\n", seeded.digest, seeded.size)).unwrap();
+        assert!(
+            artifacts
+                .cached("controller", &key, &|| false)
+                .unwrap()
+                .is_some(),
+            "the seeded v4 marker is a genuine cache hit"
+        );
+
+        let err = artifacts
+            .controller_pack(&ctl, &scenarios, at, Some(&key), &|| false)
+            .unwrap_err();
+        assert!(
+            err.contains("controller pack carries named gate slots (bin/spawn-gate-linux-x86_64)"),
+            "{err}"
+        );
+        assert!(err.contains("deploy/gate/pin-manifest.json"), "{err}");
+        assert!(
+            err.contains("require the protected pin manifest and exact size/SHA verification"),
+            "{err}"
+        );
+        assert!(
+            marker.exists(),
+            "a failed verification must not write, replace or consume the marker"
+        );
+    }
+
+    #[test]
+    fn controller_pack_v3_cache_entry_is_ignored_under_v4() {
+        let dir = Scratch::new("cr2-v3-marker-ignored");
+        let (ctl, scenarios, at, digest) = cr2_plant_complete_controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let v3_key =
+            controller_pack_key_legacy_v3(&ctl, CONTROLLER, &scenarios, &at, &digest).unwrap();
+        let v4_key = controller_pack_key(&ctl, CONTROLLER, &scenarios, &at, &digest).unwrap();
+        assert_ne!(v3_key, v4_key);
+
+        // A valid v3-namespaced marker with a matching blob is seeded and
+        // its exact bytes recorded.
+        let seed = dir.0.join("v3-seed-blob");
+        std::fs::write(&seed, b"cr2-v3-era-cache-blob\n").unwrap();
+        let seeded = artifacts.put_copy(&seed, &|| false).unwrap();
+        let v3_marker = artifacts.cache_path("controller", &v3_key);
+        std::fs::create_dir_all(v3_marker.parent().unwrap()).unwrap();
+        std::fs::write(&v3_marker, format!("{} {}\n", seeded.digest, seeded.size)).unwrap();
+        let v3_marker_bytes = std::fs::read(&v3_marker).unwrap();
+
+        // Production publish verifies, derives the v4 key and builds fresh:
+        // the v3 marker is in a different filename namespace and never read.
+        let pack1 = artifacts
+            .controller_pack_publish(&ctl, &scenarios, &at, CONTROLLER, &digest, &|| false)
+            .unwrap();
+        assert_eq!(
+            pack1.gate_requires,
+            Some(BTreeMap::from([("os".to_string(), "linux".to_string())]))
+        );
+        let v4_marker = artifacts.cache_path("controller", &v4_key);
+        assert!(v4_marker.exists(), "the v4 publish writes its own marker");
+        assert_ne!(v3_marker, v4_marker);
+        assert_eq!(
+            std::fs::read(&v3_marker).unwrap(),
+            v3_marker_bytes,
+            "the seeded v3 marker is untouched by the v4 publish"
+        );
+
+        // The second publish is a v4 cache hit: identical pack and map.
+        let pack2 = artifacts
+            .controller_pack_publish(&ctl, &scenarios, &at, CONTROLLER, &digest, &|| false)
+            .unwrap();
+        assert_eq!(pack1, pack2, "the v4 cache hit returns the same pack");
+        assert_eq!(
+            pack2.gate_requires,
+            Some(BTreeMap::from([("os".to_string(), "linux".to_string())]))
+        );
+        assert_eq!(
+            std::fs::read(&v3_marker).unwrap(),
+            v3_marker_bytes,
+            "the v3 marker remains untouched after the v4 cache hit"
+        );
+    }
+
+    #[test]
+    fn controller_pack_publish_carries_single_arch_gate_requires_on_miss_and_hit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = Scratch::new("cr2-publish-single-arch-map");
+        let ctl = controller(&dir.0);
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let scenarios = ctl.join("rsi/scenarios");
+        let at = Path::new("rsi/scenarios");
+        let bin = ctl.join("bin");
+        let gate_dir = ctl.join("deploy/gate");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&gate_dir).unwrap();
+        // Only the x86_64 named slot is present; the closed manifest still
+        // carries both platforms' pins (the absent arm slot is not checked).
+        let mut x86_bytes = elf_header(62, 2, 1);
+        x86_bytes.extend_from_slice(b"-cr2-publish-x86-only-0004\n");
+        let slot = bin.join("spawn-gate-linux-x86_64");
+        std::fs::write(&slot, &x86_bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (x86_sha, x86_size) = hash_reader(&mut &x86_bytes[..]).unwrap();
+        let manifest = cr2_pin_manifest(&x86_sha, x86_size, CR2_SYNTH_ARM_SHA, 2_000);
+        let manifest_path = gate_dir.join("pin-manifest.json");
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+
+        let expected = Some(BTreeMap::from([
+            ("os".to_string(), "linux".to_string()),
+            ("arch".to_string(), "x86_64".to_string()),
+        ]));
+        let pack1 = artifacts
+            .controller_pack_publish(&ctl, &scenarios, at, CONTROLLER, &digest, &|| false)
+            .unwrap();
+        assert_eq!(pack1.gate_requires, expected);
+        let pack2 = artifacts
+            .controller_pack_publish(&ctl, &scenarios, at, CONTROLLER, &digest, &|| false)
+            .unwrap();
+        assert_eq!(pack2.gate_requires, expected);
+        assert_eq!(
+            pack1.published, pack2.published,
+            "the cache hit serves the same artifact digest and size"
+        );
+
+        let listing = tar_list(&artifacts.path_of(&pack1.published.digest));
+        let packed_names = names(&listing);
+        assert!(
+            packed_names.contains(&"bin/spawn-gate-linux-x86_64".to_string()),
+            "the x86 named slot is packed: {listing:?}"
+        );
+        assert!(
+            packed_names.contains(&"deploy/gate/pin-manifest.json".to_string()),
+            "the manifest is packed: {listing:?}"
+        );
+        assert!(
+            !packed_names.contains(&"bin/spawn-gate-linux-aarch64".to_string()),
+            "the absent arm slot is not invented: {listing:?}"
+        );
+    }
+
+    #[test]
+    fn primary_requires_of_uses_passed_gate_requires_without_rereading_slots() {
+        let dir = Scratch::new("cr2-requires-of-map");
+        let ctl = controller(&dir.0);
+        let primary = Primary::new(
+            PrimarySettings {
+                fallback: Fallback::RemoteRequired,
+                believe_reject: false,
+                spool: Spool::Shared {
+                    artifacts: dir.0.join("artifacts"),
+                    results: dir.0.join("results"),
+                },
+                cargo_home: dir.0.join("cargo"),
+                queue_wait: Duration::from_millis(200),
+                every: Duration::from_millis(20),
+                limit: Duration::from_mins(1),
+            },
+            dir.0.join("work"),
+        );
+        let gate_requires = BTreeMap::from([
+            ("os".to_string(), "linux".to_string()),
+            ("arch".to_string(), "x86_64".to_string()),
+        ]);
+        let requires = primary
+            .requires_of(
+                &ctl,
+                "registry.example".to_string(),
+                Some(gate_requires.clone()),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(requires["registry"], "registry.example");
+        assert_eq!(requires["pg"], "16");
+        assert_eq!(requires["toolchain"], "1.95.0");
+        assert_eq!(requires["os"], "linux");
+        assert_eq!(requires["arch"], "x86_64");
+        assert_eq!(requires["web_lock"].len(), 64);
+
+        // A symlinked named slot would make any tree re-read fail closed;
+        // requires_of must use the validated map handed to it and never open
+        // a gate slot again.
+        let bin = ctl.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", bin.join("spawn-gate-linux-x86_64")).unwrap();
+        let requires_again = primary
+            .requires_of(
+                &ctl,
+                "registry.example".to_string(),
+                Some(gate_requires),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(requires_again["os"], "linux");
+        assert_eq!(requires_again["arch"], "x86_64");
+        assert_eq!(requires_again["registry"], "registry.example");
     }
 }
