@@ -41,15 +41,30 @@
 #      into private temporary storage before an atomic 0755 installation.
 #      There is no Cargo build or shared target-directory fallback.
 #   5. A manifest-less scratch copy (no Cargo.toml): scan the conventional
-#      target outputs with the same strict predicate.
+#      target outputs with the same strict predicate. This scan is reached
+#      ONLY when the tree carries no named multi-arch slot evidence: the
+#      presence of either bin/spawn-gate-linux-x86_64 or
+#      bin/spawn-gate-linux-aarch64 (regular file or symlink) marks the tree
+#      as a packaged multi-arch tree. Such a tree with no usable host-arch
+#      slot and no strict legacy gate fails closed before the target scan
+#      (Codex CR P1 #1): a markerless pack holding only the other
+#      architecture's slot, or a present-but-invalid slot already rejected by
+#      step 2, must never fall through to a development target/ artifact.
 #
 # Every resolved binary is snapshotted once by gate.sh into an invocation-
 # private 0700 temp directory as a read-only (0500) `spawn-gate` via
 # gate_pin_binary, so all static stages and the cache-key SHA-256 hash the
-# exact same immutable per-invocation bytes (Codex R3 P1 #4). The pin copy's
-# manifest verification uses the fetcher's host-platform default, which is
-# correct because step 2 selects the slot matching this kernel (and the
-# legacy slot is by construction the build host's native asset).
+# exact same immutable per-invocation bytes (Codex R3 P1 #4). The pin copy is
+# always verified against the protected deploy/gate/pin-manifest.json when
+# the source is a release-resolution slot: a named per-arch source
+# (basename spawn-gate-linux-<platform>) is verified with an EXACT
+# `--platform <platform>` pin and a missing/non-regular manifest or fetcher
+# is a hard error — verification is never skipped for a named slot (Codex CR
+# P1 #1). The legacy bin/spawn-gate source keeps the fetcher's host-platform
+# default verification when the manifest is present, which is correct because
+# step 2 selects the slot matching this kernel (and the legacy slot is by
+# construction the build host's native asset). An explicit SPAWN_GATE_BIN
+# injection remains the trusted test-double boundary and is exempt.
 #
 # The caller must set `gate_root` (the directory two levels above this
 # file's location in the gate tree) before calling gate_rust_bin. This file
@@ -186,17 +201,47 @@ gate_pin_binary() {
     # the invocation execute different bytes. Explicit SPAWN_GATE_BIN remains
     # the gate suite's trusted test-double boundary and keeps its prior
     # semantics; release-resolution sources have no such exemption.
-    if [ -z "${SPAWN_GATE_BIN:-}" ] && [ -n "${gate_root:-}" ] &&
-        [ -f "$gate_root/deploy/gate/pin-manifest.json" ]; then
-        pin_fetcher=$gate_root/scripts/rsi/gate-fetch.sh
-        if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
-            echo "gate: cannot verify the pinned copy without the regular executable release fetcher: $pin_fetcher" >&2
-            return 1
+    if [ -z "${SPAWN_GATE_BIN:-}" ]; then
+        pin_basename=${pin_src##*/}
+        pin_slot_platform=
+        case "$pin_basename" in
+        spawn-gate-linux-x86_64) pin_slot_platform=linux-x86_64 ;;
+        spawn-gate-linux-aarch64) pin_slot_platform=linux-aarch64 ;;
+        esac
+        pin_manifest=${gate_root:-}/deploy/gate/pin-manifest.json
+        pin_fetcher=${gate_root:-}/scripts/rsi/gate-fetch.sh
+        if [ -n "$pin_slot_platform" ]; then
+            # A named per-arch slot is part of the protected three-slot pack.
+            # Its private copy MUST be checked against that exact platform's
+            # size-plus-SHA pin. A missing or symlinked manifest/fetcher is a
+            # hard error: verification is never skipped for a named slot, even
+            # when the pack was supplied without its manifest (Codex CR P1 #1).
+            if [ -z "${gate_root:-}" ] || [ ! -f "$pin_manifest" ] || [ -L "$pin_manifest" ]; then
+                echo "gate: named gate slot $pin_basename requires the regular pin manifest $pin_manifest; refusing to pin unverified bytes" >&2
+                return 1
+            fi
+            if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
+                echo "gate: cannot verify the pinned named slot without the regular executable release fetcher: $pin_fetcher" >&2
+                return 1
+            fi
+            "$pin_fetcher" --platform "$pin_slot_platform" \
+                --verify-file spawn-gate "$pin_dest" || {
+                echo "gate: copied $pin_slot_platform named slot bytes do not match the protected release pin" >&2
+                return 1
+            }
+        elif [ -n "${gate_root:-}" ] && [ -f "$pin_manifest" ] && [ ! -L "$pin_manifest" ]; then
+            # The legacy host-native slot keeps the host-default verification:
+            # the resolver selected the kernel-matching asset and the legacy
+            # slot is by construction the build host's native binary.
+            if [ ! -f "$pin_fetcher" ] || [ -L "$pin_fetcher" ] || [ ! -x "$pin_fetcher" ]; then
+                echo "gate: cannot verify the pinned copy without the regular executable release fetcher: $pin_fetcher" >&2
+                return 1
+            fi
+            "$pin_fetcher" --verify-file spawn-gate "$pin_dest" || {
+                echo "gate: copied spawn-gate bytes do not match the protected release pin" >&2
+                return 1
+            }
         fi
-        "$pin_fetcher" --verify-file spawn-gate "$pin_dest" || {
-            echo "gate: copied spawn-gate bytes do not match the protected release pin" >&2
-            return 1
-        }
     fi
     printf '%s\n' "$pin_dest"
 }
@@ -204,6 +249,14 @@ gate_pin_binary() {
 # gate_rust_bin: print the trusted spawn-gate path on stdout; diagnostics on
 # stderr; return non-zero when no source can be trusted.
 gate_rust_bin() {
+    # Codex CR P2 #6: reset the packaged-resolve result globals BEFORE host
+    # detection. On an unsupported host gate_host_platform returns empty and
+    # gate_packaged_resolve (the only helper that initializes these two
+    # globals) is skipped; under `set -u` the later `[ -n
+    # "$gate_packaged_slot_bad" ]` reads then abort the shell (dash exit 2)
+    # before the legacy fallback can run.
+    gate_packaged_path=
+    gate_packaged_slot_bad=
     if [ -n "${SPAWN_GATE_BIN:-}" ]; then
         case "$SPAWN_GATE_BIN" in
         /*)
@@ -259,6 +312,20 @@ gate_rust_bin() {
     if gate_bin_strict "$controller_gate"; then
         printf '%s\n' "$controller_gate"
         return 0
+    fi
+
+    # Codex CR P1 #1: either named per-arch slot is evidence of a packaged
+    # multi-arch tree. A markerless pack that carries a named slot but has no
+    # usable host-arch slot and no strict legacy gate must fail closed here,
+    # before the manifest-less target/ scan: a pack holding only the other
+    # architecture's slot (or a present-but-invalid host slot already rejected
+    # above via gate_packaged_slot_bad) must never fall through to a development
+    # target/ artifact and bypass the release pin. The immutable branch returns
+    # on every outcome and never reaches this point.
+    if [ -e "$gate_root/bin/spawn-gate-linux-x86_64" ] || [ -L "$gate_root/bin/spawn-gate-linux-x86_64" ] ||
+       [ -e "$gate_root/bin/spawn-gate-linux-aarch64" ] || [ -L "$gate_root/bin/spawn-gate-linux-aarch64" ]; then
+        echo "gate: packaged multi-arch gate tree at $gate_root carries named arch slots but no trusted host slot or legacy gate with a verified pin; refusing to fall through to a target/ scan" >&2
+        return 1
     fi
 
     trusted_target=$(gate_target_dir) || return 1

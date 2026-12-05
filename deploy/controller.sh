@@ -518,6 +518,51 @@ installed_slot_matches() {
   [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
+# staged_gate_slot_verified <stage> <slot-relative> <src>: the pre-rename
+# gate verification (Codex CR P1 #3). It runs AFTER the staging tree's a-w
+# read-only pass and BEFORE mv -T publishes the generation. The requested
+# destination must be a regular NON-SYMLINK file with execute bits and NO
+# write bits (an installed 0755 slot becomes 0555 under set_mode a-w), and
+# its SHA-256 must equal the validated source byte-for-byte. Any failure
+# returns 1 with a stderr diagnostic so build's explicit `|| die` aborts
+# before the rename; the live controller is never switched to a bad slot.
+staged_gate_slot_verified() {
+  local stage=$1 rel=$2 src=$3
+  local p=$stage/$rel m
+  if [ -L "$p" ] || [ ! -f "$p" ]; then
+    echo "controller build: staged gate slot $rel is missing, a symbolic link or not a regular file" >&2
+    return 1
+  fi
+  if [ ! -x "$p" ]; then
+    echo "controller build: staged gate slot $rel is not executable" >&2
+    return 1
+  fi
+  m=$(LC_ALL=C stat -c '%a' -- "$p" 2>/dev/null) || {
+    echo "controller build: cannot stat staged gate slot $rel" >&2
+    return 1
+  }
+  case "$m" in
+    [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) ;;
+    *)
+      echo "controller build: staged gate slot $rel reports an unreadable mode: $m" >&2
+      return 1
+      ;;
+  esac
+  if [ $((8#$m & 0222)) -ne 0 ]; then
+    echo "controller build: staged gate slot $rel is not read-only (mode $m still has write bits)" >&2
+    return 1
+  fi
+  if [ $((8#$m & 0111)) -eq 0 ]; then
+    echo "controller build: staged gate slot $rel has no execute bits (mode $m)" >&2
+    return 1
+  fi
+  if ! installed_slot_matches "$stage" "$rel" "$src"; then
+    echo "controller build: staged gate slot $rel bytes do not match the requested source $src (SHA-256 mismatch)" >&2
+    return 1
+  fi
+  return 0
+}
+
 # gate_descriptor_slot <label> <slot-relative> <src>: one labeled line of the
 # gate-set fingerprint descriptor. A supplied source is hashed with its size;
 # an empty source is recorded as absent so the descriptor covers the exact
@@ -956,7 +1001,34 @@ build() {
   tmp=$(mktemp -d "$dir/.$name-$commit.tmp.XXXXXX")
   # shellcheck disable=SC2064
   trap "remove_tree '$tmp'" EXIT
-  git --git-dir="$git_dir" archive "$commit" | tar -x -C "$tmp"
+  # Codex CR P1 #3: every build step must propagate failure explicitly. The
+  # update dispatch captures build's stdout in `built=$(build ...)`; bash
+  # clears errexit for the function body in that command-substitution
+  # context, so a bare failing pipeline/install could otherwise be followed
+  # by the success log, .controller, rename and activation. Each critical
+  # step below therefore has an explicit `|| die`.
+  if ! git --git-dir="$git_dir" archive "$commit" | tar -x -C "$tmp"; then
+    die "failed to extract commit $commit from $git_dir into staging $tmp (git archive | tar)"
+  fi
+  # Codex CR P1 #4: git archive can carry a symbolic link at bin (or a
+  # non-directory bin). `mkdir -p` would accept a symlink whose target is a
+  # directory and the slot installs would then write THROUGH it, escaping
+  # the staging tree. Reject that before any install.
+  if [ -L "$tmp/bin" ]; then
+    die "commit $commit supplies bin as a symbolic link -> $(readlink "$tmp/bin" 2>/dev/null || echo '?'); refusing to install gate slots through a staging symlink"
+  fi
+  if [ -e "$tmp/bin" ] && [ ! -d "$tmp/bin" ]; then
+    die "commit $commit supplies bin as a non-directory ($(LC_ALL=C stat -c '%F' -- "$tmp/bin" 2>/dev/null || echo unknown)); refusing to install gate slots there"
+  fi
+  # The exact generated slot destinations are created solely by the gated
+  # install step from validated gate sources. An archive-supplied entry at
+  # any of those paths (regular file, directory or symlink) is rejected so
+  # no archived bytes can pre-seed or redirect a slot.
+  for archived_slot in bin/spawn-gate bin/spawn-gate-linux-x86_64 bin/spawn-gate-linux-aarch64; do
+    if [ -e "$tmp/$archived_slot" ] || [ -L "$tmp/$archived_slot" ]; then
+      die "commit $commit already supplies $archived_slot in the archive; generated gate slots must be installed from the validated gate sources, never taken from the archived tree"
+    fi
+  done
   if [ -n "$modules" ]; then
     [ -d "$tmp/web" ] || die "$commit has no web/ for $modules"
     [ ! -e "$tmp/web/node_modules" ] || die "$commit tracks web/node_modules"
@@ -964,27 +1036,35 @@ build() {
   fi
   if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
     # The controller's gate set, from the owner-pinned release assets (or
-    # test doubles). install sets 0755 explicitly; the set_mode a-w pass
-    # below then makes every slot 0555 (read-only, executable) like every
-    # script in the tree. The legacy fifth positional is the host-native
+    # test doubles). install -T forces the exact destination path (never a
+    # directory target); 0755 is set explicitly and the set_mode a-w pass
+    # below makes every slot 0555 (read-only, executable) like every script
+    # in the tree. The legacy fifth positional is the host-native
     # bin/spawn-gate; the two flags add the closed per-arch slots the
     # gate-bin.sh resolver prefers on the matching kernel.
-    mkdir -p "$tmp/bin"
+    mkdir -p -- "$tmp/bin" || die "cannot create staging bin directory $tmp/bin"
     if [ -n "$gate_bin" ]; then
-      install -m 0755 -- "$gate_bin" "$tmp/bin/spawn-gate"
+      install -T -m 0755 -- "$gate_bin" "$tmp/bin/spawn-gate" ||
+        die "failed to install legacy gate slot bin/spawn-gate from $gate_bin"
       say "installed bin/spawn-gate from $gate_bin"
     fi
     if [ -n "$gate_x86" ]; then
-      install -m 0755 -- "$gate_x86" "$tmp/bin/spawn-gate-linux-x86_64"
+      install -T -m 0755 -- "$gate_x86" "$tmp/bin/spawn-gate-linux-x86_64" ||
+        die "failed to install x86_64 named slot bin/spawn-gate-linux-x86_64 from $gate_x86"
       say "installed bin/spawn-gate-linux-x86_64 from $gate_x86"
     fi
     if [ -n "$gate_arm" ]; then
-      install -m 0755 -- "$gate_arm" "$tmp/bin/spawn-gate-linux-aarch64"
+      install -T -m 0755 -- "$gate_arm" "$tmp/bin/spawn-gate-linux-aarch64" ||
+        die "failed to install aarch64 named slot bin/spawn-gate-linux-aarch64 from $gate_arm"
       say "installed bin/spawn-gate-linux-aarch64 from $gate_arm"
     fi
   fi
-  printf '%s\n' "$commit" >"$tmp/.controller"
-  if [ -n "$sha" ]; then printf '%s\n' "$sha" >"$tmp/.deps"; fi
+  printf '%s\n' "$commit" >"$tmp/.controller" ||
+    die "failed to write $tmp/.controller"
+  if [ -n "$sha" ]; then
+    printf '%s\n' "$sha" >"$tmp/.deps" ||
+      die "failed to write $tmp/.deps"
+  fi
   # Codex R4 P1 #3: make the whole stage — the staging root included —
   # read-only BEFORE the rename. The rename needs write+execute only on the
   # parent directory ($dir), never on $tmp itself; the EXIT trap's
@@ -992,15 +1072,31 @@ build() {
   # post-rename writable window and no post-mv chmod a-w pass: the target
   # root already has zero write bits when build prints it, which is exactly
   # what generation_readonly tests.
-  set_mode "$tmp" a-w
+  set_mode "$tmp" a-w || die "failed to lock staging tree $tmp read-only"
+  # Codex CR P1 #3: verify every requested gate destination against the
+  # expected source bytes (SHA-256) and the regular/non-symlink/executable/
+  # read-only mode BEFORE the atomic rename. A wrong-byte or mode-tampered
+  # install aborts here with the stage removed by the EXIT trap; no
+  # generation is published and update never activates it.
+  for verify_rel in bin/spawn-gate bin/spawn-gate-linux-x86_64 bin/spawn-gate-linux-aarch64; do
+    case "$verify_rel" in
+      bin/spawn-gate) verify_src=$gate_bin ;;
+      bin/spawn-gate-linux-x86_64) verify_src=$gate_x86 ;;
+      *) verify_src=$gate_arm ;;
+    esac
+    [ -n "$verify_src" ] || continue
+    staged_gate_slot_verified "$tmp" "$verify_rel" "$verify_src" ||
+      die "pre-rename gate verification failed for $verify_rel; no generation was published and the active controller was not changed"
+  done
   # One rename publishes the complete generation at its final name. The
   # target is guaranteed absent (the primary for a first build, or a fresh
   # generation name from generation_target); no live directory is ever
   # renamed or removed here, so a killed build leaves only the EXIT-trapped
   # stage and the generations readers are already using.
-  mv -T "$tmp" "$target"
+  mv -T -- "$tmp" "$target" ||
+    die "failed to publish $target from staging $tmp; the active controller was not changed"
   trap - EXIT
-  write_pin "$target"
+  write_pin "$target" || die "failed to write the build pin for $target"
   if [ "$target" = "$final" ]; then
     say "built $name-$commit"
   else
@@ -1250,7 +1346,16 @@ update)
   fi
   # build prints the absolute directory it published or reused, which may be
   # a <commit>-<gate8> generation; activate takes that path directly.
-  built=$(build "${BUILD_POS[@]}")
+  # Codex CR P1 #3: `built=$(build ...)` runs build in a command-substitution
+  # context where bash clears errexit for the function body; build now
+  # propagates every critical failure with explicit `|| die` (which exits the
+  # substitution non-zero), and the assignment itself is guarded here so a
+  # failed or empty build can never reach activate and switch the live
+  # controller to a generation whose slot install failed.
+  built=$(build "${BUILD_POS[@]}") ||
+    die "controller update: build failed for ${BUILD_POS[0]} at ${BUILD_POS[2]}; the active controller was not changed"
+  [ -n "$built" ] ||
+    die "controller update: build printed no generation path for ${BUILD_POS[0]}; the active controller was not changed"
   activate "${BUILD_POS[0]}" "$built"
   ;;
 list)

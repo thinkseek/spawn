@@ -1800,10 +1800,10 @@ check "controller.sh accepts --gate-linux-x86_64 in space and = forms" \
 check "controller.sh accepts --gate-linux-aarch64 in space and = forms" \
   bash -c 'grep -q "      --gate-linux-aarch64)" "$1" && grep -q "      --gate-linux-aarch64=\*)" "$1"' \
     _ "$repo/deploy/controller.sh"
-check "controller.sh installs the bin/spawn-gate-linux-x86_64 slot" \
-  grep -q "install -m 0755 -- \"\$gate_x86\" \"\$tmp/bin/spawn-gate-linux-x86_64\"" "$repo/deploy/controller.sh"
-check "controller.sh installs the bin/spawn-gate-linux-aarch64 slot" \
-  grep -q "install -m 0755 -- \"\$gate_arm\" \"\$tmp/bin/spawn-gate-linux-aarch64\"" "$repo/deploy/controller.sh"
+check "controller.sh installs the bin/spawn-gate-linux-x86_64 slot with install -T" \
+  grep -q "install -T -m 0755 -- \"\$gate_x86\" \"\$tmp/bin/spawn-gate-linux-x86_64\"" "$repo/deploy/controller.sh"
+check "controller.sh installs the bin/spawn-gate-linux-aarch64 slot with install -T" \
+  grep -q "install -T -m 0755 -- \"\$gate_arm\" \"\$tmp/bin/spawn-gate-linux-aarch64\"" "$repo/deploy/controller.sh"
 check "controller.sh fingerprints the versioned gate-set descriptor" \
   grep -q "spawn-controller-gate-set-v1" "$repo/deploy/controller.sh"
 check "controller.sh verify reports both platform slot SHA-256 fields" \
