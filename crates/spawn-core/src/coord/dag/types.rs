@@ -767,45 +767,45 @@ mod tests {
         assert!(extra.is_err(), "deny_unknown_fields must refuse worker");
     }
 
-    fn assert_wire(error: DagError, code: &str) {
+    fn assert_wire(error: &DagError, code: &str) {
         assert_eq!(error.wire_code(), code);
     }
 
     #[test]
     fn every_topology_and_lease_error_has_its_wire_code() {
         assert_wire(
-            DagError::InvalidInput {
+            &DagError::InvalidInput {
                 what: "node id",
                 reason: "empty".to_owned(),
             },
             "invalid_input",
         );
         assert_wire(
-            DagError::BrokenChain {
+            &DagError::BrokenChain {
                 reason: "gap".to_owned(),
             },
             "broken_chain",
         );
         assert_wire(
-            DagError::DuplicateNode {
+            &DagError::DuplicateNode {
                 node_id: "n".to_owned(),
             },
             "duplicate_node",
         );
         assert_wire(
-            DagError::UnknownNode {
+            &DagError::UnknownNode {
                 node_id: "n".to_owned(),
             },
             "unknown_node",
         );
         assert_wire(
-            DagError::InvalidTopology {
+            &DagError::InvalidTopology {
                 reason: "two roots".to_owned(),
             },
             "invalid_topology",
         );
         assert_wire(
-            DagError::BudgetExceeded {
+            &DagError::BudgetExceeded {
                 what: "nodes",
                 actual: 3,
                 limit: 2,
@@ -813,27 +813,27 @@ mod tests {
             "budget_exceeded",
         );
         assert_wire(
-            DagError::CycleDetected {
+            &DagError::CycleDetected {
                 node_id: "n".to_owned(),
             },
             "cycle_detected",
         );
         assert_wire(
-            DagError::DependencyUnmet {
+            &DagError::DependencyUnmet {
                 node_id: "n".to_owned(),
                 dep_id: "d".to_owned(),
             },
             "dependency_unmet",
         );
         assert_wire(
-            DagError::LeaseConflict {
+            &DagError::LeaseConflict {
                 left: "a".to_owned(),
                 right: "b".to_owned(),
             },
             "lease_conflict",
         );
         assert_wire(
-            DagError::LeaseViolation {
+            &DagError::LeaseViolation {
                 node_id: "n".to_owned(),
                 path: "p".to_owned(),
             },
@@ -844,14 +844,14 @@ mod tests {
     #[test]
     fn every_lifecycle_and_rollup_error_has_its_wire_code() {
         assert_wire(
-            DagError::InvalidTransition {
+            &DagError::InvalidTransition {
                 node_id: "n".to_owned(),
                 reason: "pending",
             },
             "invalid_transition",
         );
         assert_wire(
-            DagError::WorkerMismatch {
+            &DagError::WorkerMismatch {
                 node_id: "n".to_owned(),
                 expected: "a".to_owned(),
                 actual: "b".to_owned(),
@@ -859,27 +859,27 @@ mod tests {
             "worker_mismatch",
         );
         assert_wire(
-            DagError::ReworkBudgetExhausted {
+            &DagError::ReworkBudgetExhausted {
                 node_id: "n".to_owned(),
                 max_rework: 8,
             },
             "rework_budget_exhausted",
         );
         assert_wire(
-            DagError::GateNotVerified {
+            &DagError::GateNotVerified {
                 node_id: "n".to_owned(),
             },
             "gate_not_verified",
         );
         assert_wire(
-            DagError::IncompleteRollup {
+            &DagError::IncompleteRollup {
                 verified: 1,
                 expected: 2,
             },
             "incomplete_rollup",
         );
         assert_wire(
-            DagError::RollupMismatch {
+            &DagError::RollupMismatch {
                 expected: 2,
                 actual: 1,
             },
