@@ -1407,6 +1407,13 @@ fn build_hardware_payload(
     let cards_by_name: BTreeMap<String, NodeHardwareCard> =
         cards.iter().map(|c| (c.name.clone(), c.clone())).collect();
     let ring_samples = hw_store.snapshot_samples(since_ms, until_ms, selected_node.as_deref());
+    let ring_counts_from_selected: Option<BTreeMap<String, usize>> =
+        selected_node.is_none().then(|| {
+            ring_samples
+                .iter()
+                .map(|(name, hist)| (name.clone(), hist.len()))
+                .collect()
+        });
 
     let mut combined: BTreeMap<String, Vec<TelemetrySample>> = BTreeMap::new();
     for (name, hist) in pg_history {
@@ -1443,11 +1450,18 @@ fn build_hardware_payload(
         .filter(|c| selected_node.as_deref().is_none_or(|n| c.name == n))
         .collect();
     let summary = compute_summary(&cards, &series, &visible_cards);
-    let all_ring = hw_store.snapshot_samples(since_ms, until_ms, None);
-    let nodes_json: Vec<Value> = cards
-        .iter()
-        .map(|c| card_to_json(c, all_ring.get(&c.name).map_or(0, Vec::len)))
-        .collect();
+    let nodes_json: Vec<Value> = if let Some(counts) = ring_counts_from_selected {
+        cards
+            .iter()
+            .map(|c| card_to_json(c, counts.get(&c.name).copied().unwrap_or(0)))
+            .collect()
+    } else {
+        let all_ring = hw_store.snapshot_samples(since_ms, until_ms, None);
+        cards
+            .iter()
+            .map(|c| card_to_json(c, all_ring.get(&c.name).map_or(0, Vec::len)))
+            .collect()
+    };
 
     Ok(json!({
         "generated_at_ms": now_ms,
@@ -1469,14 +1483,21 @@ type PayloadKey = (&'static str, Option<String>);
 
 /// Computed `/api/hardware` payloads, each reused for [`PAYLOAD_TTL`] and at
 /// most [`PAYLOAD_CACHE_MAX`] of them.
-#[derive(Default)]
-struct PayloadCache {
-    entries: Mutex<HashMap<PayloadKey, (Instant, Value)>>,
+struct PayloadCache<V = Value> {
+    entries: Mutex<HashMap<PayloadKey, (Instant, V)>>,
 }
 
-impl PayloadCache {
+impl<V> Default for PayloadCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<V: Clone> PayloadCache<V> {
     /// The payload computed for `key` less than [`PAYLOAD_TTL`] before `now`.
-    fn get(&self, key: &PayloadKey, now: Instant) -> Option<Value> {
+    fn get(&self, key: &PayloadKey, now: Instant) -> Option<V> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries
             .get(key)
@@ -1486,7 +1507,7 @@ impl PayloadCache {
 
     /// Keep `value` for `key` as computed at `now`, sweeping expired
     /// entries, then the oldest while the cache is full.
-    fn put(&self, key: PayloadKey, value: Value, now: Instant) {
+    fn put(&self, key: PayloadKey, value: V, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < PAYLOAD_TTL);
         while entries.len() >= PAYLOAD_CACHE_MAX && !entries.contains_key(&key) {
@@ -1503,31 +1524,37 @@ impl PayloadCache {
     }
 }
 
-static PAYLOADS: LazyLock<PayloadCache> = LazyLock::new(PayloadCache::default);
+static PAYLOADS: LazyLock<PayloadCache<Arc<answers::Answer>>> =
+    LazyLock::new(PayloadCache::default);
 
 /// Read-only `GET|HEAD /api/hardware[?window=1h|6h|24h|7d&node=<all|name>]` answer
 /// with weak `ETag` validation. Reads only: the sampler thread samples the
 /// host and writes the ring; an answer computed within [`PAYLOAD_TTL`] for
 /// the same `(window, node)` is reused.
 pub(in crate::serve) fn hardware_answer(query: &str) -> answers::Answer {
+    let (window, selected_node) = match parse_hardware_query(query) {
+        Ok(parsed) => parsed,
+        Err(error) => return answers::answer("/api/hardware", Err(error), BAD_REQUEST),
+    };
+    let key: PayloadKey = (window.name, selected_node);
+    let asked_at = Instant::now();
+    if let Some(hit) = PAYLOADS.get(&key, asked_at) {
+        return (*hit).clone();
+    }
     let read = (|| -> Result<Value, String> {
-        let (window, selected_node) = parse_hardware_query(query)?;
-        let key: PayloadKey = (window.name, selected_node);
-        let asked_at = Instant::now();
-        if let Some(hit) = PAYLOADS.get(&key, asked_at) {
-            return Ok(hit);
-        }
         let pg = open_optional_store()?;
-        let payload = build_hardware_payload(
+        build_hardware_payload(
             query,
             super::now_ms(),
             HardwareTelemetryStore::global(),
             pg.as_deref(),
-        )?;
-        PAYLOADS.put(key, payload.clone(), asked_at);
-        Ok(payload)
+        )
     })();
-    answers::answer("/api/hardware", read, BAD_REQUEST)
+    let answer = answers::answer("/api/hardware", read, BAD_REQUEST);
+    if answer.status == 200 {
+        PAYLOADS.put(key, Arc::new(answer.clone()), asked_at);
+    }
+    answer
 }
 
 #[cfg(test)]

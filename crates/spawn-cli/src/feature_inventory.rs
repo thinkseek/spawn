@@ -1397,23 +1397,75 @@ fn build_code_graph_from_inventory(
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
     let mut in_scope = BTreeSet::new();
-    let mut sources = BTreeMap::new();
-    let mut skipped = Vec::new();
+    let mut wanted: Vec<String> = Vec::new();
     for entry in inventory {
         if entry.path.ends_with('/') || match_exclusion(boundary, &entry.path).is_some() {
             continue;
         }
         in_scope.insert(entry.path.clone());
-        if !spawn_codegraph::wants(&entry.path) {
-            continue;
+        if spawn_codegraph::wants(&entry.path) {
+            wanted.push(entry.path.clone());
         }
-        match read_source(&canonical_root, &entry.path) {
+    }
+
+    // Verify each unique parent directory's canonical path once instead of
+    // calling `fs::canonicalize` for every single file.
+    let mut parent_ok: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    for rel in &wanted {
+        let full = canonical_root.join(rel);
+        if let Some(parent) = full.parent()
+            && !parent_ok.contains_key(parent)
+        {
+            let ok = fs::canonicalize(parent).ok().as_deref() == Some(parent);
+            parent_ok.insert(parent.to_path_buf(), ok);
+        }
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(wanted.len().max(1));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let canonical_root = &canonical_root;
+            let wanted = &wanted;
+            let parent_ok = &parent_ok;
+            let next_idx = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rel) = wanted.get(idx) else {
+                        break;
+                    };
+                    let res = read_source_with_parents(canonical_root, rel, Some(parent_ok));
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(wanted.len());
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                merged.extend(local);
+            }
+        }
+        merged
+    });
+
+    let mut sources = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (idx, res) in results {
+        let rel = &wanted[idx];
+        match res {
             Ok(text) => {
-                sources.insert(entry.path.clone(), text);
+                sources.insert(rel.clone(), text);
             }
             Err(message) => skipped.push(Diagnostic {
                 code: DiagnosticCode::Skipped,
-                path: entry.path.clone(),
+                path: rel.clone(),
                 line: None,
                 message,
             }),
@@ -1432,7 +1484,16 @@ fn build_code_graph_from_inventory(
 /// target's): the file itself and every directory on its way must be what
 /// the path says, it is opened with `O_NOFOLLOW`, and the size limit is
 /// checked on the opened file, then enforced while reading.
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
+    read_source_with_parents(canonical_root, rel, None)
+}
+
+fn read_source_with_parents(
+    canonical_root: &Path,
+    rel: &str,
+    verified_parents: Option<&std::collections::HashMap<PathBuf, bool>>,
+) -> Result<String, String> {
     use std::io::Read;
     use std::os::fd::OwnedFd;
 
@@ -1445,7 +1506,11 @@ fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
     if meta.file_type().is_symlink() {
         return Err("a symlink: not followed".to_string());
     }
-    if fs::canonicalize(&path).ok().as_deref() != Some(path.as_path()) {
+    let parent_is_canonical = match (verified_parents, path.parent()) {
+        (Some(map), Some(parent)) => map.get(parent).copied().unwrap_or(false),
+        _ => fs::canonicalize(&path).ok().as_deref() == Some(path.as_path()),
+    };
+    if !parent_is_canonical {
         return Err("a directory on its path is a symlink: not followed".to_string());
     }
     let descriptor: OwnedFd = rustix::fs::open(
@@ -1465,7 +1530,8 @@ fn read_source(canonical_root: &Path, rel: &str) -> Result<String, String> {
     if opened.len() > limit {
         return Err(over(opened.len()));
     }
-    let mut bytes = Vec::new();
+    let capacity = usize::try_from(opened.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("not read ({})", error.kind()))?;

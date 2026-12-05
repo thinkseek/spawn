@@ -8181,6 +8181,7 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     let disk = host_disk(freshness)?;
     let backups = backups(freshness)?;
     let context = label_context(freshness)?;
+    let storage = storage::report_for_fleet(now_ms())?;
     let store = open_store()?;
     let mut health = store.fleet_health().map_err(err)?;
     let until = health["generated_at_ms"].as_i64().unwrap_or_else(now_ms);
@@ -8195,7 +8196,7 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     }
     health["disk"] = crate::disk::report(&disk);
     health["memory"] = crate::memory::report();
-    health["storage"] = storage::report(&store, now_ms())?;
+    health["storage"] = storage;
     health["backups"] = Value::clone(&backups);
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &context);

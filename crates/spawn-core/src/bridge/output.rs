@@ -6,10 +6,24 @@ use super::files::{exit_file, watch_key};
 use super::prefetch::{FollowPrefetch, PrecommittedMap, TranscriptTarget};
 use super::report::TickReport;
 use super::state::Bridge;
-use crate::driver::{AgentDriver, LineCursor};
+use crate::driver::{AgentDriver, LineCursor, LineFacts};
 use crate::event::{CheckpointReason, NewEvent, Source};
 use crate::id::{AgentId, SessionId};
 use crate::port::{READ_LIMIT, StoreError, TerminalError};
+
+/// One line parsed from a prefetched transcript chunk.
+pub(super) struct ParsedLine {
+    pub(super) start: usize,
+    pub(super) facts: LineFacts,
+    pub(super) ends_turn: bool,
+    pub(super) cursor_after: LineCursor,
+}
+
+/// Complete single-pass parse of the `\n`-terminated prefix of a followed read.
+pub(super) struct ParsedFollowed {
+    pub(super) lines: Vec<ParsedLine>,
+    pub(super) ends_turn: bool,
+}
 
 impl Bridge {
     /// Append the events in what the engine wrote to its transcript since
@@ -36,23 +50,51 @@ impl Bridge {
     /// taken, turns and usage missed). Reading again appends nothing twice:
     /// a line's events carry its key (`source_event_id`), which the log
     /// takes once per session.
-    pub(super) fn bytes_end_turn(
+    fn parse_followed_slice(
+        driver: &dyn AgentDriver,
+        cursor: &LineCursor,
+        slice: &[u8],
+    ) -> ParsedFollowed {
+        let mut probe = cursor.clone();
+        let mut read = 0_usize;
+        let mut lines = Vec::new();
+        let mut any_ends_turn = false;
+        for raw_line in slice.split(|byte| *byte == b'\n') {
+            let start = read;
+            read += raw_line.len() + 1;
+            let text = String::from_utf8_lossy(raw_line);
+            let facts = driver.read_line(&text, &mut probe);
+            let ends_turn = facts
+                .events
+                .iter()
+                .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped));
+            if ends_turn {
+                any_ends_turn = true;
+            }
+            lines.push(ParsedLine {
+                start,
+                facts,
+                ends_turn,
+                cursor_after: probe.clone(),
+            });
+        }
+        ParsedFollowed {
+            lines,
+            ends_turn: any_ends_turn,
+        }
+    }
+
+    /// Parse every `\n`-terminated line in `bytes` once (returning `None` when
+    /// `bytes` holds no newline), advancing a cloned `LineCursor` so callers can
+    /// inspect `ends_turn` during precommit and reuse the parsed [`LineFacts`]
+    /// during ingestion without double JSON parsing.
+    pub(super) fn parse_followed_bytes(
         driver: &dyn AgentDriver,
         cursor: &LineCursor,
         bytes: &[u8],
-    ) -> bool {
-        let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-            return false;
-        };
-        let mut probe = cursor.clone();
-        bytes[..end].split(|byte| *byte == b'\n').any(|line| {
-            let line = String::from_utf8_lossy(line);
-            driver
-                .read_line(&line, &mut probe)
-                .events
-                .iter()
-                .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped))
-        })
+    ) -> Option<ParsedFollowed> {
+        let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+        Some(Self::parse_followed_slice(driver, cursor, &bytes[..end]))
     }
 
     pub(super) fn ingest_followed_bytes(
@@ -60,23 +102,27 @@ impl Bridge {
         target: &TranscriptTarget<'_>,
         active: &mut Active,
         bytes: &[u8],
+        parsed: Option<ParsedFollowed>,
         mut precommitted: Option<&mut PrecommittedMap>,
         report: &mut TickReport,
     ) -> Result<bool, StoreError> {
-        let mut read = 0_usize;
+        // `bytes` is already the slice up to the trailing `\n` when `parsed` is absent.
+        let parsed = parsed.unwrap_or_else(|| {
+            Self::parse_followed_slice(active.driver, &active.follow.cursor, bytes)
+        });
         // One checkpoint per read: the workspace does not change while the
         // lines are read, so a later turn end in the same read finds the
         // one taken for the first, and a transcript read again from the
         // start commits once, not at each of its old turns (rev-g on S15).
         let mut checkpointed = false;
-        for line in bytes.split(|byte| *byte == b'\n') {
-            let start = read;
-            read += line.len() + 1;
-            let line = String::from_utf8_lossy(line);
-            // A model call's usage, for the cost step, comes before the
-            // line's other events, so a turn's end follows its last call's
-            // usage ([`AgentDriver::read_line`]).
-            let facts = active.driver.read_line(&line, &mut active.follow.cursor);
+        for ParsedLine {
+            start,
+            facts,
+            ends_turn,
+            cursor_after,
+        } in parsed.lines
+        {
+            active.follow.cursor = cursor_after;
             let events = facts.events;
             // A turn's checkpoint is part of the turn's end: the workspace
             // is committed (and its `artifact.committed` recorded) before
@@ -84,9 +130,6 @@ impl Bridge {
             // reads the turn's end from the log also finds the checkpoint
             // of what it wrote. A commit that fails holds the line back: it
             // is read (and committed) again next tick.
-            let ends_turn = events
-                .iter()
-                .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped));
             if ends_turn {
                 // The screen has not shown this turn over yet, or this pass
                 // would not be reading it: see [`Follow::settling`].
@@ -248,6 +291,7 @@ impl Bridge {
             &target,
             active,
             &bytes[..end],
+            prefetch.parsed,
             prefetch.precommitted,
             report,
         )? {

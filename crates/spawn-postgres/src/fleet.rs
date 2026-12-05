@@ -200,14 +200,17 @@ with
   events as (
     select e.event_name from spawn_events e, now
      where e.event_name in ('tool.started', 'tool.failed', 'turn.failed')
-       and e.recorded_at_ms > now.ms - 3600000)
+       and e.recorded_at_ms > now.ms - 3600000),
+  status as materialized (
+    select live, coalesce(state, 'UNKNOWN') as state
+      from agent_status)
 select jsonb_build_object(
   'generated_at_ms', (select ms from now),
-  'agents_total', (select count(*) from agent_status),
-  'live', (select count(*) from agent_status where live),
+  'agents_total', (select count(*) from status),
+  'live', (select count(*) from status where live),
   'by_state', (select coalesce(jsonb_object_agg(state, n), '{}'::jsonb)
-                 from (select coalesce(state, 'UNKNOWN') as state, count(*) as n
-                         from agent_status group by 1) t),
+                 from (select state, count(*) as n
+                         from status group by 1) t),
   -- The run of `no_room` gate outcomes of each gated mission (one task at
   -- a time, as the store folds them): open or active missions, and any
   -- whose run goes on.

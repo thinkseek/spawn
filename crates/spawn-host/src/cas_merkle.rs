@@ -1255,6 +1255,7 @@ pub fn project_commit_git_body(commit: &CommitObject) -> Vec<u8> {
 }
 
 const CAS_FLATTEN_CACHE_CAP: usize = 32;
+const CAS_TREE_CACHE_CAP: usize = 4096;
 
 type FlatTreeMap = Arc<BTreeMap<Vec<u8>, TreeEntry>>;
 type FlattenCacheEntry = (Digest, FlatTreeMap);
@@ -1263,7 +1264,7 @@ type FlattenCacheEntry = (Digest, FlatTreeMap);
 pub struct CasMerkleStore {
     cas: Store,
     oid_cache: Mutex<GitOidCache>,
-    tree_cache: Mutex<HashMap<Digest, Tree>>,
+    tree_cache: Mutex<HashMap<Digest, Arc<Tree>>>,
     flatten_cache: Mutex<VecDeque<FlattenCacheEntry>>,
 }
 
@@ -1510,6 +1511,21 @@ impl CasMerkleStore {
         digest: &Digest,
         on_damage: OnDamage,
     ) -> Result<Tree, D6StoreError> {
+        self.read_tree_arc_with(digest, on_damage)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Read and decode a canonical `spawn-tree-v1` node sharing an `Arc<Tree>`
+    /// from the bounded in-memory cache without cloning `entries`.
+    pub(crate) fn read_tree_arc(&self, digest: &Digest) -> Result<Arc<Tree>, D6StoreError> {
+        self.read_tree_arc_with(digest, OnDamage::Remove)
+    }
+
+    pub(crate) fn read_tree_arc_with(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+    ) -> Result<Arc<Tree>, D6StoreError> {
         if let Some(cached) = self
             .tree_cache
             .lock()
@@ -1524,12 +1540,16 @@ impl CasMerkleStore {
         } else {
             self.cas.read_tree_with(digest, on_damage)?
         };
+        let arc = Arc::new(tree);
         let mut guard = self
             .tree_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest.clone(), tree.clone());
-        Ok(tree)
+        if guard.len() >= CAS_TREE_CACHE_CAP && !guard.contains_key(digest) {
+            guard.clear();
+        }
+        guard.insert(digest.clone(), Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Put a canonical `spawn-tree-v1` node into `NS_TREE` and populate the tree cache.
@@ -1539,7 +1559,10 @@ impl CasMerkleStore {
             .tree_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest.clone(), tree.clone());
+        if guard.len() >= CAS_TREE_CACHE_CAP && !guard.contains_key(&digest) {
+            guard.clear();
+        }
+        guard.insert(digest.clone(), Arc::new(tree.clone()));
         Ok(digest)
     }
 
@@ -1636,8 +1659,8 @@ impl CasMerkleStore {
         prefix: &[u8],
         out: &mut BTreeMap<Vec<u8>, TreeEntry>,
     ) -> Result<(), D6StoreError> {
-        let tree = self.read_tree_cached(tree_digest)?;
-        for entry in tree.entries {
+        let tree = self.read_tree_arc(tree_digest)?;
+        for entry in &tree.entries {
             let mut path = Vec::with_capacity(prefix.len() + 1 + entry.name.len());
             if !prefix.is_empty() {
                 path.extend_from_slice(prefix);
@@ -1650,7 +1673,7 @@ impl CasMerkleStore {
                     .ok_or_else(|| D6StoreError::InvalidInput("dir without digest".to_string()))?;
                 self.flatten_recursive(&sub, &path, out)?;
             } else {
-                out.insert(path, entry);
+                out.insert(path, entry.clone());
             }
         }
         Ok(())
@@ -1663,7 +1686,7 @@ impl CasMerkleStore {
         mutations: &[TreeMutation],
     ) -> Result<Digest, D6StoreError> {
         let next = self.cas.apply_tree_mutations(base_tree, mutations)?;
-        let _ = self.read_tree_cached(&next)?;
+        let _ = self.read_tree_arc(&next)?;
         Ok(next)
     }
 
@@ -2260,8 +2283,8 @@ impl CasMerkleStore {
         prev_entries: Option<&BTreeMap<Vec<u8>, TreeEntry>>,
         report: &mut MaterializeReport,
     ) -> Result<(), D6StoreError> {
-        let tree = self.read_tree_cached(tree_digest)?;
-        for entry in tree.entries {
+        let tree = self.read_tree_arc(tree_digest)?;
+        for entry in &tree.entries {
             if !is_valid_entry_name(&entry.name) {
                 return Err(D6StoreError::InvalidInput(
                     "invalid tree entry name during materialization".to_string(),
@@ -2309,7 +2332,7 @@ impl CasMerkleStore {
                         &rel_bytes,
                         rel_path,
                         &target_path,
-                        &entry,
+                        entry,
                         &blob_digest,
                         mode,
                     )? {

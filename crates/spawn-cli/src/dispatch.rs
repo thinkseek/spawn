@@ -797,8 +797,21 @@ pub(crate) fn load(
     store: &PostgresStore,
     waits: deliver::Waits,
 ) -> Result<(Vec<Facts>, Work), String> {
+    load_with_work(store, waits, None)
+}
+
+/// [`load`], reusing an already-loaded [`Work`] from the immediately
+/// preceding step when no mutations occurred in between.
+pub(crate) fn load_with_work(
+    store: &PostgresStore,
+    waits: deliver::Waits,
+    prefetched_work: Option<Work>,
+) -> Result<(Vec<Facts>, Work), String> {
     let rows = parse_facts(store.dispatch_facts().map_err(|error| error.to_string())?)?;
-    let mut work = Work::load(store)?;
+    let mut work = match prefetched_work {
+        Some(work) => work,
+        None => Work::load(store)?,
+    };
     work.waits = waits;
     // What the capability probe found (`spawn loop` probes at its start and
     // hourly): before it, a task on an engine besides Claude Code waits.
@@ -1328,6 +1341,7 @@ fn is_follow_up_told_tag(tag: &str) -> bool {
 /// its new executions while the disk is under its floor ([`crate::disk`]),
 /// delivering with `waits` ([`deliver::Waits`]). Returns log lines, and when
 /// the next step is due ([`Reading::due_ms`]).
+#[cfg(test)]
 pub(crate) fn step(
     store: &std::sync::Arc<PostgresStore>,
     supervised: bool,
@@ -1337,7 +1351,21 @@ pub(crate) fn step(
     bounds: &Bounds,
     waits: deliver::Waits,
 ) -> Result<(Vec<String>, Option<i64>), String> {
-    let (mut rows, mut work) = load(store, waits)?;
+    step_with_work(store, supervised, spawn, root, disk, bounds, waits, None)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn step_with_work(
+    store: &std::sync::Arc<PostgresStore>,
+    supervised: bool,
+    spawn: &str,
+    root: Option<&Path>,
+    disk: &crate::disk::Monitor,
+    bounds: &Bounds,
+    waits: deliver::Waits,
+    prefetched_work: Option<Work>,
+) -> Result<(Vec<String>, Option<i64>), String> {
+    let (mut rows, mut work) = load_with_work(store, waits, prefetched_work)?;
     // Where each worker's workspace is mounted: under the root, or in L1.
     let mounts = root.map(deliver::Mounts::of_host);
     let mut lines = mounts.as_ref().map_or_else(Vec::new, |mounts| {

@@ -201,9 +201,7 @@ pub(super) fn attention(freshness: super::Freshness) -> Result<Value, String> {
     // are worth reading while it works, and they decide whether it asks.
     let (turn, transcript_said) = match supervisor.map(|_| store.latest_turn(SUPERVISOR_SESSION)) {
         Some(Ok(turn)) => {
-            // Read the tail while `turn` is still borrowed; the value is
-            // moved into the tuple only after the read.
-            let parsed = transcript_tail(&turn).map(|bytes| said(&bytes));
+            let parsed = transcript_said_cached(&turn);
             (turn, parsed)
         }
         Some(Err(error)) => {
@@ -584,6 +582,48 @@ fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option
         "asked_at_ms": asked_at,
         "human": human.map(|(text, at_ms)| json!({ "text": text, "at_ms": at_ms })),
     })
+}
+
+fn transcript_said_cached(turn: &Value) -> Option<Said> {
+    type Stamp = (u64, Option<u128>, Said);
+    static CACHE: std::sync::Mutex<Vec<(String, Stamp)>> = std::sync::Mutex::new(Vec::new());
+    const CAP: usize = 4;
+
+    if cfg!(test) {
+        return transcript_tail(turn).map(|bytes| said(&bytes));
+    }
+
+    let path = turn["transcript"].as_str()?;
+    let meta = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    {
+        let guard = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, (_, _, cached))) = guard
+            .iter()
+            .find(|(p, (c_len, c_mtime, _))| p == path && *c_len == len && *c_mtime == mtime)
+        {
+            return Some(cached.clone());
+        }
+    }
+    let parsed = transcript_tail(turn).map(|bytes| said(&bytes))?;
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|(p, _)| p != path);
+    if guard.len() >= CAP {
+        guard.remove(0);
+    }
+    guard.push((path.to_string(), (len, mtime, parsed.clone())));
+    Some(parsed)
 }
 
 /// The end of the supervisor's transcript the log names (`turn`, from

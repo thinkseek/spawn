@@ -883,16 +883,22 @@ fn live_tail(
     capture(host, store, session, &execution.execution_id, agent).map(Some)
 }
 
-/// The live panes: the fleet board's live sessions (one read), each pane
-/// captured through the terminal host.
-pub(crate) fn panes(
-    store: &spawn_postgres::PostgresStore,
+struct LivePaneTarget {
+    session: String,
+    agent: String,
+    terminal: TerminalName,
+    workspace: WorkspaceId,
+    judgement: Value,
+    status: Value,
+}
+
+fn collect_live_targets(
+    board: &Value,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Pane>, String> {
-    let host = crate::config::terminal_host()?;
-    let mut board = store.fleet_board().map_err(|error| error.to_string())?;
-    super::agent_status::with_status(&mut board);
-    let mut out = Vec::new();
+) -> (Vec<LivePaneTarget>, Vec<SessionId>) {
+    let root = crate::env_or("SPAWN_WORKSPACE_ROOT", "/tmp");
+    let mut targets = Vec::new();
+    let mut session_ids = Vec::new();
     for row in board.as_array().into_iter().flatten() {
         let (Some(session), Some(agent), Some(execution)) = (
             row["session_id"].as_str(),
@@ -904,64 +910,166 @@ pub(crate) fn panes(
         if row["live"] != true {
             continue;
         }
-        let tail = SessionId::new(session)
+        let parsed = SessionId::new(session)
             .map_err(|error| error.to_string())
-            .and_then(|id| {
-                let execution = spawn_core::id::ExecutionId::new(execution)
+            .and_then(|session_id| {
+                let execution_id = spawn_core::id::ExecutionId::new(execution)
                     .map_err(|error| error.to_string())?;
-                capture(&host, store, &id, &execution, agent)
+                let workspace = WorkspaceId::new(format!("{agent}:{root}/{agent}"))
+                    .map_err(|error| error.to_string())?;
+                Ok((session_id, execution_id, workspace))
             });
-        let tail = match tail {
-            Ok(tail) => tail,
+        let (session_id, execution_id, workspace) = match parsed {
+            Ok(parts) => parts,
             Err(error) => {
                 warnings.push(format!("approvals: {session}: {error}"));
                 continue;
             }
         };
-        let observation = &row["judgement"];
-        out.push(Pane {
-            session_id: session.to_string(),
-            agent_id: agent.to_string(),
-            backend: Some(backend(&host)),
-            text: tail,
-            judgement: if observation.is_object() {
-                json!({
-                    "state": observation["state"], "needs_human": observation["needs_human"],
-                    "attention": observation["attention"], "reason": observation["reason"],
-                })
-            } else {
-                Value::Null
-            },
+        session_ids.push(session_id);
+        let obs = &row["judgement"];
+        let judgement = if obs.is_object() {
+            json!({
+                "state": obs["state"], "needs_human": obs["needs_human"],
+                "attention": obs["attention"], "reason": obs["reason"],
+            })
+        } else {
+            Value::Null
+        };
+        targets.push(LivePaneTarget {
+            session: session.to_string(),
+            agent: agent.to_string(),
+            terminal: TerminalName::for_execution(&execution_id),
+            workspace,
+            judgement,
             status: row["status"].clone(),
         });
     }
-    Ok(out)
+    (targets, session_ids)
+}
+
+fn capture_panes_with_engines(
+    host: &spawn_host::LocalTerminalHost,
+    targets: Vec<LivePaneTarget>,
+    engines: &std::collections::HashMap<String, String>,
+) -> Vec<Pane> {
+    let backend_name = Some(backend(host));
+    let capture_one = |target: LivePaneTarget| -> Pane {
+        let raw = host
+            .capture_tail(&target.terminal, &target.workspace, TAIL_LINES + 10)
+            .unwrap_or_default();
+        let engine = engines.get(&target.session).map(String::as_str);
+        let text = spawn_core::driver::excerpt_for(engine, &raw);
+        Pane {
+            session_id: target.session,
+            agent_id: target.agent,
+            backend: backend_name,
+            text,
+            judgement: target.judgement,
+            status: target.status,
+        }
+    };
+    if targets.len() < 2 {
+        return targets.into_iter().map(capture_one).collect();
+    }
+    let worker_count = targets.len().min(4);
+    let slots: Vec<std::sync::Mutex<Option<LivePaneTarget>>> = targets
+        .into_iter()
+        .map(|t| std::sync::Mutex::new(Some(t)))
+        .collect();
+    let total = slots.len();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<Option<Pane>> = (0..total).map(|_| None).collect();
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let slots = &slots;
+            let next_idx = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(idx) else {
+                        break;
+                    };
+                    let Some(target) = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    else {
+                        continue;
+                    };
+                    local.push((idx, capture_one(target)));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(total);
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                merged.extend(local);
+            }
+        }
+        merged
+    });
+    for (idx, pane) in results {
+        out[idx] = Some(pane);
+    }
+    out.into_iter().flatten().collect()
 }
 
 /// `GET /api/approvals` (module doc).
 pub(super) fn approvals() -> Result<Value, String> {
-    let store = super::open_store()?;
+    approvals_with(None, None)
+}
+
+/// [`approvals`], optionally reusing prefetched `fleet_board` and
+/// `mission_board` JSON from callers like `/api/home`, and dropping the DB pool
+/// slot before capturing live panes over Herdr UDS.
+pub(super) fn approvals_with(
+    prefetched_board: Option<&Value>,
+    prefetched_missions: Option<&Value>,
+) -> Result<Value, String> {
     let mut warnings = Vec::new();
-    let panes = panes(&store, &mut warnings)?;
-    let board = store.mission_board(50).unwrap_or_else(|error| {
-        warnings.push(format!("approvals: the missions: {error}"));
-        Value::Null
-    });
-    let now = now_ms();
+    let (targets, engines, board, ledger, clock, now) = {
+        let store = super::open_store()?;
+        let board_owned;
+        let fleet = if let Some(board) = prefetched_board {
+            board
+        } else {
+            let mut loaded = store.fleet_board().map_err(|error| error.to_string())?;
+            super::agent_status::with_status(&mut loaded);
+            board_owned = loaded;
+            &board_owned
+        };
+        let (targets, session_ids) = collect_live_targets(fleet, &mut warnings);
+        let engines = store.latest_engines(&session_ids).unwrap_or_default();
+        let board = match prefetched_missions {
+            Some(board) => board.clone(),
+            None => store.mission_board(50).unwrap_or_else(|error| {
+                warnings.push(format!("approvals: the missions: {error}"));
+                Value::Null
+            }),
+        };
+        let now = now_ms();
+        let ledger = store
+            .commands_by(crate::resolve::PRINCIPAL, 500)
+            .map_or_else(
+                |error| {
+                    warnings.push(format!("approvals: the resolver's commands: {error}"));
+                    crate::resolve::Ledger::default()
+                },
+                |commands| crate::resolve::Ledger::from_json(&commands),
+            );
+        let clock = store.now_ms().unwrap_or(now);
+        (targets, engines, board, ledger, clock, now)
+    };
+    let host = crate::config::terminal_host()?;
+    let panes = capture_panes_with_engines(&host, targets, &engines);
     let mut listed = items(&panes, &board, now);
     // What the resolver did and may do on each session's item (additive):
     // `{state, answered, breaker}` (`crate::resolve::auto_for`).
     let (mode, _) = crate::resolve::Mode::from_env();
-    let ledger = store
-        .commands_by(crate::resolve::PRINCIPAL, 500)
-        .map_or_else(
-            |error| {
-                warnings.push(format!("approvals: the resolver's commands: {error}"));
-                crate::resolve::Ledger::default()
-            },
-            |commands| crate::resolve::Ledger::from_json(&commands),
-        );
-    let clock = store.now_ms().unwrap_or(now);
     for item in &mut listed {
         if let Some(session) = item["session_id"].as_str().map(str::to_string) {
             item["auto"] = crate::resolve::auto_for(mode, &ledger, &session, clock);

@@ -841,16 +841,15 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
 /// the evidence's durations (`progress_ms`, `quiet_ms`).
 pub(crate) const OBSERVATIONS: &str = r"
 with latest as (
-  select distinct on (e.session_id)
-         e.session_id, e.agent_id, e.id, e.recorded_at_ms,
+  select e.session_id, e.agent_id, e.id, e.recorded_at_ms,
          case when jsonb_typeof(e.kind -> 'detail' -> 'observation' -> 'evidence') = 'object'
               then jsonb_set(e.kind -> 'detail' -> 'observation', '{evidence}',
                              (e.kind -> 'detail' -> 'observation' -> 'evidence')
                                - 'screen_tail'::text - 'task'::text)
               else e.kind -> 'detail' -> 'observation' end as observation
-    from spawn_events e
-   where e.event_name = 'observation.recorded'
-   order by e.session_id, e.id desc),
+    from spawn_session_state s
+    join spawn_events e on e.id = s.observation_event_id
+   where s.observation_event_id is not null),
 current as (
   select distinct on (e.session_id) e.session_id, e.id, e.event_name, e.kind
     from spawn_events e

@@ -647,7 +647,7 @@ pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a
     policy
         .exclusions
         .iter()
-        .find(|rule| glob_matches(&rule.pattern, trimmed) || glob_matches(&rule.pattern, path))
+        .find(|rule| glob_matches(&rule.pattern, trimmed))
 }
 
 /// Return the first explicit whole-subtree directory [`ExclusionRule`]
@@ -668,6 +668,42 @@ pub fn match_directory_exclusion<'a>(
     })
 }
 
+struct Segments<'a> {
+    stack: [&'a str; 32],
+    len: usize,
+    heap: Vec<&'a str>,
+}
+
+impl<'a> Segments<'a> {
+    /// Split `/`-separated segments into a stack buffer on the common path,
+    /// spilling into heap storage only when depth exceeds 32 components.
+    fn from_split(input: &'a str) -> Self {
+        let mut stack = [""; 32];
+        let mut len = 0usize;
+        let mut heap = Vec::new();
+        for part in input.split('/') {
+            if heap.is_empty() && len < stack.len() {
+                stack[len] = part;
+                len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&stack[..len]);
+                }
+                heap.push(part);
+            }
+        }
+        Self { stack, len, heap }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
 /// Pure glob matcher over `/`-separated relative paths supporting `*`, `?`,
 /// and `**` (zero or more segments).
 ///
@@ -681,9 +717,9 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     {
         return true;
     }
-    let pattern_parts: Vec<&str> = pattern.split('/').collect();
-    let candidate_parts: Vec<&str> = path.split('/').collect();
-    match_segments(&pattern_parts, &candidate_parts)
+    let rule_parts = Segments::from_split(pattern);
+    let candidate_parts = Segments::from_split(path);
+    match_segments(rule_parts.as_slice(), candidate_parts.as_slice())
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
@@ -698,33 +734,43 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
-fn segment_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match<T: PartialEq>(p: &[T], t: &[T], star: &T, qmark: &T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == *qmark || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == *star {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
-        } else if let Some(star) = star_idx {
-            pi = star + 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
             match_idx += 1;
             ti = match_idx;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == *star {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
+        return pattern == text;
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match(pattern.as_bytes(), text.as_bytes(), &b'*', &b'?');
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    wildcard_match(&p, &t, &'*', &'?')
 }
 
 /// Validate a [`FeatureRegistry`] for structural consistency: duplicate IDs,
@@ -1465,4 +1511,26 @@ fn find_rename_candidates(
         .take(5)
         .map(|(_, path)| path.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_matches;
+
+    #[test]
+    fn glob_matches_ascii_unicode_and_deep_paths() {
+        assert!(glob_matches("target/**", "target"));
+        assert!(glob_matches("target/**", "target/debug/app"));
+        assert!(glob_matches("**/*.rs", "a/b/c/lib.rs"));
+        assert!(!glob_matches("**/*.rs", "a/b/c/lib.ts"));
+        assert!(glob_matches("src/file_?.rs", "src/file_a.rs"));
+        assert!(!glob_matches("src/file_?.rs", "src/file_ab.rs"));
+        // Single-char Unicode wildcard semantics preserved on fallback.
+        assert!(glob_matches("docs/?/readme.md", "docs/中/readme.md"));
+        assert!(!glob_matches("docs/?/readme.md", "docs/中文/readme.md"));
+        // Exceeds stack segment buffer (> 32 segments).
+        let deep = (0..40).map(|_| "d").collect::<Vec<_>>().join("/");
+        let deep_file = format!("{deep}/leaf.txt");
+        assert!(glob_matches("**/leaf.txt", &deep_file));
+    }
 }

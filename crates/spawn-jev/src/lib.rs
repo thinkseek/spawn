@@ -356,6 +356,10 @@ pub fn validate_out_sock(_path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn current_euid() -> Result<u32, String> {
+    static CACHED_EUID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CACHED_EUID.get() {
+        return Ok(uid);
+    }
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|error| format!("read /proc/self/status: {error}"))?;
     let uid_line = status
@@ -366,12 +370,19 @@ fn current_euid() -> Result<u32, String> {
         .strip_prefix("Uid:")
         .and_then(|rest| rest.split_whitespace().nth(1))
         .ok_or_else(|| "malformed Uid line in /proc/self/status".to_string())?;
-    euid.parse::<u32>()
-        .map_err(|error| format!("parse effective uid {euid:?}: {error}"))
+    let uid = euid
+        .parse::<u32>()
+        .map_err(|error| format!("parse effective uid {euid:?}: {error}"))?;
+    let _ = CACHED_EUID.set(uid);
+    Ok(uid)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn current_euid() -> Result<u32, String> {
+    static CACHED_EUID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CACHED_EUID.get() {
+        return Ok(uid);
+    }
     let output = std::process::Command::new("id")
         .arg("-u")
         .output()
@@ -380,9 +391,12 @@ fn current_euid() -> Result<u32, String> {
         return Err(format!("id -u exited with {}", output.status));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    text.trim()
+    let uid = text
+        .trim()
         .parse::<u32>()
-        .map_err(|error| format!("parse effective uid {text:?}: {error}"))
+        .map_err(|error| format!("parse effective uid {text:?}: {error}"))?;
+    let _ = CACHED_EUID.set(uid);
+    Ok(uid)
 }
 
 fn split_url(url: &str) -> Result<(String, u16, String), String> {

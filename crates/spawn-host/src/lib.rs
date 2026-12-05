@@ -228,6 +228,14 @@ impl spawn_core::port::TerminalHost for LocalTerminalHost {
         self.inner().read_from(workspace, path, offset)
     }
 
+    fn file_length(
+        &self,
+        workspace: &WorkspaceId,
+        path: &str,
+    ) -> Result<Option<u64>, TerminalError> {
+        self.inner().file_length(workspace, path)
+    }
+
     fn list_dirs(&self, workspace: &WorkspaceId, dir: &str) -> Result<Vec<String>, TerminalError> {
         self.inner().list_dirs(workspace, dir)
     }
