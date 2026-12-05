@@ -153,7 +153,7 @@ impl DagLedger {
                 actual: worker,
             });
         }
-        self.require_exclusive(node_id, node, &touched)?;
+        Self::require_exclusive(node_id, node, &touched)?;
         let next = if gate.passed() {
             NodeOutcome::Verified {
                 attempts: attempt,
@@ -247,7 +247,6 @@ impl DagLedger {
 
     /// [`DagError::LeaseViolation`] unless every path has an exclusive cover.
     fn require_exclusive(
-        &self,
         node_id: &str,
         node: &NodeSpec,
         touched: &[RepoPath],
