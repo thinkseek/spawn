@@ -4,6 +4,8 @@
 //! Every serialized struct and enum variant refuses unknown fields, so a later
 //! schema cannot smuggle state into a record this version already accepted.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::super::digest::Sha256;
@@ -223,10 +225,9 @@ pub struct DagBudget {
     pub max_rework: u32,
 }
 
-/// One budget cap must sit in `1..=limit`. `limit` is always `usize`, so a
-/// `u32` cap and a `usize` cap share one check without a closure inferring a
-/// single integer width from the first call.
-fn check_range(what: &'static str, ok: bool, limit: usize) -> Result<(), DagError> {
+/// One budget cap must sit in `1..=limit`. `limit` is anything that prints, so a
+/// `u32` cap and a `usize` cap share one check without a cast between them.
+fn check_range(what: &'static str, ok: bool, limit: impl fmt::Display) -> Result<(), DagError> {
     if ok {
         Ok(())
     } else {
@@ -243,7 +244,7 @@ impl DagBudget {
         check_range(
             "max_depth",
             (1..=MAX_DAG_DEPTH).contains(&self.max_depth),
-            usize::from(MAX_DAG_DEPTH),
+            MAX_DAG_DEPTH,
         )?;
         check_range(
             "max_fanout",
@@ -258,7 +259,7 @@ impl DagBudget {
         check_range(
             "max_rework",
             (1..=MAX_DAG_REWORK).contains(&self.max_rework),
-            usize::from(MAX_DAG_REWORK),
+            MAX_DAG_REWORK,
         )?;
         Ok(())
     }
@@ -388,10 +389,6 @@ pub struct WaveSchedule {
 }
 
 /// Evidence one gate produced. `passed` is derived, never stored.
-///
-/// Each variant's `reason` is a real string, not a flag, but pedantic clippy
-/// counts an `Option` field toward `struct_excessive_bools`.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GateEvidence {
