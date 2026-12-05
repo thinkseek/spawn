@@ -51,23 +51,21 @@ fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
 
 /// Nodes ordered so every predecessor appears before the node that follows it.
 fn dependency_order<'a>(plan: &'a DagPlan, by_id: &BTreeMap<&str, &'a NodeSpec>) -> Vec<&'a str> {
-    let mut pending: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut followers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut pending: BTreeMap<&'a str, BTreeSet<String>> = BTreeMap::new();
+    let mut followers: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     for node in &plan.nodes {
-        let predecessors = node_dependencies(node);
-        pending.insert(
-            node.id.as_str(),
-            predecessors
-                .iter()
-                .map(String::as_str)
-                .filter(|id| by_id.contains_key(id))
-                .collect(),
-        );
-    }
-    for (id, predecessors) in &pending {
-        for predecessor in predecessors {
-            followers.entry(predecessor).or_default().insert(id);
+        let mut predecessors = BTreeSet::new();
+        for dependency in node_dependencies(node) {
+            let Some((predecessor, _)) = by_id.get_key_value(dependency.as_str()) else {
+                continue;
+            };
+            followers
+                .entry(predecessor)
+                .or_default()
+                .insert(node.id.as_str());
+            predecessors.insert((*predecessor).to_owned());
         }
+        pending.insert(node.id.as_str(), predecessors);
     }
     let mut ready: BTreeSet<&str> = pending
         .iter()
@@ -79,7 +77,7 @@ fn dependency_order<'a>(plan: &'a DagPlan, by_id: &BTreeMap<&str, &'a NodeSpec>)
         order.push(id);
         for follower in followers.get(id).into_iter().flatten() {
             let left = pending.get_mut(follower).expect("follower indexed");
-            left.remove(id);
+            left.remove(*id);
             if left.is_empty() {
                 ready.insert(follower);
             }
