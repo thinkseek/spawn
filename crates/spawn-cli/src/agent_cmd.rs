@@ -33,6 +33,7 @@ use spawn_postgres::PostgresStore;
 use crate::serve::agent_queue::{
     QueueHerdrTarget, QueueStoreAccess, dispatch_queue, drain_queue, promote_queue_item,
 };
+use crate::serve::attach::GatewayBridgeClient;
 
 macro_rules! agent_usage_body {
     ($first_prefix:literal) => {
@@ -289,10 +290,55 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     }
 }
 
+fn configured_gateway_bridge(socket: &SocketArg) -> Result<Option<GatewayBridgeClient>, String> {
+    if matches!(socket, SocketArg::Explicit(_)) {
+        return Ok(None);
+    }
+    crate::config::gateway_admin_bridge_config()?
+        .map(GatewayBridgeClient::from_config)
+        .transpose()
+}
+
+fn list_terminals_with_bridge(
+    socket: &SocketArg,
+    all: bool,
+    bridge: Option<&GatewayBridgeClient>,
+) -> Result<Vec<DiscoveredTerminal>, String> {
+    let local_res = socket.resolve().and_then(|scope| {
+        HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All)
+            .map_err(|err| err.to_string())
+    });
+    let Some(bridge) = bridge else {
+        return local_res;
+    };
+    let remote_res = bridge
+        .list_terminals(all, DiscoveryScope::All)
+        .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}"));
+    match (local_res, remote_res) {
+        (Ok(mut local), Ok(remote)) => {
+            if !remote.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    local.iter().map(|t| t.address.clone()).collect();
+                for terminal in remote {
+                    if seen.insert(terminal.address.clone()) {
+                        local.push(terminal);
+                    }
+                }
+            }
+            Ok(local)
+        }
+        (Ok(local), Err(err)) => {
+            eprintln!("agent ls: remote gateway bridge failed: {err}");
+            Ok(local)
+        }
+        (Err(_), Ok(remote)) => Ok(remote),
+        (Err(local_err), Err(_)) => Err(local_err),
+    }
+}
+
 fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result<i32, String> {
-    let scope = socket.resolve()?;
-    let terminals = HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All)
-        .map_err(|err| err.to_string())?;
+    let bridge = configured_gateway_bridge(socket)?;
+    let terminals = list_terminals_with_bridge(socket, all, bridge.as_ref())?;
     match format {
         OutputFormat::Json => {
             let payload = json!({ "agents": terminals, "count": terminals.len() });
@@ -303,17 +349,38 @@ fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result
     Ok(0)
 }
 
+fn snapshot_with_bridge(
+    socket: &SocketArg,
+    addr: &TerminalAddress,
+    bridge: Option<&GatewayBridgeClient>,
+) -> Result<TuiSnapshot, String> {
+    let local_res = socket.resolve().and_then(|scope| {
+        let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
+            .map_err(|err| err.to_string())?;
+        client
+            .snapshot(addr.as_str())
+            .map_err(|err| err.to_string())
+    });
+    if local_res.is_ok() {
+        return local_res;
+    }
+    if let Some(bridge) = bridge
+        && let Some((node, local)) = GatewayBridgeClient::split_remote_address(addr.as_str())
+    {
+        return bridge
+            .snapshot(node, local, DiscoveryScope::All)
+            .map_err(|(status, msg)| format!("gateway bridge error ({status}): {msg}"));
+    }
+    local_res
+}
+
 fn run_snapshot_command(
     socket: &SocketArg,
     addr: &TerminalAddress,
     format: OutputFormat,
 ) -> Result<i32, String> {
-    let scope = socket.resolve()?;
-    let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
-        .map_err(|err| err.to_string())?;
-    let snap = client
-        .snapshot(addr.as_str())
-        .map_err(|err| err.to_string())?;
+    let bridge = configured_gateway_bridge(socket)?;
+    let snap = snapshot_with_bridge(socket, addr, bridge.as_ref())?;
     match format {
         OutputFormat::Json => print_pretty_json(&snap)?,
         OutputFormat::Human => print!("{}", format_snapshot_human(&snap)),
@@ -2806,5 +2873,158 @@ mod tests {
             dispatch_str.contains("dispatched=false replayed=true #7"),
             "{dispatch_str}"
         );
+    }
+
+    #[test]
+    fn agent_ls_and_snapshot_surface_remote_universal_carriers_via_bridge() {
+        use std::collections::BTreeMap;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        use spawn_node_proto::terminal_bridge::{NodeTerminalSummary, RemoteRawSnapshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "agent-cmd-bridge-test-token-0123456789";
+
+        let server = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut raw = [0u8; 4096];
+                let _ = sock.read(&mut raw);
+                let body_bytes = if step == 0 {
+                    let mk = |local: &str,
+                              carrier: AgentCarrier,
+                              control_mode: AgentControlMode,
+                              agent: &str| {
+                        NodeTerminalSummary {
+                            local: local.to_string(),
+                            name: None,
+                            origin: TerminalOrigin::External,
+                            carrier,
+                            control_mode,
+                            state: TerminalLiveState::Live { pid: Some(700) },
+                            cwd: "/work".to_string(),
+                            title: format!("{agent} on {local}"),
+                            argv: vec![agent.to_string()],
+                            labels: BTreeMap::new(),
+                            cols: 80,
+                            rows: 24,
+                            agent: Some(agent.to_string()),
+                            agent_status: spawn_core::port::AgentStatus::Idle,
+                            session: None,
+                            telemetry: None,
+                            turn: 0,
+                            keep: false,
+                        }
+                        .to_discovered("n252")
+                    };
+                    let list = vec![
+                        mk(
+                            "tmux-default-p4",
+                            AgentCarrier::TmuxPane {
+                                socket: None,
+                                pane_id: "%4".to_string(),
+                                target: Some("main:0.0".to_string()),
+                            },
+                            AgentControlMode::ObserveWithTtyd {
+                                target_kind: "tmux_attach".to_string(),
+                            },
+                            "claude",
+                        ),
+                        mk(
+                            "t3-abc",
+                            AgentCarrier::T3Thread {
+                                thread_id: "abc".to_string(),
+                                link: None,
+                            },
+                            AgentControlMode::ObserveOnly { reason: None },
+                            "gemini",
+                        ),
+                        mk(
+                            "proc-700",
+                            AgentCarrier::BareProcess {
+                                start_id: Some("100".to_string()),
+                                entrypoint: Some("cli".to_string()),
+                            },
+                            AgentControlMode::ObserveOnly { reason: None },
+                            "codex",
+                        ),
+                        mk(
+                            "ctr-c1",
+                            AgentCarrier::ContainerProcess {
+                                runtime: "docker".to_string(),
+                                container: "c1".to_string(),
+                            },
+                            AgentControlMode::ObserveOnly { reason: None },
+                            "claude",
+                        ),
+                    ];
+                    serde_json::to_vec(&json!({ "terminals": list })).unwrap()
+                } else {
+                    let raw_snap = RemoteRawSnapshot {
+                        local: "t3-abc".to_string(),
+                        origin: TerminalOrigin::External,
+                        state: TerminalLiveState::Live { pid: Some(700) },
+                        cols: 80,
+                        rows: 24,
+                        title: Some("gemini on t3-abc".to_string()),
+                        raw_vt: None,
+                        raw_text: Some("remote t3 summary output".to_string()),
+                        how: Some("t3_api".to_string()),
+                        complete: true,
+                        why: None,
+                        osc_status: None,
+                        agent: Some("gemini".to_string()),
+                        agent_status: spawn_core::port::AgentStatus::Idle,
+                        turn: 1,
+                    };
+                    serde_json::to_vec(&raw_snap).unwrap()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.write_all(&body_bytes).unwrap();
+            }
+        });
+
+        let bridge = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config::SecretString::new(token),
+        })
+        .unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "spawn-agent-cmd-missing-{}.sock",
+            std::process::id()
+        ));
+        let explicit_missing = SocketArg::Explicit(missing);
+
+        let listed = list_terminals_with_bridge(&explicit_missing, false, Some(&bridge)).unwrap();
+        assert_eq!(listed.len(), 4);
+        let human = format_ls_human(&listed);
+        for want in [
+            "n252/tmux-default-p4",
+            "tmux(ttyd)",
+            "n252/t3-abc",
+            "t3(ro)",
+            "n252/proc-700",
+            "proc(ro)",
+            "n252/ctr-c1",
+            "ctr(ro)",
+        ] {
+            assert!(human.contains(want), "human output missing {want}: {human}");
+        }
+        let json_out = json!({ "agents": listed, "count": listed.len() }).to_string();
+        assert!(json_out.contains("\"t3_thread\"") && json_out.contains("\"bare_process\""));
+
+        let snap_addr = TerminalAddress::parse("n252/t3-abc").unwrap();
+        let snap = snapshot_with_bridge(&explicit_missing, &snap_addr, Some(&bridge)).unwrap();
+        assert_eq!(snap.address(), "n252/t3-abc");
+        assert!(snap.plain_text().contains("remote t3 summary output"));
+
+        server.join().unwrap();
     }
 }

@@ -151,6 +151,12 @@ impl AuthPrincipal {
         )
     }
 
+    /// Only the local host owner or primary admin token may open raw host
+    /// interactive `ttyd` sessions; paired `DeviceOperator` credentials are excluded.
+    pub(super) const fn is_owner(&self) -> bool {
+        matches!(self, Self::LocalOwner | Self::AdminToken)
+    }
+
     /// Wall-clock Unix deadline in milliseconds at which the credential itself
     /// lapses (`None`: it has no expiry of its own; a device's ends by revocation).
     pub(super) const fn credential_expires_at_ms(&self) -> Option<i64> {

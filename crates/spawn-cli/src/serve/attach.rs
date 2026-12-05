@@ -1012,7 +1012,7 @@ const ADMIN_BRIDGE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 const ADMIN_BRIDGE_MAX_HTTP_BODY: usize = 512 * 1024;
 const REMOTE_ATTACH_MAX_INBOUND: usize = 512 * 1024;
 const REMOTE_ATTACH_MAX_FRAME_PAYLOAD: usize = 256 * 1024;
-const REMOTE_ATTACH_MAX_OUTBOUND: usize = 64 * 1024;
+const REMOTE_ATTACH_MAX_OUTBOUND: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct GatewayBridgeInner {
@@ -1024,7 +1024,7 @@ struct GatewayBridgeInner {
 /// endpoints so `spawn-serve` can inspect and observe terminals hosted on
 /// remote outbound-connected `spawn-node` hosts.
 #[derive(Clone)]
-pub(in crate::serve) struct GatewayBridgeClient(Arc<GatewayBridgeInner>);
+pub(crate) struct GatewayBridgeClient(Arc<GatewayBridgeInner>);
 
 impl std::fmt::Debug for GatewayBridgeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1037,7 +1037,7 @@ impl std::fmt::Debug for GatewayBridgeClient {
 impl GatewayBridgeClient {
     /// Parses `config.url` (`http://<loopback ip>:<port>`) and refuses any
     /// non-loopback or malformed address.
-    pub(in crate::serve) fn from_config(
+    pub(crate) fn from_config(
         config: crate::config::GatewayAdminBridgeConfig,
     ) -> Result<Self, String> {
         let shape = || {
@@ -1062,7 +1062,7 @@ impl GatewayBridgeClient {
 
     /// Splits `"<node>/<local>"` only when both components pass strict
     /// bridge identifier validation.
-    pub(in crate::serve) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
+    pub(crate) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
         let (node, local) = address.split_once('/')?;
         if is_safe_node_name(node) && is_safe_local_terminal(local) {
             Some((node, local))
@@ -1160,7 +1160,7 @@ impl GatewayBridgeClient {
     }
 
     /// Discovers remote node terminals visible under `scope`.
-    pub(in crate::serve) fn list_terminals(
+    pub(crate) fn list_terminals(
         &self,
         include_exited: bool,
         scope: DiscoveryScope,
@@ -1186,7 +1186,7 @@ impl GatewayBridgeClient {
     }
 
     /// Captures and authenticates a [`TuiSnapshot`] from a remote node terminal.
-    pub(in crate::serve) fn snapshot(
+    pub(crate) fn snapshot(
         &self,
         node: &str,
         local: &str,
@@ -1566,17 +1566,18 @@ pub(in crate::serve) struct RemoteAttachStream {
 }
 
 impl RemoteAttachStream {
-    fn queue_wire(&mut self, wire_type: u8, payload: &[u8]) {
+    fn queue_wire(&mut self, wire_type: u8, payload: &[u8]) -> bool {
         if self.outbound.len().saturating_add(9 + payload.len()) > REMOTE_ATTACH_MAX_OUTBOUND {
-            return;
+            return false;
         }
         let Ok(len) = u32::try_from(payload.len()) else {
-            return;
+            return false;
         };
         self.outbound.extend(&1u32.to_le_bytes());
         self.outbound.push_back(wire_type);
         self.outbound.extend(&len.to_le_bytes());
         self.outbound.extend(payload);
+        true
     }
 
     fn take_buffered_frame(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
@@ -1652,8 +1653,12 @@ impl Drop for RemoteAttachStream {
 trait AttachStreamOps: AsFd {
     fn eof(&self) -> bool;
     fn queue_credit(&mut self, bytes: u32);
-    fn queue_input(&mut self, _bytes: &[u8]) {}
-    fn queue_resize(&mut self, _cols: u16, _rows: u16) {}
+    fn queue_input(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
+    fn queue_resize(&mut self, _cols: u16, _rows: u16) -> bool {
+        false
+    }
     fn queue_close(&mut self);
     fn outbound_pending(&self) -> bool;
     fn flush_outbound(&mut self) -> Result<bool, GlobalHerdrError>;
@@ -1686,23 +1691,24 @@ impl AttachStreamOps for RemoteAttachStream {
         self.eof
     }
     fn queue_credit(&mut self, bytes: u32) {
-        self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes());
+        let _ = self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes());
     }
-    fn queue_input(&mut self, bytes: &[u8]) {
+    fn queue_input(&mut self, bytes: &[u8]) -> bool {
         if !bytes.is_empty() && bytes.len() <= MAX_INBOUND_FRAME {
-            self.queue_wire(WIRE_INPUT, bytes);
+            return self.queue_wire(WIRE_INPUT, bytes);
         }
+        false
     }
-    fn queue_resize(&mut self, cols: u16, rows: u16) {
+    fn queue_resize(&mut self, cols: u16, rows: u16) -> bool {
         let mut payload = [0u8; 4];
         payload[0..2].copy_from_slice(&cols.to_le_bytes());
         payload[2..4].copy_from_slice(&rows.to_le_bytes());
-        self.queue_wire(WIRE_RESIZE, &payload);
+        self.queue_wire(WIRE_RESIZE, &payload)
     }
     fn queue_close(&mut self) {
         if !self.close_queued {
             self.close_queued = true;
-            self.queue_wire(WIRE_CLOSE, &[]);
+            let _ = self.queue_wire(WIRE_CLOSE, &[]);
         }
     }
     fn outbound_pending(&self) -> bool {
@@ -1792,15 +1798,15 @@ impl AttachStreamOps for UpstreamAttach {
             Self::Remote(s) => s.queue_credit(bytes),
         }
     }
-    fn queue_input(&mut self, bytes: &[u8]) {
+    fn queue_input(&mut self, bytes: &[u8]) -> bool {
         match self {
-            Self::Local(_) => {}
+            Self::Local(_) => false,
             Self::Remote(s) => s.queue_input(bytes),
         }
     }
-    fn queue_resize(&mut self, cols: u16, rows: u16) {
+    fn queue_resize(&mut self, cols: u16, rows: u16) -> bool {
         match self {
-            Self::Local(_) => {}
+            Self::Local(_) => false,
             Self::Remote(s) => s.queue_resize(cols, rows),
         }
     }
@@ -1894,17 +1900,22 @@ fn open_attach(
     Err(local_err)
 }
 
+fn check_interactive_ttyd_principal(principal: &super::AuthPrincipal) -> Result<(), (u16, String)> {
+    if !principal.is_owner() {
+        return Err((
+            403,
+            "forbidden: only owner/admin session may open interactive ttyd".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_ttyd_ticket_target(
     shared: &Shared,
     principal: &super::AuthPrincipal,
     address_text: &str,
 ) -> Result<(), (u16, String)> {
-    if !principal.can_mutate() {
-        return Err((
-            403,
-            "forbidden: read-only session cannot open interactive ttyd".to_string(),
-        ));
-    }
+    check_interactive_ttyd_principal(principal)?;
     let Some(bridge) = shared.gateway_bridge.as_ref() else {
         return Err((
             409,
@@ -2435,14 +2446,11 @@ fn handle_stream(
                 });
             }
         };
-        if mode == AttachMode::InteractiveTtyd && !principal.can_mutate() {
+        if mode == AttachMode::InteractiveTtyd
+            && let Err((status, msg)) = check_interactive_ttyd_principal(&principal)
+        {
             return guarded.handle(|request| {
-                route_early_json(
-                    request,
-                    transport_client.as_ref(),
-                    403,
-                    "forbidden: read-only session cannot open interactive ttyd",
-                )
+                route_early_json(request, transport_client.as_ref(), status, &msg)
             });
         }
         let Some(address) = super::decode_agent_address(raw_addr) else {
@@ -3958,7 +3966,9 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                 } else if self.mode == AttachMode::InteractiveTtyd
                     && let Some((cols, rows)) = parse_resize(&data)
                 {
-                    self.herdr.queue_resize(cols, rows);
+                    if !self.herdr.queue_resize(cols, rows) {
+                        self.reject_policy(b"interactive relay outbound buffer full");
+                    }
                 } else {
                     let msg: &[u8] = if self.mode == AttachMode::InteractiveTtyd {
                         b"only ack or resize JSON is accepted"
@@ -3973,8 +3983,8 @@ impl<S: AttachStreamOps> ClientEventCtx<'_, S> {
                     if self.mode == AttachMode::InteractiveTtyd {
                         if data.is_empty() || data.len() > MAX_INBOUND_FRAME {
                             self.reject_policy(b"invalid interactive binary payload");
-                        } else {
-                            self.herdr.queue_input(&data);
+                        } else if !self.herdr.queue_input(&data) {
+                            self.reject_policy(b"interactive relay outbound buffer full");
                         }
                     } else {
                         self.reject_policy(b"binary frames are not accepted on an observe session");
@@ -9986,5 +9996,236 @@ mod tests {
             relayed.windows(4).any(|w| w == b"pwd\n"),
             "relayed wire missing pwd\\n: {relayed:?}"
         );
+    }
+
+    #[test]
+    fn interactive_ttyd_rejects_device_operator_and_allows_owner() {
+        use std::io::Write as _;
+        use std::net::TcpStream;
+        use std::sync::Arc;
+
+        let devices = Arc::new(crate::serve::device_auth::TestDeviceStore::new());
+        let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0").unwrap();
+        let port = server.address().port();
+        let shared = Shared {
+            web: std::env::temp_dir(),
+            token: Some("master-secret".to_string()),
+            port: Some(port),
+            hosts: crate::serve::server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Shared::pools_from_owner(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: None,
+            device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+            test_devices: Some(Arc::clone(&devices)),
+            peers: server.peers(),
+        };
+
+        // 1. Bind a paired DeviceOperator token using the real AdminToken auth route.
+        let mut bind_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let bind_body =
+            r#"{"label":"Tablet","role":"operator","set_cookie":false,"mint_new":true}"#;
+        let bind_req = format!(
+            "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer master-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bind_body}",
+            bind_body.len()
+        );
+        bind_raw.write_all(bind_req.as_bytes()).unwrap();
+        let req = server.recv().unwrap();
+        let route = crate::serve::device_auth::parse_auth_route("/api/auth/device/bind").unwrap();
+        crate::serve::device_auth::respond_auth_route(
+            req,
+            route,
+            "",
+            &crate::serve::AuthPrincipal::AdminToken,
+            &shared,
+        )
+        .unwrap();
+        let bind_resp = r7_read_one_http_response(&mut bind_raw);
+        let bind_text = String::from_utf8_lossy(&bind_resp);
+        let (_, bind_json_str) = bind_text.split_once("\r\n\r\n").unwrap();
+        let bind_json: Value = serde_json::from_str(bind_json_str).unwrap();
+        let op_tok = bind_json["token"].as_str().expect("minted operator token");
+
+        // 2. DeviceOperator must be rejected (403) on BOTH ttyd ticket mint and direct WS upgrade.
+        let mut ticket_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ticket_req = format!(
+            "POST /api/agents/orb%2Ftmux-p4/attach-ticket?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nContent-Length: 0\r\n\r\n"
+        );
+        ticket_raw.write_all(ticket_req.as_bytes()).unwrap();
+        let req = server.recv().unwrap();
+        handle_route(
+            crate::serve::GuardedRequest::test_wrap(req),
+            "/api/agents/orb%2Ftmux-p4/attach-ticket",
+            "mode=ttyd",
+            &shared,
+        )
+        .unwrap();
+        let ticket_resp =
+            String::from_utf8_lossy(&r7_read_one_http_response(&mut ticket_raw)).into_owned();
+        assert!(
+            ticket_resp.starts_with("HTTP/1.1 403") && ticket_resp.contains("owner/admin"),
+            "expected 403 owner/admin refusal on ttyd ticket for DeviceOperator: {ticket_resp}"
+        );
+
+        let mut ws_raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ws_req = format!(
+            "GET /api/agents/orb%2Ftmux-p4/attach?mode=ttyd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nAuthorization: Bearer {op_tok}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {WS_SUBPROTOCOL}\r\n\r\n"
+        );
+        ws_raw.write_all(ws_req.as_bytes()).unwrap();
+        let req = server.recv().unwrap();
+        handle_route(
+            crate::serve::GuardedRequest::test_wrap(req),
+            "/api/agents/orb%2Ftmux-p4/attach",
+            "mode=ttyd",
+            &shared,
+        )
+        .unwrap();
+        let ws_resp = String::from_utf8_lossy(&r7_read_one_http_response(&mut ws_raw)).into_owned();
+        assert!(
+            ws_resp.starts_with("HTTP/1.1 403") && ws_resp.contains("owner/admin"),
+            "expected 403 owner/admin refusal on direct ttyd WS upgrade for DeviceOperator: {ws_resp}"
+        );
+
+        // 3. Direct helper confirms LocalOwner/AdminToken pass owner gate (409 no bridge rather than 403).
+        assert_eq!(
+            validate_ttyd_ticket_target(
+                &shared,
+                &crate::serve::AuthPrincipal::LocalOwner,
+                "orb/tmux-p4"
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+        assert_eq!(
+            validate_ttyd_ticket_target(
+                &shared,
+                &crate::serve::AuthPrincipal::AdminToken,
+                "orb/tmux-p4"
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+    }
+
+    #[test]
+    fn remote_attach_stream_accepts_max_frame_and_fails_closed_on_overflow() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut remote = RemoteAttachStream {
+            stream,
+            eof: false,
+            inbound: Vec::new(),
+            outbound: std::collections::VecDeque::new(),
+            close_queued: false,
+        };
+
+        let max_payload = vec![b'x'; MAX_INBOUND_FRAME];
+        assert!(
+            remote.queue_input(&max_payload),
+            "single MAX_INBOUND_FRAME input must fit inside REMOTE_ATTACH_MAX_OUTBOUND"
+        );
+        assert_eq!(remote.outbound.len(), 9 + MAX_INBOUND_FRAME);
+
+        // Saturate buffer and assert next enqueue returns false rather than dropping silently.
+        let mut rejected = false;
+        for _ in 0..8 {
+            if !remote.queue_input(&max_payload) {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "expected queue_input to fail closed when outbound buffer is full"
+        );
+        drop(remote);
+        srv.join().unwrap();
+
+        // Full WS session overflow check: sending more input than REMOTE_ATTACH_MAX_OUTBOUND
+        // without draining upstream must fail closed with CLOSE_POLICY (1008).
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_srv = std::thread::spawn(move || {
+            let (mut sock, _) = relay_listener.accept().unwrap();
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            // Do not drain outbound so buffer fills until WS closes.
+            let mut drain = [0u8; 64];
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = sock.read(&mut drain);
+        });
+        let client = GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{relay_addr}"),
+            token: crate::config::SecretString::new("tok-int-test-01234567890123456789"),
+        })
+        .unwrap();
+        let mut upstream = UpstreamAttach::Remote(
+            client
+                .open_attach("orb", "tmux-p4", DiscoveryScope::All, 80, 24, true)
+                .unwrap(),
+        );
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_client = std::thread::spawn(move || {
+            let mut browser = TcpStream::connect(ws_addr).unwrap();
+            browser
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (_, ready) = read_tcp_ws_frame(&mut browser);
+            assert!(
+                std::str::from_utf8(&ready)
+                    .unwrap()
+                    .contains("\"mode\":\"ttyd\"")
+            );
+            let mask = [0x21, 0x32, 0x43, 0x54];
+            let chunk = vec![b'A'; MAX_INBOUND_FRAME];
+            // Send 5 chunks (> 256 KiB); server must reject with CLOSE_POLICY (1008) when buffer saturates.
+            for _ in 0..5 {
+                if browser
+                    .write_all(&masked_frame(OP_BINARY, true, &chunk, mask))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            loop {
+                let (op, pl) = read_tcp_ws_frame(&mut browser);
+                if op == OP_CLOSE {
+                    let code = u16::from_be_bytes([pl[0], pl[1]]);
+                    assert_eq!(code, CLOSE_POLICY, "expected CLOSE_POLICY 1008 on overflow");
+                    let _ =
+                        browser.write_all(&masked_frame(OP_CLOSE, true, &code.to_be_bytes(), mask));
+                    break;
+                }
+            }
+        });
+        let (server_ws, _) = ws_listener.accept().unwrap();
+        server_ws.set_nonblocking(true).unwrap();
+        run_session_with_mode(
+            server_ws,
+            &mut upstream,
+            Vec::new(),
+            "orb/tmux-p4",
+            StreamDeadline::Unbounded,
+            AttachMode::InteractiveTtyd,
+        );
+        drop(upstream);
+        ws_client.join().unwrap();
+        relay_srv.join().unwrap();
     }
 }
