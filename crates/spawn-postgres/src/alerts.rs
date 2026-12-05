@@ -467,6 +467,20 @@ select coalesce((
   from wm, pos"
 );
 
+/// The alert-family record types both history reads keep. One list, so a type
+/// added to the first page is on every later page too. `concat!` only accepts
+/// a literal or a macro that expands to one, the same way
+/// [`snapshot_visible_pred`] does.
+macro_rules! history_record_types {
+    () => {
+        "('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
+              'backup.dumped', 'backup.bundled', 'backup.verified',
+              'backup.drilled.controllers', 'backup.drilled.missions',
+              'backup.drilled.transcripts', 'backup.drilled.sync',
+              'execution.interrupted', 'execution.cleared', 'host.judge')"
+    };
+}
+
 /// The records the alert conditions read, newest last in `(commit_xid, id)` order,
 /// since `$1`, at most `$2`, optionally restricted to transactions visible in
 /// the textual snapshot `$3` (`pg_current_snapshot()::text`): the ones objectives
@@ -486,22 +500,20 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
          and ($3::text is null or ",
     snapshot_visible_pred!("e.commit_xid", "$3"),
     r")
-         and e.kind -> 'detail' -> 'record' ->> 'type' in
-             ('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
-              'backup.dumped', 'backup.bundled', 'backup.verified',
-              'backup.drilled.controllers', 'backup.drilled.missions',
-              'backup.drilled.transcripts', 'backup.drilled.sync',
-              'execution.interrupted', 'execution.cleared', 'host.judge')
+         and e.kind -> 'detail' -> 'record' ->> 'type' in ",
+    history_record_types!(),
+    r"
        order by e.commit_xid, e.id
        limit $2) x"
 );
 
 /// One page of [`HISTORY`] strictly after the keyset cursor `($4, $5)` in
-/// `(commit_xid, id)` order. `xid8` compares as `numeric`, the same total
-/// order `CommittedWatermark`'s `u64` `commit_xid` uses (never `xid8`'s
-/// modular 32-bit compare). A caller pages by feeding the previous page's
-/// last `(commit_xid, id)` until a page returns fewer than `$2` rows, all
-/// inside one fixed snapshot `$3`.
+/// `(commit_xid, id)` order. PostgreSQL 16 `xid8` is an unsigned 64-bit
+/// monotonic transaction id; casting it `::text::numeric` compares it against
+/// the decimal text of the cursor parameter in the same unsigned 64-bit total
+/// order as `CommittedWatermark`'s `u64` `commit_xid`. A caller pages by
+/// feeding the previous page's last `(commit_xid, id)` until a page returns
+/// fewer than `$2` rows, all inside one fixed snapshot `$3`.
 pub(crate) const HISTORY_PAGE: &str = concat!(
     r"
 select coalesce(jsonb_agg(jsonb_build_object(
@@ -516,12 +528,9 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
     snapshot_visible_pred!("e.commit_xid", "$3"),
     r")
          and (e.commit_xid::text::numeric, e.id) > ($4::text::numeric, $5::bigint)
-         and e.kind -> 'detail' -> 'record' ->> 'type' in
-             ('mission.halted', 'mission.resumed', 'admission.waiting', 'admission.admitted',
-              'backup.dumped', 'backup.bundled', 'backup.verified',
-              'backup.drilled.controllers', 'backup.drilled.missions',
-              'backup.drilled.transcripts', 'backup.drilled.sync',
-              'execution.interrupted', 'execution.cleared', 'host.judge')
+         and e.kind -> 'detail' -> 'record' ->> 'type' in ",
+    history_record_types!(),
+    r"
        order by e.commit_xid, e.id
        limit $2) x"
 );
