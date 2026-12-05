@@ -4841,7 +4841,7 @@ mod tests {
     fn masked_frame_any_len(opcode: u8, fin: bool, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
         let ext_len = if payload.len() <= 125 {
             0
-        } else if payload.len() <= usize::from(u16::MAX) {
+        } else if u16::try_from(payload.len()).is_ok() {
             2
         } else {
             8
@@ -4852,11 +4852,11 @@ mod tests {
             let short = u8::try_from(payload.len()).expect("<= 125 fits u8");
             frame.push(0x80 | short);
         } else if let Ok(mid) = u16::try_from(payload.len()) {
-            frame.push(0x80 | 126);
+            frame.push(0x80 | 0x7e);
             frame.extend_from_slice(&mid.to_be_bytes());
         } else {
             let long = u64::try_from(payload.len()).expect("test payload fits u64");
-            frame.push(0x80 | 127);
+            frame.push(0x80 | 0x7f);
             frame.extend_from_slice(&long.to_be_bytes());
         }
         frame.extend_from_slice(&mask);
@@ -10268,21 +10268,27 @@ mod tests {
         };
 
         let max_payload = vec![b'x'; MAX_INBOUND_FRAME];
-        let f125 = masked_frame_any_len(OP_BINARY, true, &[0u8; 125], [0; 4]);
-        assert_eq!((f125[1], f125.len()), (0x80 | 125, 2 + 4 + 125));
-        let f126 = masked_frame_any_len(OP_BINARY, true, &[0u8; 126], [0; 4]);
+        let short_frame = masked_frame_any_len(OP_BINARY, true, &[0u8; 125], [0; 4]);
         assert_eq!(
-            (f126[1], &f126[2..4]),
-            (0x80 | 126, &126u16.to_be_bytes()[..])
+            (short_frame[1], short_frame.len()),
+            (0x80 | 0x7d, 2 + 4 + 125)
         );
-        let f255 = masked_frame_any_len(OP_BINARY, true, &[0u8; 255], [0; 4]);
+        let mid_low_frame = masked_frame_any_len(OP_BINARY, true, &[0u8; 126], [0; 4]);
         assert_eq!(
-            (f255[1], &f255[2..4]),
-            (0x80 | 126, &255u16.to_be_bytes()[..])
+            (mid_low_frame[1], &mid_low_frame[2..4]),
+            (0x80 | 0x7e, &126u16.to_be_bytes()[..])
         );
-        let f64k = masked_frame_any_len(OP_BINARY, true, &max_payload, [0; 4]);
+        let mid_high_frame = masked_frame_any_len(OP_BINARY, true, &[0u8; 255], [0; 4]);
+        assert_eq!(
+            (mid_high_frame[1], &mid_high_frame[2..4]),
+            (0x80 | 0x7e, &255u16.to_be_bytes()[..])
+        );
+        let long_frame = masked_frame_any_len(OP_BINARY, true, &max_payload, [0; 4]);
         let max_u64 = u64::try_from(MAX_INBOUND_FRAME).unwrap().to_be_bytes();
-        assert_eq!((f64k[1], &f64k[2..10]), (0x80 | 127, &max_u64[..]));
+        assert_eq!(
+            (long_frame[1], &long_frame[2..10]),
+            (0x80 | 0x7f, &max_u64[..])
+        );
         assert!(
             remote.queue_input(&max_payload),
             "single MAX_INBOUND_FRAME input must fit inside REMOTE_ATTACH_MAX_OUTBOUND"
