@@ -38,12 +38,25 @@ pub const MAX_REEXPORT_DEPTH: u8 = 8;
 /// and `go.mod`. References resolve only to paths in `inventory`, the
 /// in-scope file set.
 pub(crate) fn build(inventory: &BTreeSet<String>, sources: &BTreeMap<String, String>) -> CodeGraph {
-    let rust_ecma = merge(
-        build_rust(inventory, sources),
-        build_ecma(inventory, sources),
-    );
-    let with_py = merge(rust_ecma, build_python(inventory, sources));
-    merge(with_py, build_go(inventory, sources))
+    let (rust_graph, ecma_graph, python_graph, go_graph) = std::thread::scope(|scope| {
+        let h_rust = scope.spawn(|| build_rust(inventory, sources));
+        let h_ecma = scope.spawn(|| build_ecma(inventory, sources));
+        let h_python = scope.spawn(|| build_python(inventory, sources));
+        let go_graph = build_go(inventory, sources);
+        let rust_graph = h_rust
+            .join()
+            .unwrap_or_else(|_| build_rust(inventory, sources));
+        let ecma_graph = h_ecma
+            .join()
+            .unwrap_or_else(|_| build_ecma(inventory, sources));
+        let python_graph = h_python
+            .join()
+            .unwrap_or_else(|_| build_python(inventory, sources));
+        (rust_graph, ecma_graph, python_graph, go_graph)
+    });
+    let rust_ecma = merge(rust_graph, ecma_graph);
+    let with_py = merge(rust_ecma, python_graph);
+    merge(with_py, go_graph)
 }
 
 /// Merge two language graphs into one.

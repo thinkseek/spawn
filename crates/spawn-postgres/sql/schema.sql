@@ -190,6 +190,29 @@ create index if not exists spawn_events_name_time
 create index if not exists spawn_events_claude_time
     on spawn_events (session_id, recorded_at_ms, id) where source = 'claude';
 
+-- Execution-scoped event lookups (`agent_executions`, `spawn_watched`,
+-- `execution.started` -> `execution.ended` uniqueness guard).
+create index if not exists spawn_events_session_execution_name
+    on spawn_events (session_id, execution_id, event_name, id)
+    where execution_id is not null;
+
+create index if not exists spawn_events_execution_started
+    on spawn_events (execution_id, id desc)
+    where event_name = 'execution.started' and execution_id is not null;
+
+-- Fast job start -> job end correlation for `agent_open_jobs`.
+create index if not exists spawn_events_job_done
+    on spawn_events (session_id, (kind -> 'detail' ->> 'job_id'), session_seq desc)
+    where event_name in ('job.started', 'job.ended');
+
+-- Fast hop lookup along `remote_job.recovery_enqueued` chains in
+-- `spawn_task_remote_job`.
+create index if not exists spawn_events_recovery_enqueued_old_job
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'old_job_id'), id)
+    where session_id = 'session_control'
+      and event_name = 'node.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'remote_job.recovery_enqueued';
+
 -- A remote agent job's own events (AR-5C) are found by their execution
 -- through spawn_events_remote_execution. It is not made here, as
 -- spawn_events_node is not: this file runs in one transaction under the
@@ -429,18 +452,21 @@ begin
 
     -- Guard: step the row only when it holds exactly the previous event.
     -- Any other row (missing, behind, ahead) is folded again from the log.
-    update spawn_session_state p set
-        last_session_seq     = v_seq,
-        last_event_id        = v_id,
-        last_event_at_ms     = greatest(p.last_event_at_ms, v_at),
-        event_count          = p.event_count + 1,
-        observation          = case when v_obs then p_kind -> 'detail' -> 'observation' else p.observation end,
-        observation_seq      = case when v_obs then v_seq else p.observation_seq end,
-        observation_event_id = case when v_obs then v_id else p.observation_event_id end,
-        observation_at_ms    = case when v_obs then v_at else p.observation_at_ms end
-    where p.session_id = p_session and p.last_session_seq = v_seq - 1;
-    if not found then
-        perform spawn_session_fold(p_session);
+    -- Control log appends never enter `spawn_session_state`.
+    if p_session <> 'session_control' then
+        update spawn_session_state p set
+            last_session_seq     = v_seq,
+            last_event_id        = v_id,
+            last_event_at_ms     = greatest(p.last_event_at_ms, v_at),
+            event_count          = p.event_count + 1,
+            observation          = case when v_obs then p_kind -> 'detail' -> 'observation' else p.observation end,
+            observation_seq      = case when v_obs then v_seq else p.observation_seq end,
+            observation_event_id = case when v_obs then v_id else p.observation_event_id end,
+            observation_at_ms    = case when v_obs then v_at else p.observation_at_ms end
+        where p.session_id = p_session and p.last_session_seq = v_seq - 1;
+        if not found then
+            perform spawn_session_fold(p_session);
+        end if;
     end if;
 
     perform pg_notify('spawn_events', v_id::text);
@@ -599,6 +625,21 @@ create index if not exists spawn_commands_failed
 -- test's first shapes included).
 create index if not exists spawn_commands_by_session
     on spawn_commands (session_id, principal, id);
+
+create index if not exists spawn_commands_open_id
+    on spawn_commands (id)
+    where state not in ('finished', 'failed', 'cancelled');
+
+create index if not exists spawn_commands_created_at_ms
+    on spawn_commands (created_at_ms);
+
+create index if not exists spawn_commands_finished_at_ms
+    on spawn_commands (finished_at_ms)
+    where finished_at_ms is not null;
+
+create index if not exists spawn_commands_principal_idem_pattern
+    on spawn_commands (principal, idempotency_key text_pattern_ops)
+    where idempotency_key is not null;
 
 -- A grant either lets a principal read an agent's views (`read`) or also
 -- submit commands for it (`all`). `agent_id` is an id, `*`, or a prefix
@@ -855,7 +896,10 @@ begin
 
     if v_total is not null then
         new.shard_total := v_total;
-        new.shard_index := spawn_fnv1a_shard_index(new.session_id, v_total);
+        new.shard_index := case
+            when v_total = 1 then 0
+            else spawn_fnv1a_shard_index(new.session_id, v_total)
+        end;
     end if;
     return new;
 end
@@ -2536,6 +2580,15 @@ end
 $$;
 
 create index if not exists mission_tasks_agent on mission_tasks (agent_id, id);
+
+create index if not exists mission_tasks_mission_id on mission_tasks (mission_id, id);
+
+create index if not exists mission_tasks_state_updated on mission_tasks (state, updated_at_ms);
+
+create index if not exists mission_tasks_session on mission_tasks (session_id)
+    where session_id is not null;
+
+create index if not exists mission_tasks_agent_created on mission_tasks (agent_id, created_at_ms desc);
 
 -- Multi-agent coordination (`spawn_core::coord`): three projections of the
 -- control log, as the mission tables are: refolded with them
@@ -11629,8 +11682,26 @@ begin
     -- `select ... for update` re-reads the winner's committed reservation.
     -- Sequential beats persist the same columns, so the guarantee covers
     -- both races and ordinary ordering.
-    select * into v_rel from spawn_node_release r where r.id = 1 for update;
-    if found then
+    -- Fast-path read without FOR UPDATE when this beat is already on the
+    -- active release SHA, holds no slot, is not upgrading, and no slot TTL
+    -- has expired; avoids global singleton serialization on steady beats.
+    v_progress := coalesce(
+        jsonb_typeof(p_beat -> 'upgrade') = 'object'
+        and (p_beat -> 'upgrade' ->> 'state') = 'upgrading'
+        and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$',
+        false
+    );
+    select * into v_rel from spawn_node_release r where r.id = 1;
+    if found
+       and (v_rel.offer_node_id is distinct from p_node_id
+            and not (case when v_progress then (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq else false end)
+            and spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+            and (v_rel.offer_node_id is null
+                 or v_rel.offer_seq is distinct from v_rel.seq
+                 or v_rel.offer_at_ms is null
+                 or v_now - v_rel.offer_at_ms < c_offer_ttl_ms)) is not true then
+        select * into v_rel from spawn_node_release r where r.id = 1 for update;
+        if found then
         -- Reconcile a slot held by THIS node against the progress its
         -- just-persisted beat reports: reaching the target SHA (success) or
         -- a valid rolled_back for the reserved seq releases the slot.
@@ -11806,6 +11877,7 @@ begin
                 -- every heartbeat and stall the rollout indefinitely.
                 null;
             end if;
+        end if;
         end if;
     end if;
 
@@ -16491,19 +16563,25 @@ begin
 
         -- The new main descends from both the ref's current snapshot and
         -- the task's base: D6 main catching up is a fast-forward, never a
-        -- jump to unrelated history.
-        with recursive ancestors(id) as (
-            select p_new_snapshot
-          union
-            select parent
-              from ancestors a
-              join spawn_snapshots s on s.id = a.id
-             cross join lateral unnest(s.parents) as parent
-        )
-        select coalesce(bool_or(id = v_base_snap.id), false)
-               and coalesce(bool_or(id = v_task_base_snap.id), false)
-          into v_reaches
-          from ancestors;
+        -- jump to unrelated history. Check depth 0/1 directly before walking the DAG.
+        v_reaches := (
+            (p_new_snapshot = v_base_snap.id or v_base_snap.id = any(v_new_snap.parents))
+            and (p_new_snapshot = v_task_base_snap.id or v_task_base_snap.id = any(v_new_snap.parents))
+        );
+        if not v_reaches then
+            with recursive ancestors(id) as (
+                select p_new_snapshot
+              union
+                select parent
+                  from ancestors a
+                  join spawn_snapshots s on s.id = a.id
+                 cross join lateral unnest(s.parents) as parent
+            )
+            select coalesce(bool_or(id = v_base_snap.id), false)
+                   and coalesce(bool_or(id = v_task_base_snap.id), false)
+              into v_reaches
+              from ancestors;
+        end if;
         if not v_reaches then
             raise exception 'candidate % does not descend from base % (task base %)',
                             p_new_snapshot, p_expected_base, v_task.base

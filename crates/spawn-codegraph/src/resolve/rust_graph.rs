@@ -84,50 +84,94 @@ pub(super) enum Lookup {
 /// stack the caller's thread has (a test or HTTP worker: 2 MiB).
 pub(super) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-/// Parse every Rust source on one thread with [`PARSE_STACK_BYTES`] of
-/// stack. A panic while parsing one file lists only that file unparsed;
-/// when the thread cannot be started, every file is listed unparsed rather
-/// than parsed on the caller's smaller stack.
-pub(super) fn parse_all(
-    sources: &BTreeMap<String, String>,
-) -> Vec<(String, Result<rust::FileFacts, String>)> {
-    type ParseResult = (String, Result<rust::FileFacts, String>);
+const MAX_RUST_PARSE_CACHE: usize = 2048;
+
+type ParseResult = Result<rust::FileFacts, String>;
+type ParseCacheBucket = Vec<(std::sync::Arc<str>, ParseResult)>;
+
+struct RustParseCache {
+    buckets: std::collections::HashMap<u64, ParseCacheBucket>,
+    entries: usize,
+}
+
+impl RustParseCache {
+    fn get(&self, hash: u64, text: &str) -> Option<ParseResult> {
+        self.buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(cached, _)| cached.as_ref() == text)
+                .map(|(_, facts)| facts.clone())
+        })
+    }
+
+    fn insert(&mut self, hash: u64, text: &str, facts: &ParseResult) {
+        if let Some(bucket) = self.buckets.get(&hash)
+            && bucket.iter().any(|(cached, _)| cached.as_ref() == text)
+        {
+            return;
+        }
+        if self.entries >= MAX_RUST_PARSE_CACHE {
+            self.buckets.clear();
+            self.entries = 0;
+        }
+        let owned: std::sync::Arc<str> = std::sync::Arc::from(text);
+        self.buckets
+            .entry(hash)
+            .or_default()
+            .push((owned, facts.clone()));
+        self.entries += 1;
+    }
+}
+
+fn rust_parse_cache() -> &'static std::sync::Mutex<RustParseCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RustParseCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(RustParseCache {
+            buckets: std::collections::HashMap::new(),
+            entries: 0,
+        })
+    })
+}
+
+fn source_text_hash(text: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn parse_misses_in_parallel(
+    items: &[(&String, &String)],
+    misses: &[(usize, u64, &String)],
+    out: &mut [Option<(String, ParseResult)>],
+) {
     type WorkerBucket = Vec<(usize, ParseResult)>;
 
-    let items: Vec<(&String, &String)> = sources
-        .iter()
-        .filter(|(path, _)| crate::is_rust_source(path))
-        .collect();
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let total = items.len();
+    let miss_count = misses.len();
     let worker_count = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8)
-        .min(total);
+        .min(miss_count);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let per_worker: Vec<Option<WorkerBucket>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for worker_id in 0..worker_count {
-            let items = &items;
-            let next_idx = &next_idx;
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("codegraph-parse-{worker_id}"))
                 .stack_size(PARSE_STACK_BYTES)
-                .spawn_scoped(scope, move || {
+                .spawn_scoped(scope, || {
                     let mut local = Vec::new();
                     loop {
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= total {
+                        let m_idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(orig_idx, _, text)) = misses.get(m_idx) else {
                             break;
-                        }
-                        let (path, text) = items[idx];
+                        };
                         let facts =
                             std::panic::catch_unwind(|| rust::parse(text)).unwrap_or_else(|_| {
                                 Err("the parser panicked on this file".to_string())
                             });
-                        local.push((idx, (path.clone(), facts)));
+                        local.push((orig_idx, facts));
                     }
                     local
                 })
@@ -141,23 +185,68 @@ pub(super) fn parse_all(
         handles.into_iter().map(|h| h.join().ok()).collect()
     });
     if per_worker.is_empty() {
-        return items
-            .iter()
-            .map(|(path, _)| {
-                (
-                    (*path).clone(),
-                    Err("the parser's thread could not be started".to_string()),
-                )
-            })
-            .collect();
+        for &(idx, _, _) in misses {
+            out[idx] = Some((
+                items[idx].0.clone(),
+                Err("the parser's thread could not be started".to_string()),
+            ));
+        }
+        return;
     }
-    let mut out: Vec<Option<(String, Result<rust::FileFacts, String>)>> = vec![None; total];
+
+    let hash_by_orig: std::collections::HashMap<usize, u64> =
+        misses.iter().map(|&(idx, hash, _)| (idx, hash)).collect();
+    let mut parsed_misses: Vec<(usize, u64, &String, ParseResult)> = Vec::with_capacity(miss_count);
     for bucket in per_worker.into_iter().flatten() {
-        for (idx, item) in bucket {
-            if let Some(slot) = out.get_mut(idx) {
-                *slot = Some(item);
+        for (orig_idx, facts) in bucket {
+            let text = items[orig_idx].1;
+            let hash = hash_by_orig.get(&orig_idx).copied().unwrap_or(0);
+            parsed_misses.push((orig_idx, hash, text, facts));
+        }
+    }
+    {
+        let mut cache = rust_parse_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, hash, text, facts) in &parsed_misses {
+            cache.insert(*hash, text, facts);
+        }
+    }
+    for (orig_idx, _, _, facts) in parsed_misses {
+        out[orig_idx] = Some((items[orig_idx].0.clone(), facts));
+    }
+}
+
+/// Parse every Rust source across a bounded pool of threads with
+/// [`PARSE_STACK_BYTES`] of stack, reusing cached facts for identical texts.
+/// A panic while parsing one file lists only that file unparsed; when a
+/// thread cannot be started, every unparsed file is listed unparsed rather
+/// than parsed on the caller's smaller stack.
+pub(super) fn parse_all(sources: &BTreeMap<String, String>) -> Vec<(String, ParseResult)> {
+    let items: Vec<(&String, &String)> = sources
+        .iter()
+        .filter(|(path, _)| crate::is_rust_source(path))
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Option<(String, ParseResult)>> = vec![None; items.len()];
+    let mut misses: Vec<(usize, u64, &String)> = Vec::new();
+    {
+        let cache = rust_parse_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (idx, (path, text)) in items.iter().enumerate() {
+            let hash = source_text_hash(text);
+            if let Some(hit) = cache.get(hash, text) {
+                out[idx] = Some(((*path).clone(), hit));
+            } else {
+                misses.push((idx, hash, *text));
             }
         }
+    }
+    if !misses.is_empty() {
+        parse_misses_in_parallel(&items, &misses, &mut out);
     }
     out.into_iter()
         .enumerate()

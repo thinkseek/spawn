@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::digest::{Digest, Verified, verify_reader};
@@ -217,9 +217,21 @@ pub enum OnDamage {
 pub struct Store {
     root: PathBuf,
     clock: Clock,
+    created_shards: Box<[AtomicBool; 256]>,
     /// Runs in GC right after the pins were read (tests of the pin race).
     #[cfg(test)]
     pub(crate) after_pinned: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+fn new_shard_flags() -> Box<[AtomicBool; 256]> {
+    Box::new(std::array::from_fn(|_| AtomicBool::new(false)))
+}
+
+fn shard_slot(digest: &Digest) -> Option<usize> {
+    (digest.algo() == Algo::Sha256)
+        .then(|| u8::from_str_radix(digest.shard(), 16).ok())
+        .flatten()
+        .map(usize::from)
 }
 
 impl fmt::Debug for Store {
@@ -245,6 +257,7 @@ impl Store {
         Ok(Self {
             root,
             clock: system_clock(),
+            created_shards: new_shard_flags(),
             #[cfg(test)]
             after_pinned: None,
         })
@@ -578,7 +591,7 @@ impl Store {
         let _repair_lock = self.lock_object_repair()?;
         let target = self.object_path(want);
         self.object_dir(want)?;
-        fs::rename(staged, &target)?;
+        self.rename_into_object(staged, want, &target)?;
         if persistent {
             self.refresh_file_mtime(&target)?;
         }
@@ -727,9 +740,9 @@ impl Store {
         // Atomic install under the repair lock: any stale Remove reader is
         // either still hashing its old inode (and will identity-guard its
         // unlink) or is blocked on this lock until the rename lands.
-        if let Err(error) = fs::rename(&staged, &target) {
+        if let Err(error) = self.rename_into_object(&staged, digest, &target) {
             let _ = remove_missing_ok(&staged);
-            return Err(error.into());
+            return Err(error);
         }
         if let Some(parent) = target.parent() {
             let dir = open_nofollow(parent)?;
@@ -762,18 +775,57 @@ impl Store {
         let _gc_guard = self.lock_gc_shared()?;
         let _repair_lock = self.lock_object_repair()?;
         self.object_dir(digest)?;
-        match fs::hard_link(staged, self.object_path(digest)) {
+        let target = self.object_path(digest);
+        match fs::hard_link(staged, &target) {
             Ok(()) => Ok(Publish::Created),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Publish::Exists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.force_object_dir(digest)?;
+                match fs::hard_link(staged, &target) {
+                    Ok(()) => Ok(Publish::Created),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(Publish::Exists),
+                    Err(err) => Err(err.into()),
+                }
+            }
             Err(error) => Err(error.into()),
         }
     }
 
-    /// Make `objects/<algo>/<2 hex>/` for `digest`.
-    pub(crate) fn object_dir(&self, digest: &Digest) -> Result<(), CasError> {
+    fn force_object_dir(&self, digest: &Digest) -> Result<(), CasError> {
         let algo = self.root.join("objects").join(digest.algo().name());
         plain_dir(&algo)?;
-        plain_dir(&algo.join(digest.shard()))
+        plain_dir(&algo.join(digest.shard()))?;
+        if let Some(slot) = shard_slot(digest).and_then(|idx| self.created_shards.get(idx)) {
+            slot.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn rename_into_object(
+        &self,
+        staged: &Path,
+        digest: &Digest,
+        target: &Path,
+    ) -> Result<(), CasError> {
+        match fs::rename(staged, target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.force_object_dir(digest)?;
+                fs::rename(staged, target).map_err(CasError::from)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Make `objects/<algo>/<2 hex>/` for `digest`, skipping redundant directory
+    /// `mkdir`/`lstat` syscalls once the shard has been confirmed on this [`Store`].
+    pub(crate) fn object_dir(&self, digest: &Digest) -> Result<(), CasError> {
+        if let Some(slot) = shard_slot(digest).and_then(|idx| self.created_shards.get(idx))
+            && slot.load(Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        self.force_object_dir(digest)
     }
 
     /// Make `chunk-index/<algo>/<2 hex>/` for `digest`.

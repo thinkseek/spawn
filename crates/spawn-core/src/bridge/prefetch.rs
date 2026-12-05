@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::active::Active;
+use super::output::ParsedFollowed;
 use crate::event::CheckpointReason;
 use crate::id::{AgentId, ExecutionId, SessionId};
 use crate::port::{Commit, TerminalError, WorkspaceError};
@@ -34,6 +35,7 @@ pub(super) struct PrecommitOwner {
 pub(super) struct PrefetchedPass {
     pub(super) registered: HashSet<SessionId>,
     pub(super) reads: HashMap<SessionId, FollowedRead>,
+    pub(super) parsed: HashMap<SessionId, ParsedFollowed>,
     pub(super) precommitted: PrecommittedMap,
 }
 
@@ -41,6 +43,7 @@ pub(super) struct PrefetchedPass {
 pub(super) struct AdvancePrefetch<'a> {
     pub(super) register_watch: bool,
     pub(super) read: Option<FollowedRead>,
+    pub(super) parsed: Option<ParsedFollowed>,
     pub(super) precommitted: Option<&'a mut PrecommittedMap>,
     pub(super) newly_bound: &'a mut HashSet<String>,
 }
@@ -48,6 +51,7 @@ pub(super) struct AdvancePrefetch<'a> {
 /// Prefetched transcript read and pre-committed checkpoints passed into [`Bridge::follow_output`](super::state::Bridge::follow_output).
 pub(super) struct FollowPrefetch<'a> {
     pub(super) read: Option<FollowedRead>,
+    pub(super) parsed: Option<ParsedFollowed>,
     pub(super) precommitted: Option<&'a mut PrecommittedMap>,
 }
 
