@@ -52,6 +52,7 @@ pub use chain::{
 };
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};
+pub use dag::{evaluate_dag_json, plan_waves_json};
 pub use digest::Sha256;
 pub use drift::{DriftAction, DriftCause, DriftRecord, Replan};
 pub use error::CoordError;

@@ -8,6 +8,7 @@
 //! network or another spawn crate.
 
 pub mod critical_path;
+pub mod evaluator;
 pub mod gate_policy;
 pub mod lease_audit;
 pub mod lease_guard;
@@ -25,7 +26,11 @@ pub mod types;
 pub mod wave_planner;
 pub mod wire_schema;
 
+#[cfg(test)]
+mod tests;
+
 pub use critical_path::{CriticalPathReport, analyze_critical_path};
+pub use evaluator::{evaluate_dag_json, plan_waves_json};
 pub use gate_policy::{GateVerdict, evaluate_gate_evidence};
 pub use lease_audit::{LeaseAuditReport, audit_leases};
 pub use lease_guard::verify_touched_paths;
