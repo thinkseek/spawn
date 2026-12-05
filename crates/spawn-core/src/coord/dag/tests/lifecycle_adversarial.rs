@@ -439,31 +439,29 @@ fn two_reworks_refuse_a_third_attempt_after_two_failures() {
 
 #[test]
 fn escalate_repeats_the_same_reason_and_refuses_every_other_move() {
-    let mut ledger = ledger(2);
+    let mut dag = ledger(2);
     assert!(matches!(
-        ledger.escalate_node("root", "too soon"),
+        dag.escalate_node("root", "too soon"),
         Err(DagError::InvalidTransition { .. })
     ));
 
-    ledger.start_node("root", "w").expect("start");
+    dag.start_node("root", "w").expect("start");
     assert!(matches!(
-        ledger.escalate_node("root", "still running"),
+        dag.escalate_node("root", "still running"),
         Err(DagError::InvalidTransition { .. })
     ));
 
-    reject_root_once(&mut ledger);
-    ledger
-        .escalate_node("root", "needs a person")
+    reject_root_once(&mut dag);
+    dag.escalate_node("root", "needs a person")
         .expect("escalate");
-    ledger
-        .escalate_node("root", "needs a person")
+    dag.escalate_node("root", "needs a person")
         .expect("same reason");
     assert!(matches!(
-        ledger.escalate_node("root", "different"),
+        dag.escalate_node("root", "different"),
         Err(DagError::InvalidTransition { .. })
     ));
     assert!(matches!(
-        ledger.outcome("root"),
+        dag.outcome("root"),
         Some(NodeOutcome::Escalated {
             attempts_used: 1,
             reason,
