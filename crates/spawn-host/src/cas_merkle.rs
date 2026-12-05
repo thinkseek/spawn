@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, ExtraGcRoots,
-    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, OnDamage,
-    PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
-    empty_tree_digest, is_valid_entry_name, project_snapshot_oid, project_tree_oid, sha256_of,
-    sha256_reader,
+    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, GitOidMemo, JournalEntry, NS_BLOB,
+    OnDamage, PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
+    WriteBarrier, empty_tree_digest, git_commit_oid_of_tree_oid, is_valid_entry_name,
+    project_blob_oid, project_tree_oid_with_io, sha256_of, sha256_reader,
 };
 
 use crate::canonical_root;
@@ -1256,6 +1256,51 @@ pub fn project_commit_git_body(commit: &CommitObject) -> Vec<u8> {
 
 const CAS_FLATTEN_CACHE_CAP: usize = 32;
 const CAS_TREE_CACHE_CAP: usize = 4096;
+const CAS_OID_CACHE_CAP: usize = 8192;
+
+struct MutexOidMemo<'a>(&'a Mutex<GitOidCache>);
+
+impl GitOidMemo for MutexOidMemo<'_> {
+    fn get_tree(&self, digest: &Digest) -> Option<GitOid> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trees
+            .get(digest)
+            .copied()
+    }
+
+    fn get_blob(&self, digest: &Digest) -> Option<GitOid> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .blobs
+            .get(digest)
+            .copied()
+    }
+
+    fn put_tree(&mut self, digest: &Digest, oid: GitOid) {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.trees.len() >= CAS_OID_CACHE_CAP && !cache.trees.contains_key(digest) {
+            cache.trees.clear();
+        }
+        cache.trees.insert(digest.clone(), oid);
+    }
+
+    fn put_blob(&mut self, digest: &Digest, oid: GitOid) {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.blobs.len() >= CAS_OID_CACHE_CAP && !cache.blobs.contains_key(digest) {
+            cache.blobs.clear();
+        }
+        cache.blobs.insert(digest.clone(), oid);
+    }
+}
 
 type FlatTreeMap = Arc<BTreeMap<Vec<u8>, TreeEntry>>;
 type FlattenCacheEntry = (Digest, FlatTreeMap);
@@ -1355,6 +1400,19 @@ impl CasMerkleStore {
         hashed: &spawn_cas::HashedBytes<'_>,
     ) -> Result<(Digest, u64), D6StoreError> {
         Ok(self.cas.put_small_hashed_bytes(NS_BLOB, hashed)?)
+    }
+
+    /// Store an already-hashed `<= CHUNK_MAX` byte payload into `NS_BLOB` with
+    /// durability deferred to the enclosing [`Store::sync_store`] barrier.
+    pub(crate) fn put_small_hashed_bytes_deferred(
+        &self,
+        hashed: &spawn_cas::HashedBytes<'_>,
+    ) -> Result<(Digest, u64), D6StoreError> {
+        Ok(self.cas.put_small_hashed_bytes_with_barrier(
+            NS_BLOB,
+            hashed,
+            WriteBarrier::DeferredToSyncStore,
+        )?)
     }
 
     /// Store a workspace file opened `O_NOFOLLOW | O_NONBLOCK` into `NS_BLOB`.
@@ -1554,7 +1612,15 @@ impl CasMerkleStore {
 
     /// Put a canonical `spawn-tree-v1` node into `NS_TREE` and populate the tree cache.
     pub fn put_tree_cached(&self, tree: &Tree) -> Result<Digest, D6StoreError> {
-        let digest = self.cas.put_tree(tree)?;
+        self.put_tree_cached_with_barrier(tree, WriteBarrier::Immediate)
+    }
+
+    fn put_tree_cached_with_barrier(
+        &self,
+        tree: &Tree,
+        barrier: WriteBarrier,
+    ) -> Result<Digest, D6StoreError> {
+        let digest = self.cas.put_tree_with_barrier(tree, barrier)?;
         let mut guard = self
             .tree_cache
             .lock()
@@ -1566,13 +1632,20 @@ impl CasMerkleStore {
         Ok(digest)
     }
 
+    /// Record a pre-computed Git blob OID for CAS `blob` without holding
+    /// the cache mutex across disk I/O.
+    pub(crate) fn cache_blob_git_oid(&self, blob: &Digest, oid: GitOid) {
+        let mut memo = MutexOidMemo(&self.oid_cache);
+        memo.put_blob(blob, oid);
+    }
+
     /// Project a tree digest to its deterministic 40-hex Git tree OID.
     pub fn project_tree_oid(&self, tree: &Digest) -> Result<GitOid, D6StoreError> {
-        let mut cache = self
-            .oid_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(project_tree_oid(&self.cas, tree, &mut cache)?)
+        let mut memo = MutexOidMemo(&self.oid_cache);
+        let mut read_tree = |digest: &Digest| self.read_tree_arc(digest);
+        let mut compute_blob =
+            |digest: &Digest, size: u64| Ok(project_blob_oid(&self.cas, digest, size)?);
+        project_tree_oid_with_io(tree, &mut memo, &mut read_tree, &mut compute_blob)
     }
 
     /// Project a snapshot and parent digests to its deterministic 40-hex Git commit OID.
@@ -1581,16 +1654,8 @@ impl CasMerkleStore {
         snapshot: &Snapshot,
         parent_oids: &[GitOid],
     ) -> Result<GitOid, D6StoreError> {
-        let mut cache = self
-            .oid_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(project_snapshot_oid(
-            &self.cas,
-            snapshot,
-            parent_oids,
-            &mut cache,
-        )?)
+        let tree_oid = self.project_tree_oid(&snapshot.tree)?;
+        Ok(git_commit_oid_of_tree_oid(tree_oid, snapshot, parent_oids)?)
     }
 
     /// Project any [`CommitObject`] (`V1` or `V2`) and ordered parent Git OIDs to
@@ -1685,9 +1750,29 @@ impl CasMerkleStore {
         base_tree: &Digest,
         mutations: &[TreeMutation],
     ) -> Result<Digest, D6StoreError> {
-        let next = self.cas.apply_tree_mutations(base_tree, mutations)?;
-        let _ = self.read_tree_arc(&next)?;
-        Ok(next)
+        self.apply_mutations_with_barrier(base_tree, mutations, WriteBarrier::Immediate)
+    }
+
+    /// Apply leaf mutations with durability deferred to an enclosing
+    /// [`Store::sync_store`] barrier (used inside D6 workspace publish paths).
+    pub(crate) fn apply_mutations_deferred(
+        &self,
+        base_tree: &Digest,
+        mutations: &[TreeMutation],
+    ) -> Result<Digest, D6StoreError> {
+        self.apply_mutations_with_barrier(base_tree, mutations, WriteBarrier::DeferredToSyncStore)
+    }
+
+    fn apply_mutations_with_barrier(
+        &self,
+        base_tree: &Digest,
+        mutations: &[TreeMutation],
+        barrier: WriteBarrier,
+    ) -> Result<Digest, D6StoreError> {
+        let mut read_tree = |digest: &Digest| self.read_tree_arc(digest);
+        let mut put_tree = |tree: &Tree| self.put_tree_cached_with_barrier(tree, barrier);
+        self.cas
+            .apply_tree_mutations_with_io(base_tree, mutations, &mut read_tree, &mut put_tree)
     }
 
     fn flatten_opt_tree(&self, tree: Option<&Digest>) -> Result<FlatTreeMap, D6StoreError> {
@@ -2033,7 +2118,9 @@ impl CasMerkleStore {
             parents: req.parents.to_vec(),
             commit_body: req.commit_body.to_vec(),
         };
-        let snapshot_id = self.cas.put_merkle_snapshot(&snapshot)?;
+        let snapshot_id = self
+            .cas
+            .put_merkle_snapshot_with_barrier(&snapshot, WriteBarrier::DeferredToSyncStore)?;
         let tree_git_oid = self.project_tree_oid(req.tree)?;
         let git_oid = self.project_snapshot_oid(&snapshot, &parent_oids)?;
 
@@ -2092,7 +2179,9 @@ impl CasMerkleStore {
             intent: req.intent.clone(),
             git_compat_body: req.git_compat_body.map(<[u8]>::to_vec),
         };
-        let commit_id = self.cas.put_commit_v2(&commit)?;
+        let commit_id = self
+            .cas
+            .put_commit_v2_with_barrier(&commit, WriteBarrier::DeferredToSyncStore)?;
         let tree_git_oid = self.project_tree_oid(req.tree)?;
         let git_oid = self.project_commit_object_oid(&CommitObject::V2(commit), &parent_oids)?;
 

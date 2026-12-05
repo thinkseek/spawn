@@ -80,8 +80,9 @@ pub use gc_fence::{
     PersistentGcReport, bind_gc_fence, verify_gc_fence,
 };
 pub use git_oid::{
-    GIT_POINTER_THRESHOLD, GitOid, GitOidCache, git_blob_oid_of_bytes, git_pointer_bytes,
-    project_blob_oid, project_snapshot_oid, project_tree_oid,
+    GIT_POINTER_THRESHOLD, GitOid, GitOidCache, GitOidMemo, git_blob_oid_of_bytes,
+    git_commit_oid_of_tree_oid, git_pointer_bytes, project_blob_oid, project_snapshot_oid,
+    project_tree_oid, project_tree_oid_with_io,
 };
 pub use journal::{JournalEntry, RefJournal};
 pub use manifest::{KEEP_SNAPSHOTS, KeepReport, Manifest, ManifestEntry, PROV_PIN_OWNER};
@@ -90,7 +91,7 @@ pub use merkle::{
 };
 pub use store::{
     CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, OnDamage, Publish, REFS_JOURNAL_LOCK,
-    RefsJournalLock, Store, is_valid_name, system_clock,
+    RefsJournalLock, Store, WriteBarrier, is_valid_name, system_clock,
 };
 pub use tree::{TREE_SKIP_REGISTRY, registry_sha256, scenarios_sha256, tree_sha256_v1};
 

@@ -213,11 +213,34 @@ pub enum OnDamage {
     Keep,
 }
 
+/// How CAS object/index writes establish crash durability before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteBarrier {
+    /// Fsync the staged file and parent shard directory before returning.
+    Immediate,
+    /// Defer `sync_all()` until [`Store::sync_store`] runs (for D6 batch paths
+    /// that unconditionally flush `sync_store()` before PG/journal publish).
+    DeferredToSyncStore,
+}
+
+#[cfg(not(target_os = "linux"))]
+const PENDING_SYNC_CAP: usize = 2_048;
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct PendingSyncs {
+    objects: Vec<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
 /// One spawn-cas root.
 pub struct Store {
     root: PathBuf,
     clock: Clock,
     created_shards: Box<[AtomicBool; 256]>,
+    pins_dir_ready: AtomicBool,
+    #[cfg(not(target_os = "linux"))]
+    pending_syncs: std::sync::Mutex<PendingSyncs>,
     /// Runs in GC right after the pins were read (tests of the pin race).
     #[cfg(test)]
     pub(crate) after_pinned: Option<Box<dyn Fn() + Send + Sync>>,
@@ -258,6 +281,9 @@ impl Store {
             root,
             clock: system_clock(),
             created_shards: new_shard_flags(),
+            pins_dir_ready: AtomicBool::new(true),
+            #[cfg(not(target_os = "linux"))]
+            pending_syncs: std::sync::Mutex::new(PendingSyncs::default()),
             #[cfg(test)]
             after_pinned: None,
         })
@@ -329,9 +355,67 @@ impl Store {
             || fs::symlink_metadata(self.chunk_index_path(digest)).is_ok_and(|meta| meta.is_file())
     }
 
+    #[cfg(target_os = "linux")]
+    fn record_deferred_sync(&self, _target: &Path) -> Result<(), CasError> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn record_deferred_sync(&self, target: &Path) -> Result<(), CasError> {
+        let overflow = {
+            let mut guard = self
+                .pending_syncs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.objects.push(target.to_path_buf());
+            if let Some(parent) = target.parent() {
+                guard.dirs.insert(parent.to_path_buf());
+            }
+            if guard.objects.len() >= PENDING_SYNC_CAP || guard.dirs.len() >= 256 {
+                Some(std::mem::take(&mut *guard))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = overflow {
+            Self::flush_sync_batch(batch)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn flush_sync_batch(batch: PendingSyncs) -> Result<(), CasError> {
+        for obj in batch.objects {
+            match open_nofollow(&obj) {
+                Ok(file) => file.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for dir_path in batch.dirs {
+            match open_nofollow(&dir_path) {
+                Ok(dir) => dir.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Flush buffered object and index writes in this store's filesystem before
     /// publishing root references to PostgreSQL (D6 Phase 0 durability barrier).
     pub fn sync_store(&self) -> Result<(), CasError> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let batch = {
+                let mut guard = self
+                    .pending_syncs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            Self::flush_sync_batch(batch)?;
+        }
         let dir = open_nofollow(&self.root)?;
         #[cfg(target_os = "linux")]
         {
@@ -670,6 +754,25 @@ impl Store {
         bytes: &[u8],
         digest: &Digest,
     ) -> Result<(PathBuf, bool), CasError> {
+        self.put_or_repair_hashed_bytes_with_barrier(
+            namespace,
+            bytes,
+            digest,
+            WriteBarrier::Immediate,
+        )
+    }
+
+    /// [`Self::put_or_repair_bytes`] for pre-hashed bytes with caller-selected
+    /// [`WriteBarrier`], avoiding per-object double `fsync()` when batched before
+    /// [`Store::sync_store`] and bypassing `.repair.lock` on uncontended new
+    /// installs via `hard_link`.
+    pub fn put_or_repair_hashed_bytes_with_barrier(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+        digest: &Digest,
+        barrier: WriteBarrier,
+    ) -> Result<(PathBuf, bool), CasError> {
         check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
         let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
@@ -677,26 +780,29 @@ impl Store {
         let max_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         // Fast-path dedup: an existing, verified immutable object needs neither
         // repair lock nor temp staging (unlocked probe sits under `_gc_guard`).
-        if self
-            .read_with_bounded(digest, OnDamage::Keep, max_len)
-            .is_ok()
-            && self.has(digest)
-        {
+        let initial_probe = self.read_with_bounded(digest, OnDamage::Keep, max_len);
+        if initial_probe.is_ok() {
             if persistent {
                 self.refresh_file_mtime(&target)?;
             }
             self.touch(namespace, digest)?;
             return Ok((target, false));
         }
+        let missing_on_probe = matches!(initial_probe, Err(ref error) if error.is_not_found());
 
-        // Stage and fsync outside `.repair.lock` so concurrent writers do not
-        // serialize on temp writes/fsync before atomic install.
+        // Stage (and fsync when Immediate) outside `.repair.lock` so concurrent
+        // writers do not serialize before atomic install.
         let (mut file, staged) = self.temp_file("repair")?;
         let now = self.now();
         let write_result = file
             .write_all(bytes)
             .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if barrier == WriteBarrier::Immediate {
+                    file.sync_all()?;
+                }
+                Ok(())
+            })
             .and_then(|()| {
                 if persistent {
                     file.set_times(fs::FileTimes::new().set_accessed(now).set_modified(now))?;
@@ -714,10 +820,27 @@ impl Store {
             return Err(error);
         }
 
-        // The repair lock serializes this probe-and-rename critical section
-        // against damage-driven `read_with(OnDamage::Remove)` unlinks
-        // (PR#399 R5 P1-2). The probe itself uses `OnDamage::Keep`, so it
-        // never re-enters the lock.
+        // Fast-path install for absent objects: `hard_link` succeeds only when
+        // no entry exists yet, avoiding global `.repair.lock` and a second probe
+        // while staying race-safe against `OnDamage::Remove` inode checks.
+        if missing_on_probe {
+            match self.try_hardlink_into_object(&staged, digest, &target) {
+                Ok(()) => {
+                    let _ = remove_missing_ok(&staged);
+                    self.finish_object_write_barrier(barrier, &target)?;
+                    self.touch(namespace, digest)?;
+                    return Ok((target, true));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    let _ = remove_missing_ok(&staged);
+                    return Err(error.into());
+                }
+            }
+        }
+
+        // Repair or raced path under `.repair.lock`: serialize against
+        // `OnDamage::Remove` unlinks and replace atomically via `rename`.
         let _repair_lock = match self.lock_object_repair() {
             Ok(guard) => guard,
             Err(error) => {
@@ -728,7 +851,6 @@ impl Store {
         if self
             .read_with_bounded(digest, OnDamage::Keep, max_len)
             .is_ok()
-            && self.has(digest)
         {
             remove_missing_ok(&staged)?;
             if persistent {
@@ -737,19 +859,48 @@ impl Store {
             self.touch(namespace, digest)?;
             return Ok((target, false));
         }
-        // Atomic install under the repair lock: any stale Remove reader is
-        // either still hashing its old inode (and will identity-guard its
-        // unlink) or is blocked on this lock until the rename lands.
         if let Err(error) = self.rename_into_object(&staged, digest, &target) {
             let _ = remove_missing_ok(&staged);
             return Err(error);
         }
-        if let Some(parent) = target.parent() {
-            let dir = open_nofollow(parent)?;
-            dir.sync_all()?;
-        }
+        self.finish_object_write_barrier(barrier, &target)?;
         self.touch(namespace, digest)?;
         Ok((target, true))
+    }
+
+    fn finish_object_write_barrier(
+        &self,
+        barrier: WriteBarrier,
+        target: &Path,
+    ) -> Result<(), CasError> {
+        match barrier {
+            WriteBarrier::Immediate => {
+                if let Some(parent) = target.parent() {
+                    let dir = open_nofollow(parent)?;
+                    dir.sync_all()?;
+                }
+                Ok(())
+            }
+            WriteBarrier::DeferredToSyncStore => self.record_deferred_sync(target),
+        }
+    }
+
+    fn try_hardlink_into_object(
+        &self,
+        staged: &Path,
+        digest: &Digest,
+        target: &Path,
+    ) -> io::Result<()> {
+        match fs::hard_link(staged, target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Err(dir_err) = self.force_object_dir(digest) {
+                    return Err(io::Error::from(dir_err));
+                }
+                fs::hard_link(staged, target)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Name the object `verified` from `staged`, the file `file` is open
@@ -838,47 +989,34 @@ impl Store {
     /// Refresh an immutable regular file's access/modification timestamps to
     /// [`Store::now`], refusing symlinks and special files.
     pub(crate) fn refresh_file_mtime(&self, path: &Path) -> Result<(), CasError> {
-        let file = open_nofollow(path).map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                CasError::NotPlain(path.to_path_buf())
-            } else {
-                error.into()
-            }
-        })?;
-        if !file.metadata()?.is_file() {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() {
             return Err(CasError::NotPlain(path.to_path_buf()));
         }
-        let now = self.now();
-        let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
-        match file.set_times(times) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                let elapsed = now
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
-                let nsec = i64::from(elapsed.subsec_nanos());
-                let ts = rustix::fs::Timestamps {
-                    last_access: rustix::fs::Timespec {
-                        tv_sec: secs,
-                        tv_nsec: nsec,
-                    },
-                    last_modification: rustix::fs::Timespec {
-                        tv_sec: secs,
-                        tv_nsec: nsec,
-                    },
-                };
-                rustix::fs::utimensat(
-                    rustix::fs::CWD,
-                    path,
-                    &ts,
-                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-                )
-                .map_err(io::Error::from)?;
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        }
+        let elapsed = self
+            .now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+        let nsec = i64::from(elapsed.subsec_nanos());
+        let ts = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: secs,
+                tv_nsec: nsec,
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: secs,
+                tv_nsec: nsec,
+            },
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &ts,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(io::Error::from)?;
+        Ok(())
     }
 
     /// Read a file safely from `path` without following symlinks and verifying
@@ -1041,16 +1179,28 @@ impl Store {
 
     fn open_gc_lock(&self) -> Result<fs::File, CasError> {
         let pins = self.root.join("pins");
-        plain_dir(&pins)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
+        if !self.pins_dir_ready.load(Ordering::Acquire) {
+            plain_dir(&pins)?;
+            self.pins_dir_ready.store(true, Ordering::Release);
+        }
+        let lock_path = pins.join(GC_LOCK);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(pins.join(GC_LOCK))?;
-        Ok(file)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        match opts.open(&lock_path) {
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.pins_dir_ready.store(false, Ordering::Release);
+                plain_dir(&pins)?;
+                self.pins_dir_ready.store(true, Ordering::Release);
+                Ok(opts.open(&lock_path)?)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The exclusive side of the pin/GC lock: held by [`Store::pin`] and
@@ -1360,5 +1510,109 @@ fn claim(root: &Path) -> Result<(), CasError> {
         Ok(())
     } else {
         Err(CasError::NotCas(root.to_path_buf()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ScratchStore(PathBuf);
+
+    impl ScratchStore {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "spawn-cas-store-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn deferred_write_barrier_syncs_and_repairs_corrupt_target() {
+        let scratch = ScratchStore::new("deferred-barrier");
+        let store = Store::open(scratch.path()).expect("open");
+
+        let payload = b"wave3 deferred barrier payload";
+        let digest = crate::sha256_of(payload);
+        let (path, stored) = store
+            .put_or_repair_hashed_bytes_with_barrier(
+                crate::NS_BLOB,
+                payload,
+                &digest,
+                WriteBarrier::DeferredToSyncStore,
+            )
+            .expect("deferred write");
+        assert!(stored);
+        assert_eq!(store.read(&digest).expect("read deferred"), payload);
+
+        store.sync_store().expect("sync_store");
+        assert_eq!(store.read(&digest).expect("read after sync"), payload);
+
+        // Corrupt target on disk and verify repair path replaces it atomically.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("writable");
+        fs::write(&path, b"corrupt-bytes").expect("overwrite corrupt");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("readonly");
+
+        let (_, repaired) = store
+            .put_or_repair_hashed_bytes_with_barrier(
+                crate::NS_BLOB,
+                payload,
+                &digest,
+                WriteBarrier::DeferredToSyncStore,
+            )
+            .expect("repair corrupt object");
+        assert!(repaired);
+        store.sync_store().expect("sync_store after repair");
+        assert_eq!(store.read(&digest).expect("read repaired"), payload);
+    }
+
+    #[test]
+    fn refresh_file_mtime_updates_readonly_file_and_refuses_symlink() {
+        let scratch = ScratchStore::new("mtime-0444");
+        let fixed = std::sync::Arc::new(|| {
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+        });
+        let store = Store::open(scratch.path()).expect("open").with_clock(fixed);
+        let payload = b"readonly mtime payload";
+        let digest = crate::sha256_of(payload);
+        let (target, _) = store
+            .put_or_repair_hashed_bytes_with_barrier(
+                crate::NS_BLOB,
+                payload,
+                &digest,
+                WriteBarrier::Immediate,
+            )
+            .expect("write");
+        store.refresh_file_mtime(&target).expect("refresh 0444");
+        let mtime = fs::symlink_metadata(&target)
+            .expect("meta")
+            .modified()
+            .expect("modified");
+        assert_eq!(
+            mtime,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+        );
+
+        let link = scratch.path().join("tmp/sym");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(matches!(
+            store.refresh_file_mtime(&link),
+            Err(CasError::NotPlain(_))
+        ));
     }
 }

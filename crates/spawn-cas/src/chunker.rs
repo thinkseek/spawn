@@ -270,6 +270,16 @@ impl Store {
         namespace: &str,
         hashed: &crate::digest::HashedBytes<'_>,
     ) -> Result<(Digest, u64), CasError> {
+        self.put_small_hashed_bytes_with_barrier(namespace, hashed, crate::WriteBarrier::Immediate)
+    }
+
+    /// [`Self::put_small_hashed_bytes`] with caller-selected crash-durability barrier.
+    pub fn put_small_hashed_bytes_with_barrier(
+        &self,
+        namespace: &str,
+        hashed: &crate::digest::HashedBytes<'_>,
+        barrier: crate::WriteBarrier,
+    ) -> Result<(Digest, u64), CasError> {
         let bytes = hashed.bytes();
         let digest = hashed.digest();
         if bytes.len() > CHUNK_MAX {
@@ -279,7 +289,7 @@ impl Store {
                 max: CHUNK_MAX,
             });
         }
-        self.put_or_repair_hashed_bytes(namespace, bytes, digest)?;
+        self.put_or_repair_hashed_bytes_with_barrier(namespace, bytes, digest, barrier)?;
         let size = u64::try_from(bytes.len()).map_err(|_| bad_format("blob size overflow"))?;
         Ok((digest.clone(), size))
     }

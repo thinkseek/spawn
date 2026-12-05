@@ -15,7 +15,7 @@ use super::tokens::{
     Body, HOLDER, Kind, SEGMENT_KEYWORDS, attribute_holder, attributes_unvisited, budget, group,
     hollow_braces, hollow_lists, ident, ident_is, item_kind, leading_attributes,
     movable_attributes, predicates_holder, punct_is, segment_cut, split, stream_of,
-    strip_macro_bodies, token_count, wrapped,
+    strip_macro_bodies, wrapped,
 };
 use super::{MAX_SYN_TOKENS, WRAPPER_TOKENS};
 
@@ -63,7 +63,7 @@ impl Reader {
         }
         if pending.len() == 1 {
             let unit = pending[0];
-            if !self.parse_chunk(stream_of(unit), body) {
+            if !self.parse_chunk_tokens(unit, body) {
                 self.walk(unit, body);
             }
             pending.clear();
@@ -75,7 +75,7 @@ impl Reader {
             .collect();
         if !self.parse_chunk(chunk, body) {
             for unit in pending.iter() {
-                if !self.parse_chunk(stream_of(unit), body) {
+                if !self.parse_chunk_tokens(unit, body) {
                     self.walk(unit, body);
                 }
             }
@@ -83,7 +83,21 @@ impl Reader {
         pending.clear();
     }
 
-    /// The one way tokens reach `syn`. `stream` is handed over with every
+    fn parse_chunk_tokens(&mut self, unit: &[TokenTree], body: Body) -> bool {
+        if body == Body::Module {
+            return self
+                .parse_tokens_with(unit, |collector, file: &syn::File| {
+                    for item in &file.items {
+                        collector.visit_item(item);
+                    }
+                    Some(())
+                })
+                .is_some();
+        }
+        self.parse_chunk(stream_of(unit), body)
+    }
+
+    /// The one way tokens reach `syn`. `tokens` is handed over with every
     /// macro call's body emptied, so `syn` reads exactly the tokens counted
     /// here, and is refused (`None`, nothing visited) past
     /// `MAX_SYN_TOKENS + WRAPPER_TOKENS`; `None` too when `syn` refuses it
@@ -97,10 +111,17 @@ impl Reader {
         visit: impl FnOnce(&mut Collector, &T) -> Option<R>,
     ) -> Option<R> {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        self.parse_tokens_with(&tokens, visit)
+    }
+
+    fn parse_tokens_with<T: syn::parse::Parse, R>(
+        &mut self,
+        tokens: &[TokenTree],
+        visit: impl FnOnce(&mut Collector, &T) -> Option<R>,
+    ) -> Option<R> {
         let mut bodies = BTreeMap::new();
         let mut in_attributes = BTreeSet::new();
-        let stripped = strip_macro_bodies(&tokens, &mut bodies, false, &mut in_attributes);
-        let count = token_count(&stripped);
+        let (stripped, count) = strip_macro_bodies(tokens, &mut bodies, false, &mut in_attributes);
         if count > MAX_SYN_TOKENS + WRAPPER_TOKENS {
             return None;
         }

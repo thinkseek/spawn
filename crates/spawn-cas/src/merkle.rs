@@ -535,9 +535,18 @@ fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
 impl Store {
     /// Store a canonical `spawn-tree-v1` node in [`NS_TREE`], returning its SHA-256 digest.
     pub fn put_tree(&self, tree: &Tree) -> Result<Digest, CasError> {
+        self.put_tree_with_barrier(tree, crate::WriteBarrier::Immediate)
+    }
+
+    /// [`Self::put_tree`] with caller-selected crash-durability barrier.
+    pub fn put_tree_with_barrier(
+        &self,
+        tree: &Tree,
+        barrier: crate::WriteBarrier,
+    ) -> Result<Digest, CasError> {
         let bytes = tree.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, &bytes, &digest, barrier)?;
         Ok(digest)
     }
 
@@ -560,9 +569,18 @@ impl Store {
     /// Store a canonical `spawn-snapshot-v1` commit envelope in [`NS_TREE`],
     /// returning its SHA-256 digest.
     pub fn put_merkle_snapshot(&self, snapshot: &Snapshot) -> Result<Digest, CasError> {
+        self.put_merkle_snapshot_with_barrier(snapshot, crate::WriteBarrier::Immediate)
+    }
+
+    /// [`Self::put_merkle_snapshot`] with caller-selected crash-durability barrier.
+    pub fn put_merkle_snapshot_with_barrier(
+        &self,
+        snapshot: &Snapshot,
+        barrier: crate::WriteBarrier,
+    ) -> Result<Digest, CasError> {
         let bytes = snapshot.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, &bytes, &digest, barrier)?;
         Ok(digest)
     }
 
@@ -588,10 +606,25 @@ impl Store {
         base_tree: &Digest,
         mutations: &[TreeMutation],
     ) -> Result<Digest, CasError> {
+        let mut read_tree = |digest: &Digest| self.read_tree(digest).map(std::sync::Arc::new);
+        let mut put_tree = |tree: &Tree| self.put_tree(tree);
+        self.apply_tree_mutations_with_io(base_tree, mutations, &mut read_tree, &mut put_tree)
+    }
+
+    /// Apply path-level mutations using caller-provided tree read/put callbacks
+    /// so higher-level caches (`Arc<Tree>`) and deferred barriers integrate
+    /// without re-reading or re-decoding unchanged parent nodes from disk.
+    pub fn apply_tree_mutations_with_io<E: From<CasError>>(
+        &self,
+        base_tree: &Digest,
+        mutations: &[TreeMutation],
+        read_tree: &mut impl FnMut(&Digest) -> Result<std::sync::Arc<Tree>, E>,
+        put_tree: &mut impl FnMut(&Tree) -> Result<Digest, E>,
+    ) -> Result<Digest, E> {
         validate_mutations(mutations)?;
         if mutations.is_empty() {
             if *base_tree == empty_tree_digest() && !self.has(base_tree) {
-                return self.put_empty_tree();
+                return put_tree(&Tree::default());
             }
             return Ok(base_tree.clone());
         }
@@ -613,23 +646,23 @@ impl Store {
                 TreeMutation::Remove { path } => (path.as_slice(), None),
             })
             .collect();
-        match self.mutate_subtree(initial.as_ref(), &items)? {
+        match Self::mutate_subtree_with_io(initial.as_ref(), &items, read_tree, put_tree)? {
             Some(digest) => Ok(digest),
-            None => self.put_empty_tree(),
+            None => put_tree(&Tree::default()),
         }
     }
 
-    fn mutate_subtree(
-        &self,
+    fn mutate_subtree_with_io<E: From<CasError>>(
         current_digest: Option<&Digest>,
         ops: &[MutationOp<'_>],
-    ) -> Result<Option<Digest>, CasError> {
+        read_tree: &mut impl FnMut(&Digest) -> Result<std::sync::Arc<Tree>, E>,
+        put_tree: &mut impl FnMut(&Tree) -> Result<Digest, E>,
+    ) -> Result<Option<Digest>, E> {
         let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match current_digest {
-            Some(digest) => self
-                .read_tree(digest)?
+            Some(digest) => read_tree(digest)?
                 .entries
-                .into_iter()
-                .map(|entry| (entry.name.clone(), entry))
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.clone()))
                 .collect(),
             None => BTreeMap::new(),
         };
@@ -675,16 +708,21 @@ impl Store {
                         // while nested removes under a missing/non-dir path are safe no-ops.
                         let has_insert = child_ops.iter().any(|(_, payload)| payload.is_some());
                         if has_insert {
-                            return Err(CasError::BadFormat(
+                            return Err(E::from(CasError::BadFormat(
                                 "cannot descend into non-directory entry without removing it",
-                            ));
+                            )));
                         }
                         None
                     }
                     None => None,
                 };
                 if child_base.is_some() || child_ops.iter().any(|(_, payload)| payload.is_some()) {
-                    match self.mutate_subtree(child_base.as_ref(), &child_ops)? {
+                    match Self::mutate_subtree_with_io(
+                        child_base.as_ref(),
+                        &child_ops,
+                        read_tree,
+                        put_tree,
+                    )? {
                         Some(new_child) => {
                             entries.insert(name.to_vec(), TreeEntry::dir(name, &new_child));
                         }
@@ -713,7 +751,7 @@ impl Store {
         let tree = Tree {
             entries: entries.into_values().collect(),
         };
-        let digest = self.put_tree(&tree)?;
+        let digest = put_tree(&tree)?;
         Ok(Some(digest))
     }
 }

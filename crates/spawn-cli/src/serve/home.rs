@@ -56,7 +56,7 @@ mod missions;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -341,6 +341,49 @@ pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
     Ok(answer)
 }
 
+fn cached_answer() -> Option<Arc<super::answers::Answer>> {
+    let guard = ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .map(|(_, answer)| Arc::clone(answer))
+}
+
+/// `GET /api/home` as a shared, pre-serialized and pre-ETagged HTTP answer.
+pub(super) fn home_answer(freshness: super::Freshness) -> Arc<super::answers::Answer> {
+    if cfg!(test) {
+        return Arc::new(super::answers::answer(
+            "/api/home",
+            compute(freshness),
+            super::BAD_REQUEST,
+        ));
+    }
+    if let Some(answer) = cached_answer() {
+        return answer;
+    }
+    {
+        let mut active = HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active {
+            active = HOME_FLIGHT
+                .1
+                .wait(active)
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(answer) = cached_answer() {
+                return answer;
+            }
+        }
+        *active = true;
+    }
+    let _guard = HomeFlightReset;
+    let built = super::answers::answer("/api/home", compute(freshness), super::BAD_REQUEST);
+    let answer = Arc::new(built);
+    if answer.status == 200 {
+        *ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Instant::now(), Arc::clone(&answer)));
+    }
+    answer
+}
+
 fn compute(freshness: super::Freshness) -> Result<Value, String> {
     let inputs = read(freshness)?;
     serde_json::to_value(build(&inputs)).map_err(super::err)
@@ -371,6 +414,7 @@ impl TtlCache {
 }
 
 static CACHE: Mutex<TtlCache> = Mutex::new(TtlCache::new(CACHE_TTL));
+static ANSWER_CACHE: Mutex<Option<(Instant, Arc<super::answers::Answer>)>> = Mutex::new(None);
 
 /// Every read, in turn: each opens the reader's one connection again (the
 /// pooled slot is parked between them), so no two are held at once.
