@@ -215,8 +215,8 @@ fn resolve_build_sha(runtime_env: Option<&str>, compiled: Option<&str>) -> Optio
 static COMPILED_BUILD_SHA: OnceLock<&'static str> = OnceLock::new();
 
 fn register_compiled_build_sha_in(cell: &OnceLock<&'static str>, sha: Option<&'static str>) {
-    if let Some(trimmed) = sha.map(str::trim).filter(|value| !value.is_empty()) {
-        let _ = cell.set(trimmed);
+    if let Some(value) = sha {
+        let _ = cell.set(value);
     }
 }
 
@@ -226,11 +226,19 @@ fn register_compiled_build_sha_in(cell: &OnceLock<&'static str>, sha: Option<&'s
 /// Keeping `option_env!("SPAWN_BUILD_SHA")` in the leaf binaries (`spawn-cli`
 /// and `spawn-node-gateway`) rather than inside `spawn-core` prevents a new
 /// release commit's build stamp from invalidating all workspace library crates
-/// on warm release builds. Only the first non-blank registration takes effect;
-/// a non-blank runtime `SPAWN_BUILD_SHA` environment variable still overrides
-/// the registered value in [`build_sha`].
+/// on warm release builds. Only the first `Some` registration takes effect;
+/// [`compiled_build_sha`] returns the raw registered string, while
+/// [`build_sha`] trims/bounds it and lets a non-blank runtime
+/// `SPAWN_BUILD_SHA` environment variable override it.
 pub fn register_compiled_build_sha(sha: Option<&'static str>) {
     register_compiled_build_sha_in(&COMPILED_BUILD_SHA, sha);
+}
+
+/// The raw compile-time `SPAWN_BUILD_SHA` registered at startup by the leaf
+/// binary, without runtime environment override or trimming.
+#[must_use]
+pub fn compiled_build_sha() -> Option<&'static str> {
+    COMPILED_BUILD_SHA.get().copied()
 }
 
 /// The build SHA attributed to captured errors.
@@ -256,8 +264,7 @@ pub fn register_compiled_build_sha(sha: Option<&'static str>) {
 #[allow(clippy::disallowed_methods)]
 pub fn build_sha() -> Option<String> {
     let runtime_env = std::env::var(ENV_BUILD_SHA).ok();
-    let compiled = COMPILED_BUILD_SHA.get().copied();
-    resolve_build_sha(runtime_env.as_deref(), compiled)
+    resolve_build_sha(runtime_env.as_deref(), compiled_build_sha())
 }
 
 /// Keep at most `max` Unicode characters of `text`.
@@ -2273,16 +2280,14 @@ mod tests {
     }
 
     #[test]
-    fn register_compiled_build_sha_ignores_blank_and_keeps_first_value() {
+    fn register_compiled_build_sha_keeps_first_raw_value_and_resolve_trims_it() {
         let cell = OnceLock::new();
         register_compiled_build_sha_in(&cell, None);
         assert_eq!(cell.get().copied(), None);
-        register_compiled_build_sha_in(&cell, Some("   "));
-        assert_eq!(cell.get().copied(), None);
         register_compiled_build_sha_in(&cell, Some("  deadbeef1234  "));
-        assert_eq!(cell.get().copied(), Some("deadbeef1234"));
+        assert_eq!(cell.get().copied(), Some("  deadbeef1234  "));
         register_compiled_build_sha_in(&cell, Some("cafebabe5678"));
-        assert_eq!(cell.get().copied(), Some("deadbeef1234"));
+        assert_eq!(cell.get().copied(), Some("  deadbeef1234  "));
         assert_eq!(
             resolve_build_sha(None, cell.get().copied()),
             Some("deadbeef1234".to_owned())
@@ -2291,6 +2296,9 @@ mod tests {
             resolve_build_sha(Some("runtime999999"), cell.get().copied()),
             Some("runtime999999".to_owned())
         );
+        let blank_cell = OnceLock::new();
+        register_compiled_build_sha_in(&blank_cell, Some("   "));
+        assert_eq!(resolve_build_sha(None, blank_cell.get().copied()), None);
     }
 
     #[test]

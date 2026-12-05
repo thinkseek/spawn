@@ -18,28 +18,37 @@
 #   --spawn-bin <path>         Optional host `spawn` binary for feature snapshots when
 #                              cross-compiling without the host target in --targets
 #   --jobs <N>                 Total cargo parallelism split across concurrent targets
-#   --offline                  Pass --offline to cargo and pnpm (fail closed on missing cache)
+#   --offline                  Pass --offline to cargo and web-install.sh (fail closed)
 #   --no-proxy                 Unset proxy env vars for git fetch and gh calls
-#   --publish                  Create GitHub release via `gh release create` and verify SHA256SUMS
+#   --publish                  Create GitHub release via `gh release create` and verify
+#                              tag commit binding + published SHA256SUMS
 #   --repo <owner/name>        GitHub repository for --publish (default: inferred from origin)
 #   --notes <text>             Release notes for --publish
 #   --dry-run                  Validate inputs and print plan without building or publishing
 #   -h, --help                 Show this help
 #
 # Architecture & invariants:
+#   - Linux hosts only; passes explicit `--target <triple>` and verifies ELF64
+#     architecture headers (`EM_X86_64` / `EM_AARCH64`) on every staged binary.
 #   - Uses a dedicated flock-locked cache directory NEVER shared with CI, PR-verify,
-#     gate, or developer target directories.
+#     gate, or developer target directories; lock FDs are closed before spawning any
+#     subprocess and active background workers are reaped on exit/signal.
 #   - Checks out the exact pinned commit in a fixed-path clean worktree (`<cache-dir>/repo`)
 #     with `git checkout --force --detach` + `git clean -fdx` so untouched files keep
 #     their exact canonical paths and mtimes (maximizing Cargo/incremental reuse while
 #     guaranteeing zero untracked wild files for `spawn features scan`).
+#   - Strips publishing/cloud credentials from build subprocesses and installs frontend
+#     dependencies exclusively through `scripts/web-install.sh --strict=web`.
 #   - Builds all requested Rust targets (`linux/x86_64`, `linux/aarch64`) AND the web UI
-#     (skipped in 0s on `HEAD:web` tree-hash hit) concurrently in parallel.
-#   - Stages artifacts and verifies every schema, cross-artifact binding, and SHA256SUMS
-#     entry through `scripts/fleet-build-manifest.sh --mode control-plane`.
+#     (skipped on `HEAD:web` tree-hash hit while always running `liveTopics.test.ts`)
+#     concurrently in parallel.
+#   - Stages into a run-private directory through `scripts/fleet-build-manifest.sh
+#     --mode control-plane --scanned-at-ms <commit-ms>`, validates every tarball against
+#     the `deploy/self-upgrade.sh` member contract, publishes strictly from the private
+#     staging directory, and promotes into `--out-dir` under a dedicated output lock.
 #   - Preserves the exact 8-asset `linux/x86_64` GitHub release layout expected by
 #     `deploy/self-upgrade.sh`, and when `linux/aarch64` is included alongside `x86_64`,
-#     also emits a deterministic `spawn-linux-aarch64.tar.gz` + `SHA256SUMS.aarch64`.
+#     also emits deterministic `spawn-linux-aarch64.tar.gz` + `SHA256SUMS.aarch64`.
 #   - Zero secrets printed; zero Co-Authored-By/AI trailers; zero test-only env vars.
 #
 # Exit codes:
@@ -63,6 +72,10 @@ usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'
 
 now_ms() {
   python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+redact_url() {
+  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1<redacted>@#g'
 }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -117,6 +130,9 @@ if [ -n "$jobs" ]; then
   [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die_usage "--jobs must be a positive integer, got '$jobs'"
 fi
 
+host_os=$(uname -s)
+[ "$host_os" = "Linux" ] || die "release-spawn requires a Linux host to build Linux release artifacts (got $host_os)"
+
 host_arch_raw=$(uname -m)
 case "$host_arch_raw" in
   x86_64 | amd64)
@@ -155,13 +171,23 @@ if [ -n "$tag" ]; then
   [[ "$tag" != */* ]] || die_usage "invalid --tag '$tag'"
 fi
 
-run_net() {
-  if [ "$no_proxy" -eq 1 ]; then
-    env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy "$@"
-  else
-    "$@"
-  fi
-}
+# Reject credential-bearing source URLs before touching git or printing logs.
+source_is_local=0
+if [ -d "$source_repo" ]; then
+  source_repo=$(cd -- "$source_repo" && pwd -P)
+  source_is_local=1
+else
+  case "$source_repo" in
+    *://*)
+      authority=${source_repo#*://}
+      authority=${authority%%/*}
+      case "$authority" in
+        *@*) die "--source-repo URL must not contain credentials/userinfo" ;;
+      esac
+      ;;
+  esac
+fi
+source_repo_safe=$(redact_url "$source_repo")
 
 if command -v sha256sum >/dev/null 2>&1; then
   sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
@@ -196,7 +222,7 @@ detect_cores() {
 if [ -z "$jobs" ]; then
   avail_cores=$(detect_cores)
   # Cap default jobs at 96 so massive 192-core hosts avoid diminishing returns
-  # while still saturating parallel dual-arch codegen.
+  # while saturating parallel dual-arch codegen.
   if [ "$avail_cores" -gt 96 ]; then
     jobs=96
   else
@@ -206,31 +232,48 @@ fi
 jobs_per_target=$((jobs / ${#targets[@]}))
 [ "$jobs_per_target" -ge 1 ] || jobs_per_target=1
 
-# Resolve cache_dir to an absolute path and guard against placing cache inside source repo.
 mkdir -p -- "$cache_dir"
 cache_dir=$(cd -- "$cache_dir" && pwd -P)
-if [ -d "$source_repo" ]; then
-  abs_source=$(cd -- "$source_repo" && pwd -P)
+if [ "$source_is_local" -eq 1 ]; then
   case "$cache_dir/" in
-    "$abs_source/"*)
-      die "--cache-dir ($cache_dir) must not live inside --source-repo ($abs_source)"
+    "$source_repo/"*)
+      die "--cache-dir ($cache_dir) must not live inside --source-repo ($source_repo)"
       ;;
   esac
 fi
 
 LOCK_FD=9
+OUT_LOCK_FD=8
 LOCK_FALLBACK_DIR=""
+OUT_LOCK_FALLBACK_DIR=""
 SCRATCH_DIRS=()
+ACTIVE_BG_PIDS=()
+
 cleanup() {
-  local d
+  local pid d
+  for pid in "${ACTIVE_BG_PIDS[@]}"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "${ACTIVE_BG_PIDS[@]}"; do
+    if [ -n "$pid" ]; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   for d in "${SCRATCH_DIRS[@]}"; do
     [ -z "$d" ] || rmtree "$d"
   done
+  if [ -n "$OUT_LOCK_FALLBACK_DIR" ] && [ -d "$OUT_LOCK_FALLBACK_DIR" ]; then
+    rmdir "$OUT_LOCK_FALLBACK_DIR" 2>/dev/null || true
+  fi
   if [ -n "$LOCK_FALLBACK_DIR" ] && [ -d "$LOCK_FALLBACK_DIR" ]; then
     rmdir "$LOCK_FALLBACK_DIR" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 acquire_cache_lock() {
   if command -v flock >/dev/null 2>&1; then
@@ -246,6 +289,58 @@ acquire_cache_lock() {
     done
     LOCK_FALLBACK_DIR=$lock_d
   fi
+}
+
+acquire_out_lock() {
+  local dir=$1
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$dir/.release-out.lock"
+    flock -x "$OUT_LOCK_FD" || die "could not acquire exclusive lock on $dir/.release-out.lock"
+  else
+    local lock_d="$dir/.release-out.lock.d"
+    local waited=0
+    while ! mkdir "$lock_d" 2>/dev/null; do
+      sleep 1
+      waited=$((waited + 1))
+      [ "$waited" -lt 600 ] || die "timed out waiting for lock $lock_d"
+    done
+    OUT_LOCK_FALLBACK_DIR=$lock_d
+  fi
+}
+
+release_out_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>&- 2>/dev/null || true
+  elif [ -n "$OUT_LOCK_FALLBACK_DIR" ] && [ -d "$OUT_LOCK_FALLBACK_DIR" ]; then
+    rmdir "$OUT_LOCK_FALLBACK_DIR" 2>/dev/null || true
+    OUT_LOCK_FALLBACK_DIR=""
+  fi
+}
+
+# Execute external commands without leaking the parent's flock file descriptors.
+run_unlocked() {
+  (
+    exec 8>&- 9>&- 2>/dev/null || true
+    "$@"
+  )
+}
+
+run_net() {
+  if [ "$no_proxy" -eq 1 ]; then
+    run_unlocked env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy "$@"
+  else
+    run_unlocked "$@"
+  fi
+}
+
+# Strip publish/cloud/database secrets from build subprocesses (cargo, node, pnpm, vite).
+run_build_env() {
+  run_unlocked env \
+    -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_PAT \
+    -u NPM_TOKEN -u NODE_AUTH_TOKEN \
+    -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+    -u SPAWN_DATABASE_URL -u DATABASE_URL \
+    "$@"
 }
 
 rust_triple_for() {
@@ -264,10 +359,9 @@ arch_slug_for() {
   esac
 }
 
-# Resolve bundled rust-lld for native builds if available under rustc sysroot.
 detect_bundled_lld_dir() {
   local sysroot lld_dir
-  sysroot=$(rustc --print sysroot 2>/dev/null) || return 1
+  sysroot=$(run_build_env rustc --print sysroot 2>/dev/null) || return 1
   lld_dir="$sysroot/lib/rustlib/$host_triple/bin/gcc-ld"
   if [ -x "$lld_dir/ld.lld" ]; then
     printf '%s' "$lld_dir"
@@ -277,7 +371,6 @@ detect_bundled_lld_dir() {
 }
 
 resolve_aarch64_cross_tools() {
-  # Outputs three NUL-free lines: CC, AR, LINKER
   local cc_bin="${CC_aarch64_unknown_linux_gnu:-}"
   local ar_bin="${AR_aarch64_unknown_linux_gnu:-}"
   local ld_bin="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}"
@@ -307,11 +400,11 @@ resolve_aarch64_cross_tools() {
 check_target_toolchain() {
   local target=$1 triple sysroot
   triple=$(rust_triple_for "$target")
+  sysroot=$(run_build_env rustc --print sysroot 2>/dev/null) || die "rustc --print sysroot failed"
+  if [ ! -d "$sysroot/lib/rustlib/$triple/lib" ]; then
+    die "Rust target stdlib missing for $triple under $sysroot (install with: rustup target add $triple)"
+  fi
   if [ "$target" != "$host_target" ]; then
-    sysroot=$(rustc --print sysroot 2>/dev/null) || die "rustc --print sysroot failed"
-    if [ ! -d "$sysroot/lib/rustlib/$triple/lib" ]; then
-      die "Rust target stdlib missing for $triple under $sysroot (install with: rustup target add $triple)"
-    fi
     if [ "$target" = "linux/aarch64" ]; then
       resolve_aarch64_cross_tools >/dev/null
     else
@@ -320,22 +413,99 @@ check_target_toolchain() {
   fi
 }
 
-workspace_version_of() {
-  local cargo_toml=$1
-  python3 - "$cargo_toml" <<'PYEOF'
-import re, sys
-text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"', text)
-print(m.group(1) if m else "0.1.0")
+verify_elf_arch() {
+  local bin_path=$1 target=$2
+  python3 - "$bin_path" "$target" <<'PYEOF'
+import struct, sys
+path, target = sys.argv[1], sys.argv[2]
+expected = {"linux/x86_64": 62, "linux/aarch64": 183}[target]
+with open(path, "rb") as fh:
+    hdr = fh.read(20)
+if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+    raise SystemExit(f"{path} is not an ELF binary")
+ei_class = hdr[4]
+ei_data = hdr[5]
+if ei_class != 2 or ei_data != 1:
+    raise SystemExit(f"{path} must be 64-bit little-endian ELF (class={ei_class}, data={ei_data})")
+e_machine = struct.unpack("<H", hdr[18:20])[0]
+if e_machine != expected:
+    raise SystemExit(f"{path} ELF e_machine={e_machine} does not match {target} (expected {expected})")
 PYEOF
 }
 
+# Exact member-type/path/mode contract enforced by deploy/self-upgrade.sh.
+validate_release_tarball() {
+  local tarball=$1
+  python3 - "$tarball" <<'PYEOF'
+import stat, sys, tarfile
+
+path = sys.argv[1]
+reg_count = 0
+with tarfile.open(path, "r:gz") as tf:
+    members = tf.getmembers()
+    if not members:
+        raise SystemExit(f"{path} is empty")
+    for m in members:
+        name = m.name
+        if name.startswith("/") or "\\" in name:
+            raise SystemExit(f"{path}: illegal member path {name!r}")
+        trimmed = name[2:] if name.startswith("./") else name
+        parts = [p for p in trimmed.split("/") if p]
+        if any(p == ".." for p in parts):
+            raise SystemExit(f"{path}: path traversal member {name!r}")
+        if not (m.isfile() or m.isdir()):
+            raise SystemExit(f"{path}: disallowed non-regular/non-dir member {name!r} (type={m.type!r})")
+        if m.mode & (stat.S_ISUID | stat.S_ISGID):
+            raise SystemExit(f"{path}: setuid/setgid bit disallowed on {name!r}")
+        if m.isfile():
+            reg_count += 1
+if reg_count == 0:
+    raise SystemExit(f"{path}: contains no regular files")
+PYEOF
+}
+
+workspace_version_from_commit() {
+  local repo=$1 commit=$2
+  run_unlocked git -C "$repo" show "${commit}:Cargo.toml" 2>/dev/null | python3 -c '
+import re, sys
+text = sys.stdin.read()
+m = re.search(r"(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*\"([^\"]+)\"", text)
+print(m.group(1) if m else "0.1.0")
+'
+}
+
 infer_gh_repo() {
-  local repo_dir=$1 url
-  url=$(git -C "$repo_dir" remote get-url origin 2>/dev/null || true)
+  local repo=$1 url
+  url=$(run_unlocked git -C "$repo" remote get-url origin 2>/dev/null || true)
   if [[ "$url" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   fi
+}
+
+gh_tag_exists() {
+  local repo=$1 t=$2
+  run_net gh api "repos/${repo}/git/ref/tags/${t}" >/dev/null 2>&1
+}
+
+gh_tag_commit_sha() {
+  local repo=$1 t=$2 ref_json obj_type obj_sha
+  ref_json=$(run_net gh api "repos/${repo}/git/ref/tags/${t}") || return 1
+  obj_type=$(printf '%s' "$ref_json" | jq -r '.object.type // empty')
+  obj_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha // empty')
+  if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+    obj_sha=$(run_net gh api "repos/${repo}/git/tags/${obj_sha}" | jq -r '.object.sha // empty') || return 1
+  fi
+  printf '%s' "$obj_sha"
+}
+
+web_cache_valid() {
+  local slot=$1
+  [ -f "$slot/.complete" ] && [ -f "$slot/dist/index.html" ]
+}
+
+web_deps_valid() {
+  local dir=$1
+  [ -f "$dir/.complete" ] && [ -d "$dir/node_modules" ]
 }
 
 t_total_start=$(now_ms)
@@ -348,57 +518,61 @@ if [ ! -d "$repo_dir/.git" ]; then
   say "initializing clean release checkout at $repo_dir"
   run_net git clone --no-checkout "$source_repo" "$repo_dir"
 else
-  git -C "$repo_dir" remote set-url origin "$source_repo"
+  run_unlocked git -C "$repo_dir" remote set-url origin "$source_repo"
 fi
 
-# Always resolve symbolic refs (HEAD, branch names, tags) against --source-repo
-# rather than the cached detached checkout, so advancing HEAD is never stale.
+# Strictly resolve the exact requested ref/commit; never fall back to a bare
+# default-branch fetch that could silently build an unintended commit.
 target_commit=""
 if [[ "$sha_arg" =~ ^[0-9a-fA-F]{40}$ ]]; then
   target_commit=$(printf '%s' "$sha_arg" | tr '[:upper:]' '[:lower:]')
-elif [ -d "$source_repo" ]; then
-  target_commit=$(git -C "$source_repo" rev-parse --verify "${sha_arg}^{commit}" 2>/dev/null) ||
-    die "could not resolve ref '$sha_arg' in local --source-repo $source_repo"
+elif [ "$source_is_local" -eq 1 ]; then
+  target_commit=$(run_unlocked git -C "$source_repo" rev-parse --verify "${sha_arg}^{commit}" 2>/dev/null) ||
+    die "could not resolve ref '$sha_arg' in local --source-repo $source_repo_safe"
 fi
 
 if [ -n "$target_commit" ]; then
-  if ! full_sha=$(git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null); then
-    say "fetching $target_commit from $source_repo"
-    run_net git -C "$repo_dir" fetch --no-tags origin "$target_commit" 2>/dev/null ||
-      run_net git -C "$repo_dir" fetch --no-tags origin
-    full_sha=$(git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null) ||
-      die "could not resolve commit '$target_commit' after fetching $source_repo"
+  if ! full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null); then
+    say "fetching $target_commit from $source_repo_safe"
+    if [ "$source_is_local" -eq 1 ]; then
+      run_unlocked git -C "$repo_dir" fetch --no-tags origin "$target_commit" 2>/dev/null ||
+        run_unlocked git -C "$repo_dir" fetch --no-tags origin "$sha_arg" 2>/dev/null ||
+        die "could not fetch commit '$target_commit' from $source_repo_safe"
+    else
+      run_net git -C "$repo_dir" fetch --no-tags origin "$target_commit" ||
+        die "could not fetch commit '$target_commit' from $source_repo_safe"
+    fi
+    full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null) ||
+      die "commit '$target_commit' unavailable after fetching $source_repo_safe"
   fi
 else
-  say "fetching $sha_arg from $source_repo"
-  run_net git -C "$repo_dir" fetch --no-tags origin "$sha_arg" 2>/dev/null ||
-    run_net git -C "$repo_dir" fetch --no-tags origin
-  full_sha=$(git -C "$repo_dir" rev-parse --verify "FETCH_HEAD^{commit}" 2>/dev/null) ||
-    full_sha=$(git -C "$repo_dir" rev-parse --verify "${sha_arg}^{commit}" 2>/dev/null) ||
-    die "could not resolve commit '$sha_arg' in $source_repo"
+  say "fetching ref '$sha_arg' from $source_repo_safe"
+  run_net git -C "$repo_dir" fetch --no-tags origin "$sha_arg" ||
+    die "could not fetch ref '$sha_arg' from $source_repo_safe"
+  full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "FETCH_HEAD^{commit}" 2>/dev/null) ||
+    die "fetched ref '$sha_arg' did not resolve to a commit"
 fi
 
-if [ "$(git -C "$repo_dir" rev-parse --is-shallow-repository)" = "true" ]; then
+if [ "$(run_unlocked git -C "$repo_dir" rev-parse --is-shallow-repository)" = "true" ]; then
   die "release checkout $repo_dir is shallow; full git history is required for feature-landings.json"
 fi
 
 short_sha=${full_sha:0:12}
 tag_sha=${full_sha:0:8}
+commit_epoch=$(run_unlocked git -C "$repo_dir" show -s --format=%ct "$full_sha")
+[[ "$commit_epoch" =~ ^[0-9]+$ ]] || die "could not read commit timestamp for $full_sha"
+commit_ms=$((commit_epoch * 1000))
 
 if [ "$dry_run" -eq 0 ]; then
   # Checkout only updates files whose contents changed between commits, keeping
   # untouched source mtimes intact for Cargo/incremental cache hits.
-  git -C "$repo_dir" checkout --quiet --force --detach "$full_sha"
-  git -C "$repo_dir" clean -fdx -q
+  run_unlocked git -C "$repo_dir" checkout --quiet --force --detach "$full_sha"
+  run_unlocked git -C "$repo_dir" clean -fdx -q
 fi
 t_sync_ms=$(($(now_ms) - t_sync_start))
 
 if [ -z "$tag" ]; then
-  if [ -f "$repo_dir/Cargo.toml" ]; then
-    ws_ver=$(workspace_version_of "$repo_dir/Cargo.toml")
-  else
-    ws_ver=$(workspace_version_of "$default_source_repo/Cargo.toml")
-  fi
+  ws_ver=$(workspace_version_from_commit "$repo_dir" "$full_sha")
   tag="v${ws_ver}-${tag_sha}"
 fi
 
@@ -424,11 +598,11 @@ if [ "$publish" -eq 1 ]; then
   [ -n "$gh_repo" ] || die "--publish requires --repo <owner/name> (could not infer from origin)"
 fi
 
-web_tree_sha=$(git -C "$repo_dir" rev-parse "${full_sha}:web" 2>/dev/null) ||
+web_tree_sha=$(run_unlocked git -C "$repo_dir" rev-parse "${full_sha}:web" 2>/dev/null) ||
   die "commit $full_sha has no web/ tree"
 web_cache_slot="$cache_dir/web-cache/$web_tree_sha"
 web_cache_hit=0
-if [ -f "$web_cache_slot/.complete" ] && [ -f "$web_cache_slot/dist/index.html" ]; then
+if web_cache_valid "$web_cache_slot"; then
   web_cache_hit=1
 fi
 
@@ -437,10 +611,14 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-# Pre-flight: if publishing, refuse BEFORE building if the release tag already exists.
+# Pre-flight: if publishing, refuse BEFORE building if either the GitHub release
+# OR the remote Git tag already exists (prevents silent tag-to-wrong-commit binding).
 if [ "$publish" -eq 1 ]; then
   if run_net gh release view "$tag" --repo "$gh_repo" >/dev/null 2>&1; then
     die "GitHub release '$tag' already exists in $gh_repo"
+  fi
+  if gh_tag_exists "$gh_repo" "$tag"; then
+    die "remote Git tag '$tag' already exists in $gh_repo; refusing to bind release to an existing tag"
   fi
 fi
 
@@ -455,11 +633,13 @@ if bundled_lld_dir=$(detect_bundled_lld_dir); then
 fi
 
 build_rust_target() {
+  exec 8>&- 9>&- 2>/dev/null || true
   local target=$1 triple tgt_dir t0 elapsed
   local -a cargo_args=(build --release --locked --bin spawn --bin spawn-hc --bin spawn-node-gateway)
   local -a env_args=()
 
   triple=$(rust_triple_for "$target")
+  cargo_args+=(--target "$triple")
   tgt_dir="$cache_dir/target-${mode}-${triple}"
   mkdir -p -- "$tgt_dir"
 
@@ -484,7 +664,6 @@ build_rust_target() {
   fi
 
   if [ "$target" != "$host_target" ]; then
-    cargo_args+=(--target "$triple")
     if [ "$target" = "linux/aarch64" ]; then
       local cc_bin ar_bin ld_bin
       mapfile -t cross_tools < <(resolve_aarch64_cross_tools)
@@ -506,13 +685,14 @@ build_rust_target() {
   t0=$(now_ms)
   (
     cd -- "$repo_dir"
-    env "${env_args[@]}" cargo "${cargo_args[@]}"
+    run_build_env "${env_args[@]}" cargo "${cargo_args[@]}"
   )
   elapsed=$(($(now_ms) - t0))
   printf '%s' "$elapsed" > "$log_dir/cargo-$(arch_slug_for "$target").ms"
 }
 
 build_web_if_needed() {
+  exec 8>&- 9>&- 2>/dev/null || true
   local t0 elapsed
   t0=$(now_ms)
 
@@ -520,7 +700,7 @@ build_web_if_needed() {
   if [ -f "$repo_dir/web/test/liveTopics.test.ts" ]; then
     (
       cd -- "$repo_dir/web"
-      node --test test/liveTopics.test.ts
+      run_build_env node --test test/liveTopics.test.ts
     )
   fi
 
@@ -533,36 +713,42 @@ build_web_if_needed() {
   command -v pnpm >/dev/null 2>&1 || die "pnpm is required to build changed web/ tree"
   [ -f "$repo_dir/web/pnpm-lock.yaml" ] || die "missing $repo_dir/web/pnpm-lock.yaml"
 
-  local lock_sha web_deps_dir work_web stage_slot
-  lock_sha=$(sha256_of "$repo_dir/web/pnpm-lock.yaml")
+  local web_installer="$repo_dir/scripts/web-install.sh"
+  [ -x "$web_installer" ] || web_installer="$script_dir/web-install.sh"
+  [ -x "$web_installer" ] || die "web-install.sh not found"
+
+  local lock_sha web_deps_dir work_web deps_tmp="" stage_slot=""
+  lock_sha=$(
+    {
+      sha256_of "$repo_dir/web/package.json"
+      sha256_of "$repo_dir/web/pnpm-lock.yaml"
+      [ ! -f "$repo_dir/web/pnpm-workspace.yaml" ] || sha256_of "$repo_dir/web/pnpm-workspace.yaml"
+    } | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+  )
   web_deps_dir="$cache_dir/web-deps/$lock_sha"
   work_web=$(mktemp -d "$cache_dir/web-build.XXXXXX")
-  # Ensure local scratch is cleaned even inside the background subshell.
-  trap 'rmtree "$work_web"' EXIT
+  cleanup_web_sub() {
+    [ -z "${work_web-}" ] || rmtree "$work_web"
+    [ -z "${deps_tmp-}" ] || rmtree "$deps_tmp"
+    [ -z "${stage_slot-}" ] || rmtree "$stage_slot"
+  }
+  trap cleanup_web_sub EXIT
 
-  git -C "$repo_dir" archive "$full_sha" web | tar -x -C "$work_web"
+  run_unlocked git -C "$repo_dir" archive "$full_sha" web | tar -x -C "$work_web"
   ln -s "$repo_dir/crates" "$work_web/crates"
 
-  if [ ! -f "$web_deps_dir/.complete" ]; then
-    local deps_tmp="${web_deps_dir}.tmp.$$"
-    rmtree "$deps_tmp"
-    mkdir -p -- "$deps_tmp"
+  if ! web_deps_valid "$web_deps_dir"; then
+    deps_tmp=$(mktemp -d "$cache_dir/web-deps-tmp.XXXXXX")
     cp -- "$work_web/web/package.json" "$work_web/web/pnpm-lock.yaml" "$deps_tmp/"
-    local -a pnpm_args=(install --frozen-lockfile)
-    if [ "$offline" -eq 1 ]; then
-      pnpm_args+=(--offline)
-      pnpm --dir "$deps_tmp" "${pnpm_args[@]}"
-    else
-      pnpm --dir "$deps_tmp" "${pnpm_args[@]}" --offline 2>/dev/null ||
-        run_net pnpm --dir "$deps_tmp" "${pnpm_args[@]}"
-    fi
+    [ ! -f "$work_web/web/pnpm-workspace.yaml" ] || cp -- "$work_web/web/pnpm-workspace.yaml" "$deps_tmp/"
+    local net_flag="--prefer-offline"
+    [ "$offline" -eq 0 ] || net_flag="--offline"
+    run_build_env "$web_installer" "$deps_tmp" "$net_flag" --strict=web
     touch "$deps_tmp/.complete"
     mkdir -p -- "$(dirname -- "$web_deps_dir")"
-    if [ ! -d "$web_deps_dir" ]; then
-      mv "$deps_tmp" "$web_deps_dir"
-    else
-      rmtree "$deps_tmp"
-    fi
+    rmtree "$web_deps_dir"
+    mv "$deps_tmp" "$web_deps_dir"
+    deps_tmp=""
   fi
 
   ln -s "$web_deps_dir/node_modules" "$work_web/web/node_modules"
@@ -570,23 +756,18 @@ build_web_if_needed() {
   # Run typecheck + Vite build (liveTopics contract test already passed above).
   (
     cd -- "$work_web/web"
-    ./node_modules/.bin/tsc --noEmit
-    ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn \
+    run_build_env ./node_modules/.bin/tsc --noEmit
+    run_build_env ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn \
       --outDir "$work_web/dist" --emptyOutDir
   )
 
-  stage_slot="${web_cache_slot}.tmp.$$"
-  rmtree "$stage_slot"
-  mkdir -p -- "$stage_slot"
+  stage_slot=$(mktemp -d "$cache_dir/web-stage.XXXXXX")
   mv "$work_web/dist" "$stage_slot/dist"
   touch "$stage_slot/.complete"
   mkdir -p -- "$(dirname -- "$web_cache_slot")"
-  if [ ! -f "$web_cache_slot/.complete" ]; then
-    rmtree "$web_cache_slot"
-    mv "$stage_slot" "$web_cache_slot"
-  else
-    rmtree "$stage_slot"
-  fi
+  rmtree "$web_cache_slot"
+  mv "$stage_slot" "$web_cache_slot"
+  stage_slot=""
 
   elapsed=$(($(now_ms) - t0))
   printf '%s' "$elapsed" > "$log_dir/web.ms"
@@ -597,10 +778,12 @@ for t in "${targets[@]}"; do
   slug=$(arch_slug_for "$t")
   build_rust_target "$t" >"$log_dir/cargo-$slug.log" 2>&1 &
   build_pids["cargo-$slug"]=$!
+  ACTIVE_BG_PIDS+=("${build_pids["cargo-$slug"]}")
 done
 
 build_web_if_needed >"$log_dir/web.log" 2>&1 &
 build_pids["web"]=$!
+ACTIVE_BG_PIDS+=("${build_pids["web"]}")
 
 build_failed=0
 for key in "${!build_pids[@]}"; do
@@ -612,13 +795,17 @@ for key in "${!build_pids[@]}"; do
     build_failed=1
   fi
 done
+ACTIVE_BG_PIDS=()
 [ "$build_failed" -eq 0 ] || die "one or more parallel build jobs failed"
 
 t_build_ms=$(($(now_ms) - t_build_start))
 web_ms=$(cat "$log_dir/web.ms" 2>/dev/null || echo 0)
 
-# 3. Stage & strictly verify each architecture via scripts/fleet-build-manifest.sh
+# 3. Stage & strictly verify each architecture inside a run-private staging dir
 t_stage_start=$(now_ms)
+run_stage=$(mktemp -d "$cache_dir/stage.XXXXXX")
+SCRATCH_DIRS+=("$run_stage")
+
 manifest_builder="$repo_dir/scripts/fleet-build-manifest.sh"
 [ -x "$manifest_builder" ] || manifest_builder="$script_dir/fleet-build-manifest.sh"
 [ -x "$manifest_builder" ] || die "fleet-build-manifest.sh not found"
@@ -627,11 +814,7 @@ bin_dir_for() {
   local target=$1 triple tgt_dir
   triple=$(rust_triple_for "$target")
   tgt_dir="$cache_dir/target-${mode}-${triple}"
-  if [ "$target" = "$host_target" ]; then
-    printf '%s/release' "$tgt_dir"
-  else
-    printf '%s/%s/release' "$tgt_dir" "$triple"
-  fi
+  printf '%s/%s/release' "$tgt_dir" "$triple"
 }
 
 # Prefer native host target first so its fresh `spawn` binary generates the
@@ -646,17 +829,26 @@ done
 
 primary_target=${ordered_targets[0]}
 primary_slug=$(arch_slug_for "$primary_target")
-primary_out="$out_dir/$primary_slug"
+primary_stage="$run_stage/$primary_slug"
 primary_bin_dir=$(bin_dir_for "$primary_target")
 
-primary_out_tmp="${primary_out}.tmp.$$"
-rmtree "$primary_out_tmp"
+verify_arch_binaries() {
+  local dir=$1 target=$2 b
+  for b in spawn spawn-hc spawn-node-gateway; do
+    [ -x "$dir/$b" ] || die "missing executable binary $dir/$b"
+    verify_elf_arch "$dir/$b" "$target" || die "ELF arch verification failed for $dir/$b ($target)"
+  done
+}
+
+verify_arch_binaries "$primary_bin_dir" "$primary_target"
+
 primary_manifest_args=(
   --mode control-plane
   --bin-dir "$primary_bin_dir"
   --web-dir "$web_cache_slot/dist"
   --feature-root "$repo_dir"
-  --out-dir "$primary_out_tmp"
+  --scanned-at-ms "$commit_ms"
+  --out-dir "$primary_stage"
 )
 
 if [ "$primary_target" != "$host_target" ]; then
@@ -668,80 +860,70 @@ if [ "$primary_target" != "$host_target" ]; then
   fi
 fi
 
-"$manifest_builder" "${primary_manifest_args[@]}"
-
-(
-  cd -- "$primary_out_tmp"
-  sha256_check_strict SHA256SUMS >/dev/null
-  if [ "$primary_target" = "$host_target" ]; then
-    ./spawn --version >/dev/null
-  fi
-) || {
-  rmtree "$primary_out_tmp"
-  die "staged primary release verification failed in $primary_out_tmp"
-}
-rmtree "$primary_out"
-mv "$primary_out_tmp" "$primary_out"
+run_unlocked "$manifest_builder" "${primary_manifest_args[@]}"
+verify_arch_binaries "$primary_stage" "$primary_target"
+validate_release_tarball "$primary_stage/web.tar.gz" ||
+  die "web.tar.gz failed self-upgrade tarball contract in $primary_stage"
+(cd -- "$primary_stage" && sha256_check_strict SHA256SUMS >/dev/null) ||
+  die "SHA256SUMS check failed in $primary_stage"
+if [ "$primary_target" = "$host_target" ]; then
+  run_build_env "$primary_stage/spawn" --version >/dev/null ||
+    die "smoke test failed for $primary_stage/spawn --version"
+fi
 
 # Stage secondary targets reusing the exact verified feature JSONs from primary.
 for t in "${ordered_targets[@]:1}"; do
   slug=$(arch_slug_for "$t")
-  sec_out="$out_dir/$slug"
-  sec_out_tmp="${sec_out}.tmp.$$"
+  sec_stage="$run_stage/$slug"
   sec_bin_dir=$(bin_dir_for "$t")
-  rmtree "$sec_out_tmp"
 
-  "$manifest_builder" \
+  verify_arch_binaries "$sec_bin_dir" "$t"
+
+  run_unlocked "$manifest_builder" \
     --mode control-plane \
     --bin-dir "$sec_bin_dir" \
     --web-dir "$web_cache_slot/dist" \
-    --feature-coverage "$primary_out/feature-coverage.json" \
-    --feature-landings "$primary_out/feature-landings.json" \
-    --feature-registry "$primary_out/registry.json" \
-    --out-dir "$sec_out_tmp"
+    --feature-coverage "$primary_stage/feature-coverage.json" \
+    --feature-landings "$primary_stage/feature-landings.json" \
+    --feature-registry "$primary_stage/registry.json" \
+    --out-dir "$sec_stage"
 
-  (
-    cd -- "$sec_out_tmp"
-    sha256_check_strict SHA256SUMS >/dev/null
-  ) || {
-    rmtree "$sec_out_tmp"
-    die "staged secondary release verification failed in $sec_out_tmp"
-  }
-  rmtree "$sec_out"
-  mv "$sec_out_tmp" "$sec_out"
+  verify_arch_binaries "$sec_stage" "$t"
+  validate_release_tarball "$sec_stage/web.tar.gz" ||
+    die "web.tar.gz failed self-upgrade tarball contract in $sec_stage"
+  (cd -- "$sec_stage" && sha256_check_strict SHA256SUMS >/dev/null) ||
+    die "SHA256SUMS check failed in $sec_stage"
 
-  # Pack deterministic self-contained tarball for arm64 / secondary hosts so
+  # Pack deterministic self-contained tarball for secondary hosts so
   # `self-upgrade.sh` can extract directly into `releases/<tag>/`.
   tar_name="spawn-${slug}.tar.gz"
   tar_opts=()
   if tar --version 2>/dev/null | grep -q 'GNU tar'; then
     tar_opts=(--sort=name --owner=0 --group=0 --numeric-owner --mtime=@0)
   fi
-  rm -f -- "$out_dir/${tar_name}.tmp"
-  tar -c "${tar_opts[@]}" -C "$sec_out" -f - . | gzip -n -9 > "$out_dir/${tar_name}.tmp"
-  mv -f -- "$out_dir/${tar_name}.tmp" "$out_dir/$tar_name"
-  tar_sum=$(sha256_of "$out_dir/$tar_name")
-  printf '%s  %s\n' "$tar_sum" "$tar_name" > "$out_dir/SHA256SUMS.${slug#linux-}.tmp"
-  mv -f -- "$out_dir/SHA256SUMS.${slug#linux-}.tmp" "$out_dir/SHA256SUMS.${slug#linux-}"
-  (
-    cd -- "$out_dir"
-    sha256_check_strict "SHA256SUMS.${slug#linux-}" >/dev/null
-  ) || die "tarball checksum verification failed for $tar_name"
+  tar -c "${tar_opts[@]}" -C "$sec_stage" -f - . | gzip -n -9 > "$run_stage/$tar_name"
+  validate_release_tarball "$run_stage/$tar_name" ||
+    die "$tar_name failed self-upgrade tarball contract"
+  tar_sum=$(sha256_of "$run_stage/$tar_name")
+  sums_name="SHA256SUMS.${slug#linux-}"
+  printf '%s  %s\n' "$tar_sum" "$tar_name" > "$run_stage/$sums_name"
+  (cd -- "$run_stage" && sha256_check_strict "$sums_name" >/dev/null) ||
+    die "tarball checksum verification failed for $tar_name"
 done
 t_stage_ms=$(($(now_ms) - t_stage_start))
 
-# 4. Optional publish via gh release create
+# 4. Optional publish strictly from immutable run-private staging dir
 t_publish_ms=0
 if [ "$publish" -eq 1 ]; then
   t_pub_start=$(now_ms)
   if [ -z "$notes" ]; then
-    subject=$(git -C "$repo_dir" show -s --format=%s "$full_sha")
+    subject=$(run_unlocked git -C "$repo_dir" show -s --format=%s "$full_sha")
     notes="Verified release for ${full_sha} (${subject})."
   fi
 
-  publish_dir="$primary_out"
+  publish_dir="$primary_stage"
   if [ -n "${seen_targets[linux/x86_64]+x}" ]; then
-    publish_dir="$out_dir/linux-x86_64"
+    publish_dir="$run_stage/linux-x86_64"
   fi
   pub_assets=(
     "$publish_dir/SHA256SUMS"
@@ -753,10 +935,12 @@ if [ "$publish" -eq 1 ]; then
     "$publish_dir/spawn-node-gateway"
     "$publish_dir/web.tar.gz"
   )
+  has_dual_aarch64=0
   if [ -n "${seen_targets[linux/x86_64]+x}" ] && [ -n "${seen_targets[linux/aarch64]+x}" ]; then
+    has_dual_aarch64=1
     pub_assets+=(
-      "$out_dir/spawn-linux-aarch64.tar.gz"
-      "$out_dir/SHA256SUMS.aarch64"
+      "$run_stage/spawn-linux-aarch64.tar.gz"
+      "$run_stage/SHA256SUMS.aarch64"
     )
   fi
 
@@ -767,13 +951,45 @@ if [ "$publish" -eq 1 ]; then
     --notes "$notes" \
     "${pub_assets[@]}"
 
+  # Verify published Git tag dereferences to the exact requested commit.
+  published_commit=$(gh_tag_commit_sha "$gh_repo" "$tag") ||
+    die "could not resolve published Git tag '$tag' in $gh_repo"
+  [ "$published_commit" = "$full_sha" ] ||
+    die "published tag '$tag' points to $published_commit instead of $full_sha"
+
   verify_dir=$(mktemp -d "$cache_dir/verify-pub.XXXXXX")
   SCRATCH_DIRS+=("$verify_dir")
   run_net gh release download "$tag" --repo "$gh_repo" -p SHA256SUMS -D "$verify_dir"
   cmp -s "$publish_dir/SHA256SUMS" "$verify_dir/SHA256SUMS" ||
-    die "published SHA256SUMS does not match local staged SHA256SUMS"
+    die "published SHA256SUMS does not match staged SHA256SUMS"
+  if [ "$has_dual_aarch64" -eq 1 ]; then
+    run_net gh release download "$tag" --repo "$gh_repo" -p SHA256SUMS.aarch64 -D "$verify_dir"
+    cmp -s "$run_stage/SHA256SUMS.aarch64" "$verify_dir/SHA256SUMS.aarch64" ||
+      die "published SHA256SUMS.aarch64 does not match staged SHA256SUMS.aarch64"
+  fi
   t_publish_ms=$(($(now_ms) - t_pub_start))
 fi
+
+# 5. Promote finalized artifacts into --out-dir under a dedicated output lock
+acquire_out_lock "$out_dir"
+for t in "${ordered_targets[@]}"; do
+  slug=$(arch_slug_for "$t")
+  dest_tmp="$out_dir/${slug}.tmp.$$"
+  rmtree "$dest_tmp"
+  cp -a "$run_stage/$slug" "$dest_tmp"
+  rmtree "$out_dir/$slug"
+  mv "$dest_tmp" "$out_dir/$slug"
+done
+for t in "${ordered_targets[@]:1}"; do
+  slug=$(arch_slug_for "$t")
+  tar_name="spawn-${slug}.tar.gz"
+  sums_name="SHA256SUMS.${slug#linux-}"
+  cp -- "$run_stage/$tar_name" "$out_dir/${tar_name}.tmp.$$"
+  mv -f -- "$out_dir/${tar_name}.tmp.$$" "$out_dir/$tar_name"
+  cp -- "$run_stage/$sums_name" "$out_dir/${sums_name}.tmp.$$"
+  mv -f -- "$out_dir/${sums_name}.tmp.$$" "$out_dir/$sums_name"
+done
+release_out_lock
 
 t_total_ms=$(($(now_ms) - t_total_start))
 
