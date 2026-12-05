@@ -902,7 +902,7 @@ where
     }
 
     let mut seen_heads = BTreeSet::new();
-    seen_heads.insert(bundle.anchor.clone());
+    seen_heads.insert(seen_head_key(&bundle.anchor));
     for (index, link) in bundle.links.iter().enumerate() {
         let continuity = LinkContinuity {
             prev_result: index.checked_sub(1).map(|prev| &bundle.links[prev].result),
@@ -917,7 +917,7 @@ where
             &verify_ed25519,
             &mut violations,
         );
-        seen_heads.insert(link.result.clone());
+        seen_heads.insert(seen_head_key(&link.result));
     }
 
     verify_all_splits(&bundle.splits, &contracts, &mut violations);
@@ -950,9 +950,13 @@ where
     })
 }
 
+fn seen_head_key(base: &BaseRef) -> (String, Sha256) {
+    (base.commit.as_str().to_owned(), base.snapshot)
+}
+
 struct LinkContinuity<'a> {
     prev_result: Option<&'a BaseRef>,
-    seen_heads: &'a BTreeSet<BaseRef>,
+    seen_heads: &'a BTreeSet<(String, Sha256)>,
 }
 
 fn verify_link<F>(
@@ -1019,7 +1023,10 @@ fn verify_link_continuity(
                     expected_base: expected_base.clone(),
                     actual_base: link.judged_base().clone(),
                 });
-            } else if !continuity.seen_heads.contains(&link.contract.base) {
+            } else if !continuity
+                .seen_heads
+                .contains(&seen_head_key(&link.contract.base))
+            {
                 violations.push(ChainViolation::BrokenChainLink {
                     index,
                     expected_base: expected_base.clone(),
