@@ -173,6 +173,8 @@ const MORE_USAGE: &str = concat!(
      spawn context show <digest> [--cas-dir <dir>]\n       \
      spawn context export-chain --tasks <id1[,id2,...]> [--verifier-digest <sha256:...>] [--cas-dir <dir>]\n       \
      spawn context verify-chain <file|->\n       \
+     spawn context plan-waves <file|->\n       \
+     spawn context verify-dag <file|->\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
      spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
