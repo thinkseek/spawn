@@ -162,7 +162,7 @@ pub(crate) mod agent_queue;
 mod agent_status;
 mod answers;
 pub(crate) mod approvals;
-mod attach;
+pub(crate) mod attach;
 pub(crate) mod attention;
 mod auth_token;
 pub(crate) mod capabilities;
