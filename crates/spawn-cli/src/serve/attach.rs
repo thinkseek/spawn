@@ -4848,7 +4848,8 @@ mod tests {
         };
         let mut frame = Vec::with_capacity(2 + ext_len + 4 + payload.len());
         frame.push(if fin { 0x80 } else { 0 } | opcode);
-        if let Ok(short) = u8::try_from(payload.len()) {
+        if payload.len() <= 125 {
+            let short = u8::try_from(payload.len()).expect("<= 125 fits u8");
             frame.push(0x80 | short);
         } else if let Ok(mid) = u16::try_from(payload.len()) {
             frame.push(0x80 | 126);
@@ -10092,6 +10093,22 @@ mod tests {
         let relay_addr = relay_listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let (mut sock, _) = relay_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut req_buf = Vec::new();
+            let mut hdr_chunk = [0u8; 2048];
+            let hdr_end = loop {
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = sock.read(&mut hdr_chunk).unwrap();
+                assert!(n > 0, "relay client closed before HTTP upgrade headers");
+                req_buf.extend_from_slice(&hdr_chunk[..n]);
+            };
+            let head = std::str::from_utf8(&req_buf[..hdr_end]).unwrap();
+            assert!(
+                head.contains("interactive=1"),
+                "expected interactive=1 in upgrade headers: {head}"
+            );
             sock.write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: spawn-herdr-relay.v1\r\nConnection: Upgrade\r\n\r\n",
             )
@@ -10103,8 +10120,7 @@ mod tests {
             hello_resize.extend_from_slice(&[80, 0, 24, 0]);
             sock.write_all(&hello_resize).unwrap();
 
-            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let mut got = Vec::new();
+            let mut got = req_buf[hdr_end..].to_vec();
             let mut tmp = [0u8; 16 * 1024];
             let need = 9 + MAX_INBOUND_FRAME;
             while got.len() < need {
@@ -10146,11 +10162,9 @@ mod tests {
         )
         .unwrap();
         let bind_resp = r7_read_one_http_response(&mut bind_raw);
-        let (_, bind_json_str) = String::from_utf8_lossy(&bind_resp)
-            .split_once("\r\n\r\n")
-            .unwrap()
-            .to_owned();
-        let bind_json: Value = serde_json::from_str(&bind_json_str).unwrap();
+        let bind_text = String::from_utf8_lossy(&bind_resp);
+        let (_, bind_json_str) = bind_text.split_once("\r\n\r\n").unwrap();
+        let bind_json: Value = serde_json::from_str(bind_json_str).unwrap();
         bind_json["token"]
             .as_str()
             .expect("minted operator token")
@@ -10254,6 +10268,21 @@ mod tests {
         };
 
         let max_payload = vec![b'x'; MAX_INBOUND_FRAME];
+        let f125 = masked_frame_any_len(OP_BINARY, true, &[0u8; 125], [0; 4]);
+        assert_eq!((f125[1], f125.len()), (0x80 | 125, 2 + 4 + 125));
+        let f126 = masked_frame_any_len(OP_BINARY, true, &[0u8; 126], [0; 4]);
+        assert_eq!(
+            (f126[1], &f126[2..4]),
+            (0x80 | 126, &126u16.to_be_bytes()[..])
+        );
+        let f255 = masked_frame_any_len(OP_BINARY, true, &[0u8; 255], [0; 4]);
+        assert_eq!(
+            (f255[1], &f255[2..4]),
+            (0x80 | 126, &255u16.to_be_bytes()[..])
+        );
+        let f64k = masked_frame_any_len(OP_BINARY, true, &max_payload, [0; 4]);
+        let max_u64 = u64::try_from(MAX_INBOUND_FRAME).unwrap().to_be_bytes();
+        assert_eq!((f64k[1], &f64k[2..10]), (0x80 | 127, &max_u64[..]));
         assert!(
             remote.queue_input(&max_payload),
             "single MAX_INBOUND_FRAME input must fit inside REMOTE_ATTACH_MAX_OUTBOUND"
