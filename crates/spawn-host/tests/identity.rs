@@ -302,14 +302,13 @@ impl Server {
     fn host(&self) -> HerdrCoreHost {
         let host_env = spawn_host::TerminalHostEnv {
             home: std::env::var_os("HOME").map(PathBuf::from),
+            runtime_base: Some(self.runtime()),
             scrubbed_env_keys: spawn_host::TerminalHostEnv::collect_scrubbed_keys(
                 std::env::vars_os().map(|(k, _)| k),
             ),
             ..spawn_host::TerminalHostEnv::default()
         };
-        HerdrCoreHost::on_session(&self.program, &self.session, host_env)
-            .expect("valid session")
-            .with_runtime_under(self.runtime())
+        HerdrCoreHost::on_session(&self.program, &self.session, host_env).expect("valid session")
     }
 }
 

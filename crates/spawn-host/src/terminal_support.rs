@@ -24,6 +24,18 @@ pub struct TerminalHostEnv {
     pub xdg_config_home: Option<PathBuf>,
     /// `$XDG_RUNTIME_DIR` override for sockets and terminal state records.
     pub xdg_runtime_dir: Option<PathBuf>,
+    /// Fixed base under which `herdr-core` places its socket tree
+    /// (`<base>/hcr`), state (`<base>/hcs`) and config (`<base>/hcc`).
+    ///
+    /// When set, it overrides the `$HOME`/`$XDG_*` defaults for every
+    /// socket path, so callers that need Unix socket paths to stay within
+    /// Linux's 107-byte `sun_path` limit (for example gate sandboxes whose
+    /// `HOME` is a deep scratch path) pass a short directory here. The
+    /// effective path is validated when the host is constructed, so an
+    /// over-long `runtime_base` fails eagerly instead of after a builder
+    /// chain. Production leaves this `None` and honors the XDG/runtime
+    /// defaults.
+    pub runtime_base: Option<PathBuf>,
     /// Parent environment variable keys matching controller scrub rules to strip from
     /// spawned terminal daemon child processes.
     pub scrubbed_env_keys: Vec<OsString>,

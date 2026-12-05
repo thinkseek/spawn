@@ -88,6 +88,7 @@ impl Session {
     fn host(&self) -> HerdrCoreHost {
         let host_env = TerminalHostEnv {
             home: std::env::var_os("HOME").map(PathBuf::from),
+            runtime_base: Some(self.runtime()),
             scrubbed_env_keys: TerminalHostEnv::collect_scrubbed_keys(
                 std::env::vars_os().map(|(k, _)| k),
             ),
@@ -95,7 +96,6 @@ impl Session {
         };
         HerdrCoreHost::on_session(&self.program, &self.name, host_env)
             .expect("valid session")
-            .with_runtime_under(self.runtime())
             .with_terminate_waits(Duration::from_secs(3), Duration::from_secs(2))
     }
 
@@ -703,10 +703,11 @@ impl Drop for PoolCleanup {
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         for session in &self.sessions {
-            if let Ok(host) =
-                HerdrCoreHost::on_session(&self.program, session, TerminalHostEnv::default())
-            {
-                let host = host.with_runtime_under(self.runtime.clone());
+            let host_env = TerminalHostEnv {
+                runtime_base: Some(self.runtime.clone()),
+                ..TerminalHostEnv::default()
+            };
+            if let Ok(host) = HerdrCoreHost::on_session(&self.program, session, host_env) {
                 while matches!(host.server(), ServerSeen::Answers(_)) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -769,9 +770,12 @@ fn herdr_pool_with_embedded_herdr_core_shards_concurrently() {
     .expect("write stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
 
-    let pool = spawn_host::HerdrPool::on_core_session(&program, &base, 4, &scrubbed_host_env())
-        .expect("core pool")
-        .with_runtime_under(&runtime);
+    let host_env = TerminalHostEnv {
+        runtime_base: Some(runtime.clone()),
+        ..scrubbed_host_env()
+    };
+    let pool =
+        spawn_host::HerdrPool::on_core_session(&program, &base, 4, &host_env).expect("core pool");
     assert!(pool.is_core());
     assert_eq!(pool.shard_count(), 4);
     let sessions: Vec<String> = pool
