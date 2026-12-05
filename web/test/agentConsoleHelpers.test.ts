@@ -158,20 +158,29 @@ test("fitScreenFontSize honors a measured char advance ratio", () => {
 // P1-2 source contract: the live xterm viewport is strictly passive
 // ---------------------------------------------------------------------------
 
-test("AgentObserveViewport mounts xterm with disableStdin and an unconditional return-false key handler", () => {
+test("AgentObserveViewport mounts xterm with disableStdin in passive observe mode and guards interactive stdin", () => {
   const viewportUrl = new URL("../src/components/agents/AgentObserveViewport.tsx", import.meta.url);
   const source = readFileSync(viewportUrl, "utf8");
-  assert.match(source, /disableStdin:\s*true/, "the Terminal is constructed with disableStdin: true");
-  // The custom handler may best-effort mirror the copy chord to the clipboard,
-  // but its ONLY return is the unconditional `return false` that tells xterm
-  // never to map/cancel the key (so Escape/arrows/Enter keep defaults).
-  const handlerMatch = source.match(
-    /term\.attachCustomKeyEventHandler\(\(event:\s*KeyboardEvent\)\s*=>\s*\{([\s\S]*?)\n\s*return false;\s*\}\);/,
+  assert.match(
+    source,
+    /disableStdin:\s*!interactive/,
+    "the Terminal is constructed with disableStdin: !interactive (true in passive observe mode)",
   );
-  assert.ok(handlerMatch, "the attachCustomKeyEventHandler block ends with an unconditional return false");
+  // In passive observe mode (interactive=false), the copy handler returns false
+  // on copy chords and the handler tail returns Boolean(interactive) (false).
+  const handlerMatch = source.match(
+    /term\.attachCustomKeyEventHandler\(\(event:\s*KeyboardEvent\)\s*=>\s*\{([\s\S]*?)\n\s*return Boolean\(interactive\);\s*\}\);/,
+  );
+  assert.ok(handlerMatch, "the attachCustomKeyEventHandler block ends with return Boolean(interactive)");
   const body = handlerMatch[1];
   assert.ok(!/return\s+(true|event|undefined)/.test(body), "the handler never returns true or forwards the event");
   assert.ok(/observePassiveKey\(event,\s*term\.hasSelection\(\)\)/.test(body), "the copy-chord predicate is consulted with the live selection");
+  assert.match(body, /observePassiveKey\(event,\s*term\.hasSelection\(\)\)[\s\S]*?return false;/, "copy chords return false before interactive forwarding");
+  assert.match(
+    source,
+    /if\s*\(interactive\)\s*\{\s*term\.onData\([\s\S]*?controller\?\.sendInput\(data\)/,
+    "onData input forwarding is strictly guarded by interactive mode",
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -257,7 +266,12 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
   // is gated on it; raw attachState must not drive rendered chrome.
   assert.match(
     panel,
-    /const attachGateOpen = observeLive && observeVisible && !directKeyboard;/,
+    /const effectiveObserveLive = observeLive && supportsLive;/,
+    "effectiveObserveLive narrows observeLive by carrier live capability",
+  );
+  assert.match(
+    panel,
+    /const attachGateOpen = effectiveObserveLive && observeVisible && !directKeyboard;/,
     "attachGateOpen is the single effective gate predicate",
   );
   assert.ok(
@@ -277,8 +291,13 @@ test("R3 P1/P2-1: the panel mounts the viewport only for connecting/live/reconne
   );
   assert.match(
     panel,
-    /if \(prevAttachGateOpenRef\.current !== attachGateOpen\) \{[\s\S]{0,400}?setAttachScope\(\(scope\) => \(\{ address: selectedAddress, generation: scope\.generation \+ 1 \}\)\);\s*\}/,
-    "every gate edge resets connecting state and bumps attach scope generation",
+    /const prevInteractiveTtydRef = useRef\(effectiveInteractiveTtyd\);/,
+    "ttyd mode ref is seeded to the initial effective ttyd toggle",
+  );
+  assert.match(
+    panel,
+    /if\s*\(\s*prevAttachGateOpenRef\.current !== attachGateOpen \|\|\s*prevInteractiveTtydRef\.current !== effectiveInteractiveTtyd\s*\)\s*\{[\s\S]{0,450}?setAttachScope\(\(scope\) => \(\{ address: selectedAddress, generation: scope\.generation \+ 1 \}\)\);\s*\}/,
+    "every gate or ttyd edge resets connecting state and bumps attach scope generation",
   );
 });
 
