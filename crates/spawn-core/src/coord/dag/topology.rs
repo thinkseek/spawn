@@ -426,9 +426,9 @@ mod tests {
         let mut deep = plan(vec![
             root(),
             node("a", Some("root"), 1, NodeKind::LeafUnit, &[]),
+            node("b", Some("a"), 2, NodeKind::LeafUnit, &[]),
         ]);
         deep.budget.max_depth = 1;
-        deep.nodes[1].layer = 2;
         let depth = validate_plan_topology(&deep).expect_err("depth");
         assert!(matches!(
             depth,
