@@ -1243,7 +1243,7 @@ impl GatewayBridgeClient {
                     address: &canonical,
                     cols: raw.cols,
                     rows: raw.rows,
-                    live_state: raw.state,
+                    live_state: raw.state.clone(),
                     title: raw.title.as_deref(),
                     raw_vt: vt,
                 },
@@ -1268,7 +1268,7 @@ impl GatewayBridgeClient {
             address: &canonical,
             cols: raw.cols,
             rows: raw.rows,
-            live_state: raw.state,
+            live_state: raw.state.clone(),
             how: raw.how.as_deref().unwrap_or("visible"),
             complete: raw.complete,
             why: raw.why.as_deref(),
@@ -1379,7 +1379,7 @@ impl GatewayBridgeClient {
     }
 
     /// Executes an allowlisted [`TuiAction`] against a remote node terminal.
-    pub(in crate::serve) fn execute(
+    pub(crate) fn execute(
         &self,
         node: &str,
         local: &str,

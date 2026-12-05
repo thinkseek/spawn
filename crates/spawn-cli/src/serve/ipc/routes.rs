@@ -1100,6 +1100,7 @@ pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
         cas_root: std::env::temp_dir(),
         epoch: "test-epoch".to_string(),
         agent_socket: None,
+        gateway_bridge: None,
         admissions: Arc::new(super::admit::Admissions::default()),
     };
     let req = IpcRequest {
