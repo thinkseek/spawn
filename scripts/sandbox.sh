@@ -144,10 +144,10 @@ sandbox_run() {
     [ -n "${LANG-}" ] && set -- "$@" --setenv LANG "$LANG"
     [ -n "${RUSTUP_HOME-}" ] && set -- "$@" --setenv RUSTUP_HOME "$RUSTUP_HOME"
     # R2 P1#7: forward a caller-supplied build SHA to the compile-time
-    # `option_env!("SPAWN_BUILD_SHA")` reads in spawn-core
-    # (`server_error::build_sha`) and spawn-cli (the node hardware card),
-    # and to the runtime override of `build_sha`; deploy.sh computes it
-    # from the deployed HEAD; direct sandbox builds may export it
+    # `option_env!("SPAWN_BUILD_SHA")` reads in the leaf binaries (`spawn-cli`
+    # and `spawn-node-gateway`, registered into `spawn_core::server_error` at
+    # startup), and to the runtime override of `build_sha`; deploy.sh computes
+    # it from the deployed HEAD; direct sandbox builds may export it
     # themselves. The sandbox otherwise clears the environment.
     [ -n "${SPAWN_BUILD_SHA-}" ] && set -- "$@" --setenv SPAWN_BUILD_SHA "$SPAWN_BUILD_SHA"
     for sandbox_pair in $sandbox_env_pairs; do

@@ -61,8 +61,8 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     "crates/spawn-postgres/src/testing.rs",
     // Rebase union onto latest origin/main (post-#448 server_error, #444):
     // `spawn-core/src/server_error.rs` is the build-stamp / RSI-spool boundary
-    // reader (`build_sha` reads the operator `SPAWN_BUILD_SHA` override and
-    // the compile-time `option_env!("SPAWN_BUILD_SHA")` stamp;
+    // reader (`build_sha` reads the operator `SPAWN_BUILD_SHA` runtime override
+    // over the leaf-binary `option_env!("SPAWN_BUILD_SHA")` registration;
     // `resolve_spool_path` reads `SPAWN_LOG_PATH` and `$HOME`) with targeted
     // `#[allow(clippy::disallowed_methods)]` and a documented reason that
     // spawn-core cannot route config through the spawn-cli boundary it does

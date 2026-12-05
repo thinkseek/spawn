@@ -570,23 +570,31 @@ if [ "$want_features" = 1 ]; then
     (
       cd -- "$abs_feature_root"
       "$abs_snap_bin" features scan --root . --registry "$scan_reg" --snapshot --out "$out_dir/feature-coverage.json.raw"
-    ) || {
-      rm -f -- "$out_dir/feature-coverage.json.raw"
-      die "failed to generate feature-coverage.json via $snap_bin features scan --snapshot"
-    }
-    jq -c '.root = "." | .registry_path = "docs/feature-map/registry.json"' \
-      "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
-      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp"
-      die "failed to normalize generated feature-coverage.json portable metadata"
-    }
-    rm -f -- "$out_dir/feature-coverage.json.raw"
+    ) &
+    scan_pid=$!
     (
       cd -- "$abs_feature_root"
       "$abs_snap_bin" features landings --root . --registry "$scan_reg" --out "$out_dir/feature-landings.json.tmp"
-    ) || {
-      rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+    ) &
+    landings_pid=$!
+    scan_rc=0
+    landings_rc=0
+    wait "$scan_pid" || scan_rc=$?
+    wait "$landings_pid" || landings_rc=$?
+    if [ "$scan_rc" -ne 0 ]; then
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
+      die "failed to generate feature-coverage.json via $snap_bin features scan --snapshot"
+    fi
+    if [ "$landings_rc" -ne 0 ]; then
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-landings.json.tmp"
       die "failed to generate feature-landings.json via $snap_bin features landings (the feature root must be a full git clone)"
+    fi
+    jq -c '.root = "." | .registry_path = "docs/feature-map/registry.json"' \
+      "$out_dir/feature-coverage.json.raw" > "$out_dir/feature-coverage.json.tmp" || {
+      rm -f -- "$out_dir/feature-coverage.json.raw" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+      die "failed to normalize generated feature-coverage.json portable metadata"
     }
+    rm -f -- "$out_dir/feature-coverage.json.raw"
   fi
   chmod 0644 "$out_dir/feature-coverage.json.tmp"
   [ -s "$out_dir/feature-coverage.json.tmp" ] || {

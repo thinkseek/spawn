@@ -65,11 +65,12 @@ use crate::redact::{REDACTED, redact};
 /// blank), [`resolve_spool_path`] falls back to the per-user state directory.
 pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
 
-/// Environment variable carrying the build SHA. At compile time
-/// `option_env!` reads it directly from the build environment (the deploy
-/// and sandbox scripts pass the exact release commit through); when set in
-/// the running process it is used as a runtime override of the compiled-in
-/// value by [`build_sha`].
+/// Environment variable carrying the build SHA. At compile time the leaf
+/// binaries (`spawn-cli` and `spawn-node-gateway`) read `option_env!` from the
+/// build environment and register it once at startup via
+/// [`register_compiled_build_sha`] (keeping `spawn-core` and sibling libraries
+/// cache-valid across commits); when set in the running process it is used as
+/// a runtime override of the compiled-in value by [`build_sha`].
 pub const ENV_BUILD_SHA: &str = "SPAWN_BUILD_SHA";
 
 /// File name of the spool inside the default per-user state directory.
@@ -211,14 +212,35 @@ fn resolve_build_sha(runtime_env: Option<&str>, compiled: Option<&str>) -> Optio
         .map(|sha| truncate_chars(sha, MAX_BUILD_SHA_CHARS))
 }
 
+static COMPILED_BUILD_SHA: OnceLock<&'static str> = OnceLock::new();
+
+fn register_compiled_build_sha_in(cell: &OnceLock<&'static str>, sha: Option<&'static str>) {
+    if let Some(trimmed) = sha.map(str::trim).filter(|value| !value.is_empty()) {
+        let _ = cell.set(trimmed);
+    }
+}
+
+/// Register the leaf binary's compile-time `SPAWN_BUILD_SHA` value once at
+/// process startup.
+///
+/// Keeping `option_env!("SPAWN_BUILD_SHA")` in the leaf binaries (`spawn-cli`
+/// and `spawn-node-gateway`) rather than inside `spawn-core` prevents a new
+/// release commit's build stamp from invalidating all workspace library crates
+/// on warm release builds. Only the first non-blank registration takes effect;
+/// a non-blank runtime `SPAWN_BUILD_SHA` environment variable still overrides
+/// the registered value in [`build_sha`].
+pub fn register_compiled_build_sha(sha: Option<&'static str>) {
+    register_compiled_build_sha_in(&COMPILED_BUILD_SHA, sha);
+}
+
 /// The build SHA attributed to captured errors.
 ///
 /// Precedence: a non-blank runtime `SPAWN_BUILD_SHA` environment variable
-/// (an operator override), then the compile-time value read directly by
-/// `option_env!("SPAWN_BUILD_SHA")` from the build environment (the deploy
-/// path stamps the deployed commit's short SHA via `deploy/deploy.sh` and
-/// `scripts/sandbox.sh`), then `None` when the variable was not set at
-/// compile time (for example an ordinary developer `cargo build`).
+/// (an operator override), then the compile-time value registered at startup
+/// via [`register_compiled_build_sha`] (stamped by the deploy/release path via
+/// `option_env!("SPAWN_BUILD_SHA")` in the leaf binaries), then `None` when
+/// the variable was not set at compile time (for example an ordinary developer
+/// `cargo build`).
 ///
 /// The former `crates/spawn-core/build.rs` additionally fell back to
 /// `git rev-parse --short=12 HEAD` for developer and CI builds. That script
@@ -234,7 +256,8 @@ fn resolve_build_sha(runtime_env: Option<&str>, compiled: Option<&str>) -> Optio
 #[allow(clippy::disallowed_methods)]
 pub fn build_sha() -> Option<String> {
     let runtime_env = std::env::var(ENV_BUILD_SHA).ok();
-    resolve_build_sha(runtime_env.as_deref(), option_env!("SPAWN_BUILD_SHA"))
+    let compiled = COMPILED_BUILD_SHA.get().copied();
+    resolve_build_sha(runtime_env.as_deref(), compiled)
 }
 
 /// Keep at most `max` Unicode characters of `text`.
@@ -2247,6 +2270,27 @@ mod tests {
         let long = "x".repeat(MAX_BUILD_SHA_CHARS * 2);
         let resolved = resolve_build_sha(Some(&long), None).expect("a value resolves");
         assert_eq!(resolved.chars().count(), MAX_BUILD_SHA_CHARS);
+    }
+
+    #[test]
+    fn register_compiled_build_sha_ignores_blank_and_keeps_first_value() {
+        let cell = OnceLock::new();
+        register_compiled_build_sha_in(&cell, None);
+        assert_eq!(cell.get().copied(), None);
+        register_compiled_build_sha_in(&cell, Some("   "));
+        assert_eq!(cell.get().copied(), None);
+        register_compiled_build_sha_in(&cell, Some("  deadbeef1234  "));
+        assert_eq!(cell.get().copied(), Some("deadbeef1234"));
+        register_compiled_build_sha_in(&cell, Some("cafebabe5678"));
+        assert_eq!(cell.get().copied(), Some("deadbeef1234"));
+        assert_eq!(
+            resolve_build_sha(None, cell.get().copied()),
+            Some("deadbeef1234".to_owned())
+        );
+        assert_eq!(
+            resolve_build_sha(Some("runtime999999"), cell.get().copied()),
+            Some("runtime999999".to_owned())
+        );
     }
 
     #[test]

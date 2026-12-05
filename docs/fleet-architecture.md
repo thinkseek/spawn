@@ -1721,8 +1721,10 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   episode per URL. The `build_sha` carried in every record and alert
   evidence comes from `spawn-core`'s `server_error::build_sha()`: a
   non-blank runtime `SPAWN_BUILD_SHA` wins, otherwise the compile-time
-  value read directly by `option_env!("SPAWN_BUILD_SHA")` from the build
-  environment, otherwise `None`. There is no build script:
+  value read by `option_env!("SPAWN_BUILD_SHA")` in the leaf binaries
+  (`spawn-cli` and `spawn-node-gateway`, registered at startup via
+  `server_error::register_compiled_build_sha` so `spawn-core` and sibling
+  libraries stay cache-valid across commits), otherwise `None`. There is no build script:
   `crates/spawn-core/build.rs` (which used to inject the env value and fall
   back to `git rev-parse --short=12 HEAD` for developer builds) was deleted
   because the gate's absolute `NoBuildTimeCode` check rejects every
