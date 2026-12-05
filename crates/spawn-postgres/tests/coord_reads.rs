@@ -458,7 +458,7 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
         .expect("signing ctx query")
         .expect("signing ctx");
     assert_eq!(ctx.handoff_digest, h1_digest);
-    assert_eq!(ctx.producer, "gate-worker");
+    assert_eq!(ctx.producer, format!("agent_worker_gate_worker_{t}"));
     assert_eq!(ctx.handoff_base, c1.base);
     assert_eq!(ctx.handoff_base_tree, base_tree);
 
@@ -752,12 +752,16 @@ fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
             pkt2_digest.to_string(),
         ),
     ] {
+        let ctx = store
+            .task_signing_context(tid)
+            .expect("signing ctx query")
+            .expect("signing ctx");
         store
             .integrator_record(&json!({
                 "type": "task.gated",
                 "id": tid,
                 "verdict": "accepted",
-                "revision": 1,
+                "revision": ctx.revisions,
                 "base": base,
                 "candidate": cand,
                 "handoff_commit": hc,
