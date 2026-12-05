@@ -75,7 +75,9 @@ now_ms() {
 }
 
 redact_url() {
-  printf '%s' "$1" | sed -E 's#(://)[^/@[:space:]]+@#\1<redacted>@#g'
+  printf '%s' "$1" | sed -E \
+    -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
+    -e 's#[?#][^[:space:]]*$##'
 }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -171,7 +173,15 @@ if [ -n "$tag" ]; then
   [[ "$tag" != */* ]] || die_usage "invalid --tag '$tag'"
 fi
 
-# Reject credential-bearing source URLs before touching git or printing logs.
+# Strictly validate --sha as a single commit/ref token (never an option, refspec,
+# range, reflog, or wildcard glob).
+case "$sha_arg" in
+  "" | -* | *:* | *\** | *\?* | *\[* | *..* | *@\{* | *[[:space:]]* | *[[:cntrl:]]*)
+    die_usage "invalid --sha '$sha_arg' (must be a single commit SHA or ref name)"
+    ;;
+esac
+
+# Reject credential-bearing or query/fragment source URLs before touching git or logging.
 source_is_local=0
 if [ -d "$source_repo" ]; then
   source_repo=$(cd -- "$source_repo" && pwd -P)
@@ -179,6 +189,9 @@ if [ -d "$source_repo" ]; then
 else
   case "$source_repo" in
     *://*)
+      case "$source_repo" in
+        *\?* | *\#*) die "--source-repo URL must not contain a query string or fragment" ;;
+      esac
       authority=${source_repo#*://}
       authority=${authority%%/*}
       case "$authority" in
@@ -248,19 +261,95 @@ LOCK_FALLBACK_DIR=""
 OUT_LOCK_FALLBACK_DIR=""
 SCRATCH_DIRS=()
 ACTIVE_BG_PIDS=()
+RUN_WORKER_TOKEN="spawn-rel-${$}-$(now_ms)"
+
+reap_worker_trees() {
+  [ "${#ACTIVE_BG_PIDS[@]}" -gt 0 ] || return 0
+  python3 - "$RUN_WORKER_TOKEN" "${ACTIVE_BG_PIDS[@]}" <<'PYEOF' || true
+import os, signal, sys, time
+
+token = f"SPAWN_RELEASE_WORKER_TOKEN={sys.argv[1]}".encode()
+roots = {int(x) for x in sys.argv[2:] if x.isdigit()}
+my_pid = os.getpid()
+my_uid = os.getuid()
+
+def find_targets():
+    children = {}
+    tagged = set()
+    all_pids = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != my_uid:
+                continue
+            stat_txt = open(f"/proc/{pid}/stat", "rb").read()
+            rparen = stat_txt.rfind(b")")
+            if rparen < 0:
+                continue
+            fields = stat_txt[rparen + 2:].split()
+            ppid = int(fields[1])
+            children.setdefault(ppid, []).append(pid)
+            all_pids.add(pid)
+        except OSError:
+            continue
+        try:
+            env_bytes = open(f"/proc/{pid}/environ", "rb").read()
+            if token in env_bytes.split(b"\x00"):
+                tagged.add(pid)
+        except OSError:
+            pass
+    targets = set(tagged)
+    stack = [p for p in roots | tagged if p in all_pids]
+    while stack:
+        cur = stack.pop()
+        if cur in targets and cur not in roots and cur not in tagged:
+            continue
+        targets.add(cur)
+        for ch in children.get(cur, ()):
+            if ch not in targets:
+                targets.add(ch)
+                stack.append(ch)
+    return targets
+
+def send_sig(pids, sig):
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+targets = find_targets()
+if not targets:
+    raise SystemExit(0)
+send_sig(targets, signal.SIGTERM)
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    alive = find_targets()
+    if not alive:
+        raise SystemExit(0)
+    time.sleep(0.05)
+alive = find_targets()
+if alive:
+    send_sig(alive, signal.SIGKILL)
+    deadline2 = time.monotonic() + 2.0
+    while time.monotonic() < deadline2 and find_targets():
+        time.sleep(0.05)
+PYEOF
+  local pid
+  for pid in "${ACTIVE_BG_PIDS[@]}"; do
+    [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+  done
+  ACTIVE_BG_PIDS=()
+}
 
 cleanup() {
-  local pid d
-  for pid in "${ACTIVE_BG_PIDS[@]}"; do
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-    fi
-  done
-  for pid in "${ACTIVE_BG_PIDS[@]}"; do
-    if [ -n "$pid" ]; then
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  local d
+  reap_worker_trees
   for d in "${SCRATCH_DIRS[@]}"; do
     [ -z "$d" ] || rmtree "$d"
   done
@@ -333,13 +422,16 @@ run_net() {
   fi
 }
 
-# Strip publish/cloud/database secrets from build subprocesses (cargo, node, pnpm, vite).
+# Strip publish/cloud/database secrets from build & staging subprocesses.
 run_build_env() {
   run_unlocked env \
-    -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_PAT \
+    -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_PAT -u GH_ENTERPRISE_TOKEN \
     -u NPM_TOKEN -u NODE_AUTH_TOKEN \
     -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
-    -u SPAWN_DATABASE_URL -u DATABASE_URL \
+    -u AWS_PROFILE -u AWS_SHARED_CREDENTIALS_FILE -u AWS_CONFIG_FILE \
+    -u SPAWN_DATABASE_URL -u SPAWN_TEST_DATABASE_URL -u SPAWN_FLEET_TEST_DATABASE_URL \
+    -u DATABASE_URL -u PGPASSWORD \
+    "SPAWN_RELEASE_WORKER_TOKEN=$RUN_WORKER_TOKEN" \
     "$@"
 }
 
@@ -482,9 +574,32 @@ infer_gh_repo() {
   fi
 }
 
-gh_tag_exists() {
-  local repo=$1 t=$2
-  run_net gh api "repos/${repo}/git/ref/tags/${t}" >/dev/null 2>&1
+gh_release_state() {
+  local repo=$1 t=$2 out_msg rc=0
+  out_msg=$(run_net gh release view "$t" --repo "$repo" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf 'exists'
+    return 0
+  fi
+  if printf '%s' "$out_msg" | grep -qiE 'release not found|HTTP 404|(^|[^0-9])404([^0-9]|$)'; then
+    printf 'missing'
+    return 0
+  fi
+  die "failed to query GitHub release '$t' in $repo (rc=$rc): $(redact_url "$out_msg" | head -c 240)"
+}
+
+gh_tag_state() {
+  local repo=$1 t=$2 out_msg rc=0
+  out_msg=$(run_net gh api "repos/${repo}/git/ref/tags/${t}" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf 'exists'
+    return 0
+  fi
+  if printf '%s' "$out_msg" | grep -qiE 'Not Found|HTTP 404|(^|[^0-9])404([^0-9]|$)'; then
+    printf 'missing'
+    return 0
+  fi
+  die "failed to query remote Git tag '$t' in $repo (rc=$rc): $(redact_url "$out_msg" | head -c 240)"
 }
 
 gh_tag_commit_sha() {
@@ -505,7 +620,10 @@ web_cache_valid() {
 
 web_deps_valid() {
   local dir=$1
-  [ -f "$dir/.complete" ] && [ -d "$dir/node_modules" ]
+  [ -f "$dir/.complete" ] &&
+    [ -d "$dir/node_modules" ] &&
+    [ -x "$dir/node_modules/.bin/tsc" ] &&
+    [ -x "$dir/node_modules/.bin/vite" ]
 }
 
 t_total_start=$(now_ms)
@@ -527,29 +645,33 @@ target_commit=""
 if [[ "$sha_arg" =~ ^[0-9a-fA-F]{40}$ ]]; then
   target_commit=$(printf '%s' "$sha_arg" | tr '[:upper:]' '[:lower:]')
 elif [ "$source_is_local" -eq 1 ]; then
-  target_commit=$(run_unlocked git -C "$source_repo" rev-parse --verify "${sha_arg}^{commit}" 2>/dev/null) ||
+  target_commit=$(run_unlocked git -C "$source_repo" rev-parse --verify -- "${sha_arg}^{commit}" 2>/dev/null) ||
     die "could not resolve ref '$sha_arg' in local --source-repo $source_repo_safe"
 fi
 
 if [ -n "$target_commit" ]; then
-  if ! full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null); then
+  if ! full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "${target_commit}^{commit}" 2>/dev/null); then
     say "fetching $target_commit from $source_repo_safe"
     if [ "$source_is_local" -eq 1 ]; then
-      run_unlocked git -C "$repo_dir" fetch --no-tags origin "$target_commit" 2>/dev/null ||
-        run_unlocked git -C "$repo_dir" fetch --no-tags origin "$sha_arg" 2>/dev/null ||
+      run_unlocked git -C "$repo_dir" fetch --no-tags -- origin "$target_commit" 2>/dev/null ||
+        run_unlocked git -C "$repo_dir" fetch --no-tags -- origin "$sha_arg" 2>/dev/null ||
         die "could not fetch commit '$target_commit' from $source_repo_safe"
     else
-      run_net git -C "$repo_dir" fetch --no-tags origin "$target_commit" ||
+      run_net git -C "$repo_dir" fetch --no-tags -- origin "$target_commit" ||
         die "could not fetch commit '$target_commit' from $source_repo_safe"
     fi
-    full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "${target_commit}^{commit}" 2>/dev/null) ||
+    full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "${target_commit}^{commit}" 2>/dev/null) ||
       die "commit '$target_commit' unavailable after fetching $source_repo_safe"
   fi
 else
   say "fetching ref '$sha_arg' from $source_repo_safe"
-  run_net git -C "$repo_dir" fetch --no-tags origin "$sha_arg" ||
+  run_net git -C "$repo_dir" fetch --no-tags -- origin "$sha_arg" ||
     die "could not fetch ref '$sha_arg' from $source_repo_safe"
-  full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify "FETCH_HEAD^{commit}" 2>/dev/null) ||
+  fetch_head_file="$repo_dir/.git/FETCH_HEAD"
+  [ -f "$fetch_head_file" ] || die "missing FETCH_HEAD after fetching '$sha_arg'"
+  fetch_lines=$(awk 'NF > 0 { c++ } END { print c + 0 }' "$fetch_head_file")
+  [ "$fetch_lines" -eq 1 ] || die "ref '$sha_arg' resolved to $fetch_lines fetch entries (expected exactly 1)"
+  full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify -- "FETCH_HEAD^{commit}" 2>/dev/null) ||
     die "fetched ref '$sha_arg' did not resolve to a commit"
 fi
 
@@ -612,12 +734,12 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 # Pre-flight: if publishing, refuse BEFORE building if either the GitHub release
-# OR the remote Git tag already exists (prevents silent tag-to-wrong-commit binding).
+# OR the remote Git tag already exists, and fail closed on any non-404 API error.
 if [ "$publish" -eq 1 ]; then
-  if run_net gh release view "$tag" --repo "$gh_repo" >/dev/null 2>&1; then
+  if [ "$(gh_release_state "$gh_repo" "$tag")" = "exists" ]; then
     die "GitHub release '$tag' already exists in $gh_repo"
   fi
-  if gh_tag_exists "$gh_repo" "$tag"; then
+  if [ "$(gh_tag_state "$gh_repo" "$tag")" = "exists" ]; then
     die "remote Git tag '$tag' already exists in $gh_repo; refusing to bind release to an existing tag"
   fi
 fi
@@ -714,8 +836,8 @@ build_web_if_needed() {
   [ -f "$repo_dir/web/pnpm-lock.yaml" ] || die "missing $repo_dir/web/pnpm-lock.yaml"
 
   local web_installer="$repo_dir/scripts/web-install.sh"
-  [ -x "$web_installer" ] || web_installer="$script_dir/web-install.sh"
-  [ -x "$web_installer" ] || die "web-install.sh not found"
+  [ -f "$web_installer" ] || web_installer="$script_dir/web-install.sh"
+  [ -f "$web_installer" ] || die "web-install.sh not found"
 
   local lock_sha web_deps_dir work_web deps_tmp="" stage_slot=""
   lock_sha=$(
@@ -743,7 +865,7 @@ build_web_if_needed() {
     [ ! -f "$work_web/web/pnpm-workspace.yaml" ] || cp -- "$work_web/web/pnpm-workspace.yaml" "$deps_tmp/"
     local net_flag="--prefer-offline"
     [ "$offline" -eq 0 ] || net_flag="--offline"
-    run_build_env "$web_installer" "$deps_tmp" "$net_flag" --strict=web
+    run_build_env sh "$web_installer" "$deps_tmp" "$net_flag" --strict=web
     touch "$deps_tmp/.complete"
     mkdir -p -- "$(dirname -- "$web_deps_dir")"
     rmtree "$web_deps_dir"
@@ -806,8 +928,10 @@ t_stage_start=$(now_ms)
 run_stage=$(mktemp -d "$cache_dir/stage.XXXXXX")
 SCRATCH_DIRS+=("$run_stage")
 
-manifest_builder="$repo_dir/scripts/fleet-build-manifest.sh"
-[ -x "$manifest_builder" ] || manifest_builder="$script_dir/fleet-build-manifest.sh"
+# Use the runner's own fleet-build-manifest.sh so historical commits predating
+# `--scanned-at-ms` still stage deterministically.
+manifest_builder="$script_dir/fleet-build-manifest.sh"
+[ -x "$manifest_builder" ] || manifest_builder="$repo_dir/scripts/fleet-build-manifest.sh"
 [ -x "$manifest_builder" ] || die "fleet-build-manifest.sh not found"
 
 bin_dir_for() {
@@ -860,7 +984,7 @@ if [ "$primary_target" != "$host_target" ]; then
   fi
 fi
 
-run_unlocked "$manifest_builder" "${primary_manifest_args[@]}"
+run_build_env "$manifest_builder" "${primary_manifest_args[@]}"
 verify_arch_binaries "$primary_stage" "$primary_target"
 validate_release_tarball "$primary_stage/web.tar.gz" ||
   die "web.tar.gz failed self-upgrade tarball contract in $primary_stage"
@@ -879,7 +1003,7 @@ for t in "${ordered_targets[@]:1}"; do
 
   verify_arch_binaries "$sec_bin_dir" "$t"
 
-  run_unlocked "$manifest_builder" \
+  run_build_env "$manifest_builder" \
     --mode control-plane \
     --bin-dir "$sec_bin_dir" \
     --web-dir "$web_cache_slot/dist" \
@@ -944,36 +1068,53 @@ if [ "$publish" -eq 1 ]; then
     )
   fi
 
+  # 1) Atomically reserve the remote Git tag at exact $full_sha (GitHub rejects
+  #    concurrent duplicate tag creation with 422 rather than silently rebinding).
+  run_net gh api -X POST "repos/${gh_repo}/git/refs" \
+    -f "ref=refs/tags/${tag}" \
+    -f "sha=${full_sha}" >/dev/null ||
+    die "failed to atomically create remote Git tag '$tag' at $full_sha in $gh_repo"
+
+  # 2) Upload all assets to a private draft release bound to the verified tag.
   run_net gh release create "$tag" \
+    --draft \
+    --verify-tag \
     --repo "$gh_repo" \
     --target "$full_sha" \
     --title "$tag" \
     --notes "$notes" \
     "${pub_assets[@]}"
 
-  # Verify published Git tag dereferences to the exact requested commit.
+  # 3) Verify remote Git tag dereferences to $full_sha and draft checksum assets match
+  #    the run-private staging directory before exposing the release publicly.
   published_commit=$(gh_tag_commit_sha "$gh_repo" "$tag") ||
-    die "could not resolve published Git tag '$tag' in $gh_repo"
+    die "could not resolve reserved Git tag '$tag' in $gh_repo"
   [ "$published_commit" = "$full_sha" ] ||
-    die "published tag '$tag' points to $published_commit instead of $full_sha"
+    die "reserved tag '$tag' points to $published_commit instead of $full_sha"
 
   verify_dir=$(mktemp -d "$cache_dir/verify-pub.XXXXXX")
   SCRATCH_DIRS+=("$verify_dir")
   run_net gh release download "$tag" --repo "$gh_repo" -p SHA256SUMS -D "$verify_dir"
   cmp -s "$publish_dir/SHA256SUMS" "$verify_dir/SHA256SUMS" ||
-    die "published SHA256SUMS does not match staged SHA256SUMS"
+    die "draft SHA256SUMS does not match staged SHA256SUMS"
   if [ "$has_dual_aarch64" -eq 1 ]; then
     run_net gh release download "$tag" --repo "$gh_repo" -p SHA256SUMS.aarch64 -D "$verify_dir"
     cmp -s "$run_stage/SHA256SUMS.aarch64" "$verify_dir/SHA256SUMS.aarch64" ||
-      die "published SHA256SUMS.aarch64 does not match staged SHA256SUMS.aarch64"
+      die "draft SHA256SUMS.aarch64 does not match staged SHA256SUMS.aarch64"
   fi
+
+  # 4) Flip draft -> published only after tag and checksum verification pass.
+  run_net gh release edit "$tag" --repo "$gh_repo" --draft=false
   t_publish_ms=$(($(now_ms) - t_pub_start))
 fi
 
-# 5. Promote finalized artifacts into --out-dir under a dedicated output lock
+# 5. Promote complete finalized release set into --out-dir under a dedicated lock,
+#    clearing stale architecture outputs from previous runs so commits never mix.
 acquire_out_lock "$out_dir"
+declare -A keep_out_entries=()
 for t in "${ordered_targets[@]}"; do
   slug=$(arch_slug_for "$t")
+  keep_out_entries["$slug"]=1
   dest_tmp="$out_dir/${slug}.tmp.$$"
   rmtree "$dest_tmp"
   cp -a "$run_stage/$slug" "$dest_tmp"
@@ -984,10 +1125,18 @@ for t in "${ordered_targets[@]:1}"; do
   slug=$(arch_slug_for "$t")
   tar_name="spawn-${slug}.tar.gz"
   sums_name="SHA256SUMS.${slug#linux-}"
+  keep_out_entries["$tar_name"]=1
+  keep_out_entries["$sums_name"]=1
   cp -- "$run_stage/$tar_name" "$out_dir/${tar_name}.tmp.$$"
   mv -f -- "$out_dir/${tar_name}.tmp.$$" "$out_dir/$tar_name"
   cp -- "$run_stage/$sums_name" "$out_dir/${sums_name}.tmp.$$"
   mv -f -- "$out_dir/${sums_name}.tmp.$$" "$out_dir/$sums_name"
+done
+for stale in linux-x86_64 linux-aarch64 spawn-linux-x86_64.tar.gz spawn-linux-aarch64.tar.gz SHA256SUMS.x86_64 SHA256SUMS.aarch64; do
+  if [ -z "${keep_out_entries[$stale]+x}" ] && [ -e "$out_dir/$stale" ]; then
+    rmtree "$out_dir/$stale"
+    rm -f -- "$out_dir/$stale"
+  fi
 done
 release_out_lock
 

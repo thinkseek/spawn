@@ -45,13 +45,13 @@ run_rel() {
   set -e
 }
 
-# Build a minimal valid fixture git repository with scripts/fleet-build-manifest.sh,
-# scripts/web-install.sh, Cargo.toml, docs/feature-map/registry.json, and web/.
+# Build a minimal valid fixture git repository with non-executable 0644
+# scripts/web-install.sh (matching git mode 100644) and WITHOUT
+# fleet-build-manifest.sh (verifying historical commits predating --scanned-at-ms).
 src_repo="$tmp/src-repo"
 mkdir -p "$src_repo/scripts" "$src_repo/docs/feature-map" "$src_repo/web/test"
-cp "$script_dir/fleet-build-manifest.sh" "$src_repo/scripts/fleet-build-manifest.sh"
 cp "$script_dir/web-install.sh" "$src_repo/scripts/web-install.sh"
-chmod 0755 "$src_repo/scripts/fleet-build-manifest.sh" "$src_repo/scripts/web-install.sh"
+chmod 0644 "$src_repo/scripts/web-install.sh"
 cat > "$src_repo/Cargo.toml" <<'EOF'
 [workspace]
 members = []
@@ -133,48 +133,50 @@ printf '#!/bin/sh\nexit 0\n' > "$fake_sysroot/lib/rustlib/$host_triple/bin/gcc-l
 chmod 0755 "$fake_sysroot/lib/rustlib/$host_triple/bin/gcc-ld/ld.lld"
 
 mock_spawn_sh="$tmp/mock-spawn-impl.sh"
-cat > "$mock_spawn_sh" <<'SPAWNBIN'
+cat > "$mock_spawn_sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "${1-}" = "--version" ]; then
+printf 'spawn_exec gh_token=%s aws_profile=%s test_db=%s args=%s\n' \
+  "\${GH_TOKEN:-}" "\${AWS_PROFILE:-}" "\${SPAWN_TEST_DATABASE_URL:-}" "\$*" >> "$log_file"
+if [ "\${1-}" = "--version" ]; then
   echo "spawn 0.1.0"
   exit 0
 fi
-if [ "${1-}" = "features" ] && [ "${2-}" = "scan" ]; then
+if [ "\${1-}" = "features" ] && [ "\${2-}" = "scan" ]; then
   shift 2
   reg="" out_f=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --registry) reg="$2"; shift 2 ;;
-      --out) out_f="$2"; shift 2 ;;
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      --registry) reg="\$2"; shift 2 ;;
+      --out) out_f="\$2"; shift 2 ;;
       *) shift ;;
     esac
   done
-  head_sha=$(git rev-parse HEAD)
-  reg_sha=$(sha256sum "$reg" | cut -d' ' -f1)
-  now_ms=$(python3 -c 'import time; print(int(time.time()*1000))')
-  cat > "$out_f" <<JSON
-{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"release snapshot","snapshot_head":"$head_sha","registry_sha256":"$reg_sha","report":{"schema_version":1,"scanned_at_ms":$now_ms,"initiative_id":"test-init","boundary":{"project_name":"spawn-test","description":"fixture","included_categories":["code"],"exclusions":[]},"counts":{"total_seen":1,"in_scope":1,"covered":1,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_paths":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{"cap-a":["Cargo.toml"]},"file_to_features":{"Cargo.toml":["cap-a"]}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[{"id":"cap-a","title":"Capability A","kind":"capability","parent":null,"summary":"fixture","status_note":null,"file_count":1}]}
+  head_sha=\$(git rev-parse HEAD)
+  reg_sha=\$(sha256sum "\$reg" | cut -d' ' -f1)
+  now_ms=\$(python3 -c 'import time; print(int(time.time()*1000))')
+  cat > "\$out_f" <<JSON
+{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"release snapshot","snapshot_head":"\$head_sha","registry_sha256":"\$reg_sha","report":{"schema_version":1,"scanned_at_ms":\$now_ms,"initiative_id":"test-init","boundary":{"project_name":"spawn-test","description":"fixture","included_categories":["code"],"exclusions":[]},"counts":{"total_seen":1,"in_scope":1,"covered":1,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{"cap-a":["Cargo.toml"]},"file_to_features":{"Cargo.toml":["cap-a"]}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[{"id":"cap-a","title":"Capability A","kind":"capability","parent":null,"summary":"fixture","status_note":null,"file_count":1}]}
 JSON
   exit 0
 fi
-if [ "${1-}" = "features" ] && [ "${2-}" = "landings" ]; then
+if [ "\${1-}" = "features" ] && [ "\${2-}" = "landings" ]; then
   shift 2
   reg="" out_f=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --registry) reg="$2"; shift 2 ;;
-      --out) out_f="$2"; shift 2 ;;
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      --registry) reg="\$2"; shift 2 ;;
+      --out) out_f="\$2"; shift 2 ;;
       *) shift ;;
     esac
   done
-  head_sha=$(git rev-parse HEAD)
-  reg_sha=$(sha256sum "$reg" | cut -d' ' -f1)
-  printf '{"cards":{"cap-a":[{"at_ms":1,"pr":null,"sha":"%s"}]},"deliverables":{"cap-a":["Cargo.toml"]},"head":"%s","registry_sha256":"%s","schema_version":1}\n' "$head_sha" "$head_sha" "$reg_sha" > "$out_f"
+  head_sha=\$(git rev-parse HEAD)
+  reg_sha=\$(sha256sum "\$reg" | cut -d' ' -f1)
+  printf '{"cards":{"cap-a":[{"at_ms":1,"pr":null,"sha":"%s"}]},"deliverables":{"cap-a":["Cargo.toml"]},"head":"%s","registry_sha256":"%s","schema_version":1}\n' "\$head_sha" "\$head_sha" "\$reg_sha" > "\$out_f"
   exit 0
 fi
 exit 1
-SPAWNBIN
+EOF
 chmod 0755 "$mock_spawn_sh"
 
 host_elf_template="$tmp/host-spawn-elf"
@@ -295,15 +297,52 @@ cat > "$fake_bin/gh" <<EOF
 set -euo pipefail
 printf 'gh proxy=%s args=%s\n' "\${HTTP_PROXY:-}" "\$*" >> "$log_file"
 if [ "\$1" = "api" ]; then
-  path="\$2"
+  shift
+  method="GET"
+  path=""
+  ref_val=""
+  sha_val=""
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      -X) method="\$2"; shift 2 ;;
+      -f)
+        kv="\$2"
+        case "\$kv" in
+          ref=*) ref_val="\${kv#ref=}" ;;
+          sha=*) sha_val="\${kv#sha=}" ;;
+        esac
+        shift 2
+        ;;
+      *) path="\$1"; shift ;;
+    esac
+  done
+  if [ "\$method" = "POST" ]; then
+    case "\$path" in
+      repos/*/git/refs)
+        tag="\${ref_val#refs/tags/}"
+        if [ -f "$gh_state/tags/\$tag" ]; then
+          echo "HTTP 422: Reference already exists" >&2
+          exit 1
+        fi
+        printf '%s' "\$sha_val" > "$gh_state/tags/\$tag"
+        printf '{"ref":"%s","object":{"type":"commit","sha":"%s"}}\n' "\$ref_val" "\$sha_val"
+        exit 0
+        ;;
+    esac
+  fi
   case "\$path" in
     repos/*/git/ref/tags/*)
       tag="\${path##*/}"
+      if [ "\$tag" = "v0.1.0-api-500" ]; then
+        echo "HTTP 500: Internal Server Error" >&2
+        exit 1
+      fi
       if [ -f "$gh_state/tags/\$tag" ]; then
         sha=\$(cat "$gh_state/tags/\$tag")
         printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}\n' "\$tag" "\$sha"
         exit 0
       fi
+      echo "HTTP 404: Not Found" >&2
       exit 1
       ;;
   esac
@@ -311,15 +350,23 @@ if [ "\$1" = "api" ]; then
 fi
 if [ "\$1" = "release" ] && [ "\$2" = "view" ]; then
   tag="\$3"
-  [ -d "$gh_state/releases/\$tag" ] && exit 0 || exit 1
+  if [ -d "$gh_state/releases/\$tag" ]; then
+    exit 0
+  fi
+  echo "release not found" >&2
+  exit 1
 fi
 if [ "\$1" = "release" ] && [ "\$2" = "create" ]; then
   tag="\$3"
   mkdir -p "$gh_state/releases/\$tag"
+  is_draft="false"
+  verify_tag="false"
   target_sha=""
   shift 3
   while [ "\$#" -gt 0 ]; do
     case "\$1" in
+      --draft) is_draft="true"; shift ;;
+      --verify-tag) verify_tag="true"; shift ;;
       --target)
         target_sha="\$2"
         printf '%s=%s\n' "\$1" "\$2" >> "$gh_state/releases/\$tag/meta.txt"
@@ -335,9 +382,23 @@ if [ "\$1" = "release" ] && [ "\$2" = "create" ]; then
         ;;
     esac
   done
-  if [ ! -f "$gh_state/tags/\$tag" ]; then
-    printf '%s' "\$target_sha" > "$gh_state/tags/\$tag"
+  if [ "\$verify_tag" = "true" ] && [ ! -f "$gh_state/tags/\$tag" ]; then
+    echo "tag \$tag does not exist on remote" >&2
+    exit 1
   fi
+  printf '%s' "\$is_draft" > "$gh_state/releases/\$tag/draft.state"
+  exit 0
+fi
+if [ "\$1" = "release" ] && [ "\$2" = "edit" ]; then
+  tag="\$3"
+  shift 3
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      --draft=false) printf 'false' > "$gh_state/releases/\$tag/draft.state"; shift ;;
+      --repo) shift 2 ;;
+      *) shift ;;
+    esac
+  done
   exit 0
 fi
 if [ "\$1" = "release" ] && [ "\$2" = "download" ]; then
@@ -376,6 +437,18 @@ run_rel --source-repo "https://user:secret@github.com/thinkseek/spawn.git" --cac
 check "refuses credential-bearing --source-repo URL without echoing secret" \
   '[ "$rc" -eq 1 ] && ! printf "%s" "$out" | grep -q "secret"'
 
+run_rel --source-repo "https://github.com/thinkseek/spawn.git?token=leak" --cache-dir "$cache_dir"
+check "refuses query-bearing --source-repo URL" '[ "$rc" -eq 1 ]'
+
+run_rel --sha "--all" --source-repo "$src_repo" --cache-dir "$cache_dir"
+check "rejects option-shaped --sha" '[ "$rc" -eq 2 ]'
+
+run_rel --sha "refs/heads/*" --source-repo "$src_repo" --cache-dir "$cache_dir"
+check "rejects wildcard --sha" '[ "$rc" -eq 2 ]'
+
+run_rel --sha "HEAD:refs/heads/foo" --source-repo "$src_repo" --cache-dir "$cache_dir"
+check "rejects refspec --sha" '[ "$rc" -eq 2 ]'
+
 run_rel --source-repo "$src_repo" --cache-dir "$src_repo/nested-cache"
 check "refuses --cache-dir inside --source-repo" '[ "$rc" -eq 1 ]'
 
@@ -400,16 +473,18 @@ fi
 
 out_fast="$tmp/out-fast"
 set +e
-out=$(GH_TOKEN="ghp_should_not_leak_to_builds" PATH="$fake_bin:$PATH" "$release_sh" \
+out=$(GH_TOKEN="ghp_should_not_leak_to_builds" AWS_PROFILE="prod-secret" \
+  SPAWN_TEST_DATABASE_URL="postgres://secret@localhost/db" \
+  PATH="$fake_bin:$PATH" "$release_sh" \
   --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" \
   --mode fast --targets "$build_targets" --jobs 16 --offline 2>&1)
 rc=$?
 set -e
-check "fast build exits 0" '[ "$rc" -eq 0 ]'
+check "fast build exits 0 (including non-executable 0644 web-install.sh and historical commit without manifest script)" '[ "$rc" -eq 0 ]'
 check "fast build passes explicit --target, incremental=1, lto=off, cgu=64, strip=symbols, build_sha" \
   'grep -q "target=$host_triple jobs=.* incr=1 lto=off cgu=64 strip=symbols sha=$fixture_short12" "$log_file"'
-check "fast build strips GH_TOKEN and closes lock FD 9 before cargo/node/pnpm" \
-  'grep -q "gh_token= fd9=no" "$log_file" && ! grep -q "ghp_should_not_leak" "$log_file"'
+check "fast build strips GH_TOKEN/AWS_PROFILE/SPAWN_TEST_DATABASE_URL across cargo, node, pnpm, and staging spawn" \
+  'grep -q "gh_token= fd9=no" "$log_file" && grep -q "spawn_exec gh_token= aws_profile= test_db= " "$log_file" && ! grep -q "ghp_should_not_leak\|prod-secret" "$log_file"'
 check "web build runs through web-install.sh with pnpm-workspace.yaml" \
   'grep -q "pnpm .*workspace=yes gh_token= args=install --frozen-lockfile --offline --ignore-scripts" "$log_file"'
 check "fast build enables bundled lld on native target" \
@@ -468,16 +543,26 @@ check "warm run resolves advancing HEAD commit instead of stale cache HEAD" \
 check "warm run skips pnpm on cached web tree" '! grep -q "^pnpm " "$log_file"'
 check "warm run still executes liveTopics contract test" 'grep -q "^node gh_token= args=--test test/liveTopics.test.ts" "$log_file"'
 
-# 6. Broken web cache (.complete without dist/index.html) self-heals cleanly.
+# 6. Broken web cache (.complete without dist/index.html) and broken web-deps
+# (.complete without tsc/vite binaries) both self-heal cleanly.
 web_tree_sha=$(git -C "$src_repo" rev-parse "${fixture_sha2}:web")
 rm -f "$cache_dir/web-cache/$web_tree_sha/dist/index.html"
+rm -f "$cache_dir"/web-deps/*/node_modules/.bin/tsc
 : > "$log_file"
 run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-heal" \
   --mode fast --targets "$host_target" --jobs 8 --offline
-check "broken web cache entry self-heals on rebuild" \
-  '[ "$rc" -eq 0 ] && [ -f "$cache_dir/web-cache/$web_tree_sha/dist/index.html" ]'
+check "broken web cache and broken web-deps self-heal on rebuild" \
+  '[ "$rc" -eq 0 ] && [ -f "$cache_dir/web-cache/$web_tree_sha/dist/index.html" ] && grep -q "^pnpm " "$log_file"'
 
-# 7. Publish + --no-proxy + tag-commit verification + pre-existing Git tag refusal
+# 6b. Reusing --out-dir from dual-arch for single-arch removes stale secondary outputs.
+if [ "$host_target" = "linux/x86_64" ]; then
+  run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" \
+    --mode fast --targets "linux/x86_64" --jobs 8 --offline
+  check "reusing --out-dir for x86-only clears stale aarch64 outputs" \
+    '[ "$rc" -eq 0 ] && [ -d "$out_fast/linux-x86_64" ] && [ ! -e "$out_fast/linux-aarch64" ] && [ ! -e "$out_fast/spawn-linux-aarch64.tar.gz" ] && [ ! -e "$out_fast/SHA256SUMS.aarch64" ]'
+fi
+
+# 7. Atomic draft publish + --no-proxy + tag-commit verification + pre-existing tag & API error checks
 : > "$log_file"
 out_pub="$tmp/out-pub"
 set +e
@@ -488,7 +573,8 @@ out=$(HTTP_PROXY="http://127.0.0.1:18118" PATH="$fake_bin:$PATH" "$release_sh" \
 rc=$?
 set -e
 check "publish exits 0" '[ "$rc" -eq 0 ]'
-check "--no-proxy clears HTTP_PROXY for gh calls" 'grep -q "^gh proxy= args=release create v0.1.0-testpub" "$log_file"'
+check "--no-proxy clears HTTP_PROXY and reserves tag atomically before draft create + final publish" \
+  'grep -q "^gh proxy= args=api -X POST repos/thinkseek/spawn/git/refs" "$log_file" && grep -q "^gh proxy= args=release create v0.1.0-testpub --draft --verify-tag" "$log_file" && grep -q "^gh proxy= args=release edit v0.1.0-testpub --repo thinkseek/spawn --draft=false" "$log_file" && [ "$(cat "$gh_state/releases/v0.1.0-testpub/draft.state")" = "false" ]'
 check "publish uploads canonical 8 x86_64 assets" \
   '[ -f "$gh_state/releases/v0.1.0-testpub/SHA256SUMS" ] && [ -f "$gh_state/releases/v0.1.0-testpub/spawn" ] && [ -f "$gh_state/releases/v0.1.0-testpub/web.tar.gz" ]'
 check "publish notes contain zero Co-Authored-By trailers" \
@@ -510,6 +596,13 @@ printf '%s' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$gh_state/tags/v0.1.0-
 run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-orphan" \
   --mode fast --targets "$host_target" --publish --repo "thinkseek/spawn" --tag "v0.1.0-orphan-tag"
 check "publish refuses pre-existing remote Git tag without release before cargo" \
+  '[ "$rc" -eq 1 ] && ! grep -q "^cargo " "$log_file"'
+
+# Non-404 API error during preflight fails closed before cargo.
+: > "$log_file"
+run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-apierr" \
+  --mode fast --targets "$host_target" --publish --repo "thinkseek/spawn" --tag "v0.1.0-api-500"
+check "publish fails closed on non-404 tag API error before cargo" \
   '[ "$rc" -eq 1 ] && ! grep -q "^cargo " "$log_file"'
 
 printf '\ntest-release-spawn: %d passed, %d failed\n' "$pass" "$fail"
