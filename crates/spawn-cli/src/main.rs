@@ -175,6 +175,7 @@ const MORE_USAGE: &str = concat!(
      spawn context verify-chain --trust-anchors <file> <file|->\n       \
      spawn context plan-waves <file|->\n       \
      spawn context verify-dag <file|->\n       \
+     spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
      spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \

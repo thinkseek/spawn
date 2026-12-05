@@ -542,7 +542,7 @@ impl NodeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DagEventEnvelope {
-    /// Position in the log, counting from 0.
+    /// Position in the log, counting from 1.
     pub seq: u64,
     /// Digest of the previous envelope, absent for the first.
     pub prev_digest: Option<Sha256>,
@@ -550,6 +550,20 @@ pub struct DagEventEnvelope {
     pub event_digest: Sha256,
     /// What happened.
     pub kind: DagEventKind,
+}
+
+impl DagEventEnvelope {
+    /// Construct an envelope whose [`Self::event_digest`] commits to `seq`,
+    /// `prev_digest`, and `kind` using [`super::proof::compute_event_digest`].
+    pub fn sealed(seq: u64, prev_digest: Option<Sha256>, kind: DagEventKind) -> Self {
+        let event_digest = super::proof::compute_event_digest(seq, prev_digest.as_ref(), &kind);
+        Self {
+            seq,
+            prev_digest,
+            event_digest,
+            kind,
+        }
+    }
 }
 
 /// What one log event does.

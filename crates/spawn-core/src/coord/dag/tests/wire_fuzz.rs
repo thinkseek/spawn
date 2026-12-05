@@ -85,12 +85,7 @@ fn passed() -> GateEvidence {
 }
 
 fn envelope(seq: u64, prev: Option<Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-    DagEventEnvelope {
-        seq,
-        prev_digest: prev,
-        event_digest: digest(format!("event-{seq}").as_bytes()),
-        kind,
-    }
+    DagEventEnvelope::sealed(seq, prev, kind)
 }
 
 fn chain(kinds: Vec<DagEventKind>) -> Vec<DagEventEnvelope> {

@@ -25,10 +25,56 @@ mod render;
 mod tests;
 
 use serde::Deserialize;
-use spawn_core::coord::{Blocker, Outcome, Sha256, WAKE_CAP};
+use spawn_core::coord::dag::{DagLeaseKind, DagLeaseSpec};
+use spawn_core::coord::{Blocker, LeaseMode, Outcome, Sha256, WAKE_CAP};
 use spawn_postgres::PostgresStore;
 
 pub(crate) use render::render;
+
+/// Project live [`ViewInputs`] onto `coord_store::dag::project_view_dag`.
+pub(crate) fn dag_summary(
+    inputs: &ViewInputs,
+) -> Option<crate::coord_store::dag::LiveDagProjection> {
+    let tasks: Vec<crate::coord_store::dag::ViewDagTask> = inputs
+        .tasks
+        .iter()
+        .map(|task| {
+            let dependencies = task
+                .handoff
+                .as_ref()
+                .map(ViewHandoff::dependencies)
+                .unwrap_or_default();
+            let leases = task
+                .leases
+                .iter()
+                .filter_map(|lease| {
+                    let kind = match lease.kind.as_str() {
+                        "file" => DagLeaseKind::File,
+                        "dir" => DagLeaseKind::Dir,
+                        _ => return None,
+                    };
+                    let mode = match lease.mode.as_str() {
+                        "exclusive" => LeaseMode::Exclusive,
+                        "shared" => LeaseMode::Shared,
+                        _ => return None,
+                    };
+                    Some(DagLeaseSpec {
+                        path: lease.path.clone(),
+                        kind,
+                        mode,
+                    })
+                })
+                .collect();
+            crate::coord_store::dag::ViewDagTask {
+                id: task.id,
+                predecessor: task.predecessor,
+                dependencies,
+                leases,
+            }
+        })
+        .collect();
+    crate::coord_store::dag::project_view_dag(&tasks)
+}
 
 /// Most decisions in force a view lists.
 pub(crate) const DECISIONS: usize = 16;

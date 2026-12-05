@@ -6665,6 +6665,7 @@ impl Judge {
         // clear a validator alert (crate::alerts, `validator_defect`).
         let passed: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         let reused: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let impacted_crates: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
         // A gate on a main that is red (design-main-red.md) runs only as a
         // probe ([`Integrator::red_holds`]): its record says so.
         let probe = mission.red.as_ref().is_some_and(|red| red.main == main);
@@ -6802,6 +6803,9 @@ impl Judge {
             }
             if !reused.borrow().is_empty() {
                 record_value["reused"] = json!(*reused.borrow());
+            }
+            if !impacted_crates.borrow().is_empty() {
+                record_value["impacted_crates"] = json!(*impacted_crates.borrow());
             }
             if !red_scenarios.borrow().is_empty() {
                 record_value["main_red_scenarios"] = json!(*red_scenarios.borrow());
@@ -6971,6 +6975,24 @@ impl Judge {
             judging::describe(&json!({"candidate": candidate, "branch": branch}))?;
             candidate
         };
+        match try_pre_gate_contract_hygiene(&PreGateHygieneRequest {
+            store: store.as_ref(),
+            repo: &repo,
+            root: &self.root,
+            mirror,
+            mirror_path: &mirror_path,
+            task_id: task.id,
+            main,
+            candidate: &candidate,
+            enforce_contract: self.adopted.is_none(),
+        })? {
+            PreGateHygieneOutcome::Pass { impacted } => {
+                impacted_crates.replace(impacted);
+            }
+            PreGateHygieneOutcome::Rejected(reason) => {
+                return rejected(&reason, "");
+            }
+        }
         // The gate reads the mirror. A D6-native candidate is in the ledger
         // and CAS only ([`Self::d6_landing_candidate`]), so the border puts
         // it there first; a git-side one ([`landing_candidate`]) is there
@@ -7010,6 +7032,13 @@ impl Judge {
             })
             .cloned()
             .collect();
+        gate_env.retain(|(name, _)| name != "SPAWN_GATE_IMPACTED_CRATES");
+        if !impacted_crates.borrow().is_empty() {
+            gate_env.push((
+                "SPAWN_GATE_IMPACTED_CRATES".to_string(),
+                impacted_crates.borrow().join(","),
+            ));
+        }
         // Only a gate that runs on the test database can fail because it
         // did: a mission whose gate needs none ([`NO_TEST_DATABASE`]) has no
         // host faults, and the test server's log says nothing about it.
@@ -8951,6 +8980,294 @@ fn sign_gate_attestation(req: &GateSigningRequest<'_>) -> Result<String, String>
     };
     let msg = attestation_statement_bytes(&statement).map_err(|error| error.to_string())?;
     Ok(key.sign_b64u(&msg))
+}
+
+struct PreGateHygieneRequest<'a> {
+    store: &'a PostgresStore,
+    repo: &'a LocalWorkspaceStore,
+    root: &'a Path,
+    mirror: &'a Path,
+    mirror_path: &'a str,
+    task_id: i64,
+    main: &'a str,
+    candidate: &'a str,
+    enforce_contract: bool,
+}
+
+enum PreGateHygieneOutcome {
+    Pass { impacted: Vec<String> },
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PreGateHygieneViolation {
+    pub(super) invariant: &'static str,
+    pub(super) path: Option<spawn_core::coord::RepoPath>,
+    pub(super) detail: String,
+}
+
+pub(super) fn evaluate_pre_gate_contract_hygiene(
+    contract: &spawn_core::coord::TaskContract,
+    merkle_changes: &[spawn_core::coord::MerkleFileChange],
+    protected_lists: &std::collections::BTreeMap<
+        spawn_core::coord::Sha256,
+        spawn_core::coord::ProtectedList,
+    >,
+    production_sources: &[spawn_core::coord::ProductionSource],
+) -> Vec<PreGateHygieneViolation> {
+    use spawn_core::coord::{Invariant, find_test_env_in_production};
+
+    let mut violations = Vec::new();
+    for change in merkle_changes {
+        let path = change.path();
+        if !contract.leases.iter().any(|lease| lease.path.covers(path)) {
+            violations.push(PreGateHygieneViolation {
+                invariant: "leases_respected",
+                path: Some(path.clone()),
+                detail: format!("modified {} outside contract leases", path.as_str()),
+            });
+        }
+    }
+    for invariant in &contract.invariants {
+        let Invariant::ProtectedPathsUntouched { list } = invariant else {
+            continue;
+        };
+        let Some(protected) = protected_lists.get(list) else {
+            violations.push(PreGateHygieneViolation {
+                invariant: "protected_paths_untouched",
+                path: None,
+                detail: format!("protected list {list} missing from CAS"),
+            });
+            continue;
+        };
+        for change in merkle_changes {
+            let path = change.path();
+            if protected.protects(path.as_str()) {
+                violations.push(PreGateHygieneViolation {
+                    invariant: "protected_paths_untouched",
+                    path: Some(path.clone()),
+                    detail: format!("touched protected path {}", path.as_str()),
+                });
+            }
+        }
+    }
+    for source in production_sources {
+        if let Some(variable) = find_test_env_in_production(&source.path, &source.content) {
+            violations.push(PreGateHygieneViolation {
+                invariant: "no_build_time_code",
+                path: Some(source.path.clone()),
+                detail: format!(
+                    "production source {} references test env {variable} (ADR-013)",
+                    source.path.as_str()
+                ),
+            });
+        }
+    }
+    violations
+}
+
+fn format_hygiene_violations(violations: &[PreGateHygieneViolation]) -> String {
+    let shown: Vec<String> = violations
+        .iter()
+        .take(5)
+        .map(|violation| match &violation.path {
+            Some(path) => format!(
+                "[{}] {}: {}",
+                violation.invariant,
+                path.as_str(),
+                violation.detail
+            ),
+            None => format!("[{}] {}", violation.invariant, violation.detail),
+        })
+        .collect();
+    match violations.len().saturating_sub(5) {
+        0 => format!("pre-gate contract hygiene violation: {}", shown.join("; ")),
+        extra => format!(
+            "pre-gate contract hygiene violation: {}; (+{extra} more)",
+            shown.join("; ")
+        ),
+    }
+}
+
+fn is_pure_binary_asset(path: &spawn_core::coord::RepoPath) -> bool {
+    let Some(ext) = std::path::Path::new(path.as_str())
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "pdf"
+    )
+}
+
+fn compute_candidate_workspace_impact(
+    root: &Path,
+    touched: &[spawn_core::coord::RepoPath],
+) -> Vec<String> {
+    if touched.is_empty() {
+        return Vec::new();
+    }
+    crate::coord_store::dag::compute_workspace_impact(root, touched)
+        .map(|impact| impact.impacted_crates)
+        .unwrap_or_default()
+}
+
+fn load_contract_protected_lists(
+    cas: &spawn_host::CasMerkleStore,
+    contract: &spawn_core::coord::TaskContract,
+) -> Result<
+    std::collections::BTreeMap<spawn_core::coord::Sha256, spawn_core::coord::ProtectedList>,
+    String,
+> {
+    use spawn_core::coord::{Invariant, ProtectedList, Sha256};
+
+    let mut needed = std::collections::BTreeSet::new();
+    for invariant in &contract.invariants {
+        if let Invariant::ProtectedPathsUntouched { list } = invariant {
+            needed.insert(*list);
+        }
+    }
+    let mut loaded = std::collections::BTreeMap::new();
+    if needed.is_empty() {
+        return Ok(loaded);
+    }
+    let ctx_cas = crate::coord_store::cas::ContextCas::open(cas.cas().root())?;
+    for digest in needed {
+        let bytes = ctx_cas
+            .get(&digest)?
+            .ok_or_else(|| format!("protected list {digest} is missing from CAS"))?;
+        let actual = Sha256::of(&bytes);
+        if actual != digest {
+            return Err(format!(
+                "protected list {digest} digest mismatch: got {actual}"
+            ));
+        }
+        let parsed = ProtectedList::parse(&bytes)?;
+        loaded.insert(digest, parsed);
+    }
+    Ok(loaded)
+}
+
+fn git_mirror_touched_paths(
+    mirror: &Path,
+    mirror_path: &str,
+    main: &str,
+    candidate: &str,
+) -> Vec<spawn_core::coord::RepoPath> {
+    let Ok(_hold) = sources::hold_safe_mirror(mirror) else {
+        return Vec::new();
+    };
+    let Ok(diff) = sources::controller_git()
+        .args([
+            "--git-dir",
+            mirror_path,
+            "diff",
+            "--name-only",
+            "-z",
+            main,
+            candidate,
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !diff.status.success() {
+        return Vec::new();
+    }
+    diff.stdout
+        .split(|&byte| byte == 0)
+        .filter(|raw| !raw.is_empty())
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .filter_map(|rel| spawn_core::coord::RepoPath::new(rel).ok())
+        .collect()
+}
+
+fn try_pre_gate_contract_hygiene(
+    req: &PreGateHygieneRequest<'_>,
+) -> Result<PreGateHygieneOutcome, String> {
+    let (D6SnapshotLookup::Found(base_snap), D6SnapshotLookup::Found(cand_snap)) = (
+        Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.main)?,
+        Judge::lookup_d6_snapshot(req.repo.d6_workspace(), req.candidate)?,
+    ) else {
+        let touched =
+            git_mirror_touched_paths(req.mirror, req.mirror_path, req.main, req.candidate);
+        let impacted = compute_candidate_workspace_impact(req.root, &touched);
+        return Ok(PreGateHygieneOutcome::Pass { impacted });
+    };
+    let cas = req.repo.d6_workspace().store().as_ref();
+    let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
+        cas,
+        &base_snap.tree.to_string(),
+        &cand_snap.tree.to_string(),
+    )?;
+    let touched: Vec<spawn_core::coord::RepoPath> = merkle_changes
+        .iter()
+        .map(|change| change.path().clone())
+        .collect();
+    let impacted = compute_candidate_workspace_impact(req.root, &touched);
+    if !req.enforce_contract {
+        return Ok(PreGateHygieneOutcome::Pass { impacted });
+    }
+    let Some(held) = req
+        .store
+        .task_contract_held(req.task_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(PreGateHygieneOutcome::Pass { impacted });
+    };
+    let protected_lists = match load_contract_protected_lists(cas, &held.contract) {
+        Ok(lists) => lists,
+        Err(msg) => {
+            return Ok(PreGateHygieneOutcome::Rejected(format!(
+                "pre-gate contract hygiene violation: {msg}"
+            )));
+        }
+    };
+    let text_changes: Vec<spawn_core::coord::MerkleFileChange> = merkle_changes
+        .iter()
+        .filter(|change| !is_pure_binary_asset(change.path()))
+        .cloned()
+        .collect();
+    let production_sources = match crate::coord_store::keys::read_d6_production_sources(
+        cas,
+        req.task_id,
+        &cand_snap.tree.to_string(),
+        &text_changes,
+    ) {
+        Ok(sources) => sources,
+        Err(msg) => {
+            return Ok(PreGateHygieneOutcome::Rejected(format!(
+                "pre-gate contract hygiene violation: {msg}"
+            )));
+        }
+    };
+    let violations = evaluate_pre_gate_contract_hygiene(
+        &held.contract,
+        &merkle_changes,
+        &protected_lists,
+        &production_sources,
+    );
+    if violations.is_empty() {
+        Ok(PreGateHygieneOutcome::Pass { impacted })
+    } else {
+        Ok(PreGateHygieneOutcome::Rejected(format_hygiene_violations(
+            &violations,
+        )))
+    }
 }
 
 fn halt(store: &PostgresStore, mission: &Mission, reason: &str) -> Result<(), String> {

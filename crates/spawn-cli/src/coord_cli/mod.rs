@@ -19,6 +19,7 @@ mod dag_cmd;
 mod decide;
 mod export_chain;
 mod input;
+mod preflight;
 mod revision;
 mod show;
 mod verify_chain;
@@ -51,6 +52,7 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        spawn context verify-chain --trust-anchors <file> <file|->
        spawn context plan-waves <file|->
        spawn context verify-dag <file|->
+       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from
        the log (a contract, a decision or a sealed handoff) and written back. The bytes are
@@ -62,7 +64,9 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        plan-waves: folds a dag plan JSON into waves, exiting 0 when the plan folds or 1 when
        refused.
        verify-dag: folds a dag verify request JSON against its event log, exiting 0 when the
-       log folds or 1 when refused)";
+       log folds or 1 when refused.
+       preflight: offline coordination, contract, ADR-013, and crate-impact check, exiting 0
+       when clear or 1 on violations)";
 
 /// `spawn context ...`
 pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
@@ -72,6 +76,7 @@ pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
         Some((verb, tail)) if verb == "verify-chain" => verify_chain::command(tail),
         Some((verb, tail)) if verb == "plan-waves" => dag_cmd::plan_waves_command(tail),
         Some((verb, tail)) if verb == "verify-dag" => dag_cmd::verify_dag_command(tail),
+        Some((verb, tail)) if verb == "preflight" => preflight::command(tail),
         _ => Err(CONTEXT_USAGE.to_string()),
     }
 }

@@ -426,7 +426,7 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
             &h1_snap_str,
             h1.commit.as_str(),
             &h1_tree,
-            &[base_snap_str.clone()],
+            std::slice::from_ref(&base_snap_str),
             "spawn",
             2,
         )

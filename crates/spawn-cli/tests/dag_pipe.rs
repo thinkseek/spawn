@@ -108,12 +108,7 @@ fn passing_gate() -> GateEvidence {
 }
 
 fn envelope(seq: u64, previous: Option<&Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-    DagEventEnvelope {
-        seq,
-        prev_digest: previous.copied(),
-        event_digest: Sha256::of(&[u8::try_from(seq).unwrap_or(u8::MAX)]),
-        kind,
-    }
+    DagEventEnvelope::sealed(seq, previous.copied(), kind)
 }
 
 fn start(node_id: &str, worker: &str) -> DagEventKind {
@@ -364,4 +359,18 @@ fn cli_dag_commands_refuse_a_file_above_the_cap() {
             "{verb} unexpected stderr: {stderr}"
         );
     }
+}
+
+#[test]
+fn cli_verify_dag_refuses_tampered_envelope_payload() {
+    let mut forged = verified_request();
+    forged.events[0].kind = start("root", "impostor");
+    let output = run_stdin(
+        "verify-dag",
+        &serde_json::to_vec(&forged).expect("serialize forged"),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let body = json_stdout(&output);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error_code"], "broken_chain");
 }

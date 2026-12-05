@@ -71,6 +71,8 @@ pub(super) struct Parts {
     pub(super) approvals: Vec<Value>,
     /// The supervisor's `for_owner` notes.
     pub(super) for_owner: Value,
+    /// Optional raw `coordinator_view_inputs` JSON for live DAG projection.
+    pub(super) coord_view_inputs: Option<Value>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -93,6 +95,45 @@ fn last_failure(mission: &Value, gates: &Value) -> Value {
             })
         })
         .max_by_key(|failure| failure["at_ms"].as_i64().unwrap_or(0))
+        .unwrap_or(Value::Null)
+}
+
+fn compose_missions(board: &Value, gates: &Value) -> Vec<Value> {
+    board["missions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|mission| matches!(mission["state"].as_str(), Some("open" | "active")))
+        .take(MISSIONS_MAX)
+        .map(|mission| {
+            let open_tasks = mission["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|task| {
+                    !matches!(
+                        task["state"].as_str(),
+                        Some("accepted" | "landed" | "cancelled")
+                    )
+                })
+                .count();
+            json!({
+                "id": mission["id"],
+                "title": clip(first_line(mission["text"].as_str().unwrap_or("")), 120),
+                "state": mission["state"],
+                "halted": mission["halt"]["reason"].as_str().map(|reason| clip(reason, REASON_CHARS)),
+                "open_tasks": open_tasks,
+                "last_gate_failure": last_failure(mission, gates),
+            })
+        })
+        .collect()
+}
+
+fn compose_dag(raw_inputs: Option<&Value>) -> Value {
+    raw_inputs
+        .and_then(|raw| serde_json::from_value::<crate::coord_view::ViewInputs>(raw.clone()).ok())
+        .and_then(|inputs| crate::coord_view::dag_summary(&inputs))
+        .and_then(|projection| serde_json::to_value(projection).ok())
         .unwrap_or(Value::Null)
 }
 
@@ -124,34 +165,7 @@ pub(super) fn compose(parts: &Parts, now: i64) -> Value {
             })
         })
         .collect();
-    let missions: Vec<Value> = parts.board["missions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|mission| matches!(mission["state"].as_str(), Some("open" | "active")))
-        .take(MISSIONS_MAX)
-        .map(|mission| {
-            let open_tasks = mission["tasks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|task| {
-                    !matches!(
-                        task["state"].as_str(),
-                        Some("accepted" | "landed" | "cancelled")
-                    )
-                })
-                .count();
-            json!({
-                "id": mission["id"],
-                "title": clip(first_line(mission["text"].as_str().unwrap_or("")), 120),
-                "state": mission["state"],
-                "halted": mission["halt"]["reason"].as_str().map(|reason| clip(reason, REASON_CHARS)),
-                "open_tasks": open_tasks,
-                "last_gate_failure": last_failure(mission, &parts.gates),
-            })
-        })
-        .collect();
+    let missions = compose_missions(&parts.board, &parts.gates);
     let approvals: Vec<Value> = parts
         .approvals
         .iter()
@@ -175,12 +189,14 @@ pub(super) fn compose(parts: &Parts, now: i64) -> Value {
                    "at_ms": note["at_ms"]})
         })
         .collect();
+    let dag = compose_dag(parts.coord_view_inputs.as_ref());
     let text = digest_text(
         &fleet,
         &nodes,
         &missions,
         &approvals,
         &for_owner,
+        &dag,
         parts.approvals.len(),
     );
     json!({
@@ -190,9 +206,72 @@ pub(super) fn compose(parts: &Parts, now: i64) -> Value {
         "missions": missions,
         "approvals": approvals,
         "for_owner": for_owner,
+        "dag": dag,
         "digest_text": text,
         "warnings": parts.warnings,
     })
+}
+
+fn push_node_lines(nodes: &[Value], lines: &mut Vec<String>) {
+    if nodes.is_empty() {
+        return;
+    }
+    lines.push("### Nodes".to_string());
+    for node in nodes {
+        let mut words = vec![format!(
+            "- {} {}",
+            node["name"].as_str().unwrap_or("?"),
+            node["state"].as_str().unwrap_or("?")
+        )];
+        if let Some(load) = node["load1"].as_f64() {
+            words.push(format!("load {load:.2}"));
+        }
+        if let Some(power) = node["power"].as_object() {
+            let on_ac = power.get("on_ac").and_then(Value::as_bool) == Some(true);
+            let pct = power
+                .get("battery_pct")
+                .and_then(Value::as_u64)
+                .map_or_else(String::new, |pct| format!(" {pct}%"));
+            words.push(format!("{}{pct}", if on_ac { "AC" } else { "battery" }));
+        }
+        if node["low_battery_drain"] == true {
+            words.push("LOW-BATTERY soft-drain".to_string());
+        } else if node["effective_drained"] == true {
+            words.push("drained".to_string());
+        }
+        lines.push(words.join(", "));
+    }
+}
+
+fn push_mission_lines(missions: &[Value], lines: &mut Vec<String>) {
+    if missions.is_empty() {
+        return;
+    }
+    lines.push("### Missions".to_string());
+    for mission in missions {
+        let mut line = format!(
+            "- #{} {} ({}, {} open tasks)",
+            mission["id"],
+            mission["title"].as_str().unwrap_or(""),
+            mission["state"].as_str().unwrap_or("?"),
+            mission["open_tasks"]
+        );
+        if let Some(halted) = mission["halted"].as_str() {
+            line = format!("{line} HALTED: {halted}");
+        }
+        lines.push(line);
+        let failure = &mission["last_gate_failure"];
+        if failure.is_object() {
+            lines.push(format!(
+                "  - last gate failure: task {} {}{}",
+                failure["task"],
+                failure["verdict"].as_str().unwrap_or("?"),
+                failure["reason"]
+                    .as_str()
+                    .map_or_else(String::new, |reason| format!(": {reason}"))
+            ));
+        }
+    }
 }
 
 /// The Markdown block: a heading and a few bullets per part, under
@@ -204,6 +283,7 @@ fn digest_text(
     missions: &[Value],
     approvals: &[Value],
     for_owner: &[Value],
+    dag: &Value,
     approvals_total: usize,
 ) -> String {
     let mut lines = vec!["## Spawn digest".to_string()];
@@ -223,60 +303,8 @@ fn digest_text(
             format!(" ({})", states.join(", "))
         }
     ));
-    if !nodes.is_empty() {
-        lines.push("### Nodes".to_string());
-        for node in nodes {
-            let mut words = vec![format!(
-                "- {} {}",
-                node["name"].as_str().unwrap_or("?"),
-                node["state"].as_str().unwrap_or("?")
-            )];
-            if let Some(load) = node["load1"].as_f64() {
-                words.push(format!("load {load:.2}"));
-            }
-            if let Some(power) = node["power"].as_object() {
-                let on_ac = power.get("on_ac").and_then(Value::as_bool) == Some(true);
-                let pct = power
-                    .get("battery_pct")
-                    .and_then(Value::as_u64)
-                    .map_or_else(String::new, |pct| format!(" {pct}%"));
-                words.push(format!("{}{pct}", if on_ac { "AC" } else { "battery" }));
-            }
-            if node["low_battery_drain"] == true {
-                words.push("LOW-BATTERY soft-drain".to_string());
-            } else if node["effective_drained"] == true {
-                words.push("drained".to_string());
-            }
-            lines.push(words.join(", "));
-        }
-    }
-    if !missions.is_empty() {
-        lines.push("### Missions".to_string());
-        for mission in missions {
-            let mut line = format!(
-                "- #{} {} ({}, {} open tasks)",
-                mission["id"],
-                mission["title"].as_str().unwrap_or(""),
-                mission["state"].as_str().unwrap_or("?"),
-                mission["open_tasks"]
-            );
-            if let Some(halted) = mission["halted"].as_str() {
-                line = format!("{line} HALTED: {halted}");
-            }
-            lines.push(line);
-            let failure = &mission["last_gate_failure"];
-            if failure.is_object() {
-                lines.push(format!(
-                    "  - last gate failure: task {} {}{}",
-                    failure["task"],
-                    failure["verdict"].as_str().unwrap_or("?"),
-                    failure["reason"]
-                        .as_str()
-                        .map_or_else(String::new, |reason| format!(": {reason}"))
-                ));
-            }
-        }
-    }
+    push_node_lines(nodes, &mut lines);
+    push_mission_lines(missions, &mut lines);
     lines.push(format!("### Pending approvals ({approvals_total})"));
     for item in approvals {
         lines.push(format!(
@@ -291,6 +319,18 @@ fn digest_text(
         for note in for_owner {
             lines.push(format!("- {}", note["text"].as_str().unwrap_or("")));
         }
+    }
+    if dag.is_object() {
+        let conflicts = dag["lease_conflicts"].as_array().map_or(0, Vec::len);
+        lines.push("### Coordination DAG".to_string());
+        lines.push(format!(
+            "- {} node(s), {} wave(s) (max width {}), critical path {}, {} lease conflict(s)",
+            dag["node_count"],
+            dag["wave_count"],
+            dag["max_wave_width"],
+            dag["critical_path_len"],
+            conflicts
+        ));
     }
     let cut_note = "- (cut short: see /api/context/digest)";
     let mut out = String::new();
@@ -347,6 +387,12 @@ pub(super) fn digest() -> Result<Value, String> {
     match store.last_gates() {
         Ok(gates) => parts.gates = gates,
         Err(error) => parts.warnings.push(format!("digest: the gates: {error}")),
+    }
+    match store.coordinator_view_inputs() {
+        Ok(inputs) => parts.coord_view_inputs = Some(inputs),
+        Err(error) => parts
+            .warnings
+            .push(format!("digest: the coordination dag: {error}")),
     }
     drop(store);
     match super::approvals::approvals() {

@@ -113,12 +113,7 @@ fn stress_plan(plan_id: &str, widths: &[usize]) -> DagPlan {
 
 /// One envelope. `seq` counts from 1 and `prev` names the envelope before it.
 fn envelope(seq: u64, prev: Option<Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-    DagEventEnvelope {
-        seq,
-        prev_digest: prev,
-        event_digest: Sha256::of(seq.to_string().as_bytes()),
-        kind,
-    }
+    DagEventEnvelope::sealed(seq, prev, kind)
 }
 
 /// `kinds` chained into one causal log, positions counting from 1.

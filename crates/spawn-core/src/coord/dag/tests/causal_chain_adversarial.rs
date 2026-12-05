@@ -126,12 +126,7 @@ fn rejected(bytes: &[u8]) -> GateEvidence {
 }
 
 fn envelope(seq: u64, prev: Option<Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-    DagEventEnvelope {
-        seq,
-        prev_digest: prev,
-        event_digest: digest(&seq.to_le_bytes()),
-        kind,
-    }
+    DagEventEnvelope::sealed(seq, prev, kind)
 }
 
 fn chain(kinds: Vec<DagEventKind>) -> Vec<DagEventEnvelope> {
@@ -397,4 +392,30 @@ fn a_reject_then_retry_folds_to_one_deterministic_rollup() {
     );
     assert_eq!(again.rollup_digest, summary.rollup_digest);
     assert_eq!(again.ledger.outcomes(), summary.ledger.outcomes());
+}
+
+#[test]
+fn a_tampered_payload_or_forged_digest_with_rewritten_link_breaks_the_chain() {
+    let mut events = chain(vec![
+        start("root"),
+        record("root", HEAD_A, "root", passed(b"root")),
+        start("leaf"),
+    ]);
+    events[1].kind = record("root", HEAD_B, "root", passed(b"forged"));
+    assert_broken(
+        &validate_event_chain(&events).expect_err("payload tampered"),
+        "event digest at sequence 2 does not match envelope payload",
+    );
+
+    let mut rewritten = chain(vec![
+        start("root"),
+        record("root", HEAD_A, "root", passed(b"root")),
+        start("leaf"),
+    ]);
+    rewritten[1].event_digest = digest(b"arbitrary-forged-digest");
+    rewritten[2].prev_digest = Some(rewritten[1].event_digest);
+    assert_broken(
+        &fold_dag_events(two_node_plan(), &rewritten).expect_err("forged digest rewritten"),
+        "event digest at sequence 2 does not match envelope payload",
+    );
 }

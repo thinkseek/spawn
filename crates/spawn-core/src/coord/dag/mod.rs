@@ -41,10 +41,15 @@ pub use lease_matrix::{
 pub use ledger_fold::{FoldSummary, fold_dag_events, validate_event_chain};
 pub use lifecycle::DagLedger;
 pub use merge_safety::{WaveMergeCertificate, verify_wave_merge_safe};
-pub use proof::{compute_node_digest, compute_rollup_digest, compute_wave_digest};
+pub use proof::{
+    compute_event_digest, compute_node_digest, compute_rollup_digest, compute_wave_digest,
+};
 pub use rework_policy::{ReworkDecision, decide_rework};
 pub use rollup_verifier::verify_dag_rollup;
-pub use subgraph::{ImpactedSubgraph, impacted_nodes};
+pub use subgraph::{
+    ImpactedSubgraph, MultiImpactedSubgraph, impacted_by_paths, impacted_nodes,
+    impacted_nodes_multi,
+};
 pub use summary::render_dag_tree;
 pub use topology::{node_dependencies, validate_plan_topology};
 pub use types::{

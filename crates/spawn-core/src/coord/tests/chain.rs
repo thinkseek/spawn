@@ -13,7 +13,8 @@ use crate::coord::{
     FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding,
     MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs, RepoPath,
     ResultMerge, Sha256, SplitEdge, TaskContract, Text, TrustPolicy, attestation_statement_bytes,
-    compute_proof_digest, find_test_env_in_production, merkle_changes_digest, verify_chain,
+    compute_proof_digest, find_test_env_in_production, is_documentation_path,
+    merkle_changes_digest, verify_chain,
 };
 use crate::id::CommitId;
 
@@ -153,7 +154,7 @@ fn sources_for_changes(changes: &[MerkleFileChange], content: &str) -> Vec<Produ
     let mut out = Vec::new();
     for ch in changes {
         if let MerkleFileChange::Added { path, .. } | MerkleFileChange::Modified { path, .. } = ch
-            && !path.as_str().ends_with(".md")
+            && !is_documentation_path(path)
         {
             out.push(ProductionSource {
                 path: path.clone(),

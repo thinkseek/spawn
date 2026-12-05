@@ -216,14 +216,13 @@ mod tests {
     }
 
     fn envelope() -> DagEventEnvelope {
-        DagEventEnvelope {
-            seq: 0,
-            prev_digest: None,
-            event_digest: digest(1),
-            kind: DagEventKind::FinalizeRollup {
+        DagEventEnvelope::sealed(
+            0,
+            None,
+            DagEventKind::FinalizeRollup {
                 expected_verified_count: 1,
             },
-        }
+        )
     }
 
     fn request() -> DagVerifyRequest {

@@ -6797,3 +6797,156 @@ fn persistent_gc_missing_intermediate_preserves_native_ancestor_for_judge_retry(
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn hygiene_test_contract(
+    lease_dir: &str,
+    invariants: std::collections::BTreeSet<spawn_core::coord::Invariant>,
+) -> spawn_core::coord::TaskContract {
+    use spawn_core::coord::{
+        Acceptance, BaseRef, ContextRef, FileLockLease, LeaseMode, LeasePath, NonEmpty, RepoPath,
+        Sha256, TaskContract, Text,
+    };
+    use spawn_core::id::CommitId;
+
+    TaskContract {
+        task: 42,
+        revision: 1,
+        mission: 7,
+        source: Text::new("origin/main").expect("valid source"),
+        base: BaseRef {
+            commit: CommitId::new("1111111111111111111111111111111111111111")
+                .expect("valid commit"),
+            snapshot: Sha256::of(b"base"),
+        },
+        goal: Text::new("test pre-gate contract hygiene").expect("valid goal"),
+        non_goals: Vec::new(),
+        leases: [FileLockLease {
+            path: LeasePath::Dir(RepoPath::new(lease_dir).expect("valid lease path")),
+            mode: LeaseMode::Exclusive,
+        }]
+        .into_iter()
+        .collect(),
+        invariants,
+        acceptance: NonEmpty::new(vec![Acceptance::Review {}]).expect("non-empty acceptance"),
+        context: ContextRef {
+            bundle: Sha256::of(b"ctx"),
+            through_event: 1,
+        },
+    }
+}
+
+#[test]
+fn pre_gate_contract_hygiene_passes_clean_in_lease_changes() {
+    use spawn_core::coord::{
+        Invariant, MerkleFileChange, ProductionSource, ProtectedList, RepoPath, Sha256,
+    };
+
+    let protected_bytes = b"docs/protected.md\nscripts/\n";
+    let list_digest = Sha256::of(protected_bytes);
+    let protected_list = ProtectedList::parse(protected_bytes).expect("valid protected list");
+    let mut protected_lists = std::collections::BTreeMap::new();
+    protected_lists.insert(list_digest, protected_list);
+
+    let invariants = [
+        Invariant::LeasesRespected {},
+        Invariant::ProtectedPathsUntouched { list: list_digest },
+        Invariant::NoBuildTimeCode {},
+    ]
+    .into_iter()
+    .collect();
+    let contract = hygiene_test_contract("src", invariants);
+    let path = RepoPath::new("src/clean.rs").expect("valid path");
+    let source = "pub fn answer() -> i32 { 42 }\n".to_string();
+    let blob = Sha256::of(source.as_bytes());
+    let changes = vec![MerkleFileChange::Added {
+        path: path.clone(),
+        result_blob: blob,
+    }];
+    let prod_sources = vec![ProductionSource {
+        path,
+        content: source,
+    }];
+
+    let violations = super::evaluate_pre_gate_contract_hygiene(
+        &contract,
+        &changes,
+        &protected_lists,
+        &prod_sources,
+    );
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn pre_gate_contract_hygiene_rejects_out_of_lease_protected_and_adr013() {
+    use spawn_core::coord::{
+        Invariant, MerkleFileChange, ProductionSource, ProtectedList, RepoPath, Sha256,
+    };
+
+    let protected_bytes = b"scripts/\n";
+    let list_digest = Sha256::of(protected_bytes);
+    let protected_list = ProtectedList::parse(protected_bytes).expect("valid protected list");
+    let mut protected_lists = std::collections::BTreeMap::new();
+    protected_lists.insert(list_digest, protected_list);
+
+    let invariants = [
+        Invariant::LeasesRespected {},
+        Invariant::ProtectedPathsUntouched { list: list_digest },
+        Invariant::NoBuildTimeCode {},
+    ]
+    .into_iter()
+    .collect();
+    let contract = hygiene_test_contract("src", invariants);
+
+    let outside_path = RepoPath::new("crates/other.rs").expect("valid path");
+    let protected_path = RepoPath::new("scripts/gate.sh").expect("valid path");
+    let tainted_path = RepoPath::new("src/bad.rs").expect("valid path");
+    let tainted_src =
+        "pub fn bad() -> Option<String> { std::env::var(\"SPAWN_TEST_MODE\").ok() }\n".to_string();
+
+    let changes = vec![
+        MerkleFileChange::Added {
+            path: outside_path,
+            result_blob: Sha256::of(b"other"),
+        },
+        MerkleFileChange::Modified {
+            path: protected_path,
+            base_blob: Sha256::of(b"old"),
+            result_blob: Sha256::of(b"new"),
+        },
+        MerkleFileChange::Added {
+            path: tainted_path.clone(),
+            result_blob: Sha256::of(tainted_src.as_bytes()),
+        },
+    ];
+    let prod_sources = vec![ProductionSource {
+        path: tainted_path,
+        content: tainted_src,
+    }];
+
+    let violations = super::evaluate_pre_gate_contract_hygiene(
+        &contract,
+        &changes,
+        &protected_lists,
+        &prod_sources,
+    );
+    let kinds: Vec<&str> = violations.iter().map(|v| v.invariant).collect();
+    assert!(kinds.contains(&"leases_respected"), "{violations:?}");
+    assert!(
+        kinds.contains(&"protected_paths_untouched"),
+        "{violations:?}"
+    );
+    assert!(kinds.contains(&"no_build_time_code"), "{violations:?}");
+
+    let missing_protected = super::evaluate_pre_gate_contract_hygiene(
+        &contract,
+        &[],
+        &std::collections::BTreeMap::new(),
+        &[],
+    );
+    assert!(
+        missing_protected
+            .iter()
+            .any(|v| v.invariant == "protected_paths_untouched" && v.path.is_none()),
+        "{missing_protected:?}"
+    );
+}

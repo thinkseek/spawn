@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::super::digest::Sha256;
 use super::lease_matrix::find_wave_lease_conflict;
 use super::lifecycle::DagLedger;
-use super::proof::compute_rollup_digest;
+use super::proof::{compute_event_digest, compute_rollup_digest};
 use super::topology::validate_plan_topology;
 use super::types::{DagError, DagEventEnvelope, DagEventKind, DagPlan, NodeOutcome, NodeSpec};
 
@@ -40,15 +40,16 @@ fn invalid(what: &'static str, reason: &str) -> DagError {
 /// Whether `events` is one unbroken chain.
 ///
 /// The first envelope is sequence 1 and carries no previous digest. Every
-/// later envelope is one past the sequence before it, and its `prev_digest`
-/// is that envelope's `event_digest`.
+/// later envelope is one past the sequence before it, its `prev_digest`
+/// matches the previous envelope's `event_digest`, and every envelope's own
+/// `event_digest` equals [`compute_event_digest`] over `(seq, prev_digest, kind)`.
 ///
 /// # Errors
 ///
 /// [`DagError::InvalidInput`] when `events` is empty.
 /// [`DagError::BrokenChain`] when a sequence skips or repeats, when the first
-/// envelope names a previous digest, or when a later digest does not name the
-/// envelope before it.
+/// envelope names a previous digest, when a later digest does not name the
+/// envelope before it, or when an envelope's `event_digest` does not match its payload.
 pub fn validate_event_chain(events: &[DagEventEnvelope]) -> Result<(), DagError> {
     let Some(first) = events.first() else {
         return Err(invalid("events", "must not be empty"));
@@ -59,13 +60,29 @@ pub fn validate_event_chain(events: &[DagEventEnvelope]) -> Result<(), DagError>
     if first.prev_digest.is_some() {
         return Err(digest_break(first.seq));
     }
+    check_event_digest(first)?;
     for pair in events.windows(2) {
         check_link(&pair[0], &pair[1])?;
     }
     Ok(())
 }
 
-/// [`DagError::BrokenChain`] unless `next` is one past `prev` and names it.
+/// [`DagError::BrokenChain`] unless `envelope.event_digest` commits to its payload.
+fn check_event_digest(envelope: &DagEventEnvelope) -> Result<(), DagError> {
+    let expected =
+        compute_event_digest(envelope.seq, envelope.prev_digest.as_ref(), &envelope.kind);
+    if envelope.event_digest != expected {
+        return Err(DagError::BrokenChain {
+            reason: format!(
+                "event digest at sequence {} does not match envelope payload",
+                envelope.seq
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// [`DagError::BrokenChain`] unless `next` is one past `prev`, names it, and commits to itself.
 fn check_link(prev: &DagEventEnvelope, next: &DagEventEnvelope) -> Result<(), DagError> {
     if next.seq != prev.seq + 1 {
         return Err(seq_gap(next.seq));
@@ -73,6 +90,7 @@ fn check_link(prev: &DagEventEnvelope, next: &DagEventEnvelope) -> Result<(), Da
     if next.prev_digest.as_ref() != Some(&prev.event_digest) {
         return Err(digest_break(next.seq));
     }
+    check_event_digest(next)?;
     Ok(())
 }
 
@@ -287,12 +305,7 @@ mod tests {
     }
 
     fn envelope(seq: u64, prev: Option<Sha256>, kind: DagEventKind) -> DagEventEnvelope {
-        DagEventEnvelope {
-            seq,
-            prev_digest: prev,
-            event_digest: digest(&[u8::try_from(seq).unwrap_or(u8::MAX)]),
-            kind,
-        }
+        DagEventEnvelope::sealed(seq, prev, kind)
     }
 
     fn chain(kinds: Vec<DagEventKind>) -> Vec<DagEventEnvelope> {
@@ -442,10 +455,19 @@ mod tests {
 
     #[test]
     fn a_rollup_count_other_than_the_plan_is_a_mismatch() {
-        let mut events = happy_chain();
-        events[5].kind = DagEventKind::FinalizeRollup {
-            expected_verified_count: 9,
-        };
+        let events = chain(vec![
+            start("root"),
+            record("root", "root-head", "root"),
+            start("leaf"),
+            record("leaf", "leaf-head", "leaf"),
+            DagEventKind::VerifyWave {
+                wave: 1,
+                node_ids: vec!["root".to_owned(), "leaf".to_owned()],
+            },
+            DagEventKind::FinalizeRollup {
+                expected_verified_count: 9,
+            },
+        ]);
         let error = fold_dag_events(two_node_plan(), &events).expect_err("mismatch");
         assert!(matches!(
             error,
@@ -454,5 +476,19 @@ mod tests {
                 actual: 2
             }
         ));
+    }
+
+    #[test]
+    fn a_tampered_payload_without_recomputed_digest_breaks_the_chain() {
+        let mut events = happy_chain();
+        events[0].kind = start("leaf");
+        let error = validate_event_chain(&events).expect_err("tampered payload");
+        assert!(matches!(error, DagError::BrokenChain { .. }), "{error:?}");
+
+        let mut mid = happy_chain();
+        mid[2].event_digest = digest(b"forged-event-digest");
+        mid[3].prev_digest = Some(mid[2].event_digest);
+        let forged = fold_dag_events(two_node_plan(), &mid).expect_err("forged digest");
+        assert!(matches!(forged, DagError::BrokenChain { .. }), "{forged:?}");
     }
 }

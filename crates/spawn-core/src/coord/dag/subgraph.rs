@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::super::path::RepoPath;
+use super::lease_matrix::compile_node_leases;
 use super::topology::{node_dependencies, validate_plan_topology};
 use super::types::{DagError, DagPlan, NodeSpec};
 
@@ -22,6 +24,20 @@ pub struct ImpactedSubgraph {
     pub unaffected: BTreeSet<String>,
 }
 
+/// Nodes a change across one or more [`origins`](MultiImpactedSubgraph::origins)
+/// reaches, split from the nodes it leaves alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiImpactedSubgraph {
+    /// Nodes directly holding or named by the changed set.
+    pub origins: BTreeSet<String>,
+    /// Nodes reachable from any origin by a parent or `depends_on` edge, not
+    /// including `origins`.
+    pub downstream: BTreeSet<String>,
+    /// Every other node of the plan: neither in `origins` nor in `downstream`.
+    pub unaffected: BTreeSet<String>,
+}
+
 /// Nodes that follow `changed_node_id`, plus the nodes a change there cannot
 /// reach.
 ///
@@ -30,25 +46,78 @@ pub struct ImpactedSubgraph {
 /// transitive closure of parent and `depends_on` edges that point at a node
 /// from a predecessor, excluding the origin itself.
 pub fn impacted_nodes(plan: &DagPlan, changed_node_id: &str) -> Result<ImpactedSubgraph, DagError> {
+    let multi = impacted_nodes_multi(plan, &[changed_node_id.to_owned()])?;
+    Ok(ImpactedSubgraph {
+        origin: changed_node_id.to_owned(),
+        downstream: multi.downstream,
+        unaffected: multi.unaffected,
+    })
+}
+
+/// Nodes that follow any node of `changed_node_ids`, plus the nodes those
+/// origins leave untouched.
+///
+/// Validates `plan` topology and ensures every identifier in `changed_node_ids`
+/// exists in the plan before computing transitive downstream closure.
+pub fn impacted_nodes_multi(
+    plan: &DagPlan,
+    changed_node_ids: &[String],
+) -> Result<MultiImpactedSubgraph, DagError> {
     validate_plan_topology(plan)?;
     let by_id = index_nodes(plan);
-    if !by_id.contains_key(changed_node_id) {
-        return Err(DagError::UnknownNode {
-            node_id: changed_node_id.to_owned(),
-        });
+    for node_id in changed_node_ids {
+        if !by_id.contains_key(node_id.as_str()) {
+            return Err(DagError::UnknownNode {
+                node_id: node_id.clone(),
+            });
+        }
     }
-    let downstream = reachable_downstream(&by_id, changed_node_id);
+    let origins: BTreeSet<String> = changed_node_ids.iter().cloned().collect();
+    Ok(multi_from_origins(plan, &by_id, origins))
+}
+
+/// Nodes whose leases cover at least one path in `touched`, plus every
+/// downstream follower they reach across parent and `depends_on` edges.
+///
+/// Returns empty `origins` and `downstream` (and all nodes in `unaffected`)
+/// when no node's lease covers any path of `touched`.
+pub fn impacted_by_paths(
+    plan: &DagPlan,
+    touched: &[RepoPath],
+) -> Result<MultiImpactedSubgraph, DagError> {
+    validate_plan_topology(plan)?;
+    let by_id = index_nodes(plan);
+    let mut origins = BTreeSet::new();
+    for node in &plan.nodes {
+        let leases = compile_node_leases(node)?;
+        if touched
+            .iter()
+            .any(|path| leases.iter().any(|lease| lease.path.covers(path)))
+        {
+            origins.insert(node.id.clone());
+        }
+    }
+    Ok(multi_from_origins(plan, &by_id, origins))
+}
+
+/// Split `plan` into `origins`, `downstream`, and `unaffected`.
+fn multi_from_origins(
+    plan: &DagPlan,
+    by_id: &BTreeMap<&str, &NodeSpec>,
+    origins: BTreeSet<String>,
+) -> MultiImpactedSubgraph {
+    let downstream = reachable_downstream(by_id, &origins);
     let unaffected = plan
         .nodes
         .iter()
         .map(|node| node.id.clone())
-        .filter(|id| id != changed_node_id && !downstream.contains(id))
+        .filter(|id| !origins.contains(id) && !downstream.contains(id))
         .collect();
-    Ok(ImpactedSubgraph {
-        origin: changed_node_id.to_owned(),
+    MultiImpactedSubgraph {
+        origins,
         downstream,
         unaffected,
-    })
+    }
 }
 
 /// Nodes indexed by id. The topology check already refused a repeated id.
@@ -59,13 +128,16 @@ fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
         .collect()
 }
 
-/// Nodes that name `origin` as a parent or a dependency, then their followers.
-fn reachable_downstream(by_id: &BTreeMap<&str, &NodeSpec>, origin: &str) -> BTreeSet<String> {
+/// Nodes that name any origin or visited follower as a parent or dependency.
+fn reachable_downstream(
+    by_id: &BTreeMap<&str, &NodeSpec>,
+    origins: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut downstream = BTreeSet::new();
-    let mut queue = VecDeque::from([origin.to_owned()]);
+    let mut queue: VecDeque<String> = origins.iter().cloned().collect();
     while let Some(current) = queue.pop_front() {
         for (id, node) in by_id {
-            if downstream.contains(*id) || *id == origin {
+            if origins.contains(*id) || downstream.contains(*id) {
                 continue;
             }
             if node_dependencies(node).contains(&current) {
@@ -79,11 +151,12 @@ fn reachable_downstream(by_id: &BTreeMap<&str, &NodeSpec>, origin: &str) -> BTre
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::lease::LeaseMode;
+    use super::super::super::path::RepoPath;
     use super::super::types::{
         DAG_SCHEMA_VERSION, DagBudget, DagLeaseKind, DagLeaseSpec, DagPlan, NodeKind, NodeSpec,
     };
-    use super::{ImpactedSubgraph, impacted_nodes};
-    use crate::coord::lease::LeaseMode;
+    use super::{ImpactedSubgraph, impacted_by_paths, impacted_nodes, impacted_nodes_multi};
     use crate::id::CommitId;
 
     const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -180,5 +253,55 @@ mod tests {
         ]);
         let error = impacted_nodes(&plan, "missing").expect_err("unknown");
         assert!(matches!(error, super::DagError::UnknownNode { node_id } if node_id == "missing"));
+        let multi_err = impacted_nodes_multi(&plan, &["a".to_owned(), "missing".to_owned()])
+            .expect_err("multi");
+        assert!(
+            matches!(multi_err, super::DagError::UnknownNode { node_id } if node_id == "missing")
+        );
+    }
+
+    #[test]
+    fn multi_origin_and_path_coverage_compute_exact_impacted_slice() {
+        let mut core = node("core", Some("root"), 1, NodeKind::DomainCore, &[]);
+        core.leases = vec![DagLeaseSpec {
+            path: "crates/core".to_owned(),
+            kind: DagLeaseKind::Dir,
+            mode: LeaseMode::Shared,
+        }];
+        let mut cas = node("cas", Some("root"), 1, NodeKind::DomainCore, &[]);
+        cas.leases = vec![DagLeaseSpec {
+            path: "crates/cas".to_owned(),
+            kind: DagLeaseKind::Dir,
+            mode: LeaseMode::Shared,
+        }];
+        let mut cli = node("cli", Some("root"), 1, NodeKind::DomainCore, &["core"]);
+        cli.leases = vec![DagLeaseSpec {
+            path: "crates/cli".to_owned(),
+            kind: DagLeaseKind::Dir,
+            mode: LeaseMode::Shared,
+        }];
+        let mut root_node = root();
+        root_node.leases = vec![];
+        let mut plan = plan(vec![root_node, core, cas, cli]);
+        let touched = [RepoPath::new("crates/core/src/lib.rs").expect("repo path")];
+
+        let by_path = impacted_by_paths(&plan, &touched).expect("by paths");
+        assert_eq!(by_path.origins, ids(&["core"]));
+        assert_eq!(by_path.downstream, ids(&["cli"]));
+        assert_eq!(by_path.unaffected, ids(&["root", "cas"]));
+
+        let unowned = [RepoPath::new("docs/README.md").expect("doc path")];
+        let untouched = impacted_by_paths(&plan, &unowned).expect("unowned");
+        assert!(untouched.origins.is_empty());
+        assert!(untouched.downstream.is_empty());
+        assert_eq!(untouched.unaffected, ids(&["root", "core", "cas", "cli"]));
+
+        plan.nodes
+            .push(node("extra", Some("cas"), 2, NodeKind::LeafUnit, &[]));
+        let multi = impacted_nodes_multi(&plan, &["core".to_owned(), "cas".to_owned()])
+            .expect("multi origins");
+        assert_eq!(multi.origins, ids(&["core", "cas"]));
+        assert_eq!(multi.downstream, ids(&["cli", "extra"]));
+        assert_eq!(multi.unaffected, ids(&["root"]));
     }
 }

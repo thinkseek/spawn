@@ -5,23 +5,19 @@
 //! `spawn context verify-chain --trust-anchors <file> -`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 
-use spawn_cas::{Digest, OnDamage, TreeEntryKind};
 use spawn_core::coord::{
     BaseRef, ChainAttestation, ChainBundle, ChainLink, Invariant, MergeCandidateBinding,
-    MerkleFileChange, NonEmpty, ProductionSource, ProofInputs, ProtectedList, RepoPath,
-    ResultMerge, Sha256, Text, compute_proof_digest, is_documentation_path,
+    MerkleFileChange, NonEmpty, ProductionSource, ProofInputs, ProtectedList, ResultMerge, Sha256,
+    Text, compute_proof_digest,
 };
-use spawn_host::CasMerkleStore;
 use spawn_postgres::{TaskAcceptanceEvidence, TaskChainEvidence};
 
 use super::verify_chain::MAX_CHAIN_BUNDLE_BYTES;
 use crate::coord_store::cas::ContextCas;
-use crate::coord_store::keys::{compute_d6_merkle_changes, open_existing_d6_cas};
-
-/// Maximum blob size read from D6 into `touched_production_sources` per file (4 MiB).
-const MAX_SOURCE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+use crate::coord_store::keys::{
+    compute_d6_merkle_changes, open_existing_d6_cas, read_d6_production_sources,
+};
 
 /// Usage text for `spawn context export-chain`.
 pub(crate) const EXPORT_CHAIN_USAGE: &str =
@@ -168,108 +164,6 @@ fn parse_tasks(raw: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-struct CappedSourceWriter(Vec<u8>);
-
-impl Write for CappedSourceWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.0.len().saturating_add(buf.len()) > MAX_SOURCE_BLOB_BYTES {
-            return Err(std::io::Error::other("blob exceeds max source size"));
-        }
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn read_d6_blob_id(
-    cas: &CasMerkleStore,
-    tree_raw: &str,
-    path: &RepoPath,
-) -> Result<Digest, String> {
-    let mut tree =
-        Digest::parse(tree_raw).map_err(|error| format!("parse D6 tree {tree_raw}: {error}"))?;
-    let components: Vec<&str> = path.as_str().split('/').collect();
-    for (idx, name) in components.iter().enumerate() {
-        let listing = cas
-            .read_tree_cached_with(&tree, OnDamage::Keep)
-            .map_err(|error| format!("read D6 tree {tree} for {path}: {error}"))?;
-        let found = listing
-            .entries
-            .binary_search_by(|entry| entry.name.as_slice().cmp(name.as_bytes()))
-            .map_err(|_| format!("result tree {tree_raw} missing {path}"))?;
-        let entry = &listing.entries[found];
-        let is_last = idx + 1 == components.len();
-        match (entry.kind, is_last) {
-            (TreeEntryKind::File | TreeEntryKind::Executable, true) => {
-                let sz = usize::try_from(entry.size)
-                    .map_err(|_| format!("{path} size {} overflows usize", entry.size))?;
-                if sz > MAX_SOURCE_BLOB_BYTES {
-                    return Err(format!(
-                        "{path} is {sz} bytes, exceeding the {MAX_SOURCE_BLOB_BYTES}-byte export limit"
-                    ));
-                }
-                return Ok(Digest::from_raw_sha256(entry.id));
-            }
-            (TreeEntryKind::Dir, false) => tree = Digest::from_raw_sha256(entry.id),
-            (other, _) => {
-                return Err(format!(
-                    "result tree {tree_raw} has unexpected {other:?} at {path}"
-                ));
-            }
-        }
-    }
-    Err(format!("empty path {path}"))
-}
-
-fn read_d6_sources_strict(
-    cas: &CasMerkleStore,
-    evidence: &TaskChainEvidence,
-    merkle_changes: &[MerkleFileChange],
-) -> Result<Vec<ProductionSource>, String> {
-    let task = evidence.held.contract.task;
-    let mut sources = Vec::new();
-    for change in merkle_changes {
-        let (MerkleFileChange::Added { path, result_blob }
-        | MerkleFileChange::Modified {
-            path, result_blob, ..
-        }) = change
-        else {
-            continue;
-        };
-        if is_documentation_path(path) {
-            continue;
-        }
-        let blob_id = read_d6_blob_id(cas, &evidence.result_tree, path)
-            .map_err(|error| format!("task {task} source {path}: {error}"))?;
-        if blob_id.to_string() != result_blob.to_string() {
-            return Err(format!(
-                "task {task} source {path}: tree entry {blob_id} disagrees with merkle {result_blob}"
-            ));
-        }
-        let mut sink = CappedSourceWriter(Vec::new());
-        cas.cas()
-            .stream_blob_with(&blob_id, &mut sink, OnDamage::Keep)
-            .map_err(|error| format!("task {task} read blob {blob_id} ({path}): {error}"))?;
-        let content = String::from_utf8(sink.0).map_err(|_| {
-            format!("task {task} source {path} ({blob_id}) is not valid UTF-8 text")
-        })?;
-        let actual = Sha256::of(content.as_bytes());
-        if actual != *result_blob {
-            return Err(format!(
-                "task {task} source {path} digests as {actual}, not {result_blob}"
-            ));
-        }
-        sources.push(ProductionSource {
-            path: path.clone(),
-            content,
-        });
-    }
-    Ok(sources)
-}
-
 fn load_protected_lists(
     context_cas: &ContextCas,
     evidences: &[TaskChainEvidence],
@@ -330,7 +224,8 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             opt_ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff"))?;
         let merkle_changes =
             compute_d6_merkle_changes(&cas_merkle, &evidence.base_tree, &evidence.result_tree)?;
-        let sources = read_d6_sources_strict(&cas_merkle, &evidence, &merkle_changes)?;
+        let sources =
+            read_d6_production_sources(&cas_merkle, id, &evidence.result_tree, &merkle_changes)?;
         evidences.push(evidence);
         merkle_by_task.push(merkle_changes);
         sources_by_task.push(sources);
@@ -359,8 +254,8 @@ mod tests {
 
     use spawn_core::coord::{
         Acceptance, AttestationKind, AttestationStatement, Canonical, ChainViolation, ContextRef,
-        FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, TaskContract, TrustPolicy,
-        attestation_statement_bytes, merkle_changes_digest, verify_chain,
+        FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath, TaskContract,
+        TrustPolicy, attestation_statement_bytes, merkle_changes_digest, verify_chain,
     };
     use spawn_core::id::CommitId;
     use spawn_node_proto::SigningKey;
