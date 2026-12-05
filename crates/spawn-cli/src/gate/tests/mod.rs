@@ -3,7 +3,9 @@
 
 use super::bounded::{Run, run_bounded};
 use super::control::{Halt, STOPPED, halt_with, stop_with};
-use super::cpu::{Cpu, on_shared_server, parse_loadavg};
+use super::cpu::{
+    Cpu, host_cores, load_domain_cores, on_shared_server, parse_loadavg, parse_online_cpus,
+};
 use super::decision::decide;
 use super::disagree::{BaseDisagrees, base_disagrees};
 use super::entry::{judge, judge_in, judge_with_load};

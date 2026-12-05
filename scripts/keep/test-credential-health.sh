@@ -562,7 +562,13 @@ rm -f "$scratch/alerts"
 # 27/2/5/20 baseline was the 2026-11-27 snapshot at 372f31a5, before the
 # spawn-shadow-observe removal (PR #303; no_secrets 5 -> 4) and the
 # spawn-gc (PR #298) + spawn-upgrade-watchdog (PR #247) additions
-# (pending_migration 20 -> 22).
+# (pending_migration 20 -> 22). PR #556 (2026-12-05) adds
+# spawn-hc.service, the independent Herdr terminal host: it carries no
+# EnvironmentFile / LoadCredential / inline credential and is classified
+# no_secrets (4 -> 5), so the tree is now 29 = 2 keep_managed + 5
+# no_secrets + 22 pending_migration. Its Restart=always loop guard is the
+# unit-level StartLimit burst, not the 78/243 credential fail-closed
+# pair that only units consuming Keep/env credentials emit.
 real_audit_json=$(CH_DEPLOY_SYSTEMD_DIR="" CH_UNIT_DIR="" CH_FAKE_ALERTS="$scratch/alerts" \
   SPAWN_DATABASE_URL="" bash "$check" --audit-keep-migration --json)
 st=$?
@@ -572,8 +578,9 @@ st=$?
   (.go_units_pg_isolation.violations | length == 0) and
   (.counts.total == .counts.keep_managed + .counts.no_secrets + .counts.pending_migration) and
   (.counts.keep_managed >= 2) and
-  (.counts.no_secrets == 4) and
+  (.counts.no_secrets == 5) and
   (.counts.pending_migration == 22) and
+  (.units | map(select(.unit == "spawn-hc.service" and .status == "no_secrets" and .unit_type == "simple" and (.load_credentials | length == 0) and (.env_files | length == 0) and (.suggested_keep_ids | length == 0))) | length == 1) and
   (.units | map(select(.unit == "spawn-jev-relay.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-node-out.service" and .status == "keep_managed" and (.load_credentials | index("typesafe.api-key")) != null)) | length == 1) and
   (.units | map(select(.unit == "spawn-agent-presence.service" and .status == "no_secrets")) | length == 1) and

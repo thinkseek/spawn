@@ -1,7 +1,7 @@
 //! Judging a candidate ([`judge`]): the entry points, and the load guard
 //! around one run.
 
-use super::cpu::{Cpu, host_cores, measured_load_1m, on_shared_server};
+use super::cpu::{Cpu, host_cores, load_domain_cores, measured_load_1m, on_shared_server};
 use super::env::env_value;
 use super::failure::{GateFailure, Verdict};
 use super::load::{preflight_load, retry_rejected_under_load, with_bounded_jobs, with_jobs_cap};
@@ -104,12 +104,18 @@ pub(super) fn judge_with_load(
         let effective = if host.policy.is_high(sampled) {
             with_bounded_jobs(env)
         } else if let (Some(limit), Some(load_1m)) = (host.policy.max_load, sampled) {
-            let cores = host_cores();
-            let max_per_core = limit / f64::from(u32::try_from(cores.max(1)).unwrap_or(u32::MAX));
+            // The threshold is in the system loadavg domain
+            // ([`load_domain_cores`]); the Cpu budget stays affinity
+            // scoped ([`host_cores`]). `jobs_under_load` sheds against
+            // the absolute threshold, so the two scopes never mix
+            // (LOAD-SCOPE-01).
             let shared = on_shared_server(env);
-            match Cpu::from_env(|name| env_value(env, name).map(str::to_string), cores) {
+            match Cpu::from_env(
+                |name| env_value(env, name).map(str::to_string),
+                host_cores(),
+            ) {
                 Ok(cpu) => {
-                    let scaled = cpu.jobs_under_load(shared, 1, load_1m, max_per_core);
+                    let scaled = cpu.jobs_under_load(shared, 1, load_1m, limit);
                     if scaled < cpu.jobs_for(shared, 1) {
                         with_jobs_cap(env, scaled)
                     } else {
@@ -177,7 +183,10 @@ pub(super) fn judge_in(
                 .map(str::to_string)
                 .or_else(|| host_load.get(name).map(str::to_string))
         },
-        host_cores(),
+        // `/proc/loadavg` is system-wide; the threshold must scale by the
+        // machine's online cores, not this process's affinity mask
+        // (LOAD-SCOPE-01). Job concurrency budgeting still uses host_cores.
+        load_domain_cores(),
     );
     let host = GateHost {
         parent,

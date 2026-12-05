@@ -13,6 +13,7 @@ main, changes nothing live until that commit is gated and deployed.
 | Unit | Runs | Stops on its own |
 | --- | --- | --- |
 | `spawn-loop` | `spawn loop`: Bridge, Observer, dispatcher, supervisor and resident liveness | never (`Restart=always`) |
+| `spawn-hc` | `spawn-hc serve`: the Herdr terminal host (herdr-core) owning `%t/herdr-core/default.sock` and the agents' live PTYs; the Go `spawn-node` config's `herdr_socket` and the controller's terminal client connect here. Its own user unit/cgroup is independent of `spawn-loop`/`spawn-node`, so restarting those never signals agent panes; `KillMode=process` plus the holder/adoption protocol survives a core restart | never (`Restart=always`) |
 | `spawn-integrate` | `spawn integrate`: lands gated missions' work through the controller's `scripts/rsi/gate.sh` (below), assigns objective tasks (RSI is an objective mission) | never; a halt is per mission, cleared by `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI and API, read as `spawn_reader`, and a person's input to a session typed as `spawn_human` (the one write, `POST /api/session/<id>/input`); the UI is the build `deploy.sh` installs in `~/.local/share/spawn-rsi/web` (`SPAWN_WEB_DIR`), on `SPAWN_SERVE_ADDRESS` (default `127.0.0.1:8787`). Off loopback (e.g. `0.0.0.0:8787` for the LAN) it refuses to start without `SPAWN_SERVE_TOKEN`; open the UI once as `http://<host>:8787/?token=<token>` | never; without the token it exits and restarts every 3 s |
 | `spawn-jev-relay` (and `.path`) | `scripts/jev-relay.py` on 127.0.0.1:8790, holding the API key (Keep's `/run/keep/typesafe.api-key`, by `LoadCredential`; objective 201). Without the file (after a reboot, until Keep delivers again) it fails with 243 and stays stopped; `spawn-jev-relay.path` starts it when Keep writes the file | never; stopped while the key file is absent or empty, until Keep writes it |
@@ -44,8 +45,55 @@ still queued in its memory are made; `TimeoutStopSec` leaves room for that.
 A loop killed outright loses none either: the next one publishes again the
 branch of every agent with an open task.
 
+### `spawn-hc`: the independent terminal host
+
+`spawn-hc` (the `herdr-core` companion binary that `scripts/release-spawn.sh`
+builds with `--bin spawn-hc`) is the terminal runtime behind every agent pane
+and the Observe/control stream. Until `spawn-hc.service` existed it was
+started on demand by the terminal client (`spawn-hc server start`), which
+records a hash-named transient `hc-serve-<id>.service`; that unit is not
+enabled and disappears at reboot, so after a host restart the canonical
+socket `/run/user/<uid>/herdr-core/default.sock` was absent until the first
+pane opened (the fleet runbook therefore re-ran `spawn-hc server start` and
+checked the socket after every rollout).
+
+`spawn-hc.service` runs the foreground `spawn-hc serve` from the deployed
+release bin (`%h/.local/share/spawn-rsi/bin/spawn-hc`, a symlink to
+`current/spawn-hc`) in its own user cgroup, with `Restart=always` and
+`KillMode=process` (only the core main process is signalled on a core
+stop/restart; live PTY children stay and the herdr holder/adoption protocol
+reconnects them to the new core — the same setting the proven transient
+`hc-serve` unit used). The default socket path is 38 bytes for UID 1000 and
+at most 44 bytes for a 10-digit UID, inside the 107-byte `AF_UNIX` limit.
+With lingering enabled (`loginctl enable-linger <user>`, already set on the
+fleet compute nodes) the user manager starts at boot and
+`WantedBy=default.target` brings the socket up before `spawn-node` or the
+controller connects. Restarting `spawn-loop.service` or `spawn-node.service`
+cannot touch it: they are separate units in separate cgroups.
+
+Install on a host with the spawn-rsi layout:
+
+```sh
+cp deploy/systemd/spawn-hc.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now spawn-hc
+systemctl --user status spawn-hc
+ls -l "/run/user/$(id -u)/herdr-core/default.sock"
+```
+
+On a lean compute node that runs only the Go `spawn-node` (binaries under
+`/data00/spawn-node`, no `~/.local/share/spawn-rsi` tree), point the unit at
+the node's binary with a host-local drop-in
+(`~/.config/systemd/user/spawn-hc.service.d/10-exec-path.conf` overriding
+`ExecStart`), or place the binary at the same
+`%h/.local/share/spawn-rsi/bin/spawn-hc` path; the committed unit file is
+unchanged. The contract in `deploy/test-sync-units.sh` pins the `serve`
+invocation, `Restart=always`, `WantedBy=default.target`, `KillMode=process`,
+the credential-free surface and the `SUN_PATH` length, and runs
+`systemd-analyze verify` when available.
+
 Install: copy to `~/.config/systemd/user/`, then
-`systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.
+`systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.
 
 ### Installed units follow the deployed commit
 

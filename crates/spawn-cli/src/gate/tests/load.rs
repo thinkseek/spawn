@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use super::{FakeGate, PrivateDirectory, path_only};
+use super::{FakeGate, GateHost, GateRequest, LoadPolicy, PrivateDirectory, path_only};
 use std::path::Path;
 use std::time::Duration;
 
@@ -410,5 +410,97 @@ fn judge_with_load_never_retries_deterministic_failure_under_normal_load() {
     assert_eq!(
         std::fs::read_to_string(&counter).expect("count").trim(),
         "1"
+    );
+}
+
+/// LOAD-SCOPE-01: the load guard's threshold scales by the core count of
+/// the load sample's own scope. `/proc/loadavg` is system-wide (online
+/// CPUs); a taskset/cpuset-pinned gate must not scale it by its affinity
+/// count. The R4 campaign observed load1m 254 on a 192-core host while the
+/// pinned gate's affinity was 9 (old threshold 2.0*9=18 → permanent false
+/// high → silent second gate run → host_fault non-verdict).
+#[test]
+fn load_scope_01_threshold_uses_system_loadavg_core_domain() {
+    let machine = LoadPolicy::from_env(|_name: &str| None, 192);
+    assert_eq!(machine.max_load, Some(384.0), "2.0 per online core");
+    assert!(
+        !machine.is_high(Some(254.0)),
+        "R4 peak load is not high in the machine domain"
+    );
+
+    // The old affinity-scoped construction is the bug, pinned as the contrast.
+    let pinned_affinity = LoadPolicy::from_env(|_name: &str| None, 9);
+    assert_eq!(pinned_affinity.max_load, Some(18.0));
+    assert!(pinned_affinity.is_high(Some(254.0)));
+
+    // An explicit absolute override still wins over the ratio/domain math.
+    let absolute = LoadPolicy::from_env(
+        |name: &str| (name == "SPAWN_GATE_MAX_LOAD").then(|| "12.5".to_string()),
+        192,
+    );
+    assert_eq!(absolute.max_load, Some(12.5));
+    assert!(absolute.is_high(Some(254.0)));
+}
+
+/// End-to-end decision shape of LOAD-SCOPE-01 with the production-wired
+/// policy (machine domain 192 → ceiling 384) and the observed cross-scope
+/// load (254): a deterministic rejection runs the gate exactly once, with
+/// no backoff sleep and no load retry — the false double run is gone.
+#[test]
+fn load_scope_01_pinned_shared_host_does_not_false_retry() {
+    let state_dir = PrivateDirectory::create().expect("state");
+    let counter = state_dir.path().join("count");
+    let gate = FakeGate::new(&format!(
+        "n=0\n\
+         [ -f \"{c}\" ] && n=$(cat \"{c}\")\n\
+         n=$((n + 1))\n\
+         echo \"$n\" >\"{c}\"\n\
+         echo '| FAILED load_scope_deterministic_test: assert eq'\n\
+         echo '{{\"verdict\":\"rejected\",\"reason\":\"check-tests.sh failed\"}}' >\"$SPAWN_GATE_VERDICT\"\n",
+        c = counter.display()
+    ));
+    let dir = PrivateDirectory::create().expect("parent");
+    let sleeps = std::cell::RefCell::new(Vec::new());
+    let policy = LoadPolicy::from_env(|_name: &str| None, 192);
+    let host = GateHost {
+        parent: dir.path(),
+        free_kb: &|_| Some(100 * 1_048_576),
+        load_1m: &|| Some(254.0),
+        sleep: &|d| sleeps.borrow_mut().push(d),
+        policy,
+    };
+    let gate_script = gate.script();
+    let req = GateRequest {
+        gate: &gate_script,
+        repo: Path::new("/tmp"),
+        base: "base",
+        candidate: "cand",
+        scenarios: Path::new("/tmp"),
+        scenario: None,
+    };
+    let mut seen = None;
+    let verdict = super::judge_with_load(
+        &host,
+        &req,
+        &path_only(),
+        Duration::from_secs(30),
+        &mut seen,
+    )
+    .expect("deterministic rejection is a verdict, not a load fault");
+    assert!(!verdict.accepted);
+    assert!(
+        verdict.reason.contains("load_scope_deterministic_test"),
+        "{}",
+        verdict.reason
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).expect("count").trim(),
+        "1",
+        "cross-scope load below the machine-domain ceiling must not retry"
+    );
+    assert!(
+        sleeps.borrow().is_empty(),
+        "no preflight/backoff sleep below the threshold: {:?}",
+        sleeps.borrow()
     );
 }

@@ -23,7 +23,14 @@ pub(super) struct LoadPolicy {
 }
 
 impl LoadPolicy {
-    pub(super) fn from_env(lookup: impl Fn(&str) -> Option<String>, cores: usize) -> Self {
+    /// Build the guard from the gate environment. `load_cores` is the core
+    /// count of the load sample's own scope: the system-wide
+    /// `/proc/loadavg` is averaged over the machine's online CPUs, so the
+    /// default threshold is `SPAWN_GATE_MAX_LOAD_PER_CORE * load_cores`
+    /// with [`super::cpu::load_domain_cores`] (never the process's
+    /// affinity count — LOAD-SCOPE-01). An explicit
+    /// `SPAWN_GATE_MAX_LOAD` absolute value overrides the ratio entirely.
+    pub(super) fn from_env(lookup: impl Fn(&str) -> Option<String>, load_cores: usize) -> Self {
         let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
         let non_neg_f64 = |name: &str| {
             set(name).and_then(|raw| {
@@ -39,7 +46,7 @@ impl LoadPolicy {
             let ratio =
                 non_neg_f64("SPAWN_GATE_MAX_LOAD_PER_CORE").unwrap_or(DEFAULT_MAX_LOAD_PER_CORE);
             if ratio > 0.0 {
-                let cores_f64 = f64::from(u32::try_from(cores.max(1)).unwrap_or(u32::MAX));
+                let cores_f64 = f64::from(u32::try_from(load_cores.max(1)).unwrap_or(u32::MAX));
                 Some(ratio * cores_f64)
             } else {
                 None

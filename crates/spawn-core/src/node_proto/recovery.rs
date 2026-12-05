@@ -498,6 +498,129 @@ mod tests {
         assert_eq!(gemini[0].name, "desktop");
     }
 
+    /// 2026-12-05 fleet expansion (task node-balance-hc-isolation): the real
+    /// 64-core n199 node used to advertise only `capacities_total.gate_sandbox=4`,
+    /// so placement excluded it from every `claude` job and all agent work
+    /// piled onto n252. Adding `agent_claude=8` (with `holds.pg="16"`, the
+    /// `sandbox:namespace`/`tier:tmpfs-bwrap` labels and
+    /// `versions["agent-runtime"]="2"` plus the probed herdr/jail versions)
+    /// makes n199 eligible; ranking then packs by free slots and sheds to
+    /// the idle node under load.
+    #[test]
+    fn ranking_admits_expanded_n199_and_balances_by_slots_then_load() {
+        // Pre-expansion n199 shape: a gate-sandbox pool only, no agent_claude.
+        let legacy_n199 = make_node(
+            "id-n199-old",
+            "n199-legacy",
+            true,
+            &[],
+            4,
+            &[],
+            (1_400, 400_000),
+        );
+        let legacy = rank_nodes_for_agent(
+            std::slice::from_ref(&legacy_n199),
+            "claude",
+            Attendance::Unattended,
+            None,
+            None,
+        );
+        assert!(
+            legacy.is_empty(),
+            "a gate_sandbox-only spec has no agent_claude pool and must be excluded"
+        );
+        assert!(matches!(
+            crate::node_proto::agent::eligible(&legacy_n199.spec, "claude", Attendance::Unattended),
+            Err(crate::node_proto::agent::Ineligible::NoEngine(_))
+        ));
+
+        // Expanded live shapes: n252 (192 cores, agent_claude=24) and
+        // n199 (64 cores, agent_claude=8), both fully free.
+        let n252 = make_node(
+            "id-n252",
+            "n252",
+            true,
+            &[("agent_claude", 24)],
+            24,
+            &[],
+            (20_000, 1_900_000),
+        );
+        let n199 = make_node(
+            "id-n199",
+            "n199",
+            true,
+            &[("agent_claude", 8)],
+            8,
+            &[],
+            (140, 480_000),
+        );
+        let ranked = rank_nodes_for_agent(
+            &[n252.clone(), n199.clone()],
+            "claude",
+            Attendance::Unattended,
+            None,
+            None,
+        );
+        let names: Vec<&str> = ranked.iter().map(|t| t.name.as_str()).collect();
+        // Both eligible; with every slot free the larger free pool sorts
+        // first (capacity-proportional packing): n252 (24) before n199 (8).
+        assert_eq!(names, vec!["n252", "n199"]);
+
+        // Equal free slots: the load tiebreak sends the next job to the
+        // idle n199 (load1m milli 140) instead of the busy n252 (20 000).
+        let n252_equal = make_node(
+            "id-n252",
+            "n252",
+            true,
+            &[("agent_claude", 24)],
+            8,
+            &[],
+            (20_000, 1_900_000),
+        );
+        let n199_equal = make_node(
+            "id-n199",
+            "n199",
+            true,
+            &[("agent_claude", 8)],
+            8,
+            &[],
+            (140, 480_000),
+        );
+        let balanced = rank_nodes_for_agent(
+            &[n252_equal, n199_equal],
+            "claude",
+            Attendance::Unattended,
+            None,
+            None,
+        );
+        assert_eq!(
+            balanced[0].name, "n199",
+            "lower load wins at equal free slots"
+        );
+
+        // n252 exhausted (0 free slots) -> n199 takes the placement.
+        let n252_full = make_node(
+            "id-n252",
+            "n252",
+            true,
+            &[("agent_claude", 24)],
+            0,
+            &[],
+            (20_000, 1_900_000),
+        );
+        let failover = rank_nodes_for_agent(
+            &[n252_full, n199],
+            "claude",
+            Attendance::Unattended,
+            None,
+            None,
+        );
+        assert_eq!(
+            failover.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["n199"]
+        );
+    }
+
     #[test]
     fn plan_recovery_covers_all_four_adt_branches_fail_closed() {
         let warm = "a".repeat(40);

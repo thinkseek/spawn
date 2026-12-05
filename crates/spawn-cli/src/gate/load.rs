@@ -135,8 +135,10 @@ pub(super) fn retry_rejected_under_load(
                     };
                     let log = format!(
                         "{}\n! gate: load-sensitive failure persisted across serial retry \
-                         (load_1m after={load_after:?}, retry={load_retry:?})\n{}",
+                         (load_1m after={load_after:?}, retry={load_retry:?}, \
+                         high_load_threshold={:?}, threshold_scope=system_loadavg_online_cores)\n{}",
                         first.output.trim_end(),
+                        host.policy.max_load,
                         retry.output
                     );
                     return Err(GateFailure::CannotJudge {
