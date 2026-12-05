@@ -5,7 +5,7 @@
 //! registry, so [`compress_if_smaller`] encodes large JSON boards and built
 //! static assets directly in pure safe Rust (`unsafe_code = "forbid"`).
 
-use std::cmp::Ordering;
+use std::cell::RefCell;
 
 /// Payloads smaller than this rarely justify compression framing overhead.
 pub(super) const MIN_COMPRESS_BYTES: usize = 512;
@@ -97,13 +97,52 @@ pub(super) fn compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
+struct DeflateScratch {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+}
+
+impl DeflateScratch {
+    fn new() -> Self {
+        Self {
+            head: vec![EMPTY_POS; HASH_SIZE],
+            prev: vec![EMPTY_POS; WINDOW_SIZE],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.head.fill(EMPTY_POS);
+        self.prev.fill(EMPTY_POS);
+    }
+}
+
+thread_local! {
+    static DEFLATE_SCRATCH: RefCell<DeflateScratch> = RefCell::new(DeflateScratch::new());
+}
+
 fn deflate_fixed(input: &[u8], bits: &mut BitWriter) {
     if input.is_empty() {
         return;
     }
+    DEFLATE_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.reset();
+            let DeflateScratch { head, prev } = &mut *scratch;
+            deflate_fixed_with_scratch(input, bits, head, prev);
+        } else {
+            let mut scratch = DeflateScratch::new();
+            let DeflateScratch { head, prev } = &mut scratch;
+            deflate_fixed_with_scratch(input, bits, head, prev);
+        }
+    });
+}
 
-    let mut head = vec![EMPTY_POS; HASH_SIZE];
-    let mut prev = vec![EMPTY_POS; WINDOW_SIZE];
+fn deflate_fixed_with_scratch(
+    input: &[u8],
+    bits: &mut BitWriter,
+    head: &mut [u32],
+    prev: &mut [u32],
+) {
     let mut pos = 0usize;
     let len = input.len();
 
@@ -135,6 +174,23 @@ fn deflate_fixed(input: &[u8], bits: &mut BitWriter) {
                     && input[cand_pos + 2] == input[pos + 2]
                 {
                     let mut m = 3usize;
+                    while m + 8 <= max_match {
+                        let a = u64::from_le_bytes(
+                            input[cand_pos + m..cand_pos + m + 8]
+                                .try_into()
+                                .expect("8 bytes"),
+                        );
+                        let b = u64::from_le_bytes(
+                            input[pos + m..pos + m + 8].try_into().expect("8 bytes"),
+                        );
+                        let diff = a ^ b;
+                        if diff == 0 {
+                            m += 8;
+                        } else {
+                            m += usize::try_from(diff.trailing_zeros() / 8).unwrap_or(0);
+                            break;
+                        }
+                    }
                     while m < max_match && input[cand_pos + m] == input[pos + m] {
                         m += 1;
                     }
@@ -179,22 +235,7 @@ fn deflate_fixed(input: &[u8], bits: &mut BitWriter) {
 
 fn emit_match(length: usize, dist: usize, bits: &mut BitWriter) {
     let len_u16 = u16::try_from(length).expect("match length fits in u16 (<= 258)");
-    let idx = LENGTH_TABLE
-        .binary_search_by(|&(sym, base, extra)| {
-            let max = if sym == 284 {
-                257
-            } else {
-                base + ((1u16 << extra) - 1)
-            };
-            if len_u16 < base {
-                Ordering::Greater
-            } else if len_u16 > max {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        })
-        .expect("valid RFC 1951 match length 3..=258");
+    let idx = usize::from(LEN_LUT[length]);
     let (sym, base_len, extra_bits) = LENGTH_TABLE[idx];
     let (lit_code, lit_len) = FIXED_LIT[usize::from(sym)];
     bits.write_bits(u32::from(lit_code), lit_len);
@@ -203,18 +244,11 @@ fn emit_match(length: usize, dist: usize, bits: &mut BitWriter) {
     }
 
     let dist_u16 = u16::try_from(dist).expect("match distance fits in u16 (<= 32768)");
-    let d_idx = DIST_TABLE
-        .binary_search_by(|&(base, extra)| {
-            let max = base + ((1u16 << extra) - 1);
-            if dist_u16 < base {
-                Ordering::Greater
-            } else if dist_u16 > max {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        })
-        .expect("valid RFC 1951 distance 1..=32768");
+    let d_idx = usize::from(if dist <= 256 {
+        DIST_LUT_SMALL[dist - 1]
+    } else {
+        DIST_LUT_LARGE[(dist - 1) >> 7]
+    });
     let (base_dist, d_extra) = DIST_TABLE[d_idx];
     bits.write_bits(u32::from(FIXED_DIST[d_idx]), 5);
     if d_extra > 0 {
@@ -375,6 +409,76 @@ const DIST_TABLE: [(u16, u8); 30] = [
     (24577, 13),
 ];
 
+const LEN_LUT: [u8; 259] = build_len_lut();
+const DIST_LUT_SMALL: [u8; 256] = build_dist_lut_small();
+const DIST_LUT_LARGE: [u8; 256] = build_dist_lut_large();
+
+const fn u16_to_usize(value: u16) -> usize {
+    value as usize
+}
+
+const fn build_len_lut() -> [u8; 259] {
+    let mut lut = [0u8; 259];
+    let mut idx = 0usize;
+    while idx < LENGTH_TABLE.len() {
+        let (sym, base, extra) = LENGTH_TABLE[idx];
+        let max = if sym == 284 {
+            257usize
+        } else {
+            u16_to_usize(base) + ((1usize << extra) - 1)
+        };
+        let code = idx.to_le_bytes()[0];
+        let mut len = u16_to_usize(base);
+        while len <= max {
+            lut[len] = code;
+            len += 1;
+        }
+        idx += 1;
+    }
+    lut
+}
+
+const fn build_dist_lut_small() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut idx = 0usize;
+    while idx < DIST_TABLE.len() {
+        let (base, extra) = DIST_TABLE[idx];
+        if base <= 256 {
+            let max = u16_to_usize(base) + ((1usize << extra) - 1);
+            let limit = if max > 256 { 256 } else { max };
+            let code = idx.to_le_bytes()[0];
+            let mut d = u16_to_usize(base);
+            while d <= limit {
+                lut[d - 1] = code;
+                d += 1;
+            }
+        }
+        idx += 1;
+    }
+    lut
+}
+
+const fn build_dist_lut_large() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut idx = 0usize;
+    while idx < DIST_TABLE.len() {
+        let (base, extra) = DIST_TABLE[idx];
+        if base > 256 {
+            let max = u16_to_usize(base) + ((1usize << extra) - 1);
+            let start = (u16_to_usize(base) - 1) >> 7;
+            let end = (max - 1) >> 7;
+            let code = idx.to_le_bytes()[0];
+            let mut slot = start;
+            while slot <= end {
+                lut[slot] = code;
+                slot += 1;
+            }
+        }
+        idx += 1;
+    }
+    lut
+}
+
 const CRC32_TABLE: [u32; 256] = build_crc32_table();
 
 const fn build_crc32_table() -> [u32; 256] {
@@ -501,5 +605,35 @@ mod tests {
             None,
             "incompressible data skipped"
         );
+    }
+
+    #[test]
+    fn lookup_tables_cover_all_rfc1951_lengths_and_distances() {
+        for len in 3usize..=258 {
+            let idx = usize::from(super::LEN_LUT[len]);
+            let (sym, base, extra) = super::LENGTH_TABLE[idx];
+            let max = if sym == 284 {
+                257
+            } else {
+                usize::from(base) + ((1usize << extra) - 1)
+            };
+            assert!(
+                (usize::from(base)..=max).contains(&len),
+                "len {len} -> idx {idx} ({base}..={max})"
+            );
+        }
+        for dist in 1usize..=32_768 {
+            let idx = usize::from(if dist <= 256 {
+                super::DIST_LUT_SMALL[dist - 1]
+            } else {
+                super::DIST_LUT_LARGE[(dist - 1) >> 7]
+            });
+            let (base, extra) = super::DIST_TABLE[idx];
+            let max = usize::from(base) + ((1usize << extra) - 1);
+            assert!(
+                (usize::from(base)..=max).contains(&dist),
+                "dist {dist} -> idx {idx} ({base}..={max})"
+            );
+        }
     }
 }

@@ -16,15 +16,15 @@ use std::io::{self, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, ExtraGcRoots,
-    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, OnDamage,
-    PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
-    empty_tree_digest, is_valid_entry_name, project_snapshot_oid, project_tree_oid, sha256_of,
-    sha256_reader,
+    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, GitOidMemo, JournalEntry, NS_BLOB,
+    OnDamage, PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
+    WriteBarrier, empty_tree_digest, git_commit_oid_of_tree_oid, is_valid_entry_name,
+    project_blob_oid, project_tree_oid_with_io, sha256_of, sha256_reader,
 };
 
 use crate::canonical_root;
@@ -1254,11 +1254,63 @@ pub fn project_commit_git_body(commit: &CommitObject) -> Vec<u8> {
     }
 }
 
+const CAS_FLATTEN_CACHE_CAP: usize = 32;
+const CAS_TREE_CACHE_CAP: usize = 4096;
+const CAS_OID_CACHE_CAP: usize = 8192;
+
+struct MutexOidMemo<'a>(&'a Mutex<GitOidCache>);
+
+impl GitOidMemo for MutexOidMemo<'_> {
+    fn get_tree(&self, digest: &Digest) -> Option<GitOid> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trees
+            .get(digest)
+            .copied()
+    }
+
+    fn get_blob(&self, digest: &Digest) -> Option<GitOid> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .blobs
+            .get(digest)
+            .copied()
+    }
+
+    fn put_tree(&mut self, digest: &Digest, oid: GitOid) {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.trees.len() >= CAS_OID_CACHE_CAP && !cache.trees.contains_key(digest) {
+            cache.trees.clear();
+        }
+        cache.trees.insert(digest.clone(), oid);
+    }
+
+    fn put_blob(&mut self, digest: &Digest, oid: GitOid) {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.blobs.len() >= CAS_OID_CACHE_CAP && !cache.blobs.contains_key(digest) {
+            cache.blobs.clear();
+        }
+        cache.blobs.insert(digest.clone(), oid);
+    }
+}
+
+type FlatTreeMap = Arc<BTreeMap<Vec<u8>, TreeEntry>>;
+type FlattenCacheEntry = (Digest, FlatTreeMap);
+
 /// In-memory Merkle tree cache + `CasMerkleStore` facade over [`spawn_cas::Store`].
 pub struct CasMerkleStore {
     cas: Store,
     oid_cache: Mutex<GitOidCache>,
-    tree_cache: Mutex<HashMap<Digest, Tree>>,
+    tree_cache: Mutex<HashMap<Digest, Arc<Tree>>>,
+    flatten_cache: Mutex<VecDeque<FlattenCacheEntry>>,
 }
 
 struct RefAdvanceMeta<'a> {
@@ -1304,6 +1356,7 @@ impl CasMerkleStore {
             cas,
             oid_cache: Mutex::new(GitOidCache::new()),
             tree_cache: Mutex::new(HashMap::new()),
+            flatten_cache: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1332,9 +1385,34 @@ impl CasMerkleStore {
     /// Store a byte slice into the persistent `blob` namespace (`NS_BLOB`),
     /// transparently FastCDC-chunking payloads `> 4 MiB`.
     pub fn put_bytes_blob(&self, bytes: &[u8]) -> Result<(Digest, u64), D6StoreError> {
+        if bytes.len() <= spawn_cas::CHUNK_MAX {
+            let hashed = spawn_cas::HashedBytes::sha256(bytes);
+            return self.put_small_hashed_bytes(&hashed);
+        }
         let mut cursor = bytes;
         let stored = self.cas.put_blob(NS_BLOB, &mut cursor)?;
         Ok((stored.digest, stored.size))
+    }
+
+    /// Store an already-hashed `<= CHUNK_MAX` byte payload into `NS_BLOB`.
+    pub(crate) fn put_small_hashed_bytes(
+        &self,
+        hashed: &spawn_cas::HashedBytes<'_>,
+    ) -> Result<(Digest, u64), D6StoreError> {
+        Ok(self.cas.put_small_hashed_bytes(NS_BLOB, hashed)?)
+    }
+
+    /// Store an already-hashed `<= CHUNK_MAX` byte payload into `NS_BLOB` with
+    /// durability deferred to the enclosing [`Store::sync_store`] barrier.
+    pub(crate) fn put_small_hashed_bytes_deferred(
+        &self,
+        hashed: &spawn_cas::HashedBytes<'_>,
+    ) -> Result<(Digest, u64), D6StoreError> {
+        Ok(self.cas.put_small_hashed_bytes_with_barrier(
+            NS_BLOB,
+            hashed,
+            WriteBarrier::DeferredToSyncStore,
+        )?)
     }
 
     /// Store a workspace file opened `O_NOFOLLOW | O_NONBLOCK` into `NS_BLOB`.
@@ -1491,6 +1569,21 @@ impl CasMerkleStore {
         digest: &Digest,
         on_damage: OnDamage,
     ) -> Result<Tree, D6StoreError> {
+        self.read_tree_arc_with(digest, on_damage)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Read and decode a canonical `spawn-tree-v1` node sharing an `Arc<Tree>`
+    /// from the bounded in-memory cache without cloning `entries`.
+    pub(crate) fn read_tree_arc(&self, digest: &Digest) -> Result<Arc<Tree>, D6StoreError> {
+        self.read_tree_arc_with(digest, OnDamage::Remove)
+    }
+
+    pub(crate) fn read_tree_arc_with(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+    ) -> Result<Arc<Tree>, D6StoreError> {
         if let Some(cached) = self
             .tree_cache
             .lock()
@@ -1505,32 +1598,54 @@ impl CasMerkleStore {
         } else {
             self.cas.read_tree_with(digest, on_damage)?
         };
+        let arc = Arc::new(tree);
         let mut guard = self
             .tree_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest.clone(), tree.clone());
-        Ok(tree)
+        if guard.len() >= CAS_TREE_CACHE_CAP && !guard.contains_key(digest) {
+            guard.clear();
+        }
+        guard.insert(digest.clone(), Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Put a canonical `spawn-tree-v1` node into `NS_TREE` and populate the tree cache.
     pub fn put_tree_cached(&self, tree: &Tree) -> Result<Digest, D6StoreError> {
-        let digest = self.cas.put_tree(tree)?;
+        self.put_tree_cached_with_barrier(tree, WriteBarrier::Immediate)
+    }
+
+    fn put_tree_cached_with_barrier(
+        &self,
+        tree: &Tree,
+        barrier: WriteBarrier,
+    ) -> Result<Digest, D6StoreError> {
+        let digest = self.cas.put_tree_with_barrier(tree, barrier)?;
         let mut guard = self
             .tree_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(digest.clone(), tree.clone());
+        if guard.len() >= CAS_TREE_CACHE_CAP && !guard.contains_key(&digest) {
+            guard.clear();
+        }
+        guard.insert(digest.clone(), Arc::new(tree.clone()));
         Ok(digest)
+    }
+
+    /// Record a pre-computed Git blob OID for CAS `blob` without holding
+    /// the cache mutex across disk I/O.
+    pub(crate) fn cache_blob_git_oid(&self, blob: &Digest, oid: GitOid) {
+        let mut memo = MutexOidMemo(&self.oid_cache);
+        memo.put_blob(blob, oid);
     }
 
     /// Project a tree digest to its deterministic 40-hex Git tree OID.
     pub fn project_tree_oid(&self, tree: &Digest) -> Result<GitOid, D6StoreError> {
-        let mut cache = self
-            .oid_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(project_tree_oid(&self.cas, tree, &mut cache)?)
+        let mut memo = MutexOidMemo(&self.oid_cache);
+        let mut read_tree = |digest: &Digest| self.read_tree_arc(digest);
+        let mut compute_blob =
+            |digest: &Digest, size: u64| Ok(project_blob_oid(&self.cas, digest, size)?);
+        project_tree_oid_with_io(tree, &mut memo, &mut read_tree, &mut compute_blob)
     }
 
     /// Project a snapshot and parent digests to its deterministic 40-hex Git commit OID.
@@ -1539,16 +1654,8 @@ impl CasMerkleStore {
         snapshot: &Snapshot,
         parent_oids: &[GitOid],
     ) -> Result<GitOid, D6StoreError> {
-        let mut cache = self
-            .oid_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(project_snapshot_oid(
-            &self.cas,
-            snapshot,
-            parent_oids,
-            &mut cache,
-        )?)
+        let tree_oid = self.project_tree_oid(&snapshot.tree)?;
+        Ok(git_commit_oid_of_tree_oid(tree_oid, snapshot, parent_oids)?)
     }
 
     /// Project any [`CommitObject`] (`V1` or `V2`) and ordered parent Git OIDs to
@@ -1576,9 +1683,39 @@ impl CasMerkleStore {
         &self,
         root: &Digest,
     ) -> Result<BTreeMap<Vec<u8>, TreeEntry>, D6StoreError> {
+        Ok((*self.flatten_tree_arc(root)?).clone())
+    }
+
+    /// Return a cached `Arc`-shared flattened map of `root` (bounded LRU/FIFO cache
+    /// of immutable content-addressed trees).
+    pub(crate) fn flatten_tree_arc(
+        &self,
+        root: &Digest,
+    ) -> Result<Arc<BTreeMap<Vec<u8>, TreeEntry>>, D6StoreError> {
+        if let Some(hit) = self
+            .flatten_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(d, _)| d == root)
+            .map(|(_, map)| Arc::clone(map))
+        {
+            return Ok(hit);
+        }
         let mut out = BTreeMap::new();
         self.flatten_recursive(root, &[], &mut out)?;
-        Ok(out)
+        let flat = Arc::new(out);
+        let mut guard = self
+            .flatten_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.iter().any(|(d, _)| d == root) {
+            if guard.len() >= CAS_FLATTEN_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((root.clone(), Arc::clone(&flat)));
+        }
+        Ok(flat)
     }
 
     fn flatten_recursive(
@@ -1587,8 +1724,8 @@ impl CasMerkleStore {
         prefix: &[u8],
         out: &mut BTreeMap<Vec<u8>, TreeEntry>,
     ) -> Result<(), D6StoreError> {
-        let tree = self.read_tree_cached(tree_digest)?;
-        for entry in tree.entries {
+        let tree = self.read_tree_arc(tree_digest)?;
+        for entry in &tree.entries {
             let mut path = Vec::with_capacity(prefix.len() + 1 + entry.name.len());
             if !prefix.is_empty() {
                 path.extend_from_slice(prefix);
@@ -1601,7 +1738,7 @@ impl CasMerkleStore {
                     .ok_or_else(|| D6StoreError::InvalidInput("dir without digest".to_string()))?;
                 self.flatten_recursive(&sub, &path, out)?;
             } else {
-                out.insert(path, entry);
+                out.insert(path, entry.clone());
             }
         }
         Ok(())
@@ -1613,29 +1750,46 @@ impl CasMerkleStore {
         base_tree: &Digest,
         mutations: &[TreeMutation],
     ) -> Result<Digest, D6StoreError> {
-        let next = self.cas.apply_tree_mutations(base_tree, mutations)?;
-        let _ = self.read_tree_cached(&next)?;
-        Ok(next)
+        self.apply_mutations_with_barrier(base_tree, mutations, WriteBarrier::Immediate)
     }
 
-    fn flatten_opt_tree(
+    /// Apply leaf mutations with durability deferred to an enclosing
+    /// [`Store::sync_store`] barrier (used inside D6 workspace publish paths).
+    pub(crate) fn apply_mutations_deferred(
         &self,
-        tree: Option<&Digest>,
-    ) -> Result<BTreeMap<Vec<u8>, TreeEntry>, D6StoreError> {
+        base_tree: &Digest,
+        mutations: &[TreeMutation],
+    ) -> Result<Digest, D6StoreError> {
+        self.apply_mutations_with_barrier(base_tree, mutations, WriteBarrier::DeferredToSyncStore)
+    }
+
+    fn apply_mutations_with_barrier(
+        &self,
+        base_tree: &Digest,
+        mutations: &[TreeMutation],
+        barrier: WriteBarrier,
+    ) -> Result<Digest, D6StoreError> {
+        let mut read_tree = |digest: &Digest| self.read_tree_arc(digest);
+        let mut put_tree = |tree: &Tree| self.put_tree_cached_with_barrier(tree, barrier);
+        self.cas
+            .apply_tree_mutations_with_io(base_tree, mutations, &mut read_tree, &mut put_tree)
+    }
+
+    fn flatten_opt_tree(&self, tree: Option<&Digest>) -> Result<FlatTreeMap, D6StoreError> {
         match tree {
-            Some(tree) => self.flatten_tree(tree),
-            None => Ok(BTreeMap::new()),
+            Some(tree) => self.flatten_tree_arc(tree),
+            None => Ok(Arc::new(BTreeMap::new())),
         }
     }
 
     /// The entries of each of `trees`, one map per tree, kept apart: no
     /// tree's entry at a path hides another's (a head's file, a target's
     /// gitlink or link there).
-    fn flatten_each(
-        &self,
-        trees: &[&Digest],
-    ) -> Result<Vec<BTreeMap<Vec<u8>, TreeEntry>>, D6StoreError> {
-        trees.iter().map(|tree| self.flatten_tree(tree)).collect()
+    fn flatten_each(&self, trees: &[&Digest]) -> Result<Vec<FlatTreeMap>, D6StoreError> {
+        trees
+            .iter()
+            .map(|tree| self.flatten_tree_arc(tree))
+            .collect()
     }
 
     /// Scan `workspace_dir` under `policy`, failing closed on malformed ignore files or special files.
@@ -1661,6 +1815,20 @@ impl CasMerkleStore {
         )
     }
 
+    pub(crate) fn scan_workspace_tree_with_pending_meta(
+        &self,
+        workspace_dir: &Path,
+        policy: &TrackedSetPolicy<'_>,
+        pending_main_tree: Option<&Digest>,
+    ) -> Result<Vec<(ScannedEntry, Option<fs::Metadata>)>, D6StoreError> {
+        self.scan_workspace_tree_tracking_with_meta(
+            workspace_dir,
+            policy,
+            pending_main_tree.as_slice(),
+            false,
+        )
+    }
+
     /// [`Self::scan_workspace_tree`], every path of the `tracked` trees
     /// taken as tracked too, as the base's are: scanned (and descended
     /// into) though an ignore rule matches it. A pending merge of main
@@ -1678,6 +1846,20 @@ impl CasMerkleStore {
         tracked: &[&Digest],
         recovery: bool,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
+        Ok(self
+            .scan_workspace_tree_tracking_with_meta(workspace_dir, policy, tracked, recovery)?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
+    }
+
+    pub(crate) fn scan_workspace_tree_tracking_with_meta(
+        &self,
+        workspace_dir: &Path,
+        policy: &TrackedSetPolicy<'_>,
+        tracked: &[&Digest],
+        recovery: bool,
+    ) -> Result<Vec<(ScannedEntry, Option<fs::Metadata>)>, D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
         let pending_maps = self.flatten_each(tracked)?;
         let main_map = self.flatten_opt_tree(policy.main_tree)?;
@@ -1693,7 +1875,7 @@ impl CasMerkleStore {
         scanner.walk_dir(workspace_dir, b"", false)?;
         scanner
             .entries
-            .sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+            .sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
         Ok(scanner.entries)
     }
 
@@ -1747,7 +1929,7 @@ impl CasMerkleStore {
         let pending_has = |rel: &[u8]| pending_maps.iter().any(|map| map.contains_key(rel));
         let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
-        let candidate_map = self.flatten_tree(candidate_tree)?;
+        let candidate_map = self.flatten_tree_arc(candidate_tree)?;
         for rel_bytes in candidate_map.keys() {
             let rel_str = String::from_utf8_lossy(rel_bytes).into_owned();
             if is_disallowed_git_path(rel_bytes) {
@@ -1796,7 +1978,7 @@ impl CasMerkleStore {
         policy: &TrackedSetPolicy<'_>,
     ) -> Result<Vec<TreeMutation>, D6StoreError> {
         let base_digest = policy.base_tree.cloned().unwrap_or_else(empty_tree_digest);
-        let base_map = self.flatten_tree(&base_digest)?;
+        let base_map = self.flatten_tree_arc(&base_digest)?;
         let scanned = self.scan_workspace_tree(workspace_dir, policy)?;
 
         let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -1936,7 +2118,9 @@ impl CasMerkleStore {
             parents: req.parents.to_vec(),
             commit_body: req.commit_body.to_vec(),
         };
-        let snapshot_id = self.cas.put_merkle_snapshot(&snapshot)?;
+        let snapshot_id = self
+            .cas
+            .put_merkle_snapshot_with_barrier(&snapshot, WriteBarrier::DeferredToSyncStore)?;
         let tree_git_oid = self.project_tree_oid(req.tree)?;
         let git_oid = self.project_snapshot_oid(&snapshot, &parent_oids)?;
 
@@ -1995,7 +2179,9 @@ impl CasMerkleStore {
             intent: req.intent.clone(),
             git_compat_body: req.git_compat_body.map(<[u8]>::to_vec),
         };
-        let commit_id = self.cas.put_commit_v2(&commit)?;
+        let commit_id = self
+            .cas
+            .put_commit_v2_with_barrier(&commit, WriteBarrier::DeferredToSyncStore)?;
         let tree_git_oid = self.project_tree_oid(req.tree)?;
         let git_oid = self.project_commit_object_oid(&CommitObject::V2(commit), &parent_oids)?;
 
@@ -2186,8 +2372,8 @@ impl CasMerkleStore {
         prev_entries: Option<&BTreeMap<Vec<u8>, TreeEntry>>,
         report: &mut MaterializeReport,
     ) -> Result<(), D6StoreError> {
-        let tree = self.read_tree_cached(tree_digest)?;
-        for entry in tree.entries {
+        let tree = self.read_tree_arc(tree_digest)?;
+        for entry in &tree.entries {
             if !is_valid_entry_name(&entry.name) {
                 return Err(D6StoreError::InvalidInput(
                     "invalid tree entry name during materialization".to_string(),
@@ -2235,7 +2421,7 @@ impl CasMerkleStore {
                         &rel_bytes,
                         rel_path,
                         &target_path,
-                        &entry,
+                        entry,
                         &blob_digest,
                         mode,
                     )? {
@@ -2463,7 +2649,7 @@ struct WorkspaceScanner<'a> {
     base_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     /// The tracked trees' entries, one map per tree
     /// ([`CasMerkleStore::flatten_each`]).
-    pending_maps: &'a [BTreeMap<Vec<u8>, TreeEntry>],
+    pending_maps: &'a [Arc<BTreeMap<Vec<u8>, TreeEntry>>],
     main_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     /// A fast-forward's recovery scan
     /// ([`CasMerkleStore::scan_workspace_tree_tracking`]): a path a tracked
@@ -2473,7 +2659,7 @@ struct WorkspaceScanner<'a> {
     /// at a gitlink only one has is that gitlink ([`Self::gitlink_at`]).
     recovery: bool,
     matcher: IgnoreMatcher,
-    entries: Vec<ScannedEntry>,
+    entries: Vec<(ScannedEntry, Option<fs::Metadata>)>,
 }
 
 impl WorkspaceScanner<'_> {
@@ -2512,10 +2698,13 @@ impl WorkspaceScanner<'_> {
                 // any other is read like any directory, so what is in it
                 // is seen.
                 if let Some(oid) = self.gitlink_at(&rel_path, &entry.path())? {
-                    self.entries.push(ScannedEntry {
-                        path: TreePath::from_bytes(rel_path),
-                        kind: ScannedKind::Gitlink { oid },
-                    });
+                    self.entries.push((
+                        ScannedEntry {
+                            path: TreePath::from_bytes(rel_path),
+                            kind: ScannedKind::Gitlink { oid },
+                        },
+                        None,
+                    ));
                     continue;
                 }
 
@@ -2541,10 +2730,13 @@ impl WorkspaceScanner<'_> {
                 if self.should_skip_leaf(&rel_path, in_base, in_both, parent_ignored) {
                     continue;
                 }
-                self.entries.push(ScannedEntry {
-                    path: TreePath::from_bytes(rel_path),
-                    kind: ScannedKind::Symlink,
-                });
+                self.entries.push((
+                    ScannedEntry {
+                        path: TreePath::from_bytes(rel_path),
+                        kind: ScannedKind::Symlink,
+                    },
+                    None,
+                ));
             } else if ftype.is_file() {
                 let in_base = self.base_map.contains_key(&rel_path) || self.pending_has(&rel_path);
                 let in_both = self.in_both(&rel_path, in_base);
@@ -2556,10 +2748,13 @@ impl WorkspaceScanner<'_> {
                 } else {
                     ScannedKind::File
                 };
-                self.entries.push(ScannedEntry {
-                    path: TreePath::from_bytes(rel_path),
-                    kind,
-                });
+                self.entries.push((
+                    ScannedEntry {
+                        path: TreePath::from_bytes(rel_path),
+                        kind,
+                    },
+                    Some(meta),
+                ));
             } else {
                 return Err(D6StoreError::InvalidInput(format!(
                     "unexpected non-regular filesystem object at {}",
@@ -2728,14 +2923,16 @@ impl IgnoreMatcher {
         dir: &Path,
         rel_dir: &[u8],
         base: &BTreeMap<Vec<u8>, TreeEntry>,
-        pending: &[BTreeMap<Vec<u8>, TreeEntry>],
+        pending: &[Arc<BTreeMap<Vec<u8>, TreeEntry>>],
     ) -> Result<bool, D6StoreError> {
         let path = dir.join(".gitignore");
         let rel = join_rel(rel_dir, b".gitignore");
-        let tracked_link = std::iter::once(base).chain(pending).any(|map| {
-            map.get(&rel)
-                .is_some_and(|entry| entry.kind == TreeEntryKind::Symlink)
-        });
+        let tracked_link = std::iter::once(base)
+            .chain(pending.iter().map(Arc::as_ref))
+            .any(|map| {
+                map.get(&rel)
+                    .is_some_and(|entry| entry.kind == TreeEntryKind::Symlink)
+            });
         if tracked_link && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
             return Ok(false);
         }
@@ -2780,7 +2977,7 @@ impl IgnoreMatcher {
         workspace_dir: &Path,
         rel_path: &[u8],
         base: &BTreeMap<Vec<u8>, TreeEntry>,
-        pending: &[BTreeMap<Vec<u8>, TreeEntry>],
+        pending: &[Arc<BTreeMap<Vec<u8>, TreeEntry>>],
     ) -> Result<Option<String>, D6StoreError> {
         // Load all nested `.gitignore` layers along the path's directory prefixes.
         let components = split_path(rel_path);

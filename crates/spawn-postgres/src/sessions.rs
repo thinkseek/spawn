@@ -226,6 +226,16 @@ pub(crate) const SESSION_LATEST: &str = "select t.execution_id, t.workspace,
                          where e.session_id = $1 and e.event_name = 'execution.started'
                          order by e.id desc limit 1) t on true";
 
+/// Batch lookup of the engine of each session's newest `start` command
+/// (`SESSION_LATEST` engine rule). `$1` `text[]` session ids.
+pub(crate) const LATEST_ENGINES: &str = "select distinct on (c.session_id)
+                        c.session_id,
+                        coalesce(c.action ->> 'engine', 'claude') as engine
+                   from spawn_commands c
+                  where c.session_id = any($1::text[])
+                    and c.action ->> 'type' = 'start'
+                  order by c.session_id, c.id desc";
+
 /// Executions of one session, newest first. `$1` session.
 pub(crate) const EXECUTIONS: &str =
     "select execution_id, command_id, engine, started_at_ms, ended_at_ms, cause,
@@ -580,6 +590,27 @@ impl PostgresStore {
     /// start; a caller treats that, and an error, as not Claude Code's.
     pub fn latest_engine(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
         Ok(self.session_latest(session)?.engine)
+    }
+
+    /// Batch version of [`Self::latest_engine`] for a slice of sessions in one
+    /// round trip: returns `session_id -> engine` for sessions with a `start`
+    /// command.
+    pub fn latest_engines(
+        &self,
+        sessions: &[SessionId],
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        if sessions.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids: Vec<&str> = sessions.iter().map(SessionId::as_str).collect();
+        let rows = self.query(LATEST_ENGINES, &[&ids])?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let sid: String = row.get("session_id");
+            let engine: String = row.get("engine");
+            out.insert(sid, engine);
+        }
+        Ok(out)
     }
 
     /// Terminal and workspace of a session's newest execution. The terminal

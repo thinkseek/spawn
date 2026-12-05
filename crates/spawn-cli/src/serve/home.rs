@@ -56,7 +56,7 @@ mod missions;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -291,6 +291,16 @@ pub(super) struct HomeSystemStatus {
     pub(super) host_resources: HostResources,
 }
 
+struct HomeFlightReset;
+impl Drop for HomeFlightReset {
+    fn drop(&mut self) {
+        *HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        HOME_FLIGHT.1.notify_all();
+    }
+}
+
+static HOME_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
 /// `GET /api/home` ([module docs](self)).
 pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
     if cfg!(test) {
@@ -303,14 +313,75 @@ pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
     {
         return Ok(answer);
     }
-    // Worked out without the lock held: a reader that waits on the lock
-    // must not hold a pooled connection the computation needs.
+    // Singleflight misses without holding a lock across DB reads so concurrent
+    // tabs wait on the leader instead of stampeding /api/home.
+    {
+        let mut active = HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active {
+            active = HOME_FLIGHT
+                .1
+                .wait(active)
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(answer) = CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(Instant::now())
+            {
+                return Ok(answer);
+            }
+        }
+        *active = true;
+    }
+    let _guard = HomeFlightReset;
     let answer = compute(freshness)?;
     CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .put(Instant::now(), answer.clone());
     Ok(answer)
+}
+
+fn cached_answer() -> Option<Arc<super::answers::Answer>> {
+    let guard = ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .map(|(_, answer)| Arc::clone(answer))
+}
+
+/// `GET /api/home` as a shared, pre-serialized and pre-ETagged HTTP answer.
+pub(super) fn home_answer(freshness: super::Freshness) -> Arc<super::answers::Answer> {
+    if cfg!(test) {
+        return Arc::new(super::answers::answer(
+            "/api/home",
+            compute(freshness),
+            super::BAD_REQUEST,
+        ));
+    }
+    if let Some(answer) = cached_answer() {
+        return answer;
+    }
+    {
+        let mut active = HOME_FLIGHT.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active {
+            active = HOME_FLIGHT
+                .1
+                .wait(active)
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(answer) = cached_answer() {
+                return answer;
+            }
+        }
+        *active = true;
+    }
+    let _guard = HomeFlightReset;
+    let built = super::answers::answer("/api/home", compute(freshness), super::BAD_REQUEST);
+    let answer = Arc::new(built);
+    if answer.status == 200 {
+        *ANSWER_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Instant::now(), Arc::clone(&answer)));
+    }
+    answer
 }
 
 fn compute(freshness: super::Freshness) -> Result<Value, String> {
@@ -343,33 +414,32 @@ impl TtlCache {
 }
 
 static CACHE: Mutex<TtlCache> = Mutex::new(TtlCache::new(CACHE_TTL));
+static ANSWER_CACHE: Mutex<Option<(Instant, Arc<super::answers::Answer>)>> = Mutex::new(None);
 
 /// Every read, in turn: each opens the reader's one connection again (the
 /// pooled slot is parked between them), so no two are held at once.
 fn read(freshness: super::Freshness) -> Result<Inputs, String> {
-    // Load the label facts (a cached input whose cold miss opens and releases
-    // its own reader lease) BEFORE taking this read's store. Otherwise, with
-    // SPAWN_SERVE_READS_POOL=1 the store below holds the only pool slot while
-    // `label_context`'s cold miss asks for a second one and self-stalls to
-    // the busy timeout (R2-1: cold /api/home -> 503).
+    // Load the kept inputs (whose cold misses open and release their own
+    // reader lease) BEFORE taking this read's store.
     let label_ctx = super::label_context(freshness)?;
-    // The whole board's facts are read inside this one store use, with the
-    // other reads of the same lease: never a second pool slot while this one
-    // is held.
-    let (agents, restarts_24h, disk, now_ms, home_facts) = {
+    let disk_raw = super::host_disk(freshness)?;
+    let disk = crate::disk::report(&disk_raw);
+    let (agents, restarts_24h, now_ms, home_facts) = {
         let store = super::open_store()?;
         let mut agents = store.fleet_board().map_err(super::err)?;
         super::labels::label_fleet(&mut agents, &label_ctx);
         super::agent_status::with_status(&mut agents);
         let health = store.fleet_health().map_err(super::err)?;
-        let disk = crate::disk::report(&store.host_disk().map_err(super::err)?);
         let facts = store.home_mission_facts().map_err(super::err);
         let now = health["generated_at_ms"]
             .as_i64()
             .unwrap_or_else(super::now_ms);
         let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
-        (agents, restarts, disk, now, facts)
+        (agents, restarts, now, facts)
     };
+    let missions = super::missions("summary=1");
+    let approvals = super::approvals::approvals_with(Some(&agents), missions.as_ref().ok())
+        .map(|mut answer| answer["items"].take());
     Ok(Inputs {
         now_ms,
         supervised: crate::config::supervised(),
@@ -379,10 +449,10 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         memory: crate::memory::report(),
         nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
         attention: super::attention::attention(freshness),
-        missions: super::missions("summary=1"),
+        missions,
         home_facts: Some(home_facts),
         alerts: super::alerts("active=1"),
-        approvals: super::approvals::approvals().map(|mut answer| answer["items"].take()),
+        approvals,
     })
 }
 

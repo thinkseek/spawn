@@ -174,13 +174,13 @@ with
   -- time (spawn_events_name_time).
   decided as (
     select d.tier, count(*) as n
-      from spawn_decisions d, now
-     where d.at_ms >= now.ms - 86400000 and d.at_ms < now.ms
+      from spawn_decisions d
+     where d.at_ms >= (select ms from now) - 86400000 and d.at_ms < (select ms from now)
      group by d.tier),
   hour as (
     select j.observation
-      from agent_judgements j, now
-     where j.recorded_at_ms > now.ms - 3600000),
+      from agent_judgements j
+     where j.recorded_at_ms > (select ms from now) - 3600000),
   live_ms as (
     select coalesce(sum(greatest(0,
              least(coalesce(x.ended_at_ms, now.ms), now.ms)
@@ -198,16 +198,19 @@ with
     select count(*) as n from spawn_interventions v
      where v.at_ms >= (select ms from now) - 86400000 and v.at_ms < (select ms from now)),
   events as (
-    select e.event_name from spawn_events e, now
+    select e.event_name from spawn_events e
      where e.event_name in ('tool.started', 'tool.failed', 'turn.failed')
-       and e.recorded_at_ms > now.ms - 3600000)
+       and e.recorded_at_ms > (select ms from now) - 3600000),
+  status as materialized (
+    select live, coalesce(state, 'UNKNOWN') as state
+      from agent_status)
 select jsonb_build_object(
   'generated_at_ms', (select ms from now),
-  'agents_total', (select count(*) from agent_status),
-  'live', (select count(*) from agent_status where live),
+  'agents_total', (select count(*) from status),
+  'live', (select count(*) from status where live),
   'by_state', (select coalesce(jsonb_object_agg(state, n), '{}'::jsonb)
-                 from (select coalesce(state, 'UNKNOWN') as state, count(*) as n
-                         from agent_status group by 1) t),
+                 from (select state, count(*) as n
+                         from status group by 1) t),
   -- The run of `no_room` gate outcomes of each gated mission (one task at
   -- a time, as the store folds them): open or active missions, and any
   -- whose run goes on.

@@ -120,8 +120,9 @@ fn fits(pattern: &str, path: &str) -> bool {
 }
 
 /// [`clocks`]' table: a canonical path (`*` for one segment) and its clocks.
-const CLOCKS: [(&str, &[&str]); 10] = [
+const CLOCKS: [(&str, &[&str]); 15] = [
     ("/api/overview", &["generated_at_ms"]),
+    ("/api/home", &["generated_at_ms"]),
     ("/api/fleet", &["generated_at_ms"]),
     ("/api/missions", &["generated_at_ms"]),
     ("/api/objectives", &["generated_at_ms"]),
@@ -131,61 +132,159 @@ const CLOCKS: [(&str, &[&str]); 10] = [
     ("/api/features", &["generated_at_ms"]),
     ("/api/hardware", &["generated_at_ms"]),
     ("/api/objectives/pane", &["captured_at_ms"]),
+    ("/api/cost", &["since_ms", "until_ms"]),
+    (
+        "/api/scorecard",
+        &["since_ms", "until_ms", "previous_since_ms"],
+    ),
+    ("/api/scorecard/fleet", &["since_ms", "until_ms"]),
+    ("/api/interventions", &["since_ms", "until_ms"]),
 ];
 
 /// Dynamic clock paths whose segment pattern has `*`.
 const PATTERN_CLOCKS: [(&str, &[&str]); 1] = [("/api/sessions/*/pane", &["captured_at_ms"])];
 
-fn bucket_i64(object: &mut serde_json::Map<String, Value>, key: &str, step: i64) {
-    if let Some(value) = object.get(key).and_then(Value::as_i64) {
-        object.insert(key.to_string(), Value::from(value.div_euclid(step)));
-    }
+#[derive(Clone, Copy)]
+enum EtagNorm {
+    None,
+    Fleet,
+    Home,
+    Cost,
 }
 
-/// Normalize volatile sub-minute / sub-MB host telemetry in `/api/fleet`'s
-/// `health` object solely when computing the weak ETag, leaving the JSON body
-/// untouched.
-fn normalize_fleet_etag(root: &mut serde_json::Map<String, Value>) {
-    let Some(health) = root.get_mut("health").and_then(Value::as_object_mut) else {
-        return;
-    };
-    health.remove("generated_at_ms");
-    health.remove("agent_hours_24h");
-    bucket_i64(health, "agent_ms_24h", 60_000);
-    if let Some(memory) = health.get_mut("memory").and_then(Value::as_object_mut) {
-        bucket_i64(memory, "available_bytes", 32 * 1024 * 1024);
-    }
-    if let Some(storage) = health.get_mut("storage").and_then(Value::as_object_mut) {
-        bucket_i64(storage, "free_bytes", 16 * 1024 * 1024);
-    }
-    if let Some(disks) = health.get_mut("disk").and_then(Value::as_array_mut) {
-        for disk in disks {
-            if let Some(disk_obj) = disk.as_object_mut() {
-                bucket_i64(disk_obj, "free_bytes", 16 * 1024 * 1024);
-            }
+impl EtagNorm {
+    fn for_path(path: &str) -> Self {
+        match path {
+            "/api/fleet" => Self::Fleet,
+            "/api/home" => Self::Home,
+            "/api/cost" => Self::Cost,
+            _ => Self::None,
         }
     }
 }
 
-/// The weak ETag of an answer of `path`: a hash of its body (`body`, the
-/// serialization of `value`) without its clocks.
+#[derive(Clone, Copy)]
+enum ObjectScope {
+    Root(EtagNorm),
+    FleetHealth,
+    FleetMemory,
+    FleetStorage,
+    FleetDiskItem,
+    HomeFreshness,
+    CostPrevious,
+    Plain,
+}
+
+fn bucket_step(scope: ObjectScope, key: &str) -> Option<i64> {
+    match (scope, key) {
+        (ObjectScope::FleetHealth, "agent_ms_24h") => Some(60_000),
+        (ObjectScope::FleetMemory, "available_bytes") => Some(32 * 1024 * 1024),
+        (ObjectScope::FleetStorage | ObjectScope::FleetDiskItem, "free_bytes") => {
+            Some(16 * 1024 * 1024)
+        }
+        _ => None,
+    }
+}
+
+fn hash_json_value(hasher: &mut DefaultHasher, value: &Value, scope: ObjectScope) {
+    match value {
+        Value::Null => hasher.write_u8(0x00),
+        Value::Bool(b) => {
+            hasher.write_u8(0x01);
+            hasher.write_u8(u8::from(*b));
+        }
+        Value::Number(num) => {
+            hasher.write_u8(0x02);
+            if let Some(i) = num.as_i64() {
+                hasher.write_u8(0x01);
+                hasher.write_i64(i);
+            } else if let Some(u) = num.as_u64() {
+                hasher.write_u8(0x02);
+                hasher.write_u64(u);
+            } else if let Some(f) = num.as_f64() {
+                hasher.write_u8(0x03);
+                let bits = if f == 0.0 { 0 } else { f.to_bits() };
+                hasher.write_u64(bits);
+            }
+        }
+        Value::String(s) => {
+            hasher.write_u8(0x03);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.write_u8(0x04);
+            let elem_scope = if matches!(scope, ObjectScope::FleetDiskItem) {
+                ObjectScope::FleetDiskItem
+            } else {
+                ObjectScope::Plain
+            };
+            for item in items {
+                hash_json_value(hasher, item, elem_scope);
+            }
+            hasher.write_u8(0xf4);
+        }
+        Value::Object(map) => hash_json_object(hasher, map, &[], scope),
+    }
+}
+
+fn hash_json_object(
+    hasher: &mut DefaultHasher,
+    map: &serde_json::Map<String, Value>,
+    top_skip: &[&str],
+    scope: ObjectScope,
+) {
+    hasher.write_u8(0x05);
+    for (key, value) in map {
+        let skipped = match scope {
+            ObjectScope::Root(_) => top_skip.contains(&key.as_str()),
+            ObjectScope::FleetHealth => key == "generated_at_ms" || key == "agent_hours_24h",
+            ObjectScope::HomeFreshness => key == "generated_at_ms",
+            ObjectScope::CostPrevious => key == "since_ms" || key == "until_ms",
+            _ => false,
+        };
+        if skipped {
+            continue;
+        }
+        hasher.write_u8(0x03);
+        hasher.write_usize(key.len());
+        hasher.write(key.as_bytes());
+        if let Some(step) = bucket_step(scope, key)
+            && let Some(raw) = value.as_i64()
+        {
+            hasher.write_u8(0x02);
+            hasher.write_u8(0x01);
+            hasher.write_i64(raw.div_euclid(step));
+            continue;
+        }
+        let child_scope = match (scope, key.as_str()) {
+            (ObjectScope::Root(EtagNorm::Fleet), "health") => ObjectScope::FleetHealth,
+            (ObjectScope::Root(EtagNorm::Home), "freshness") => ObjectScope::HomeFreshness,
+            (ObjectScope::Root(EtagNorm::Cost), "previous") => ObjectScope::CostPrevious,
+            (ObjectScope::FleetHealth, "memory") => ObjectScope::FleetMemory,
+            (ObjectScope::FleetHealth, "storage") => ObjectScope::FleetStorage,
+            (ObjectScope::FleetHealth, "disk") if value.is_array() => ObjectScope::FleetDiskItem,
+            _ => ObjectScope::Plain,
+        };
+        hash_json_value(hasher, value, child_scope);
+    }
+    hasher.write_u8(0xf5);
+}
+
+/// The weak ETag of an answer of `path`: a stream hash of its body (`body`,
+/// the serialization of `value`) without its volatile clocks or sub-minute jitter.
 fn etag(path: &str, value: &Value, body: &str) -> String {
     let fields = clocks(path);
+    let norm = EtagNorm::for_path(path);
     let mut hasher = DefaultHasher::new();
-    let is_fleet = path == "/api/fleet";
     match value.as_object() {
         Some(object)
             if fields.iter().any(|field| object.contains_key(*field))
-                || (is_fleet && object.contains_key("health")) =>
+                || matches!(norm, EtagNorm::Fleet) && object.contains_key("health")
+                || matches!(norm, EtagNorm::Home) && object.contains_key("freshness")
+                || matches!(norm, EtagNorm::Cost) && object.contains_key("previous") =>
         {
-            let mut without = object.clone();
-            for field in fields {
-                without.remove(*field);
-            }
-            if is_fleet {
-                normalize_fleet_etag(&mut without);
-            }
-            hasher.write(Value::Object(without).to_string().as_bytes());
+            hash_json_object(&mut hasher, object, fields, ObjectScope::Root(norm));
         }
         _ => hasher.write(body.as_bytes()),
     }
@@ -1255,6 +1354,91 @@ mod tests {
             json!([{"id": 1}]),
         );
         assert_ne!(f1.etag, f_changed.etag, "agent change updates fleet ETag");
+    }
+
+    #[test]
+    fn home_cost_scorecard_and_interventions_etags_ignore_clocks_and_hash_body() {
+        let h1 = answer(
+            "/api/home",
+            Ok(json!({
+                "generated_at_ms": 1_000,
+                "freshness": { "generated_at_ms": 1_000, "source": "live" },
+                "missions": [{ "id": 1 }]
+            })),
+            "",
+        );
+        let h2 = answer(
+            "/api/home",
+            Ok(json!({
+                "generated_at_ms": 9_000,
+                "freshness": { "generated_at_ms": 9_000, "source": "live" },
+                "missions": [{ "id": 1 }]
+            })),
+            "",
+        );
+        let h_changed = answer(
+            "/api/home",
+            Ok(json!({
+                "generated_at_ms": 9_000,
+                "freshness": { "generated_at_ms": 9_000, "source": "live" },
+                "missions": [{ "id": 2 }]
+            })),
+            "",
+        );
+        assert_eq!(h1.etag, h2.etag);
+        assert_ne!(h1.etag, h_changed.etag);
+
+        let c1 = answer(
+            "/api/cost",
+            Ok(json!({
+                "since_ms": 100,
+                "until_ms": 200,
+                "total": 12.5,
+                "previous": { "since_ms": 0, "until_ms": 100, "total": 10.0 }
+            })),
+            "",
+        );
+        let c2 = answer(
+            "/api/cost",
+            Ok(json!({
+                "since_ms": 110,
+                "until_ms": 210,
+                "total": 12.5,
+                "previous": { "since_ms": 10, "until_ms": 110, "total": 10.0 }
+            })),
+            "",
+        );
+        let c_changed = answer(
+            "/api/cost",
+            Ok(json!({
+                "since_ms": 110,
+                "until_ms": 210,
+                "total": 13.0,
+                "previous": { "since_ms": 10, "until_ms": 110, "total": 10.0 }
+            })),
+            "",
+        );
+        assert_eq!(c1.etag, c2.etag);
+        assert_ne!(c1.etag, c_changed.etag);
+
+        for (path, extra_key) in [
+            ("/api/scorecard", Some("previous_since_ms")),
+            ("/api/scorecard/fleet", None),
+            ("/api/interventions", None),
+        ] {
+            let mut a = json!({ "since_ms": 100, "until_ms": 200, "landed": 3 });
+            let mut b = json!({ "since_ms": 500, "until_ms": 600, "landed": 3 });
+            if let Some(k) = extra_key {
+                a[k] = json!(50);
+                b[k] = json!(450);
+            }
+            let c = json!({ "since_ms": 500, "until_ms": 600, "landed": 4 });
+            assert_eq!(
+                answer(path, Ok(a.clone()), "").etag,
+                answer(path, Ok(b), "").etag
+            );
+            assert_ne!(answer(path, Ok(a), "").etag, answer(path, Ok(c), "").etag);
+        }
     }
 
     #[test]

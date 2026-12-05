@@ -400,8 +400,8 @@ fn materialize_subtree(
     nearest_map: Option<&BTreeMap<Vec<u8>, TreeEntry>>,
     report: &mut Layer0MaterializeReport,
 ) -> Result<(), D6StoreError> {
-    let tree = store.read_tree_cached(tree_digest)?;
-    for entry in tree.entries {
+    let tree = store.read_tree_arc(tree_digest)?;
+    for entry in &tree.entries {
         if !is_valid_entry_name(&entry.name) {
             return Err(D6StoreError::InvalidInput(
                 "invalid tree entry name during layer0 materialization".to_string(),
@@ -445,7 +445,7 @@ fn materialize_subtree(
                     &rel_bytes,
                     rel_path,
                     &target_path,
-                    &entry,
+                    entry,
                     &blob_digest,
                     want_mode,
                 )? {

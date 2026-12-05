@@ -2140,31 +2140,47 @@ fn read_line_unbuffered_deadline(
     deadline: Instant,
     context: &str,
 ) -> Result<String, GlobalHerdrError> {
-    let mut reader = DeadlineReader { stream, deadline };
     let mut buf = Vec::with_capacity(256);
-    let mut byte = [0_u8; 1];
+    let mut peek = [0_u8; 4096];
     loop {
-        match reader.read(&mut byte) {
-            Ok(0) if buf.is_empty() => return Ok(String::new()),
-            Ok(0) => {
+        let rem = remaining_until(deadline, context)?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|err| classify_io_error(&err, context))?;
+        let peeked = match rustix::net::recv(&*stream, &mut peek[..], rustix::net::RecvFlags::PEEK)
+        {
+            Ok((0, _)) if buf.is_empty() => return Ok(String::new()),
+            Ok((0, _)) => {
                 return Err(GlobalHerdrError::new(
                     GlobalErrorKind::Unavailable,
                     format!("{context}: unexpected EOF reading hello"),
                 ));
             }
-            Ok(_) => {
-                buf.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if buf.len() >= MAX_HELLO_LINE_BYTES {
-                    return Err(GlobalHerdrError::new(
-                        GlobalErrorKind::Internal,
-                        "herdr-core hello line exceeded limit",
-                    ));
-                }
-            }
-            Err(err) => return Err(classify_io_error(&err, context)),
+            Ok((n, _)) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(errno) => return Err(classify_io_error(&std::io::Error::from(errno), context)),
+        };
+        let slice = &peek[..peeked];
+        let nl_pos = slice.iter().position(|&b| b == b'\n');
+        let to_consume = nl_pos.map_or(peeked, |idx| idx + 1);
+        let exceeds = if nl_pos.is_some() {
+            buf.len() + to_consume > MAX_HELLO_LINE_BYTES
+        } else {
+            buf.len() + to_consume >= MAX_HELLO_LINE_BYTES
+        };
+        if exceeds {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::Internal,
+                "herdr-core hello line exceeded limit",
+            ));
+        }
+        let start = buf.len();
+        buf.resize(start + to_consume, 0);
+        DeadlineReader { stream, deadline }
+            .read_exact(&mut buf[start..])
+            .map_err(|err| classify_io_error(&err, context))?;
+        if nl_pos.is_some() {
+            break;
         }
     }
     String::from_utf8(buf).map_err(|err| {

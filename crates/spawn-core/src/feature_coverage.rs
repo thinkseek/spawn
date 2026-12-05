@@ -641,13 +641,155 @@ fn normalize_inventory_path(raw: &str) -> Result<(String, bool), String> {
     }
 }
 
+/// Pre-compiled [`BoundaryPolicy`] matcher so high-frequency directory walks,
+/// registry validation, and coverage scans avoid re-splitting glob patterns on
+/// every path.
+pub struct CompiledBoundary<'a> {
+    rules: Vec<(&'a ExclusionRule, CompiledPattern<'a>)>,
+}
+
+enum CompiledPattern<'a> {
+    Exact(&'a str),
+    DirPrefix(&'a str),
+    AnySegmentDir(&'a str),
+    BasenameExact(&'a str),
+    BasenamePrefix(&'a str),
+    BasenameSuffix(&'a str),
+    Glob { raw: &'a str, is_dir_rule: bool },
+}
+
+impl<'a> CompiledPattern<'a> {
+    fn compile(pattern: &'a str) -> Self {
+        let is_dir_rule = pattern.ends_with("/**");
+        let raw = pattern.trim_end_matches('/');
+        if !raw.contains('*') && !raw.contains('?') {
+            return Self::Exact(raw);
+        }
+        if let Some(segment) = raw.strip_prefix("**/").and_then(|s| s.strip_suffix("/**"))
+            && !segment.is_empty()
+            && !segment.contains('/')
+            && !segment.contains('*')
+            && !segment.contains('?')
+            && segment != "__probe__"
+        {
+            return Self::AnySegmentDir(segment);
+        }
+        if is_dir_rule
+            && let Some(prefix) = raw.strip_suffix("/**")
+            && !prefix.is_empty()
+            && !prefix.contains('*')
+            && !prefix.contains('?')
+            && !prefix.contains("//")
+        {
+            return Self::DirPrefix(prefix);
+        }
+        if let Some(base) = raw.strip_prefix("**/")
+            && !base.is_empty()
+            && !base.contains('/')
+        {
+            if !base.contains('*') && !base.contains('?') {
+                return Self::BasenameExact(base);
+            }
+            if let Some(prefix) = base.strip_suffix('*')
+                && !prefix.contains('*')
+                && !prefix.contains('?')
+            {
+                return Self::BasenamePrefix(prefix);
+            }
+            if let Some(suffix) = base.strip_prefix('*')
+                && !suffix.contains('*')
+                && !suffix.contains('?')
+            {
+                return Self::BasenameSuffix(suffix);
+            }
+        }
+        Self::Glob {
+            raw: pattern,
+            is_dir_rule,
+        }
+    }
+
+    fn matches(&self, trimmed: &str) -> bool {
+        match *self {
+            Self::Exact(pattern) => trimmed == pattern,
+            Self::DirPrefix(prefix) => {
+                trimmed == prefix
+                    || (trimmed.starts_with(prefix)
+                        && trimmed.as_bytes().get(prefix.len()) == Some(&b'/'))
+            }
+            Self::AnySegmentDir(segment) => {
+                !trimmed.is_empty()
+                    && trimmed.contains(segment)
+                    && trimmed.split('/').any(|part| part == segment)
+            }
+            Self::BasenameExact(name) => trimmed.rsplit('/').next().is_some_and(|b| b == name),
+            Self::BasenamePrefix(prefix) => trimmed
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b.starts_with(prefix)),
+            Self::BasenameSuffix(suffix) => trimmed
+                .rsplit('/')
+                .next()
+                .is_some_and(|b| b.ends_with(suffix)),
+            Self::Glob { raw, .. } => glob_matches(raw, trimmed),
+        }
+    }
+
+    fn matches_dir(&self, trimmed: &str) -> bool {
+        match *self {
+            Self::DirPrefix(_) | Self::AnySegmentDir(_) => self.matches(trimmed),
+            Self::Glob { raw, is_dir_rule } => {
+                is_dir_rule
+                    && (glob_matches(raw, trimmed)
+                        || glob_matches(raw, &format!("{trimmed}/__probe__")))
+            }
+            Self::Exact(_)
+            | Self::BasenameExact(_)
+            | Self::BasenamePrefix(_)
+            | Self::BasenameSuffix(_) => false,
+        }
+    }
+}
+
+impl<'a> CompiledBoundary<'a> {
+    /// Compile all exclusion rules in `policy` once for repeated matching.
+    #[must_use]
+    pub fn new(policy: &'a BoundaryPolicy) -> Self {
+        let rules = policy
+            .exclusions
+            .iter()
+            .map(|rule| (rule, CompiledPattern::compile(&rule.pattern)))
+            .collect();
+        Self { rules }
+    }
+
+    /// Return the first explicit [`ExclusionRule`] matching `path`, if any.
+    #[must_use]
+    pub fn match_exclusion(&self, path: &str) -> Option<&'a ExclusionRule> {
+        let trimmed = path.trim_end_matches('/');
+        self.rules
+            .iter()
+            .find_map(|(rule, pat)| pat.matches(trimmed).then_some(*rule))
+    }
+
+    /// Return the first explicit whole-subtree directory [`ExclusionRule`]
+    /// (a rule whose pattern ends with `/**`) matching `dir_rel`, if any.
+    #[must_use]
+    pub fn match_directory_exclusion(&self, dir_rel: &str) -> Option<&'a ExclusionRule> {
+        let trimmed = dir_rel.trim_end_matches('/');
+        self.rules
+            .iter()
+            .find_map(|(rule, pat)| pat.matches_dir(trimmed).then_some(*rule))
+    }
+}
+
 /// Return the first explicit [`ExclusionRule`] matching `path`, if any.
 pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a ExclusionRule> {
     let trimmed = path.trim_end_matches('/');
     policy
         .exclusions
         .iter()
-        .find(|rule| glob_matches(&rule.pattern, trimmed) || glob_matches(&rule.pattern, path))
+        .find(|rule| glob_matches(&rule.pattern, trimmed))
 }
 
 /// Return the first explicit whole-subtree directory [`ExclusionRule`]
@@ -668,6 +810,42 @@ pub fn match_directory_exclusion<'a>(
     })
 }
 
+struct Segments<'a> {
+    stack: [&'a str; 32],
+    len: usize,
+    heap: Vec<&'a str>,
+}
+
+impl<'a> Segments<'a> {
+    /// Split `/`-separated segments into a stack buffer on the common path,
+    /// spilling into heap storage only when depth exceeds 32 components.
+    fn from_split(input: &'a str) -> Self {
+        let mut stack = [""; 32];
+        let mut len = 0usize;
+        let mut heap = Vec::new();
+        for part in input.split('/') {
+            if heap.is_empty() && len < stack.len() {
+                stack[len] = part;
+                len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&stack[..len]);
+                }
+                heap.push(part);
+            }
+        }
+        Self { stack, len, heap }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
 /// Pure glob matcher over `/`-separated relative paths supporting `*`, `?`,
 /// and `**` (zero or more segments).
 ///
@@ -681,9 +859,9 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     {
         return true;
     }
-    let pattern_parts: Vec<&str> = pattern.split('/').collect();
-    let candidate_parts: Vec<&str> = path.split('/').collect();
-    match_segments(&pattern_parts, &candidate_parts)
+    let rule_parts = Segments::from_split(pattern);
+    let candidate_parts = Segments::from_split(path);
+    match_segments(rule_parts.as_slice(), candidate_parts.as_slice())
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
@@ -698,39 +876,57 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
-fn segment_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn wildcard_match<T: PartialEq>(p: &[T], t: &[T], star: &T, qmark: &T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == *qmark || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == *star {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
-        } else if let Some(star) = star_idx {
-            pi = star + 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
             match_idx += 1;
             ti = match_idx;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == *star {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
+        return pattern == text;
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match(pattern.as_bytes(), text.as_bytes(), &b'*', &b'?');
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    wildcard_match(&p, &t, &'*', &'?')
 }
 
 /// Validate a [`FeatureRegistry`] for structural consistency: duplicate IDs,
 /// invalid or excluded file paths, dangling parents/relations, self-links,
 /// cycles in `parent` / `depends_on` / `contains`, and orphan features.
 pub fn validate_registry(registry: &FeatureRegistry) -> ConsistencyReport {
+    let compiled = CompiledBoundary::new(&registry.boundary);
+    validate_registry_with(registry, &compiled)
+}
+
+fn validate_registry_with(
+    registry: &FeatureRegistry,
+    boundary: &CompiledBoundary<'_>,
+) -> ConsistencyReport {
     let mut report = ConsistencyReport::default();
     let known_ids = collect_feature_ids(registry, &mut report);
 
@@ -740,7 +936,7 @@ pub fn validate_registry(registry: &FeatureRegistry) -> ConsistencyReport {
     let mut hierarchy_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for feature in &registry.features {
-        validate_feature_files(feature, &registry.boundary, &mut report);
+        validate_feature_files(feature, boundary, &mut report);
         validate_feature_links(
             feature,
             &known_ids,
@@ -865,7 +1061,7 @@ pub fn looks_like_repo_path(raw: &str) -> bool {
 
 fn validate_feature_files(
     feature: &FeatureNode,
-    boundary: &BoundaryPolicy,
+    boundary: &CompiledBoundary<'_>,
     report: &mut ConsistencyReport,
 ) {
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -877,7 +1073,7 @@ fn validate_feature_files(
                         .invalid_paths
                         .push(format!("{}: duplicate file path {norm:?}", feature.id));
                 }
-                if let Some(rule) = match_exclusion(boundary, &norm) {
+                if let Some(rule) = boundary.match_exclusion(&norm) {
                     report.invalid_paths.push(format!(
                         "{}: file {norm:?} matches exclusion rule {:?} ({})",
                         feature.id, rule.id, rule.reason
@@ -903,7 +1099,7 @@ fn validate_feature_files(
             }
             match normalize_repo_path(raw_path) {
                 Ok(norm) => {
-                    if let Some(rule) = match_exclusion(boundary, &norm) {
+                    if let Some(rule) = boundary.match_exclusion(&norm) {
                         report.invalid_paths.push(format!(
                             "{}: provenance.{field} path {norm:?} matches exclusion rule {:?} ({})",
                             feature.id, rule.id, rule.reason
@@ -1056,11 +1252,12 @@ pub fn scan_coverage(
     inventory: &[InventoryEntry],
     scanned_at_ms: i64,
 ) -> ScanReport {
-    let mut consistency = validate_registry(registry);
+    let compiled_boundary = CompiledBoundary::new(&registry.boundary);
+    let mut consistency = validate_registry_with(registry, &compiled_boundary);
     let (in_scope_map, excluded_files) =
-        partition_inventory(&registry.boundary, inventory, &mut consistency);
+        partition_inventory(&compiled_boundary, inventory, &mut consistency);
     let (feature_to_files, file_to_features, stale_map) =
-        index_registry_files(registry, &in_scope_map);
+        index_registry_files(registry, &compiled_boundary, &in_scope_map);
 
     let unassociated_files =
         collect_wild_files(&in_scope_map, &file_to_features, &feature_to_files);
@@ -1128,7 +1325,7 @@ pub fn scan_coverage(
 }
 
 fn partition_inventory(
-    boundary: &BoundaryPolicy,
+    boundary: &CompiledBoundary<'_>,
     inventory: &[InventoryEntry],
     consistency: &mut ConsistencyReport,
 ) -> (BTreeMap<String, InventoryEntry>, Vec<ExcludedFileEntry>) {
@@ -1142,7 +1339,7 @@ fn partition_inventory(
                 .push(format!("inventory path {:?} is invalid", entry.path));
             continue;
         };
-        if let Some(rule) = match_exclusion(boundary, &norm) {
+        if let Some(rule) = boundary.match_exclusion(&norm) {
             excluded_map
                 .entry(norm.clone())
                 .or_insert_with(|| ExcludedFileEntry {
@@ -1178,6 +1375,7 @@ type IndexedFiles = (
 
 fn index_registry_files(
     registry: &FeatureRegistry,
+    boundary: &CompiledBoundary<'_>,
     in_scope_map: &BTreeMap<String, InventoryEntry>,
 ) -> IndexedFiles {
     let mut feature_to_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1190,7 +1388,7 @@ fn index_registry_files(
             let Ok(norm) = normalize_repo_path(raw_path) else {
                 continue;
             };
-            if match_exclusion(&registry.boundary, &norm).is_some() {
+            if boundary.match_exclusion(&norm).is_some() {
                 continue;
             }
             if in_scope_map.contains_key(&norm) {
@@ -1223,7 +1421,7 @@ fn index_registry_files(
             let Ok(norm) = normalize_repo_path(raw_path) else {
                 continue;
             };
-            if match_exclusion(&registry.boundary, &norm).is_some() {
+            if boundary.match_exclusion(&norm).is_some() {
                 continue;
             }
             if !in_scope_map.contains_key(&norm) {
@@ -1465,4 +1663,126 @@ fn find_rename_candidates(
         .take(5)
         .map(|(_, path)| path.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BoundaryPolicy, CompiledBoundary, ExclusionRule, glob_matches, match_directory_exclusion,
+        match_exclusion,
+    };
+
+    #[test]
+    fn glob_matches_ascii_unicode_and_deep_paths() {
+        assert!(glob_matches("target/**", "target"));
+        assert!(glob_matches("target/**", "target/debug/app"));
+        assert!(glob_matches("**/*.rs", "a/b/c/lib.rs"));
+        assert!(!glob_matches("**/*.rs", "a/b/c/lib.ts"));
+        assert!(glob_matches("src/file_?.rs", "src/file_a.rs"));
+        assert!(!glob_matches("src/file_?.rs", "src/file_ab.rs"));
+        // Single-char Unicode wildcard semantics preserved on fallback.
+        assert!(glob_matches("docs/?/readme.md", "docs/中/readme.md"));
+        assert!(!glob_matches("docs/?/readme.md", "docs/中文/readme.md"));
+        // Exceeds stack segment buffer (> 32 segments).
+        let deep = (0..40).map(|_| "d").collect::<Vec<_>>().join("/");
+        let deep_file = format!("{deep}/leaf.txt");
+        assert!(glob_matches("**/leaf.txt", &deep_file));
+    }
+
+    #[test]
+    fn compiled_boundary_matches_glob_for_all_rule_shapes() {
+        let patterns = [
+            ".git/**",
+            "target/**",
+            "**/node_modules/**",
+            "**/.pnpm-store/**",
+            "web/dist/**",
+            ".spawn/**",
+            ".claude/**",
+            "rsi/.gate-owner/**",
+            ".controller",
+            "**/.env",
+            "**/.env.*",
+            "**/*.env",
+            "**/*.key",
+            "**/*.pem",
+            "**/*.gpg",
+            "**/secrets/**",
+            "**/.DS_Store",
+            "**/*.swp",
+            "**/*.swo",
+            "**/*~",
+            "**/*.rs.bk",
+            "Cargo.lock.bak",
+            "**/*.log",
+            "**/*.tmp",
+            "**/*.part",
+            "**/.cache/**",
+            "**/__pycache__/**",
+            "docs/*/secret/**",
+            "crates/foo_?.rs",
+            "**/*中*",
+        ];
+        let policy = BoundaryPolicy {
+            project_name: "test".to_string(),
+            description: "parity check".to_string(),
+            included_categories: Vec::new(),
+            exclusions: patterns
+                .iter()
+                .enumerate()
+                .map(|(idx, pat)| ExclusionRule {
+                    id: format!("rule-{idx}"),
+                    pattern: (*pat).to_string(),
+                    category: "test".to_string(),
+                    reason: "parity check".to_string(),
+                })
+                .collect(),
+        };
+        let compiled = CompiledBoundary::new(&policy);
+
+        let paths = [
+            ".git",
+            ".git/config",
+            ".github/workflows/ci.yml",
+            "target",
+            "target/debug/spawn",
+            "target2/file.rs",
+            "web/node_modules",
+            "web/node_modules/pkg/index.js",
+            "web/node_modules_bak/index.js",
+            "web/dist/assets/main.js",
+            "web/dist2/main.js",
+            ".controller",
+            "sub/.controller",
+            ".env",
+            "crates/.env",
+            "crates/.env.local",
+            "crates/prod.env",
+            "keys/dev.pem",
+            "src/lib.rs.bk",
+            "Cargo.lock",
+            "Cargo.lock.bak",
+            "sub/Cargo.lock.bak",
+            "a/secrets/token",
+            "secrets_other/token",
+            "docs/sub/secret",
+            "docs/sub/secret/file",
+            "crates/foo_a.rs",
+            "crates/foo_ab.rs",
+            "notes/测试中.md",
+            "notes/abc.md",
+        ];
+        for path in paths {
+            let expected = match_exclusion(&policy, path).map(|r| &r.id);
+            let actual = compiled.match_exclusion(path).map(|r| &r.id);
+            assert_eq!(actual, expected, "match_exclusion parity failed for {path}");
+
+            let expected_dir = match_directory_exclusion(&policy, path).map(|r| &r.id);
+            let actual_dir = compiled.match_directory_exclusion(path).map(|r| &r.id);
+            assert_eq!(
+                actual_dir, expected_dir,
+                "match_directory_exclusion parity failed for {path}"
+            );
+        }
+    }
 }

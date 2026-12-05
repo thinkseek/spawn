@@ -1252,11 +1252,17 @@ select coalesce((
 ///
 /// `$1` the session.
 pub(crate) const SESSION_LINKS: &str = r"
+with execs as (
+  select e.execution_id, e.command_id,
+         lag(e.execution_id) over (order by e.started_at_ms, e.execution_id) as prev_execution_id
+    from agent_executions e
+   where e.session_id = $1
+)
 select jsonb_build_object(
   'restart_of', (
-    select coalesce(jsonb_object_agg(e.execution_id, coalesce(r.execution_id, p.execution_id)),
+    select coalesce(jsonb_object_agg(e.execution_id, coalesce(r.execution_id, e.prev_execution_id)),
                     '{}'::jsonb)
-      from agent_executions e
+      from execs e
       join spawn_commands c on c.id = e.command_id
        and c.principal = 'spawn-dispatch' and c.idempotency_key ~ '^restart-[0-9]+-[0-9]+$'
       left join lateral (
@@ -1266,13 +1272,7 @@ select jsonb_build_object(
            and x.kind -> 'detail' -> 'record' ->> 'type' = 'task.restarted'
            and x.kind -> 'detail' -> 'record' ->> 'task' = split_part(c.idempotency_key, '-', 2)
            and x.kind -> 'detail' -> 'record' ->> 'n' = split_part(c.idempotency_key, '-', 3)
-         order by x.session_seq desc limit 1) r on true
-      left join lateral (
-        select b.execution_id from agent_executions b
-         where b.session_id = e.session_id
-           and (b.started_at_ms, b.execution_id) < (e.started_at_ms, e.execution_id)
-         order by b.started_at_ms desc, b.execution_id desc limit 1) p on true
-     where e.session_id = $1),
+         order by x.session_seq desc limit 1) r on true),
   'reassigned_to', (
     select jsonb_build_object('task', n.id, 'session_id', n.session_id)
       from mission_tasks o join mission_tasks n on n.reassign_of = o.id
@@ -1494,6 +1494,7 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.kind -> 'detail' -> 'record' ->> 'type' in ('source.main_red', 'source.main_green')
    and ((r ->> 'type' = 'source.main_red' and r ->> 'alert' = 'true'
          and not exists (select 1 from told where tag = 'host main-red-' || e.id))
         or (r ->> 'type' = 'source.main_green'
@@ -1520,6 +1521,7 @@ select coalesce(jsonb_agg(r || jsonb_build_object('event_id', e.id, 'at_ms', e.r
   from spawn_events e
  cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared')
    and r ->> 'kind' = 'source_away'
    and ((r ->> 'type' = 'alert.fired'
          and not exists (select 1 from told where tag = 'host source-away-' || e.id))

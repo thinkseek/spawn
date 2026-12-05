@@ -869,9 +869,18 @@ impl Store {
     /// Store a canonical `spawn-commit-v2` commit object in [`NS_TREE`],
     /// returning its SHA-256 content address.
     pub fn put_commit_v2(&self, commit: &CommitV2) -> Result<Digest, CasError> {
+        self.put_commit_v2_with_barrier(commit, crate::WriteBarrier::Immediate)
+    }
+
+    /// [`Self::put_commit_v2`] with caller-selected crash-durability barrier.
+    pub fn put_commit_v2_with_barrier(
+        &self,
+        commit: &CommitV2,
+        barrier: crate::WriteBarrier,
+    ) -> Result<Digest, CasError> {
         let bytes = commit.encode()?;
         let digest = sha256_of(&bytes);
-        self.put_or_repair_hashed_bytes(NS_TREE, &bytes, &digest)?;
+        self.put_or_repair_hashed_bytes_with_barrier(NS_TREE, &bytes, &digest, barrier)?;
         Ok(digest)
     }
 

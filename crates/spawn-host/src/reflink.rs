@@ -11,15 +11,54 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
+
+static HAS_UNSUPPORTED_DEVS: AtomicBool = AtomicBool::new(false);
+static UNSUPPORTED_CLONE_DEVS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+
+fn unsupported_clone_devs() -> &'static Mutex<HashSet<(u64, u64)>> {
+    UNSUPPORTED_CLONE_DEVS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn clone_dev_pair(from: &fs::File, directory: &impl AsFd) -> Option<(u64, u64)> {
+    let src_dev = from.metadata().ok()?.dev();
+    let dst_stat = rustix::fs::fstat(directory).ok()?;
+    #[cfg(target_os = "linux")]
+    let dst_dev = dst_stat.st_dev;
+    #[cfg(not(target_os = "linux"))]
+    let dst_dev = u64::try_from(dst_stat.st_dev).ok()?;
+    Some((src_dev, dst_dev))
+}
+
+fn is_pair_clone_unsupported(pair: (u64, u64)) -> bool {
+    unsupported_clone_devs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&pair)
+}
+
+fn mark_pair_clone_unsupported(pair: (u64, u64)) {
+    let mut set = unsupported_clone_devs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if set.len() >= 1024 {
+        set.clear();
+    }
+    set.insert(pair);
+    HAS_UNSUPPORTED_DEVS.store(true, Ordering::Relaxed);
+}
 
 const FILE_MODE: Mode = Mode::RUSR
     .union(Mode::WUSR)
@@ -70,16 +109,46 @@ fn create_at(directory: &impl AsFd, name: &OsStr) -> io::Result<fs::File> {
 /// `to`.
 fn copy_from_start(from: &fs::File, to: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::FileExt as _;
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let mut at = 0;
-    loop {
-        let read = from.read_at(&mut buffer, at)?;
-        if read == 0 {
-            return Ok(());
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut in_off = 0_u64;
+        let mut out_off = 0_u64;
+        loop {
+            match rustix::fs::copy_file_range(
+                from,
+                Some(&mut in_off),
+                to,
+                Some(&mut out_off),
+                1 << 20,
+            ) {
+                Ok(0) => return Ok(()),
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL)
+                    if in_off == 0 =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        to.write_all_at(&buffer[..read], at)?;
-        at += read as u64;
     }
+
+    thread_local! {
+        static COPY_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0_u8; 256 * 1024]);
+    }
+    COPY_BUF.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        let mut at = 0_u64;
+        loop {
+            let read = from.read_at(&mut buffer, at)?;
+            if read == 0 {
+                return Ok(());
+            }
+            to.write_all_at(&buffer[..read], at)?;
+            at += u64::try_from(read).unwrap_or(0);
+        }
+    })
 }
 
 /// Clone the open file `from` into the new file `name` of `directory`, by
@@ -95,22 +164,33 @@ fn clone_at(
     copy: bool,
 ) -> io::Result<(fs::File, CloneKind)> {
     let remove = || rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty());
+    let skip_clone = copy
+        && HAS_UNSUPPORTED_DEVS.load(Ordering::Relaxed)
+        && clone_dev_pair(from, directory).is_some_and(is_pair_clone_unsupported);
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        match rustix::fs::fclonefileat(from, directory, name, rustix::fs::CloneFlags::NOFOLLOW) {
-            Ok(()) => {
-                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let opened = rustix::fs::openat(directory, name, flags, Mode::empty());
-                return match opened {
-                    Ok(file) => Ok((fs::File::from(file), CloneKind::Reflinked)),
-                    Err(error) => {
-                        let _ = remove();
-                        Err(error.into())
+        if !skip_clone {
+            match rustix::fs::fclonefileat(from, directory, name, rustix::fs::CloneFlags::NOFOLLOW)
+            {
+                Ok(()) => {
+                    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                    let opened = rustix::fs::openat(directory, name, flags, Mode::empty());
+                    return match opened {
+                        Ok(file) => Ok((fs::File::from(file), CloneKind::Reflinked)),
+                        Err(error) => {
+                            let _ = remove();
+                            Err(error.into())
+                        }
+                    };
+                }
+                Err(errno) if clone_unsupported(errno) => {
+                    if let Some(pair) = clone_dev_pair(from, directory) {
+                        mark_pair_clone_unsupported(pair);
                     }
-                };
+                }
+                Err(errno) => return Err(errno.into()),
             }
-            Err(errno) if clone_unsupported(errno) => {}
-            Err(errno) => return Err(errno.into()),
         }
         if !copy {
             return Err(unsupported("fclonefileat: the volume cannot clone"));
@@ -118,19 +198,32 @@ fn clone_at(
     }
     let to = create_at(directory, name)?;
     #[cfg(target_os = "linux")]
-    match rustix::fs::ioctl_ficlone(&to, from) {
-        Ok(()) => return Ok((to, CloneKind::Reflinked)),
-        Err(errno) if clone_unsupported(errno) && copy => {}
-        Err(errno) => {
-            drop(to);
-            let _ = remove();
-            return Err(if clone_unsupported(errno) {
-                unsupported(format!("FICLONE: {errno}"))
-            } else {
-                errno.into()
-            });
+    if !skip_clone {
+        match rustix::fs::ioctl_ficlone(&to, from) {
+            Ok(()) => return Ok((to, CloneKind::Reflinked)),
+            Err(errno) if clone_unsupported(errno) && copy => {
+                if let Some(pair) = clone_dev_pair(from, directory) {
+                    mark_pair_clone_unsupported(pair);
+                }
+            }
+            Err(errno) => {
+                if clone_unsupported(errno)
+                    && let Some(pair) = clone_dev_pair(from, directory)
+                {
+                    mark_pair_clone_unsupported(pair);
+                }
+                drop(to);
+                let _ = remove();
+                return Err(if clone_unsupported(errno) {
+                    unsupported(format!("FICLONE: {errno}"))
+                } else {
+                    errno.into()
+                });
+            }
         }
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    let _ = skip_clone;
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
     if !copy {
         drop(to);

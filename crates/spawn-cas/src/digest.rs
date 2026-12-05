@@ -222,9 +222,27 @@ pub fn sha256_reader(reader: &mut impl Read) -> io::Result<Digest> {
 }
 
 fn feed(hasher: &mut Hasher, reader: &mut impl Read) -> io::Result<()> {
-    let mut buffer = vec![0_u8; 256 * 1024];
+    thread_local! {
+        static HASH_BUF: std::cell::RefCell<Box<[u8; 64 * 1024]>> =
+            std::cell::RefCell::new(Box::new([0_u8; 64 * 1024]));
+    }
+    HASH_BUF.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            feed_with_slice(hasher, reader, guard.as_mut())
+        } else {
+            let mut fallback = [0_u8; 16 * 1024];
+            feed_with_slice(hasher, reader, &mut fallback)
+        }
+    })
+}
+
+fn feed_with_slice(
+    hasher: &mut Hasher,
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     loop {
-        match reader.read(&mut buffer) {
+        match reader.read(buffer) {
             Ok(0) => return Ok(()),
             Ok(read) => hasher.update(&buffer[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -250,6 +268,53 @@ impl Verified {
 pub fn verify_reader(reader: &mut impl Read, want: &Digest) -> Result<Verified, CasError> {
     let mut hasher = want.hasher();
     feed(&mut hasher, reader)?;
+    let got = hasher.finish_hex();
+    if got == want.hex {
+        Ok(Verified(want.clone()))
+    } else {
+        Err(CasError::Mismatch {
+            want: want.clone(),
+            got: format!("{}:{got}", want.algo),
+        })
+    }
+}
+
+/// A byte slice paired with its verified SHA-256 [`Digest`],
+/// constructible only by hashing the slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedBytes<'a> {
+    bytes: &'a [u8],
+    digest: Digest,
+}
+
+impl<'a> HashedBytes<'a> {
+    /// Hash `bytes` with SHA-256 and pair the slice with its digest.
+    #[must_use]
+    pub fn sha256(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            digest: sha256_of(bytes),
+        }
+    }
+
+    /// The original byte slice.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The verified SHA-256 digest of [`Self::bytes`].
+    #[must_use]
+    pub const fn digest(&self) -> &Digest {
+        &self.digest
+    }
+}
+
+/// Hash in-memory `bytes` directly without a 64 KiB scratch buffer and compare
+/// with `want`: [`CasError::Mismatch`] when it differs.
+pub fn verify_bytes(bytes: &[u8], want: &Digest) -> Result<Verified, CasError> {
+    let mut hasher = want.hasher();
+    hasher.update(bytes);
     let got = hasher.finish_hex();
     if got == want.hex {
         Ok(Verified(want.clone()))

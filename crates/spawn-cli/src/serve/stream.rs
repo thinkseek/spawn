@@ -108,7 +108,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -279,6 +279,32 @@ fn sse_word(name: &str) -> String {
     }
 }
 
+/// Shared hub-published frame caching wire SSE text and chunked wire bytes
+/// across subscribers so multi-tab fan-out renders each event at most once.
+struct PublishedFrame {
+    frame: Arc<Frame>,
+    rendered: OnceLock<String>,
+    chunked: OnceLock<String>,
+}
+
+impl PublishedFrame {
+    fn new(frame: Arc<Frame>) -> Self {
+        Self {
+            frame,
+            rendered: OnceLock::new(),
+            chunked: OnceLock::new(),
+        }
+    }
+
+    fn sse_text(&self) -> &str {
+        self.rendered.get_or_init(|| self.frame.render())
+    }
+
+    fn chunked_text(&self) -> &str {
+        self.chunked.get_or_init(|| encode_chunk(self.sse_text()))
+    }
+}
+
 /// A stream's floor not handed yet (its catch-up not read).
 const NO_FLOOR: i64 = -1;
 
@@ -286,7 +312,7 @@ const NO_FLOOR: i64 = -1;
 /// stream still reads it (its [`Subscription`] not dropped), and the id its
 /// catch-up reached ([`Subscription::floor`]; [`NO_FLOOR`] until then).
 struct Subscriber {
-    send: SyncSender<Arc<Frame>>,
+    send: SyncSender<Arc<PublishedFrame>>,
     alive: Arc<AtomicBool>,
     floor: Arc<AtomicI64>,
 }
@@ -295,7 +321,7 @@ struct Subscriber {
 /// it ended) marks it gone at once, so the hub prunes it at its next look
 /// rather than at its next frame.
 pub(crate) struct Subscription {
-    receive: Receiver<Arc<Frame>>,
+    receive: Receiver<Arc<PublishedFrame>>,
     alive: Arc<AtomicBool>,
     floor: Arc<AtomicI64>,
     /// The hub's: set once serve restarts ([`Hub::close_all`]).
@@ -313,6 +339,15 @@ impl Subscription {
     }
 
     pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Arc<Frame>, RecvTimeoutError> {
+        self.receive
+            .recv_timeout(timeout)
+            .map(|published| Arc::clone(&published.frame))
+    }
+
+    fn recv_published_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Arc<PublishedFrame>, RecvTimeoutError> {
         self.receive.recv_timeout(timeout)
     }
 
@@ -324,13 +359,17 @@ impl Subscription {
     }
 
     #[cfg(test)]
-    pub(super) fn try_iter(&self) -> std::sync::mpsc::TryIter<'_, Arc<Frame>> {
-        self.receive.try_iter()
+    pub(super) fn try_iter(&self) -> impl Iterator<Item = Arc<Frame>> + '_ {
+        self.receive
+            .try_iter()
+            .map(|published| Arc::clone(&published.frame))
     }
 
     #[cfg(test)]
     pub(super) fn recv(&self) -> Result<Arc<Frame>, std::sync::mpsc::RecvError> {
-        self.receive.recv()
+        self.receive
+            .recv()
+            .map(|published| Arc::clone(&published.frame))
     }
 }
 
@@ -480,16 +519,21 @@ impl Hub {
     /// Hand `frame` to every stream without waiting: one whose channel is
     /// full (a slow page) or closed (a page gone) is dropped.
     pub(super) fn publish(&self, frame: &Arc<Frame>) {
-        self.subscribers
+        let mut subscribers = self
+            .subscribers
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|subscriber| {
-                subscriber.alive.load(Ordering::Acquire)
-                    && match subscriber.send.try_send(Arc::clone(frame)) {
-                        Ok(()) => true,
-                        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-                    }
-            });
+            .unwrap_or_else(PoisonError::into_inner);
+        if subscribers.is_empty() {
+            return;
+        }
+        let published = Arc::new(PublishedFrame::new(Arc::clone(frame)));
+        subscribers.retain(|subscriber| {
+            subscriber.alive.load(Ordering::Acquire)
+                && match subscriber.send.try_send(Arc::clone(&published)) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+                }
+        });
     }
 
     /// Start the listener once, its connections made by `open`; started
@@ -880,13 +924,18 @@ fn pump_live_frames(
             StreamWindow::Unbounded => probe,
             StreamWindow::Remaining(remaining) => probe.min(remaining),
         };
-        match live.recv_timeout(wait) {
-            Ok(frame) => {
-                if frame.id.is_some_and(|id| id <= sent) {
+        match live.recv_published_timeout(wait) {
+            Ok(published) => {
+                if published.frame.id.is_some_and(|id| id <= sent) {
                     continue;
                 }
-                sent = frame.id.unwrap_or(sent);
-                match emit_sse_bounded(writer, &frame.render(), chunked, deadline) {
+                sent = published.frame.id.unwrap_or(sent);
+                let wire = if chunked {
+                    published.chunked_text()
+                } else {
+                    published.sse_text()
+                };
+                match emit_raw_bounded(writer, wire, deadline) {
                     EmitOutcome::Sent => said = Instant::now(),
                     EmitOutcome::Expired => return Ended::Expired,
                     EmitOutcome::WriteFailed => return Ended::Failed,

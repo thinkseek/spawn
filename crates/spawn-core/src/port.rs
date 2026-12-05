@@ -1154,6 +1154,25 @@ pub trait TerminalHost: Send + Sync {
         offset: u64,
     ) -> Result<Option<Vec<u8>>, TerminalError>;
 
+    /// Total byte length of the regular file at `path`, or `None` when absent.
+    /// Defaults to bounded [`Self::read_from`] chunks for mock implementations.
+    fn file_length(
+        &self,
+        workspace: &WorkspaceId,
+        path: &str,
+    ) -> Result<Option<u64>, TerminalError> {
+        let mut length = 0_u64;
+        loop {
+            match self.read_from(workspace, path, length)? {
+                None => return Ok((length > 0).then_some(length)),
+                Some(bytes) if bytes.is_empty() => return Ok(Some(length)),
+                Some(bytes) => {
+                    length = length.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                }
+            }
+        }
+    }
+
     /// The names of the subdirectories of `dir`, as the terminal's process
     /// sees it, newest modification first, at most [`LIST_DIRS_LIMIT`] of
     /// them: plain single components only (never `.`, `..` or a name with a
