@@ -49,8 +49,6 @@ pub fn verify_dag_rollup(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::super::digest::Sha256;
-    use super::super::super::super::lease::LeaseMode;
     use super::super::lifecycle::DagLedger;
     use super::super::proof::compute_rollup_digest;
     use super::super::types::{
@@ -58,6 +56,8 @@ mod tests {
         NodeKind, NodeSpec,
     };
     use super::verify_dag_rollup;
+    use crate::coord::digest::Sha256;
+    use crate::coord::lease::LeaseMode;
     use crate::id::CommitId;
 
     fn commit(raw: &str) -> CommitId {
