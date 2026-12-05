@@ -2003,7 +2003,11 @@ fn contract_matches_split_edge(
     split_ref: &ContractSplitRef,
     edge: &SplitEdge,
 ) -> bool {
-    let Some(pos) = edge.children.iter().position(|child| *child == child_digest) else {
+    let Some(pos) = edge
+        .children
+        .iter()
+        .position(|child| *child == child_digest)
+    else {
         return false;
     };
     split_ref.allocated_budget > 0
@@ -2059,7 +2063,12 @@ fn verify_all_splits(
         split_by_parent.entry(edge.parent_contract).or_insert(edge);
     }
     let mut mismatch_reported = BTreeSet::new();
-    verify_contract_split_refs(contracts, &split_by_parent, &mut mismatch_reported, violations);
+    verify_contract_split_refs(
+        contracts,
+        &split_by_parent,
+        &mut mismatch_reported,
+        violations,
+    );
     for edge in splits {
         let effective_depth = effective_depths
             .get(&edge.parent_contract)

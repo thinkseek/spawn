@@ -520,9 +520,8 @@ fn setup_reported_review_task(
         1,
         &[lease(&format!("src/task_{seed}.rs"), Exclusive)],
     );
-    c.acceptance =
-        spawn_core::coord::NonEmpty::new(vec![spawn_core::coord::Acceptance::Review {}])
-            .expect("review acceptance");
+    c.acceptance = spawn_core::coord::NonEmpty::new(vec![spawn_core::coord::Acceptance::Review {}])
+        .expect("review acceptance");
     let suffix = char::from_digit(seed, 10).expect("digit");
     let h_char = char::from_digit(seed + 2, 10).expect("digit");
     c.base.commit = CommitId::new(suffix.to_string().repeat(40)).expect("base");
@@ -612,9 +611,7 @@ fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
         )
         .expect("attributed signed review");
     assert!(
-        store
-            .task_review(t_legacy, true, "", None)
-            .is_err(),
+        store.task_review(t_legacy, true, "", None).is_err(),
         "unsigned legacy review on contracted task must be refused by SQL"
     );
 
@@ -849,7 +846,10 @@ fn chain_evidences_combines_gate_and_review_and_checks_signed_handoff_review() {
             .expect("self-review excluded")
     );
 
-    let ctx = store.task_signing_context(t).expect("ctx query").expect("ctx");
+    let ctx = store
+        .task_signing_context(t)
+        .expect("ctx query")
+        .expect("ctx");
     let gate_sig = "G".repeat(86);
     let verifier_digest = Sha256::of(b"mix-harness");
     let mut gate_rec = json!({
@@ -869,7 +869,10 @@ fn chain_evidences_combines_gate_and_review_and_checks_signed_handoff_review() {
     gate_rec["attestation_signature"] = json!(gate_sig);
     store.integrator_record(&gate_rec).expect("gate recorded");
 
-    let ev = store.task_chain_evidence(t).expect("query").expect("evidence");
+    let ev = store
+        .task_chain_evidence(t)
+        .expect("query")
+        .expect("evidence");
     assert!(matches!(
         ev.acceptance,
         TaskAcceptanceEvidence::GateAndReview {
@@ -915,11 +918,11 @@ fn contracted_task_refuses_unsigned_gate_record_and_landing_bound() {
         "contracted task cannot accept unsigned task.gated: {unsigned:?}"
     );
     let bound: bool = client
-        .query_one(
-            "select spawn_task_landing_bound($1, $2)",
-            &[&"spawn", &t],
-        )
+        .query_one("select spawn_task_landing_bound($1, $2)", &[&"spawn", &t])
         .expect("landing bound check")
         .get(0);
-    assert!(!bound, "unsigned contracted task must never be landing-bound");
+    assert!(
+        !bound,
+        "unsigned contracted task must never be landing-bound"
+    );
 }

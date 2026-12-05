@@ -1019,11 +1019,7 @@ pub(crate) fn read_package_json(text: &str) -> Result<PackageJson, String> {
         _ => Vec::new(),
     };
     let mut prod_dependencies = Vec::new();
-    for table in [
-        "dependencies",
-        "peerDependencies",
-        "optionalDependencies",
-    ] {
+    for table in ["dependencies", "peerDependencies", "optionalDependencies"] {
         if let Some(Json::Obj(entries)) = value.get(table) {
             for (name, _) in entries {
                 prod_dependencies.push(name.clone());
@@ -2212,10 +2208,7 @@ where = ["src", "lib"]
             vec![("extra".to_string(), "vendor/extra".to_string())]
         );
         assert_eq!(setuptools.script_modules, vec!["my_app.cli"]);
-        assert_eq!(
-            setuptools.prod_dependencies,
-            vec!["fx-domain", "requests"]
-        );
+        assert_eq!(setuptools.prod_dependencies, vec!["fx-domain", "requests"]);
 
         let poetry = read_pyproject(
             r#"

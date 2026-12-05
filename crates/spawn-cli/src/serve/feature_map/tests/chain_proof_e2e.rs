@@ -55,7 +55,13 @@ fn record_signed_gate_for_file(
     cand_hex: &str,
 ) {
     let task_id = store
-        .task_assign(mission_id, "ephemeral", worker, &format!("Implement {rel_file}"), "default")
+        .task_assign(
+            mission_id,
+            "ephemeral",
+            worker,
+            &format!("Implement {rel_file}"),
+            "default",
+        )
         .expect("assign task");
     let target = RepoPath::new(rel_file).expect("repo path");
     let base_commit = CommitId::new(base_hex).expect("base commit");
@@ -103,7 +109,9 @@ fn record_signed_gate_for_file(
     };
     let handoff_digest = handoff.digest().expect("handoff digest");
     assert!(
-        store.task_reported_handoff(&handoff).expect("report handoff"),
+        store
+            .task_reported_handoff(&handoff)
+            .expect("report handoff"),
         "task should accept sealed handoff"
     );
 
@@ -121,7 +129,9 @@ fn record_signed_gate_for_file(
         "log": "all checks green",
         "attestation_signature": "S".repeat(86),
     });
-    store.integrator_record(&gate_rec).expect("record signed gate");
+    store
+        .integrator_record(&gate_rec)
+        .expect("record signed gate");
 }
 
 fn write_chain_features_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
@@ -168,7 +178,10 @@ fn assert_stage1_pending(stage1: &Value) {
     assert_eq!(stage1["missions"][0]["graph"]["production_edges"], 1);
     assert_eq!(stage1["missions"][0]["graph"]["chain_verified_count"], 0);
     assert_eq!(stage1["missions"][0]["graph"]["chain_pending_count"], 3);
-    assert_eq!(stage1["missions"][0]["graph"]["root_proof_hash"], Value::Null);
+    assert_eq!(
+        stage1["missions"][0]["graph"]["root_proof_hash"],
+        Value::Null
+    );
     assert_eq!(feature_row(stage1, "leaf-a")["chain_verified"], false);
     assert_eq!(feature_row(stage1, "leaf-b")["chain_verified"], false);
     assert_eq!(feature_row(stage1, "domain-root")["chain_verified"], false);
@@ -181,9 +194,15 @@ fn assert_stage1_pending(stage1: &Value) {
 fn assert_stage2_partial(stage2: &Value) {
     assert_eq!(stage2["missions"][0]["graph"]["chain_verified_count"], 1);
     assert_eq!(stage2["missions"][0]["graph"]["chain_pending_count"], 2);
-    assert_eq!(stage2["missions"][0]["graph"]["root_proof_hash"], Value::Null);
+    assert_eq!(
+        stage2["missions"][0]["graph"]["root_proof_hash"],
+        Value::Null
+    );
     assert_eq!(feature_row(stage2, "leaf-a")["chain_verified"], true);
-    assert_eq!(feature_row(stage2, "leaf-a")["chain_proof"]["kind"], "verified");
+    assert_eq!(
+        feature_row(stage2, "leaf-a")["chain_proof"]["kind"],
+        "verified"
+    );
     assert!(
         feature_row(stage2, "leaf-a")["chain_proof"]["proof_hash"]
             .as_str()

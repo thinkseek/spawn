@@ -856,17 +856,21 @@ pub fn project(graph: &CodeGraph, registry: &FeatureRegistry) -> FeatureGraph {
     project_with(graph, &FeatureIndex::new(registry))
 }
 
+fn is_python_ext(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("pyi"))
+}
+
 /// Whether `path` belongs to test, bench, or example sources (`tests/`, `test/`,
 /// `__tests__/`, `benches/`, `examples/`, `tests.rs`, `*_test.rs`, `*_tests.rs`,
 /// `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.py`, `*_test.go`).
 pub fn is_test_only_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches("./");
-    if trimmed.split('/').any(|seg| {
-        matches!(
-            seg,
-            "tests" | "test" | "__tests__" | "benches" | "examples"
-        )
-    }) {
+    if trimmed
+        .split('/')
+        .any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "benches" | "examples"))
+    {
         return true;
     }
     let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -874,7 +878,7 @@ pub fn is_test_only_path(path: &str) -> bool {
         || name.ends_with("_test.rs")
         || name.ends_with("_tests.rs")
         || name.ends_with("_test.py")
-        || (name.starts_with("test_") && (name.ends_with(".py") || name.ends_with(".pyi")))
+        || (name.starts_with("test_") && is_python_ext(name))
         || name.ends_with("_test.go")
         || [
             ".test.ts",
@@ -1015,7 +1019,10 @@ pub fn production_dependency_tree(
         .into_iter()
         .map(|((from, to), file_edges)| {
             deps_of.entry(from.clone()).or_default().insert(to.clone());
-            reverse_deps.entry(to.clone()).or_default().insert(from.clone());
+            reverse_deps
+                .entry(to.clone())
+                .or_default()
+                .insert(from.clone());
             ProductionFeatureEdge {
                 from,
                 to,
@@ -1043,7 +1050,8 @@ fn schedule_bottom_up_waves(
         .collect();
     let mut ready: BTreeSet<String> = in_degree
         .iter()
-        .filter_map(|(id, &deg)| (deg == 0).then(|| id.clone()))
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(id, _)| id.clone())
         .collect();
     let mut waves = Vec::new();
     let mut placed = BTreeSet::new();
@@ -3069,14 +3077,24 @@ mod tests {
     fn production_dependency_tree_excludes_test_edges_and_schedules_bottom_up() {
         let reg = registry(&[
             ("dom-x", None, &[], &[]),
-            ("cap-core", Some("dom-x"), &["crates/core/src/lib.rs", "crates/core/src/lib_tests.rs"], &[]),
+            (
+                "cap-core",
+                Some("dom-x"),
+                &["crates/core/src/lib.rs", "crates/core/src/lib_tests.rs"],
+                &[],
+            ),
             ("cap-app", Some("dom-x"), &["crates/app/src/lib.rs"], &[]),
         ]);
         let code = graph(&[
             ("crates/app/src/lib.rs", "crates/core/src/lib.rs", 1, Prod),
             // Test-only reverse edges that must be excluded even if Scope were mislabeled.
             ("crates/core/tests/it.rs", "crates/app/src/lib.rs", 2, Test),
-            ("crates/core/src/lib_tests.rs", "crates/app/src/lib.rs", 3, Prod),
+            (
+                "crates/core/src/lib_tests.rs",
+                "crates/app/src/lib.rs",
+                3,
+                Prod,
+            ),
         ]);
 
         let tree = production_dependency_tree(&code, &reg);

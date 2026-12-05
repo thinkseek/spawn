@@ -1933,10 +1933,7 @@ fn dag_metrics_for_production_tree(
         nodes,
     };
     match plan_waves(&plan) {
-        Ok(schedule) => (
-            Some(schedule.wave_count),
-            Some(schedule.critical_path_len),
-        ),
+        Ok(schedule) => (Some(schedule.wave_count), Some(schedule.critical_path_len)),
         Err(_) => (None, None),
     }
 }
@@ -1946,7 +1943,10 @@ fn dag_metrics_for_production_tree(
 fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
     let flags = crate::Flags::parse_with_switches(args, &["json"])
         .map_err(|error| format!("{error}\n{PLAN_WAVES_USAGE}"))?;
-    if let Some(unknown) = flags.names().find(|name| !["root", "registry"].contains(name)) {
+    if let Some(unknown) = flags
+        .names()
+        .find(|name| !["root", "registry"].contains(name))
+    {
         return Err(format!("unexpected flag --{unknown}\n{PLAN_WAVES_USAGE}"));
     }
     let root = flags.get("root").map_or_else(default_root, PathBuf::from);
@@ -1957,8 +1957,7 @@ fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
     let registry = load_registry(&registry_path)?;
     let (code_graph, _) = build_code_graph(&root, &registry.boundary)?;
     let tree = feature_deps::production_dependency_tree(&code_graph, &registry);
-    let (dag_wave_count, dag_critical_path_len) =
-        dag_metrics_for_production_tree(&registry, &tree);
+    let (dag_wave_count, dag_critical_path_len) = dag_metrics_for_production_tree(&registry, &tree);
 
     let payload = json!({
         "schema_version": 1,

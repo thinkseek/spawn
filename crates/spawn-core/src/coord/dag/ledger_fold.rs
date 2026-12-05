@@ -600,7 +600,13 @@ mod tests {
         let rep_err = fold_dag_events(two_node_plan(), &repeated_node)
             .expect_err("node appearing in two waves must be refused");
         assert!(
-            matches!(rep_err, DagError::InvalidInput { what: "node_ids", .. }),
+            matches!(
+                rep_err,
+                DagError::InvalidInput {
+                    what: "node_ids",
+                    ..
+                }
+            ),
             "{rep_err:?}"
         );
     }

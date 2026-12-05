@@ -495,7 +495,10 @@ impl Graph<'_> {
                         matches!(dep.kind, manifest::DepKind::Normal | manifest::DepKind::Dev)
                     }
                     Scope::Build => {
-                        matches!(dep.kind, manifest::DepKind::Normal | manifest::DepKind::Build)
+                        matches!(
+                            dep.kind,
+                            manifest::DepKind::Normal | manifest::DepKind::Build
+                        )
                     }
                 };
                 if dep_allowed && let Some(&lib) = lib_of.get(&target_unit) {

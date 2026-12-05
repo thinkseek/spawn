@@ -191,8 +191,7 @@ pub fn compute_rollup_proof_hash(
         .iter()
         .map(|(id, h)| (id.as_str(), h))
         .collect();
-    let deps: BTreeMap<&str, &Sha256> =
-        dep_hashes.iter().map(|(id, h)| (id.as_str(), h)).collect();
+    let deps: BTreeMap<&str, &Sha256> = dep_hashes.iter().map(|(id, h)| (id.as_str(), h)).collect();
 
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, ROLLUP_PROOF_DOMAIN);
@@ -218,9 +217,7 @@ pub fn compute_rollup_proof_hash(
     }
     push_len_prefixed(
         &mut preimage,
-        &u64::try_from(deps.len())
-            .unwrap_or(u64::MAX)
-            .to_be_bytes(),
+        &u64::try_from(deps.len()).unwrap_or(u64::MAX).to_be_bytes(),
     );
     for (id, h) in deps {
         push_len_prefixed(&mut preimage, id.as_bytes());
@@ -256,18 +253,15 @@ pub fn compute_feature_tree_chain_proofs(
     let mut memo: BTreeMap<String, FeatureChainStatus> = BTreeMap::new();
     let mut visiting: BTreeSet<String> = BTreeSet::new();
     for node in nodes {
-        eval_node(
-            &node.id,
-            &by_id,
-            &children_of,
-            &mut visiting,
-            &mut memo,
-        );
+        eval_node(&node.id, &by_id, &children_of, &mut visiting, &mut memo);
     }
     memo
 }
 
-fn sorted_in_tree_deps(node: &FeatureChainNodeInput, by_id: &BTreeMap<&str, &FeatureChainNodeInput>) -> Vec<String> {
+fn sorted_in_tree_deps(
+    node: &FeatureChainNodeInput,
+    by_id: &BTreeMap<&str, &FeatureChainNodeInput>,
+) -> Vec<String> {
     let deps: BTreeSet<String> = node
         .production_dependencies
         .iter()
@@ -375,8 +369,8 @@ fn eval_node(
         signed_leaves,
         missing_children,
         unverified_dependencies,
-        child_hashes,
-        dep_hashes,
+        &child_hashes,
+        &dep_hashes,
         deps,
         bases,
         all_files,
@@ -392,8 +386,8 @@ fn resolve_node_status(
     signed_leaves: Vec<LeafChainProof>,
     missing_children: Vec<String>,
     unverified_dependencies: Vec<String>,
-    child_hashes: Vec<(String, Sha256)>,
-    dep_hashes: Vec<(String, Sha256)>,
+    child_hashes: &[(String, Sha256)],
+    dep_hashes: &[(String, Sha256)],
     deps: Vec<String>,
     bases: BTreeSet<String>,
     all_files: BTreeSet<String>,
@@ -402,7 +396,10 @@ fn resolve_node_status(
     let needs_leaf = !has_kids && !node.is_domain;
     if has_kids && !missing_children.is_empty() {
         return FeatureChainStatus::Pending {
-            reason: format!("waiting on child chain proofs: {}", missing_children.join(", ")),
+            reason: format!(
+                "waiting on child chain proofs: {}",
+                missing_children.join(", ")
+            ),
             missing_children,
             unverified_dependencies,
             partial_leaf_proofs: node.leaf_proofs.clone(),
@@ -447,8 +444,7 @@ fn resolve_node_status(
 
     let leaf_hashes: Vec<Sha256> = signed_leaves.iter().map(|leaf| leaf.proof_hash).collect();
     let verified_children: Vec<String> = child_hashes.iter().map(|(id, _)| id.clone()).collect();
-    let proof_hash =
-        compute_rollup_proof_hash(&node.id, &leaf_hashes, &child_hashes, &dep_hashes);
+    let proof_hash = compute_rollup_proof_hash(&node.id, &leaf_hashes, child_hashes, dep_hashes);
     FeatureChainStatus::Verified {
         proof_hash,
         base_commit: bases.into_iter().next(),

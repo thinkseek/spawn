@@ -9256,8 +9256,7 @@ pub(super) fn verify_gate_acceptance_evidence_with_review(
             }
             Acceptance::Scenario { name } => {
                 let norm = normalize_scenario_token(name.as_str());
-                let ok =
-                    passed.contains(&norm) || task_scenario.as_deref() == Some(norm.as_str());
+                let ok = passed.contains(&norm) || task_scenario.as_deref() == Some(norm.as_str());
                 if !ok {
                     return Err(format!(
                         "gate verdict lacks executed Scenario({}) evidence",

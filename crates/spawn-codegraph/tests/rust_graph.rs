@@ -1284,10 +1284,7 @@ fn dev_dependencies_are_excluded_from_declared_units_and_prod_edges() {
             "crates/core/Cargo.toml",
             "[package]\nname = \"fx-core\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nfx-app = { path = \"../app\" }\n",
         ),
-        (
-            "crates/core/src/lib.rs",
-            "pub fn core_api() -> u32 { 1 }\n",
-        ),
+        ("crates/core/src/lib.rs", "pub fn core_api() -> u32 { 1 }\n"),
         (
             "crates/core/tests/it.rs",
             "use fx_app::app_api;\n#[test]\nfn check() { assert_eq!(app_api(), 2); }\n",
@@ -1323,9 +1320,7 @@ fn dev_dependencies_are_excluded_from_declared_units_and_prod_edges() {
         .edges
         .iter()
         .filter(|e| {
-            e.from.starts_with("crates/core/")
-                && e.to.starts_with("crates/app/")
-                && e.scope == Prod
+            e.from.starts_with("crates/core/") && e.to.starts_with("crates/app/") && e.scope == Prod
         })
         .collect();
     assert!(
@@ -1354,9 +1349,18 @@ fn rust_test_filenames_classify_as_test_even_without_cfg_test() {
             "mod helper;\nmod unit_tests;\nmod unit_test;\nmod tests;\n",
         ),
         ("src/helper.rs", "pub fn ok() {}\n"),
-        ("src/unit_tests.rs", "use crate::helper::ok;\npub fn t() { ok(); }\n"),
-        ("src/unit_test.rs", "use crate::helper::ok;\npub fn t() { ok(); }\n"),
-        ("src/tests.rs", "use crate::helper::ok;\npub fn t() { ok(); }\n"),
+        (
+            "src/unit_tests.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
+        (
+            "src/unit_test.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
+        (
+            "src/tests.rs",
+            "use crate::helper::ok;\npub fn t() { ok(); }\n",
+        ),
     ]);
 
     for test_path in ["src/unit_tests.rs", "src/unit_test.rs", "src/tests.rs"] {

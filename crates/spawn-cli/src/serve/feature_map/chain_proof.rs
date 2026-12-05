@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    FeatureChainNodeInput, FeatureChainStatus, LeafChainProof,
-    compute_feature_tree_chain_proofs, compute_leaf_proof_hash, compute_mission_root_proof_hash,
+    FeatureChainNodeInput, FeatureChainStatus, LeafChainProof, compute_feature_tree_chain_proofs,
+    compute_leaf_proof_hash, compute_mission_root_proof_hash,
 };
 use spawn_core::feature_deps::is_test_only_path;
 
@@ -231,8 +231,7 @@ pub(super) fn attach_chain_proofs(
         });
     }
 
-    let statuses: BTreeMap<String, FeatureChainStatus> =
-        compute_feature_tree_chain_proofs(&inputs);
+    let statuses: BTreeMap<String, FeatureChainStatus> = compute_feature_tree_chain_proofs(&inputs);
     let root_proof_hash = compute_mission_root_proof_hash(&statuses).map(|h| h.to_string());
     let verified_count = statuses.values().filter(|s| s.is_verified()).count();
     let pending_count = statuses.len().saturating_sub(verified_count);
@@ -262,7 +261,10 @@ pub(super) fn attach_chain_proofs(
 /// Merge `chain` rollup statistics into the mission's `graph` JSON object.
 pub(super) fn merge_into_graph(mut graph: Value, chain: &ChainSummary) -> Value {
     if let Some(obj) = graph.as_object_mut() {
-        obj.insert("production_edges".to_string(), json!(chain.production_edges));
+        obj.insert(
+            "production_edges".to_string(),
+            json!(chain.production_edges),
+        );
         obj.insert(
             "excluded_test_edges".to_string(),
             json!(chain.excluded_test_edges),
@@ -271,7 +273,10 @@ pub(super) fn merge_into_graph(mut graph: Value, chain: &ChainSummary) -> Value 
             "chain_verified_count".to_string(),
             json!(chain.verified_count),
         );
-        obj.insert("chain_pending_count".to_string(), json!(chain.pending_count));
+        obj.insert(
+            "chain_pending_count".to_string(),
+            json!(chain.pending_count),
+        );
         obj.insert("root_proof_hash".to_string(), json!(chain.root_proof_hash));
     }
     graph
