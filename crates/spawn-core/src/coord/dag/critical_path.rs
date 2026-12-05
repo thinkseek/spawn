@@ -42,7 +42,7 @@ struct Reach {
 }
 
 /// Index of the plan's nodes, after topology has accepted them.
-fn index_nodes<'a>(plan: &'a DagPlan) -> BTreeMap<&'a str, &'a NodeSpec> {
+fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
     plan.nodes
         .iter()
         .map(|node| (node.id.as_str(), node))
