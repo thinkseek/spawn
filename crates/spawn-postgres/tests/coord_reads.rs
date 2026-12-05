@@ -384,6 +384,51 @@ fn a_revision_naming_a_new_base_is_measured_from_it_and_one_keeping_it_from_the_
     );
 }
 
+fn record_gate_chain_snapshots(
+    store: &PostgresStore,
+    base: &spawn_core::coord::BaseRef,
+    handoff_commit: &CommitId,
+    merge_commit: &str,
+) -> (Sha256, String, String) {
+    let base_snap_str = base.snapshot.to_string();
+    let h1_snap_str = Sha256::of(b"handoff-snap").to_string();
+    let merge_snap = Sha256::of(b"merged-snap");
+    let base_tree = Sha256::of(b"base-tree").to_string();
+    let h1_tree = Sha256::of(b"handoff-tree").to_string();
+    let merge_tree = Sha256::of(b"merged-tree").to_string();
+    store
+        .record_snapshot(
+            &base_snap_str,
+            base.commit.as_str(),
+            &base_tree,
+            &[],
+            "spawn",
+            1,
+        )
+        .expect("base snapshot");
+    store
+        .record_snapshot(
+            &h1_snap_str,
+            handoff_commit.as_str(),
+            &h1_tree,
+            std::slice::from_ref(&base_snap_str),
+            "spawn",
+            2,
+        )
+        .expect("handoff snapshot");
+    store
+        .record_snapshot(
+            &merge_snap.to_string(),
+            merge_commit,
+            &merge_tree,
+            &[base_snap_str, h1_snap_str],
+            "spawn",
+            3,
+        )
+        .expect("merged snapshot");
+    (merge_snap, base_tree, merge_tree)
+}
+
 #[test]
 fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
     let (store, _schema) = store("coord_reads_chain_gate");
@@ -404,43 +449,9 @@ fn chain_evidences_read_in_repeatable_read_and_resolve_d6_merge_candidate() {
     let h1_digest = h1.digest().expect("handoff digest");
     assert!(store.task_reported_handoff(&h1).expect("reported"));
 
-    let base_snap_str = c1.base.snapshot.to_string();
-    let h1_snap_str = Sha256::of(b"handoff-snap").to_string();
     let merge_commit = "c".repeat(40);
-    let merge_snap = Sha256::of(b"merged-snap");
-    let base_tree = Sha256::of(b"base-tree").to_string();
-    let h1_tree = Sha256::of(b"handoff-tree").to_string();
-    let merge_tree = Sha256::of(b"merged-tree").to_string();
-    store
-        .record_snapshot(
-            &base_snap_str,
-            c1.base.commit.as_str(),
-            &base_tree,
-            &[],
-            "spawn",
-            1,
-        )
-        .expect("base snapshot");
-    store
-        .record_snapshot(
-            &h1_snap_str,
-            h1.commit.as_str(),
-            &h1_tree,
-            std::slice::from_ref(&base_snap_str),
-            "spawn",
-            2,
-        )
-        .expect("handoff snapshot");
-    store
-        .record_snapshot(
-            &merge_snap.to_string(),
-            &merge_commit,
-            &merge_tree,
-            &[base_snap_str, h1_snap_str],
-            "spawn",
-            3,
-        )
-        .expect("merged snapshot");
+    let (merge_snap, base_tree, merge_tree) =
+        record_gate_chain_snapshots(&store, &c1.base, &h1.commit, &merge_commit);
 
     let ctx = store
         .task_signing_context(t)
@@ -618,21 +629,47 @@ fn spawn_task_review_binds_handoff_digest_and_legacy_review_is_unverified() {
     );
 }
 
-#[test]
-fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
-    let (store, _schema) = store("coord_reads_multi_wave");
-    let m = mission(&store);
-    store
-        .mission_configure(m, Some("/bin/true"), "gate", None, None)
-        .expect("gate mode");
+fn setup_wave_task(
+    store: &PostgresStore,
+    mission_id: i64,
+    worker: &str,
+    lease_path: &str,
+    base: &spawn_core::coord::BaseRef,
+    handoff_commit: &CommitId,
+) -> (i64, Sha256) {
+    let tid = task(store, mission_id, worker);
+    let mut c = contract(tid, mission_id, SOURCE, 1, &[lease(lease_path, Exclusive)]);
+    c.base = base.clone();
+    store.task_contract(&c).expect("contract");
+    store.task_delivered(tid, 1).expect("delivered");
+    let mut pkt = packet(tid, &c);
+    pkt.commit = handoff_commit.clone();
+    let digest = pkt.digest().expect("packet digest");
+    assert!(store.task_reported_handoff(&pkt).expect("reported"));
+    (tid, digest)
+}
+
+struct MultiWaveFixture {
+    m0: CommitId,
+    m1: CommitId,
+    h2: CommitId,
+    m2: CommitId,
+    m0_snap: Sha256,
+    m1_snap: Sha256,
+    m1_tree: String,
+}
+
+fn record_multi_wave_snapshots(store: &PostgresStore) -> MultiWaveFixture {
     let m0 = CommitId::new("1".repeat(40)).expect("m0");
     let m1 = CommitId::new("2".repeat(40)).expect("m1");
     let h2 = CommitId::new("3".repeat(40)).expect("h2");
     let m2 = CommitId::new("4".repeat(40)).expect("m2");
-    let m0_snap = Sha256::of(b"mw-m0-snap");
-    let m1_snap = Sha256::of(b"mw-m1-snap");
-    let h2_snap = Sha256::of(b"mw-h2-snap");
-    let m2_snap = Sha256::of(b"mw-m2-snap");
+    let (m0_snap, m1_snap, h2_snap, m2_snap) = (
+        Sha256::of(b"mw-m0-snap"),
+        Sha256::of(b"mw-m1-snap"),
+        Sha256::of(b"mw-h2-snap"),
+        Sha256::of(b"mw-m2-snap"),
+    );
     let m0_tree = Sha256::of(b"mw-m0-tree").to_string();
     let m1_tree = Sha256::of(b"mw-m1-tree").to_string();
     let h2_tree = Sha256::of(b"mw-h2-tree").to_string();
@@ -671,48 +708,47 @@ fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
             .record_snapshot(&snap, oid, tree, &parents, "spawn", rev)
             .expect("record snap");
     }
+    MultiWaveFixture {
+        m0,
+        m1,
+        h2,
+        m2,
+        m0_snap,
+        m1_snap,
+        m1_tree,
+    }
+}
 
-    let t1 = task(&store, m, "wave-w1");
-    let mut c1 = contract(t1, m, SOURCE, 1, &[lease("src/w1.rs", Exclusive)]);
-    c1.base = spawn_core::coord::BaseRef {
-        commit: m0.clone(),
-        snapshot: m0_snap,
+#[test]
+fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
+    let (store, _schema) = store("coord_reads_multi_wave");
+    let m = mission(&store);
+    store
+        .mission_configure(m, Some("/bin/true"), "gate", None, None)
+        .expect("gate mode");
+    let fx = record_multi_wave_snapshots(&store);
+    let m0_ref = spawn_core::coord::BaseRef {
+        commit: fx.m0.clone(),
+        snapshot: fx.m0_snap,
     };
-    store.task_contract(&c1).expect("c1");
-    store.task_delivered(t1, 1).expect("d1");
-    let mut pkt1 = packet(t1, &c1);
-    pkt1.commit = m1.clone();
-    let pkt1_digest = pkt1.digest().expect("p1");
-    assert!(store.task_reported_handoff(&pkt1).expect("r1"));
-
-    let t2 = task(&store, m, "wave-w2");
-    let mut c2 = contract(t2, m, SOURCE, 1, &[lease("src/w2.rs", Exclusive)]);
-    c2.base = spawn_core::coord::BaseRef {
-        commit: m0.clone(),
-        snapshot: m0_snap,
-    };
-    store.task_contract(&c2).expect("c2");
-    store.task_delivered(t2, 1).expect("d2");
-    let mut pkt2 = packet(t2, &c2);
-    pkt2.commit = h2.clone();
-    let pkt2_digest = pkt2.digest().expect("p2");
-    assert!(store.task_reported_handoff(&pkt2).expect("r2"));
+    let (t1, pkt1_digest) = setup_wave_task(&store, m, "wave-w1", "src/w1.rs", &m0_ref, &fx.m1);
+    let (t2, pkt2_digest) = setup_wave_task(&store, m, "wave-w2", "src/w2.rs", &m0_ref, &fx.h2);
 
     let vd = Sha256::of(b"mw-verifier").to_string();
     let sig = "C".repeat(86);
     for (tid, base, cand, hc, hd) in [
         (
             t1,
-            m0.as_str(),
-            m1.as_str(),
-            m1.as_str(),
+            fx.m0.as_str(),
+            fx.m1.as_str(),
+            fx.m1.as_str(),
             pkt1_digest.to_string(),
         ),
         (
             t2,
-            m1.as_str(),
-            m2.as_str(),
-            h2.as_str(),
+            fx.m1.as_str(),
+            fx.m2.as_str(),
+            fx.h2.as_str(),
             pkt2_digest.to_string(),
         ),
     ] {
@@ -734,16 +770,16 @@ fn task_chain_evidences_links_multi_wave_advanced_gate_base() {
     }
     let evs = store.task_chain_evidences(&[t1, t2]).expect("evidences");
     let ev2 = evs[1].as_ref().expect("ev2");
-    assert_eq!(ev2.held.contract.base.commit, m0);
+    assert_eq!(ev2.held.contract.base.commit, fx.m0);
     assert_eq!(
         ev2.judged_base,
         spawn_core::coord::BaseRef {
-            commit: m1,
-            snapshot: m1_snap
+            commit: fx.m1,
+            snapshot: fx.m1_snap
         }
     );
-    assert_eq!(ev2.judged_base_tree, m1_tree);
-    assert_eq!(ev2.result_commit, m2);
+    assert_eq!(ev2.judged_base_tree, fx.m1_tree);
+    assert_eq!(ev2.result_commit, fx.m2);
     assert!(matches!(
         ev2.acceptance,
         TaskAcceptanceEvidence::Gate { .. }

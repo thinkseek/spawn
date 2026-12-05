@@ -1737,21 +1737,26 @@ fn adr013_scanner_blocks_shell_ts_go_py_and_ignores_docs() {
 #[test]
 fn producer_mutation_invalidates_attestation_signature() {
     let trust = default_trust();
-    let mut bundle = single_leaf_bundle();
-    bundle.links[0].producer = text("spoofed-worker");
-    let contract_digest = bundle.links[0].contract.digest().expect("c");
-    let handoff_digest = bundle.links[0].handoff.digest().expect("h");
-    bundle.links[0].proof = compute_proof_digest(&ProofInputs {
+    let bundle = single_leaf_bundle();
+    let mut links = bundle.links.into_inner();
+    links[0].producer = text("spoofed-worker");
+    let contract_digest = links[0].contract.digest().expect("c");
+    let handoff_digest = links[0].handoff.digest().expect("h");
+    links[0].proof = compute_proof_digest(&ProofInputs {
         contract: &contract_digest,
         handoff: &handoff_digest,
-        result: &bundle.links[0].result,
-        result_merge: &bundle.links[0].result_merge,
-        producer: &bundle.links[0].producer,
-        attestation: &bundle.links[0].attestation,
-        merkle_changes: &bundle.links[0].merkle_changes,
-        sources: &bundle.links[0].touched_production_sources,
+        result: &links[0].result,
+        result_merge: &links[0].result_merge,
+        producer: &links[0].producer,
+        attestation: &links[0].attestation,
+        merkle_changes: &links[0].merkle_changes,
+        sources: &links[0].touched_production_sources,
     })
     .expect("recompute proof");
+    let bundle = ChainBundle {
+        links: NonEmpty::new(links).expect("non-empty"),
+        ..bundle
+    };
     let errs = verify_chain(&bundle, &trust, test_verify_sig)
         .expect_err("mutating producer after signing must break Ed25519 signature");
     assert!(errs.contains(&ChainViolation::InvalidAttestationSignature {
@@ -2011,7 +2016,11 @@ fn multi_wave_advance_continuity_rebased_and_merged() {
         errs.iter()
             .any(|e| matches!(e, ChainViolation::InvalidMergeBinding { index: 0, .. }))
     );
+}
 
+#[test]
+fn multi_wave_advance_rejects_foreign_contract_base() {
+    let trust = default_trust();
     let m0 = base_ref("d000000000000000000000000000000000000000", "d-m0");
     let m1 = base_ref("d100000000000000000000000000000000000000", "d-m1");
     let m2 = base_ref("d200000000000000000000000000000000000000", "d-m2");

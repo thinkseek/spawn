@@ -9381,7 +9381,7 @@ fn read_git_blob_capped(
         ));
     }
     let size: usize = std::str::from_utf8(&size_out.stdout)
-        .unwrap_or("")
+        .unwrap_or_default()
         .trim()
         .parse()
         .map_err(|_| format!("invalid git object size for {label} ({spec})"))?;
@@ -9432,7 +9432,7 @@ fn read_git_candidate_manifest(
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     let line = std::str::from_utf8(rec).map_err(|_| format!("{rel} git ls-tree not UTF-8"))?;
-    let meta = line.split('\t').next().unwrap_or("");
+    let meta = line.split('\t').next().unwrap_or_default();
     let mut parts = meta.split_whitespace();
     let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(format!("malformed ls-tree entry for {rel}"));
@@ -9559,7 +9559,7 @@ fn git_fallback_merkle_and_impact(
     ),
     String,
 > {
-    let _hold = sources::hold_safe_mirror(req.mirror)?;
+    let _hold = sources::hold_safe_mirror(req.mirror).map_err(|error| error.to_string())?;
     let diff = sources::controller_git()
         .args([
             "--git-dir",
