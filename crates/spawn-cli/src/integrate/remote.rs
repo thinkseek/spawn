@@ -1793,6 +1793,26 @@ impl D6BundleAttemptError {
     }
 }
 
+/// Validate the controller-relative place the scenario set is packed at.
+/// The path must be relative, non-empty and contain only normal components:
+/// an absolute root or a `..`/prefix component would make the pax member
+/// escape the controller stage. The production publish entry must enforce
+/// the same check the test-only pack entry always had (round-3 review P2).
+fn validate_scenarios_at(scenarios_at: &Path) -> Result<(), String> {
+    if scenarios_at.is_absolute()
+        || scenarios_at
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        || scenarios_at.as_os_str().is_empty()
+    {
+        return Err(format!(
+            "the scenarios' place {} is not a relative path",
+            scenarios_at.display()
+        ));
+    }
+    Ok(())
+}
+
 impl Artifacts {
     /// The directory the gateway serves, shared with it.
     pub(super) fn new(root: PathBuf) -> Self {
@@ -2498,17 +2518,7 @@ impl Artifacts {
         key: Option<&str>,
         stopped: Stopped<'_>,
     ) -> Result<ControllerPack, String> {
-        if scenarios_at.is_absolute()
-            || scenarios_at
-                .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-            || scenarios_at.as_os_str().is_empty()
-        {
-            return Err(format!(
-                "the scenarios' place {} is not a relative path",
-                scenarios_at.display()
-            ));
-        }
+        validate_scenarios_at(scenarios_at)?;
         let verified = verify_controller_gate_inputs(controller)?;
         self.pack_with_verified(controller, scenarios, scenarios_at, key, verified, stopped)
     }
@@ -2525,6 +2535,7 @@ impl Artifacts {
         scenarios_sha256: &str,
         stopped: Stopped<'_>,
     ) -> Result<ControllerPack, String> {
+        validate_scenarios_at(scenarios_at)?;
         let verified = verify_controller_gate_inputs(controller)?;
         let key = controller_pack_key_from_verified(
             controller,
@@ -2553,6 +2564,7 @@ impl Artifacts {
         verified: VerifiedControllerGates,
         stopped: Stopped<'_>,
     ) -> Result<ControllerPack, String> {
+        validate_scenarios_at(scenarios_at)?;
         let gate_requires = verified.gate_requires.clone();
         // Verification already ran (and the publish entry derived the key
         // from the same snapshot); only now may a cache entry serve.
@@ -2593,7 +2605,6 @@ impl Artifacts {
         verified: VerifiedControllerGates,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
-        use std::io::Seek as _;
         use std::os::unix::fs::PermissionsExt as _;
         let copy = |from: &Path, to: &Path| -> Result<(), String> {
             if let Some(parent) = to.parent() {
@@ -2621,32 +2632,27 @@ impl Artifacts {
             copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
         }
-        // Gate slots are copied from the retained handles opened once by
-        // verify_controller_gate_inputs: rewind each handle, copy through the
-        // same descriptor, then assert the staged bytes hash to the verified
-        // descriptor. No gate path is reopened between verification and
-        // staging, closing the placement-vs-artifact TOCTOU window.
-        for mut verified_slot in verified.slots {
+        // Gate slots are staged from the exact whole-file byte buffers read
+        // once by verify_controller_gate_inputs and hashed in that same pass;
+        // the mode sampled from the single metadata call is applied to the
+        // destination. No gate path is reopened, seeked or re-metadata'd
+        // between verification and staging, so the bytes placed are exactly
+        // the bytes verified (round-3 review P1: the residual header/digest/
+        // mode TOCTOU in the retained-handle copy path).
+        for verified_slot in verified.slots {
             let destination = stage.join(verified_slot.slot.relative);
-            verified_slot
-                .file
-                .seek(std::io::SeekFrom::Start(0))
-                .map_err(|error| format!("{}: {error}", destination.display()))?;
-            copy_open(&mut verified_slot.file, &destination)?;
-            members.push(PathBuf::from(verified_slot.slot.relative));
-            let (staged_digest, staged_size) = hash_file(&destination).map_err(|error| {
-                format!(
-                    "{}: cannot hash staged gate slot: {error}",
-                    destination.display()
-                )
-            })?;
-            if staged_digest != verified_slot.digest || staged_size != verified_slot.size {
-                return Err(format!(
-                    "{}: staged gate copy does not match the bytes verified before packing \
-                     (staged sha256={staged_digest} size={staged_size}; verified sha256={} size={})",
-                    verified_slot.slot.relative, verified_slot.digest, verified_slot.size
-                ));
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("{}: {error}", parent.display()))?;
             }
+            std::fs::write(&destination, &verified_slot.bytes)
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            std::fs::set_permissions(
+                &destination,
+                std::fs::Permissions::from_mode(verified_slot.obs_mode),
+            )
+            .map_err(|error| format!("{}: {error}", destination.display()))?;
+            members.push(PathBuf::from(verified_slot.slot.relative));
         }
         // The validated manifest bytes ride the pack verbatim with the
         // original permission bits; the strict parse and named-pin checks
@@ -3635,11 +3641,14 @@ struct KeyFileDescriptor {
 }
 
 /// One present gate slot opened exactly once for a controller pack: the
-/// retained no-follow regular-file handle plus the snapshot facts the v4
-/// cache key, the header/placement aggregation and the stage copy all use.
+/// exact whole-file bytes read from the no-follow regular file plus the
+/// snapshot facts the v4 cache key, the header/placement aggregation and
+/// the stage write all use.
 struct VerifiedGateSlot {
     slot: GateSlot,
-    file: std::fs::File,
+    /// The complete slot file read once in the verification pass; the pack
+    /// stage writes this buffer verbatim (no reopen, seek or second read).
+    bytes: Vec<u8>,
     /// Permission bits for the cache-key descriptor (`mode & 0o7777`).
     key_mode: u32,
     /// Permission bits for the executable/placement observation (`mode & 0o777`).
@@ -3762,12 +3771,12 @@ fn verify_controller_gate_inputs(controller: &Path) -> Result<VerifiedController
 }
 
 /// Open one gate slot exactly once through [`open_regular_within`] and
-/// snapshot its mode, executable-header target and SHA-256/size together
-/// with the retained handle the pack stage copies from. Returns `None` when
-/// the slot path is absent; a symlink, non-regular file or unreadable/corrupt
-/// slot is an error.
+/// snapshot its mode from a single metadata call, its executable-header
+/// target from the buffer prefix and its SHA-256/size from the SAME whole-file
+/// byte buffer the pack stage writes. Returns `None` when the slot path is
+/// absent; a symlink, non-regular file or unreadable/corrupt slot is an
+/// error.
 fn verify_gate_slot(controller: &Path, slot: GateSlot) -> Result<Option<VerifiedGateSlot>, String> {
-    use std::io::Seek as _;
     let shown = controller.join(slot.relative);
     let Some(mut file) = open_regular_within(controller, slot.components)? else {
         return Ok(None);
@@ -3777,25 +3786,21 @@ fn verify_gate_slot(controller: &Path, slot: GateSlot) -> Result<Option<Verified
         .map_err(|error| format!("{}: {error}", shown.display()))?;
     let key_mode = metadata.mode() & 0o7777;
     let obs_mode = metadata.mode() & 0o777;
-    file.seek(std::io::SeekFrom::Start(0))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", shown.display()))?;
-    let mut header = [0u8; GATE_HEADER_PROBE];
-    let read = file
-        .read(&mut header)
-        .map_err(|error| format!("{}: {error}", shown.display()))?;
-    let target = parse_packed_gate_target(&header[..read]).map_err(|why| {
+    let header_len = bytes.len().min(GATE_HEADER_PROBE);
+    let target = parse_packed_gate_target(&bytes[..header_len]).map_err(|why| {
         format!(
             "{}: cannot determine the packaged spawn-gate target: {why}",
             shown.display()
         )
     })?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| format!("{}: {error}", shown.display()))?;
     let (digest, size) =
-        hash_reader(&mut file).map_err(|error| format!("{}: {error}", shown.display()))?;
+        hash_reader(&mut &bytes[..]).map_err(|error| format!("{}: {error}", shown.display()))?;
     Ok(Some(VerifiedGateSlot {
         slot,
-        file,
+        bytes,
         key_mode,
         obs_mode,
         target,
@@ -3809,7 +3814,6 @@ fn verify_gate_slot(controller: &Path, slot: GateSlot) -> Result<Option<Verified
 /// staged verbatim) together with the parsed pins; `None` when the manifest
 /// path is absent.
 fn verify_gate_manifest(controller: &Path) -> Result<Option<VerifiedGateManifestWithPins>, String> {
-    use std::io::Seek as _;
     let manifest_shown = controller.join("deploy/gate/pin-manifest.json");
     let Some(mut file) = open_regular_within(controller, &GATE_PIN_MANIFEST)? else {
         return Ok(None);
@@ -3819,8 +3823,6 @@ fn verify_gate_manifest(controller: &Path) -> Result<Option<VerifiedGateManifest
         .map_err(|error| format!("{}: {error}", manifest_shown.display()))?
         .mode()
         & 0o7777;
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", manifest_shown.display()))?;
@@ -5972,8 +5974,10 @@ impl Primary {
             remove_tree(&snapshot);
             return Err(format!("cannot copy {}: {error}", scenarios.display()));
         }
-        let scenarios_sha256 = super::inputs::scenarios_sha256(&snapshot)
-            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
+        let Some(scenarios_sha256) = super::inputs::scenarios_sha256(&snapshot) else {
+            remove_tree(&snapshot);
+            return Err(format!("{} cannot be read whole", scenarios.display()));
+        };
         // Verify the controller's gate inputs once, derive the v4 key from
         // that snapshot and pack from the retained handles; the returned map
         // is the exact placement set the job requires (CR2 P1 #1/#3).
@@ -10928,5 +10932,38 @@ pub(super) mod tests {
         assert_eq!(requires_again["os"], "linux");
         assert_eq!(requires_again["arch"], "x86_64");
         assert_eq!(requires_again["registry"], "registry.example");
+    }
+
+    #[test]
+    fn controller_pack_publish_rejects_absolute_and_traversal_scenarios_at() {
+        // Round-3 review P2: the production publish entry must enforce the
+        // relative-only scenarios_at place BEFORE gate verification and the
+        // cache, matching the test-only controller_pack entry. Both shapes
+        // fail closed with the established diagnostic even though the
+        // controller and scenario paths do not exist.
+        let dir = Scratch::new("cr3-scenarios-at-relative");
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let controller = dir.0.join("controller");
+        let scenarios = dir.0.join("scenarios");
+        for bad in [
+            std::path::Path::new("/etc/scenarios"),
+            std::path::Path::new("../scenarios"),
+        ] {
+            let error = artifacts
+                .controller_pack_publish(
+                    &controller,
+                    &scenarios,
+                    bad,
+                    "0000000000000000000000000000000000000000",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    &|| false,
+                )
+                .expect_err("absolute and traversal scenarios_at must fail closed");
+            assert!(
+                error.contains("the scenarios' place") && error.contains("is not a relative path"),
+                "expected the relative-path diagnostic for {}; got: {error}",
+                bad.display()
+            );
+        }
     }
 }
