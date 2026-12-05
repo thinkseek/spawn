@@ -8,8 +8,8 @@ use std::process::{Command, Output, Stdio};
 
 use spawn_core::coord::{
     Acceptance, BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ContextRef,
-    FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, NonEmpty, Outcome, RepoPath,
-    Sha256, TaskContract, Text, compute_proof_digest,
+    FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, NonEmpty, Outcome,
+    ProductionSource, RepoPath, Sha256, TaskContract, Text, compute_proof_digest,
 };
 use spawn_core::id::CommitId;
 
@@ -223,4 +223,68 @@ fn cli_verify_chain_refuses_tampered_and_malformed_bundles() {
 
     let malformed = run_verify_stdin(b"{not json");
     assert!(!malformed.status.success());
+}
+
+#[test]
+fn cli_verify_chain_accepts_bundle_above_one_mib_and_refuses_above_cap() {
+    let (base_bundle, contract, base_link) = build_valid_bundle();
+    let contract_digest = contract.digest().expect("contract digest");
+    let handoff_digest = base_link.handoff.digest().expect("handoff digest");
+    let large_source = ProductionSource {
+        path: RepoPath::new("crates/spawn-core/src/coord/chain.rs").expect("path"),
+        content: "// clean production line\n".repeat(65_000),
+    };
+    let sources = vec![large_source];
+    let proof = compute_proof_digest(
+        &contract_digest,
+        &handoff_digest,
+        &base_link.result,
+        &base_link.producer,
+        &base_link.attestation,
+        &sources,
+    )
+    .expect("large proof digest");
+    let large_bundle = ChainBundle {
+        links: NonEmpty::new(vec![ChainLink {
+            proof,
+            touched_production_sources: sources,
+            ..base_link
+        }])
+        .expect("links"),
+        ..base_bundle
+    };
+    let large_json = serde_json::to_vec(&large_bundle).expect("serialize large bundle");
+    assert!(
+        large_json.len() > 1024 * 1024,
+        "expected >1 MiB test bundle, got {} bytes",
+        large_json.len()
+    );
+
+    let large_file = ScratchFile::new("above-1mib", &large_json);
+    let large_out = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .arg("context")
+        .arg("verify-chain")
+        .arg(&large_file.0)
+        .env_clear()
+        .output()
+        .expect("run verify-chain on >1 MiB bundle");
+    assert_eq!(large_out.status.code(), Some(0));
+    assert!(large_out.stderr.is_empty(), "unexpected stderr");
+    let body: serde_json::Value =
+        serde_json::from_slice(&large_out.stdout).expect("large stdout JSON");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["receipt"]["link_count"], 1);
+
+    let oversize_bytes = vec![b' '; 16 * 1024 * 1024 + 1];
+    let oversize_file = ScratchFile::new("oversize", &oversize_bytes);
+    let oversize_out = Command::new(env!("CARGO_BIN_EXE_spawn"))
+        .arg("context")
+        .arg("verify-chain")
+        .arg(&oversize_file.0)
+        .env_clear()
+        .output()
+        .expect("run verify-chain on oversize file");
+    assert!(!oversize_out.status.success());
+    let stderr = String::from_utf8_lossy(&oversize_out.stderr);
+    assert!(stderr.contains("at most"), "unexpected stderr: {stderr}");
 }

@@ -988,11 +988,14 @@ fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
 /// non-test production code (`ADR-013`).
 ///
 /// Test-only files (`tests/`, `testdata/`, `*_test.rs`, `*_tests.rs`,
-/// `*.test.ts*`, `test-*`, `rsi/scenarios/`, `#![cfg(test)]`), `#[cfg(test)]`
-/// items in Rust sources, and lexically valid comments per file extension
-/// are ignored; unclosed comments or attributes fail closed.
+/// `*.test.ts*`, `test-*`, `rsi/scenarios/`, `#![cfg(test)]`),
+/// non-executable documentation files (`.md`, `.markdown`, `.txt`, `.rst`,
+/// `.adoc`), `#[cfg(test)]` items in Rust sources, and lexically valid
+/// comments per file extension are ignored; executable scripts anywhere
+/// (including under `docs/`) are still scanned, and unclosed comments or
+/// attributes fail closed.
 pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<String> {
-    if is_test_only_path(path) {
+    if is_test_only_path(path) || is_documentation_path(path) {
         return None;
     }
     let ext = std::path::Path::new(path.as_str())
@@ -1042,6 +1045,18 @@ fn is_test_only_path(path: &RepoPath) -> bool {
         || file.ends_with(".spec.ts")
         || file.starts_with("test-")
         || file.starts_with("test_")
+}
+
+fn is_documentation_path(path: &RepoPath) -> bool {
+    std::path::Path::new(path.as_str())
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "txt" | "rst" | "adoc"
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

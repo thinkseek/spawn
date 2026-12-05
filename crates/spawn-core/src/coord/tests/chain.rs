@@ -1439,3 +1439,41 @@ fn assert_r2_residual_scanner_evasions_and_controls() {
         None
     );
 }
+
+#[test]
+fn adr_013_documentation_files_ignored_while_scripts_under_docs_are_caught() {
+    for doc_path in [
+        "docs/fleet-architecture.md",
+        "README.md",
+        "docs/NOTES.MD",
+        "docs/notes.txt",
+        "docs/guide.rst",
+        "docs/spec.adoc",
+    ] {
+        assert_eq!(
+            find_test_env_in_production(
+                &path(doc_path),
+                "Example: `SPAWN_TEST_DATABASE_URL=postgres://...` and `SPAWN_GATE_TEST_PG_FAIL=1`"
+            ),
+            None,
+            "doc file {doc_path} must not trigger ADR-013 false positives"
+        );
+    }
+
+    assert_eq!(
+        find_test_env_in_production(
+            &path("docs/scripts/helper.sh"),
+            "#!/usr/bin/env bash\nSPAWN_GATE_TEST_PG_FAIL=1\n"
+        )
+        .as_deref(),
+        Some("SPAWN_GATE_TEST_PG_FAIL")
+    );
+    assert_eq!(
+        find_test_env_in_production(
+            &path("docs/tool.py"),
+            "import os\nx = os.environ[\"SPAWN_TEST_DB\"]\n"
+        )
+        .as_deref(),
+        Some("SPAWN_TEST_DB")
+    );
+}

@@ -7,8 +7,8 @@ use spawn_core::coord::{ChainBundle, verify_chain};
 
 use super::input::read_capped;
 
-/// Maximum serialized [`ChainBundle`] size accepted on the CLI (1 MiB).
-const MAX_CHAIN_BUNDLE_BYTES: usize = 1024 * 1024;
+/// Maximum serialized [`ChainBundle`] size accepted on the CLI (16 MiB).
+const MAX_CHAIN_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Usage text for `spawn context verify-chain`.
 pub(crate) const VERIFY_CHAIN_USAGE: &str = "usage: spawn context verify-chain <file|->
